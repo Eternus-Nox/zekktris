@@ -43,4 +43,18 @@ if [ "$binds" != "all" ]; then
     done
     echo "livekit-entrypoint: port 7880 listens on: $binds" >&2
 fi
+
+# Where the compose healthcheck probes (docker-compose.yml): the first address
+# port 7880 really listens on, which is 127.0.0.1 unless LIVEKIT_BIND_ADDRESSES
+# leaves loopback out. ops/livekit-guard.sh works out the same address on the
+# host. Best effort: nothing here may keep the SFU from starting.
+probe=127.0.0.1
+[ "$binds" = "all" ] || probe="$(printf '%s' "$binds" | awk '{ print $1 }')"
+case "$probe" in
+    ""|0.0.0.0) probe=127.0.0.1 ;;
+    ::) probe="[::1]" ;;
+    *:*) probe="[$probe]" ;;
+esac
+printf 'http://%s:7880/\n' "$probe" > /tmp/zk-probe-url 2>/dev/null || true
+
 exec /livekit-server "$@"

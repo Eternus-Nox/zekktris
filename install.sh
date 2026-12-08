@@ -689,7 +689,35 @@ if [[ "$MODE" == "ip" || "$MODE" == "domain" ]]; then
     fi
 fi
 
-# ── 11. Done ────────────────────────────────────────────────────────────────
+# ── 11. Scheduled jobs ──────────────────────────────────────────────────────
+# The maintenance agent (what the admin panel's Backup & Maintenance buttons
+# need) and the LiveKit guard (restarts voice when it hangs or the WAN address
+# changes) run from root's cron, and doctor.sh --fix is what installs them —
+# on Unraid in a .cron file on the flash drive, because root's crontab there
+# is emptied at every reboot. A fresh install never ran it, so it had neither:
+# the buttons queued jobs that nothing ran, and voice broke silently at the
+# first WAN address change. Linux only: on macOS (Docker Desktop, colima) the
+# guard has no SFU it can reach.
+if [[ "$OS" == "Linux" ]]; then
+    step "Scheduled jobs"
+    info "The maintenance agent runs the admin panel's backup and update buttons; the voice guard"
+    info "restarts LiveKit if it hangs or the WAN address changes. Both run from root's cron"
+    info "(on Unraid from a .cron file on the flash drive, so they survive reboots)."
+    if [[ -n "$SUDO" ]] && ! command -v sudo >/dev/null 2>&1; then
+        warn "sudo isn't available — as root, run: ./scripts/doctor.sh --fix"
+    elif confirm "Set them up now (runs ${SUDO:+sudo }./scripts/doctor.sh --fix, which also checks the server)?" Y; then
+        if $SUDO ./scripts/doctor.sh --fix; then
+            ok "Scheduled jobs are in place and every check passed"
+        else
+            warn "doctor.sh listed something still to do (above). The server runs regardless;"
+            warn "re-run it any time: ${SUDO:+sudo }./scripts/doctor.sh --fix"
+        fi
+    else
+        info "Later: ${SUDO:+sudo }./scripts/doctor.sh --fix"
+    fi
+fi
+
+# ── 12. Done ────────────────────────────────────────────────────────────────
 echo
 echo "${BOLD}${GREEN}Zekktris is running.${RESET}"
 echo
@@ -718,6 +746,7 @@ echo
 echo "  Voice & video need UDP 7882 and TCP 7881 reachable as well as the web ports."
 echo "  Update later:      ./scripts/update.sh"
 echo "  Check health:      ./scripts/doctor.sh"
+[[ "$OS" == "Linux" ]] && echo "  Voice guard:       ops/livekit-guard.sh --status"
 echo "  Logs:              $COMPOSE logs -f"
 echo "  Your data:         $DATA_DIR  (back up its db and uploads folders)"
 echo

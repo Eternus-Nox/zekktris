@@ -475,6 +475,20 @@ services:
     # to, which is all Caddy and the api use. See ops/livekit-entrypoint.sh.
     entrypoint: ["/bin/sh", "/etc/livekit-entrypoint.sh"]
     command: ["--config", "/etc/livekit.yaml"]
+    # Informational only: `docker ps` and Unraid's Docker page show whether
+    # the SFU answers. Docker never restarts a container for failing this —
+    # ops/livekit-guard.sh (host cron, every 5 min) is what acts, with its own
+    # rules: repeated failures, quiet hours, a restart budget. 406 "Not Ready"
+    # (stale node stats: hung, or starved of CPU) counts as failing. It probes
+    # the address the entrypoint really bound (/tmp/zk-probe-url), because
+    # LIVEKIT_BIND_ADDRESSES may leave 127.0.0.1 out. The proxy keeps waiting
+    # only for service_started: the site must never wait on the SFU.
+    healthcheck:
+      test: ["CMD-SHELL", 'wget -q -O /dev/null -T 3 "$$(cat /tmp/zk-probe-url 2>/dev/null || echo http://127.0.0.1:7880/)"']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     # HOST NETWORKING IS REQUIRED for WebRTC. On the default Docker bridge the
     # SFU only sees its bridge IP (e.g. 192.168.144.2) and advertises THAT as
     # its ICE host candidate — an address no browser can route to, so every

@@ -634,7 +634,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.zekktris.com/api/v1/billing
 **Why:** The host agent (cron, every minute) runs every request file in control/requests/ with root rights: update, restart, restore and so on. On Unraid the cron lines vanish at reboot, and a button pressed since then (Update, Restart, even Restore) stays queued. The new api hands that file to uid 1000 at first boot. The first agent run after the cron line comes back would then do it unattended: a full rebuild and restart, or a restore that replaces the database. Once the new code is on disk, a pressed Restart builds and starts it without your checks. Once master moves, a pressed Update on the old code runs the old single-'up -d' update. The switchover therefore pauses the agent before master moves and clears the queue twice. Scheduled backups (03:30 daily, 04:00 Sundays) only add noise during the switch.
 
 ```
-crontab -l 2>/dev/null | grep -E '# zekktris-(agent|livekit|backup)'
+{ crontab -l 2>/dev/null; cat /etc/cron.d/root 2>/dev/null; } | grep -E '# zekktris-(agent|livekit|backup)'
 ```
 
 ```
@@ -645,9 +645,9 @@ for f in "$CTL"/requests/*.json; do [ -e "$f" ] && { printf '%s ' "$f"; grep -oE
 tail -5 /var/log/zk-agent.log 2>/dev/null; date
 ```
 
-**You should see:** 1: '* * * * * <folder>/scripts/agent.sh >> /var/log/zk-agent.log 2>&1 # zekktris-agent', '*/5 * * * * <folder>/ops/livekit-wan-watchdog.sh … # zekktris-livekit', and two '# zekktris-backup' lines if scheduled backups are on. Missing lines (after a reboot) change nothing for the update. 2: only QUEUE-LISTED, or file names with the action of each. 3: the last agent runs and the server time. Pick a quiet time outside 03:20–04:30 server time. Tell every admin of this instance not to press any Admin → Backup & Maintenance button, and not to start or stop the stack from the Unraid Docker or Compose Manager pages, until you say the update is finished.
+**You should see:** 1: '* * * * * <folder>/scripts/agent.sh >> /var/log/zk-agent.log 2>&1 # zekktris-agent', '*/5 * * * * <folder>/ops/livekit-wan-watchdog.sh … # zekktris-livekit', and two '# zekktris-backup' lines if scheduled backups are on. (Lines written by a newer doctor.sh start with '[ -x <folder>/… ] &&', the LiveKit one calls ops/livekit-guard.sh, and on Unraid they come from /etc/cron.d/root rather than crontab -l; that is all fine.) Missing lines (after a reboot) change nothing for the update. 2: only QUEUE-LISTED, or file names with the action of each. 3: the last agent runs and the server time. Pick a quiet time outside 03:20–04:30 server time. Tell every admin of this instance not to press any Admin → Backup & Maintenance button, and not to start or stop the stack from the Unraid Docker or Compose Manager pages, until you say the update is finished.
 
-**If not:** 2 lists a job you do not want run: rm -f "$CTL"/requests/*.json, then repeat 2 (only QUEUE-LISTED). The switchover repeats this check right before the agent comes back. Making cron lines survive reboots (User Scripts plugin, or a .cron file under /boot/config/plugins) is general Unraid knowledge, not part of the repository.
+**If not:** 2 lists a job you do not want run: rm -f "$CTL"/requests/*.json, then repeat 2 (only QUEUE-LISTED). The switchover repeats this check right before the agent comes back. The new release makes the lines survive reboots itself: its ./scripts/doctor.sh --fix (after-update check 13) writes them to /boot/config/plugins/dynamix/zekktris.cron on the flash and runs update_cron, which Unraid also runs at every boot.
 
 ## Part 3 — Test the new release against your real settings (no downtime)
 
@@ -784,7 +784,7 @@ pgrep -af 'scripts/agent.sh' || echo NO-AGENT-JOB-RUNNING
 ```
 
 ```
-C="$PRE/crontab-before.txt"; crontab -l > "$C" && test -s "$C" && grep -vF '# zekktris-agent' "$C" | crontab - && echo AGENT-PAUSED; crontab -l 2>/dev/null | grep -cF '# zekktris-agent'
+C="$PRE/crontab-before.txt"; crontab -l > "$C" && test -s "$C" && grep -vF '# zekktris-agent' "$C" | crontab - && echo AGENT-PAUSED; touch "$CTL/paused" && echo PAUSE-FILE-SET; crontab -l 2>/dev/null | grep -cF '# zekktris-agent'
 ```
 
 ```
@@ -795,9 +795,9 @@ for f in "$CTL"/requests/*.json; do [ -e "$f" ] && { printf '%s ' "$f"; grep -oE
 rm -f "$CTL"/requests/*.json; ls "$CTL"/requests/ | grep -c '\.json$'
 ```
 
-**You should see:** NO-AGENT-JOB-RUNNING; AGENT-PAUSED, then 0; QUEUE-LISTED (with any queued action shown before it); 0. The admin buttons now only queue a file that nothing runs. Scheduled backups keep their own cron lines.
+**You should see:** NO-AGENT-JOB-RUNNING; AGENT-PAUSED, PAUSE-FILE-SET, then 0; QUEUE-LISTED (with any queued action shown before it); 0. The admin buttons now only queue a file that nothing runs. Scheduled backups keep their own cron lines. Why both: the crontab edit pauses the agent that is on disk now, which does not know the pause file. The file pauses the new agent once its code is on disk, wherever its cron line lives (on Unraid a newer doctor.sh puts it in /etc/cron.d/root, which editing root's crontab does not reach), and it also stops the new LiveKit guard from restarting LiveKit mid-switch. Both are undone together.
 
-**If not:** pgrep shows a running agent.sh: a job is in progress. Wait and repeat it every minute until it prints NO-AGENT-JOB-RUNNING. 'no crontab for root' or no AGENT-PAUSED while the count prints 0: the agent was already off (a reboot); that is fine. Count still 1: STOP and ask. Never run 'crontab -r'.
+**If not:** pgrep shows a running agent.sh: a job is in progress. Wait and repeat it every minute until it prints NO-AGENT-JOB-RUNNING. 'no crontab for root' or no AGENT-PAUSED while the count prints 0: the agent was already off (a reboot); that is fine. No PAUSE-FILE-SET: STOP and ask (run I1 again: CTL must be the control folder). Count still 1: STOP and ask. Never run 'crontab -r'.
 
 #### A3. Move master on GitHub now, then check the server can fetch it
 
@@ -1144,7 +1144,7 @@ $DC build api proxy
 ```
 
 ```
-docker rm -fv zk-scratch-db 2>/dev/null; crontab "$PRE/crontab-before.txt" && echo AGENT-BACK
+docker rm -fv zk-scratch-db 2>/dev/null; crontab "$PRE/crontab-before.txt" && rm -f "$CTL/paused" && echo AGENT-BACK
 ```
 
 **You should see:** CODE-BACK, the images rebuilt (if B8 ran), AGENT-BACK. Tell the pusher not to push again until the retry.
@@ -1356,7 +1356,7 @@ $DC build api proxy
 ```
 
 ```
-docker rm -fv zk-scratch-db 2>/dev/null; crontab "$PRE/crontab-before.txt" && echo AGENT-BACK
+docker rm -fv zk-scratch-db 2>/dev/null; crontab "$PRE/crontab-before.txt" && rm -f "$CTL/paused" && echo AGENT-BACK
 ```
 
 **You should see:** CODE-RESTORED, the images rebuilt (if C10 ran; otherwise the tags still match), AGENT-BACK. Leftover new top-level files (install.sh, LICENSE, docs) are harmless.
@@ -1389,7 +1389,7 @@ docker rm -fv zk-scratch-db 2>/dev/null; crontab "$PRE/crontab-before.txt" && ec
 
 - 12. Type A only, the update finished cleanly: test -e "$(git rev-parse --git-path zekktris-update-unfinished)" || echo marker-cleared → marker-cleared. GIT_TERMINAL_PROMPT=0 ./scripts/update.sh --check → '✓ already up to date (…)'.
 
-- 13. Host agent back, with an empty queue: for f in "$CTL"/requests/*.json; do [ -e "$f" ] && { printf '%s ' "$f"; grep -oE '"action"[[:space:]]*:[[:space:]]*"[a-z-]+"' "$f"; }; done; echo QUEUE-LISTED → only QUEUE-LISTED. Otherwise run rm -f "$CTL"/requests/*.json unless you really want that job, and repeat. Then crontab "$PRE/crontab-before.txt" && ./scripts/doctor.sh --fix (it adds any line a reboot removed). crontab -l | grep -E '# zekktris-(agent|livekit|backup)' → the lines from item 21. A minute later, tail -3 /var/log/zk-agent.log → no 'refusing to run'. stat -c '%u %a %n' "$CTL" "$CTL/status" "$CTL/requests" → '0 755 …/control', '0 755 …/control/status', '1000 … …/control/requests'. Tell the other admins the buttons may be used again.
+- 13. Host agent back, with an empty queue: for f in "$CTL"/requests/*.json; do [ -e "$f" ] && { printf '%s ' "$f"; grep -oE '"action"[[:space:]]*:[[:space:]]*"[a-z-]+"' "$f"; }; done; echo QUEUE-LISTED → only QUEUE-LISTED. Otherwise run rm -f "$CTL"/requests/*.json unless you really want that job, and repeat. Then crontab "$PRE/crontab-before.txt" && rm -f "$CTL/paused" && ./scripts/doctor.sh --fix (it adds any line a reboot removed and rewrites the older ones; on Unraid it moves them into /boot/config/plugins/dynamix/zekktris.cron, which survives reboots, and out of root's crontab). { crontab -l 2>/dev/null; cat /etc/cron.d/root 2>/dev/null; } | grep -E '# zekktris-(agent|livekit|backup)' → the lines from item 21, each exactly once, the LiveKit one now calling ops/livekit-guard.sh. ls "$CTL/paused" → 'No such file or directory'. Within 5 minutes, ops/livekit-guard.sh --status → 'health: ok'. A minute later, tail -3 /var/log/zk-agent.log → no 'refusing to run'. stat -c '%u %a %n' "$CTL" "$CTL/status" "$CTL/requests" → '0 755 …/control', '0 755 …/control/status', '1000 … …/control/requests'. Tell the other admins the buttons may be used again.
 
 - 14. The whole health report: ./scripts/doctor.sh → read every ✗ line (doctor.sh without --fix changes nothing).
 
@@ -1414,9 +1414,9 @@ docker rm -fv zk-scratch-db 2>/dev/null; crontab "$PRE/crontab-before.txt" && ec
 
 - R2. Type A, by hand (later problems, or '…the previous build did not come up healthy either'): run I1, then git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$PWD" || git config --global --add safe.directory "$PWD"; then git reset --keep "$(cat "$(git rev-parse --git-path zekktris-before-update)")" && rm -f "$(git rev-parse --git-path zekktris-update-unfinished)" && echo CODE-BACK; then $DC build api proxy (old-code builds are slower: the old .dockerignore sends db/ and uploads/ to the build); then $DC up -d api; then the wait loop until API-HEALTHY; then $DC up -d. Leave the agent paused (R1).
 
-- R3. Type B, by hand: as R2, but with git reset --keep "$(cat ../zekktris-before-update.txt)" && echo CODE-BACK. Tell whoever pushes not to push again until the cause is fixed. The agent may come back afterwards: crontab "$PRE/crontab-before.txt".
+- R3. Type B, by hand: as R2, but with git reset --keep "$(cat ../zekktris-before-update.txt)" && echo CODE-BACK. Tell whoever pushes not to push again until the cause is fixed. The agent may come back afterwards: crontab "$PRE/crontab-before.txt" && rm -f "$CTL/paused".
 
-- R4. Type C, by hand: test -f ../zekktris-code-before-update.tgz && test -d apps/api && rm -rf apps packages ops scripts marketing && tar -xzf ../zekktris-code-before-update.tgz && echo CODE-RESTORED. This touches code folders only; your data in db/, uploads/, backups/, control/ and .env is untouched. Then $DC build api proxy; $DC up -d api; the wait loop until API-HEALTHY; $DC up -d. The agent may come back afterwards: crontab "$PRE/crontab-before.txt".
+- R4. Type C, by hand: test -f ../zekktris-code-before-update.tgz && test -d apps/api && rm -rf apps packages ops scripts marketing && tar -xzf ../zekktris-code-before-update.tgz && echo CODE-RESTORED. This touches code folders only; your data in db/, uploads/, backups/, control/ and .env is untouched. Then $DC build api proxy; $DC up -d api; the wait loop until API-HEALTHY; $DC up -d. The agent may come back afterwards: crontab "$PRE/crontab-before.txt" && rm -f "$CTL/paused".
 
 - R5. Database restore (ONLY after R1–R4 put the OLD code back, and only if it misbehaves on the migrated database). Never restore while the new code is on disk: its api would apply the migrations again. Do not use 'restore.sh --force' here. In Era 1a, migration 0125's staff_notes table references users and is not in the old dump, so pg_restore --clean cannot drop users: every other table goes back, users silently does not, and the script still reports success. Restore into an EMPTY data folder instead, for every era. (a) Pick the bundle: ls -lt "$PRE"/zekktris-*.tar.gz "${UP%/uploads}"/backups/zekktris-*.tar.gz 2>/dev/null | head -4. Use the newest one taken BEFORE '▶ Restarting the api' (or C14): A12/B11/C13's bundle in $PRE, or for A/B update.sh's own bundle in backups/, which is seconds newer (compare with the time of '▶ Restarting the api' in ../zekktris-update-<date>.log). (b) TMPDIR="$PRE/tmp" ./scripts/restore.sh --check <that bundle> 2>&1 | tail -3 → '✓ Bundle verified. Nothing was changed.' (otherwise take the other bundle). (c) $DC stop api && $DC stop db && echo STOPPED. (d) mv "$DB" "$(dirname "$PWD")/zekktris-db-after-update-$(date +%Y%m%d-%H%M)" && mkdir -p "$DB" && echo MOVED-ASIDE (nothing is deleted; keep that folder for some days). (e) $DC up -d db; for i in $(seq 1 60); do docker exec zekktris-db pg_isready -h 127.0.0.1 -U commune >/dev/null 2>&1 && { echo DB-READY; break; }; sleep 2; done. Postgres creates a fresh, empty database with the DB_PASSWORD from .env. (f) docker exec zekktris-db psql -U commune -d commune -tAc "select to_regclass('public.users')" → an empty line (empty database). (g) TMPDIR="$PRE/tmp" ./scripts/restore.sh <that bundle> (no --force). Expect '✓ <N> users restored', then 'Restore complete and the API is healthy.' The old restore.sh starts the whole stack itself. (h) The I2 ledger query → the pre-update value again. To undo the restore instead: stop db, put the moved folder back in place of "$DB", start db.
 

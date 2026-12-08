@@ -16,13 +16,18 @@
 #     could receive anything. Nothing logged it.
 #   * LiveKit resolves its public IP once at startup and caches it forever; a
 #     WAN change silently broke voice for every off-LAN user for three days.
+#   * The watchdog for that then vanished at every Unraid reboot (root's
+#     crontab lives in RAM there) while the admin panel still looked fine.
 #   * There were no backups at all, because the thing named "instance backup"
 #     captures configuration and not data.
 #   * A full disk took out Bash itself mid-session.
 #
 # What --fix will NOT do: rebuild or restart the stack. That is update.sh's
 # job, it is disruptive, and a health check that redeploys production on its
-# own is a worse problem than anything it would fix.
+# own is a worse problem than anything it would fix. The one restart --fix can
+# cause is LiveKit's, by running one check of ops/livekit-guard.sh — under
+# that guard's own rules (repeated failures, 30 minutes apart, a daily cap),
+# which is also what it runs every five minutes from cron.
 # ─────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
@@ -53,6 +58,13 @@ else COMPOSE=""; fi
 
 APPDATA="$(grep -E '^APPDATA_PATH=' .env 2>/dev/null | cut -d= -f2- | tr -d '"'"'"'' || true)"
 APPDATA="${APPDATA:-/mnt/user/appdata/zekktris}"
+
+# KEY → its value in .env (last assignment wins, quotes and CR stripped).
+env_val() { grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"'"'"'\r' || true; }
+# The bundled SFU is in use unless LIVEKIT_WS_URL points voice elsewhere.
+BUNDLED_SFU=1
+[[ -n "$(env_val LIVEKIT_WS_URL)" ]] && BUNDLED_SFU=0
+GUARD="$ROOT/ops/livekit-guard.sh"
 
 # ── Host ────────────────────────────────────────────────────────────────────
 head2 "Host"
@@ -95,39 +107,118 @@ done
 
 # ── Cron ────────────────────────────────────────────────────────────────────
 head2 "Scheduled jobs"
-AGENT_LINE="* * * * * $SCRIPT_DIR/agent.sh >> /var/log/zk-agent.log 2>&1 # zekktris-agent"
-# It lives in ops/, not scripts/ — doctor looked in the wrong place and
-# silently skipped installing it, which is precisely the sort of quiet gap
-# this script exists to catch.
-WATCHDOG="$ROOT/ops/livekit-wan-watchdog.sh"
-WATCHDOG_LINE="*/5 * * * * $WATCHDOG >> /var/log/zk-livekit.log 2>&1 # zekktris-livekit"
-
-ensure_cron() { # <marker> <line> <description>
-    if crontab -l 2>/dev/null | grep -qF "$1"; then
-        ok "$3"
-    elif [[ "$FIX" == "1" ]]; then
-        { crontab -l 2>/dev/null; echo "$2"; } | crontab - && fixed "installed $3"
-    else
-        bad "$3 is not scheduled"
-    fi
-}
+# Where the lines live and why there are two places (root's crontab, or on
+# Unraid a .cron file on the flash): scripts/lib/cron.sh.
+# shellcheck source=lib/cron.sh
+. "$SCRIPT_DIR/lib/cron.sh"
 # The agent's own entry cannot be installed from the admin UI — the request
 # would be picked up by the agent that is not running. This script runs on the
 # host, so it is the one place that CAN bootstrap it.
-ensure_cron "# zekktris-agent" "$AGENT_LINE" "maintenance agent (admin buttons)"
-if [[ -f "$WATCHDOG" ]]; then
-    ensure_cron "# zekktris-livekit" "$WATCHDOG_LINE" "LiveKit WAN-address watchdog"
+JOB_NAMES=(zekktris-agent)
+JOB_LINES=("$(zk_cron_job '* * * * *' /var/log/zk-agent.log zekktris-agent "$SCRIPT_DIR/agent.sh")")
+JOB_DESCS=("maintenance agent (admin buttons)")
+# It lives in ops/, not scripts/ — doctor once looked in the wrong place and
+# silently skipped installing it, which is precisely the sort of quiet gap
+# this script exists to catch. Older installs call it by its previous name,
+# ops/livekit-wan-watchdog.sh, which forwards to it; --fix rewrites the line.
+if [[ -f "$GUARD" ]]; then
+    JOB_NAMES+=(zekktris-livekit)
+    JOB_LINES+=("$(zk_cron_job '*/5 * * * *' /var/log/zk-livekit.log zekktris-livekit "$GUARD")")
+    JOB_DESCS+=("LiveKit guard (voice self-healing)")
 fi
-if crontab -l 2>/dev/null | grep -qF "# zekktris-backup"; then
-    ok "automatic backups"
-else
-    warn "automatic backups are off (turn on in Admin → Backup & Maintenance)"
+# Backup lines belong to the admin panel's toggle (agent.sh): they are never
+# rewritten here, only carried over — on Unraid, to where they survive a reboot.
+BACKUP_LINES=()
+while IFS= read -r l; do
+    [[ -n "$l" ]] && BACKUP_LINES+=("$l")
+done < <(zk_cron_lines zekktris-backup | awk '!seen[$0]++')
+BACKUP_STATE=off
+if [[ ${#BACKUP_LINES[@]} -gt 0 ]]; then
+    BACKUP_STATE=ok
+    [[ "$(zk_cron_lines zekktris-backup | grep -c .)" -gt ${#BACKUP_LINES[@]} ]] && BACKUP_STATE=duplicate
+    if zk_cron_persistent; then
+        for l in "${BACKUP_LINES[@]}"; do
+            grep -qxF -- "$l" "$ZK_CRON_SYSTAB" 2>/dev/null || BACKUP_STATE=volatile
+        done
+    fi
+fi
+
+JOB_STATES=()
+NEEDS_FIX=0
+for i in "${!JOB_NAMES[@]}"; do
+    JOB_STATES[i]="$(zk_cron_state "${JOB_NAMES[i]}" "${JOB_LINES[i]}")"
+    [[ "${JOB_STATES[i]}" == ok ]] || NEEDS_FIX=1
+done
+[[ "$BACKUP_STATE" == ok || "$BACKUP_STATE" == off ]] || NEEDS_FIX=1
+
+CRON_RC=-1
+if [[ "$FIX" == "1" && "$NEEDS_FIX" == "1" ]]; then
+    APPLY_NAMES="${JOB_NAMES[*]}"
+    APPLY_LINES=("${JOB_LINES[@]}")
+    if zk_cron_persistent || [[ "$BACKUP_STATE" == duplicate ]]; then
+        APPLY_NAMES="$APPLY_NAMES zekktris-backup"
+        APPLY_LINES+=(${BACKUP_LINES[@]+"${BACKUP_LINES[@]}"})
+    fi
+    zk_cron_apply "$APPLY_NAMES" "${APPLY_LINES[@]}"
+    CRON_RC=$?
+fi
+
+# A line that points at a script that is not there runs nothing at all.
+cron_dead() { local p; p="$(zk_cron_lines "$1" | grep -oE '/[^ ]+\.sh' | head -1)"; [[ -n "$p" && ! -x "$p" ]]; }
+cron_report() { # <name> <state> <description>
+    case "$2" in
+        ok) ok "$3" ;;
+        missing) bad "$3 is not scheduled" ;;
+        duplicate) warn "$3 is scheduled more than once — every run happens twice (--fix keeps one)" ;;
+        outdated)
+            if cron_dead "$1"; then bad "$3 is scheduled for a script that does not exist (moved?) — --fix rewrites the line"
+            else warn "$3 is scheduled with an older line (--fix rewrites it)"; fi ;;
+        volatile) bad "$3 is in root's crontab, which Unraid empties at every reboot (--fix moves it to $ZK_CRON_FILE)" ;;
+    esac
+}
+fix_verb() {
+    case "$1" in
+        missing) echo "scheduled" ;;
+        duplicate) echo "removed the duplicate line" ;;
+        outdated) echo "rewrote its cron line" ;;
+        volatile) echo "moved to $ZK_CRON_FILE, which survives reboots" ;;
+    esac
+}
+for i in "${!JOB_NAMES[@]}"; do
+    if [[ $CRON_RC -eq 0 && "${JOB_STATES[i]}" != ok ]]; then
+        fixed "${JOB_DESCS[i]}: $(fix_verb "${JOB_STATES[i]}")"
+    elif [[ $CRON_RC -eq 2 && "${JOB_STATES[i]}" != ok ]]; then
+        bad "${JOB_DESCS[i]} runs now, but $ZK_CRON_NOTE"
+    else
+        cron_report "${JOB_NAMES[i]}" "${JOB_STATES[i]}" "${JOB_DESCS[i]}"
+    fi
+done
+[[ $CRON_RC -eq 1 ]] && bad "could not update the schedule: $ZK_CRON_NOTE"
+case "$BACKUP_STATE" in
+    off) warn "automatic backups are off (turn on in Admin → Backup & Maintenance)" ;;
+    ok) ok "automatic backups" ;;
+    *)
+        if [[ $CRON_RC -eq 0 ]]; then fixed "the backup schedule: $(fix_verb "$BACKUP_STATE")"
+        else cron_report zekktris-backup "$BACKUP_STATE" "the backup schedule"; fi ;;
+esac
+if zk_cron_persistent; then
+    if [[ -f "$ZK_CRON_FILE" ]] && { [[ $CRON_RC -eq 0 ]] || [[ $CRON_RC -eq -1 && $NEEDS_FIX -eq 0 ]]; }; then
+        ok "kept across reboots: $ZK_CRON_FILE (Unraid loads it into $ZK_CRON_SYSTAB at boot)"
+    fi
+elif [[ -f "$ZK_CRON_UNRAID" ]]; then
+    warn "Unraid without $ZK_CRON_UPDATE: these jobs vanish at every reboot — see docs/SELF-HOSTING.md, \"Voice self-healing\""
+fi
+# A pause left behind turns off the admin buttons AND voice self-healing.
+if [[ -e "$APPDATA/control/paused" ]]; then
+    bad "the host agent and the LiveKit guard are paused ($APPDATA/control/paused) — when the maintenance is done: rm $APPDATA/control/paused"
 fi
 
 # ── Stack ───────────────────────────────────────────────────────────────────
 head2 "Services"
 if [[ -n "$COMPOSE" ]]; then
-    for svc in api db cache proxy; do
+    SERVICES="api db cache proxy"
+    [[ "$BUNDLED_SFU" == "1" ]] && SERVICES="$SERVICES livekit"
+    for svc in $SERVICES; do
         if $COMPOSE ps "$svc" --format '{{.State}}' 2>/dev/null | grep -q running; then
             ok "$svc running"
         else
@@ -221,41 +312,127 @@ fi
 
 # ── LiveKit ─────────────────────────────────────────────────────────────────
 head2 "Voice"
-if [[ -n "$COMPOSE" ]] && docker inspect -f '{{.State.Running}}' zekktris-livekit >/dev/null 2>&1; then
-    # Prefer what the watchdog remembered. LiveKit prints its STUN-discovered
-    # address once at startup and compose rotates these logs (10 MB × 5), so
-    # after a few days there is nothing in the log to read — which is why this
-    # check reported "could not compare" on a perfectly healthy server, and why
-    # the watchdog itself had quietly stopped working.
-    ADVERTISED=""
-    if [[ -f "$ROOT/.livekit-wan.state" ]]; then
-        read -r _ ADVERTISED < "$ROOT/.livekit-wan.state" || true
-    fi
-    if [[ -z "$ADVERTISED" ]]; then
-        ADVERTISED="$(docker logs zekktris-livekit 2>&1 \
-            | grep -o '"externalIP": "[0-9.]*"' | grep -oE '[0-9]+(\.[0-9]+){3}' | tail -1)"
-    fi
-    ACTUAL="$(curl -fsS -m 10 https://api.ipify.org 2>/dev/null)"
-    if [[ -z "$ADVERTISED" ]]; then
-        # No record and nothing in the log. Running the watchdog once creates
-        # the record, so this is fixable rather than merely reportable.
-        if [[ "$FIX" == "1" && -x "$WATCHDOG" ]]; then
-            "$WATCHDOG" >/dev/null 2>&1
-            fixed "ran the LiveKit watchdog to record its advertised address"
+# What ops/livekit-guard.sh found at its last check (it writes this every five
+# minutes; the admin panel reads the same file). Reading it — not probing
+# again — is what tells a running guard from one whose cron line is gone,
+# the failure that left a WAN change unrepaired after every Unraid reboot.
+# shellcheck source=lib/livekit-status.sh
+. "$SCRIPT_DIR/lib/livekit-status.sh"
+LK_STATUS="$APPDATA/control/status/livekit.json"
+LK_EVENTS="$APPDATA/control/status/livekit-events.log"
+
+voice_report() {
+    if ! lk_status_read "$LK_STATUS"; then
+        if [[ -x "$GUARD" ]]; then
+            bad "the LiveKit guard has never run (sudo ./scripts/doctor.sh --fix schedules it and runs it once)"
         else
-            warn "no record of LiveKit's advertised address (run ops/livekit-wan-watchdog.sh once)"
+            bad "ops/livekit-guard.sh is missing or not executable — voice is not being looked after"
         fi
-    elif [[ -z "$ACTUAL" ]]; then
-        warn "could not look up the WAN address to compare against"
-    elif [[ "$ADVERTISED" == "$ACTUAL" ]]; then
-        ok "LiveKit advertises the current WAN address ($ACTUAL)"
-    elif [[ "$FIX" == "1" ]]; then
-        $COMPOSE restart livekit >/dev/null 2>&1 && fixed "restarted LiveKit — was advertising $ADVERTISED, WAN is $ACTUAL"
-    else
-        bad "LiveKit advertises $ADVERTISED but the WAN address is $ACTUAL — off-LAN calls will time out"
+        return
     fi
+    local j="$LKS_JSON" h up rss facts blk every win at r24
+    if [[ -z "$LKS_AGE" || "$LKS_AGE" -gt 900 ]]; then
+        bad "LiveKit guard not running — its last check was $(lk_dur "${LKS_AGE:-0}") ago (cron missing after an Unraid reboot? sudo ./scripts/doctor.sh --fix; its log: /var/log/zk-livekit.log)"
+        warn "what it last saw: $(lk_str "$j" health), $(lk_local "$(lk_str "$j" checkedAt)")"
+        return
+    fi
+    case "$(lk_str "$j" guard)" in
+        off) warn "the LiveKit guard is switched off (LIVEKIT_GUARD=off in .env) — nothing restarts a hung SFU or follows a WAN change"; return ;;
+        report) warn "the LiveKit guard only reports (LIVEKIT_GUARD=report) — it never restarts LiveKit" ;;
+    esac
+
+    h="$(lk_str "$j" health)"
+    up="$(lk_num "$j" uptimeSec)"
+    rss="$(lk_num "$j" rssMb)"
+    facts=""
+    [[ -n "$up" ]] && facts="up $(lk_dur "$up")"
+    [[ -n "$rss" ]] && facts="$facts, ${rss} MB, $(lk_num "$j" openFiles) open files"
+    [[ "$(lk_bool "$j" known)" == true ]] && facts="$facts; $(lk_num "$j" participants) in calls"
+    case "$h" in
+        ok) ok "LiveKit answers (checked $(lk_dur "$LKS_AGE") ago)${facts:+ — $facts}" ;;
+        starting) ok "LiveKit has just started${facts:+ — $facts}" ;;
+        degraded) warn "LiveKit answers but something is off (host $(lk_str "$j" host), proxy $(lk_str "$j" proxy), api $(lk_str "$j" api))${facts:+ — $facts}" ;;
+        down) bad "LiveKit is not answering on port 7880 — the guard restarts it after 2 failed checks in a row (docker logs --tail 50 zekktris-livekit)" ;;
+        crash-loop) bad "LiveKit keeps crashing and Docker keeps restarting it — docker logs --tail 50 zekktris-livekit (STUN unreachable at boot, a bad ops/livekit.yaml, or port 7880/7881/7882 already taken)" ;;
+        stopped) bad "LiveKit is stopped ($(lk_str "$j" container)); the guard leaves a stopped SFU alone — start it: docker compose up -d livekit" ;;
+        missing) bad "there is no zekktris-livekit container — create it: docker compose up -d livekit" ;;
+        auth) bad "the api's LiveKit key/secret do not match the SFU's (.env edited but not applied?) — apply it: docker compose up -d livekit api" ;;
+        path)
+            if [[ "$(lk_str "$j" advice)" == check-network ]]; then
+                bad "Caddy or the api cannot reach LiveKit though the host can, and a restart did not fix it — host.docker.internal must be the docker0 address LiveKit listens on (LIVEKIT_BIND_ADDRESSES; docs/SELF-HOSTING.md)"
+            else
+                bad "Caddy or the api cannot reach LiveKit though the host can (proxy: $(lk_str "$j" proxy), api: $(lk_str "$j" api)) — the guard restarts it once"
+            fi ;;
+        wan) bad "LiveKit advertises an old WAN address — off-LAN calls fail until it restarts (the guard does that unless its restart budget is spent)" ;;
+        unknown) warn "the LiveKit guard skipped its last check: $(lk_str "$j" skipped)" ;;
+        *) warn "LiveKit guard: $h" ;;
+    esac
+
+    case "$(lk_str "$j" wan)" in
+        ok)
+            local adv=""
+            [[ -f "$ROOT/.livekit-wan.state" ]] && read -r _ adv < "$ROOT/.livekit-wan.state"
+            ok "LiveKit advertises the current WAN address${adv:+ ($adv)}" ;;
+        persistent-mismatch) warn "LiveKit's STUN address differs from the WAN address seen over HTTP even after a restart (multi-WAN or CGNAT?) — the guard does not restart for it" ;;
+        lookup-failed) warn "could not confirm the WAN address (the two lookup services disagreed or did not answer)" ;;
+        unknown) warn "LiveKit's advertised address is not known (its startup log rotated away before it was recorded); the next restart records it" ;;
+        not-used) ok "media address pinned (LIVEKIT_USE_EXTERNAL_IP=false), no WAN check needed" ;;
+    esac
+
+    at="$(lk_str "$j" at)"
+    r24="$(lk_num "$j" restarts24h)"
+    if [[ "$(lk_bool "$j" gaveUp)" == true ]]; then
+        bad "the LiveKit guard gave up: $(lk_num "$j" autoRestarts24h) automatic restarts in 24 h did not fix it — find the cause ($LK_EVENTS), then: sudo $GUARD --reset"
+    elif [[ "${r24:-0}" -gt 2 ]]; then
+        bad "LiveKit was restarted $r24 times in the last 24 h — something keeps breaking it (see $LK_EVENTS)"
+    elif [[ -n "$at" ]]; then
+        ok "last restart: $(lk_local "$at") ($(lk_str "$j" reason))$( [[ "$(lk_bool "$j" ok)" == false ]] && echo ' — it did NOT come back')"
+    fi
+
+    every="$(lk_num "$j" everyDays)"
+    win="$(lk_str "$j" window) $(lk_str "$j" tz) (UTC$(lk_str "$j" utcOffset))"
+    blk="$(lk_str "$j" blockedBy)"
+    if [[ "$every" == 0 && "$(lk_num "$j" rssLimitMb)" == 0 ]]; then
+        ok "preventive restarts are off (LIVEKIT_RESTART_EVERY_DAYS=0, LIVEKIT_RESTART_RSS_MB=0)"
+    elif [[ "$(lk_bool "$j" overdue)" == true ]]; then
+        warn "preventive restart overdue (up $(lk_dur "$up"), due every $every days in $win) — held by: ${blk:-?}"
+    elif [[ "$(lk_bool "$j" due)" == true ]]; then
+        ok "preventive restart due ($(lk_str "$j" dueReason)) — in the next quiet $win${blk:+; now held by: $blk}"
+    else
+        ok "preventive restart every $every days in $win, only while nobody is in a call$( [[ -n "$(lk_str "$j" dueAt)" ]] && echo "; next due $(lk_local "$(lk_str "$j" dueAt)")")"
+    fi
+    [[ "$blk" == config-changed ]] && warn "ops/livekit.yaml or ops/livekit-entrypoint.sh changed since LiveKit started; the preventive restart waits for you to apply it: docker compose restart livekit"
+    [[ "$(lk_bool "$j" updateUnfinished)" == true ]] && warn "an update did not finish — ./scripts/update.sh finishes it"
+    return 0
+}
+
+if [[ "$BUNDLED_SFU" == "0" ]]; then
+    ok "voice uses an external SFU (LIVEKIT_WS_URL) — there is no bundled LiveKit to look after"
+elif [[ -z "$(env_val LIVEKIT_API_KEY)" || -z "$(env_val LIVEKIT_API_SECRET)" ]]; then
+    warn "no LiveKit key/secret in .env — voice is off (./install.sh generates them)"
+elif [[ "$(uname -s)" != "Linux" ]]; then
+    warn "the LiveKit guard runs only on a Linux Docker host (here LiveKit runs inside Docker's VM)"
 else
-    warn "LiveKit container not running"
+    # The running test compares the VALUE: `docker inspect` succeeds for a
+    # stopped container too, so its exit status only says the container exists.
+    if [[ "$(docker inspect -f '{{.State.Running}}' zekktris-livekit 2>/dev/null)" != "true" ]]; then
+        warn "zekktris-livekit is not running (details below)"
+    fi
+    # --fix runs one guard check now, sharing the guard's lock, strikes and
+    # restart budget — instead of this script restarting LiveKit on its own
+    # say-so, which it once did on a single WAN lookup.
+    if [[ "$FIX" == "1" && -x "$GUARD" ]]; then
+        LK_BEFORE=""
+        lk_status_read "$LK_STATUS" && LK_BEFORE="$(lk_str "$LKS_JSON" at)"
+        LK_OUT="$("$GUARD" --once 2>&1)"
+        LK_RC=$?
+        if lk_status_read "$LK_STATUS"; then
+            LK_AFTER="$(lk_str "$LKS_JSON" at)"
+            [[ -n "$LK_AFTER" && "$LK_AFTER" != "$LK_BEFORE" ]] && fixed "the LiveKit guard restarted LiveKit ($(lk_str "$LKS_JSON" reason))"
+        fi
+        [[ $LK_RC -eq 75 || $LK_RC -eq 77 ]] && warn "the LiveKit guard could not run now: $(tail -1 <<<"$LK_OUT")"
+    fi
+    voice_report
 fi
 
 # ── Backups ─────────────────────────────────────────────────────────────────

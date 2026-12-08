@@ -2,8 +2,12 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Host-side runner for admin-triggered maintenance.
 #
-# Run from cron every minute:
-#   * * * * * /mnt/user/appdata/zekktris/scripts/agent.sh >> /var/log/zk-agent.log 2>&1
+# Run from cron every minute (./scripts/doctor.sh --fix installs it; on Unraid
+# in /boot/config/plugins/dynamix/zekktris.cron, which survives reboots):
+#   * * * * * [ -x <repo>/scripts/agent.sh ] && <repo>/scripts/agent.sh >> /var/log/zk-agent.log 2>&1 # zekktris-agent
+#
+# Pause it (and the LiveKit guard) during delicate maintenance with
+#   touch $APPDATA_PATH/control/paused        …and rm it afterwards.
 #
 # WHY THIS EXISTS INSTEAD OF THE API RUNNING DOCKER ITSELF.
 #
@@ -41,27 +45,12 @@ mkdir -p "$REQ_DIR" "$STATUS_DIR"
 # Everything this script writes — the lock, the consumed request, status, logs —
 # lives in folders only this script's user can change, or a symlink planted
 # there would have root write through it to anywhere on the host. A folder
-# someone else owns (install.sh run as a normal user, then this from root's
-# crontab) is taken over, and any symlink already in it removed, before use.
-for dir in "$CONTROL" "$STATUS_DIR"; do
-    if [[ -L "$dir" || ! -d "$dir" ]]; then
-        echo "$(date -Iseconds) agent: refusing to run — $dir must be a real directory, not a link" >&2
-        exit 1
-    fi
-    owner="$(stat -c %u "$dir")"
-    if [[ "$owner" != "0" && "$owner" != "$(id -u)" ]]; then
-        if [[ "$(id -u)" != "0" ]] || ! chown root:root "$dir"; then
-            echo "$(date -Iseconds) agent: refusing to run — $dir belongs to uid $owner;" \
-                 "it must belong to the user this runs as (only requests/ belongs to the api)" >&2
-            exit 1
-        fi
-        find "$dir" -mindepth 1 -maxdepth 1 -type l -delete
-        echo "$(date -Iseconds) agent: took ownership of $dir (was uid $owner)"
-    fi
-done
-# …and readable by it: the api walks through control/ to requests/ and reads
-# status/, whatever umask cron gave this script.
-chmod 755 "$CONTROL" "$STATUS_DIR"
+# someone else owns is taken over, and any symlink already in it removed, before
+# use; then both are made readable by the api. ops/livekit-guard.sh, which
+# writes its status here too, applies the same rules: lib/control-dir.sh.
+# shellcheck source=lib/control-dir.sh
+. "$SCRIPT_DIR/lib/control-dir.sh"
+ZK_WHO=agent control_dir_secure "$CONTROL" "$STATUS_DIR" || exit 1
 
 # One run at a time. A backup and an update overlapping would have them fighting
 # over the same containers, and cron fires again while a long job is still going.
@@ -71,30 +60,51 @@ flock -n 9 || exit 0
 # ── Scheduled backups ───────────────────────────────────────────────────────
 # Managed through the admin toggle, which is why every line we own carries a
 # marker: crontab edits are somebody's whole machine, and this must only ever
-# add or remove ITS OWN entries, never rewrite what else is in there.
-CRON_MARK="# zekktris-backup"
-SCHEDULE_DB="30 3 * * * $SCRIPT_DIR/backup.sh --no-uploads >> /var/log/zk-backup.log 2>&1 $CRON_MARK"
-SCHEDULE_FULL="0 4 * * 0 $SCRIPT_DIR/backup.sh >> /var/log/zk-backup.log 2>&1 $CRON_MARK"
+# add or remove ITS OWN entries, never rewrite what else is in there. Where
+# the lines go — root's crontab, or on Unraid a .cron file on the flash that
+# survives reboots — is lib/cron.sh's business, shared with doctor.sh.
+# shellcheck source=lib/cron.sh
+. "$SCRIPT_DIR/lib/cron.sh"
+SCHEDULE_DB="$(zk_cron_job '30 3 * * *' /var/log/zk-backup.log zekktris-backup "$SCRIPT_DIR/backup.sh" --no-uploads)"
+SCHEDULE_FULL="$(zk_cron_job '0 4 * * 0' /var/log/zk-backup.log zekktris-backup "$SCRIPT_DIR/backup.sh")"
 
-schedule_enabled() { crontab -l 2>/dev/null | grep -qF "$CRON_MARK"; }
+# Both places cron reads, so the toggle never shows "off" for lines that run.
+schedule_enabled() { zk_cron_has zekktris-backup; }
 
 schedule_on() {
     # Nightly database-only (seconds, ~12 MB) plus a weekly full one with
     # attachments. One cadence cannot be both cheap enough to run daily and
     # complete enough to rebuild from, so it is two.
-    { crontab -l 2>/dev/null | grep -vF "$CRON_MARK"; echo "$SCHEDULE_DB"; echo "$SCHEDULE_FULL"; } | crontab -
+    zk_cron_apply zekktris-backup "$SCHEDULE_DB" "$SCHEDULE_FULL"
+    local rc=$?
+    [[ -n "$ZK_CRON_NOTE" ]] && echo "$ZK_CRON_NOTE"
+    [[ $rc -ne 1 ]]
 }
-schedule_off() { crontab -l 2>/dev/null | grep -vF "$CRON_MARK" | crontab -; }
+schedule_off() {
+    zk_cron_apply zekktris-backup
+    local rc=$?
+    [[ -n "$ZK_CRON_NOTE" ]] && echo "$ZK_CRON_NOTE"
+    [[ $rc -ne 1 ]]
+}
+
+# The maintenance pause: while this file exists no request is run, and the
+# LiveKit guard checks nothing. For an operator in the middle of something
+# delicate (docs/server-upgrade-guide.md) — editing the crontab to pause the
+# agent no longer reaches a line that lives in /etc/cron.d/root on Unraid.
+PAUSED="$CONTROL/paused"
 
 # Report the real state on EVERY tick, not just after a change — so the toggle
-# reflects the crontab even if someone edited it by hand.
+# reflects the schedule even if someone edited it by hand. Written while
+# paused too: the agent is alive, it is only holding requests back.
 write_schedule_status() {
-    printf '{"enabled":%s,"nightly":"03:30 database-only","weekly":"Sun 04:00 full"}\n' \
+    printf '{"enabled":%s,"nightly":"03:30 database-only","weekly":"Sun 04:00 full","paused":%s}\n' \
         "$(if schedule_enabled; then echo true; else echo false; fi)" \
+        "$(if [[ -e "$PAUSED" ]]; then echo true; else echo false; fi)" \
         > "$STATUS_DIR/schedule.json"
     chmod 644 "$STATUS_DIR/schedule.json"   # read by the api, which is not root
 }
 write_schedule_status
+[[ -e "$PAUSED" ]] && exit 0
 
 # The plain "apply what is on disk" action: rebuild, then start the api first
 # and the rest once it is healthy, as update.sh does (scripts/lib/start-stack.sh
@@ -215,12 +225,27 @@ for req in "$REQ_DIR"/*.json; do
             [[ $RC -eq 0 ]] && echo "automatic backups disabled" >> "$LOG"
             ;;
         doctor)
-            # --fix: creates missing directories, installs the cron entries,
-            # restarts LiveKit on a WAN-address change, takes a first backup.
-            # Deliberately never rebuilds the stack — that is update.sh, it is
-            # disruptive, and a health check that redeploys production on its
-            # own initiative is worse than whatever it was fixing.
-            "$SCRIPT_DIR/doctor.sh" --fix > "$LOG" 2>&1; RC=$?
+            # --fix: creates missing directories, installs the cron entries
+            # (on Unraid where they survive a reboot), runs one LiveKit guard
+            # check (which restarts LiveKit only under the guard's own rules),
+            # takes a first backup. Deliberately never rebuilds the stack —
+            # that is update.sh, it is disruptive, and a health check that
+            # redeploys production on its own initiative is worse than
+            # whatever it was fixing. ZK_IN_AGENT tells the guard that the
+            # agent lock it finds held is this job's own.
+            ZK_IN_AGENT=1 "$SCRIPT_DIR/doctor.sh" --fix > "$LOG" 2>&1; RC=$?
+            ;;
+        livekit-restart)
+            # Restart only the voice server, now. Nothing from the request is
+            # used: the reason recorded is always "admin", and the guard keeps
+            # its own floor (two minutes after any restart) so a double-click
+            # cannot stack restarts. Every call drops for a few seconds; the
+            # apps reconnect by themselves.
+            if [[ -x "$ROOT/ops/livekit-guard.sh" ]]; then
+                ZK_IN_AGENT=1 "$ROOT/ops/livekit-guard.sh" --restart-now admin > "$LOG" 2>&1; RC=$?
+            else
+                echo "ops/livekit-guard.sh is missing — update this server first" > "$LOG"; RC=69
+            fi
             ;;
         restart)
             restart_stack > "$LOG" 2>&1; RC=$?

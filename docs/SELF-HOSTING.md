@@ -65,7 +65,10 @@ The installer:
   (database password, JWT and field-encryption keys, LiveKit and Web-Push keys),
 - creates the data folder (`APPDATA_PATH` — `<repo>/data` by default,
   `/mnt/user/appdata/zekktris` on Unraid),
-- builds and starts the stack and waits for the API's health checks and HTTPS.
+- builds and starts the stack and waits for the API's health checks and HTTPS,
+- on Linux, offers to run `./scripts/doctor.sh --fix`, which schedules the
+  maintenance agent (the admin panel's backup/update buttons) and the voice
+  guard (see "Voice self-healing" in §5).
 
 Re-running it never replaces your secrets; `--reconfigure` changes how the
 server is reached. (`./scripts/setup.sh` still works — it runs the installer.)
@@ -203,6 +206,90 @@ iPhone app "presence only — voice isn't configured on the server", and
 Android "Voice not available". Setting only one of the two (or a published
 pair) makes the api refuse to start at its startup checks.
 
+### Voice self-healing
+
+The bundled LiveKit runs for weeks at a time, and a few things break voice
+without any error: a WAN address change (LiveKit discovers its public address
+once, at start, and keeps offering the old one, so every off-LAN call fails),
+a hung SFU (still running, no longer answering), or whatever builds up in a
+long-running process. `ops/livekit-guard.sh` looks after it. Every 5 minutes
+it asks LiveKit itself (`:7880/`, three tries), checks that Caddy and the api
+can reach it the way calls do, compares the address LiveKit advertises with
+your WAN address (two lookup services must agree), and notes who is in a
+call. It restarts LiveKit (`docker restart -t 5 zekktris-livekit`: calls drop
+for a few seconds and the apps reconnect by themselves) when:
+
+| What | When |
+| --- | --- |
+| No answer on port 7880 | 2 checks in a row, whether or not anyone is in a call |
+| 406 "Not Ready" (hung, or starved of CPU) | 3 checks in a row with nobody in a call, or 6 regardless |
+| Caddy or the api can't reach it, though the host can | 2 checks in a row, once. If that restart doesn't fix it, it's configuration: the guard stops and says so |
+| The advertised address is no longer the WAN address | at once. If the fresh start finds the same address again (multi-WAN, CGNAT), that pair is remembered and never restarted for again |
+| Weekly | after `LIVEKIT_RESTART_EVERY_DAYS` of uptime, inside `LIVEKIT_RESTART_WINDOW`, only with nobody in a call, nobody joining in the last 10 minutes and 15 quiet minutes, and only if `ops/livekit.yaml` and `ops/livekit-entrypoint.sh` haven't changed since LiveKit started. Never forced: a busy night just waits |
+
+Restarts are at least 30 minutes apart and at most 4 a day; past that the
+guard gives up (and says so) until a day has passed or you run
+`sudo ops/livekit-guard.sh --reset`. It never acts on a container Docker is
+restarting (a crash loop), one that was stopped on purpose, or one that
+started less than 3 minutes ago, and it checks nothing while the host agent
+runs a job, while an update or restore runs, or while
+`$APPDATA_PATH/control/paused` exists (`touch` it to pause the agent and the
+guard during maintenance; `rm` it afterwards). A restart you ask for —
+`sudo ops/livekit-guard.sh --restart-now`, which is also what the admin
+panel's restart button runs — happens at once whatever the budget, only never
+within 2 minutes of the previous one.
+
+Settings (`.env`, all optional; read at every check, no restart needed):
+
+| Setting | Default | |
+| --- | --- | --- |
+| `LIVEKIT_GUARD` | `on` | `report` checks and reports but never restarts; `off` stops checking |
+| `LIVEKIT_RESTART_EVERY_DAYS` | `7` | the weekly restart; `0` turns it off |
+| `LIVEKIT_RESTART_WINDOW` | `05:00-06:00` | **host-local time** (`doctor.sh` prints the zone); may cross midnight, e.g. `23:30-01:00` |
+| `LIVEKIT_RESTART_RSS_MB` | `1024` | also restart (in the window, while idle) once LiveKit holds more memory than this with nobody in a call; `0` turns it off |
+
+Where to look:
+
+- `sudo ops/livekit-guard.sh --status`: the last check, in words.
+  `--dry-run` runs a check and says what it would do, without doing it.
+- `$APPDATA_PATH/control/status/livekit.json`: the same, for the admin panel
+  and `doctor.sh` (codes, counts and times; never keys or addresses).
+- `$APPDATA_PATH/control/status/livekit-events.log`: restarts, give-ups, WAN
+  mismatches, and the first held weekly restart each night. It survives
+  reboots, which `/var/log` on Unraid does not.
+- `/var/log/zk-livekit.log`: one line when something changes, plus one
+  heartbeat a day.
+
+**What a restart can't fix**, so the guard doesn't try (`doctor.sh` and the
+log say what's wrong): UDP 7882 / TCP 7881 not forwarded or blocked by a
+firewall; carrier-grade or double NAT; a `LIVEKIT_HOST` pinned to a LAN
+address that has since changed; LiveKit keys edited in `.env` but not applied
+(`docker compose up -d livekit api` — `docker restart` keeps the old
+environment); a broken `ops/livekit.yaml` (an `interfaces` filter naming an
+interface that doesn't exist kills voice entirely); a host out of memory or
+disk; networks that block both UDP and TCP 7881 (those need TURN, which isn't
+set up).
+
+**Scheduling it.** `sudo ./scripts/doctor.sh --fix` installs it next to the
+maintenance agent (`./install.sh` offers to run that at the end):
+
+```
+*/5 * * * * [ -x <repo>/ops/livekit-guard.sh ] && <repo>/ops/livekit-guard.sh >> /var/log/zk-livekit.log 2>&1 # zekktris-livekit
+```
+
+Servers set up before the guard existed call `ops/livekit-wan-watchdog.sh`,
+which now forwards to it; `doctor.sh --fix` rewrites the line. On **Unraid**,
+root's crontab lives in RAM and is emptied at every reboot, which is how the
+old WAN watchdog quietly disappeared. There `doctor.sh --fix` writes the lines
+to `/boot/config/plugins/dynamix/zekktris.cron` on the flash drive instead
+(only when they change) and runs `update_cron`, which Unraid also runs at
+every boot to load them into `/etc/cron.d/root`. Check with
+`grep zekktris /etc/cron.d/root`. On an Unraid without
+`/usr/local/sbin/update_cron`, save the table once
+(`crontab -l > /boot/config/zekktris.crontab`) and add
+`crontab /boot/config/zekktris.crontab` to `/boot/config/go`, which Unraid
+runs at boot.
+
 ### Email (password resets & verification)
 
 Point at any SMTP relay (Resend, Brevo, SendGrid, etc.):
@@ -273,7 +360,8 @@ Maintenance**, the admin's verify/restore buttons and `./scripts/doctor.sh` all
 read. (Before this was unified, `backup.sh` wrote to `<repo>/backups/`; move any
 bundles left there.) The admin page can also schedule a nightly database-only
 and a weekly full backup once the host agent is installed
-(`sudo ./scripts/doctor.sh --fix` — the agent runs from root's crontab and logs
+(`sudo ./scripts/doctor.sh --fix` — the agent runs from root's crontab, on
+Unraid from a `.cron` file on the flash drive so it survives reboots, and logs
 to `/var/log`). **Copy bundles off the machine** — a backup on the
 disk that died is not a backup.
 
@@ -303,11 +391,16 @@ differently, run `./install.sh --reconfigure` afterwards.
 | No admin account | `docker compose exec -w /app/apps/api api node --import tsx/esm scripts/create-admin.ts --email you@example.com` (see §3). |
 | Everyone shares one IP in the sessions list / rate limits hit everyone | Behind Cloudflare without `EDGE_PROXY=cloudflare` — see §4. |
 | `docker compose up -d` says `container zekktris-api is unhealthy` after an update or restore | The api's one-time handover of `uploads/` is still running (§9). Wait for `api-entrypoint: handed …` in `docker compose logs api` and for the api to show `healthy` in `docker compose ps`, then run `docker compose up -d` again. |
+| Calls worked from outside, then stopped (the home network still works) | Usually the WAN address changed. The voice guard restarts LiveKit within 5 minutes if it is scheduled: `sudo ops/livekit-guard.sh --status`. Says "not running"? `sudo ./scripts/doctor.sh --fix` (§5, "Voice self-healing"). Otherwise check that UDP 7882 / TCP 7881 are still forwarded. |
+| `doctor.sh` or the admin panel says the LiveKit guard (or the agent) isn't running, after a reboot | Its cron line is gone (on Unraid, root's crontab is emptied at every reboot): `sudo ./scripts/doctor.sh --fix`, which on Unraid also makes it survive reboots. |
+| `doctor.sh` says the LiveKit guard gave up | 4 automatic restarts in a day didn't fix it, so something a restart can't fix is wrong (§5). Read `$APPDATA_PATH/control/status/livekit-events.log` and `docker logs --tail 50 zekktris-livekit`, fix the cause, then `sudo ops/livekit-guard.sh --reset`. |
+| LiveKit restarts by itself early one morning a week | The weekly restart (§5, "Voice self-healing"): only while nobody is in a call. Move it with `LIVEKIT_RESTART_WINDOW`, turn it off with `LIVEKIT_RESTART_EVERY_DAYS=0`. |
 
 Useful commands:
 
 ```bash
 ./scripts/doctor.sh               # health check; --fix repairs what it safely can
+sudo ops/livekit-guard.sh --status    # the voice guard's last check (§5)
 docker compose ps                 # what's running
 docker compose logs -f api        # follow the server log
 docker compose restart api        # restart just the API

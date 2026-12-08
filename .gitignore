@@ -35,8 +35,13 @@ Pods/
 /control/
 # restore.sh keeps the replaced .env alongside — same secrets as .env.
 .env.before-restore-*
-# Host-local state written by ops/livekit-wan-watchdog.sh.
+# Host-local state written by ops/livekit-guard.sh (the WAN watchdog's file
+# keeps its name): what LiveKit advertises, strikes, restart history, its lock.
 /.livekit-wan.state
+/.livekit-wan.state.*
+/.livekit-guard.state
+/.livekit-guard.state.*
+/.livekit-guard.lock
 # Build / release artifacts served by the host
 /desktop-updates/
 /download/
