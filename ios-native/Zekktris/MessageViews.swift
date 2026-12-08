@@ -531,9 +531,10 @@ struct MessageListView: View {
     /// `setNearBottom`: NearBottomGeometry on iOS 18+, the content-container
     /// reading (`nearBottomFallback`) on iOS 17.
     @State private var isNearBottom = true
-    /// True while the top of the loaded history is within `loadOlderDistance`
-    /// of the top of the viewport. `maybeLoadOlder()` reads it, and is the only
-    /// thing that pages older history in.
+    /// True while the top of the loaded history is within the older-page
+    /// lookahead (`olderLookaheadMin` / `olderLookaheadScreens`) of the top of
+    /// the viewport. `maybeLoadOlder()` reads it, and is the only thing that
+    /// pages older history in.
     @State private var nearTop = false
     /// How many rows were laid out when `nearTop` was measured. Geometry is
     /// reported AFTER layout, so for one update after the rows change (the
@@ -553,6 +554,12 @@ struct MessageListView: View {
     @State private var renderProbe = RenderProbe()
     /// Bookkeeping the scroll code needs without re-rendering (see ScrollClock).
     @State private var scrollClock = ScrollClock()
+    /// Messages from others that arrived below the reader while they were
+    /// scrolled up — the count on the jump button (web's "New messages" pill,
+    /// iOS-style). Cleared whenever the reader is back at the bottom.
+    @State private var newBelowCount = 0
+    /// The per-pass row bookkeeping, kept across renders (see RowMemo).
+    @State private var rowMemo = RowMemo()
     /// Staff-only diagnostics overlay (Admin → Overview → "Chat diagnostics").
     /// A device-local switch, off by default; see ChatDiagnosticsHUD.
     @AppStorage("zk.chatDiagnostics") private var chatDiagnostics = false
@@ -587,11 +594,12 @@ struct MessageListView: View {
     /// used to change height (the "Couldn't decrypt" placeholder → plaintext)
     /// right while the landing scroll was running.
     ///
-    /// So the window every open lands in is not lazy at all: a page is 50 rows,
-    /// and the open, the unread divider (≤15 rows back) and deep-link "around"
-    /// windows all fall inside the newest 80, which are pinned as eager when the
-    /// open lands (`eagerAnchor`); live appends join them. Only history the
-    /// reader pages in by scrolling up goes into the lazy stack above. A finger
+    /// So the window every open lands in is not lazy at all: an open's page is
+    /// 50 rows, and the open, the unread divider (≤15 rows back) and deep-link
+    /// "around" windows all fall inside the newest 80, which are pinned as
+    /// eager when the open lands (`eagerAnchor`); live appends (and a gapped
+    /// window's newer pages) join them. Only history the reader pages in by
+    /// scrolling up (100-row pages) goes into the lazy stack above. A finger
     /// scroll is what drives that part, and it does not need a programmatic
     /// landing. Rows near the viewport still decide when their media loads
     /// (RowProximity / `chatMediaNear`), so building them eagerly does not
@@ -599,21 +607,46 @@ struct MessageListView: View {
     private static let eagerRowCount = 80
 
     /// How close the top of the loaded history must come to the top of the
-    /// viewport before the next older page is fetched. Roughly the ten rows the
-    /// old per-row prefetch looked ahead.
-    private static let loadOlderDistance: CGFloat = 600
+    /// viewport before the next older page goes in: three screens, and never
+    /// less than 1500pt. It was 600pt — less than one screen on a Pro Max
+    /// (~790pt) — so a fast flick reached the spinner before the page had
+    /// even been asked for. With 100-row pages and the next page prefetched
+    /// (AppStore.loadOlderMessages) the reader should never see it.
+    private static let olderLookaheadMin: CGFloat = 1500
+    private static let olderLookaheadScreens: CGFloat = 3
 
-    /// Coordinate space the list measures its rows and content against.
-    private var chatScrollSpace: String { "chatScroll-\(channel.id)" }
+    /// Coordinate space the list measures its rows and content against. From
+    /// the route's channel: `channel` re-resolves the live copy (a scan of the
+    /// DM list) and this is read once per row per render.
+    private var chatScrollSpace: String { "chatScroll-\(routeChannel.id)" }
 
     /// How far the content's bottom edge may sit below the viewport before we
     /// stop calling it "at the bottom".
     ///
     /// Deliberately small: the button should appear as soon as you start
     /// scrolling up, not after a screenful. It is not zero only so that a
-    /// sub-pixel overhang or the 8pt bottom padding at rest can't flicker the
-    /// button on and off while the list is stationary.
+    /// sub-pixel overhang can't flicker the button on and off while the list
+    /// is stationary. (A programmatic scroll to the bottom now measures 0pt —
+    /// see bottomSentinelHeight — where it used to leave the content's 8pt
+    /// bottom padding below the screen: exactly the slop, so on a 3x screen a
+    /// third of a point of rounding read as "not at the bottom".)
     private static let nearBottomSlop: CGFloat = 8
+
+    /// The bottom sentinel's height: the 1pt scroll target plus the 8pt the
+    /// content's bottom padding used to add. Inside the sentinel, a scroll to
+    /// it reaches the TRUE end of the content (see nearBottomSlop), with the
+    /// same space below the newest row as before.
+    private static let bottomSentinelHeight: CGFloat = 9
+
+    /// How long a jump-button tap holds the list to the bottom (re-issued
+    /// scrolls, the content-resize hold, older pages that land meanwhile
+    /// dropped). Ends early as soon as the reader drags the list.
+    private static let jumpPinDuration: TimeInterval = 1.2
+
+    /// A shrink of the visible area at least this big is the keyboard (or a
+    /// tall attachment row), re-pinned with an animation alongside it; a
+    /// composer line, the reply bar or a chip row re-pins instantly.
+    private static let keyboardSizedShrink: CGFloat = 80
 
     /// The single expression of "where does this open land". Everything that
     /// positions the list on open goes through it, so there is exactly one
@@ -663,16 +696,35 @@ struct MessageListView: View {
                         // never work out its header or dividers against a newer
                         // `store.messages` whose indices have since shifted.
                         let rows = store.messages
-                        let indexed = Array(rows.enumerated())
-                        let split = lazySplitIndex(in: rows)
+                        // Resolved ONCE per pass: `channel` re-reads the live
+                        // copy (a linear scan of the DM list), and every row's
+                        // data needs it.
+                        let ch = channel
                         // Header / divider flags for every row in ONE forward
                         // pass (the old per-row backward walk was O(n·run), and
-                        // the eager rows run it on every render).
-                        let flags = rowFlags(for: rows)
-                        let receiptAnchors = dmReceiptAnchors(in: rows)
+                        // the eager rows run it on every render), the receipt
+                        // anchors and the indexed rows — memoized on the
+                        // messages themselves (RowMemo): this view re-renders on
+                        // ANY change to the store, a typing burst or a presence
+                        // flush included, and none of those move a header.
+                        let memo = rowMemo.resolve(
+                            RowMemo.Key(version: store.messagesVersion, count: rows.count,
+                                        lastId: rows.last?.id,
+                                        unreadBoundary: store.unreadBoundaryId,
+                                        selfId: store.currentUserId,
+                                        receipts: ch.type == "dm",
+                                        minute: Int(Date().timeIntervalSince1970 / 60)),
+                            rows: rows,
+                            flags: { rowFlags(for: rows) },
+                            anchors: { dmReceiptAnchors(in: rows, channel: ch) })
+                        let indexed = memo.indexed
+                        let split = lazySplitIndex(in: rows)
+                        let flags = memo.flags
+                        let receiptAnchors = memo.anchors
                         // Plain values for the @Sendable geometry transforms below.
                         let space = chatScrollSpace
-                        let olderDistance = Self.loadOlderDistance
+                        let lookaheadMin = Self.olderLookaheadMin
+                        let lookaheadScreens = Self.olderLookaheadScreens
                         let slop = Self.nearBottomSlop
                         let rowCount = rows.count
                         VStack(alignment: .leading, spacing: 2) {
@@ -702,7 +754,7 @@ struct MessageListView: View {
                             if split > 0 {
                                 LazyVStack(alignment: .leading, spacing: 2) {
                                     ForEach(indexed[..<split], id: \.element.id) { index, message in
-                                        messageElement(message, flags: flags[index], anchors: receiptAnchors)
+                                        messageElement(message, flags: flags[index], anchors: receiptAnchors, channel: ch)
                                     }
                                 }
                             }
@@ -711,17 +763,20 @@ struct MessageListView: View {
                             // divider and jump target lives here, so whatever
                             // positions the list, the rows under the viewport exist.
                             ForEach(indexed[split...], id: \.element.id) { index, message in
-                                messageElement(message, flags: flags[index], anchors: receiptAnchors)
+                                messageElement(message, flags: flags[index], anchors: receiptAnchors, channel: ch)
                             }
 
                             // Bottom sentinel: the landing's scroll target. Purely a
                             // target — the near-bottom gate is measured, not read
-                            // off this view appearing.
-                            Color.clear.frame(height: 1)
+                            // off this view appearing. It ENDS the content (the
+                            // container has no bottom padding — see
+                            // bottomSentinelHeight), so a scroll to it is a scroll
+                            // to the true bottom.
+                            Color.clear.frame(height: Self.bottomSentinelHeight)
                                 .id(bottomAnchor)
                         }
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        .padding(.top, 8)
                         .background(tintContent ? Color.red.opacity(0.25) : Color.clear)
                         // These three measurements replace three PreferenceKeys
                         // that never delivered a value on any device: each reduced
@@ -743,13 +798,20 @@ struct MessageListView: View {
                         }
                         // 2. The top of the loaded history is within reach of the
                         //    viewport → page the next older batch in. Changes only
-                        //    on the crossing (or when the row count does), not on
+                        //    on a crossing (or when the row count does), not on
                         //    every scrolled frame. The row count rides along so
                         //    paging can tell a reading of THESE rows from one of
-                        //    the content before them (see `nearTopRows`).
+                        //    the content before them (see `nearTopRows`), and
+                        //    "within one screen" so a page held back while a
+                        //    fling decelerates goes in before the reader can
+                        //    reach the top (see maybeLoadOlder).
                         .onGeometryChange(for: NearTopReading.self) { @Sendable geo in
-                            NearTopReading(near: geo.frame(in: .named(space)).minY > -olderDistance,
-                                           rows: rowCount)
+                            let top = geo.frame(in: .named(space)).minY
+                            let viewport = geo.bounds(of: .named(space))?.height ?? 0
+                            return NearTopReading(
+                                near: top > -max(lookaheadMin, lookaheadScreens * viewport),
+                                withinScreen: viewport <= 0 || top > -viewport,
+                                rows: rowCount)
                         } action: { reading in
                             nearTopChanged(reading)
                         }
@@ -777,16 +839,25 @@ struct MessageListView: View {
                     // from the bottom. Safe because the rows it lands on are
                     // eager — see `eagerRowCount`.
                     .defaultScrollAnchor(.bottom)
-                    // Hosts the overlay's "Drag" probe (a real UIKit scroll).
-                    .background(ScrollViewNudger(probe: renderProbe))
+                    // Hosts the overlay's "Drag" probe (a real UIKit scroll),
+                    // and hands the scroll code the backing UIScrollView for
+                    // what SwiftUI can't do: stop a fling, and hold the
+                    // reader's place across a page going in (see ScrollClock).
+                    .background(ScrollViewNudger(probe: renderProbe, clock: scrollClock))
                     // Named space the rows and the content container measure
                     // themselves against.
                     .coordinateSpace(name: chatScrollSpace)
-                    // Viewport height, for the diagnostics overlay.
+                    // Viewport height: the diagnostics overlay, and on iOS 17
+                    // the shrink re-pin (see viewportResized). The old/new
+                    // form of onGeometryChange is iOS 18+, so the previous
+                    // height is kept by hand.
                     .onGeometryChange(for: CGFloat.self) { @Sendable geo in
                         geo.size.height.rounded()
                     } action: { height in
+                        let previous = scrollClock.viewportHeight
+                        scrollClock.viewportHeight = height
                         renderProbe.viewportHeight = height
+                        viewportResized(from: previous, to: height, proxy)
                     }
                     // PRIMARY driver of the near-bottom gate on iOS 18+.
                     //
@@ -794,10 +865,21 @@ struct MessageListView: View {
                     // scroll is moving, with the content insets to hand (see
                     // NearBottomGeometry for why both measures are taken). On
                     // iOS 17 it is a no-op and the content-container reading
-                    // above drives the gate instead.
-                    .modifier(NearBottomGeometry(slop: Self.nearBottomSlop) { near in
-                        setNearBottom(near, source: "scroll")
-                    })
+                    // above drives the gate instead. It also sees the visible
+                    // area SHRINK while the reader is at the bottom — the
+                    // keyboard, the composer growing a line, the reply bar,
+                    // attachment chips, the recorder, the pet banner — with
+                    // the reading from just before it, and re-pins.
+                    .modifier(NearBottomGeometry(
+                        slop: Self.nearBottomSlop,
+                        onChange: { near in setNearBottom(near, source: "scroll") },
+                        onShrinkAtBottom: { delta in visibleAreaShrank(by: delta, proxy) }))
+                    // iOS 18+: whether a fling is decelerating (older pages wait
+                    // for it to settle) or the reader has taken hold of the list
+                    // (a jump-button pin gives way).
+                    .modifier(ScrollPhaseTracker(
+                        clock: scrollClock,
+                        onSettled: { maybeLoadOlder() }))
                     .modifier(DiagnosticsGeometry(probe: renderProbe))
                     .onChange(of: ListKey(count: store.messages.count,
                                          lastId: store.messages.last?.id)) { old, new in
@@ -818,6 +900,11 @@ struct MessageListView: View {
                             landInitial(proxy)
                             return
                         }
+                        // A page of NEWER history went in below a gapped
+                        // window's bottom (pageNewerIn holds the reader's place
+                        // across it). Not an arrival: nothing to follow, count
+                        // or treat as our own send.
+                        if scrollClock.pagingNewer { return }
                         // An APPEND grows the list AND moves the tail. Requiring
                         // both is what keeps a PREPEND (older page paged in:
                         // count grows, newest id unchanged) from being followed
@@ -864,20 +951,33 @@ struct MessageListView: View {
                         //    near the bottom. If they've scrolled up to read
                         //    history, do NOTHING — an incoming message must not
                         //    yank them down (the unread divider handles catch-up),
-                        //    and a deletion (count shrink) never scrolls.
+                        //    and a deletion (count shrink) never scrolls. What
+                        //    arrived is counted on the jump button instead.
                         if appended, isNearBottom {
                             scrollClock.noteAnimatedScroll()
                             renderProbe.log("scrollTo bottom (follow append, animated)")
                             withAnimation(.easeOut(duration: 0.2)) {
                                 proxy.scrollTo(bottomAnchor, anchor: .bottom)
                             }
+                        } else if appended {
+                            newBelowCount += incomingCount(after: old.lastId)
                         }
+                    }
+                    // The open window was REPLACED by the conversation's latest
+                    // page (Jump to present, a send from a gapped window, a
+                    // catch-up that couldn't merge): the old offset means
+                    // nothing against the new rows. Land at the bottom.
+                    .onChange(of: store.presentWindowToken) { _, _ in
+                        landAtPresent(proxy)
                     }
                     .onChange(of: store.pendingScrollAnchorId) { _, anchor in
                         // Cleared: the restore below has finished, which is one of
-                        // the moments a still-near-top list may page again.
+                        // the moments a still-near-top list may page again — and a
+                        // jump that landed at a gapped window's bottom may page
+                        // newer rows in.
                         guard let anchor else {
                             maybeLoadOlder()
+                            if isNearBottom { pageNewerIn() }
                             return
                         }
                         restoreAnchor(anchor, proxy)
@@ -887,8 +987,14 @@ struct MessageListView: View {
                     // (An edge-only trigger could swallow its one crossing while,
                     // say, the first 0.6s guard was still up, and never fire again
                     // in a chat too short to scroll away from the top.)
-                    .onChange(of: didInitialScroll) { _, _ in maybeLoadOlder() }
-                    .onChange(of: store.loadingMessages) { _, _ in maybeLoadOlder() }
+                    .onChange(of: didInitialScroll) { _, _ in
+                        maybeLoadOlder()
+                        if isNearBottom { pageNewerIn() }
+                    }
+                    .onChange(of: store.loadingMessages) { _, _ in
+                        maybeLoadOlder()
+                        if isNearBottom { pageNewerIn() }
+                    }
                     .onChange(of: store.loadingOlder) { _, loading in
                         if !loading, let from = scrollClock.prependFromId,
                            store.messages.first?.id == from {
@@ -926,6 +1032,8 @@ struct MessageListView: View {
                         // so seed the gate open; the geometry pass closes it as soon
                         // as the user scrolls up into history.
                         isNearBottom = true
+                        newBelowCount = 0
+                        scrollClock.resetForOpen()
                         // Re-apply the landing as late-sizing content settles
                         // (see stickToBottomOnGrow + contentHeightChanged).
                         stickToBottomOnGrow = true
@@ -968,22 +1076,12 @@ struct MessageListView: View {
                             stickToBottomOnGrow = false
                         }
                     }
-                    .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                        // The keyboard grows the bottom safe area, shrinking the
-                        // ScrollView from the bottom; SwiftUI keeps the old offset,
-                        // hiding the newest messages behind the keyboard. Re-pin to
-                        // the bottom so the latest stays visible above it. Skip
-                        // while replying to a (possibly scrolled-up) message — the
-                        // "Replying to" bar keeps the user in place by design.
-                        guard composerFocused, store.replyingTo == nil else { return }
-                        DispatchQueue.main.async {
-                            scrollClock.noteAnimatedScroll()
-                            renderProbe.log("scrollTo bottom (keyboard, animated)")
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(bottomAnchor, anchor: .bottom)
-                            }
-                        }
-                    }
+                    // (The keyboard re-pin that used to live here, on
+                    // keyboardWillShow, is now one case of the visible-area
+                    // shrink re-pin — see visibleAreaShrank. It covered only
+                    // the keyboard, and keyed on `composerFocused`, which the
+                    // text view bridge sets a runloop turn late.)
+                    //
                     // Jump-to-newest, pinned to the bottom-right of the message
                     // list. LAST in the chain on purpose, after every measurement
                     // above, so nothing it draws is counted as list content.
@@ -1006,7 +1104,11 @@ struct MessageListView: View {
                         // hierarchy, not invisible: a faded-out/transitioning
                         // view can linger as a hit-test region, and this one
                         // hovers 2pt above the send button.
-                        if !isNearBottom {
+                        //
+                        // A gapped window (one around an older message) keeps
+                        // it even at its bottom, as "Jump to present": that
+                        // bottom isn't the conversation's.
+                        if !isNearBottom || store.openWindowIsGapped {
                             jumpToLatestButton(proxy)
                         }
                     }
@@ -1171,53 +1273,55 @@ struct MessageListView: View {
     }
 
     /// Scroll to `store.pendingScrollAnchorId` and consume it: a jump target
-    /// (mention, notification) or the row that was at the top before an older
-    /// page was prepended.
+    /// (mention, notification, reply quote) or the row that was at the top
+    /// before an older page was prepended.
     private func restoreAnchor(_ anchor: String, _ proxy: ScrollViewProxy) {
-        // An older page this view asked for has landed ABOVE a
-        // reader who is at the bottom — a short conversation whose
-        // top was already within reach. `.defaultScrollAnchor
-        // (.bottom)` has kept their place; scrolling the old top
-        // row up to the top of the screen would yank them off the
-        // newest messages for history they never scrolled to.
-        let isOwnPrepend = anchor == scrollClock.prependFromId
-        if isOwnPrepend { scrollClock.prependFromId = nil }
-        if isOwnPrepend && isNearBottom {
-            renderProbe.log("older page arrived; kept the bottom")
-            DispatchQueue.main.async { store.pendingScrollAnchorId = nil }
+        // An older page this view asked for has gone in above the reader.
+        if anchor == scrollClock.prependFromId {
+            scrollClock.prependFromId = nil
+            holdPlaceForPrepend(proxy)
             return
         }
-        // After an older page prepends, jump back to the message
-        // that was previously at the top so the view doesn't lurch.
-        // Anchored jumps (deep links, prepend restores) land
-        // mid-history — close the near-bottom gate so an incoming
-        // message can't yank the user off the anchor. If the
-        // anchor is in fact near the bottom, the geometry pass
-        // reopens the gate on the next frame.
+        // Anchored jumps (deep links, reply quotes) land mid-history — close
+        // the near-bottom gate so an incoming message can't yank the user off
+        // the anchor. If the anchor is in fact near the bottom, the geometry
+        // pass reopens the gate on the next frame.
         isNearBottom = false
         // The anchor now owns the position: retire this open's
         // landing so the settle window can't drag the user back
-        // off the message they jumped to once the anchor clears.
+        // off the message they jumped to once the anchor clears,
+        // and end a jump-button pin that would.
         landing = nil
+        scrollClock.cancelPin()
         landedChannelId = channel.id
+        // A reply quote lands its original CENTRED, with context on both
+        // sides (and the highlight); mentions and notifications land theirs
+        // at the top.
+        let centered = store.pendingScrollAnchorCentered
+        let point: UnitPoint = centered ? .center : .top
         // A jump target older than the eager part — an "around"
         // window loaded in FRONT of the rows already here (a
-        // mention, a notification into older history) — would
+        // mention, a notification into older history), or a loaded
+        // reply original up in the paged-in history — would
         // sit in the lazy stack, where a programmatic scroll can
         // land on rows that were never built: the black-chat
         // failure the eager part exists to avoid. Pull the eager
         // part back to take it in, with some context above, and
         // scroll only once that render has happened.
         var targetMadeEager = false
-        if !isOwnPrepend, !forceLazyList,
+        if !forceLazyList,
            let target = store.messages.firstIndex(where: { $0.id == anchor }),
            target < lazySplitIndex(in: store.messages) {
             pinEagerAnchor(at: target - Self.unreadLandingMaxRowsBack)
             targetMadeEager = true
         }
-        renderProbe.log("scrollTo …\(anchor.suffix(4)) top (\(isOwnPrepend ? "prepend restore" : "jump"))"
+        renderProbe.log("scrollTo …\(anchor.suffix(4)) \(centered ? "centre" : "top") (jump)"
                         + (targetMadeEager ? " after making it eager" : ""))
-        let restore = { withAnimation(.none) { proxy.scrollTo(anchor, anchor: .top) } }
+        let restore = { withAnimation(.none) { proxy.scrollTo(anchor, anchor: point) } }
+        let consume = {
+            store.pendingScrollAnchorCentered = false
+            store.pendingScrollAnchorId = nil
+        }
         // Two-phase restore: once synchronously (limits the
         // visible flash), then again on the next runloop turn
         // AFTER the freshly-inserted rows have actually laid
@@ -1232,12 +1336,102 @@ struct MessageListView: View {
             if targetMadeEager {
                 DispatchQueue.main.async {
                     restore()
-                    store.pendingScrollAnchorId = nil
+                    consume()
                 }
             } else {
-                store.pendingScrollAnchorId = nil
+                consume()
             }
         }
+    }
+
+    /// An older page this view asked for has just gone in above the reader
+    /// (this runs in the update that inserted it, before its layout).
+    ///
+    /// No `scrollTo` at all. The old restore scrolled the previous top row to
+    /// the TOP of the screen — but paging starts while that row is still up
+    /// to a lookahead above the screen, so every page yanked the reader up
+    /// by as much (600pt then), and a programmatic scroll stops a fling dead:
+    /// the "lag spike" every page while flicking up. `.defaultScrollAnchor
+    /// (.bottom)` already keeps the visible rows where they are when content
+    /// grows above them. Where it doesn't (iOS 27 is reported to snap on a
+    /// prepend), the shift is measured on the backing UIScrollView and only
+    /// that is corrected, through its contentOffset — which a decelerating
+    /// fling carries on from.
+    private func holdPlaceForPrepend(_ proxy: ScrollViewProxy) {
+        // `landing` and the near-bottom gate are left alone (the old restore
+        // cleared both). A bottom landing is what holds the bottom once the
+        // reader comes back down to it — cleared, content that sized at the
+        // bottom afterwards no longer re-pinned, for the rest of the open. A
+        // divider landing only acts inside the open's settle window, where a
+        // page can now go in on its own (the lookahead reaches the top of a
+        // 50-row window), and must keep the divider in place there.
+        //
+        // At, or heading for, the bottom: a short conversation whose top was
+        // already in reach, or a page that landed after a jump-button tap.
+        // Nothing to hold but the bottom.
+        if isNearBottom || scrollClock.pinActive() {
+            let pinned = !isNearBottom
+            renderProbe.log(pinned ? "older page arrived during a jump to the bottom; dropped"
+                                   : "older page arrived; kept the bottom")
+            DispatchQueue.main.async {
+                store.pendingScrollAnchorId = nil
+                // Content grew while the anchor was pending, which the resize
+                // hold skips: finish the trip to the bottom.
+                if pinned, landing == .bottom { applyLanding(proxy, reason: "older page landed while pinned") }
+            }
+            return
+        }
+        let before = scrollClock.scrollMetrics()
+        DispatchQueue.main.async {
+            store.pendingScrollAnchorId = nil
+            holdPlace(above: before)
+        }
+    }
+
+    /// Correct what a page going in ABOVE the reader moved them by, once it
+    /// has laid out: the visible rows should sit `grown` further down the
+    /// content than before. `before` was read on the UIScrollView before the
+    /// insert's layout, so its content size is the old one; if it wasn't (the
+    /// layout had already run), `grown` reads 0 and nothing is touched — a
+    /// missed correction, never a doubled one.
+    private func holdPlace(above before: ScrollClock.Metrics?) {
+        guard let before, let after = scrollClock.scrollMetrics() else {
+            renderProbe.log("older page in; no scroll view to measure")
+            return
+        }
+        let grown = after.contentHeight - before.contentHeight
+        guard grown > 1 else {
+            renderProbe.log("older page in; no growth measured (\(Int(grown))pt)")
+            return
+        }
+        let target = before.offset + grown
+        // Held: off by at most the fling's motion between the two readings.
+        // Not held: off by about `grown`.
+        let drift = after.offset - target
+        if abs(drift) <= max(24, grown * 0.25) {
+            renderProbe.log("older page in (+\(Int(grown))pt); place held")
+            return
+        }
+        scrollClock.setOffset(target)
+        renderProbe.log("older page in (+\(Int(grown))pt); corrected \(Int(-drift))pt")
+    }
+
+    /// The same for a page going in BELOW the reader (a gapped window's next
+    /// newer page): the rows above the old end didn't move, so the offset
+    /// should be what it was — unless the bottom anchor carried a reader who
+    /// sat at the window's bottom down to the new bottom, through the whole
+    /// page: the "forever scrolling" a gapped window used to do on its own.
+    private func holdPlace(below before: ScrollClock.Metrics?) {
+        guard let before, let after = scrollClock.scrollMetrics() else { return }
+        let grown = after.contentHeight - before.contentHeight
+        guard grown > 1 else { return }
+        let drift = after.offset - before.offset
+        if abs(drift) <= max(24, grown * 0.25) {
+            renderProbe.log("newer page in (+\(Int(grown))pt); place held")
+            return
+        }
+        scrollClock.setOffset(before.offset)
+        renderProbe.log("newer page in (+\(Int(grown))pt); corrected \(Int(-drift))pt")
     }
 
     /// Re-apply this open's chosen landing. No-op before a landing has been
@@ -1282,9 +1476,12 @@ struct MessageListView: View {
     ///    DIVIDER landing too, where the divider, not the bottom, is the
     ///    position to hold.
     /// 2. Any time this open landed at the BOTTOM and the reader is still
-    ///    there. Not time-bounded on purpose: a photo or an embed can finish
-    ///    sizing well after the 1.5s window, and `isNearBottom` (not a longer
-    ///    timer) is what proves the reader hasn't scrolled away into history.
+    ///    there — or is being carried there by the jump button (its pin):
+    ///    a row that sizes mid-trip moves the bottom the animation set out
+    ///    for, and "only while already at the bottom" let it stop short and
+    ///    stay there. Not time-bounded on purpose: a photo or an embed can
+    ///    finish sizing well after the 1.5s window, and `isNearBottom` (not a
+    ///    longer timer) is what proves the reader hasn't scrolled away.
     ///
     /// Both paths were written long ago but never ran: their input was a
     /// PreferenceKey that only ever delivered its default (see the measurements
@@ -1293,15 +1490,171 @@ struct MessageListView: View {
         let previous = renderProbe.contentHeight
         renderProbe.contentHeight = height
         renderProbe.log("content \(Int(previous))→\(Int(height))")
-        let holdingBottom = landing == .bottom && isNearBottom
+        let holdingBottom = landing == .bottom && (isNearBottom || scrollClock.pinActive())
         guard stickToBottomOnGrow || holdingBottom,
               store.pendingScrollAnchorId == nil else { return }
-        // An append, own send, keyboard re-pin or jump-button tap has an
+        // An append, own send, shrink re-pin or jump-button tap has an
         // ANIMATED scroll to the bottom in flight, and its own new row is what
         // grew the content. A non-animated re-pin now would cut that animation
-        // short and snap; it is already headed to the same place.
-        guard !scrollClock.isAnimatingScroll else { return }
+        // short and snap; it is already headed to the same place — but to
+        // where the bottom WAS, so check once it has finished.
+        guard !scrollClock.isAnimatingScroll else {
+            repinWhenAnimationEnds(proxy)
+            return
+        }
         applyLanding(proxy, reason: "content resized")
+    }
+
+    /// One re-pin after the animated scroll in flight ends, for content that
+    /// resized during it (see contentHeightChanged). Coalesced: however many
+    /// resizes land mid-animation, one check follows it.
+    private func repinWhenAnimationEnds(_ proxy: ScrollViewProxy) {
+        guard !scrollClock.repinScheduled else { return }
+        scrollClock.repinScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + scrollClock.animationRemaining + 0.02) {
+            scrollClock.repinScheduled = false
+            guard landing == .bottom || stickToBottomOnGrow,
+                  isNearBottom || scrollClock.pinActive() || stickToBottomOnGrow,
+                  store.pendingScrollAnchorId == nil,
+                  !scrollClock.isAnimatingScroll else { return }
+            applyLanding(proxy, reason: "content resized during a scroll")
+        }
+    }
+
+    /// The visible area shrank from the bottom while the reader was AT the
+    /// bottom: the keyboard, the composer growing a line, the reply bar,
+    /// attachment chips, the voice recorder, the pet banner. SwiftUI keeps
+    /// the offset, so the newest rows slid under the composer — and with
+    /// them out of sight the gate closed, so the next incoming message
+    /// landed out of sight too. Only the keyboard used to re-pin. Returns
+    /// whether it did (NearBottomGeometry keeps the gate open if so).
+    ///
+    /// "Was at the bottom" is the reading from just BEFORE the shrink, which
+    /// also keeps the old rule: replying to a message up in history (the
+    /// reply bar plus the keyboard) leaves the reader where they are.
+    @discardableResult
+    private func visibleAreaShrank(by delta: CGFloat, _ proxy: ScrollViewProxy) -> Bool {
+        guard landedChannelId == channel.id, store.pendingScrollAnchorId == nil else { return false }
+        // Engaging with the bottom, like a send: retire a divider landing.
+        landing = .bottom
+        if delta >= Self.keyboardSizedShrink {
+            // The keyboard: travel with it rather than jump ahead of it.
+            scrollClock.noteAnimatedScroll(duration: 0.25)
+            renderProbe.log("viewport −\(Int(delta)); re-pin (animated)")
+            withAnimation(.easeOut(duration: 0.25)) {
+                proxy.scrollTo(bottomAnchor, anchor: .bottom)
+            }
+        } else {
+            renderProbe.log("viewport −\(Int(delta)); re-pin")
+            proxy.scrollTo(bottomAnchor, anchor: .bottom)
+        }
+        // The gate was kept open across the shrink on the strength of this
+        // re-pin. Should it not have arrived (SwiftUI can drop a programmatic
+        // scroll), the readings since then all said "not at the bottom" —
+        // no change for the gate to react to — and it would stay open while
+        // the reader scrolls away, letting the next message yank them. So
+        // check once the re-pin has had its time, and close it if need be.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            guard isNearBottom, !scrollClock.isAnimatingScroll,
+                  let distance = scrollClock.distanceFromBottom(),
+                  distance > 3 * Self.nearBottomSlop else { return }
+            setNearBottom(false, source: "shrink check")
+        }
+        return true
+    }
+
+    /// iOS 17's shrink re-pin, from the viewport's measured height (no scroll
+    /// geometry there). The near-bottom reading may already have closed for
+    /// the shrink itself by the time this runs — the order of the two
+    /// geometry actions isn't defined — so "at the bottom" also counts if it
+    /// was true a moment ago.
+    private func viewportResized(from old: CGFloat, to new: CGFloat, _ proxy: ScrollViewProxy) {
+        if #available(iOS 18.0, *) { return }
+        guard old > 0, new < old - 0.5,
+              isNearBottom || scrollClock.wasNearBottom(within: 0.25) else { return }
+        visibleAreaShrank(by: old - new, proxy)
+    }
+
+    /// How many rows after `lastId` (the tail before an append) are someone
+    /// else's message — what an append adds to the jump button's count. 0
+    /// when `lastId` is gone: the rows were replaced, not appended to.
+    private func incomingCount(after lastId: String?) -> Int {
+        let rows = store.messages
+        guard let lastId, let i = rows.lastIndex(where: { $0.id == lastId }) else { return 0 }
+        let me = store.currentUserId
+        return rows[(i + 1)...].reduce(0) { n, m in
+            let author = m.authorId ?? m.author?.id
+            // Quiet notices don't announce themselves anywhere else either.
+            let quiet = DisappearingTimer.isNotice(m) || ZekkPet.isNotice(m)
+            return n + (author != nil && author != me && !quiet ? 1 : 0)
+        }
+    }
+
+    /// Land at the bottom of a window that just REPLACED the rows (see
+    /// AppStore.presentWindowToken), and hold it there while it settles,
+    /// as the jump button does. A jump anchor set in the same turn (a push
+    /// tap for a message in the new window) owns the position instead.
+    private func landAtPresent(_ proxy: ScrollViewProxy) {
+        guard store.pendingScrollAnchorId == nil else { return }
+        renderProbe.log("latest window in place of the rows; landing at the bottom")
+        landing = .bottom
+        newBelowCount = 0
+        landedChannelId = channel.id
+        pinEagerAnchor(at: max(0, store.messages.count - Self.eagerRowCount))
+        pinToBottom(proxy)
+        applyLanding(proxy, reason: "present")
+    }
+
+    /// Hold the list to the bottom for `jumpPinDuration` (see pinActive):
+    /// while it holds, scroll there again at 0.3s and 0.7s if it isn't — one
+    /// programmatic scroll is planned against a layout that is still partly
+    /// estimated, rows that size during it move the target, and SwiftUI
+    /// drops a programmatic scroll outright while a gesture owns the list
+    /// (Apple DTS, forum 838588). When it ends, paging gets its turn: a
+    /// near-top crossing that came while it held was refused (maybeLoadOlder)
+    /// and won't come again on its own.
+    private func pinToBottom(_ proxy: ScrollViewProxy) {
+        scrollClock.pin(for: Self.jumpPinDuration)
+        for delay in [0.3, 0.7] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard landing == .bottom, scrollClock.pinActive(), !isNearBottom,
+                      store.pendingScrollAnchorId == nil else { return }
+                renderProbe.log("scrollTo bottom (pin re-issue +\(delay)s)")
+                proxy.scrollTo(bottomAnchor, anchor: .bottom)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.jumpPinDuration + 0.05) {
+            maybeLoadOlder()
+        }
+    }
+
+    /// Page the next NEWER batch into a gapped window, now that the reader
+    /// has reached its bottom, holding their place while it goes in (see
+    /// holdPlace(below:)). Without the hold, `.defaultScrollAnchor(.bottom)`
+    /// can carry a reader sitting at the bottom along to the new bottom —
+    /// and from there into the next page, and the next.
+    private func pageNewerIn() {
+        guard store.openWindowIsGapped, !store.loadingNewer, !store.loadingMessages,
+              !scrollClock.pagingNewer, store.pendingScrollAnchorId == nil,
+              landedChannelId == channel.id, didInitialScroll else { return }
+        renderProbe.log("load newer (gapped window)")
+        scrollClock.pagingNewer = true
+        Task {
+            guard await store.loadNewerMessages() else {
+                scrollClock.pagingNewer = false
+                return
+            }
+            // The rows went in during this same main-actor turn (the store's
+            // load returns without another suspension), so the scroll view
+            // still has the layout from before them.
+            let before = scrollClock.scrollMetrics()
+            DispatchQueue.main.async {
+                // After the update that rendered them, whose ListKey change
+                // read `pagingNewer` to skip treating them as arrivals.
+                scrollClock.pagingNewer = false
+                holdPlace(below: before)
+            }
+        }
     }
 
     /// Where the lazy part of the list ends and the eager part begins: rows
@@ -1332,6 +1685,8 @@ struct MessageListView: View {
     private func nearTopChanged(_ reading: NearTopReading) {
         nearTop = reading.near
         nearTopRows = reading.rows
+        // In the class box: only paging reads it, and it must not re-render.
+        scrollClock.topWithinScreen = reading.withinScreen
         // Scrolled away from the top: a page that came back empty last time may
         // be tried again the next time the top comes into reach.
         if !reading.near { scrollClock.stalledAtId = nil }
@@ -1365,8 +1720,20 @@ struct MessageListView: View {
               store.hasMoreMessages,
               !store.loadingOlder, !store.loadingMessages,
               store.pendingScrollAnchorId == nil,
+              // Headed for the bottom (the jump button): a page going in now
+              // would only move the bottom the trip is aiming for.
+              !scrollClock.pinActive(),
               let oldest = store.messages.first?.id,
               oldest != scrollClock.stalledAtId else { return }
+        // A fling still decelerating with the top more than a screen away
+        // (iOS 18+, where the phase is known): have the page fetched, but hold
+        // the insert until the list settles, or the top comes within a
+        // screen — whichever is first re-runs this. A page going in under a
+        // moving list is the size change most likely to hitch it.
+        if scrollClock.isDecelerating, !scrollClock.topWithinScreen {
+            store.prefetchOlderMessages()
+            return
+        }
         // Remembered so the anchor restore can tell this prepend from a jump.
         scrollClock.prependFromId = oldest
         renderProbe.log("load older (before …\(oldest.suffix(4)))")
@@ -1380,9 +1747,18 @@ struct MessageListView: View {
         isNearBottom = near
         renderProbe.nearSource = source
         renderProbe.log("near-bottom \(near) (\(source))")
-        // Back at the bottom after reading far up (e.g. after a jump made a
-        // long stretch eager): a good moment to trim.
-        if near { boundEagerPart() }
+        if near {
+            // Caught up: whatever arrived below while scrolled up is in view.
+            newBelowCount = 0
+            // Back at the bottom after reading far up (e.g. after a jump made a
+            // long stretch eager): a good moment to trim.
+            boundEagerPart()
+            // The bottom of a window around an older message: page on.
+            pageNewerIn()
+        } else {
+            // For iOS 17's shrink re-pin (see viewportResized).
+            scrollClock.nearBottomLostAt = Date()
+        }
     }
 
     /// Keep the eager part bounded. Live appends over a long session, or a
@@ -1453,7 +1829,8 @@ struct MessageListView: View {
         ch …\(channel.id.suffix(4)) \(channel.isDM ? "dm" : "guild") e2ee:\(channel.isE2EE) locked:\(isLocked)
         msgs:\(rows.count) eager:\(rows.count - split) lazy:\(split) more:\(store.hasMoreMessages) loading:\(store.loadingMessages) older:\(store.loadingOlder) pending:\(store.pendingScrollAnchorId != nil)
         landed:\(landedChannelId == channel.id) landing:\(landingText) initScroll:\(didInitialScroll) settle:\(stickToBottomOnGrow)
-        near:\(isNearBottom) by:\(p.nearSource) measured:\(measured) top:\(nearTop)
+        near:\(isNearBottom) by:\(p.nearSource) measured:\(measured) top:\(nearTop) pin:\(scrollClock.pinActive()) decel:\(scrollClock.isDecelerating)
+        gap:\(store.openWindowIsGapped) held:\(store.openWindowNewerCount) newer:\(store.loadingNewer) below:\(newBelowCount)
         rows live:\(p.liveRows) appeared:\(p.appearedRows) visible:\(visible.count) [\(visibleRange)]
         content:\(Int(p.contentHeight)) vp:\(Int(p.viewportHeight))
         geo off:\(Int(p.geoOffset)) content:\(Int(p.geoContent)) h:\(Int(p.geoContainer)) inset:\(Int(p.geoInsetTop))/\(Int(p.geoInsetBottom))
@@ -1464,15 +1841,46 @@ struct MessageListView: View {
 
     /// What a tap does. Extracted so the high-priority gesture and the
     /// accessibility action invoke exactly the same thing.
+    ///
+    /// It used to be ONE animated scrollTo, planned against a layout that is
+    /// partly estimated, never checked, and accepted mid-fling — when SwiftUI
+    /// drops a programmatic scroll outright. Hence the four ways it stopped
+    /// short or bounced back: an older page landing after the tap and its
+    /// restore dragging the reader back up; a window around an older message
+    /// whose "bottom" isn't the conversation's; rows sizing during the
+    /// animation moving the target; and a bottom 8pt short of the slop.
     private func jumpToLatest(_ proxy: ScrollViewProxy) {
         // Tapping is engagement with the bottom of the conversation, the
         // same as sending: retire a "New messages" divider landing so the
         // open settle window can't drag the user back up to it.
         landing = .bottom
-        scrollClock.noteAnimatedScroll()
+        newBelowCount = 0
+        // A window around an older message: its bottom isn't the
+        // conversation's. Bring the latest page in instead (its arrival
+        // bumps presentWindowToken, and landAtPresent lands on it).
+        if store.openWindowIsGapped {
+            // (Already on its way: a second tap adds nothing.)
+            guard !store.loadingMessages else { return }
+            renderProbe.log("jump button: loading the present")
+            Task { await store.loadLatestWindow() }
+            return
+        }
+        // Hold the list to the bottom while it gets there: older pages that
+        // land meanwhile are dropped (holdPlaceForPrepend), content that sizes
+        // meanwhile re-pins (contentHeightChanged), and the scroll is
+        // re-issued if it falls short. A drag ends the hold.
+        pinToBottom(proxy)
+        // Stop a fling first: SwiftUI ignores a programmatic scroll while the
+        // list is decelerating under UIKit's own momentum.
+        scrollClock.stopDeceleration()
         renderProbe.log("scrollTo bottom (jump button, animated)")
-        withAnimation(.easeOut(duration: 0.2)) {
-            proxy.scrollTo(bottomAnchor, anchor: .bottom)
+        // On the next turn, once the stop has taken.
+        DispatchQueue.main.async {
+            guard landing == .bottom else { return }
+            scrollClock.noteAnimatedScroll()
+            withAnimation(.easeOut(duration: 0.2)) {
+                proxy.scrollTo(bottomAnchor, anchor: .bottom)
+            }
         }
         // `isNearBottom` is NOT set here. Measured geometry owns it and updates
         // as the list settles; writing it from two places is how the gate and
@@ -1482,8 +1890,10 @@ struct MessageListView: View {
     /// "You are scrolled up" → tap to come back to the newest message.
     ///
     /// Deliberately distinct from web's bottom-CENTRE "New messages" pill,
-    /// which reports that new messages ARRIVED. This one reports only where
-    /// you are, so it lives at the trailing edge and the two never collide.
+    /// which reports that new messages ARRIVED. This one reports where you
+    /// are, so it lives at the trailing edge and the two never collide — and
+    /// it carries the count of what arrived below meanwhile as a badge, the
+    /// iOS take on that pill (web and Android mirror it).
     ///
     /// Geometry (iOS is the design source of truth here — web and Android
     /// mirror these numbers): a 36pt disc, `Theme.bg2` fill with the same 1pt
@@ -1492,7 +1902,14 @@ struct MessageListView: View {
     /// the disc — not the padding — is what sits on the trailing inset and
     /// 2pt above the composer's top hairline. That is what keeps the
     /// touchable area off the send button, which the disc is centred over.
+    /// In a gapped window the disc widens into a "Jump to present" capsule
+    /// with the same height, fill, border, shadow and trailing edge.
     private func jumpToLatestButton(_ proxy: ScrollViewProxy) -> some View {
+        let gapped = store.openWindowIsGapped
+        // Arrivals below: appended while scrolled up, plus (gapped) the live
+        // messages held back past the window's gap.
+        let count = newBelowCount + (gapped ? store.openWindowNewerCount : 0)
+        let label = gapped ? "Jump to present" : "Jump to newest messages"
         // NOT a `Button`. A Button's tap is an ordinary gesture, so while the
         // list is still decelerating UIKit spends the first tap stopping the
         // scroll and the press is swallowed — you have to wait for the list to
@@ -1501,29 +1918,67 @@ struct MessageListView: View {
         //
         // Accessibility is restored explicitly below (a plain view carries
         // none of Button's semantics for free).
-        Group {
-            Image(systemName: "chevron.down")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(Theme.ink2)
-                .frame(width: 36, height: 36)
-                .background(Theme.bg2)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(Theme.line, lineWidth: 1))
-                // Lifts the disc off whatever message row is behind it; the
-                // fill is opaque for the same reason (bg2, not bg2/0.6 as in
-                // the composer box, which has the bar behind it).
-                .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-                // 44pt minimum tap target, same idiom as the header back
-                // button.
-                .frame(width: 44, height: 44, alignment: .bottomTrailing)
-                .contentShape(Rectangle())
+        return Group {
+            Group {
+                if gapped {
+                    HStack(spacing: 6) {
+                        Text("Jump to present")
+                            .font(.zkSans(13, weight: .semibold))
+                        // The latest page is on its way (a tap, or a send):
+                        // say so, on a slow network it can take a moment.
+                        if store.loadingMessages {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(Theme.ink2)
+                        } else {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                    }
+                    .foregroundColor(Theme.ink2)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .background(Theme.bg2)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
+                } else {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Theme.ink2)
+                        .frame(width: 36, height: 36)
+                        .background(Theme.bg2)
+                        .clipShape(Circle())
+                        .overlay(Circle().strokeBorder(Theme.line, lineWidth: 1))
+                }
+            }
+            // The count, riding the disc's top-trailing edge in the same
+            // themed pill the channel and DM rows count mentions with.
+            .overlay(alignment: .topTrailing) {
+                if count > 0 {
+                    Text(count > 99 ? "99+" : "\(count)")
+                        .font(.zkSans(10, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .frame(minWidth: 18, minHeight: 18)
+                        .zkCountPill()
+                        .offset(x: 5, y: -5)
+                }
+            }
+            // Lifts the disc off whatever message row is behind it; the
+            // fill is opaque for the same reason (bg2, not bg2/0.6 as in
+            // the composer box, which has the bar behind it).
+            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+            // 44pt minimum tap target, same idiom as the header back
+            // button.
+            .frame(minWidth: 44, minHeight: 44, alignment: .bottomTrailing)
+            .contentShape(Rectangle())
         }
         // Beats the scroll view's own gesture, so a tap lands while the list is
         // still decelerating instead of being spent stopping it.
         .highPriorityGesture(TapGesture().onEnded { jumpToLatest(proxy) })
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("Jump to newest messages")
+        .accessibilityLabel(label)
+        .accessibilityValue(count > 0 ? "\(count) new" : "")
         .accessibilityAction { jumpToLatest(proxy) }
         // CONCENTRIC WITH THE SEND BUTTON, matching Android and web. The send
         // button's centre sits 39.5pt in from the trailing edge: 16 (the
@@ -1557,7 +2012,8 @@ struct MessageListView: View {
     /// (see the list body), never from the live `store.messages`.
     @ViewBuilder
     private func messageElement(_ message: Message, flags: RowFlags,
-                                anchors: (latest: Message?, lastRead: Message?)) -> some View {
+                                anchors: (latest: Message?, lastRead: Message?),
+                                channel ch: Channel) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             if flags.dateDivider {
                 DateDividerView(label: dateDividerLabel(message.createdAt))
@@ -1568,7 +2024,8 @@ struct MessageListView: View {
             // .equatable() lets SwiftUI skip a row whose MessageRowData is
             // unchanged — so per-row edits and presence/typing churn no longer
             // re-render every row (O5).
-            MessageRow(store: store, data: rowData(for: message, showHeader: flags.header, anchors: anchors))
+            MessageRow(store: store, data: rowData(for: message, showHeader: flags.header,
+                                                   anchors: anchors, channel: ch))
                 .equatable()
                 .id(message.id)
                 .padding(.top, flags.header ? 10 : 0)
@@ -1584,9 +2041,10 @@ struct MessageListView: View {
     /// 1:1 DM read receipts (web parity): "Read" anchors on the newest own
     /// message the recipient has viewed; "Sent"/"Delivered" anchors on the
     /// newest own message when it's still unread. Group DMs and guild
-    /// channels render no receipts. Computed ONCE per render pass.
-    private func dmReceiptAnchors(in rows: [Message]) -> (latest: Message?, lastRead: Message?) {
-        guard channel.type == "dm", let selfId = store.currentUserId else { return (nil, nil) }
+    /// channels render no receipts. Computed at most ONCE per render pass
+    /// (memoized across passes by RowMemo).
+    private func dmReceiptAnchors(in rows: [Message], channel ch: Channel) -> (latest: Message?, lastRead: Message?) {
+        guard ch.type == "dm", let selfId = store.currentUserId else { return (nil, nil) }
         var latest: Message? = nil
         var lastRead: Message? = nil
         for m in rows
@@ -1623,7 +2081,8 @@ struct MessageListView: View {
     /// part of the list, and per built row in the lazy part above it.
     private func rowData(for message: Message,
                          showHeader: Bool,
-                         anchors: (latest: Message?, lastRead: Message?)) -> MessageRowData {
+                         anchors: (latest: Message?, lastRead: Message?),
+                         channel: Channel) -> MessageRowData {
         let replied = message.replyToId != nil ? store.repliedMessage(for: message) : nil
         // Parental control: bake the swear-word mask into the display snapshot
         // (body + reply preview) so it's captured in MessageRowData — the row's
@@ -1654,7 +2113,7 @@ struct MessageListView: View {
             localEmbeds: store.localEmbeds(for: message.id) ?? [],
             isSaved: store.isSaved(message.id),
             noticeText: DisappearingTimer.isNotice(message) ? disappearingNoticeText(message)
-                : (ZekkPet.isNotice(message) ? petNoticeText(message) : nil),
+                : (ZekkPet.isNotice(message) ? petNoticeText(message, channel: channel) : nil),
             // The pet's colour when the notice was posted (its metadata), or
             // the DM's colour on a notice from before pets had colours —
             // never the live pet's (a later pet may have another colour) nor
@@ -1665,7 +2124,10 @@ struct MessageListView: View {
             emojiCatalogVersion: store.emojiCatalogVersion,
             mentionContextVersion: store.mentionContextVersion,
             e2eeUnlockVersion: store.e2eeUnlockVersion,
-            themeId: store.themeId
+            themeId: store.themeId,
+            // Only the row being flashed and the one it replaces differ, so a
+            // flash re-renders those two rows and no others.
+            isHighlighted: message.id == store.highlightedMessageId
         )
     }
 
@@ -1705,7 +2167,7 @@ struct MessageListView: View {
     /// third-person content is shown as-is. Either person can rename the pet,
     /// so its name (and that content, which carries it) goes through the
     /// swear-word mask like a message body when the viewer's guardian has it on.
-    private func petNoticeText(_ m: Message) -> String {
+    private func petNoticeText(_ m: Message, channel: Channel) -> String {
         let maskProfane = store.family?.restrictions?.filterProfanity == true
         let fallback = maskProfane ? ProfanityFilter.mask(m.text) : m.text
         guard let meta = m.metadata, meta.kind == "pet", let event = meta.event else { return fallback }
@@ -2020,16 +2482,7 @@ struct MessageListView: View {
                 .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.line, lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            if let typingText {
-                HStack {
-                    Text(typingText)
-                        .font(.zkSans(11))
-                        .italic()
-                        .foregroundColor(Theme.ink3)
-                    Spacer()
-                }
-                .padding(.horizontal, 4)
-            }
+            // ("is typing…" is no longer a line in here: see typingPill.)
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -2195,6 +2648,7 @@ struct MessageListView: View {
         // rest since the composer sits at the bottom over little nebula.
         .background(Theme.bg1)
         .overlay(Rectangle().fill(Theme.lineSoft).frame(height: 1), alignment: .top)
+        .overlay(alignment: .topLeading) { typingPill }
         .sheet(isPresented: $showEmojiPicker) {
             EmojiPickerSheet { emoji in
                 showEmojiPicker = false
@@ -2279,6 +2733,37 @@ struct MessageListView: View {
 
     private var composerPlaceholder: String {
         channel.isDM ? "Message \(channel.dmTitle)" : "Message #\(channel.name ?? "")"
+    }
+
+    /// "Alex is typing…", as a small tab sitting ON the composer's top
+    /// hairline instead of a line inside the composer.
+    ///
+    /// Inside, every typing burst grew the composer by a line and shrank it
+    /// back a few seconds later — resizing the list from the bottom each time,
+    /// which slid the newest message under the composer (and, scrolled to the
+    /// bottom, closed the near-bottom gate, so the next message landed out of
+    /// sight). As an overlay it changes no layout at all. It straddles the
+    /// hairline — 55% above it, 45% below — which fits it into the 11pt the
+    /// list leaves under its newest row and the composer's 8pt top padding,
+    /// so at the bottom of a conversation it covers no message text and no
+    /// control. Hit-testing is off: it is a label over whatever is beneath.
+    @ViewBuilder
+    private var typingPill: some View {
+        if let typingText {
+            Text(typingText)
+                .font(.zkSans(11))
+                .italic()
+                .foregroundColor(Theme.ink3)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 1.5)
+                .background(Theme.bg1)
+                .clipShape(Capsule())
+                .overlay(Capsule().strokeBorder(Theme.lineSoft, lineWidth: 1))
+                .padding(.leading, 16)
+                .allowsHitTesting(false)
+                .alignmentGuide(.top) { d in d.height * 0.55 }
+        }
     }
 
     private var typingNames: [String] {
@@ -2948,6 +3433,9 @@ struct MessageRowData: Equatable {
     /// rows on screen during a switch (the chat under the Settings sheet)
     /// kept the old accent until their data next changed.
     var themeId: String
+    /// The row a reply jump just landed on (store.highlightedMessageId): it
+    /// carries a wash that fades out. True for one row at a time.
+    var isHighlighted: Bool = false
 }
 
 /// follow-ups render just the content indented to align under the name.
@@ -3304,6 +3792,26 @@ struct MessageRow: View, Equatable {
             }
         }
         .padding(.bottom, 1)
+        // Tap the quote to see the message it answers, in place (store.
+        // jumpToMessage: centred and washed when loaded; fetched around it
+        // when not; "isn't available" when it's gone). Android had this for
+        // loaded originals only; web's quote isn't clickable yet.
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let rid = message.replyToId { store.jumpToMessage(rid) }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("Jump to original message")
+        .accessibilityValue(replyPreviewAccessibilityValue)
+    }
+
+    /// What the quote says, for VoiceOver: the label is the action, this is
+    /// the content it would otherwise read.
+    private var replyPreviewAccessibilityValue: String {
+        guard let replied = data.repliedMessage else { return "Replying to a message" }
+        let text = replyPreviewText(replied, display: data.repliedDisplay ?? .text(replied.text))
+        return "\(replied.author?.name ?? "Unknown"): \(text)"
     }
 
     private func replyPreviewText(_ m: Message, display: AppStore.MessageDisplay) -> String {
@@ -3449,6 +3957,18 @@ struct MessageRow: View, Equatable {
             message.pinned == true
                 ? Color(hex: 0xF59E0B).opacity(0.04)
                 : Color.clear
+        )
+        // A reply jump's target: Theme.jumpFlash (the web's .message-flash —
+        // the same wash its jump-to-message route flashes) in quickly, then
+        // fading out when the store clears the highlight. A little wider than
+        // the row so the wash reads as a band, not a box around the text.
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Theme.jumpFlash)
+                .padding(.horizontal, -6)
+                .opacity(data.isHighlighted ? 1 : 0)
+                .animation(data.isHighlighted ? .easeIn(duration: 0.12) : .easeOut(duration: 0.7),
+                           value: data.isHighlighted)
         )
     }
 
@@ -4674,15 +5194,34 @@ private final class ImagePasteTextView: UITextView {
 }
 
 /// Composer text input backed by `ImagePasteTextView`. Mirrors the prior
-/// SwiftUI `TextField`: vertical auto-grow (1...maxLines, then it scrolls),
-/// a placeholder, a focus binding bridged to `@FocusState`-style state, and
-/// Theme styling. Exists so image paste can be intercepted (see above).
+/// SwiftUI `TextField`: vertical auto-grow (up to `maxHeight`, then it
+/// scrolls), a placeholder, a focus binding bridged to `@FocusState`-style
+/// state, and Theme styling. Exists so image paste can be intercepted (see
+/// above).
 private struct ComposerTextView: UIViewRepresentable {
     @Binding var text: String
     let placeholder: String
     @Binding var isFocused: Bool
-    var maxLines: Int = 5
     let onPasteImages: ([UIImage]) -> Void
+
+    /// How tall the field may grow before its text scrolls: 30% of the height
+    /// available to it — from under the status bar down to the field's own
+    /// bottom edge, which sits on the keyboard while typing — but never under
+    /// 5 lines (the old fixed cap, so no screen gets a shorter field than
+    /// before) nor over 8. A fixed 5 lines left a long message on a Pro Max
+    /// scrolling inside a sliver of the screen; there it now reaches ~7 lines
+    /// over the keyboard and 8 without it, while an SE with the keyboard up
+    /// keeps its 5 and the conversation keeps its share of the screen. The
+    /// field's bottom edge doesn't move as it grows (the composer grows
+    /// upward), so the cap can't feed back into itself.
+    static func maxHeight(line: CGFloat, inset: CGFloat, in view: UIView) -> CGFloat {
+        let lo = ceil(line * 5 + inset)
+        let hi = ceil(line * 8 + inset)
+        guard let window = view.window else { return lo }
+        let bottom = view.convert(view.bounds, to: window).maxY
+        let available = bottom - window.safeAreaInsets.top
+        return min(hi, max(lo, (available * 0.3).rounded(.down)))
+    }
 
     func makeUIView(context: Context) -> ImagePasteTextView {
         let tv = ImagePasteTextView()
@@ -4715,7 +5254,12 @@ private struct ComposerTextView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ImagePasteTextView, context: Context) {
-        if uiView.text != text { uiView.text = text }
+        if uiView.text != text {
+            uiView.text = text
+            // Text set from outside (an emoji picked, a draft restored, a
+            // mention completed): keep the caret — at the end — in view.
+            context.coordinator.revealCaret(in: uiView)
+        }
         uiView.onPasteImages = onPasteImages
         context.coordinator.placeholderLabel?.text = placeholder
         context.coordinator.placeholderLabel?.isHidden = !uiView.text.isEmpty
@@ -4735,12 +5279,13 @@ private struct ComposerTextView: UIViewRepresentable {
         let line = uiView.font?.lineHeight ?? 18
         let inset = uiView.textContainerInset.top + uiView.textContainerInset.bottom
         let minH = ceil(line + inset)
-        let maxH = ceil(line * CGFloat(maxLines) + inset)
+        let maxH = Self.maxHeight(line: line, inset: inset, in: uiView)
         let width = proposal.width ?? uiView.bounds.width
         // Width not resolved yet (degenerate first pass): reserve a single
         // line so the bar never collapses to zero height before re-measure.
         guard width > 0 else { return CGSize(width: width, height: minH) }
         let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        context.coordinator.noteOverflow(fitting.height > maxH + 0.5, in: uiView)
         return CGSize(width: width, height: min(max(fitting.height, minH), maxH))
     }
 
@@ -4749,15 +5294,38 @@ private struct ComposerTextView: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         private let parent: ComposerTextView
         weak var placeholderLabel: UILabel?
+        /// Whether the text was taller than the field at the last measure.
+        private var overflowing = false
 
         init(_ parent: ComposerTextView) { self.parent = parent }
 
         func textViewDidChange(_ textView: UITextView) {
             // Mutating the bound text re-evaluates the owning SwiftUI view,
             // which re-runs sizeThatFits below — that's what drives the
-            // 1...maxLines auto-grow as the user types.
+            // auto-grow as the user types.
             parent.text = textView.text
             placeholderLabel?.isHidden = !textView.text.isEmpty
+            revealCaret(in: textView)
+        }
+
+        /// Scroll the caret into view once SwiftUI has applied the height the
+        /// new text asks for. UITextView scrolls to the caret against the
+        /// frame it has at the keystroke — the old height, while growing — and
+        /// a capped field then sat with the line being typed under its bottom
+        /// edge, and jumped as later keystrokes scrolled it back.
+        func revealCaret(in textView: UITextView) {
+            DispatchQueue.main.async {
+                textView.scrollRangeToVisible(textView.selectedRange)
+            }
+        }
+
+        /// The text just outgrew the field (it scrolls from here on): flash
+        /// the scroll indicator once, so a long draft reads as scrollable
+        /// rather than cut off. Only on the crossing, not every keystroke.
+        func noteOverflow(_ now: Bool, in textView: UITextView) {
+            defer { overflowing = now }
+            guard now, !overflowing else { return }
+            DispatchQueue.main.async { textView.flashScrollIndicators() }
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
@@ -8653,7 +9221,7 @@ final class RenderProbe {
 /// box, like RenderProbe).
 final class ScrollClock {
     /// Until when an ANIMATED scroll to the bottom (own send, followed append,
-    /// keyboard, jump button) is still running.
+    /// shrink re-pin, jump button) is still running.
     private var animatedScrollUntil = Date.distantPast
     /// The oldest loaded message id when this view asked for an older page.
     /// The store sets that same id as `pendingScrollAnchorId` once the page has
@@ -8662,12 +9230,152 @@ final class ScrollClock {
     /// An older-page request from this oldest id brought nothing new; don't ask
     /// again until the reader scrolls away from the top and back.
     var stalledAtId: String?
+    /// Until when the jump button (or a window replaced by the present) holds
+    /// the list to the bottom. See pinActive().
+    private var pinUntil = Date.distantPast
+    /// A re-pin is already queued for the end of the running animation.
+    var repinScheduled = false
+    /// A gapped window's newer page is being fetched or put in (see
+    /// MessageListView.pageNewerIn): its rows aren't arrivals.
+    var pagingNewer = false
+    /// The top of the loaded history is within one screen of the viewport.
+    var topWithinScreen = false
+    /// A fling is decelerating (iOS 18+, from onScrollPhaseChange; always
+    /// false on iOS 17).
+    var isDecelerating = false
+    /// The viewport's last measured height (iOS 17's shrink re-pin).
+    var viewportHeight: CGFloat = 0
+    /// When the near-bottom gate last closed (iOS 17's shrink re-pin).
+    var nearBottomLostAt = Date.distantPast
+    /// The view backing the chat's UIScrollView lookup (ScrollViewNudger).
+    fileprivate weak var finder: ScrollViewNudger.FinderView?
 
     var isAnimatingScroll: Bool { Date() < animatedScrollUntil }
+    /// What is left of the running animated scroll (0 when none).
+    var animationRemaining: TimeInterval { max(0, animatedScrollUntil.timeIntervalSinceNow) }
 
     /// The scrolls use `.easeOut(duration: 0.2)`; a little slack covers layout.
     func noteAnimatedScroll(duration: TimeInterval = 0.2) {
         animatedScrollUntil = Date().addingTimeInterval(duration + 0.15)
+    }
+
+    /// A fresh open (or a rebuilt scroll view): nothing carries over.
+    func resetForOpen() {
+        pinUntil = .distantPast
+        repinScheduled = false
+        pagingNewer = false
+        isDecelerating = false
+        nearBottomLostAt = .distantPast
+    }
+
+    func pin(for duration: TimeInterval) {
+        pinUntil = Date().addingTimeInterval(duration)
+    }
+
+    func cancelPin() {
+        pinUntil = .distantPast
+    }
+
+    /// Whether a pin still holds the list to the bottom. The reader taking
+    /// hold of the list ends it for good — re-issued scrolls must never fight
+    /// a finger (the scroll-phase tracker ends it too, on iOS 18+).
+    @MainActor
+    func pinActive() -> Bool {
+        guard Date() < pinUntil else { return false }
+        if let sv = finder?.scrollView, sv.isTracking || sv.isDragging {
+            pinUntil = .distantPast
+            return false
+        }
+        return true
+    }
+
+    /// Whether the near-bottom gate was open within the last `seconds`.
+    func wasNearBottom(within seconds: TimeInterval) -> Bool {
+        Date().timeIntervalSince(nearBottomLostAt) < seconds
+    }
+
+    /// The backing UIScrollView's offset and content height right now.
+    struct Metrics {
+        let offset: CGFloat
+        let contentHeight: CGFloat
+    }
+
+    @MainActor
+    func scrollMetrics() -> Metrics? {
+        guard let sv = finder?.scrollView else { return nil }
+        return Metrics(offset: sv.contentOffset.y, contentHeight: sv.contentSize.height)
+    }
+
+    /// How far the backing UIScrollView sits above its bottom right now (the
+    /// bounds-based measure NearBottomGeometry also takes); nil without one.
+    @MainActor
+    func distanceFromBottom() -> CGFloat? {
+        guard let sv = finder?.scrollView else { return nil }
+        return sv.contentSize.height + sv.adjustedContentInset.bottom
+            - (sv.contentOffset.y + sv.bounds.height)
+    }
+
+    /// Move the backing UIScrollView to `y` (clamped to its range) by writing
+    /// contentOffset directly. Unlike a SwiftUI scrollTo, a fling in progress
+    /// carries on from the new offset instead of stopping dead.
+    @MainActor
+    func setOffset(_ y: CGFloat) {
+        guard let sv = finder?.scrollView else { return }
+        let top = -sv.adjustedContentInset.top
+        let bottom = max(top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: min(max(y, top), bottom))
+    }
+
+    /// Stop a fling where it is (UIKit's documented way: set the offset to the
+    /// current one, unanimated). SwiftUI ignores a programmatic scroll while
+    /// the list decelerates under UIKit's own momentum.
+    @MainActor
+    func stopDeceleration() {
+        guard let sv = finder?.scrollView, sv.isDecelerating else { return }
+        sv.setContentOffset(sv.contentOffset, animated: false)
+    }
+}
+
+/// The message list's per-pass row bookkeeping — the indexed rows, every
+/// row's header/divider flags and the read-receipt anchors — kept across
+/// renders (a class box, like ScrollClock, so updating it never re-renders).
+///
+/// The list observes the whole store, so ANY published change re-renders it:
+/// a typing burst, a presence flush, a pet tick. Each pass rebuilt all three
+/// over every loaded row — the flags alone are a pass of date parsing and
+/// author comparisons — which at 120Hz (8.3ms a frame) is a visible share
+/// of the budget once a few hundred rows are loaded. They depend only on the
+/// rows and the few store values in `Key`, so they are rebuilt only when one
+/// of those changes. `minute` re-derives a header that is time-based (an own
+/// reacted message re-shows its avatar once it is 5 minutes old).
+private final class RowMemo {
+    struct Key: Equatable {
+        let version: Int
+        let count: Int
+        let lastId: String?
+        let unreadBoundary: String?
+        let selfId: String?
+        let receipts: Bool
+        let minute: Int
+    }
+
+    struct Pass {
+        let indexed: [(offset: Int, element: Message)]
+        let flags: [RowFlags]
+        let anchors: (latest: Message?, lastRead: Message?)
+    }
+
+    private var key: Key?
+    private var pass = Pass(indexed: [], flags: [], anchors: (nil, nil))
+
+    func resolve(_ key: Key, rows: [Message],
+                 flags: () -> [RowFlags],
+                 anchors: () -> (latest: Message?, lastRead: Message?)) -> Pass {
+        if key != self.key {
+            self.key = key
+            pass = Pass(indexed: Array(rows.enumerated()), flags: flags(), anchors: anchors())
+        }
+        return pass
     }
 }
 
@@ -8680,9 +9388,11 @@ private struct RowFlags {
 }
 
 /// The near-top measurement, with the row count it was taken against (see
-/// MessageListView.nearTopRows).
+/// MessageListView.nearTopRows), and whether the top is within one screen
+/// (a page held back during a fling goes in then — see maybeLoadOlder).
 private struct NearTopReading: Equatable, Sendable {
     let near: Bool
+    let withinScreen: Bool
     let rows: Int
 }
 
@@ -8839,26 +9549,45 @@ private struct ChatDiagnosticsHUD: View {
 /// content may be exactly what never rendered), so it searches outward: up the
 /// superview chain, and at each level for a UIScrollView covering this view's
 /// centre.
+///
+/// It also hands that UIScrollView to the scroll code (ScrollClock.finder) for
+/// the few things SwiftUI's ScrollView can't do: stop a fling before the jump
+/// button scrolls, read the offset and content size around a page going in,
+/// and correct the offset without stopping a fling.
 private struct ScrollViewNudger: UIViewRepresentable {
     let probe: RenderProbe
+    let clock: ScrollClock
 
     func makeUIView(context: Context) -> FinderView {
         let v = FinderView()
         v.isUserInteractionEnabled = false
         v.backgroundColor = .clear
         v.probe = probe
+        clock.finder = v
         return v
     }
 
-    func updateUIView(_ v: FinderView, context: Context) { v.probe = probe }
+    func updateUIView(_ v: FinderView, context: Context) {
+        v.probe = probe
+        clock.finder = v
+    }
 
     final class FinderView: UIView {
         weak var probe: RenderProbe? {
             didSet { probe?.dragUIKit = { [weak self] in self?.drag() ?? "gone" } }
         }
+        /// The UIScrollView found last, while it is still in a window. The
+        /// search walks the view tree, and the scroll code asks on every page.
+        private weak var found: UIScrollView?
+
+        var scrollView: UIScrollView? {
+            if let sv = found, sv.window != nil { return sv }
+            found = findScrollView()
+            return found
+        }
 
         func drag() -> String {
-            guard let sv = findScrollView() else { return "no scrollview" }
+            guard let sv = scrollView else { return "no scrollview" }
             let start = sv.contentOffset
             let top = -sv.adjustedContentInset.top
             sv.setContentOffset(CGPoint(x: start.x, y: max(top, start.y - 120)), animated: true)
@@ -8919,14 +9648,24 @@ private struct DiagnosticsGeometry: ViewModifier {
 /// Split out as a ViewModifier purely so the availability check can wrap a
 /// single modifier: `onScrollGeometryChange` is iOS 18+, and on iOS 17 this is
 /// a no-op, leaving MessageListView's content-container reading to drive the
-/// gate.
+/// gate (and its viewport-height reading the shrink re-pin).
+///
+/// One reading carries both the gate and the visible height, so a shrink of
+/// the visible area arrives WITH the reading from just before it — whether
+/// the reader was at the bottom when the composer grew is then a fact, not a
+/// guess about which of two callbacks ran first. The height is quantized to
+/// half a point and the gate is a Bool, so the action runs on a crossing or a
+/// resize, not on every scrolled frame.
 private struct NearBottomGeometry: ViewModifier {
     let slop: CGFloat
     let onChange: (Bool) -> Void
+    /// The visible area shrank by the given points while at the bottom.
+    /// Returns whether the list re-pinned to the bottom.
+    let onShrinkAtBottom: (CGFloat) -> Bool
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
-            content.onScrollGeometryChange(for: Bool.self) { geo in
+            content.onScrollGeometryChange(for: BottomReading.self) { geo in
                 // Distance from the bottom of the scrollable range, computed TWO
                 // ways, taking whichever says we are closer.
                 //
@@ -8946,9 +9685,49 @@ private struct NearBottomGeometry: ViewModifier {
                 let byInsets = (geo.contentSize.height + geo.contentInsets.bottom)
                     - (geo.contentOffset.y + geo.containerSize.height)
                 let byVisible = geo.contentSize.height - geo.visibleRect.maxY
-                return min(byInsets, byVisible) <= slop
-            } action: { _, near in
-                onChange(near)
+                return BottomReading(atBottom: min(byInsets, byVisible) <= slop,
+                                     visibleHeight: (geo.visibleRect.height * 2).rounded() / 2)
+            } action: { old, new in
+                // At the bottom, and the composer (or keyboard, reply bar,
+                // chips…) took some of the screen: re-pin. The reading for the
+                // shrunk area says "not at the bottom" only because of the
+                // shrink itself — the re-pin puts the reader back — so the
+                // gate stays open rather than flash the jump button for a
+                // frame.
+                if old.atBottom, old.visibleHeight > 0,
+                   new.visibleHeight < old.visibleHeight - 0.5,
+                   onShrinkAtBottom(old.visibleHeight - new.visibleHeight) {
+                    return
+                }
+                if new.atBottom != old.atBottom { onChange(new.atBottom) }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// NearBottomGeometry's reading: at the bottom, and the visible height.
+private struct BottomReading: Equatable {
+    let atBottom: Bool
+    let visibleHeight: CGFloat
+}
+
+/// Tracks the scroll phase (iOS 18+; a no-op on iOS 17) into the ScrollClock:
+/// a decelerating fling holds older pages back until it settles (see
+/// MessageListView.maybeLoadOlder), and the reader dragging the list ends a
+/// jump-button pin at once.
+private struct ScrollPhaseTracker: ViewModifier {
+    let clock: ScrollClock
+    /// The list came to rest (or stopped decelerating): a held page may go in.
+    let onSettled: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollPhaseChange { old, new in
+                clock.isDecelerating = new == .decelerating
+                if new == .interacting { clock.cancelPin() }
+                if old == .decelerating, new != .decelerating { onSettled() }
             }
         } else {
             content
