@@ -49,9 +49,6 @@ cd zekktris
 
 (A git checkout is what `./scripts/update.sh` updates later.)
 
-The public repository opens soon. Until then, this clone (and `update.sh`'s
-fetch) only works for people who've been given access.
-
 ---
 
 ## 2. First run (one command)
@@ -350,7 +347,7 @@ docker compose down               # stop everything (data persists)
 - **Webhook tokens** are masked in Caddy's logs (`/api/webhooks/<id>/REDACTED`).
 - **LiveKit Cloud credential in the git history.** Early versions of the setup
   script committed a LiveKit Cloud API key/secret pair (key id
-  `APIAMD7Sj5psuK4`). That history goes public with this repository, so that
+  `APIAMD7Sj5psuK4`). This repository and its history are public, so that
   pair must be treated as known to everyone. Zekktris refuses to start with
   it and `install.sh` replaces it, but **that does not revoke it**: whoever
   owns that LiveKit Cloud project must delete that key on the project's
