@@ -19,8 +19,8 @@
  *
  * The one exception is an intent token (`Authorization: Intent …`, see
  * signIntentToken): it lives 30 days, so its session row IS read on each use,
- * and it only opens the few routes the native Siri / widget / watch senders
- * call. See authenticateIntent.
+ * and it only opens the few routes the native Siri / widget / watch / share
+ * extension senders call. See authenticateIntent.
  */
 
 import type { Context, MiddlewareHandler } from 'hono';
@@ -30,6 +30,19 @@ import { errors } from '../errors';
 import { verifyAccessToken, verifyIntentToken } from './tokens';
 import { isSessionBlacklisted } from './session-blacklist';
 import { isCurrentlyBanned } from '../services/instanceBans';
+
+declare module 'hono' {
+  interface ContextVariableMap {
+    /** Set by authenticateIntent alongside authScope 'intents': whether that
+     *  token carries the upload claim (see verifyIntentToken). Declared here,
+     *  not with the other context variables in middleware/index.ts, because
+     *  authenticateIntent is its only writer and its only reader — it exists
+     *  so the later requireAuth passes of one request needn't verify the
+     *  token again. Anything else asking "is this an intent request?" should
+     *  keep asking authScope. */
+    intentCanUpload?: boolean;
+  }
+}
 
 export const requireAuth: MiddlewareHandler = async (c, next) => {
   const header = c.req.header('authorization');
@@ -86,14 +99,20 @@ export const requireAuth: MiddlewareHandler = async (c, next) => {
 
 /**
  * Everything an intent token may do: list the DMs, send a message, poke. That
- * is all Siri, the widgets and the watch send. Anchored and matched against
- * c.req.path, which is the same decoded path the router dispatched on.
+ * is all Siri, the widgets, the watch and the share extension send. Anchored
+ * and matched against c.req.path, which is the same decoded path the router
+ * dispatched on.
  */
 const INTENT_ROUTES: ReadonlyArray<{ method: string; path: RegExp }> = [
   { method: 'GET', path: /^\/api\/v1\/users\/@me\/channels$/ },
   { method: 'POST', path: /^\/api\/v1\/channels\/\d+\/messages$/ },
   { method: 'POST', path: /^\/api\/v1\/channels\/\d+\/poke$/ },
 ];
+
+/** The one route an intent token may send a multipart (file) body to, and
+ *  only with the upload claim: a message send. The messages route itself keeps
+ *  it to DMs and group DMs, refuses forwards, and never counts it as a read. */
+const INTENT_UPLOAD_ROUTE = { method: 'POST', path: /^\/api\/v1\/channels\/\d+\/messages$/ };
 
 /**
  * The Intent half of requireAuth. Unlike the Bearer path this looks the
@@ -116,6 +135,7 @@ async function authenticateIntent(c: Context, token: string): Promise<void> {
     await assertSessionLive(claims.userId, claims.sessionId);
     c.set('userId', claims.userId);
     c.set('sessionId', claims.sessionId);
+    c.set('intentCanUpload', claims.canUpload);
     c.set('authScope', 'intents');
   }
 
@@ -124,10 +144,20 @@ async function authenticateIntent(c: Context, token: string): Promise<void> {
   if (!INTENT_ROUTES.some((r) => r.method === method && r.path.test(path))) {
     throw errors.forbidden('An intent token can only list DMs, send a DM or poke');
   }
-  // Text only: no uploads. Matched loosely (any case, anywhere in the header)
-  // so no spelling of a multipart body gets past it.
+  // Files: only from a token minted with the upload claim (the share
+  // extension's), and only into a message send — never a poke or anything
+  // else. A token without the claim stays JSON-only. Matched loosely (any
+  // case, anywhere in the header) so no spelling of a multipart body gets past
+  // either check; the route only parses a body that starts
+  // `multipart/form-data`, so a stranger spelling reaches it as an unparsable
+  // JSON body, not as files.
   if (/multipart\//i.test(c.req.header('content-type') ?? '')) {
-    throw errors.forbidden('An intent token can only send a JSON message');
+    if (c.get('intentCanUpload') !== true) {
+      throw errors.forbidden('An intent token can only send a JSON message');
+    }
+    if (method !== INTENT_UPLOAD_ROUTE.method || !INTENT_UPLOAD_ROUTE.path.test(path)) {
+      throw errors.forbidden('An intent token can only upload files with a message');
+    }
   }
 }
 

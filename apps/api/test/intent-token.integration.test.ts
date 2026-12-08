@@ -1,15 +1,19 @@
 /**
  * Intent tokens: the long-lived, narrowly scoped credential the native app
- * hands its Siri extensions, widgets and watch, behind the real createApp()
- * stack.
+ * hands its Siri extensions, widgets, watch and share extension, behind the
+ * real createApp() stack.
  *
  * What has to hold:
- *   - only a human Bearer session can mint one (not an intent token, not a bot);
+ *   - only a human Bearer session can mint one (not an intent token, not a bot),
+ *     and the mint says what it can do (`scopes`, with 'dm-upload');
  *   - it lists DMs, sends a JSON message into a DM / group DM, and pokes;
- *   - it opens nothing else: other routes, a guild channel send, a multipart
- *     send;
- *   - its send is never a read, notARead or not: no disappearing clock starts
- *     and the read marker stays below what is waiting;
+ *   - a token minted now (it carries the upload claim) also sends files into a
+ *     DM — multipart, and only to a message send; a token minted before that
+ *     (no claim) stays JSON-only, however the content type is spelled;
+ *   - it opens nothing else: other routes, a guild channel send (files or
+ *     not), a forward (JSON or multipart), a multipart poke;
+ *   - its send is never a read, notARead or not, files or not: no disappearing
+ *     clock starts and the read marker stays below what is waiting;
  *   - it dies with its session (logout), even once the 15-minute blacklist
  *     entry is gone, and survives a refresh rotation (same session);
  *   - an expired, forged or wrong-audience token is a 401, and neither token
@@ -92,15 +96,46 @@ async function call(
 const send = (auth: string, channelId: bigint, content = 'sent by siri') =>
   call('POST', `/channels/${channelId}/messages`, auth, { content, notARead: true });
 
-/** A JWT signed like an intent token, with any of its parts overridden. */
+/** A message send with one file, shaped like the apps' (payload_json +
+ *  files[0]); `payload` is merged into payload_json. */
+function uploadForm(payload: Record<string, unknown> = { content: 'with a file' }): FormData {
+  const fd = new FormData();
+  fd.append('payload_json', JSON.stringify(payload));
+  fd.append('files[0]', new File([new Uint8Array([1, 2, 3])], 'a.bin'));
+  return fd;
+}
+
+/** POST a multipart body (the content type, boundary included, comes from
+ *  the FormData). */
+async function postForm(
+  path: string,
+  authorization: string,
+  form: FormData,
+): Promise<{ status: number; json: any }> {
+  const res = await app.request(`/api/v1${path}`, { method: 'POST', headers: { authorization }, body: form });
+  const text = await res.text();
+  return { status: res.status, json: text ? JSON.parse(text) : null };
+}
+
+const messageIdsIn = async (channelId: bigint) =>
+  (
+    await db
+      .select({ id: schema.messages.id })
+      .from(schema.messages)
+      .where(eq(schema.messages.channelId, channelId))
+  ).map((r) => r.id);
+
+/** A JWT signed like an intent token, with any of its parts overridden.
+ *  Without `upl` it is exactly what a server minted before uploads existed. */
 async function craft(opts: {
   sub: string;
   sid: string;
   aud?: string;
   exp?: number;
   key?: Uint8Array;
+  upl?: unknown;
 }): Promise<string> {
-  return new SignJWT({ sid: opts.sid })
+  return new SignJWT(opts.upl === undefined ? { sid: opts.sid } : { sid: opts.sid, upl: opts.upl })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(opts.sub)
     .setIssuedAt(Math.floor(Date.now() / 1000) - 60)
@@ -138,6 +173,11 @@ describe.runIf(dbReady)('intent tokens', () => {
     const ttlMs = new Date(r.json.expiresAt).getTime() - before;
     expect(ttlMs).toBeGreaterThan(INTENT_TOKEN_TTL_SECONDS * 1000 - 5_000);
     expect(ttlMs).toBeLessThanOrEqual(INTENT_TOKEN_TTL_SECONDS * 1000 + 1_000);
+    // It carries the upload claim, and the mint says so in the scopes the app
+    // keys off (exact strings — the app matches them).
+    expect(claims.upl).toBe(true);
+    expect(r.json.scopes).toEqual(['dm-list', 'dm-send', 'dm-upload', 'poke']);
+    expect(Object.keys(r.json).sort()).toEqual(['expiresAt', 'scopes', 'token']);
   });
 
   it('minting needs a credential, and an intent token cannot mint another', async () => {
@@ -291,45 +331,159 @@ describe.runIf(dbReady)('intent tokens', () => {
     expect((await call('POST', `/channels/${dm}/messages`, me.bearer, body)).status).toBe(201);
   });
 
-  it('cannot send a multipart message, however the content type is spelled', async () => {
+  // ── Files (the share extension) ────────────────────────────────────────────
+
+  it('a token minted now sends a file into a DM, and the send is not a read', async () => {
+    // Same set-up as the JSON case below: a disappearing timer, and a timed
+    // message from the peer waiting for me — what a read would start.
+    const me = await signIn(await createUser());
+    const peer = await signIn(await createUser());
+    const dm = await createDmChannel([me.userId, peer.userId]);
+    const timer = await call('PATCH', `/users/@me/channels/${dm}/settings`, peer.bearer, {
+      ttlSecondsAfterRead: 30,
+    });
+    expect(timer.status).toBe(200);
+    const [notice] = await db
+      .select({ id: schema.messages.id })
+      .from(schema.messages)
+      .where(and(eq(schema.messages.channelId, dm), eq(schema.messages.type, 'system_disappearing')));
+    expect((await call('POST', `/channels/${dm}/messages/${notice!.id}/ack`, me.bearer)).status).toBe(200);
+    const waiting = await call('POST', `/channels/${dm}/messages`, peer.bearer, { content: 'waiting for you' });
+    expect(waiting.status).toBe(201);
+    const waitingId = BigInt(waiting.json.message.id);
+    const expiresAt = async () => {
+      const [r] = await db
+        .select({ expiresAt: schema.messages.expiresAt })
+        .from(schema.messages)
+        .where(eq(schema.messages.id, waitingId));
+      return r!.expiresAt;
+    };
+    const marker = async () => {
+      const [r] = await db
+        .select({ last: schema.readStates.lastMessageId })
+        .from(schema.readStates)
+        .where(and(eq(schema.readStates.userId, me.userId), eq(schema.readStates.channelId, dm)));
+      return r?.last;
+    };
+    expect(await expiresAt()).toBeNull();
+
+    // No notARead in the payload: the token's scope decides.
+    const sent = await postForm(`/channels/${dm}/messages`, await intentFor(me), uploadForm({ content: 'a photo' }));
+    expect(sent.status).toBe(201);
+    expect(sent.json.message.content).toBe('a photo');
+    expect(sent.json.message.author.id).toBe(me.userId.toString());
+    expect(sent.json.message.attachments).toHaveLength(1);
+    expect(sent.json.message.attachments[0]).toMatchObject({ filename: 'a.bin', size: 3 });
+    const stored = await db
+      .select({ filename: schema.attachments.filename })
+      .from(schema.attachments)
+      .where(eq(schema.attachments.messageId, BigInt(sent.json.message.id)));
+    expect(stored).toEqual([{ filename: 'a.bin' }]);
+    // Not a read: the clock hasn't started and the marker held below it.
+    expect(await expiresAt()).toBeNull();
+    expect(await marker()).toBe(notice!.id);
+
+    // The same upload with the Bearer session IS a read: the checks above can
+    // tell the difference.
+    const read = await postForm(`/channels/${dm}/messages`, me.bearer, uploadForm({ content: 'read it' }));
+    expect(read.status).toBe(201);
+    expect(await expiresAt()).not.toBeNull();
+    expect(await marker()).toBe(BigInt(read.json.message.id));
+  });
+
+  it('sends a file into a group DM', async () => {
+    const me = await signIn(await createUser());
+    const dm = await createDmChannel([me.userId, await createUser(), await createUser()], 'group_dm');
+    const r = await postForm(`/channels/${dm}/messages`, await intentFor(me), uploadForm({ content: 'for all' }));
+    expect(r.status).toBe(201);
+    expect(r.json.message.attachments).toHaveLength(1);
+  });
+
+  it('a token minted before uploads (no claim) still cannot send multipart, however it is spelled', async () => {
     const me = await signIn(await createUser());
     const dm = await createDmChannel([me.userId, await createUser()]);
-    const intent = await intentFor(me);
-    const form = () => {
-      const fd = new FormData();
-      fd.append('payload_json', JSON.stringify({ content: 'with a file' }));
-      fd.append('files[0]', new File([new Uint8Array([1, 2, 3])], 'a.bin'));
-      return fd;
-    };
+    const legacy = `Intent ${await craft({ sub: me.userId.toString(), sid: me.sessionId.toString() })}`;
 
-    const res = await app.request(`/api/v1/channels/${dm}/messages`, {
-      method: 'POST',
-      headers: { authorization: intent },
-      body: form(),
-    });
-    expect(res.status).toBe(403);
-    expect(((await res.json()) as any).error.code).toBe('FORBIDDEN');
+    const r = await postForm(`/channels/${dm}/messages`, legacy, uploadForm());
+    expect(r.status).toBe(403);
+    expect(r.json.error.code).toBe('FORBIDDEN');
 
     const shouted = await app.request(`/api/v1/channels/${dm}/messages`, {
       method: 'POST',
-      headers: { authorization: intent, 'content-type': 'Multipart/Form-Data; boundary=x' },
+      headers: { authorization: legacy, 'content-type': 'Multipart/Form-Data; boundary=x' },
       body: '--x--\r\n',
     });
     expect(shouted.status).toBe(403);
 
-    const rows = await db
-      .select({ id: schema.messages.id })
-      .from(schema.messages)
-      .where(eq(schema.messages.channelId, dm));
-    expect(rows).toHaveLength(0);
+    // A claim that isn't exactly `true` is no claim.
+    for (const upl of ['true', 1, false]) {
+      const odd = `Intent ${await craft({ sub: me.userId.toString(), sid: me.sessionId.toString(), upl })}`;
+      expect((await postForm(`/channels/${dm}/messages`, odd, uploadForm())).status).toBe(403);
+    }
+    expect(await messageIdsIn(dm)).toHaveLength(0);
 
-    // The same upload with the Bearer session goes through.
-    const bearer = await app.request(`/api/v1/channels/${dm}/messages`, {
+    // It still sends JSON, as it always did.
+    expect((await send(legacy, dm)).status).toBe(201);
+  });
+
+  it('multipart is only for a message send: not a poke, not the DM list', async () => {
+    const me = await signIn(await createUser());
+    const dm = await createDmChannel([me.userId, await createUser()]);
+    const intent = await intentFor(me);
+
+    const poke = await postForm(`/channels/${dm}/poke`, intent, uploadForm({ pokeType: 'wave' }));
+    expect(poke.status).toBe(403);
+    expect(poke.json.error.code).toBe('FORBIDDEN');
+    const shoutedPoke = await app.request(`/api/v1/channels/${dm}/poke`, {
       method: 'POST',
-      headers: { authorization: me.bearer },
-      body: form(),
+      headers: { authorization: intent, 'content-type': 'MULTIPART/form-data; boundary=x' },
+      body: '--x--\r\n',
     });
-    expect(bearer.status).toBe(201);
+    expect(shoutedPoke.status).toBe(403);
+    const list = await app.request('/api/v1/users/@me/channels', {
+      headers: { authorization: intent, 'content-type': 'multipart/form-data; boundary=x' },
+    });
+    expect(list.status).toBe(403);
+
+    // The same token pokes and lists with JSON.
+    expect((await call('POST', `/channels/${dm}/poke`, intent, { pokeType: 'wave' })).status).toBe(200);
+    expect((await call('GET', '/users/@me/channels', intent)).status).toBe(200);
+  });
+
+  it('cannot upload into a guild channel', async () => {
+    const me = await signIn(await createUser());
+    const guildId = await createGuild(me.userId, DEFAULT_EVERYONE_PERMISSIONS);
+    await addMember(guildId, me.userId);
+    const channelId = await createChannel(guildId);
+
+    const r = await postForm(`/channels/${channelId}/messages`, await intentFor(me), uploadForm());
+    expect(r.status).toBe(403);
+    expect(r.json.error.code).toBe('FORBIDDEN');
+    expect(await messageIdsIn(channelId)).toHaveLength(0);
+    // The caller can upload there: only the token's scope stops it.
+    expect((await postForm(`/channels/${channelId}/messages`, me.bearer, uploadForm())).status).toBe(201);
+  });
+
+  it('cannot forward a message into the DM with a multipart body either', async () => {
+    const me = await signIn(await createUser());
+    const dm = await createDmChannel([me.userId, await createUser()]);
+    const guildId = await createGuild(me.userId, DEFAULT_EVERYONE_PERMISSIONS);
+    await addMember(guildId, me.userId);
+    const channelId = await createChannel(guildId);
+    const source = await send(me.bearer, channelId, 'guild only');
+    expect(source.status).toBe(201);
+    const forward = () => {
+      const fd = new FormData();
+      fd.append('payload_json', JSON.stringify({ content: '', forwardFromMessageId: source.json.message.id }));
+      return fd;
+    };
+
+    const r = await postForm(`/channels/${dm}/messages`, await intentFor(me), forward());
+    expect(r.status).toBe(403);
+    expect(r.json.error.code).toBe('FORBIDDEN');
+    expect(await messageIdsIn(dm)).toHaveLength(0);
+    // The same forward with the Bearer session goes through.
+    expect((await postForm(`/channels/${dm}/messages`, me.bearer, forward())).status).toBe(201);
   });
 
   it('a send without notARead is still not a read: no clock starts and the marker holds', async () => {

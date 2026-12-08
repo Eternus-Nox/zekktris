@@ -25,11 +25,14 @@
  * auditStaff below) so admins/moderators leave a reviewable trail.
  */
 
+import { readdir, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, desc, eq, gt, ilike, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { db, isUniqueViolation, schema } from '../db';
+import { env } from '../env';
 import { nextSnowflake } from '../snowflake';
 import { emailSchema, usernameSchema, queryBooleanSchema } from '../lib/validation';
 import { dateOfBirthSchema } from '../lib/age';
@@ -89,7 +92,8 @@ const MODERATOR_ALLOWED: { method: string; pattern: RegExp }[] = [
 // ownership, not moderation, and no moderator charter includes it. The gate
 // below denies anything unlisted, so this stays admin-only by construction —
 // adding either pattern here would hand a moderator the ability to wipe the
-// instance.
+// instance. The same goes for restarting the voice server (the
+// 'livekit-restart' action), which drops every call in progress.
 
 adminRouter.use('*', requireAuth, requireStaff, async (c, next) => {
   if (!staffIsAdmin(c)) {
@@ -334,20 +338,94 @@ adminRouter.get(
 // streaming that through an admin's browser is a bad experience and a memory
 // hazard in the container. What an admin needs to see is whether backups are
 // happening at all — the gap that went unnoticed for months.
+//
+// Also carries `voiceGuard`: what the host's LiveKit guard last reported
+// (ops/livekit-guard.sh → control/status/livekit.json), with `stale` set when
+// it hasn't checked in for 15 minutes — i.e. nothing is watching the voice
+// server. Null when the guard has never run here. It rides on this endpoint
+// because it is the same kind of thing (host-side upkeep the admin can't see
+// otherwise) behind the same admin-only gate; older clients ignore it.
 adminRouter.get('/backups', async (c) => {
   const { readBackupStatus, readLastMaintenance, isMaintenancePending, readScheduleStatus } =
     await import('../services/backupSnapshots');
-  const [status, lastJob, pending, schedule] = await Promise.all([
+  const { readLivekitGuardStatus } = await import('../services/livekitHealth');
+  const [status, lastJob, pending, schedule, agent, voiceGuard] = await Promise.all([
     readBackupStatus(),
     readLastMaintenance(),
     isMaintenancePending(),
     readScheduleStatus(),
+    readHostAgentState(),
+    readLivekitGuardStatus(),
   ]);
-  // `agentRunning` is derived, not reported: the agent writes schedule.json on
-  // every tick, so its absence means nothing is picking requests up — which is
-  // what the UI must say before offering buttons that would silently do nothing.
-  return c.json({ ...status, lastJob, pending, schedule, agentRunning: schedule !== null });
+  // `agentRunning` is derived, not reported — see readHostAgentState. It is
+  // what the UI must say before offering buttons that would silently do
+  // nothing. `jobRunning` (additive) says the agent is in the middle of a job.
+  return c.json({
+    ...status,
+    lastJob,
+    pending,
+    schedule,
+    agentRunning: agent.running,
+    jobRunning: agent.jobRunning,
+    voiceGuard,
+  });
 });
+
+// ── Is the host agent alive? ────────────────────────────────────────────────
+//
+// scripts/agent.sh runs from cron every minute and rewrites
+// status/schedule.json on every run, so the file's AGE says whether anything
+// is picking requests up. This used to check only that the file existed —
+// which it does forever once the agent has run once — so after an Unraid
+// reboot (root's crontab doesn't survive one) the panel kept saying all was
+// well while every button queued work nobody would ever do.
+//
+// The exception is a job in progress. agent.sh takes its lock BEFORE it
+// rewrites schedule.json, so while one job runs — an update or a full backup
+// can take many minutes — every later run exits without touching the file. A
+// job's log (status/<request name>.log) written after the last result
+// (status/last.json) is a job in flight, and counts as the agent being alive
+// for as long as that log keeps being written to. A job silent for longer
+// than AGENT_JOB_SILENT_MAX_MS has hung, or died with the machine: either way
+// nothing is taking requests, and the banner is right to say so.
+
+/** Two missed runs of the per-minute cron line, plus slack for a slow one. */
+const AGENT_HEARTBEAT_FRESH_MS = 3 * 60_000;
+const AGENT_JOB_SILENT_MAX_MS = 60 * 60_000;
+/** `<Date.now()>-<uuid>.log`: requestMaintenance names the request file, and
+ *  the agent names the job's log after it. */
+const AGENT_JOB_LOG = /^(\d{10,16})-[0-9a-f-]{36}\.log$/i;
+/** Logs accumulate (one per job, never pruned); only those whose request is
+ *  this recent are stat'ed. A job in flight was requested far more recently. */
+const AGENT_JOB_LOOKBACK_MS = 24 * 60 * 60_000;
+
+async function readHostAgentState(now: number = Date.now()): Promise<{ running: boolean; jobRunning: boolean }> {
+  const dir = join(env.CONTROL_DIR, 'status');
+  const mtimeOf = async (name: string): Promise<number | null> => {
+    try {
+      return (await stat(join(dir, name))).mtimeMs;
+    } catch {
+      return null;
+    }
+  };
+  const [schedule, last] = await Promise.all([mtimeOf('schedule.json'), mtimeOf('last.json')]);
+  let jobRunning = false;
+  try {
+    for (const name of await readdir(dir)) {
+      const m = AGENT_JOB_LOG.exec(name);
+      if (!m || now - Number(m[1]) > AGENT_JOB_LOOKBACK_MS) continue;
+      const written = await mtimeOf(name);
+      if (written !== null && written > (last ?? 0) && now - written <= AGENT_JOB_SILENT_MAX_MS) {
+        jobRunning = true;
+        break;
+      }
+    }
+  } catch {
+    // No status directory: the agent has never run here.
+  }
+  const fresh = schedule !== null && now - schedule <= AGENT_HEARTBEAT_FRESH_MS;
+  return { running: fresh || jobRunning, jobRunning };
+}
 
 // POST /admin/maintenance → ask the HOST to run one action.
 //

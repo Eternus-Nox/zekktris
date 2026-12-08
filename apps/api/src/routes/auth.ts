@@ -1037,16 +1037,22 @@ authRouter.post('/refresh', async (c) => {
 // POST /intent-token
 // ───────────────────────────────────────────────────────────────────────────
 // Mints the long-lived, narrowly scoped token the native app hands its Siri
-// extensions, widgets and watch (see signIntentToken and requireAuth's Intent
-// path). Those can't refresh, so a copy of the 15-minute access token left
-// them failing once the app had been idle that long. The token is bound to the
-// caller's session and dies with it.
+// extensions, widgets, watch and share extension (see signIntentToken and
+// requireAuth's Intent path). Those can't refresh, so a copy of the 15-minute
+// access token left them failing once the app had been idle that long. The
+// token is bound to the caller's session and dies with it.
 //
 // Needs a human Bearer session: requireAuth refuses an intent token here (this
 // path isn't one it allows), and requireHumanSession refuses a bot. Clients
 // call it after sign-in and on foreground when their token is missing or close
 // to expiry, so 30 an hour is plenty. An older server answers 404, and the
 // client keeps sending the access-token copy.
+//
+// The response's `scopes` (INTENT_TOKEN_SCOPES) says what this token can do;
+// 'dm-upload' is what lets the share extension send files with it. A server
+// from before uploads answers without `scopes`, and its tokens can't upload —
+// so a client that finds no `scopes` must treat the token as JSON-only, and
+// one holding a token minted before this change re-mints to get the claim.
 const intentTokenByUser = new RateLimiter(30, 60 * 60_000, 'intent-token-user');
 
 authRouter.post('/intent-token', requireAuth, requireHumanSession, async (c) => {
@@ -1060,9 +1066,9 @@ authRouter.post('/intent-token', requireAuth, requireHumanSession, async (c) => 
   // The Bearer path doesn't read the session row, and the blacklist fails
   // open: don't hand a 30-day token to a session revoked a moment ago.
   await assertSessionLive(userId, sessionId);
-  const { token, expiresAt } = await signIntentToken({ userId, sessionId });
+  const { token, expiresAt, scopes } = await signIntentToken({ userId, sessionId });
   // Never log the token: it is a bearer credential.
-  return c.json({ token, expiresAt: expiresAt.toISOString() });
+  return c.json({ token, expiresAt: expiresAt.toISOString(), scopes });
 });
 
 // ───────────────────────────────────────────────────────────────────────────

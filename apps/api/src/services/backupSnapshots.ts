@@ -124,6 +124,13 @@ export const MAINTENANCE_ACTIONS = [
   'schedule-on',
   'schedule-off',
   'doctor',
+  // Restart the bundled LiveKit SFU: `ops/livekit-guard.sh --restart-now
+  // admin`, which waits for the guard's own check (one lock) and records the
+  // restart in the guard's history, so its automatic restarts keep their
+  // 30-minute gap after it. Takes nothing from the request. Admin-only like
+  // every action here. An agent older than the guard answers 64 (unknown
+  // action), which the panel shows as a failed job.
+  'livekit-restart',
 ] as const;
 export type MaintenanceAction = (typeof MAINTENANCE_ACTIONS)[number];
 

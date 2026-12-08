@@ -8,8 +8,9 @@
  *   No db lookup on each request — the JWT signature + expiry is enough.
  *
  *   Intent token: long-lived (30 day), narrowly scoped JWT for the native
- *   app's Siri / widget / watch senders. Sent as `Authorization: Intent ...`.
- *   Checked against its session row on every use. See "Intent tokens" below.
+ *   app's Siri / widget / watch / share-extension senders. Sent as
+ *   `Authorization: Intent ...`. Checked against its session row on every
+ *   use. See "Intent tokens" below.
  *
  *   Refresh token: opaque, 256-bit random. Stored hashed (sha256) in the
  *   sessions table. Sent as an httpOnly cookie scoped to /api/v1/auth.
@@ -92,9 +93,9 @@ export async function verifyAccessToken(token: string): Promise<AccessTokenClaim
 // ───────────────────────────────────────────────────────────────────────────
 //
 // The credential the native app hands its out-of-process senders: the Siri
-// extensions, the widgets' poke and the watch. They can't hold the refresh
-// cookie, so they used to send with a copy of the 15-minute access token, which
-// went stale once the app had been idle that long.
+// extensions, the widgets' poke, the watch and the share extension. They can't
+// hold the refresh cookie, so they used to send with a copy of the 15-minute
+// access token, which went stale once the app had been idle that long.
 //
 // Same secret and issuer as the access token, but its own audience: an intent
 // token never passes verifyAccessToken (REST Bearer, gateway IDENTIFY) and an
@@ -103,15 +104,38 @@ export async function verifyAccessToken(token: string): Promise<AccessTokenClaim
 // theft revocation end it at once even though it lives 30 days. Sent as
 // `Authorization: Intent <jwt>` and accepted only on the few routes requireAuth
 // allows it (auth/middleware.ts).
+//
+// Uploads are the one permission a token carries IN ITSELF: the `upl` claim.
+// The share extension sends photos and files into a DM, which means a
+// multipart body; tokens minted before that existed have no claim and stay
+// JSON-only for the rest of their 30 days, rather than gaining file uploads
+// they were never issued for. Everything else (which routes, DMs only, never a
+// read) applies to every intent token alike and is enforced per request.
 
 const INTENT_AUDIENCE = 'zekktris-intents';
 export const INTENT_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 
+/**
+ * What a freshly minted intent token may do, as POST /auth/intent-token
+ * reports it to the app (`scopes`). The app keys off 'dm-upload' to decide
+ * whether its share extension may send files with this token; a server that
+ * predates uploads sends no `scopes` at all, which the app reads as JSON-only.
+ * Append-only: the app matches these exact strings.
+ */
+export const INTENT_TOKEN_SCOPES = ['dm-list', 'dm-send', 'dm-upload', 'poke'] as const;
+export type IntentTokenScope = (typeof INTENT_TOKEN_SCOPES)[number];
+
+export interface IntentTokenClaims extends AccessTokenClaims {
+  /** The `upl` claim: this token may send multipart (file) messages into a
+   *  DM. False for every token minted before uploads were allowed. */
+  canUpload: boolean;
+}
+
 export async function signIntentToken(
   claims: AccessTokenClaims,
-): Promise<{ token: string; expiresAt: Date }> {
+): Promise<{ token: string; expiresAt: Date; scopes: readonly IntentTokenScope[] }> {
   const exp = Math.floor(Date.now() / 1000) + INTENT_TOKEN_TTL_SECONDS;
-  const token = await new SignJWT({ sid: claims.sessionId.toString() })
+  const token = await new SignJWT({ sid: claims.sessionId.toString(), upl: true })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(claims.userId.toString())
     .setIssuedAt()
@@ -119,10 +143,12 @@ export async function signIntentToken(
     .setIssuer(ISSUER)
     .setAudience(INTENT_AUDIENCE)
     .sign(accessSecret);
-  return { token, expiresAt: new Date(exp * 1000) };
+  // The scopes travel with the token they describe, so the mint route can't
+  // report an upload scope for a token that doesn't carry the claim.
+  return { token, expiresAt: new Date(exp * 1000), scopes: INTENT_TOKEN_SCOPES };
 }
 
-export async function verifyIntentToken(token: string): Promise<AccessTokenClaims> {
+export async function verifyIntentToken(token: string): Promise<IntentTokenClaims> {
   let payload;
   try {
     ({ payload } = await jwtVerify(token, accessSecret, {
@@ -142,6 +168,9 @@ export async function verifyIntentToken(token: string): Promise<AccessTokenClaim
     return {
       userId: BigInt(payload.sub),
       sessionId: BigInt(payload.sid),
+      // Exactly `true`: an absent claim (any token minted before uploads) or
+      // any other value means no uploads.
+      canUpload: payload.upl === true,
     };
   } catch {
     throw errors.tokenInvalid('Intent token is malformed');

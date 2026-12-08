@@ -123,45 +123,193 @@ export function redactUrl(u: string | null): string | null {
   }
 }
 
+// ── Classifying a failed SFU call ────────────────────────────────────────────
+//
+// ONE classification, read two ways: as operator prose (classifyError — the
+// admin panel's diagnostic and live monitor) and as a short machine code
+// (classifyErrorCode — scripts/voice-health.ts, which ops/livekit-guard.sh
+// acts on). Two separately maintained sets of sniffing rules would drift, and
+// the drift is not cosmetic: the guard may restart LiveKit over 'refused' or
+// 'timeout' and never does over 'auth', so the panel saying one thing while
+// the guard was told another would make a restart nobody can explain.
+
+/**
+ * What the LiveKit guard (ops/livekit-guard.sh) is told about a failed
+ * control-plane call, via scripts/voice-health.ts. A fixed set, because a
+ * shell script matches on these exact words:
+ *   auth     the SFU answered 401/403: the api's key/secret aren't the SFU's.
+ *            Never earns a restart — `docker restart` keeps the old env; the
+ *            fix is `docker compose up -d livekit api`.
+ *   refused  nothing listening where the api looks for the SFU.
+ *   timeout  no answer in time.
+ *   http5xx  the SFU (or a proxy in front of it) answered with a server error.
+ *   error    anything else: DNS, TLS, a 404 from the wrong host/port, a reset.
+ *            None of those is fixed by restarting the SFU.
+ */
+export type SfuErrorCode = 'auth' | 'refused' | 'timeout' | 'http5xx' | 'error';
+
+type SfuFailure =
+  | { kind: 'auth'; status: number | null }
+  | { kind: 'not-found' }
+  | { kind: 'http'; status: number }
+  | { kind: 'refused' }
+  | { kind: 'dns' }
+  | { kind: 'timeout' }
+  | { kind: 'tls' }
+  | { kind: 'other' };
+
+/**
+ * The names, codes and messages of an error and of whatever caused it.
+ *
+ * The SDK's transport is global fetch, and fetch reports every network
+ * failure as the same `TypeError: fetch failed`: the useful part — ECONNREFUSED,
+ * ENOTFOUND, ECONNRESET — sits on `err.cause`, sometimes as an AggregateError
+ * (one attempt per address `localhost` resolves to) whose own message is empty.
+ * Reading only the top-level error, as this classifier once did, files a
+ * refused connection under "could not reach LiveKit: fetch failed". Bounded,
+ * so a cyclic `cause` can't loop.
+ */
+function errorFacts(err: unknown): { names: Set<string>; codes: Set<string>; text: string } {
+  const names = new Set<string>();
+  const codes = new Set<string>();
+  const parts: string[] = [];
+  const queue: unknown[] = [err];
+  for (let seen = 0; queue.length > 0 && seen < 8; seen++) {
+    const e = queue.shift();
+    if (e === null || e === undefined) continue;
+    if (typeof e !== 'object') {
+      parts.push(String(e));
+      continue;
+    }
+    const o = e as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown; errors?: unknown };
+    if (typeof o.name === 'string') names.add(o.name);
+    // A DOMException's `code` is a legacy number (TimeoutError is 23); only a
+    // string code is an errno-style name worth matching.
+    if (typeof o.code === 'string') codes.add(o.code.toUpperCase());
+    if (typeof o.message === 'string' && o.message) parts.push(o.message);
+    if (o.cause !== undefined) queue.push(o.cause);
+    if (Array.isArray(o.errors)) queue.push(...o.errors.slice(0, 4));
+  }
+  return { names, codes, text: [...codes, ...parts].join(' ').toLowerCase() };
+}
+
+function classifySfuFailure(err: unknown): SfuFailure {
+  // When the SFU (or a proxy in front of it) actually answered, its HTTP status
+  // is the whole story. The message is not consulted: the substring rules
+  // below used to read "invalid room name" as a credentials problem.
+  if (err instanceof TwirpError) {
+    if (err.status === 401 || err.status === 403) return { kind: 'auth', status: err.status };
+    if (err.status === 404) return { kind: 'not-found' };
+    return { kind: 'http', status: err.status };
+  }
+  const { names, codes, text } = errorFacts(err);
+  const has = (...cs: string[]) => cs.some((c) => codes.has(c));
+  if (has('ECONNREFUSED') || text.includes('econnrefused')) return { kind: 'refused' };
+  if (has('ENOTFOUND', 'EAI_AGAIN') || text.includes('enotfound') || text.includes('eai_again')) {
+    return { kind: 'dns' };
+  }
+  // The SDK's own requestTimeout aborts the fetch with a TimeoutError (some
+  // fetch versions say AbortError; the only abort signal these calls carry is
+  // that timeout). withTimeout's guard says "timed out after".
+  if (
+    names.has('TimeoutError') ||
+    names.has('AbortError') ||
+    has('ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT') ||
+    text.includes('timed out') ||
+    text.includes('etimedout')
+  ) {
+    return { kind: 'timeout' };
+  }
+  // Before the credentials sniff: Node's TLS codes include words like
+  // ERR_TLS_CERT_ALTNAME_INVALID.
+  if (
+    [...codes].some((c) => c.startsWith('ERR_TLS') || c.startsWith('ERR_SSL') || c.includes('CERT')) ||
+    text.includes('certificate') ||
+    text.includes('self-signed') ||
+    text.includes('self signed') ||
+    text.includes('ssl')
+  ) {
+    return { kind: 'tls' };
+  }
+  // A transport error (the SFU never answered) that still reads like a
+  // credentials problem. "invalid" is deliberately not one of the words any
+  // more: the SFU's own answers are TwirpErrors, judged by status above, so a
+  // transport error saying "invalid" is about our side — "Invalid URL" from a
+  // malformed LIVEKIT_HTTP_URL — and calling that a key mismatch sends the
+  // operator to the wrong setting.
+  // \b401\b, not includes('401'): the cause messages read here carry
+  // addresses, and a port like :4010 is not an HTTP status.
+  if (/\b401\b/.test(text) || text.includes('unauthorized') || text.includes('permission')) {
+    return { kind: 'auth', status: null };
+  }
+  return { kind: 'other' };
+}
+
+/**
+ * Remove `user:password@` from every URL in a message before it is shown.
+ * fetch refuses a URL with credentials and quotes it IN FULL in the error
+ * ("Request cannot be constructed from a URL that includes credentials:
+ * https://key:secret@host/…"), so redacting the configured URL (redactUrl) is
+ * not enough on its own: the raw message the fallbacks below include would
+ * echo the secret straight back into the admin panel.
+ */
+function scrubSecrets(text: string): string {
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, '$1');
+}
+
+/** The message worth showing for an error, with its cause when the top level
+ *  is fetch's uninformative "fetch failed". */
+function errorText(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const cause = err instanceof Error ? (err as { cause?: unknown }).cause : undefined;
+  const causeMsg = cause instanceof Error && cause.message && cause.message !== msg ? cause.message : '';
+  return scrubSecrets(causeMsg ? `${msg} (${causeMsg})` : msg);
+}
+
+/** The guard's machine code for a failed SFU call. See SfuErrorCode. */
+export function classifyErrorCode(err: unknown): SfuErrorCode {
+  const f = classifySfuFailure(err);
+  switch (f.kind) {
+    case 'auth':
+      return 'auth';
+    case 'refused':
+      return 'refused';
+    case 'timeout':
+      return 'timeout';
+    case 'http':
+      return f.status >= 500 ? 'http5xx' : 'error';
+    default:
+      return 'error';
+  }
+}
+
 /** Map a raw RoomServiceClient error into clear operator guidance — without
  *  leaking secrets (the URL is config and must already be redacted by the
- *  caller; the message is classified, not raw). */
+ *  caller; the message is classified, and any raw text it includes has URL
+ *  credentials scrubbed). Same classification as classifyErrorCode. */
 export function classifyError(err: unknown, httpUrl: string): string {
-  const msg = err instanceof Error ? err.message : String(err);
-  const code = (err as { code?: string })?.code ?? '';
-  const lower = `${code} ${msg}`.toLowerCase();
-  // A real HTTP status beats sniffing substrings. The `includes('invalid')`
-  // rule further down false-positives on any message containing the word
-  // ("invalid room name" is not a credentials problem), so consult the
-  // structured status first when the SFU actually answered.
-  if (err instanceof TwirpError) {
-    if (err.status === 401 || err.status === 403) {
-      return `LiveKit rejected the credentials (HTTP ${err.status}) — LIVEKIT_API_KEY / LIVEKIT_API_SECRET don't match the SFU's keys.`;
-    }
-    if (err.status === 404) {
+  const f = classifySfuFailure(err);
+  switch (f.kind) {
+    case 'auth':
+      return f.status !== null
+        ? `LiveKit rejected the credentials (HTTP ${f.status}) — LIVEKIT_API_KEY / LIVEKIT_API_SECRET don't match the SFU's keys.`
+        : `LiveKit rejected the credentials — LIVEKIT_API_KEY / LIVEKIT_API_SECRET don't match the SFU's keys.`;
+    case 'not-found':
       return `LiveKit returned 404 for the control API at ${httpUrl} — that host/port isn't serving the Twirp admin API. Point LIVEKIT_HTTP_URL at the SFU's HTTP port (no path).`;
-    }
-    if (err.status >= 500) {
-      return `LiveKit returned HTTP ${err.status} from ${httpUrl}: ${msg.slice(0, 160)}`;
-    }
+    case 'http':
+      return `LiveKit returned HTTP ${f.status} from ${httpUrl}: ${errorText(err).slice(0, 160)}`;
+    case 'refused':
+      return `Connection refused at ${httpUrl} — the SFU isn't listening there. Check it's running and that LIVEKIT_HTTP_URL host/port are correct.`;
+    case 'dns':
+      return `Hostname in ${httpUrl} does not resolve. Fix LIVEKIT_HTTP_URL (in Docker the api reaches the bundled SFU at host.docker.internal:7880).`;
+    case 'timeout':
+      return `Timed out reaching ${httpUrl}. The host/port may be wrong or a firewall is blocking the control connection.`;
+    case 'tls':
+      return `TLS error reaching ${httpUrl}. Use a valid cert, or point LIVEKIT_HTTP_URL at the plain-HTTP control port.`;
+    default:
+      // Generic fallback: a trimmed message, URL credentials scrubbed.
+      return `Could not reach LiveKit at ${httpUrl}: ${errorText(err).slice(0, 200)}`;
   }
-  if (lower.includes('econnrefused')) {
-    return `Connection refused at ${httpUrl} — the SFU isn't listening there. Check it's running and that LIVEKIT_HTTP_URL host/port are correct.`;
-  }
-  if (lower.includes('enotfound') || lower.includes('eai_again')) {
-    return `Hostname in ${httpUrl} does not resolve. Fix LIVEKIT_HTTP_URL (in Docker the api reaches the bundled SFU at host.docker.internal:7880).`;
-  }
-  if (lower.includes('timed out') || lower.includes('etimedout')) {
-    return `Timed out reaching ${httpUrl}. The host/port may be wrong or a firewall is blocking the control connection.`;
-  }
-  if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('invalid') || lower.includes('permission')) {
-    return `LiveKit rejected the credentials — LIVEKIT_API_KEY / LIVEKIT_API_SECRET don't match the SFU's keys.`;
-  }
-  if (lower.includes('certificate') || lower.includes('self-signed') || lower.includes('ssl')) {
-    return `TLS error reaching ${httpUrl}. Use a valid cert, or point LIVEKIT_HTTP_URL at the plain-HTTP control port.`;
-  }
-  // Generic fallback: include a trimmed message (no secrets in listRooms errors).
-  return `Could not reach LiveKit at ${httpUrl}: ${msg.slice(0, 200)}`;
 }
 
 export async function diagnoseLivekit(): Promise<LivekitDiagnostic> {
