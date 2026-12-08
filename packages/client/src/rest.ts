@@ -2379,10 +2379,23 @@ export class RestClient {
 
   /**
    * Recent pokes RECEIVED by the current user on a 1:1 DM, newest first, capped
-   * at 6. Feeds the poke button's history popover.
+   * at 6. Feeds the poke button's history popover. Listing them marks them
+   * seen: `unread` is how many weren't before this call (absent from servers
+   * older than the badge). On servers with READY features.poke_state that
+   * also marks the DM's pending poke seen (POKE_STATE to your other devices)
+   * — it stays pending until answered or dismissed.
    */
-  listPokes(channelId: string): Promise<{ pokes: PokeHistoryEntry[] }> {
+  listPokes(channelId: string): Promise<{ pokes: PokeHistoryEntry[]; unread?: number }> {
     return this.request('GET', `/channels/${channelId}/pokes`);
+  }
+
+  /**
+   * Dismiss the DM's pending poke without poking back (servers with READY
+   * features.poke_state). Clears it on all of your devices (POKE_STATE
+   * pending: null). Idempotent. An older server answers 404: dismiss locally.
+   */
+  dismissPoke(channelId: string): Promise<{ ok: boolean }> {
+    return this.request('POST', `/channels/${channelId}/pokes/dismiss`);
   }
 
   /**

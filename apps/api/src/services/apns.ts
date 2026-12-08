@@ -33,6 +33,7 @@ import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { runBounded, PUSH_FANOUT_CONCURRENCY } from '../lib/concurrency';
 import type { PushPayload } from './push';
+import { APNS_MAX_PAYLOAD_BYTES, fitPushData, utf8Bytes } from './pushBudget';
 
 let configured = false;
 let signingKey: Awaited<ReturnType<typeof importPKCS8>> | null = null;
@@ -216,8 +217,9 @@ function sendOne(
   });
 }
 
-/** Map our cross-platform PushPayload onto an APNs `aps` payload. */
-function buildApnsPayload(payload: PushPayload): string {
+/** Map our cross-platform PushPayload onto an APNs `aps` payload. Exported for
+ *  tests; pure (no I/O). */
+export function buildApnsPayload(payload: PushPayload): string {
   const aps: Record<string, unknown> = {
     alert: { title: payload.title, body: payload.body },
     sound: 'default',
@@ -234,14 +236,21 @@ function buildApnsPayload(payload: PushPayload): string {
   // The category selects which inline actions the native client renders
   // (registered as UNNotificationCategory): 'call' → Answer / Decline;
   // 'message' → an inline Reply text field (iPhone keyboard + Apple Watch
-  // dictation/scribble).
-  if (payload.kind === 'call' || payload.kind === 'message') aps.category = payload.kind;
+  // dictation/scribble); 'poke' (an explicit `category`, pokes have no
+  // `kind`) → Poke back. An app that never registered a category just shows
+  // the notification without actions.
+  if (payload.category) aps.category = payload.category;
+  else if (payload.kind === 'call' || payload.kind === 'message') aps.category = payload.kind;
   // Carry routing data at the top level so the app's tap handler can read it
   // (Capacitor surfaces non-`aps` keys as notification.data).
   const data: Record<string, unknown> = { ...(payload.data ?? {}) };
   if (payload.url) data.url = payload.url;
   if (payload.kind) data.kind = payload.kind;
-  return JSON.stringify({ aps, ...data });
+  // APNs refuses a payload over 4 KB outright (PayloadTooLarge): no
+  // notification at all. Measure the final JSON and, if it's over, drop the
+  // optional extras (image address, avatar, group name, then the E2EE
+  // ciphertext) until it fits — see services/pushBudget.ts.
+  return fitPushData(data, (d) => JSON.stringify({ aps, ...d }), APNS_MAX_PAYLOAD_BYTES, utf8Bytes);
 }
 
 /**

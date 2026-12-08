@@ -200,9 +200,36 @@ export interface PushPayload {
       have messages" even while the app is closed. 0 clears it. Ignored by Web
       Push. */
   badge?: number;
+  /** iOS: the notification category (APNs `aps.category`), which picks the
+      actions the app registered for it. Defaults to `kind` for 'call' /
+      'message'; set it for a category with no `kind` of its own ('poke' →
+      a Poke back action). An app that never registered the category shows
+      no actions — nothing breaks. Not sent to FCM (Android keys off `data`). */
+  category?: 'poke';
 }
 
 type WebPushSub = typeof schema.pushSubscriptions.$inferSelect;
+
+/** `data` keys only the native notification extensions use: the E2EE
+ *  caption's ciphertext and the encrypted thumbnail's address. */
+const NATIVE_ONLY_DATA_KEYS = ['e2ee', 'e2eeImageUrl'] as const;
+
+/**
+ * The Web Push body: the payload as JSON, minus what only the native apps can
+ * use. The service worker holds no E2EE key, so the ciphertext (up to 3300
+ * characters) and the encrypted thumbnail's address are dead weight there —
+ * and a Web Push record is capped near 4 KB, which the ciphertext alone
+ * nearly fills. Exported for tests.
+ */
+export function webPushBody(payload: PushPayload): string {
+  const data = payload.data;
+  if (!data || !NATIVE_ONLY_DATA_KEYS.some((k) => k in data)) return JSON.stringify(payload);
+  const kept: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (!(NATIVE_ONLY_DATA_KEYS as readonly string[]).includes(k)) kept[k] = v;
+  }
+  return JSON.stringify({ ...payload, data: kept });
+}
 
 /**
  * Deliver one Web Push to one subscription. Returns true on success. Prunes
@@ -299,7 +326,7 @@ export async function sendToUser(
   // the loop below is a no-op, leaving the APNs leg to do the work.
   const subs = configured ? await listSubscriptions(userId) : [];
 
-  const body = JSON.stringify(payload);
+  const body = webPushBody(payload);
 
   // Run in parallel — each push is an outbound HTTPS request; serializing
   // would add 100s of ms per device for a user with multiple subscriptions.
@@ -367,7 +394,7 @@ export async function sendToUsers(
       for (const uid of userIds) {
         const subs = byUser.get(uid.toString());
         if (!subs || subs.length === 0) continue;
-        const body = JSON.stringify(payloadFor(uid));
+        const body = webPushBody(payloadFor(uid));
         for (const sub of subs) {
           tasks.push(async () => {
             if (await sendWebPushOne(sub, body)) delivered++;

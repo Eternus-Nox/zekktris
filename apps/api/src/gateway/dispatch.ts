@@ -389,10 +389,12 @@ export function typingStart(payload: {
 }
 
 /**
- * A poke / nudge. Ephemeral — creates NO message and no history; it's purely a
- * notification. Goes to the DM channel audience; recipients surface it
- * transiently and skip it if they're the initiator. (A closed app is reached by
- * the push the route sends alongside this.)
+ * A poke / nudge. Creates NO message (it must not clutter the DM); it's a
+ * notification. Goes to the DM channel audience; recipients surface it and
+ * skip it if they're the initiator. (A closed app is reached by the push the
+ * route sends alongside this.) `id` / `created_at` are the stored poke's, so
+ * a client can match the live event to the DM list's `pendingPoke` and the
+ * POKE_STATE frames about the same poke.
  */
 export function poke(payload: {
   channelId: bigint;
@@ -400,6 +402,8 @@ export function poke(payload: {
   emoji: string;
   initiatorId: bigint;
   initiatorName: string;
+  id: bigint;
+  createdAt: Date;
 }): void {
   publish(
     GatewayEvent.POKE,
@@ -409,8 +413,40 @@ export function poke(payload: {
       emoji: payload.emoji,
       initiator_id: payload.initiatorId.toString(),
       initiator_name: payload.initiatorName,
+      id: payload.id.toString(),
+      created_at: payload.createdAt.toISOString(),
     },
     { kind: 'channel', channelId: payload.channelId, guildId: null },
+  );
+}
+
+/** POKE_STATE's `pending` (snake_case like POKE). */
+export interface PokeStatePendingWire {
+  id: string;
+  poke_type: string;
+  emoji: string;
+  initiator_id: string;
+  created_at: string;
+  count: number;
+  seen: boolean;
+}
+
+/**
+ * The user's pending poke on one DM changed (seen, answered, dismissed) —
+ * push the new state to THEIR OWN connections only, like CHANNEL_ACK, so a
+ * poke answered or dismissed on one device clears on the others. Never sent
+ * to the poker: whether their poke was looked at or answered is the
+ * recipient's business. `pending` null = nothing pending there any more.
+ */
+export function pokeState(args: {
+  userId: bigint;
+  channelId: bigint;
+  pending: PokeStatePendingWire | null;
+}): void {
+  publish(
+    GatewayEvent.POKE_STATE,
+    { channel_id: args.channelId.toString(), pending: args.pending },
+    { kind: 'user', userId: args.userId },
   );
 }
 

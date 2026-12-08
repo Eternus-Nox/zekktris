@@ -28,6 +28,7 @@ import { db, schema } from '../db';
 import { env } from '../env';
 import { runBounded, PUSH_FANOUT_CONCURRENCY } from '../lib/concurrency';
 import type { PushPayload } from './push';
+import { FCM_MAX_DATA_BYTES, fitPushData, utf8Bytes } from './pushBudget';
 
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
@@ -104,8 +105,9 @@ async function accessToken(): Promise<string> {
   return json.access_token;
 }
 
-/** Map our cross-platform PushPayload onto an FCM v1 message for one token. */
-function buildFcmMessage(payload: PushPayload, token: string): Record<string, unknown> {
+/** Map our cross-platform PushPayload onto an FCM v1 message for one token.
+ *  Exported for tests; pure (no I/O). */
+export function buildFcmMessage(payload: PushPayload, token: string): Record<string, unknown> {
   // DATA-ONLY message — deliberately NO top-level `notification` block. With a
   // notification block the OS draws the banner itself and the app's
   // onMessageReceived never runs while backgrounded/killed; data-only makes it
@@ -117,17 +119,27 @@ function buildFcmMessage(payload: PushPayload, token: string): Record<string, un
   //
   // FCM `data` values MUST be strings. Carry routing data (channelId, url, kind,
   // e2ee ciphertext) plus the notification content the client needs to render.
-  const data: Record<string, string> = {};
-  for (const [k, v] of Object.entries(payload.data ?? {})) {
-    if (v !== undefined && v !== null) data[k] = typeof v === 'string' ? v : String(v);
-  }
-  if (payload.url) data.url = payload.url;
-  if (payload.kind) data.kind = payload.kind;
-  // Notification content now travels in `data` for the client to render.
-  data.title = payload.title;
-  data.body = payload.body;
-  if (payload.tag) data.tag = payload.tag;
-  if (payload.badge !== undefined) data.badge = String(payload.badge);
+  const render = (extra: Record<string, unknown>): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== undefined && v !== null) out[k] = typeof v === 'string' ? v : String(v);
+    }
+    if (payload.url) out.url = payload.url;
+    if (payload.kind) out.kind = payload.kind;
+    // Notification content now travels in `data` for the client to render.
+    out.title = payload.title;
+    out.body = payload.body;
+    if (payload.tag) out.tag = payload.tag;
+    if (payload.badge !== undefined) out.badge = String(payload.badge);
+    return out;
+  };
+  // FCM refuses a data payload over 4 KB with INVALID_ARGUMENT — the message
+  // is lost (and that answer used to get the token deleted, see sendFcmOne).
+  // Drop the optional extras (image address, avatar, group name, then the
+  // E2EE ciphertext) until it fits — see services/pushBudget.ts.
+  const data = fitPushData(payload.data ?? {}, render, FCM_MAX_DATA_BYTES, (d) =>
+    utf8Bytes(JSON.stringify(d)),
+  );
 
   return {
     token,
@@ -160,7 +172,8 @@ async function listAndroidTokens(userId: bigint): Promise<Array<{ token: string 
 /**
  * Deliver a push to all of a user's Android (FCM) devices. Returns the number
  * of successful sends. Non-fatal: any failure is logged; permanently-invalid
- * tokens (UNREGISTERED / INVALID_ARGUMENT) are pruned.
+ * tokens (UNREGISTERED, or an INVALID_ARGUMENT about the token itself — see
+ * isPermanentFcmFailure) are pruned.
  */
 export async function sendToUserFcm(userId: bigint, payload: PushPayload): Promise<number> {
   if (!configured && !(await initFcm())) return 0;
@@ -193,11 +206,59 @@ function fcmSendUrl(): string {
   return `https://fcm.googleapis.com/v1/projects/${env.FCM_PROJECT_ID as string}/messages:send`;
 }
 
+/** The FCM v1 error body (google.rpc.Status). */
+interface FcmErrorBody {
+  error?: {
+    code?: number;
+    status?: string;
+    message?: string;
+    details?: Array<{
+      '@type'?: string;
+      errorCode?: string;
+      fieldViolations?: Array<{ field?: string; description?: string }>;
+    }>;
+  };
+}
+
+/**
+ * Does this FCM failure mean the device TOKEN is dead, so the registration
+ * should be deleted? Pure; exported for tests.
+ *
+ *   - 404 / NOT_FOUND / UNREGISTERED: the app was uninstalled or the token
+ *     rotated. Dead.
+ *   - 400 INVALID_ARGUMENT: only when the error is ABOUT THE TOKEN — its
+ *     message names the registration token, or a field violation points at
+ *     `message.token`. INVALID_ARGUMENT is also what FCM answers for a bad
+ *     MESSAGE (most commonly "message too big", a data payload over 4 KB),
+ *     and treating that as a dead token silently unregistered a working
+ *     Android phone because of one oversized notification.
+ *
+ * Everything else (quota, 5xx, auth) is transient: keep the token.
+ */
+export function isPermanentFcmFailure(httpStatus: number, body: unknown): boolean {
+  const err = (body as FcmErrorBody | null)?.error;
+  const status = err?.status ?? '';
+  const details = Array.isArray(err?.details) ? err!.details : [];
+  if (httpStatus === 404 || status === 'NOT_FOUND' || status === 'UNREGISTERED') return true;
+  if (details.some((d) => d?.errorCode === 'UNREGISTERED')) return true;
+  if (httpStatus === 400 && status === 'INVALID_ARGUMENT') {
+    const namesToken =
+      /registration token/i.test(err?.message ?? '') ||
+      details.some((d) =>
+        (d?.fieldViolations ?? []).some(
+          (v) => v?.field === 'message.token' || /registration token/i.test(v?.description ?? ''),
+        ),
+      );
+    return namesToken;
+  }
+  return false;
+}
+
 /**
  * Deliver one FCM message to one Android token. Returns true on success.
- * Prunes permanently-dead tokens (404/UNREGISTERED/NOT_FOUND/INVALID_ARGUMENT)
- * and bumps lastUsedAt on success. Shared by the single-user and bulk paths so
- * the prune semantics can't drift between them.
+ * Prunes permanently-dead tokens (see isPermanentFcmFailure) and bumps
+ * lastUsedAt on success. Shared by the single-user and bulk paths so the
+ * prune semantics can't drift between them.
  */
 async function sendFcmOne(
   token: string,
@@ -222,20 +283,15 @@ async function sendFcmOne(
         .catch(() => undefined);
       return true;
     }
-    // 404 (NOT_FOUND/UNREGISTERED) or 400 (INVALID_ARGUMENT) = the token is
-    // dead (app uninstalled / token rotated). Prune so we stop trying.
-    let reason = '';
+    let body: unknown = null;
     try {
-      const body = (await res.json()) as { error?: { status?: string; message?: string } };
-      reason = body.error?.status ?? body.error?.message ?? '';
+      body = await res.json();
     } catch {
       /* non-JSON error body */
     }
-    const permanent =
-      res.status === 404 ||
-      reason === 'UNREGISTERED' ||
-      reason === 'NOT_FOUND' ||
-      (res.status === 400 && reason === 'INVALID_ARGUMENT');
+    const errBody = body as FcmErrorBody | null;
+    const reason = errBody?.error?.status ?? errBody?.error?.message ?? '';
+    const permanent = isPermanentFcmFailure(res.status, body);
     if (permanent) {
       void db
         .delete(schema.apnsDeviceTokens)

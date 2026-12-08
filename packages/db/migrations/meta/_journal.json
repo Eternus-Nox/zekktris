@@ -960,6 +960,13 @@
       "when": 1785723530000,
       "tag": "0137_achievements_catalog",
       "breakpoints": true
+    },
+    {
+      "idx": 137,
+      "version": "7",
+      "when": 1785809930000,
+      "tag": "0138_poke_pending",
+      "breakpoints": true
     }
   ]
 }

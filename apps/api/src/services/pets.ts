@@ -80,9 +80,10 @@ export interface PetDTO {
   status: PetStatus;
   invitedBy: string | null;
   name: string;
-  /** The pet's own colour, the same for both people (READY
-   *  features.zekk_pet_color): every app draws the egg and every later stage
-   *  in it, never in the viewer's theme. */
+  /** The pet's own colour, the same for both people. Apps drew the pet in it
+   *  only while READY carried features.zekk_pet_color; servers no longer
+   *  advertise that (pets follow each viewer's own theme again), so current
+   *  apps ignore this. Still sent — harmless, and a rollback stays simple. */
   color: PetColorId;
   level: number;
   stage: PetStage;

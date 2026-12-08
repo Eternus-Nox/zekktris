@@ -682,9 +682,18 @@ async function handleIdentify(conn: Connection, payload: IdentifyPayload | undef
       // Clients switch to activity reporting (and stop PATCHing status
       // automatically) only when they see presence_activity, show the
       // Zekk Pet UI (pet routes, DM_PET_UPDATE, 'system_pet') only with
-      // zekk_pet, and offer the egg-colour picker (pets carry a colour of
-      // their own; the invite takes `{ color }`) only with zekk_pet_color.
-      features: { presence_activity: true, zekk_pet: true, zekk_pet_color: true },
+      // zekk_pet, and keep pokes pending until answered (the DM list's
+      // `pendingPoke`, POKE_STATE, …/pokes/dismiss) only with poke_state.
+      //
+      // zekk_pet_color is deliberately NOT advertised any more: pets follow
+      // each viewer's own theme again (everyone sees the pet in their own
+      // theme's colours), and installed apps offer the egg-colour picker
+      // only while they see this flag. The colour plumbing behind it stays
+      // as it is — dm_pets.color, PetDTO.color and the optional `{ color }`
+      // on POST …/pet/invite are still accepted and sent — because it is
+      // harmless without the flag (apps that lack it ignore them) and keeps
+      // a rollback, or an app still on an older build, simple.
+      features: { presence_activity: true, zekk_pet: true, poke_state: true },
     }),
   );
 

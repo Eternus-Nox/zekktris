@@ -385,6 +385,18 @@ export async function blockUser(userId: bigint, targetId: bigint): Promise<void>
       .insert(schema.relationships)
       .values({ userId, targetId, type: 'blocked' });
   });
+
+  // A block answers every poke either of them sent the other: the pending
+  // state already hides them while the block stands, but resolving clears
+  // them from both people's screens now and keeps them from coming back if
+  // the block is lifted within the pending window. Best-effort — the block
+  // itself has committed.
+  try {
+    const { resolvePendingBetween } = await import('./pokes');
+    await resolvePendingBetween(userId, targetId);
+  } catch {
+    // Decorative state; never fail a block over it.
+  }
 }
 
 /**

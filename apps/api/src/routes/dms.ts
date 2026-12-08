@@ -30,6 +30,7 @@ import { isBlockedEitherWay } from '../services/relationships';
 import { RateLimiter } from '../lib/rateLimit';
 import { DISAPPEARING_MAX_SECONDS, DISAPPEARING_MIN_SECONDS } from '../lib/disappearing';
 import * as pets from '../services/pets';
+import * as pokes from '../services/pokes';
 import { PET_COLOR_IDS, normalizePetName, type PetColorId } from '@zekktris/shared/pets';
 import { log } from '../log';
 
@@ -108,6 +109,18 @@ dmsRouter.get('/', async (c) => {
   } catch {
     // table missing / transient DB error — DMs must still load.
   }
+  // Pending pokes (READY features.poke_state): the newest unanswered poke the
+  // caller got in each 1:1 DM, so every device shows "they poked you" however
+  // long the app was closed — the live POKE event alone reached only an app
+  // connected at that moment. Intent tokens read this route too, so the watch
+  // gets it for free. Decorative, like the streak: a failure (migration 0138
+  // not applied, a DB blip) just means no pending pokes.
+  let pendingPokes = new Map<string, pokes.PendingPoke>();
+  try {
+    pendingPokes = await pokes.pendingForUser(userId);
+  } catch {
+    // DMs must still load.
+  }
   return c.json({
     channels: list.map((ch) => {
       const recips = recipientsByChannel.get(ch.id.toString()) ?? [];
@@ -115,6 +128,10 @@ dmsRouter.get('/', async (c) => {
       const dto = toChannel(ch, null, recips, suppressed) as unknown as Record<string, unknown>;
       const streak = streaks.get(ch.id.toString()) ?? 0;
       if (streak > 0) dto.streak = streak;
+      // Absent when nothing is pending (like `streak`), so older servers and
+      // "nothing pending" read the same.
+      const pending = ch.type === 'dm' ? pendingPokes.get(ch.id.toString()) : undefined;
+      if (pending) dto.pendingPoke = pokes.toPendingPokeDTO(pending);
       return dto;
     }),
   });
@@ -469,8 +486,11 @@ const petInviteSchema = z.object({
 
 /** POST /invite — ask the other person to adopt a pet together. 409 when the
     streak isn't alive and 3+ days, or a pet / invite already exists.
-    Optional body `{ color }` (READY features.zekk_pet_color): the egg's
-    colour; without one the pet gets its DM's colour. */
+    Optional body `{ color }`: the egg's colour; without one the pet gets its
+    DM's colour. Apps offered it only with READY features.zekk_pet_color,
+    which servers no longer advertise (pets follow each viewer's own theme
+    again), so current apps send no body; still accepted so an app on an
+    older build that sends it keeps working. */
 dmsRouter.post(
   '/:channelId/pet/invite',
   validate('param', z.object({ channelId: snowflakeSchema })),

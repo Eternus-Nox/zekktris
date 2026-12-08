@@ -20,6 +20,7 @@
  * "newest 6 for this recipient on this channel" prune and the history
  * read.
  */
+import { sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
@@ -61,6 +62,19 @@ export const pokes = pgTable(
      * badge for old pokes at rollout — see migration 0120.)
      */
     seen: boolean('seen').notNull().default(false),
+    /**
+     * The recipient has ANSWERED this poke: poked back, sent a (live, not
+     * scheduled) message in the DM, or dismissed it — or blocked the poker.
+     * An unresolved poke from the last 72 hours is the DM's "pending poke"
+     * (services/pokes.ts): it rides on the DM list (`pendingPoke`) and the
+     * POKE_STATE gateway event so every device of the recipient can show
+     * "they poked you" until it is answered, however long the app was closed.
+     *
+     * Opening the DM is not answering: that only flips `seen`. Resolving also
+     * sets `seen`. (Pre-existing rows were migrated in as `true`, so nobody
+     * got a burst of old pokes at rollout — see migration 0138.)
+     */
+    resolved: boolean('resolved').notNull().default(false),
   },
   (t) => ({
     byChannelRecipient: index('idx_pokes_channel_recipient_id').on(
@@ -68,6 +82,11 @@ export const pokes = pgTable(
       t.recipientId,
       t.id,
     ),
+    // Unresolved rows only: the pending-poke read and the resolve UPDATE that
+    // every live 1:1 send runs (usually matching nothing).
+    pending: index('idx_pokes_pending')
+      .on(t.recipientId, t.channelId, t.id)
+      .where(sql`resolved = false`),
   }),
 );
 

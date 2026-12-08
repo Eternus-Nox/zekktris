@@ -12,7 +12,7 @@
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { and, asc, desc, eq, exists, inArray, isNull, like, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, exists, ilike, inArray, isNull, like, ne, or, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
@@ -681,9 +681,11 @@ export type DisableE2eeResult =
  * only lock out old clients without stopping anyone.
  *
  * "Purge" means hard delete of messages whose content begins with the
- * `zkE2EE/` wire-format prefix. Plaintext messages from before E2EE was
- * enabled (or any window when it was off) are preserved — turning E2EE off
- * wipes the now-undecryptable ciphertext while sparing plaintext history.
+ * `zkE2EE/` wire-format prefix, or that carry an encrypted (`.zke`)
+ * attachment — a voice note or an uncaptioned photo has no text at all.
+ * Plaintext messages from before E2EE was enabled (or any window when it was
+ * off) are preserved — turning E2EE off wipes the now-undecryptable
+ * ciphertext while sparing plaintext history.
  *
  * The verifier read, the message delete, and the state clear all run in one
  * transaction: the check can't race the purge, and a crash mid-way can't
@@ -724,14 +726,37 @@ export async function disableE2eeAndPurge(
     // zkE2EE/3:) automatically participate without code change. Pet notices
     // are never ciphertext (their names are defused, and they can't be
     // deleted), whatever their content looks like.
+    //
+    // ...and every message carrying an ENCRYPTED ATTACHMENT (a `.zke` file),
+    // caption or not. A voice note never has text, and neither does a photo
+    // sent without a caption, so matching the content alone left those
+    // behind as blobs nobody can ever decrypt again — the key is gone with
+    // the passphrase. A `.zke` name is only ever produced by an encrypting
+    // client (the encrypted thumbnail rows carry it too, and belong to the
+    // same message). Case-insensitive like the send route's own `.zke`
+    // checks. Their files are reclaimed by the upload GC once the rows are
+    // gone (the attachment rows cascade with the message).
     const encryptedRows = await tx
       .select({ id: schema.messages.id })
       .from(schema.messages)
       .where(
         and(
           eq(schema.messages.channelId, channelId),
-          like(schema.messages.content, 'zkE2EE/%'),
           ne(schema.messages.type, 'system_pet'),
+          or(
+            like(schema.messages.content, 'zkE2EE/%'),
+            exists(
+              tx
+                .select({ one: sql`1` })
+                .from(schema.attachments)
+                .where(
+                  and(
+                    eq(schema.attachments.messageId, schema.messages.id),
+                    ilike(schema.attachments.filename, '%.zke'),
+                  ),
+                ),
+            ),
+          ),
         ),
       );
     const purgedMessageIds = encryptedRows.map((r) => r.id);

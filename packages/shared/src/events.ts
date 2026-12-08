@@ -105,13 +105,39 @@ export const GatewayEvent = {
   // `chosen_status`.
   PRESENCE_UPDATE: 'PRESENCE_UPDATE',
 
-  // Poke / nudge — an EPHEMERAL notification (no stored message, no history).
-  // Payload: { channel_id, poke_type, emoji, initiator_id, initiator_name }.
-  // Sent to the DM channel audience; the recipient's clients surface it
-  // transiently (a toast on phone/web, a big-emoji flash + haptic on the
-  // watch). The sender is skipped client-side via initiator_id. A backgrounded
-  // recipient gets the big-emoji push instead.
+  // Poke / nudge — a notification, not a message: it creates no message row
+  // and never moves the DM's unread marker. Payload:
+  //   { channel_id, poke_type, emoji, initiator_id, initiator_name,
+  //     id, created_at }
+  // `id` (snowflake string) and `created_at` (ISO-8601) are the stored poke's
+  // — the same id the DM list's `pendingPoke` and POKE_STATE carry, so a
+  // client can dedupe a poke it already knows. Both are absent from servers
+  // older than features.poke_state. Sent to the DM channel audience (both
+  // people's connections); the recipient's clients surface it (a toast on
+  // phone/web, a big-emoji flash + haptic on the watch), and the poker's own
+  // devices skip it via initiator_id. A backgrounded recipient gets the push.
+  // Each poke is also kept in a small per-DM history (GET
+  // /channels/:id/pokes) and, until answered, is that DM's pending poke.
   POKE: 'POKE',
+
+  // The current user's PENDING poke on one 1:1 DM changed. Sent ONLY to that
+  // user's own connections (user audience) — the poker is never told whether
+  // their poke was seen or answered. Payload (snake_case like POKE):
+  //   { channel_id,
+  //     pending: { id, poke_type, emoji, initiator_id, created_at, count,
+  //                seen } | null }
+  // `pending` is the newest unanswered poke they received in that DM in the
+  // last 72 hours (the DM list's `pendingPoke`), or null once there is none.
+  // `count` = unanswered pokes in that DM (at most 6, the history buffer);
+  // `seen` = every one of them has been looked at (GET /channels/:id/pokes).
+  // Fired when:
+  //   - they look at the DM's pokes (GET …/pokes flips them seen) → seen:true
+  //   - they answer: poke back, send a live message in the DM (a scheduled
+  //     message firing is NOT an answer), or POST …/pokes/dismiss → null
+  //   - they block the poker, or the poker blocks them → null
+  // A NEW poke arrives as POKE, not as POKE_STATE: on it, clients mark the DM
+  // pending (unseen) themselves. Only on servers with features.poke_state.
+  POKE_STATE: 'POKE_STATE',
 
   // User
   USER_UPDATE: 'USER_UPDATE',
@@ -374,12 +400,23 @@ export interface ReadyFeatures {
   /** The server has Zekk Pets (GET/POST /users/@me/channels/:id/pet…,
    *  DM_PET_UPDATE, 'system_pet' notices). Clients hide the pet UI without it. */
   zekk_pet?: true;
-  /** Pets have a colour of their own (PetDTO.color, the same for both
-   *  people) and POST …/pet/invite takes an optional `{ color }`. Clients
-   *  offer the egg-colour picker only with it; without it they invite with
-   *  no body and draw a pet with no colour in its DM's colour
-   *  (petColorForChannel). It covers the six colours of PET_COLOR_IDS as
-   *  first shipped; the invite rejects any other id (400), so a colour added
-   *  later needs a flag of its own before apps may offer it. */
+  /** NO LONGER SENT: pets follow each viewer's own theme again (each person
+   *  sees the pet in their own theme's colours), so current servers leave
+   *  this out and installed apps stop offering the egg-colour picker.
+   *
+   *  Its meaning, for apps that still read it: pets have a colour of their
+   *  own (PetDTO.color, the same for both people) and POST …/pet/invite takes
+   *  an optional `{ color }`; clients offered the egg-colour picker only with
+   *  it. The server still accepts `{ color }` on the invite and still sends
+   *  PetDTO.color (harmless, keeps a rollback simple) — apps without the flag
+   *  must simply not use them. Kept in the type so older app code compiles. */
   zekk_pet_color?: true;
+  /** Pokes have a durable PENDING state: each 1:1 DM in GET
+   *  /users/@me/channels may carry `pendingPoke` (the newest poke you got
+   *  there in the last 72 h that you haven't answered), POKE carries the
+   *  poke's `id` + `created_at`, POKE_STATE keeps your devices in step, and
+   *  POST /channels/:id/pokes/dismiss clears it. Answering = poking back or
+   *  sending a message in the DM. Without the flag, keep the old in-memory
+   *  behaviour (a pill from the live POKE, cleared on open). */
+  poke_state?: true;
 }

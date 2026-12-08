@@ -47,6 +47,8 @@ import * as dms from '../services/dms';
 import * as uploads from '../services/uploads';
 import * as readStates from '../services/readStates';
 import * as threads from '../services/threads';
+import * as pokesSvc from '../services/pokes';
+import * as messagePush from '../services/messagePush';
 import * as dispatch from '../gateway/dispatch';
 import { registry } from '../gateway/registry';
 import { writeAudit } from '../services/audit';
@@ -218,12 +220,15 @@ const sendMessageSchema = z.object({
 //
 // A poke is a lightweight nudge — a way to notify someone. It creates NO
 // message and does NOT bump lastMessageId (it must not clutter the DM), riding
-// a dedicated POKE gateway event + a big-emoji push. Connected clients surface
-// it transiently (phone/web toast, watch big-emoji flash + haptic); a closed
-// app is reached by the push (body = the emoji, no text). A small bounded
-// history (newest 6 per recipient) IS kept so the poke button can show recent
-// pokes and offer a poke-back — read via GET /:channelId/pokes below.
-// DM-1:1 only; throttled to one poke per target per 10s.
+// a dedicated POKE gateway event + a push ("👉 poked you", with the emoji as a
+// big image on iOS). Connected clients surface it (phone/web toast, watch
+// big-emoji flash + haptic); a closed app is reached by the push. A small
+// bounded history (newest 6 per recipient) IS kept so the poke button can show
+// recent pokes and offer a poke-back — read via GET /:channelId/pokes below —
+// and the newest unanswered one is the recipient's PENDING poke on the DM
+// (services/pokes.ts) until they poke back, message, or dismiss it.
+// DM-1:1 only, behind the same block/supervision gates as a message;
+// throttled to one poke per target per 10s.
 const pokeSchema = z.object({
   pokeType: z.enum(['poke', 'heart', 'wave', 'like', 'fire']),
 });
@@ -245,6 +250,29 @@ messagesRouter.post(
     const ctx = await loadChannelContext(channelId, userId);
     if (!ctx.isDM || ctx.channel.type !== 'dm') {
       throw errors.badRequest('Pokes are only available in direct messages');
+    }
+
+    // The same 1:1 gates as sending a message (POST /:channelId/messages):
+    // a poke is a notification — a gateway event plus a push — so it must not
+    // reach anyone a message couldn't. Blocking doesn't close the DM, so
+    // without these a blocked user could keep buzzing the person who blocked
+    // them. 404 rather than 403 on a block so the response doesn't reveal
+    // which side blocked; the supervision refusal carries the same
+    // `supervisionRestricted: 'dm'` the send route does, so clients already
+    // explain it.
+    {
+      const other = await dms.getOtherRecipient(channelId, userId);
+      if (other !== null) {
+        const { isBlockedEitherWay } = await import('../services/relationships');
+        if (await isBlockedEitherWay(userId, other)) throw errors.notFound('Channel');
+        if (await supervision.dmBlockedBySupervision(userId, other)) {
+          throw new AppError(
+            'FORBIDDEN',
+            'Direct messages are restricted — connect a guardian to continue',
+            { supervisionRestricted: 'dm' },
+          );
+        }
+      }
     }
 
     const rl = await pokeLimiter.consume(userId.toString());
@@ -270,17 +298,27 @@ messagesRouter.post(
       .limit(1);
     const pokerName = poker?.displayName ?? poker?.username ?? 'Someone';
 
+    // The stored poke's id + time are minted up front so the live event can
+    // carry them: a client matches the POKE to the DM list's `pendingPoke`
+    // and to POKE_STATE by id. (A 1:1 DM has exactly one target; the event
+    // names that one's row.)
+    const pokedAt = new Date();
+    const pokeIds = new Map(others.map((t) => [t, nextSnowflake()] as const));
+
     // A poke rides a live gateway event + a push (below); the sender is skipped
     // client-side via initiator_id. It creates NO message and does NOT bump
     // lastMessageId (it must not clutter the DM), but we DO keep a small bounded
     // history (newest 6 per recipient) so the poke button can show recent pokes
-    // and offer a poke-back.
+    // and offer a poke-back, and the newest unanswered one is the recipient's
+    // pending poke (services/pokes.ts).
     dispatch.poke({
       channelId,
       pokeType,
       emoji: variant.emoji,
       initiatorId: userId,
       initiatorName: pokerName,
+      id: pokeIds.get(others[0]!)!,
+      createdAt: pokedAt,
     });
 
     // Persist the poke: the bounded display buffer (insert + prune to the
@@ -292,15 +330,27 @@ messagesRouter.post(
     // Still best-effort AS A WHOLE: a DB hiccup must never block the live
     // nudge, which has already fired above. Order/prune by the snowflake id
     // (monotonic) to avoid the timestamptz µs/ms comparison foot-gun.
+    //
+    // Poking back ANSWERS: the same transaction resolves the pokes the poker
+    // themselves got in this DM, so their pending poke clears exactly when
+    // the new one is stored (the other side's starts pending).
+    let answeredOwn = false;
     try {
       await db.transaction(async (tx) => {
+        // In a savepoint of its own: answering is a side effect of storing
+        // the poke, and must never cost the poke itself (a server whose
+        // migration 0138 hasn't run has no `resolved` column).
+        answeredOwn = await tx
+          .transaction((sp) => pokesSvc.resolvePendingIn(sp, channelId, userId))
+          .catch(() => false);
         for (const target of others) {
           await tx.insert(schema.pokes).values({
-            id: nextSnowflake(),
+            id: pokeIds.get(target)!,
             channelId,
             initiatorId: userId,
             recipientId: target,
             pokeType,
+            createdAt: pokedAt,
           });
           await tx.execute(sql`
             DELETE FROM pokes
@@ -331,19 +381,20 @@ messagesRouter.post(
       });
     } catch {
       // History + tally are best-effort — the live poke already fired.
+      answeredOwn = false;
+    }
+    // The poker's own devices drop the poke they just answered (after the
+    // commit, so a refetch can't see it still pending).
+    if (answeredOwn) {
+      void pokesSvc.publishPokeState(userId, channelId).catch(() => undefined);
     }
 
     // Zekk Pet care: a poke completes the day's `poke` task, on the UTC day it
     // was handled. Fire-and-forget; a throttled poke (429 above) never gets
-    // here. Only while the pair may DM each other (the send route's 1:1
-    // gates): across a block or a supervision restriction a poke must not
-    // earn points or post a pet notice into the DM.
-    const pokedAt = new Date();
+    // here, and neither does one across a block or a supervision restriction
+    // (the 1:1 gates at the top refuse those), so a poke that lands here may
+    // earn points and post a pet notice into the DM.
     void (async () => {
-      const other = others[0]!;
-      const { isBlockedEitherWay } = await import('../services/relationships');
-      if (await isBlockedEitherWay(userId, other)) return;
-      if (await supervision.dmBlockedBySupervision(userId, other)) return;
       const pets = await import('../services/pets');
       await pets.recordActivity({ channelId, authorId: userId, kind: 'poke', at: pokedAt });
     })()
@@ -364,18 +415,25 @@ messagesRouter.post(
         others.map(async (target) => {
           if (levels.get(target.toString()) === 'nothing') return;
           await sendToUser(target, {
-            // The nudge IS the emoji. On iOS, mutable-content lets the
-            // Notification Service Extension render the emoji as a big centered
-            // image and drop the text (pokeEmoji rides in data); the watch shows
-            // that same enriched notification. Web/fallback shows the emoji as
-            // the body. The sender's name is the title; tag replaces a prior poke
-            // from the same DM rather than stacking.
+            // The sender's name is the title and the body says what happened
+            // ("👉 poked you", "❤️ sent you a heart"): an emoji alone read as
+            // nothing on a lock screen or watch. On iOS, mutable-content lets
+            // the Notification Service Extension add the emoji as a big image
+            // (pokeEmoji rides in data); installed builds of it blank the
+            // body, newer ones keep the words. tag replaces a prior poke from
+            // the same DM rather than stacking.
             title: pokerName,
-            body: variant.emoji,
+            body: `${variant.emoji} ${variant.verb}`,
             url: `/channels/@me/${channelId.toString()}`,
             tag: `poke-${channelId.toString()}`,
             mutableContent: true,
-            data: { pokeEmoji: variant.emoji },
+            // APNs aps.category: apps that register a 'poke' category offer a
+            // Poke back action on the notification; others show none.
+            category: 'poke',
+            // channelId lets a tap open the DM and lets clients clear the
+            // notification when the DM is opened; pokeType is what a
+            // notification Poke back sends back.
+            data: { pokeEmoji: variant.emoji, pokeType, channelId: channelId.toString() },
           }).catch(() => undefined);
         }),
       );
@@ -433,7 +491,7 @@ messagesRouter.get(
     if (unread > 0) {
       // Clearing the badge is best-effort — the history itself already
       // rendered, and the next open re-acks whatever is still unseen.
-      await db
+      const flipped = await db
         .update(schema.pokes)
         .set({ seen: true })
         .where(
@@ -443,7 +501,14 @@ messagesRouter.get(
             eq(schema.pokes.seen, false),
           ),
         )
-        .catch(() => undefined);
+        .returning({ id: schema.pokes.id })
+        .catch(() => []);
+      // Looking is not answering: a pending poke stays pending, now seen —
+      // tell the user's other devices so their badges calm down too
+      // (POKE_STATE, their own connections only). Best-effort.
+      if (flipped.length > 0) {
+        await pokesSvc.publishPokeState(userId, channelId).catch(() => undefined);
+      }
     }
 
     return c.json({
@@ -458,6 +523,40 @@ messagesRouter.get(
         initiatorName: r.displayName ?? r.username ?? 'Someone',
       })),
     });
+  },
+);
+
+// ═══════════════════════════════════════════════════════════════════════════
+// POST /:channelId/pokes/dismiss — "seen it, not poking back"
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Resolves the caller's pending poke on this 1:1 DM without answering it (the
+// × on the pokes strip / pending bar), on every one of their devices
+// (POKE_STATE). Idempotent: nothing pending is still `{ ok: true }`. Not open
+// to intent tokens (they aren't on the auth allowlist): the watch answers a
+// poke by poking back. Only on servers with READY features.poke_state; an
+// app talking to an older server gets a 404 here and dismisses locally.
+messagesRouter.post(
+  '/:channelId/pokes/dismiss',
+  validate('param', z.object({ channelId: snowflakeSchema })),
+  async (c) => {
+    const userId = requireUserId(c);
+    const channelId = BigInt(c.req.valid('param').channelId);
+    const ctx = await loadChannelContext(channelId, userId);
+    if (!ctx.isDM || ctx.channel.type !== 'dm') {
+      throw errors.badRequest('Pokes are only available in direct messages');
+    }
+    try {
+      await pokesSvc.resolvePending(channelId, userId);
+    } catch (err) {
+      // Decorative state (and a server mid-migration has no `resolved`
+      // column, so nothing can be pending there to dismiss).
+      log.warn('poke dismiss failed', {
+        channelId: channelId.toString(),
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return c.json({ ok: true }, 200);
   },
 );
 
@@ -801,7 +900,24 @@ messagesRouter.post(
         throw errors.badRequest('Voice messages require exactly one attached audio file');
       }
       const f = files[0]!;
-      if (!f.type.startsWith('audio/')) {
+      // An ENCRYPTED voice note in a DM (`<name>.zke`) is ciphertext, and the
+      // apps declare its part as what it is — application/octet-stream (iOS
+      // and web since June) — so demanding audio/* rejected every encrypted
+      // voice note ever sent. Its declared type is meaningless anyway: every
+      // `.zke` is stored as application/octet-stream whatever it claims
+      // (normalizeContentType), and the server can't look inside. So in a DM
+      // a `.zke` part is accepted as the voice note whatever type it
+      // declares; newer apps declare audio/* for it so OLDER servers (which
+      // still have the audio/* check) take it too. Plaintext voice still has
+      // to be audio/*, and in a guild channel (no E2EE there) so does a
+      // `.zke`. The supervised-pair `.zke` rejection above already ran.
+      //
+      // The inner name ("voice.m4a.zke") is deliberately NOT checked against
+      // a list of audio extensions: it is client-supplied and spoofable, so a
+      // list would add no safety and would only turn away a future app (or
+      // format) whose recorder names its clip differently.
+      const encryptedVoice = ctx.isDM && /\.zke$/i.test(f.name);
+      if (!encryptedVoice && !f.type.startsWith('audio/')) {
         throw errors.badRequest('Voice message attachment must be an audio file');
       }
       if (payload.content && payload.content.trim().length > 0) {
@@ -1216,121 +1332,7 @@ messagesRouter.post(
     // push, which can take 100+ms per device.
     void (async () => {
       try {
-        const { sendToUser } = await import('../services/push');
         const isDM = ctx.isDM;
-
-        // Notification format: title is always the brand ("Zekktris")
-        // and the body carries the actual signal as "name: message".
-        // Rationale: users browse notification trays where the title
-        // doubles as the "which app pinged me" cue; making it the
-        // sender name buries the brand. The body line is where the
-        // content goes, which is also what every modern messaging
-        // app does (Slack, Discord, Signal, iMessage all put their
-        // brand or thread name on top and the actual message text
-        // on the bottom line).
-        //
-        // Truncation budget is bumped from 200 → 230 chars to leave
-        // room for the "name: " prefix (~12-25 chars depending on
-        // display name length) without crowding the message preview.
-        // Web Push payload total stays well under the ~4KB gateway
-        // limit.
-        // E2EE detection. When the content is wrapped in the per-DM
-        // E2EE wire format (`zkE2EE/<v>:<base64>`), the server can't
-        // decrypt it — and surfacing the ciphertext as the body would
-        // produce a useless "zkE2EE/1:AbCd…" preview on the lock
-        // screen. We also hide the sender's name: the user opted into
-        // E2EE for privacy, so leaking metadata (who's messaging
-        // whom) on the lock screen defeats half the point. Generic
-        // title + generic body keep the notification useful (the
-        // user knows SOMETHING happened in Zekktris) without leaking
-        // anything about the conversation.
-        const isE2EEContent = /^zkE2EE\/\d+:/.test(payload.content);
-        const authorName = author?.displayName ?? author?.username ?? 'Someone';
-        const channelName = ctx.channel.name ?? 'a channel';
-        // Budget for the body. APNs caps push body around 240 chars
-        // in practice. The body now contains just the message (and
-        // an optional "  ·  #channelName" suffix for guild mentions),
-        // not "name: message", so we have more room than before. We
-        // subtract the channel marker length for guild messages so
-        // the marker isn't itself truncated.
-        const channelSuffixLen = isDM ? 0 : `  ·  #${channelName}`.length;
-        const remaining = Math.max(40, 230 - channelSuffixLen);
-        const truncatedBody =
-          payload.content.length > remaining
-            ? payload.content.slice(0, remaining - 1) + '…'
-            : payload.content;
-        // For an image attachment, the iOS NSE attaches the actual image, so
-        // give the body a friendly label instead of "(attachment)".
-        const firstImage = saved.find((s) => (s.contentType ?? '').startsWith('image/'));
-        const attachmentLabel = firstImage ? '📷 Photo' : saved.length > 0 ? '📎 Attachment' : '';
-        const messagePart = truncatedBody || attachmentLabel;
-        // Absolute URL the NSE downloads to show the image inline. Non-E2EE only
-        // (E2EE bytes are encrypted and never previewed); prefer the smaller
-        // thumbnail when one exists.
-        const imageUrl =
-          firstImage && !ctx.channel.e2eeEnabled
-            ? `${env.PUBLIC_URL}${firstImage.thumbnail?.url ?? firstImage.url}`
-            : undefined;
-        // Sender's avatar for the iOS communication-notification styling (the
-        // face on the lock screen, and the voice Siri announces through
-        // AirPods). `avatarUrl` is validated `/cdn/...` on write, so the same
-        // PUBLIC_URL join imageUrl uses is safe here — this can never be an
-        // attacker-supplied absolute URL.
-        const senderAvatar = author?.avatarUrl ? `${env.PUBLIC_URL}${author.avatarUrl}` : undefined;
-        // Push notification layout: title is the author's name; body
-        // is just the message text. iOS auto-inserts a "from Zekktris"
-        // subtitle between them for PWA notifications (unremovable —
-        // it's how iOS identifies which installed PWA fired the
-        // push), so the resulting tray entry reads:
-        //
-        //   alice                  ← title (bold)
-        //   from Zekktris          ← iOS-injected, identifies the app
-        //   hey are you free?      ← body (message)
-        //
-        // The author name belongs in the title slot because that's
-        // what the user actually wants to glance-identify. Brand-
-        // first titling ("Zekktris" as headline) reads worse because
-        // iOS already attributes the notification to the app via the
-        // injected subtitle.
-        //
-        // For guild mentions, the channel hint stays in the body
-        // after the message so the user knows which channel they
-        // were @mentioned in.
-        //
-        // E2EE override: when the content is encrypted, we can't show
-        // it. Both title AND body are replaced with privacy-preserving
-        // generic strings so the lock-screen preview doesn't leak
-        // the sender's name OR a useless ciphertext snippet.
-        //
-        // Title: "New message" instead of the brand name. iOS auto-
-        // injects "from Zekktris" as a subtitle for every PWA push
-        // (unremovable — it's how iOS identifies which app fired the
-        // notification), so the layered reading becomes:
-        //
-        //   New message              ← title (this)
-        //   from Zekktris            ← iOS-injected subtitle
-        //   Open app to see message  ← body
-        //
-        // Using "Zekktris" as the title duplicated with the iOS
-        // subtitle and read weirdly ("Zekktris / from Zekktris").
-        // "New message" describes the actual event in a way that
-        // composes well with the iOS-injected line.
-        // Generic (privacy-preserving) vs content-bearing strings. Which a
-        // recipient gets depends on E2EE state and — for DMs — their personal
-        // notification-preview preference (resolved per-recipient below).
-        const genericTitle = 'New message';
-        const genericBody = 'Open app to see message.';
-        const contentTitle = authorName;
-        const contentBody = isDM ? messagePart : `${messagePart}  ·  #${channelName}`;
-        // Guild messages (never E2EE) keep today's behavior.
-        const title = isE2EEContent ? genericTitle : contentTitle;
-        const body = isE2EEContent ? genericBody : contentBody;
-
-        // URL the click should open. For guild channels:
-        // /channels/<guildId>/<channelId>; for DMs: /channels/@me/<channelId>.
-        const url = isDM
-          ? `/channels/@me/${channelId.toString()}`
-          : `/channels/${(ctx.channel.guildId ?? 0n).toString()}/${channelId.toString()}`;
 
         // Recipients (opt-out model). DMs: every other participant. Guild
         // channels (text, forums, threads, announcements): EVERY member who can
@@ -1393,36 +1395,50 @@ messagesRouter.post(
         const allowedTargets = [...allowed.values()];
         if (allowedTargets.length === 0) return;
 
-        // Routing data every message push carries so a tap can deep-link to the
-        // EXACT message (jump/scroll to it) and, in a guild, prefill a reply to
-        // the author. channelId is already in url/tag; messageId + author add a
-        // few small strings and leak nothing new (the recipient can already see
-        // the message + who sent it).
-        const routeData = {
-          channelId: channelId.toString(),
-          messageId: result.message.id.toString(),
-          authorId: userId.toString(),
-          authorName,
-        };
+        // What each recipient's notification says — title, body, media label,
+        // what stays hidden in an encrypted DM, the image addresses, the size
+        // budget — lives in services/messagePush.ts (pure, unit-tested).
+        const pushAttachments: messagePush.MessagePushAttachment[] = saved.map((s, i) => ({
+          filename: s.filename,
+          contentType: s.contentType ?? null,
+          url: s.url,
+          thumbnailUrl: s.thumbnail?.url ?? null,
+          encryptedThumbnail: !!thumbFiles[i],
+        }));
+        // Is the CONVERSATION end-to-end encrypted? An encrypted message (its
+        // text, or any attachment) settles it. Otherwise it is if E2EE is on
+        // for the DM and supervision doesn't suppress it — a supervised pair
+        // must stay plaintext, so a notification Reply there must not
+        // encrypt (the send would be refused). That needs a supervision
+        // read, so it's only made for a plaintext send into a DM flagged
+        // encrypted, which is rare.
+        let conversationE2ee = false;
+        if (isDM && !messagePush.isEncryptedMessage(payload.content, pushAttachments)) {
+          if (ctx.channel.e2eeEnabled) {
+            const other = ctx.channel.type === 'dm' ? targetUserIds[0] : undefined;
+            conversationE2ee =
+              other === undefined ? true : await supervision.isE2eeAllowedBetween(userId, other);
+          }
+        }
+        const pushFor = messagePush.buildMessagePush({
+          isDM,
+          isGroupDM,
+          channelId,
+          guildId: ctx.channel.guildId ?? null,
+          channelName: ctx.channel.name ?? null,
+          nsfw: ctx.channel.nsfw ?? false,
+          messageId: result.message.id,
+          authorId: userId,
+          authorName: author?.displayName ?? author?.username ?? 'Someone',
+          authorAvatarUrl: author?.avatarUrl ?? null,
+          content: payload.content,
+          voiceMessage: !!payload.voiceMessage,
+          attachments: pushAttachments,
+          conversationE2ee,
+          publicUrl: env.PUBLIC_URL,
+        });
 
         if (isDM) {
-          // Per-recipient preview preference. No explicit row → default:
-          // E2EE generic, plaintext shows content (today's behavior). For an
-          // E2EE DM where the recipient opted into content previews, the
-          // server can't render the body (it holds ciphertext, not plaintext),
-          // so it ships the ciphertext + channel id with `mutable-content`: the
-          // iOS Notification Service Extension decrypts on-device and rewrites
-          // the body. Clients without the extension (web, or iOS before the
-          // key is available) fall back to the "Encrypted message" body. The
-          // ciphertext is only attached when it fits APNs' ~4 KB payload budget
-          // with headroom; larger messages just show the fallback.
-          // APNs rejects a payload over ~4 KB outright — no notification at
-          // all — and nothing downstream checks the size, so this cap is the
-          // only guard. Trimmed from 3500 to make room for the
-          // communication-notification fields (`senderAvatar` is a ~90-char
-          // absolute CDN URL, plus a group name); the headroom pays for the
-          // title, body, routing data and badge that ride alongside.
-          const E2EE_PUSH_MAX = 3300;
           // Per-recipient preview prefs + app-icon badge counts are independent
           // bulk reads — run them in parallel instead of serially. (Guild
           // branch keeps its single badge await; nothing to parallelize there.)
@@ -1430,73 +1446,11 @@ messagesRouter.post(
             dms.getDmNotificationPrefsForChannel(channelId, allowedTargets),
             readStates.unreadBadgeCounts(allowedTargets),
           ]);
-          // Common fields so every DM notification carries an inline Reply
-          // action: `kind: 'message'` → the Reply category on the client, and
-          // `data` with the channel id + whether the conversation is encrypted
-          // (so the reply handler knows to encrypt on-device before sending).
-          // The channel id is already in `url`/`tag`, so adding it to `data`
-          // leaks nothing new.
-          const replyData = { ...routeData, isE2EE: isE2EEContent };
-          // iOS COMMUNICATION NOTIFICATIONS. The Notification Service Extension
-          // rebuilds these as an INSendMessageIntent, which is what gets the
-          // sender's face onto the lock screen and lets Siri announce the
-          // message through AirPods and take a spoken reply.
-          //
-          // Attached ONLY to payloads that already put the sender's NAME in the
-          // title. The preview-off payload deliberately hides who the message
-          // is from, so it must carry nothing the extension could dress it up
-          // with. The NSE enforces the same rule independently rather than
-          // trusting this — see NotificationService.swift.
-          const commData = {
-            ...(senderAvatar ? { senderAvatar } : {}),
-            ...(isGroupDM ? { groupName: ctx.channel.name ?? 'Group' } : {}),
-          };
-          const common = { url, tag: channelId.toString(), kind: 'message' as const };
           // Bulk fan-out: one token query per transport + bounded send burst,
           // with each recipient's own preview-pref / E2EE / badge payload.
-          await sendToUsers(allowedTargets, (target): PushPayload => {
-            const showContent = prefs.get(target) ?? !isE2EEContent;
-            const fits = payload.content.length <= E2EE_PUSH_MAX;
-            const badge = badges.get(target.toString()) ?? 0;
-            return showContent && isE2EEContent
-              ? {
-                  title: contentTitle,
-                  body: 'Encrypted message',
-                  ...common,
-                  badge,
-                  // NSE decrypt payload (e2ee = ciphertext) only when it
-                  // fits; either way the reply data rides along.
-                  // mutable-content unconditionally now: even when the
-                  // ciphertext is too big to ship, the extension still has the
-                  // communication styling to apply.
-                  mutableContent: true,
-                  ...(fits
-                    ? { data: { ...replyData, ...commData, e2ee: payload.content } }
-                    : { data: { ...replyData, ...commData } }),
-                }
-              : showContent
-                ? imageUrl
-                  ? {
-                      title: contentTitle,
-                      body: contentBody,
-                      ...common,
-                      badge,
-                      mutableContent: true,
-                      data: { ...replyData, ...commData, imageUrl },
-                    }
-                  : {
-                      title: contentTitle,
-                      body: contentBody,
-                      ...common,
-                      badge,
-                      // Runs the extension for a plain text DM too — without
-                      // it there is no communication styling on the ordinary
-                      // message, which is most of them.
-                      mutableContent: true,
-                      data: { ...replyData, ...commData },
-                    }
-                : { title: genericTitle, body: genericBody, ...common, badge, data: replyData };
-          });
+          await sendToUsers(allowedTargets, (target): PushPayload =>
+            pushFor({ showPreview: prefs.get(target), badge: badges.get(target.toString()) ?? 0 }),
+          );
         } else {
           // Guild mentions / @everyone: each recipient gets their own app-icon
           // badge count (the per-DM preview pref doesn't apply, and guild
@@ -1504,25 +1458,9 @@ messagesRouter.post(
           // fan-out is the scale win — an @everyone in a big guild is now 3
           // token queries + a bounded send burst, not 3×N + an unbounded one.
           const badges = await readStates.unreadBadgeCounts(allowedTargets);
-          await sendToUsers(allowedTargets, (target): PushPayload => ({
-            title,
-            body,
-            url,
-            tag: channelId.toString(),
-            kind: 'message' as const,
-            badge: badges.get(target.toString()) ?? 0,
-            // Always, not just for images: the extension also applies the
-            // communication styling (sender's face + Siri announcement).
-            mutableContent: true,
-            data: {
-              ...routeData,
-              isE2EE: false,
-              ...(senderAvatar ? { senderAvatar } : {}),
-              // A guild channel IS the group conversation, so it names itself.
-              groupName: `#${channelName}`,
-              ...(imageUrl ? { imageUrl } : {}),
-            },
-          }));
+          await sendToUsers(allowedTargets, (target): PushPayload =>
+            pushFor({ badge: badges.get(target.toString()) ?? 0 }),
+          );
         }
       } catch (err) {
         // Push is non-critical: a failure here must never surface to the
@@ -1546,6 +1484,18 @@ messagesRouter.post(
     // Messaging streaks: count the day once both 1:1 participants have
     // messaged (timestamps only — E2EE content is never read).
     if (ctx.isDM && ctx.channel.type === 'dm') {
+      // A message ANSWERS any poke waiting for the sender in this DM, from
+      // anywhere it can be sent live: the composer, a notification quick
+      // reply, Siri, a widget, the watch, a voice note. (A scheduled message
+      // fires through the scheduler, not this route — the author isn't there,
+      // so it isn't an answer.) Usually an index probe that matches nothing.
+      // Fire-and-forget like the streak and pet below.
+      void pokesSvc.resolvePending(channelId, userId).catch((err) =>
+        log.warn('poke resolve failed', {
+          channelId: channelId.toString(),
+          err: err instanceof Error ? err.message : String(err),
+        }),
+      );
       // Zekk Pet care: this send, plus a voice message / photo when it carried
       // one. An encrypted image is opaque to us (octet-stream) but arrives
       // with its encrypted thumbnail, which only images get.

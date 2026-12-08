@@ -1,7 +1,8 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import { Hono } from 'hono';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { db, schema } from '../src/db';
+import { nextSnowflake } from '../src/snowflake';
 import {
   enableE2ee,
   disableE2eeAndPurge,
@@ -138,6 +139,66 @@ describe.runIf(dbReady)('E2EE disable requires the passphrase verifier (integrat
     expect(await isEnabled(dm)).toBe(false);
     expect(await messageExists(enc)).toBe(false);
     expect(await messageExists(plain)).toBe(true);
+  });
+
+  it('also purges attachment-only encrypted messages (voice notes, uncaptioned photos), sparing plaintext files', async () => {
+    const a = await createUser();
+    const b = await createUser();
+    const dm = await createDmChannel([a, b]);
+    await enableE2ee(dm, SALT, CORRECT);
+    const attach = async (
+      messageId: bigint,
+      filename: string,
+      contentType: string,
+      extra: Partial<typeof schema.attachments.$inferInsert> = {},
+    ) => {
+      const id = nextSnowflake();
+      await db.insert(schema.attachments).values({
+        id,
+        messageId,
+        filename,
+        contentType,
+        size: 64,
+        url: `/cdn/${id}/${filename}`,
+        ...extra,
+      });
+    };
+    // An encrypted voice note: no text at all, one `.zke` voice attachment.
+    const voice = await createMessage(dm, { authorId: a, content: '' });
+    await attach(voice, 'voice-message.m4a.zke', 'application/octet-stream', {
+      isVoiceMessage: true,
+      durationSeconds: 3,
+      waveform: 'AAEC',
+    });
+    // An uncaptioned encrypted photo + its encrypted thumbnail row.
+    const photo = await createMessage(dm, { authorId: b, content: '' });
+    await attach(photo, 'IMG_0001.jpg.zke', 'application/octet-stream');
+    await attach(photo, 'thumb.webp.zke', 'application/octet-stream', { isThumbnail: true });
+    // Upper-case suffix still counts (the send route compares case-insensitively).
+    const shouty = await createMessage(dm, { authorId: a, content: '' });
+    await attach(shouty, 'NOTES.PDF.ZKE', 'application/octet-stream');
+    // Plaintext attachments (sent while E2EE was off, or by a supervised
+    // pair) are history, not ciphertext: kept.
+    const plainFile = await createMessage(dm, { authorId: b, content: '' });
+    await attach(plainFile, 'notes.pdf', 'application/pdf');
+    const plainVoice = await createMessage(dm, { authorId: a, content: '' });
+    await attach(plainVoice, 'voice.ogg', 'audio/ogg', { isVoiceMessage: true, durationSeconds: 2, waveform: 'AA' });
+    const plainText = await createMessage(dm, { authorId: a, content: 'hello (plaintext)' });
+    // A pet notice is never purged, whatever it carries.
+    const notice = await createMessage(dm, { type: 'system_pet', content: '' });
+    await attach(notice, 'odd.zke', 'application/octet-stream');
+
+    const res = await disableE2eeAndPurge(dm, CORRECT);
+    expect(res.status).toBe('disabled');
+    expect(new Set(res.purgedMessageIds)).toEqual(new Set([voice, photo, shouty]));
+    for (const gone of [voice, photo, shouty]) expect(await messageExists(gone)).toBe(false);
+    for (const kept of [plainFile, plainVoice, plainText, notice]) expect(await messageExists(kept)).toBe(true);
+    // The purged messages' attachment rows (thumbnail included) went with them.
+    const leftovers = await db
+      .select({ id: schema.attachments.id })
+      .from(schema.attachments)
+      .where(inArray(schema.attachments.messageId, [voice, photo, shouty]));
+    expect(leftovers).toHaveLength(0);
   });
 
   it('rolls the watermark back off purged ciphertext, to the newest plaintext or NULL', async () => {

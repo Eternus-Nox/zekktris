@@ -100,8 +100,64 @@ export interface PokeHistoryEntry {
   recipientId: string;
   /** ISO 8601 timestamp. */
   createdAt: string;
+  /** Whether it had already been looked at BEFORE this listing (the listing
+   *  itself marks them seen). Absent from servers older than the badge
+   *  (migration 0120). */
+  seen?: boolean;
   /** The poker's display name (username fallback). */
   initiatorName: string;
+}
+
+/**
+ * A 1:1 DM's PENDING poke (servers with READY features.poke_state): the
+ * newest poke the current user got in that DM in the last 72 hours that they
+ * haven't answered — by poking back, sending a message there, or dismissing
+ * it (rest.dismissPoke). Opening the DM doesn't answer it; looking at its
+ * pokes (rest.listPokes) only marks it `seen`.
+ */
+export interface PendingPoke {
+  /** The newest pending poke's id (stringified BigInt) — the POKE event's id. */
+  id: string;
+  /** poke | heart | wave | like | fire. */
+  pokeType: string;
+  emoji: string;
+  /** Who poked (stringified BigInt): the other person in the DM. */
+  initiatorId: string;
+  /** ISO 8601. */
+  createdAt: string;
+  /** Unanswered pokes in this DM (1..6). */
+  count: number;
+  /** Every one of them has been looked at. */
+  seen: boolean;
+}
+
+/** POKE gateway payload (snake_case). `id` / `created_at` are absent from
+ *  servers older than features.poke_state. */
+export interface PokeEventPayload {
+  channel_id: string;
+  poke_type: string;
+  emoji: string;
+  initiator_id: string;
+  initiator_name: string;
+  id?: string;
+  created_at?: string;
+}
+
+/** POKE_STATE gateway payload (snake_case like POKE): the current user's
+ *  pending poke on one DM now — sent to their own devices only, when it is
+ *  seen (pending.seen true), answered or dismissed (null). A NEW poke arrives
+ *  as POKE instead. */
+export interface PokeStatePayload {
+  channel_id: string;
+  pending: {
+    id: string;
+    poke_type: string;
+    emoji: string;
+    initiator_id: string;
+    created_at: string;
+    count: number;
+    seen: boolean;
+  } | null;
 }
 
 /** A bot account owned by the current user. Like a PublicUser but with
@@ -345,6 +401,10 @@ export interface Channel {
   /** 1:1 DMs only: current messaging-streak day count (both parties
       messaged on consecutive UTC days). Present only when > 0. */
   streak?: number;
+  /** 1:1 DMs only, on the DM list (GET /users/@me/channels): the newest
+      unanswered poke the current user got here. Present only while one is
+      pending, and only from servers with READY features.poke_state. */
+  pendingPoke?: PendingPoke;
   lastMessageId: string | null;
   /** For threads: id of the parent-channel message that started this thread. */
   parentMessageId?: string | null;

@@ -1,0 +1,35 @@
+-- Pending pokes: a durable "they poked you and you haven't answered" state.
+--
+-- Until now every visible trace of a poke depended on the recipient's app
+-- being connected at that moment: the in-app pill and banner came only from
+-- the live POKE event (the resume buffer covers 60 s), and opening the DM
+-- cleared them. A poke that landed while the phone sat in a pocket left no
+-- trace in the app at all, and opening a DM is not answering it.
+--
+-- "resolved" marks a poke as answered: the recipient poked back, sent a
+-- message in that DM (a live send — a scheduled message firing later is not
+-- an answer), or dismissed it. The API reports, for each of a user's DMs, the
+-- newest unresolved poke they received there in the last 72 hours (DM list
+-- `pendingPoke`, gateway POKE_STATE). It is a stored flag rather than derived
+-- from "newer than my last message/poke" because a derivation can't record a
+-- dismiss, would need a messages scan per DM, and would re-arm a poke whenever
+-- a disappearing or deleted reply vanished.
+--
+-- Two-step default, the same trick as `seen` in 0120. Adding the column with
+-- DEFAULT true marks every PRE-EXISTING poke as already answered — nobody gets
+-- a wall of old pokes the moment this deploys — and flipping the default to
+-- false afterwards means every NEW poke starts pending. Both steps are
+-- metadata-only in PG11+ (no table rewrite), and re-running them is a no-op,
+-- unlike a one-shot UPDATE, which would silently resolve fresh pokes. A build
+-- from before this migration (a rolling deploy, a rollback) inserts pokes
+-- without naming the column, and they simply start pending.
+ALTER TABLE "pokes" ADD COLUMN IF NOT EXISTS "resolved" boolean NOT NULL DEFAULT true;
+--> statement-breakpoint
+ALTER TABLE "pokes" ALTER COLUMN "resolved" SET DEFAULT false;
+--> statement-breakpoint
+-- Partial index over the unresolved rows only. It serves the DM list's
+-- "newest pending poke per DM for this recipient" read and the resolve UPDATE
+-- every live 1:1 send runs (which almost always matches nothing — an index
+-- probe on a tiny index). Answered pokes leave it, and the 6-row buffer per
+-- (channel, recipient) bounds what stays.
+CREATE INDEX IF NOT EXISTS "idx_pokes_pending" ON "pokes" ("recipient_id","channel_id","id") WHERE "resolved" = false;

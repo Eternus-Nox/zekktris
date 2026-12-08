@@ -1689,18 +1689,20 @@ describe.runIf(dbReady)('Zekk Pet (integration)', () => {
     ]);
   });
 
-  it('a poke across a block feeds nothing and posts nothing', async () => {
+  it('a poke across a block is refused, feeds nothing and posts nothing', async () => {
     const today = useRealClock();
     const p = await adopted(today);
     // At 20 points a poke would hatch it (+5) and post 'hatched'.
     await setRow(p.dm, { points: 20 });
     await addRelationship(p.a, p.b, 'blocked');
     const before = await petRow(p.dm);
-    expect((await call('POST', `/channels/${p.dm}/poke`, p.b, { pokeType: 'wave' })).status).toBe(200);
+    // The poke route now applies the send route's 1:1 gates, so the poke
+    // itself is refused (404, like a message), not just kept from the pet.
+    expect((await call('POST', `/channels/${p.dm}/poke`, p.b, { pokeType: 'wave' })).status).toBe(404);
     await new Promise((r) => setTimeout(r, 300));
     expect(await petRow(p.dm)).toEqual(before);
     expect(await events(p.dm)).toEqual(['invited', 'adopted']);
-    // Unblocked, a poke feeds it again (from A: B's next one is throttled).
+    // Unblocked, a poke feeds it again.
     await db
       .delete(schema.relationships)
       .where(and(eq(schema.relationships.userId, p.a), eq(schema.relationships.targetId, p.b)));

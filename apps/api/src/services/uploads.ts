@@ -76,8 +76,11 @@ function normalizeContentType(filename: string, claimed: string): string {
   if (lower.endsWith('.m4a')) return 'audio/mp4';
   if (lower.endsWith('.webm')) {
     // .webm covers both audio and video; trust the client's claim
-    // here but only between the two valid types.
-    return claimed === 'audio/webm' ? 'audio/webm' : 'video/webm';
+    // here but only between the two valid types. A prefix match, not
+    // equality: browsers declare a recorded voice note WITH its codec
+    // ("audio/webm;codecs=opus"), which an exact compare filed as
+    // video/webm. MIME types are case-insensitive.
+    return claimed.toLowerCase().startsWith('audio/webm') ? 'audio/webm' : 'video/webm';
   }
   // Video
   if (lower.endsWith('.mp4')) return 'video/mp4';
