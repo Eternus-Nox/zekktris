@@ -305,10 +305,12 @@ struct MessageListView: View {
     private static let nearBottomSlop: CGFloat = 8
 
     /// The bottom sentinel's height: the 1pt scroll target plus the 8pt the
-    /// content's bottom padding used to add. Inside the sentinel, a scroll to
-    /// it reaches the TRUE end of the content (see nearBottomSlop), with the
-    /// same space below the newest row as before.
-    private static let bottomSentinelHeight: CGFloat = 9
+    /// content's bottom padding used to add, plus 4pt of room for the typing
+    /// pill (see typingPill), which rises 12–13pt above the composer: with
+    /// the row spacing above it, the newest row ends 15pt above the composer,
+    /// so the pill clears it by 2–3pt. Inside the sentinel, a scroll to it
+    /// reaches the TRUE end of the content (see nearBottomSlop).
+    private static let bottomSentinelHeight: CGFloat = 13
 
     /// How long a jump-button tap holds the list to the bottom (re-issued
     /// scrolls, the content-resize hold, older pages that land meanwhile
@@ -2403,29 +2405,68 @@ struct MessageListView: View {
     /// back a few seconds later — resizing the list from the bottom each time,
     /// which slid the newest message under the composer (and, scrolled to the
     /// bottom, closed the near-bottom gate, so the next message landed out of
-    /// sight). As an overlay it changes no layout at all. It straddles the
-    /// hairline — 55% above it, 45% below — which fits it into the 11pt the
-    /// list leaves under its newest row and the composer's 8pt top padding,
-    /// so at the bottom of a conversation it covers no message text and no
-    /// control. Hit-testing is off: it is a label over whatever is beneath.
-    @ViewBuilder
+    /// sight). As an overlay it changes no layout at all.
+    ///
+    /// It straddles the hairline but sits clearly ABOVE the text box: only
+    /// its bottom `typingPillDip` (4pt) hangs below the hairline, so 4pt of
+    /// the composer's 8pt top padding stays open between the pill and
+    /// whatever comes first in the composer (text box, reply bar, photo
+    /// chips, voice recorder). The rest of its ~16–17pt (font-dependent)
+    /// rises, 12–13pt, into the 15pt the list leaves under its newest row
+    /// (see bottomSentinelHeight), so at the bottom of a conversation it
+    /// covers no message text.
+    /// Hit-testing is off: it is a label over whatever is beneath.
+    ///
+    /// The alignment guide that lifts it MUST sit on the ZStack, outside the
+    /// `if let`. An overlay ignores a custom guide written on a view inside
+    /// an `if` (or `switch`) — measured, both in the iPhone simulator and in
+    /// a SwiftUI layout probe — and places that view's top on the hairline.
+    /// That is what the December pill did: its guide sat inside the `if`, so
+    /// it never straddled anything — it hung its whole height below the
+    /// hairline, over the text box's top edge ("clips into the text box").
     private var typingPill: some View {
-        if let typingText {
-            Text(typingText)
-                .font(.zkSans(11))
-                .italic()
-                .foregroundColor(Theme.ink3)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 1.5)
-                .background(Theme.bg1)
-                .clipShape(Capsule())
-                .overlay(Capsule().strokeBorder(Theme.lineSoft, lineWidth: 1))
-                .padding(.leading, 16)
-                .allowsHitTesting(false)
-                .alignmentGuide(.top) { d in d.height * 0.55 }
+        // A plain value for the alignment closure (like the list's geometry
+        // transforms), not a read of Self from inside it.
+        let dip = Self.typingPillDip
+        return ZStack(alignment: .topLeading) {
+            if let typingText {
+                Text(typingText)
+                    .font(.zkSans(11))
+                    .italic()
+                    .foregroundColor(Theme.ink3)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 1.5)
+                    .background(Theme.bg1)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.lineSoft, lineWidth: 1))
+                    .padding(.leading, 16)
+                    .padding(.trailing, typingPillTrailingRoom)
+            }
         }
+        .allowsHitTesting(false)
+        .alignmentGuide(.top) { d in d.height - dip }
     }
+
+    /// Room the typing pill leaves on its right. Rising into the list's
+    /// bottom band, it shares that band with the jump control, which hovers
+    /// 2pt above the hairline at the trailing edge (jumpToLatestButton) — and
+    /// the composer draws above the list, so a long "… are typing…" line
+    /// would paint over it. While that control shows, the line truncates
+    /// short of it instead: the disc reaches 57.5pt in from the trailing edge,
+    /// a gapped window's "Jump to present" capsule ~177pt (with its spinner).
+    /// Same conditions as the control itself (see where it is placed).
+    private var typingPillTrailingRoom: CGFloat {
+        if store.openWindowIsGapped { return 184 }
+        if !isNearBottom { return 64 }
+        return 16
+    }
+
+    /// How far the typing pill hangs below the composer's top hairline. Half
+    /// the composer's 8pt top padding, so a 4pt gap stays between the pill
+    /// and the text box below it. Less dip means more rise: the list's
+    /// bottom band (bottomSentinelHeight) is sized for this value.
+    private static let typingPillDip: CGFloat = 4
 
     private var typingNames: [String] {
         let now = Date()

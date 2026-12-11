@@ -21,7 +21,7 @@ settings:
     # pushing a watch app whose version and build it already has, which is
     # how months of watch-Siri tests ran against an old build (stuck at 6
     # since Sep 25).
-    CURRENT_PROJECT_VERSION: "8"
+    CURRENT_PROJECT_VERSION: "9"
     # Apple Developer Team — set here (not only in Xcode) so `xcodegen generate`
     # doesn't drop code signing and break the archive. Applies to all targets.
     DEVELOPMENT_TEAM: "4QF34MB8R3"

@@ -3283,10 +3283,13 @@ function TypingIndicator({ channelId }: { channelId: string }) {
   else if (names.length === 2) text = `${names[0]} and ${names[1]} are typing…`;
   else text = 'Several people are typing…';
 
+  // One line, cut short with "…": the strip is a fixed h-5, so a long name
+  // that wrapped to two lines spilled out of it, across the composer's top
+  // border (the clipping iOS had too, see MessageViews typingPill).
   return (
     <div className="h-5 px-4 text-xs text-ink-2 italic flex items-center gap-1.5">
       <Dots />
-      <span>{text}</span>
+      <span className="min-w-0 truncate">{text}</span>
     </div>
   );
 }
