@@ -42,6 +42,7 @@ final class VoiceManager: ObservableObject {
                 hasAnnouncedConnect = true
                 VoiceSounds.play(.connect)
             }
+            if state != oldValue { onStateChange?() }
         }
     }
     /// Guards the CONNECT cue against reconnect/resume re-entry (see the didSet).
@@ -54,7 +55,10 @@ final class VoiceManager: ObservableObject {
     /// `VoiceSounds.suppressed` here (a derived flag, like `callAudioActive`)
     /// rather than re-checked at each call site, so no cue can forget.
     @Published private(set) var isDeafened = false {
-        didSet { VoiceSounds.suppressed = isDeafened }
+        didSet {
+            VoiceSounds.suppressed = isDeafened
+            if isDeafened != oldValue { onStateChange?() }
+        }
     }
     private var wasMutedBeforeDeafen = false
     /// Speaker (loudspeaker) vs receiver (earpiece) output. Defaults ON for
@@ -138,6 +142,28 @@ final class VoiceManager: ObservableObject {
     /// onConnectionLost fallback, so the store can follow a move whose
     /// broadcast landed first (see AppStore.handleVoiceSelfMove).
     var onRemovedByServer: ((_ channelId: String?) -> Void)?
+    /// `state` or `isDeafened` changed. The store re-decides the caller's
+    /// ringback (AppStore.updateRingback) — a ring that starts only once the
+    /// Room is up and stops at once on a failure or a deafen. Called from the
+    /// didSets, so the new values are already readable (a Combine sink on the
+    /// @Published values would run in willSet and see the old ones).
+    var onStateChange: (() -> Void)?
+    /// A remote participant joined the Room after us, or one of their tracks
+    /// was subscribed in a connected Room, with their user id. The store's
+    /// backup "the callee answered" signal: if the gateway's
+    /// VOICE_STATE_UPDATE for the answer is lost, the ringback must still
+    /// stop rather than play over the live call (and the no-answer cap must
+    /// not hang it up). The join, not only a track: a callee who answers
+    /// muted, in push-to-talk or without a mic publishes none.
+    ///
+    /// Not for whoever is in the Room already when we connect — LiveKit
+    /// raises no join for them, and that may be the callee's last session
+    /// not yet timed out (a crash leaves it ~20 s), which would read as an
+    /// answer and silence the ring. The no-answer cap asks the roster itself
+    /// before it hangs up (hasRemoteParticipants).
+    var onRemoteParticipantSeen: ((String) -> Void)?
+    /// Someone else is in the Room by LiveKit's own roster.
+    var hasRemoteParticipants: Bool { !(room?.remoteParticipants.isEmpty ?? true) }
     /// The mic's mute changed without the store asking for it: a failed
     /// initial publish forces a mute, a later successful retry lifts it, and a
     /// CallKit mute pressed before the Room existed is applied as the call
@@ -1212,10 +1238,23 @@ extension VoiceManager: RoomDelegate {
         }
     }
 
+    /// A remote participant joined the Room. The answer, for a 1:1 call's
+    /// ringback and no-answer cap (onRemoteParticipantSeen), even when they
+    /// publish nothing — muted, push-to-talk, no mic — and so never reach
+    /// didSubscribeTrack below.
+    nonisolated func room(_ room: Room, participantDidConnect participant: RemoteParticipant) {
+        let uid = participant.identity.map { "\($0)" }
+        Task { @MainActor in
+            guard room === self.room, let uid else { return }
+            self.onRemoteParticipantSeen?(uid)
+        }
+    }
+
     nonisolated func room(_ room: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
         let uid = participant.identity.map { "\($0)" }
         Task { @MainActor in
             guard room === self.room, let uid else { return }
+            self.onRemoteParticipantSeen?(uid)
             if publication.track is AudioTrack {
                 self.audioPubs[uid] = publication
                 if self.isDeafened || self.mutedForMe.contains(uid) {
@@ -1977,6 +2016,156 @@ enum Ringtone {
     private static func ring() {
         // 1151 is a ringtone-style alert; AlertSound also vibrates on supported devices.
         AudioServicesPlayAlertSound(SystemSoundID(1151))
+    }
+}
+
+/// The caller's RINGBACK — what the person placing a 1:1 call hears while the
+/// other phone rings. The spec, the synthesis and the one predicate deciding
+/// WHEN live in CallRingback.swift (LiveKit-free, so the tests compile it);
+/// AppStore.updateRingback decides, and this only plays.
+///
+/// AUDIO SESSION: no setCategory / setActive here, ever — LiveKit owns the
+/// session for the call (see VoiceSounds' hazard note). The ring holds a
+/// `.playbackOnly` requirement from LiveKit's AudioManager instead, and
+/// LiveKit configures + activates the session itself: .playback, or
+/// .playAndRecord once the mic is up. That is also what makes it sound with
+/// push-to-talk, a muted start or a denied mic, where no engine (and so no
+/// session) runs until the callee's audio arrives. Not the incoming
+/// Ringtone's AudioServicesPlayAlertSound either, which follows the silent
+/// switch: this is call-progress audio at call volume, as in the Phone app,
+/// and only deafen silences it (shouldRing).
+///
+/// Threading: start()/stop() return at once and the work runs on VoiceSounds'
+/// serial queue, which owns every mutable field here — so a stop enqueued
+/// just before the HANGUP cue (leaveCurrentVoice) is always handled before
+/// that cue plays. `@unchecked Sendable` on VoiceSounds' terms: all mutable
+/// state is confined to that queue.
+final class RingbackPlayer: @unchecked Sendable {
+    static let shared = RingbackPlayer()
+
+    private let queue = VoiceSounds.shared.queue
+    // ── Confined to `queue` ──
+    private var ringing = false
+    private var player: AVAudioPlayer?
+    /// The last player, fading out after a stop.
+    private var fadingOut: AVAudioPlayer?
+    private var session: SessionRequirementHandle?
+    private var observers: [NSObjectProtocol] = []
+    /// One 4 s period, rendered on first use (~128 KB).
+    private lazy var loopWAV = CallRingback.renderLoopWAV()
+
+    /// A stop fades out over this long: cut off mid-burst, a sine clicks.
+    private static let fadeSeconds = 0.03
+    /// The session requirement outlives a stop by this long, so a HANGUP cue
+    /// (220 ms) queued right behind the stop still plays in an active session
+    /// when the ring was all that held it (push-to-talk, a muted start).
+    private static let releaseDelaySeconds = 0.35
+
+    private init() {}
+
+    /// Start the loop (idempotent). The first burst waits
+    /// CallRingback.startDelaySeconds, so it follows the CONNECT chime rather
+    /// than landing on it.
+    func start() {
+        queue.async { [self] in
+            guard !ringing else { return }
+            ringing = true
+            session = try? AudioManager.shared.acquireSessionRequirement(.playbackOnly)
+            observeAudioSession()
+            play(after: CallRingback.startDelaySeconds)
+        }
+    }
+
+    /// Stop the loop (idempotent): a 30 ms fade, then the session requirement
+    /// goes back to LiveKit.
+    func stop() {
+        queue.async { [self] in
+            guard ringing else { return }
+            ringing = false
+            for token in observers { NotificationCenter.default.removeObserver(token) }
+            observers = []
+            fadingOut?.stop()
+            fadingOut = player
+            player = nil
+            fadingOut?.setVolume(0, fadeDuration: Self.fadeSeconds)
+            let fading = fadingOut.map(ObjectIdentifier.init)
+            queue.asyncAfter(deadline: .now() + Self.fadeSeconds + 0.01) { [self] in
+                guard let f = fadingOut, ObjectIdentifier(f) == fading else { return }
+                f.stop()
+                fadingOut = nil
+            }
+            let held = session
+            session = nil
+            queue.asyncAfter(deadline: .now() + Self.releaseDelaySeconds) {
+                try? held?.release()
+            }
+        }
+    }
+
+    /// (Re)start the loop if it isn't playing. On `queue` only.
+    private func play(after delay: TimeInterval) {
+        if player == nil {
+            guard let p = try? AVAudioPlayer(data: loopWAV) else { return }
+            p.numberOfLoops = -1
+            p.prepareToPlay()
+            player = p
+        }
+        guard let p = player, !p.isPlaying else { return }
+        p.volume = 1
+        if delay > 0 {
+            p.play(atTime: p.deviceCurrentTime + delay)
+        } else {
+            p.play()
+        }
+    }
+
+    /// A route change (AirPods in or out, the speaker toggle) or a LiveKit
+    /// engine restart can stop the player while the call still rings out, and
+    /// a media-services reset kills every player outright: play again. So
+    /// does the end of an interruption — Siri, a Clock alarm or timer, a
+    /// cellular call declined — which pauses the player, and which neither of
+    /// the others reliably follows: the caller heard silence for the rest of
+    /// the ring although the call was still ringing.
+    private func observeAudioSession() {
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(forName: AVAudioSession.routeChangeNotification,
+                               object: nil, queue: nil) { [weak self] _ in
+                guard let self else { return }
+                self.queue.async { self.resume(afterReset: false) }
+            },
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
+                               object: nil, queue: nil) { [weak self] _ in
+                guard let self else { return }
+                self.queue.async { self.resume(afterReset: true) }
+            },
+            center.addObserver(forName: AVAudioSession.interruptionNotification,
+                               object: nil, queue: nil) { [weak self] note in
+                // Only its end: during one the session is the system's, and
+                // play() would just fail. Read here, so only a Bool crosses
+                // to the queue.
+                let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                let ended = raw.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) == .ended
+                guard ended, let self else { return }
+                self.queue.async { self.resume(afterReset: false) }
+            },
+        ]
+    }
+
+    /// On `queue` only.
+    private func resume(afterReset: Bool) {
+        guard ringing else { return }
+        if afterReset {
+            // Every player died with the media services, and the session's
+            // configuration with them: a new player, and the requirement asked
+            // for again (the new one before the old goes, so LiveKit never sees
+            // none and deactivates in between).
+            player = nil
+            let old = session
+            session = try? AudioManager.shared.acquireSessionRequirement(.playbackOnly)
+            try? old?.release()
+        }
+        play(after: 0)
     }
 }
 

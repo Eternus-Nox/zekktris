@@ -56,6 +56,15 @@ enum WidgetBridge {
     /// has no such token, and then only the copy above is sent.
     static let intentTokenKey = "widget.intentToken"
     static let intentTokenExpiresAtKey = "widget.intentTokenExpiresAt"
+    /// What the stored intent token may do, as the server listed it when it
+    /// was minted ("dm-list", "dm-send", "dm-upload", "poke"). Not a secret,
+    /// so it sits in the App Group's defaults beside the DM list. See
+    /// `intentTokenScopes` for what an absent or empty list means.
+    static let intentTokenScopesKey = "widget.intentTokenScopes"
+    /// The app's Appearance theme id ("forest-oled"), mirrored for the share
+    /// extension so its sheet is drawn in the colours the app is. Written on
+    /// launch and on every theme change (AppStore.setTheme).
+    static let themeKey = "app.theme"
 
     private static var defaults: UserDefaults? {
         UserDefaults(suiteName: AppGroupConfig.identifier)
@@ -108,8 +117,10 @@ enum WidgetBridge {
 
     /// Store the intent token, or with nil delete it (sign-out, an older
     /// server). Written by the app; an extension only ever deletes one the
-    /// server has refused (see `perform`).
-    static func publishIntentToken(_ token: String?, expiresAt: String?) {
+    /// server has refused (see `perform`). `scopes` is the grant's list as the
+    /// server sent it — `[]` for a server that sent none — and nil when it
+    /// isn't known, which `intentTokenScopes` reports as such.
+    static func publishIntentToken(_ token: String?, expiresAt: String?, scopes: [String]? = nil) {
         if let token, !token.isEmpty {
             keychain.set(token, for: intentTokenKey)
             if let expiresAt, !expiresAt.isEmpty {
@@ -117,10 +128,50 @@ enum WidgetBridge {
             } else {
                 keychain.delete(intentTokenExpiresAtKey)
             }
+            if let scopes {
+                defaults?.set(scopes, forKey: intentTokenScopesKey)
+            } else {
+                defaults?.removeObject(forKey: intentTokenScopesKey)
+            }
         } else {
             keychain.delete(intentTokenKey)
             keychain.delete(intentTokenExpiresAtKey)
+            defaults?.removeObject(forKey: intentTokenScopesKey)
         }
+    }
+
+    /// The stored intent token's scopes. nil when none were recorded with it:
+    /// there is no token, or it was stored by a build from before scopes were
+    /// kept — the app then mints a new one once to find out (AppStore
+    /// .ensureIntentToken). Empty when the server listed none: an older
+    /// server, whose tokens only make the JSON calls. Recording that as `[]`
+    /// is what stops the app re-minting on every foreground there.
+    static func intentTokenScopes() -> [String]? {
+        guard intentToken() != nil else { return nil }
+        return defaults?.stringArray(forKey: intentTokenScopesKey)
+    }
+
+    /// Whether the stored intent token may upload files with a DM — the share
+    /// extension's photo send. Only a token the server minted with the
+    /// 'dm-upload' scope (and so with the `upl` claim): every token from
+    /// before that stays JSON-only for the rest of its 30 days, and then the
+    /// extension uses the access-token copy while it is fresh, or hands the
+    /// share to the app. Not in its last minute, which an upload could outlast.
+    static func intentTokenCanUpload() -> Bool {
+        guard let scopes = intentTokenScopes(), scopes.contains("dm-upload") else { return false }
+        if let expiry = intentTokenExpiry(), expiry.timeIntervalSinceNow < 60 { return false }
+        return true
+    }
+
+    /// Mirror the app's theme id for the share extension (see `themeKey`).
+    static func publishTheme(_ themeId: String) {
+        defaults?.set(themeId, forKey: themeKey)
+    }
+
+    /// The app's theme id, "default" until the app has published one.
+    static func themeId() -> String {
+        guard let id = defaults?.string(forKey: themeKey), !id.isEmpty else { return "default" }
+        return id
     }
 
     static func intentToken() -> String? {
@@ -184,6 +235,37 @@ enum WidgetBridge {
         guard let (data, response) = try? await URLSession.shared.data(for: req),
               let http = response as? HTTPURLResponse else { return nil }
         return (data, http)
+    }
+}
+
+/// The claims of a Zekktris JWT (the access token, or the intent token),
+/// read WITHOUT checking the signature. For local decisions only — whose
+/// keychain entries a token's account owns (`sub`), and whether a copy is
+/// still worth sending (`exp`) — never for trust: the server verifies every
+/// token it is sent.
+enum JWTClaims {
+    /// The payload object, or nil for anything that isn't a three-part JWT
+    /// with a base64url JSON payload.
+    static func payload(_ token: String) -> [String: Any]? {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var b64 = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return object
+    }
+
+    /// The account the token is for: `sub`, the user id.
+    static func subject(_ token: String) -> String? {
+        guard let sub = payload(token)?["sub"] as? String, !sub.isEmpty else { return nil }
+        return sub
+    }
+
+    /// When the token expires: `exp`, in seconds since 1970.
+    static func expiry(_ token: String) -> Date? {
+        guard let exp = payload(token)?["exp"] as? NSNumber else { return nil }
+        return Date(timeIntervalSince1970: exp.doubleValue)
     }
 }
 

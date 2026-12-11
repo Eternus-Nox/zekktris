@@ -1,190 +1,28 @@
 import SwiftUI
 
-extension Color {
-    /// Build a Color from a 0xRRGGBB hex literal.
-    init(hex: UInt32, alpha: Double = 1) {
-        let r = Double((hex >> 16) & 0xFF) / 255.0
-        let g = Double((hex >> 8) & 0xFF) / 255.0
-        let b = Double(hex & 0xFF) / 255.0
-        self.init(.sRGB, red: r, green: g, blue: b, opacity: alpha)
-    }
-
-    /// Parse a "#rrggbb" (or "rrggbb") hex string, e.g. a server-stored
-    /// name-tag color. Returns nil for malformed input so callers can fall
-    /// back to the theme accent.
-    init?(hexString: String) {
-        var s = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.hasPrefix("#") { s.removeFirst() }
-        guard s.count == 6, let v = UInt32(s, radix: 16) else { return nil }
-        self.init(hex: v)
-    }
-}
-
-/// A full set of themeable colors. Mirrors the web app's per-theme CSS
-/// variables: every theme picks one of two background ladders (navy or
-/// OLED black) and one of six accent trios. Ink/danger/status colors are
-/// shared across all themes, so they live on `Theme` directly rather than
-/// here.
-///
-/// Source of truth: apps/web/tailwind.config.js (`--c-*` channel values in
-/// apps/web/src/index.css). Values here are byte-exact to the web hexes.
-struct ThemePalette {
-    let bg0, bg1, bg2, bg3: Color
-    let line, lineSoft: Color
-    let accent, accentSoft, accent2, accent3: Color
-
-    struct Accents { let a1, a2, a3, soft: UInt32 }
-
-    /// Accent trios, keyed by the base scheme name (matching the web).
-    /// Web source: the [data-theme] blocks in index.css. `soft` is
-    /// `--c-accent-soft`. The app themes only: Zekk Pet colours have their
-    /// own table (ZekkPetPalette.colors), so don't add pet colours here.
-    static let accentSchemes: [String: Accents] = [
-        "default":  Accents(a1: 0x3DD7EC, a2: 0x9D7BFF, a3: 0xEC5FB5, soft: 0x2DB6C8),
-        "sunset":   Accents(a1: 0xFF8A3D, a2: 0xFFD13D, a3: 0xFF7A7A, soft: 0xE0702A),
-        "forest":   Accents(a1: 0x3D9BFF, a2: 0x4FDD8F, a3: 0x3DD8C0, soft: 0x2D7FE0),
-        "crimson":  Accents(a1: 0xFF4D4D, a2: 0x9AA3B8, a3: 0xFF8080, soft: 0xE03A3A),
-        "blossom":  Accents(a1: 0xFF5FA2, a2: 0xFFB088, a3: 0xFF9ECF, soft: 0xE0468A),
-        "amethyst": Accents(a1: 0xA855F7, a2: 0xF5B942, a3: 0xD8A7FF, soft: 0x8B3FD6),
-    ]
-
-    /// The accent trio of a theme id like "sunset-oled" (an OLED theme has
-    /// the same accents as its navy twin).
-    static func accents(for id: String) -> Accents {
-        let schemeKey: String = {
-            if id == "oled" || id == "default" { return "default" }
-            return id.replacingOccurrences(of: "-oled", with: "")
-        }()
-        return accentSchemes[schemeKey] ?? accentSchemes["default"]!
-    }
-
-    /// Resolve a theme id like "sunset-oled" into a concrete palette.
-    static func palette(for id: String) -> ThemePalette {
-        let oled = (id == "oled") || id.hasSuffix("-oled")
-        let acc = accents(for: id)
-        if oled {
-            // Web OLED ladder: --c-bg-0..3 + --c-line (opaque, like
-            // Tailwind's `border-line`).
-            return ThemePalette(
-                bg0: Color(hex: 0x000000), bg1: Color(hex: 0x06080C),
-                bg2: Color(hex: 0x0D1017), bg3: Color(hex: 0x161B26),
-                line: Color(hex: 0x242B3C), lineSoft: Theme.zkLineSoft,
-                accent: Color(hex: acc.a1), accentSoft: Color(hex: acc.soft),
-                accent2: Color(hex: acc.a2), accent3: Color(hex: acc.a3))
-        }
-        // Web navy ladder. `line` is Tailwind `--c-line: 42 52 80` = #2A3450,
-        // used OPAQUE by `border-line` (the dominant divider everywhere).
-        // The translucent oklch `--zk-line` used by glass panels is the
-        // separate fixed token `Theme.glassLine` below.
-        return ThemePalette(
-            bg0: Color(hex: 0x0A0F1C), bg1: Color(hex: 0x0E1422),
-            bg2: Color(hex: 0x131A2A), bg3: Color(hex: 0x1C2438),
-            line: Color(hex: 0x2A3450), lineSoft: Theme.zkLineSoft,
-            accent: Color(hex: acc.a1), accentSoft: Color(hex: acc.soft),
-            accent2: Color(hex: acc.a2), accent3: Color(hex: acc.a3))
-    }
-}
-
-/// A Zekk Pet's colours, as 0xRRGGBB (ZekkPet.swift draws with them): body =
-/// its colour's accent, belly = the accent mixed 55% toward white, outline =
-/// 60% toward black, accent (antenna balls, stars) = its second colour. A
-/// per-channel sRGB lerp rounded half up, in integers — what the web's
-/// color-mix computes. A pet has ONE colour of its own, stored with it on the
-/// server (PetDTO.color, picked by the inviter), so both people in the DM see
-/// the same egg whatever Appearance theme each of them uses: it's built from
-/// the pet's colour id (forPet), never from the viewer's theme (store.themeId)
-/// or the static Theme.current. Only the pet art takes it; the pet card's
-/// chrome (buttons, level bar, checkmarks) stays in the viewer's theme.
+/// The Zekk Pet's colours in a theme, as 0xRRGGBB (ZekkPet.swift draws with
+/// them): body = the theme accent, belly = the accent mixed 55% toward white,
+/// outline = 60% toward black, accent (antenna balls, stars) = the theme's
+/// second colour. A per-channel sRGB lerp rounded half up, in integers —
+/// what the web's color-mix computes. Each person sees the pet in THEIR
+/// theme, and it recolours when they switch: the owner's call (2026-12-08),
+/// which reversed the shared per-pet egg colour of Nov 13. So it's built from
+/// a theme id (store.themeId, or a row's data.themeId), never from the
+/// static Theme.current, which goes stale inside Equatable rows. Servers
+/// still store and send a pet colour (PetDTO `color`, a notice's `petColor`)
+/// for the builds that drew it; this one ignores both.
 struct ZekkPetPalette: Equatable {
     let body: UInt32
     let belly: UInt32
     let outline: UInt32
     let accent: UInt32
 
-    /// One pet colour: its id (what the server stores, and what PetDTO.color
-    /// and a pet notice's metadata.petColor carry), its name in the egg
-    /// picker, and its two accents.
-    struct PetColor: Identifiable, Hashable {
-        let id: String
-        let label: String
-        let a1: UInt32
-        let a2: UInt32
-    }
-
-    /// Every pet colour, in the egg picker's order: a mirror of PET_COLOR_IDS
-    /// and PET_PALETTES in packages/shared/src/pets.ts (Android carries the
-    /// same table); keep them in sync. They're the six theme accent families
-    /// (a1/a2 as in ThemePalette.accentSchemes), so a pet looks exactly as it
-    /// did in that theme when pets followed the viewer's theme. Its own table
-    /// rather than a lookup in accentSchemes: that one is the app themes'
-    /// (palettes, app icons), and an id it doesn't know silently becomes
-    /// "default" there. The ids are stored server-side: never rename or
-    /// remove one (colours may only be added).
-    static let colors: [PetColor] = [
-        PetColor(id: "default",  label: "Abyssal",  a1: 0x3DD7EC, a2: 0x9D7BFF),
-        PetColor(id: "sunset",   label: "Sunset",   a1: 0xFF8A3D, a2: 0xFFD13D),
-        PetColor(id: "forest",   label: "Forest",   a1: 0x3D9BFF, a2: 0x4FDD8F),
-        PetColor(id: "crimson",  label: "Crimson",  a1: 0xFF4D4D, a2: 0x9AA3B8),
-        PetColor(id: "blossom",  label: "Blossom",  a1: 0xFF5FA2, a2: 0xFFB088),
-        PetColor(id: "amethyst", label: "Amethyst", a1: 0xA855F7, a2: 0xF5B942),
-    ]
-
-    /// The order channelColorId picks from (the shared
-    /// PET_CHANNEL_COLOR_ORDER). Frozen, and kept apart from `colors`, which
-    /// may grow: it decides the colour of every pet nobody picked one for
-    /// (the server backfilled the pets adopted before colours existed with
-    /// it), so adding colours must not change it.
-    private static let channelColorOrder = ["default", "sunset", "forest", "crimson", "blossom", "amethyst"]
-
-    /// The colour with this id; nil for one this build doesn't know.
-    static func color(_ id: String?) -> PetColor? {
-        guard let id else { return nil }
-        return colors.first { $0.id == id }
-    }
-
-    /// The DM's own pet colour (the shared petColorForChannel): its channel
-    /// id mod 6 into the frozen order. Channel ids are positive decimal
-    /// snowflakes; one that won't parse gets "default".
-    static func channelColorId(_ channelId: String) -> String {
-        guard let id = UInt64(channelId) else { return "default" }
-        return channelColorOrder[Int(id % UInt64(channelColorOrder.count))]
-    }
-
-    /// The colour to draw a pet (or a pet notice) in (the shared
-    /// resolvePetColor): its own colour when it's one this build knows;
-    /// otherwise — none from an older server, a notice from before pets had
-    /// colours, or a newer server's colour this build lacks — its DM's
-    /// colour, which every app works out the same way, so both people (and
-    /// every app) still agree.
-    static func resolveColorId(_ color: String?, channelId: String) -> String {
-        if let known = Self.color(color) { return known.id }
-        return channelColorId(channelId)
-    }
-
-    /// The palette a pet is drawn in: forPet(pet.color, channelId: pet.channelId)
-    /// — or, for a notice, its metadata.petColor and message.channelId.
-    static func forPet(_ color: String?, channelId: String) -> ZekkPetPalette {
-        forColor(resolveColorId(color, channelId: channelId))
-    }
-
-    /// The palette of a colour id (the first colour's for one this build
-    /// doesn't know; forPet never passes one).
-    static func forColor(_ id: String) -> ZekkPetPalette {
-        let c = color(id) ?? colors[0]
-        return ZekkPetPalette(body: c.a1,
-                              belly: mix(c.a1, toward: 0xFF, percent: 55),
-                              outline: mix(c.a1, toward: 0x00, percent: 60),
-                              accent: c.a2)
-    }
-
-    /// The pet colour of an Appearance theme's family: the theme id without
-    /// its "-oled" ("sunset-oled" → "sunset"), "oled" → "default", anything
-    /// else this build doesn't know → "default". The egg picker starts on
-    /// it, so the egg first shows in the inviter's own colours.
-    static func colorId(forTheme themeId: String) -> String {
-        if themeId == "oled" { return "default" }
-        let family = themeId.hasSuffix("-oled") ? String(themeId.dropLast(5)) : themeId
-        return color(family)?.id ?? "default"
+    static func forTheme(_ themeId: String) -> ZekkPetPalette {
+        let acc = ThemePalette.accents(for: themeId)
+        return ZekkPetPalette(body: acc.a1,
+                              belly: mix(acc.a1, toward: 0xFF, percent: 55),
+                              outline: mix(acc.a1, toward: 0x00, percent: 60),
+                              accent: acc.a2)
     }
 
     /// `percent`% of the way from `rgb` toward `target` (0 or 255), per
@@ -198,30 +36,6 @@ struct ZekkPetPalette: Equatable {
         return out
     }
 }
-
-/// A selectable theme, mirroring the web `THEMES` list.
-struct ThemeOption: Identifiable, Hashable {
-    let id: String
-    let label: String
-    let group: String
-    let oled: Bool
-}
-
-/// The 12 themes offered in Settings (6 accent schemes × navy/OLED).
-let ZKThemes: [ThemeOption] = [
-    ThemeOption(id: "default",       label: "Abyssal Navy", group: "Default",          oled: false),
-    ThemeOption(id: "oled",          label: "Abyssal OLED", group: "Default",          oled: true),
-    ThemeOption(id: "sunset",        label: "Sunset",       group: "Orange & Yellow",  oled: false),
-    ThemeOption(id: "sunset-oled",   label: "Sunset OLED",  group: "Orange & Yellow",  oled: true),
-    ThemeOption(id: "forest",        label: "Forest",       group: "Green & Blue",     oled: false),
-    ThemeOption(id: "forest-oled",   label: "Forest OLED",  group: "Green & Blue",     oled: true),
-    ThemeOption(id: "crimson",       label: "Crimson",      group: "Red & Grey",       oled: false),
-    ThemeOption(id: "crimson-oled",  label: "Crimson OLED", group: "Red & Grey",       oled: true),
-    ThemeOption(id: "blossom",       label: "Blossom",      group: "Pink & Peach",     oled: false),
-    ThemeOption(id: "blossom-oled",  label: "Blossom OLED", group: "Pink & Peach",     oled: true),
-    ThemeOption(id: "amethyst",      label: "Amethyst",     group: "Purple & Gold",    oled: false),
-    ThemeOption(id: "amethyst-oled", label: "Amethyst OLED",group: "Purple & Gold",    oled: true),
-]
 
 /// Design tokens. Surfaces, accents, and lines are driven by the active
 /// `ThemePalette` (`Theme.current`); ink, danger, and status colors are
@@ -263,7 +77,6 @@ enum Theme {
     /// Web `--zk-line-soft` — oklch(0.50 0.05 265 / 0.18). Fixed across
     /// themes (the OLED blocks don't override it). Header strips etc.
     static var lineSoft: Color { current.lineSoft }
-    static let zkLineSoft = Color(hex: 0x556380, alpha: 0.18)
     /// Web `--zk-line` — oklch(0.36 0.045 265 / 0.45). Glass-panel border.
     static let glassLine = Color(hex: 0x313D55, alpha: 0.45)
     /// Web `--zk-line-glow` — oklch(0.60 0.08 265 / 0.35). Hover edge glow.

@@ -81,6 +81,12 @@ final class PushManager: ObservableObject {
     ///    keyboard right on the notification; on a paired Apple Watch the same
     ///    action automatically offers dictation / scribble / canned replies —
     ///    no watchOS app needed. The typed reply is handled in `didReceive`.
+    ///  • "poke"    — **Poke back**, run in the background (no app launch; the
+    ///    watch's mirrored notification offers it too): sends the same
+    ///    variant back, which answers the poke on every device. Handled in
+    ///    `didReceive`. Servers before pending pokes send no category; the
+    ///    Notification Service Extension sets it on any push carrying a
+    ///    `pokeEmoji` (NotificationCategory), and the variant from the emoji.
     ///
     /// Registered at app LAUNCH (AppDelegate.didFinishLaunchingWithOptions), not
     /// just at sign-in: a push can be delivered/presented on a cold launch
@@ -106,7 +112,14 @@ final class PushManager: ObservableObject {
             // NotificationService.swift); without both, Siri reads the message
             // out but can't take an answer.
             intentIdentifiers: ["INSendMessageIntent"], options: [])
-        UNUserNotificationCenter.current().setNotificationCategories([call, message])
+        // No `.foreground`: poking back is the whole job, so the app stays
+        // closed (iOS runs didReceive in the background).
+        let pokeBack = UNNotificationAction(
+            identifier: "poke-back", title: "Poke back", options: [],
+            icon: UNNotificationActionIcon(systemImageName: "hand.point.right.fill"))
+        let poke = UNNotificationCategory(
+            identifier: "poke", actions: [pokeBack], intentIdentifiers: [], options: [])
+        UNUserNotificationCenter.current().setNotificationCategories([call, message, poke])
     }
 
     /// Called by the app delegate when APNs hands us a token. Forces the
@@ -287,6 +300,19 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
             completionHandler([])
             return
         }
+        // A share upload's "Couldn't send" (ShareOutboxRecord.notifyFailure)
+        // is no message: neither the message-banner toggle nor having that
+        // conversation selected hides it — a thread or a page over it, or
+        // the app lock, and the user never learnt the share didn't go. Not
+        // needed only once the app has put the share back in the composer on
+        // screen, which says so itself (AppStore's .zkShareRestaged): nothing
+        // is staged any more then.
+        if kind == "share-failed" {
+            let waiting = UserDefaults(suiteName: AppGroupConfig.identifier)?
+                .dictionary(forKey: ShareHandoff.stagedKey) != nil
+            completionHandler(waiting ? [.banner, .list, .sound] : [])
+            return
+        }
         // Settings → Notifications: in-app banner toggle for messages.
         if defaults.object(forKey: "zk.notifyMessages") != nil,
            !defaults.bool(forKey: "zk.notifyMessages") {
@@ -386,6 +412,20 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
             return
         }
 
+        // Poke back (the poke category's background action, from the iPhone
+        // or the watch's mirrored notification): the variant they sent goes
+        // straight back. Held until it's sent and finished on the MAIN actor,
+        // exactly like the reply above, and self-contained for the same
+        // reason (QuickReply restores the session itself).
+        if response.actionIdentifier == "poke-back", let channelId {
+            let pokeType = (info["pokeType"] as? String) ?? "poke"
+            Task { @MainActor in
+                await QuickReply.pokeBack(channelId: channelId, pokeType: pokeType)
+                completionHandler()
+            }
+            return
+        }
+
         switch response.actionIdentifier {
         case "accept-call":
             if let channelId {
@@ -405,6 +445,12 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
             if let channelId {
                 var payload: [String: Any] = ["channelId": channelId, "autojoin": kind == "call"]
                 if let messageId = info["messageId"] as? String { payload["messageId"] = messageId }
+                // "Couldn't send to Sam — your share is waiting": the waiting
+                // share goes into that composer (AppStore.consumeStagedShare),
+                // not just the conversation. Opening it alone left the composer
+                // empty whenever the app was already active, the only time the
+                // activation's own pick-up doesn't run.
+                if kind == "share-failed" { payload["consumeShare"] = true }
                 NotificationCenter.default.post(name: .zkOpenChannel, object: payload)
             }
         }
@@ -464,5 +510,20 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFailToRegisterForRemoteNotificationsWithError error: Error) {
         // No-op: push simply won't be available (e.g. no entitlement / simulator).
+    }
+
+    /// A background upload the share extension started has ended while the
+    /// extension was gone, and iOS launched (or woke) the app to take the
+    /// news: ShareUploads clears it away on success, or stages the share
+    /// for the composer and says so on failure. Any other session is not
+    /// ours to keep the system waiting on.
+    func application(_ application: UIApplication,
+                     handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier.hasPrefix(ShareHandoff.sessionPrefix) else {
+            completionHandler()
+            return
+        }
+        ShareUploads.shared.handleEvents(forSession: identifier, completionHandler: completionHandler)
     }
 }

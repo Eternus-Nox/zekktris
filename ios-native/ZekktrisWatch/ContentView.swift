@@ -12,6 +12,9 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [PokeTarget] = []
 
+    /// The phone's theme (see WatchTheme.swift).
+    private var palette: ThemePalette { ThemePalette.palette(for: sync.themeId) }
+
     var body: some View {
         NavigationStack(path: $path) {
             Group {
@@ -23,21 +26,25 @@ struct ContentView: View {
                 } else if sync.targets.isEmpty {
                     notice(systemImage: "bubble.left.and.bubble.right", text: "No recent DMs yet.")
                 } else {
-                    List(sync.targets) { target in
-                        NavigationLink(value: target) {
-                            HStack(spacing: 6) {
-                                Text(target.name).lineLimit(1)
-                                if target.streak > 0 {
-                                    Spacer(minLength: 4)
-                                    StreakChip(days: target.streak)
+                    List {
+                        ForEach(sync.targets) { target in
+                            NavigationLink(value: target) {
+                                HStack(spacing: 6) {
+                                    Text(target.name).lineLimit(1)
+                                    if target.streak > 0 {
+                                        Spacer(minLength: 4)
+                                        StreakChip(days: target.streak)
+                                    }
                                 }
                             }
                         }
+                        siriStatusLink
                     }
                 }
             }
+            .watchThemeBackground(palette)
             .navigationTitle("Friends")
-            .navigationDestination(for: PokeTarget.self) { FriendScreen(target: $0) }
+            .navigationDestination(for: PokeTarget.self) { FriendScreen(target: $0).watchThemeBackground(palette) }
             // Open-DM complication deep link → jump to that friend.
             .onChange(of: sync.pendingFriendId) { _, id in
                 guard let id, let target = sync.targets.first(where: { $0.id == id }) else { return }
@@ -45,6 +52,8 @@ struct ContentView: View {
                 sync.pendingFriendId = nil
             }
         }
+        .environment(\.watchPalette, palette)
+        .tint(palette.accent)
         // Got poked: a FULL-SCREEN emoji takeover on top of whatever screen
         // you're on (paired with the haptic wave in WatchSyncStore). The emoji
         // scales to the watch face via GeometryReader so it fills the screen on
@@ -56,11 +65,17 @@ struct ContentView: View {
                 GeometryReader { geo in
                     let side = min(geo.size.width, geo.size.height)
                     ZStack {
+                        // The theme's darkest surfaces, with the accent glowing
+                        // behind the emoji — the iPhone's themed poke banner.
                         LinearGradient(
-                            colors: [Color.black, Color(white: 0.08)],
+                            colors: [palette.bg0, palette.bg1],
                             startPoint: .top, endPoint: .bottom
                         )
                         .ignoresSafeArea()
+                        Circle()
+                            .fill(palette.accent.opacity(0.45))
+                            .frame(width: side * 0.6, height: side * 0.6)
+                            .blur(radius: side * 0.16)
                         VStack(spacing: 4) {
                             Text(poke.emoji)
                                 .font(.system(size: side * 0.7))
@@ -103,11 +118,27 @@ struct ContentView: View {
     }
 
     private func notice(systemImage: String, text: String) -> some View {
-        VStack(spacing: 8) {
-            Image(systemName: systemImage).font(.title3).foregroundStyle(.secondary)
-            Text(text).font(.footnote).multilineTextAlignment(.center).foregroundStyle(.secondary)
+        ScrollView {
+            VStack(spacing: 8) {
+                Image(systemName: systemImage).font(.title3).foregroundStyle(.secondary)
+                Text(text).font(.footnote).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                // Reachable before any sync too: this is when Siri status
+                // matters most.
+                siriStatusLink.padding(.top, 6)
+            }
+            .padding()
         }
-        .padding()
+    }
+
+    /// The Siri status screen (SiriStatusView), at the foot of the list.
+    private var siriStatusLink: some View {
+        NavigationLink {
+            SiriStatusView().watchThemeBackground(palette)
+        } label: {
+            Label("Siri status", systemImage: "waveform")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -136,22 +167,23 @@ struct StreakChip: View {
 
 /// Tapped a friend: choose to send a real message (dictate/scribble) or a poke.
 struct FriendScreen: View {
+    @Environment(\.watchPalette) private var palette
     let target: PokeTarget
 
     var body: some View {
         List {
             NavigationLink {
-                PokePager(target: target)
+                PokePager(target: target).watchThemeBackground(palette)
             } label: {
                 Label("Poke", systemImage: "hand.point.right.fill")
             }
             NavigationLink {
-                MessageComposer(target: target)
+                MessageComposer(target: target).watchThemeBackground(palette)
             } label: {
                 Label("Message", systemImage: "bubble.left.fill")
             }
             NavigationLink {
-                MessagesView(target: target)
+                MessagesView(target: target).watchThemeBackground(palette)
             } label: {
                 Label("Messages", systemImage: "text.bubble")
             }
@@ -164,6 +196,7 @@ struct FriendScreen: View {
 struct MessageComposer: View {
     @EnvironmentObject private var sync: WatchSyncStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.watchPalette) private var palette
     let target: PokeTarget
     @State private var text = ""
     @State private var sending = false
@@ -189,8 +222,8 @@ struct MessageComposer: View {
                     }
                 }
                 // Green once it lands, red if the send failed (tap to retry),
-                // accent otherwise.
-                .tint(sent ? .green : (failed ? .red : .accentColor))
+                // the theme's accent otherwise.
+                .tint(sent ? .green : (failed ? .red : palette.accent))
                 .disabled(sending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(.horizontal)

@@ -15,6 +15,11 @@ final class VoiceRecorder: ObservableObject {
     @Published var recordingComplete = false
     @Published var elapsed: TimeInterval = 0
     @Published var levels: [CGFloat] = []   // recent live levels, 0…1
+    /// True from the SEND tap until the store says how the send went. The bar
+    /// keeps the recording (with a spinner for its Send button) the whole
+    /// time: a send that fails leaves it there to try again. It used to be
+    /// handed off and deleted up front, so a failed send lost the recording.
+    @Published private(set) var sending = false
 
     private var recorder: AVAudioRecorder?
     private var timer: Timer?
@@ -30,12 +35,20 @@ final class VoiceRecorder: ObservableObject {
         // a voice message mid-call would kill the call's mic/audio. (The
         // composer also hides the recorder during a call; this is defense
         // in depth.)
-        guard !VoiceManager.callAudioActive else { return }
+        guard !VoiceManager.callAudioActive, !sending else { return }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playAndRecord, mode: .default)
             try session.setActive(true)
         } catch { return }
+        // A finished take nobody sent or binned (the Settings mic test can
+        // stop at the cap and start again) would otherwise stay in tmp.
+        if let old = fileURL {
+            try? FileManager.default.removeItem(at: old)
+            fileURL = nil
+            finalWaveform = nil
+            recordingComplete = false
+        }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("vm-\(UUID().uuidString).m4a")
         let settings: [String: Any] = [
@@ -70,13 +83,20 @@ final class VoiceRecorder: ObservableObject {
         levels.append(CGFloat(Self.normalize(power)))
         if levels.count > 56 { levels.removeFirst(levels.count - 56) }
         elapsed = rec.currentTime
+        // The server takes a voice message of at most 5 minutes
+        // (durationSeconds 1…300) and web stops its recorder there. This one
+        // used to run on, so a long take recorded fine and then failed to
+        // send: stop at the cap and hold it for review, as the STOP button does.
+        if rec.currentTime >= TimeInterval(VoiceClipFormat.maxDurationSeconds) {
+            stopRecording()
+        }
     }
 
     /// Stop recording; returns (fileURL, durationSeconds, waveformBase64).
     func stop() -> (URL, Int, String)? {
         timer?.invalidate(); timer = nil
         guard let rec = recorder, let url = fileURL else { return nil }
-        let dur = max(1, Int(rec.currentTime.rounded()))
+        let dur = VoiceClipFormat.sendableDuration(rec.currentTime)
         rec.stop()
         recording = false
         // Don't deactivate the shared session while a call holds it — that
@@ -93,7 +113,9 @@ final class VoiceRecorder: ObservableObject {
     func stopRecording() {
         guard recording, let rec = recorder else { return }
         timer?.invalidate(); timer = nil
-        finalDuration = max(1, Int(rec.currentTime.rounded()))
+        // Whole seconds, 1…300: what the server takes (the timer can tick a
+        // few ms past the cap before it stops the take).
+        finalDuration = VoiceClipFormat.sendableDuration(rec.currentTime)
         rec.stop()
         finalWaveform = Self.waveformBase64(from: powerSamples, buckets: 48)
         recorder = nil
@@ -103,15 +125,29 @@ final class VoiceRecorder: ObservableObject {
         if !VoiceManager.callAudioActive { try? AVAudioSession.sharedInstance().setActive(false) }
     }
 
-    /// Hand off a stopped-but-unsent recording for sending. Clears the
-    /// completed state; the caller owns the file from here.
-    func finalize() -> (URL, Int, String)? {
-        guard let url = fileURL, let wf = finalWaveform else { return nil }
-        recordingComplete = false
+    /// Hand a stopped-but-unsent recording over for sending. The recording
+    /// stays HERE, in review, until `sendFinished` reports back — sent, it is
+    /// let go (the store deletes the file); failed, it is kept for another
+    /// try. nil while a send is already running.
+    func beginSend() -> (URL, Int, String)? {
+        guard recordingComplete, !sending, let url = fileURL, let wf = finalWaveform else { return nil }
+        sending = true
         return (url, finalDuration, wf)
     }
 
+    /// The send started by `beginSend` is over.
+    func sendFinished(_ sent: Bool) {
+        sending = false
+        guard sent else { return }
+        recordingComplete = false
+        finalWaveform = nil
+        fileURL = nil
+    }
+
     func cancel() {
+        // The file is being uploaded: the trash button is disabled meanwhile,
+        // and this keeps any other caller from deleting it under the send.
+        guard !sending else { return }
         timer?.invalidate(); timer = nil
         recorder?.stop()
         recorder = nil
@@ -171,6 +207,15 @@ final class VoiceClipPlayer: ObservableObject {
     /// it once no other reference to the player exists.
     nonisolated(unsafe) private var countedAsPlaying = false
     @Published var progress: Double = 0   // 0…1
+    /// AVPlayer couldn't open the clip. The view swaps its play button for a
+    /// line saying so — the player used to flip to "playing" regardless and
+    /// sit on a pause icon over silence. In practice it is nearly always a
+    /// WebM/Opus note (what Chromium, Firefox, the desktop app and the Android
+    /// web wrapper record), which AVFoundation can't decode.
+    @Published private(set) var failed = false
+    /// The clip is WebM — by its decrypted bytes, or by what the server says
+    /// about a plain one — so a failure can say exactly why.
+    private(set) var isWebM: Bool
 
     private var player: AVPlayer?
     private var observer: Any?
@@ -178,28 +223,51 @@ final class VoiceClipPlayer: ObservableObject {
     /// unregister it — otherwise it leaks (and can fire after teardown) when a
     /// clip is replayed or the row recycles.
     private var endObserver: NSObjectProtocol?
+    /// The item's status, watched for `.failed`.
+    private var statusObservation: NSKeyValueObservation?
     // Optional so an encrypted clip can be created before its decrypted
-    // temp-file URL is ready; set via setSource(_:) once decryption finishes.
+    // temp-file URL is ready; set via setSource(_:isWebM:) once decryption
+    // finishes.
     private var url: URL?
     private let duration: Double
 
-    init(url: URL?, duration: Double) {
+    init(url: URL?, duration: Double, isWebM: Bool = false) {
         self.url = url
         self.duration = max(0.1, duration)
+        self.isWebM = isWebM
     }
 
     /// Supply the playable URL after construction (e.g. a decrypted E2EE
     /// voice note written to a temp file). No-op once the player exists.
-    func setSource(_ newURL: URL) {
-        if player == nil { url = newURL }
+    func setSource(_ newURL: URL, isWebM: Bool) {
+        guard player == nil else { return }
+        url = newURL
+        self.isWebM = isWebM
+        failed = false
+    }
+
+    /// Let go of the source (the chat was relocked and its temp file is about
+    /// to be deleted): stop, and wait for a new one.
+    func clearSource() {
+        cleanup()
+        url = nil
+        failed = false
+        progress = 0
     }
 
     func toggle() { playing ? pause() : play() }
 
     func play() {
-        guard let url else { return } // encrypted clip not yet decrypted
+        guard let url, !failed else { return } // encrypted clip not yet decrypted
         if player == nil {
-            let p = AVPlayer(url: url)
+            let item = AVPlayerItem(url: url)
+            let p = AVPlayer(playerItem: item)
+            // Only the status crosses over: the item stays on this side, and
+            // the player is told on the main actor.
+            statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                guard item.status == .failed else { return }
+                Task { @MainActor in self?.markFailed() }
+            }
             observer = p.addPeriodicTimeObserver(
                 forInterval: CMTime(seconds: 0.05, preferredTimescale: 600), queue: .main
             ) { [weak self] t in
@@ -217,6 +285,12 @@ final class VoiceClipPlayer: ObservableObject {
             }
             player = p
         }
+        // Opening a file AVFoundation can't read fails at once (a local temp
+        // file) — don't show "playing" over it.
+        if player?.currentItem?.status == .failed {
+            markFailed()
+            return
+        }
         // Don't re-categorize/activate the shared session while a call owns it
         // (that would switch the call's route / interrupt it). The clip still
         // plays on the call's already-active session.
@@ -226,6 +300,13 @@ final class VoiceClipPlayer: ObservableObject {
         }
         player?.play()
         playing = true
+    }
+
+    private func markFailed() {
+        guard !failed else { return }
+        failed = true
+        progress = 0
+        cleanup()
     }
 
     func pause() { player?.pause(); playing = false }
@@ -242,6 +323,8 @@ final class VoiceClipPlayer: ObservableObject {
     func cleanup() {
         if let observer { player?.removeTimeObserver(observer); self.observer = nil }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver); self.endObserver = nil }
+        statusObservation?.invalidate()
+        statusObservation = nil
         player?.pause()
         player = nil
         playing = false
@@ -285,6 +368,12 @@ struct VoiceMessageView: View {
     let store: AppStore
     let attachment: Attachment
     let channel: Channel
+    /// Fed from the row's MessageRowData (as EncryptedAttachmentView's is), so
+    /// an unlock re-runs the decrypt and a relock lets the plaintext go
+    /// without this view observing the store. The decrypt used to be keyed on
+    /// the row's nearness alone: a note that came near while the chat was
+    /// locked stayed unplayable after the unlock until its row was rebuilt.
+    let e2eeUnlockVersion: Int
     @StateObject private var player: VoiceClipPlayer
     // Encrypted clips aren't playable until their audio is fetched +
     // decrypted to a temp file; plaintext clips are ready immediately.
@@ -292,24 +381,33 @@ struct VoiceMessageView: View {
     // The decrypted-audio temp file (encrypted clips only) — deleted on
     // disappear so it doesn't linger in tmp.
     @State private var tempAudioURL: URL?
+    /// Fetching + decrypting an encrypted clip: a spinner in the play button.
+    @State private var decrypting = false
     // False while its message row is far from the screen (see chatMediaNear);
     // true everywhere outside the message list.
     @Environment(\.chatMediaNear) private var mediaNear
 
-    init(store: AppStore, attachment: Attachment, channel: Channel) {
+    init(store: AppStore, attachment: Attachment, channel: Channel, e2eeUnlockVersion: Int) {
         self.store = store
         self.attachment = attachment
         self.channel = channel
+        self.e2eeUnlockVersion = e2eeUnlockVersion
         let encrypted = attachment.filename?.hasSuffix(".zke") == true
+        let duration = Double(attachment.durationSeconds ?? 1)
         if encrypted {
-            _player = StateObject(wrappedValue: VoiceClipPlayer(url: nil, duration: Double(attachment.durationSeconds ?? 1)))
+            _player = StateObject(wrappedValue: VoiceClipPlayer(url: nil, duration: duration))
             _ready = State(initialValue: false)
         } else {
             let url = assetURL(attachment.url) ?? URL(string: Config.assetOrigin)!
-            _player = StateObject(wrappedValue: VoiceClipPlayer(url: url, duration: Double(attachment.durationSeconds ?? 1)))
+            _player = StateObject(wrappedValue: VoiceClipPlayer(
+                url: url, duration: duration,
+                isWebM: VoiceClipFormat.looksLikeWebM(contentType: attachment.contentType,
+                                                      filename: attachment.filename)))
             _ready = State(initialValue: true)
         }
     }
+
+    private var isEncrypted: Bool { attachment.filename?.hasSuffix(".zke") == true }
 
     private var bars: [CGFloat] {
         guard let wf = attachment.waveform, let data = Data(base64Encoded: wf), !data.isEmpty else {
@@ -325,14 +423,50 @@ struct VoiceMessageView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button { player.toggle() } label: {
-                Image(systemName: player.playing ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 30)).foregroundColor(ready ? Theme.accent : Theme.ink4)
+            if attachment.blobExpired {
+                // Retention aged the clip out: the same chip shape (so the
+                // message doesn't reflow), saying so instead of offering a
+                // play button that can never work. Web's wording.
+                noticeIcon("clock")
+                Text("Voice message no longer stored")
+                    .font(.zkSans(13))
+                    .foregroundColor(Theme.ink3)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if player.failed {
+                noticeIcon("exclamationmark.circle")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Can't play this voice message")
+                        .font(.zkSans(13, weight: .medium))
+                        .foregroundColor(Theme.ink2)
+                    if player.isWebM {
+                        Text("It was recorded as WebM, which this device can't play.")
+                            .font(.zkSans(11))
+                            .foregroundColor(Theme.ink3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Button { player.toggle() } label: {
+                    ZStack {
+                        if decrypting {
+                            ProgressView().tint(Theme.ink3)
+                        } else {
+                            Image(systemName: player.playing ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.system(size: 30)).foregroundColor(ready ? Theme.accent : Theme.ink4)
+                        }
+                    }
+                    .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.plain)
+                .disabled(!ready)
+                .accessibilityLabel(ready
+                    ? (player.playing ? "Pause voice message" : "Play voice message")
+                    : (decrypting ? "Decrypting voice message" : "Voice message"))
+                WaveformBars(levels: bars, progress: player.progress)
+                    .frame(height: 28)
             }
-            .buttonStyle(.plain)
-            .disabled(!ready)
-            WaveformBars(levels: bars, progress: player.progress)
-                .frame(height: 28)
             Text(durationText)
                 .font(.zkMono(12)).foregroundColor(Theme.ink3)
         }
@@ -340,27 +474,61 @@ struct VoiceMessageView: View {
         .frame(maxWidth: 260)
         .background(Theme.bg2)
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .task(id: mediaNear) {
+        .task(id: MediaTaskKey(version: e2eeUnlockVersion, near: mediaNear)) {
             // Encrypted voice note: fetch + decrypt the audio, write it to a
             // temp file, and hand that URL to the player. Plaintext clips are
             // already ready (set in init) and skip this. In the message list it
             // waits until its row is near the screen (see chatMediaNear): the
             // newest rows are built eagerly, and this is a full-blob download.
-            guard mediaNear, !ready, attachment.filename?.hasSuffix(".zke") == true else { return }
-            if let data = await store.decryptedAttachmentData(attachment, in: channel) {
-                let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent(OpenedFileCopies.playbackPrefix + UUID().uuidString + ".m4a")
-                if (try? data.write(to: tmp)) != nil {
-                    tempAudioURL = tmp
-                    player.setSource(tmp)
-                    ready = true
-                }
+            guard isEncrypted else { return }
+            // Relocked (the version moved and the key is gone): the plaintext
+            // goes with the key. The next unlock decrypts it again.
+            guard store.hasE2EEKey(for: channel) else {
+                releaseDecrypted()
+                return
             }
+            guard mediaNear, !ready, !attachment.blobExpired else { return }
+            decrypting = true
+            defer { decrypting = false }
+            guard let data = await store.decryptedAttachmentData(attachment, in: channel),
+                  // Relocked, or the row went, while it downloaded.
+                  !Task.isCancelled, store.hasE2EEKey(for: channel) else { return }
+            // The temp file takes the clip's OWN extension (its inner name,
+            // `.zke` dropped): the extension is the container hint AVPlayer
+            // goes by, and a web note is .webm, not the .m4a this was always
+            // named.
+            let ext = VoiceClipFormat.playbackExtension(forAttachmentName: attachment.filename)
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent(OpenedFileCopies.playbackPrefix + UUID().uuidString + "." + ext)
+            guard (try? data.write(to: tmp)) != nil else { return }
+            tempAudioURL = tmp
+            player.setSource(tmp, isWebM: VoiceClipFormat.isWebM(data))
+            ready = true
         }
         .onDisappear {
             player.cleanup()
-            if let tempAudioURL { try? FileManager.default.removeItem(at: tempAudioURL) }
+            // The decrypted temp file is plaintext: it goes now. Coming back
+            // decrypts again, from the in-memory cache (no download), rather
+            // than handing the player a file that's gone — which is what
+            // keeping `ready` set across a disappear used to do.
+            if isEncrypted { releaseDecrypted() }
         }
+    }
+
+    private func noticeIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 20))
+            .foregroundColor(Theme.ink3)
+            .frame(width: 30, height: 30)
+    }
+
+    /// Drop an encrypted clip's plaintext: the player lets go of the temp
+    /// file, which is deleted, and the clip is unplayable until decrypted again.
+    private func releaseDecrypted() {
+        player.clearSource()
+        ready = false
+        if let tempAudioURL { try? FileManager.default.removeItem(at: tempAudioURL) }
+        tempAudioURL = nil
     }
 }
 
@@ -379,9 +547,12 @@ struct VoiceRecorderBar: View {
     var body: some View {
         HStack(spacing: 10) {
             Button { recorder.cancel(); onCancel() } label: {
-                Image(systemName: "trash").font(.system(size: 18)).foregroundColor(Theme.danger)
+                Image(systemName: "trash").font(.system(size: 18))
+                    .foregroundColor(recorder.sending ? Theme.ink4 : Theme.danger)
             }
             .buttonStyle(.plain)
+            // Not while it's uploading: the send owns the file until it ends.
+            .disabled(recorder.sending)
             Circle().fill(Theme.danger).frame(width: 8, height: 8)
                 .opacity(recorder.recording ? 1 : 0.3)
             Text(elapsedText).font(.zkMono(13)).foregroundColor(Theme.ink2)
@@ -397,10 +568,17 @@ struct VoiceRecorderBar: View {
                     Image(systemName: "stop.circle.fill").font(.system(size: 28)).foregroundColor(Theme.danger)
                 }
                 .buttonStyle(.plain)
+            } else if recorder.sending {
+                // Uploading. The bar (and the recording) stays until the send
+                // lands; a failure leaves both here, with SEND back, to retry.
+                ProgressView()
+                    .tint(Theme.accent)
+                    .frame(width: 28, height: 28)
+                    .accessibilityLabel("Sending voice message")
             } else {
                 // SEND the stopped recording.
                 Button {
-                    if let (url, dur, wf) = recorder.finalize() { onSend(url, dur, wf) }
+                    if let (url, dur, wf) = recorder.beginSend() { onSend(url, dur, wf) }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)).foregroundColor(Theme.accent)
                 }

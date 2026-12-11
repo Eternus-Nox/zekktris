@@ -105,10 +105,13 @@ enum E2EE {
         do {
             let nonce = AES.GCM.Nonce()
             let sealed = try AES.GCM.seal(plaintext, using: symKey, nonce: nonce)
-            var out = Data(nonce)
-            out.append(sealed.ciphertext)
-            out.append(sealed.tag)
-            return out
+            // `combined` IS nonce(12) ‖ ciphertext ‖ tag(16) — a 12-byte
+            // nonce, so never nil — and it is the sealed box's own storage, so
+            // returning it copies nothing. Appending the parts to a new Data,
+            // as this did, held the ciphertext twice at the peak: +80 MB for
+            // a 40 MB file instead of +40 MB (measured), which a share
+            // extension's memory limit doesn't have room for.
+            return sealed.combined
         } catch { return nil }
     }
 

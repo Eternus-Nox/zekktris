@@ -650,8 +650,18 @@ struct ServerRailView: View {
                             Image(systemName: "bubble.left.and.bubble.right.fill")
                                 .font(.system(size: 19))
                         }
+                        // A poke waiting unseen in a DM that isn't muted: its
+                        // emoji on the tile's top-right corner (the tile is 48 pt,
+                        // centred in the rail), until it's been looked at.
+                        .overlay(alignment: .top) {
+                            if let poke = store.newestUnseenPoke {
+                                RailPokeBadge(emoji: poke.emoji, themeId: store.themeId)
+                                    .offset(x: 21, y: -5)
+                            }
+                        }
                     }
                     .buttonStyle(.plain)
+                    .accessibilityValue(store.newestUnseenPoke == nil ? "" : "New poke")
 
                     Button { store.showMentions() } label: {
                         RailTile(active: store.railContent == .mentions || store.railPage == .mentions) {
@@ -1411,6 +1421,10 @@ struct DMListView: View {
             if let share = store.pendingShare, share.channelId == nil, !share.isExpired {
                 pendingShareBanner
             }
+            // Pokes waiting for an answer, newest first (PokeViews.swift).
+            // Pinned above the list like the share banner, so they're the
+            // first thing on Home and don't scroll away.
+            PokesStrip()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     quickRow("person.2.fill", "Friends") { showFriends = true }
@@ -1481,9 +1495,16 @@ struct DMListView: View {
             Image(systemName: "square.and.arrow.down")
                 .font(.system(size: 14))
                 .foregroundColor(Theme.accent)
-            Text("Pick a conversation for your share")
-                .font(.zkSans(13, weight: .semibold))
-                .foregroundColor(Theme.ink2)
+            // The wait is said up front (AppStore.StagedShare.waitLimit), so
+            // a share that goes after ten minutes isn't a surprise.
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Pick a conversation for your share")
+                    .font(.zkSans(13, weight: .semibold))
+                    .foregroundColor(Theme.ink2)
+                Text("It's kept for 10 minutes.")
+                    .font(.zkSans(11))
+                    .foregroundColor(Theme.ink3)
+            }
             Spacer(minLength: 0)
             Button { store.discardPendingShare() } label: {
                 Image(systemName: "xmark")
@@ -1596,6 +1617,7 @@ private struct DMRow: View {
     var body: some View {
         let unread = store.isChannelUnread(dm)
         let mentions = store.mentionCount(for: dm.id)
+        let pendingPoke = store.pendingPoke(for: dm.id)
         HStack(spacing: 6) {
             Avatar(
                 url: dm.dmAvatarUser?.avatarUrl,
@@ -1634,20 +1656,23 @@ private struct DMRow: View {
                 StreakChip(days: streak)
             }
             Spacer(minLength: 0)
-            // The poke someone left while you weren't looking. Ahead of the
+            // The poke waiting for an answer here (pendingPokes). Ahead of the
             // unread indicators because it is the more specific signal: the dot
-            // says something happened, this says what. Accent-tinted like the
-            // E2EE lock above (15% fill, 45% border).
-            if let poke = store.pokePills[dm.id] {
-                Text(poke)
+            // says something happened, this says what. It pops in accent-tinted
+            // like the E2EE lock above (15% fill, 45% border) while it's new,
+            // then sits still and quiet (bg3, line border) once seen — and in a
+            // muted DM — until it's answered or dismissed.
+            if let poke = pendingPoke {
+                let loud = !poke.seen && !store.isPokeMuted(dm.id)
+                Text(poke.emoji)
                     .font(.system(size: 13))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
-                    .background(Theme.accent.opacity(0.15))
+                    .background(loud ? Theme.accent.opacity(0.15) : Theme.bg3)
                     .clipShape(Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.45), lineWidth: 1))
+                    .overlay(Capsule().strokeBorder(loud ? Theme.accent.opacity(0.45) : Theme.line, lineWidth: 1))
                     .transition(.scale.combined(with: .opacity))
-                    .accessibilityLabel("Poked you")
+                    .accessibilityLabel(loud ? "New poke" : "Poked you")
             }
             if mentions > 0 {
                 Text("\(min(mentions, 99))")
@@ -1662,6 +1687,8 @@ private struct DMRow: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .contentShape(Rectangle())
+        // A new poke's pill pops in (its transition runs in this animation).
+        .animation(.spring(response: 0.35, dampingFraction: 0.6), value: pendingPoke?.id)
     }
 }
 
@@ -4163,22 +4190,47 @@ struct MentionsView: View {
     @Environment(\.zkDismissPage) private var dismissPage
 
     var body: some View {
+        // Pokes waiting for an answer sit above the mentions, as the same rows
+        // the DM list's strip shows (PokeStripRow). Clear only clears mentions.
+        let pokes = store.visiblePendingPokes
         NavigationStack {
             Group {
-                if store.loadingMentions && store.mentions.isEmpty {
-                    ProgressView().tint(Theme.accent)
-                } else if store.mentions.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "at")
-                            .font(.system(size: 30))
-                            .foregroundColor(Theme.ink3)
-                        Text("No mentions")
-                            .font(.zkSans(14))
-                            .foregroundColor(Theme.ink3)
+                if store.mentions.isEmpty && pokes.isEmpty {
+                    if store.loadingMentions {
+                        ProgressView().tint(Theme.accent)
+                    } else {
+                        VStack(spacing: 8) {
+                            Image(systemName: "at")
+                                .font(.system(size: 30))
+                                .foregroundColor(Theme.ink3)
+                            Text("No mentions")
+                                .font(.zkSans(14))
+                                .foregroundColor(Theme.ink3)
+                        }
                     }
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
+                            if !pokes.isEmpty {
+                                sectionHeader("POKES")
+                                ForEach(pokes, id: \.dm.id) { item in
+                                    PokeStripRow(dm: item.dm, poke: item.poke)
+                                    Divider().overlay(Theme.line)
+                                }
+                                sectionHeader("MENTIONS")
+                                if store.mentions.isEmpty {
+                                    if store.loadingMentions {
+                                        ProgressView().tint(Theme.accent)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 16)
+                                    } else {
+                                        Text("No mentions")
+                                            .font(.zkSans(13))
+                                            .foregroundColor(Theme.ink3)
+                                            .padding(.vertical, 11)
+                                    }
+                                }
+                            }
                             ForEach(store.mentions) { m in
                                 Button {
                                     store.openMention(m)
@@ -4222,6 +4274,18 @@ struct MentionsView: View {
             }
             .task { await store.loadMentions() }
         }
+    }
+
+    /// "POKES" / "MENTIONS" — shown only while there are pokes to set apart,
+    /// styled like the DM list's "DIRECT MESSAGES".
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.zkSans(11, weight: .semibold))
+            .tracking(0.5)
+            .foregroundColor(Theme.ink3)
+            .padding(.top, 14)
+            .padding(.bottom, 2)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 

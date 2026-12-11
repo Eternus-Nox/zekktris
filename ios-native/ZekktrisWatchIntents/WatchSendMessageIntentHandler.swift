@@ -4,6 +4,8 @@ import os.log
 
 /// Console.app: subsystem `com.zekktris.native.watchkitapp.intents`. Every
 /// refusal logs which precondition failed; from the wrist they all look alike.
+/// Each step also leaves a SiriBreadcrumb (counts and outcome codes only) for
+/// the watch app's Siri status screen.
 private let watchSiriLog = Logger(subsystem: "com.zekktris.native.watchkitapp.intents", category: "siri")
 
 /// Resolve + send for Siri on the watch.
@@ -27,11 +29,15 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
     ) {
         let people = intent.recipients ?? []
         guard !people.isEmpty else {
+            SiriBreadcrumbs.record(.siriKit, "resolve", "no recipient yet")
             completion([INSendMessageRecipientResolutionResult.needsValue()])
             return
         }
         // Every DM the phone knows, not only the 12 the watch can poke.
         let dms = WatchWidgetBridge.siriDMs()
+        let counts = people.map { WatchSiri.matches(for: $0, in: dms).count }
+        watchSiriLog.info("resolve: \(people.count, privacy: .public) recipients, matches \(counts.map(String.init).joined(separator: ","), privacy: .public) of \(dms.count, privacy: .public) DMs")
+        SiriBreadcrumbs.record(.siriKit, "resolve", "matches \(counts.map(String.init).joined(separator: ",")) of \(dms.count)")
         completion(people.map { person in
             let matches = WatchSiri.matches(for: person, in: dms)
             if matches.isEmpty { return .unsupported(forReason: .noValidHandle) }
@@ -60,6 +66,7 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
             // nearby once.
             watchSiriLog.error("no token or base URL in the watch app group")
         }
+        SiriBreadcrumbs.record(.siriKit, "confirm", ready ? "ready" : "no-credentials")
         completion(INSendMessageIntentResponse(code: ready ? .ready : .failureRequiringAppLaunch,
                                                userActivity: nil))
     }
@@ -70,6 +77,7 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
     ) {
         let text = (intent.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
+            SiriBreadcrumbs.record(.siriKit, "handle", "empty")
             completion(INSendMessageIntentResponse(code: .failure, userActivity: nil))
             return
         }
@@ -78,11 +86,13 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
         guard !authorizations.isEmpty,
               let baseURL = WatchWidgetBridge.baseURL(), !baseURL.isEmpty else {
             watchSiriLog.error("no token or base URL — cannot send without the app")
+            SiriBreadcrumbs.record(.siriKit, "handle", "no-credentials")
             completion(INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: nil))
             return
         }
         guard let dm = WatchSiri.target(for: intent, in: WatchWidgetBridge.siriDMs()) else {
             watchSiriLog.error("no conversation matched")
+            SiriBreadcrumbs.record(.siriKit, "handle", "no-conversation")
             completion(INSendMessageIntentResponse(code: .failure, userActivity: nil))
             return
         }
@@ -90,6 +100,7 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
         // didn't record the flag. Refuse rather than guess.
         guard let isE2EE = dm.e2ee else {
             watchSiriLog.error("encryption state unknown for this conversation")
+            SiriBreadcrumbs.record(.siriKit, "handle", "unknown-encryption")
             completion(INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: nil))
             return
         }
@@ -98,6 +109,7 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
         let key = isE2EE ? WatchWidgetBridge.e2eeKey(forChannel: dm.id) : nil
         if isE2EE && key == nil {
             watchSiriLog.error("encrypted conversation with no key on the watch")
+            SiriBreadcrumbs.record(.siriKit, "handle", "locked")
             completion(INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: nil))
             return
         }
@@ -109,6 +121,7 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
                 content: text, e2ee: isE2EE, e2eeKey: key,
             )
             if !sent { watchSiriLog.error("send failed") }
+            SiriBreadcrumbs.record(.siriKit, "handle", sent ? (isE2EE ? "sent-encrypted" : "sent") : "send-failed")
             completion(INSendMessageIntentResponse(code: sent ? .success : .failure, userActivity: nil))
         }
     }

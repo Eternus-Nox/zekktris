@@ -55,8 +55,14 @@ struct WatchSnapshot {
     var intentTokenExpiresAt: String?
     var targets: [WatchTargetTuple]
     var directory: [WatchDirectoryEntry]
+    /// The phone's Appearance theme id ("forest-oled"), which the watch app
+    /// and its notifications are drawn in. nil sends no theme at all, and the
+    /// watch keeps the one it has (ThemeSync): the theme is the device's, not
+    /// the account's, so a sign-out doesn't take it away.
+    var themeId: String? = nil
 
-    /// What a sign-out sends: every credential and list emptied.
+    /// What a sign-out sends: every credential and list emptied (the theme
+    /// left alone, see `themeId`).
     static var signedOut: WatchSnapshot {
         WatchSnapshot(token: nil, intentToken: nil, intentTokenExpiresAt: nil, targets: [], directory: [])
     }
@@ -102,7 +108,7 @@ final class WatchSync: NSObject {
     /// "refresh" pull, as a message reply, and those are capped at about 64 KB;
     /// past that the reply fails outright and the watch loses its token too.
     /// At about 150 bytes an entry this is some 200 DMs, newest first.
-    private static let directoryByteBudget = 30_000
+    nonisolated private static let directoryByteBudget = 30_000
 
     /// Activate the WCSession once (no-op if the device has no watch support).
     func start() {
@@ -115,9 +121,14 @@ final class WatchSync: NSObject {
     /// Build the WatchConnectivity payload — shared by the proactive push
     /// (`sync`) and the on-demand pull (refresh reply) so both are identical.
     private func buildContext(_ snapshot: WatchSnapshot) -> [String: Any] {
+        Self.context(for: snapshot, apiBaseURL: Config.apiBaseURL)
+    }
+
+    /// The context itself, as a pure function of the snapshot (unit-tested).
+    nonisolated static func context(for snapshot: WatchSnapshot, apiBaseURL: String) -> [String: Any] {
         var ctx: [String: Any] = [
             "token": snapshot.token ?? "",
-            "apiBaseURL": Config.apiBaseURL,
+            "apiBaseURL": apiBaseURL,
             // Always present, "" when there is none, so a sign-out or an older
             // server clears the watch's copy rather than leaving it in place.
             "intentToken": snapshot.intentToken ?? "",
@@ -134,15 +145,20 @@ final class WatchSync: NSObject {
         ) {
             ctx["targets"] = data
         }
-        if let data = Self.encodeDirectory(snapshot.directory) {
+        if let data = encodeDirectory(snapshot.directory) {
             ctx["siriDirectory"] = data
+        }
+        // Only when there is one: an absent key keeps the watch's theme, and
+        // an older watch build ignores it either way.
+        if let theme = snapshot.themeId, !theme.isEmpty {
+            ctx[ThemeSync.contextKey] = theme
         }
         return ctx
     }
 
     /// The directory as JSON, trimmed from the oldest end until it fits the
     /// budget (see `directoryByteBudget`).
-    private static func encodeDirectory(_ entries: [WatchDirectoryEntry]) -> Data? {
+    nonisolated private static func encodeDirectory(_ entries: [WatchDirectoryEntry]) -> Data? {
         var list = entries
         var data = try? JSONEncoder().encode(list)
         while let encoded = data, encoded.count > directoryByteBudget, !list.isEmpty {

@@ -1,4 +1,11 @@
 import AppIntents
+import os
+
+/// Console.app: subsystem `com.zekktris.native.watchkitapp.appintents`. Which
+/// step ran and how it ended — counts and outcome codes, never a name or the
+/// message (the same goes for the SiriBreadcrumbs each step leaves for the
+/// watch app's Siri status screen).
+private let appIntentLog = Logger(subsystem: "com.zekktris.native.watchkitapp.appintents", category: "siri")
 
 /// Sending a DM from the wrist by voice, as an APP INTENT.
 ///
@@ -49,9 +56,17 @@ struct WatchSendMessageAppIntent: AppIntent {
         // Siri asks who, and the answer goes through entities(matching:)
         // below. On every way out, a failed one included: "I couldn't find
         // that conversation" is exactly when the index is likely stale.
-        defer { ZekktrisWatchShortcuts.updateAppShortcutParameters() }
+        defer {
+            ZekktrisWatchShortcuts.updateAppShortcutParameters()
+            SiriBreadcrumbs.markIndexRefreshed()
+        }
+        func outcome(_ code: String) {
+            appIntentLog.info("perform: \(code, privacy: .public)")
+            SiriBreadcrumbs.record(.appIntent, "perform", code)
+        }
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
+            outcome("empty")
             return .result(dialog: "There was nothing to send.")
         }
         // The intent token, then the access token (see WatchWidgetBridge.perform).
@@ -59,9 +74,11 @@ struct WatchSendMessageAppIntent: AppIntent {
         guard !authorizations.isEmpty, let base = WatchWidgetBridge.baseURL(), !base.isEmpty else {
             // The watch only has credentials once the phone app has run and
             // synced them, so this is "open Zekktris on your phone", not an error.
+            outcome("no-credentials")
             return .result(dialog: "Open Zekktris on your iPhone first, then try again.")
         }
         guard let dm = WatchWidgetBridge.siriDMs().first(where: { $0.id == recipient.channelId }) else {
+            outcome("no-conversation")
             return .result(dialog: "I couldn't find that conversation.")
         }
         // One of the 12 most recent DMs, which the phone relays as poke
@@ -69,6 +86,7 @@ struct WatchSendMessageAppIntent: AppIntent {
         let relayed = WatchWidgetBridge.dms().contains { $0.id == dm.id }
         // An encrypted DM without a key must fail, never fall back to plaintext.
         guard let encrypted = dm.e2ee else {
+            outcome("unknown-encryption")
             return .result(dialog: "Open Zekktris on your watch once, then try again.")
         }
         let key = encrypted ? WatchWidgetBridge.e2eeKey(forChannel: dm.id) : nil
@@ -78,6 +96,7 @@ struct WatchSendMessageAppIntent: AppIntent {
             // chat there unlocks it and sends it over. A DM known only from
             // the directory never gets a key here, so sending it from the
             // phone is the only honest answer.
+            outcome(relayed ? "locked-recent" : "locked-directory")
             return .result(dialog: relayed
                 ? "Open that chat in Zekktris on your iPhone, then try again."
                 : "That chat is encrypted. Send it from Zekktris on your iPhone.")
@@ -90,6 +109,8 @@ struct WatchSendMessageAppIntent: AppIntent {
         // silently. "No" ends the intent without sending.
         if !relayed {
             let fullName = dm.contactName ?? dm.name
+            // Logged before the question: a "No" ends perform by throwing.
+            SiriBreadcrumbs.record(.appIntent, "perform", "confirming")
             try await requestConfirmation(
                 result: .result(dialog: "Send it to \(fullName)?"),
                 confirmationActionName: .send,
@@ -99,6 +120,7 @@ struct WatchSendMessageAppIntent: AppIntent {
             baseURL: base, authorizations: authorizations, channelId: dm.id,
             content: text, e2ee: encrypted, e2eeKey: key,
         )
+        outcome(ok ? (encrypted ? "sent-encrypted" : "sent") : "send-failed")
         return .result(dialog: ok ? "Sent to \(recipient.name)." : "That didn't send.")
     }
 }
@@ -162,10 +184,19 @@ struct WatchSiriPeerQuery: EntityStringQuery {
         let ranked = SiriMatching.rank(heard: string, in: candidates)
         let byChannel = Dictionary(grouping: Self.all(), by: \.channelId)
         // The card-named entry first, which is the one `all()` puts first.
-        return ranked.compactMap { byChannel[$0.id]?.first }
+        let hits = ranked.compactMap { byChannel[$0.id]?.first }
+        // How long the heard name was and how many it matched — not the name.
+        appIntentLog.info("matching: heard \(string.count, privacy: .public) chars of \(dms.count, privacy: .public) DMs, \(hits.count, privacy: .public) hits")
+        SiriBreadcrumbs.record(.appIntent, "matching", "heard \(string.count) chars, \(hits.count) of \(dms.count)")
+        return hits
     }
 
-    func suggestedEntities() async throws -> [WatchSiriPeer] { Self.suggested() }
+    func suggestedEntities() async throws -> [WatchSiriPeer] {
+        let list = Self.suggested()
+        appIntentLog.info("suggested: \(list.count, privacy: .public) names")
+        SiriBreadcrumbs.record(.appIntent, "suggested", "\(list.count) names")
+        return list
+    }
 
     /// How many entities Siri's phrase index is offered. Apple allows about
     /// 1000 App Shortcut phrases per locale, and a phrase that names the

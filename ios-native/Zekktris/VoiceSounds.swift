@@ -92,8 +92,10 @@ final class VoiceSounds: @unchecked Sendable {
     @MainActor private static var lastAmbientAt: Date = .distantPast
 
     /// Serial queue owning `players` — synthesis and AVAudioPlayer work happen
-    /// here so the main actor is never blocked.
-    private let queue = DispatchQueue(label: "com.zekktris.voicesounds", qos: .userInitiated)
+    /// here so the main actor is never blocked. The caller's ringback
+    /// (RingbackPlayer) runs on it too: a ringback stop enqueued just before
+    /// the HANGUP cue is then always done before that cue plays.
+    let queue = DispatchQueue(label: "com.zekktris.voicesounds", qos: .userInitiated)
     private var players: [Cue: AVAudioPlayer] = [:]
 
     private init() {}
@@ -189,36 +191,9 @@ final class VoiceSounds: @unchecked Sendable {
         return wavContainer(samples: samples)
     }
 
-    /// Wrap raw mono 16-bit samples in a canonical 44-byte RIFF/WAVE header.
+    /// Wrap raw mono 16-bit samples in a canonical 44-byte RIFF/WAVE header
+    /// (WAVEncoder, shared with the ringback in CallRingback.swift).
     private static func wavContainer(samples: [Int16]) -> Data {
-        let channels: UInt16 = 1
-        let bitsPerSample: UInt16 = 16
-        let rate = UInt32(sampleRate)
-        let byteRate = rate * UInt32(channels) * UInt32(bitsPerSample / 8)
-        let blockAlign = channels * (bitsPerSample / 8)
-        let dataBytes = UInt32(samples.count * MemoryLayout<Int16>.size)
-
-        var data = Data(capacity: Int(dataBytes) + 44)
-        func append(_ s: String) { data.append(contentsOf: Array(s.utf8)) }
-        func append32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
-        func append16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
-
-        append("RIFF")
-        append32(36 + dataBytes)
-        append("WAVE")
-        append("fmt ")
-        append32(16)                // PCM fmt chunk size
-        append16(1)                 // format = PCM
-        append16(channels)
-        append32(rate)
-        append32(byteRate)
-        append16(blockAlign)
-        append16(bitsPerSample)
-        append("data")
-        append32(dataBytes)
-        for sample in samples {
-            withUnsafeBytes(of: sample.littleEndian) { data.append(contentsOf: $0) }
-        }
-        return data
+        WAVEncoder.mono16(samples: samples, sampleRate: Int(sampleRate))
     }
 }

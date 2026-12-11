@@ -80,329 +80,6 @@ enum ProfanityFilter {
     }
 }
 
-/// Decodes image bytes downsampled to a target pixel size via ImageIO, so the
-/// full-resolution bitmap is never realized in memory. Pure + off-main-safe —
-/// call it inside a detached task. Inline message images display at ≤240pt yet
-/// the raw bytes are often ~1920px, so downsampling cuts decode time + memory
-/// dramatically (the worst offender being multi-MB E2EE photos decoded on the
-/// main thread). Falls back to a plain decode if thumbnailing fails.
-enum ImageDownsampler {
-    static func decode(_ data: Data, maxPixels: CGFloat) -> UIImage? {
-        let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let src = CGImageSourceCreateWithData(data as CFData, srcOpts) else {
-            return UIImage(data: data)
-        }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true, // honor EXIF orientation
-            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
-        ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
-            return UIImage(data: data)
-        }
-        return UIImage(cgImage: cg)
-    }
-}
-
-/// Shrinks picked media BEFORE it is uploaded — and, critically, BEFORE it is
-/// encrypted.
-///
-/// WHY THIS HAS TO LIVE ON THE CLIENT. The server has two compression
-/// backstops, and an E2EE attachment is invisible to both by construction: the
-/// WebP re-encode (`services/uploads.ts`, `encodeWebp(maxDim: 1920, quality:
-/// 80)`) and the nightly sweep (`services/imageCompression.ts`) each gate on
-/// `contentType` starting with `image/`, and every `.zke` blob is uploaded as
-/// `application/octet-stream`. The server holds no channel key, so it could not
-/// re-encode the bytes even if it wanted to. Measured on the live server before
-/// this existed: a plain image averaged **84 KB** on disk while an E2EE image
-/// averaged **~3,100 KB** — the same photos from the same people, 37x the
-/// bytes, purely because of which path they took. 96% of all stored bytes were
-/// `.zke`.
-///
-/// The contract deliberately matches the web client
-/// (`apps/web/src/lib/compressImage.ts`: 1920px longest edge, quality ~0.8) so
-/// every client puts the same thing on disk.
-///
-/// ORIENTATION. This is the one way a downscale can be actively worse than no
-/// downscale, so it is handled twice over:
-///  1. `ImageDownsampler.decode` passes `kCGImageSourceCreateThumbnailWith
-///     Transform: true`, so ImageIO applies the EXIF orientation while
-///     producing the reduced bitmap — the pixels come out upright and the
-///     resulting `UIImage` is `.up`.
-///  2. `encode` still calls `normalizedUp` before touching `.cgImage` (the
-///     WebP path writes the CGImage directly and would otherwise drop a
-///     rotation), and the reported pixel dimensions come from
-///     `UIImage.size` / EXIF-aware `sourceDimensions`, which are transposed for
-///     the 90-degree orientations (EXIF 5-8).
-/// Nothing downstream re-applies an orientation tag, so an upright bitmap with
-/// no tag is exactly right.
-///
-/// Everything here is pure and off-main-safe: call it from a detached task.
-enum MediaPrep {
-    /// Longest-edge bound for a MAIN image upload (web parity).
-    static let imageMaxPixels: CGFloat = 1920
-    /// Lossy quality for a main image upload (web parity: 0.82).
-    static let imageQuality: CGFloat = 0.8
-    /// Longest-edge bound for the inline preview. Unchanged from the previous
-    /// behaviour, and equal to the server's own 480px thumbnails.
-    static let thumbMaxPixels: CGFloat = 480
-    /// Lossy quality for the inline preview. Unchanged.
-    static let thumbQuality: CGFloat = 0.6
-    /// Videos smaller than this skip the export: a transcode round-trip costs
-    /// the user seconds and battery for a trivial saving.
-    static let videoExportMinBytes = 5 * 1024 * 1024
-    /// 720p. The two `video.mov.zke` blobs on the server averaged 44 MB each.
-    static let videoExportPreset = AVAssetExportPreset1280x720
-
-    /// One picked attachment on the way in.
-    struct Input: Sendable {
-        let data: Data
-        let filename: String
-        let contentType: String
-    }
-
-    /// One attachment on the way out. `data`/`filename`/`contentType` are what
-    /// should actually be uploaded — they differ from the input whenever the
-    /// re-encode was a win.
-    struct Prepared: Sendable {
-        var data: Data
-        var filename: String
-        var contentType: String
-        /// Pixel dimensions OF THE BYTES IN `data` (EXIF-corrected). Sent as
-        /// plaintext metadata so a recipient can reserve the layout slot for an
-        /// E2EE image the server cannot measure.
-        var width: Int?
-        var height: Int?
-        /// PLAINTEXT inline-preview bytes. The caller encrypts these in an E2EE
-        /// conversation. nil means we could not decode the image at all — see
-        /// the hard-fail in `AppStore.sendAttachments`.
-        var thumbnail: Data?
-        /// Declared-image input (drives the "a thumbnail is mandatory" rule).
-        var isImage: Bool
-        /// Original byte count, for the savings log.
-        var originalBytes: Int
-        /// A video whose 720p export was attempted and failed, so the ORIGINAL
-        /// bytes are going up. Deliberately non-fatal: never block a send on a
-        /// transcode.
-        var videoExportFailed: Bool
-    }
-
-    /// Prepare a batch. Images are downscaled + re-encoded; videos are exported
-    /// to 720p; anything else (a document from the composer's File picker)
-    /// passes through completely untouched.
-    static func prepareAll(_ inputs: [Input]) async -> [Prepared] {
-        var out: [Prepared] = []
-        out.reserveCapacity(inputs.count)
-        for input in inputs {
-            if input.contentType.hasPrefix("video/") {
-                out.append(await prepareVideo(input))
-            } else if input.contentType.hasPrefix("image/") {
-                out.append(prepareImage(input))
-            } else {
-                out.append(Prepared(
-                    data: input.data, filename: input.filename,
-                    contentType: input.contentType, width: nil, height: nil,
-                    thumbnail: nil, isImage: false,
-                    originalBytes: input.data.count, videoExportFailed: false))
-            }
-        }
-        return out
-    }
-
-    // MARK: Images
-
-    private static func prepareImage(_ input: Input) -> Prepared {
-        var out = Prepared(
-            data: input.data, filename: input.filename,
-            contentType: input.contentType, width: nil, height: nil,
-            thumbnail: nil, isImage: true,
-            originalBytes: input.data.count, videoExportFailed: false)
-
-        let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let src = CGImageSourceCreateWithData(input.data as CFData, srcOpts) else {
-            // Undecodable as an image. Leave the bytes alone and leave
-            // `thumbnail` nil — the E2EE path treats that as fatal.
-            return out
-        }
-        if let dims = sourceDimensions(src) {
-            out.width = dims.width
-            out.height = dims.height
-        }
-
-        // Every image gets a preview, including the ones we do not re-encode.
-        if let small = ImageDownsampler.decode(input.data, maxPixels: thumbMaxPixels),
-           let encoded = encode(small, quality: thumbQuality) {
-            out.thumbnail = encoded.data
-        }
-
-        // Multi-frame sources (animated GIF / APNG / HEICS) must not be
-        // re-encoded — ImageIO would hand back a single still and we would
-        // silently destroy the animation. The still thumbnail above is fine.
-        guard CGImageSourceGetCount(src) <= 1 else { return out }
-
-        guard let full = ImageDownsampler.decode(input.data, maxPixels: imageMaxPixels),
-              let encoded = encode(full, quality: imageQuality) else {
-            return out
-        }
-        // Only take the re-encode when it is actually smaller. A modest,
-        // already-compressed image can grow under a second lossy pass, and
-        // paying quality for extra bytes is strictly worse than doing nothing.
-        guard encoded.data.count < input.data.count else { return out }
-
-        out.data = encoded.data
-        out.contentType = encoded.mime
-        let base = (input.filename as NSString).deletingPathExtension
-        out.filename = (base.isEmpty ? "image" : base) + "." + encoded.ext
-        // Dimensions must describe the bytes we are actually uploading.
-        out.width = Int(full.size.width.rounded())
-        out.height = Int(full.size.height.rounded())
-        return out
-    }
-
-    /// EXIF-aware pixel dimensions read from the header, without decoding.
-    /// Orientations 5-8 are the 90-degree rotations, where the displayed size
-    /// is the transpose of the stored size.
-    private static func sourceDimensions(_ src: CGImageSource) -> (width: Int, height: Int)? {
-        guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-              let w = props[kCGImagePropertyPixelWidth] as? Int,
-              let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
-        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
-        return (orientation >= 5 && orientation <= 8) ? (h, w) : (w, h)
-    }
-
-    /// Encode a (already downscaled) bitmap. Prefers WebP for web/Android/iOS
-    /// parity and alpha support, but ImageIO only gained a WebP *encoder* on
-    /// some OS versions, so availability is probed at runtime and JPEG (opaque)
-    /// / PNG (has alpha) are the fallbacks. All three decode everywhere the app
-    /// runs — unlike HEIC, which is why HEIC is deliberately not a target here.
-    private static func encode(_ image: UIImage, quality: CGFloat) -> (data: Data, ext: String, mime: String)? {
-        let upright = normalizedUp(image)
-        if webpEncodingAvailable, let webp = webpData(upright, quality: quality) {
-            return (webp, "webp", "image/webp")
-        }
-        if hasAlpha(upright), let png = upright.pngData() {
-            return (png, "png", "image/png")
-        }
-        if let jpeg = upright.jpegData(compressionQuality: quality) {
-            return (jpeg, "jpg", "image/jpeg")
-        }
-        return upright.pngData().map { ($0, "png", "image/png") }
-    }
-
-    /// Bake any residual EXIF rotation into the pixels. `ImageDownsampler`
-    /// already does this on its fast path, but it falls back to a plain
-    /// `UIImage(data:)` (orientation still pending) when thumbnailing fails —
-    /// and the WebP encoder writes `.cgImage` straight out, which would ignore
-    /// it and hand the recipient a sideways photo.
-    private static func normalizedUp(_ image: UIImage) -> UIImage {
-        guard image.imageOrientation != .up else { return image }
-        let format = UIGraphicsImageRendererFormat.preferred()
-        format.scale = 1
-        format.opaque = !hasAlpha(image)
-        // `image.size` is already the DISPLAY size (transposed for a 90-degree
-        // orientation) and `draw(in:)` applies the transform, so this both
-        // rotates the pixels and lands on the right canvas.
-        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
-        }
-    }
-
-    private static func hasAlpha(_ image: UIImage) -> Bool {
-        guard let info = image.cgImage?.alphaInfo else { return false }
-        switch info {
-        case .none, .noneSkipFirst, .noneSkipLast: return false
-        default: return true
-        }
-    }
-
-    private static let webpEncodingAvailable: Bool = {
-        let types = (CGImageDestinationCopyTypeIdentifiers() as NSArray) as? [String] ?? []
-        return types.contains(UTType.webP.identifier)
-    }()
-
-    private static func webpData(_ image: UIImage, quality: CGFloat) -> Data? {
-        guard let cg = image.cgImage else { return nil }
-        let out = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(
-            out, UTType.webP.identifier as CFString, 1, nil) else { return nil }
-        let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        CGImageDestinationAddImage(dest, cg, props as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return out as Data
-    }
-
-    // MARK: Video
-
-    /// Export to 720p H.264/MP4 before upload. Any failure falls back to the
-    /// ORIGINAL bytes and flags `videoExportFailed` — a send is never blocked on
-    /// a transcode, because a video that will not export is still a video the
-    /// user wants to send.
-    ///
-    /// `AVAssetExportSession` preserves the source's `preferredTransform`, so a
-    /// portrait clip stays portrait; there is no rotation hazard on this path.
-    private static func prepareVideo(_ input: Input) async -> Prepared {
-        var out = Prepared(
-            data: input.data, filename: input.filename,
-            contentType: input.contentType, width: nil, height: nil,
-            thumbnail: nil, isImage: false,
-            originalBytes: input.data.count, videoExportFailed: false)
-        guard input.data.count > videoExportMinBytes else { return out }
-
-        let tmp = FileManager.default.temporaryDirectory
-        let ext = (input.filename as NSString).pathExtension
-        let inURL = tmp.appendingPathComponent("zk-src-\(UUID().uuidString).\(ext.isEmpty ? "mov" : ext)")
-        let outURL = tmp.appendingPathComponent("zk-720-\(UUID().uuidString).mp4")
-        defer {
-            try? FileManager.default.removeItem(at: inURL)
-            try? FileManager.default.removeItem(at: outURL)
-        }
-        // AVAsset needs a file URL; the picker only ever hands us bytes.
-        do {
-            try input.data.write(to: inURL, options: .atomic)
-        } catch {
-            out.videoExportFailed = true
-            return out
-        }
-        let asset = AVURLAsset(url: inURL)
-        guard let session = AVAssetExportSession(asset: asset, presetName: videoExportPreset) else {
-            out.videoExportFailed = true
-            return out
-        }
-        session.shouldOptimizeForNetworkUse = true
-        guard await runExport(session, to: outURL),
-              let exported = try? Data(contentsOf: outURL) else {
-            out.videoExportFailed = true
-            return out
-        }
-        // A short clip that is already small can come back bigger; keep whichever
-        // is smaller. Not a failure — nothing went wrong, the export just did not
-        // pay off.
-        guard exported.count < input.data.count else { return out }
-
-        let base = (input.filename as NSString).deletingPathExtension
-        out.data = exported
-        out.filename = (base.isEmpty ? "video" : base) + ".mp4"
-        out.contentType = "video/mp4"
-        return out
-    }
-
-    /// The iOS 17 floor still needs `exportAsynchronously` + `status`, both of
-    /// which are deprecated as of iOS 18; marking this helper deprecated keeps
-    /// the call sites quiet without pretending the API is gone. The completion
-    /// handler is `NS_SWIFT_SENDABLE` while `AVAssetExportSession` is
-    /// `NS_SWIFT_NONSENDABLE`, so the closure captures ONLY the continuation —
-    /// the session is read back afterwards, outside the closure.
-    @available(iOS, deprecated: 18.0, message: "Kept for the iOS 17 deployment floor.")
-    private static func runExport(_ session: AVAssetExportSession, to url: URL) async -> Bool {
-        session.outputURL = url
-        session.outputFileType = .mp4
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            session.exportAsynchronously { cont.resume() }
-        }
-        return session.status == .completed
-    }
-}
-
 /// A channel's message timeline plus the composer. Auto-scrolls to the newest
 /// message and keeps the composer pinned above the keyboard.
 struct MessageListView: View {
@@ -471,11 +148,6 @@ struct MessageListView: View {
     @State private var showDmSettings = false
     /// The Zekk Pet card (1:1 DMs; the header pet opens it).
     @State private var showPetCard = false
-    /// The egg picker the pet bar's Adopt opens (servers whose pets have
-    /// colours). Hosted here, not in the bar: the bar is only mounted while
-    /// it has something to say, and a sheet attached to it would be torn
-    /// down if it went away mid-pick.
-    @State private var showEggPicker = false
     /// The header is narrower than `narrowHeaderWidth` (see headerShowsSearch).
     @State private var narrowHeader = false
     @State private var showPokePopover = false
@@ -679,9 +351,13 @@ struct MessageListView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            // Their poke, waiting for an answer (PokeViews.swift). Above the
+            // pet bar: it's the one that wants a reply.
+            if channel.type == "dm", let poke = store.pendingPoke(for: channel.id) {
+                PokePendingBar(channel: channel, poke: poke)
+            }
             if let banner = petBanner {
-                ZekkPetBanner(channelId: channel.id, banner: banner,
-                              onAdopt: { showEggPicker = true })
+                ZekkPetBanner(channelId: channel.id, banner: banner)
             }
 
             if isLocked {
@@ -1190,24 +866,6 @@ struct MessageListView: View {
         .sheet(isPresented: $showPetCard) {
             ZekkPetCardSheet(channel: channel)
         }
-        // A compact detent sheet like the poke palette's (no NavigationStack:
-        // see ZekkPetEggPicker), tall enough for the eggs, the buttons and a
-        // two-line error. It starts on the viewer's own theme family.
-        .sheet(isPresented: $showEggPicker) {
-            ZekkPetEggPicker(channelId: channel.id,
-                             initial: ZekkPetPalette.colorId(forTheme: store.themeId),
-                             onDone: { showEggPicker = false })
-                .presentationDetents([.height(420)])
-                .presentationDragIndicator(.visible)
-                .presentationBackground(Theme.bg2)
-        }
-        // The picker is for an Adopt on offer: it closes once that goes away
-        // under it — our invite went out (from here or another device), they
-        // invited first, or the streak broke at midnight UTC — or hides
-        // (a block, a mute or supervision: canAct).
-        .onChange(of: adoptOnOffer) { _, offered in
-            if !offered { showEggPicker = false }
-        }
     }
 
     /// The Zekk Pet bar under a 1:1 DM's header (adopt / waiting / invited),
@@ -1217,14 +875,6 @@ struct MessageListView: View {
                                           peerName: store.dmDisplayTitle(channel)),
               !store.isPetBannerDismissed(channel.id, banner.kind) else { return nil }
         return banner
-    }
-
-    /// The bar shows its Adopt button: an adopt bar, and the server lets this
-    /// viewer act (canAct, read as ZekkPetBanner reads it — the banner's kind
-    /// stays .adopt while a block, a mute or supervision hides the button).
-    /// What the egg picker is for.
-    private var adoptOnOffer: Bool {
-        petBanner?.kind == .adopt && (store.dmPets[channel.id]?.canAct ?? true)
     }
 
     // MARK: Open landing
@@ -2114,13 +1764,6 @@ struct MessageListView: View {
             isSaved: store.isSaved(message.id),
             noticeText: DisappearingTimer.isNotice(message) ? disappearingNoticeText(message)
                 : (ZekkPet.isNotice(message) ? petNoticeText(message, channel: channel) : nil),
-            // The pet's colour when the notice was posted (its metadata), or
-            // the DM's colour on a notice from before pets had colours —
-            // never the live pet's (a later pet may have another colour) nor
-            // the viewer's theme.
-            petPalette: ZekkPet.isNotice(message)
-                ? ZekkPetPalette.forPet(message.metadata?.petColor, channelId: message.channelId)
-                : nil,
             emojiCatalogVersion: store.emojiCatalogVersion,
             mentionContextVersion: store.mentionContextVersion,
             e2eeUnlockVersion: store.e2eeUnlockVersion,
@@ -2314,7 +1957,7 @@ struct MessageListView: View {
                         // An egg while the invite is open, asleep after a
                         // broken streak. Opens the pet card.
                         if let pet {
-                            ZekkPetHeaderButton(pet: pet,
+                            ZekkPetHeaderButton(pet: pet, themeId: store.themeId,
                                                 maskProfane: store.family?.restrictions?.filterProfanity == true) {
                                 showPetCard = true
                             }
@@ -2391,8 +2034,19 @@ struct MessageListView: View {
                         Image(systemName: "hand.point.right.fill")
                             .font(.system(size: 15))
                             .foregroundColor(Theme.ink3)
+                            // A poke waits for an answer here: an accent dot,
+                            // as long as it waits (the bar below says whose).
+                            .overlay(alignment: .topTrailing) {
+                                if store.pendingPoke(for: channel.id) != nil {
+                                    Circle().fill(Theme.accent)
+                                        .frame(width: 7, height: 7)
+                                        .offset(x: 4, y: -3)
+                                }
+                            }
                     }
                     .padding(.trailing, 2)
+                    .accessibilityLabel("Poke")
+                    .accessibilityValue(store.pendingPoke(for: channel.id) == nil ? "" : "They poked you")
                     // A small bottom sheet (no popover arrow pointing at the
                     // icon). Compact fixed height; the poke palette is centered.
                     .sheet(isPresented: $showPokePopover) {
@@ -2527,7 +2181,13 @@ struct MessageListView: View {
                 VoiceRecorderBar(
                     recorder: recorder,
                     onSend: { url, dur, wf in
-                        Task { await store.sendVoiceMessage(fileURL: url, duration: dur, waveform: wf, in: channel) }
+                        // The bar holds the recording until this answers: a
+                        // failed send leaves it there to try again.
+                        let rec = recorder
+                        Task {
+                            let sent = await store.sendVoiceMessage(fileURL: url, duration: dur, waveform: wf, in: channel)
+                            rec.sendFinished(sent)
+                        }
                     },
                     onCancel: {}
                 )
@@ -2612,19 +2272,18 @@ struct MessageListView: View {
                             .frame(width: 28, height: 32)
                     }
 
+                    // Always the arrow: an upload's progress is drawn in its
+                    // own bubble in the chat now, where this used to turn into
+                    // a spinner for as long as a video took. An upload in
+                    // flight (one store-wide `uploading` flag, and a big one
+                    // can run for minutes) still blocks a second ATTACHMENT
+                    // send — greyed — never a plain text send.
                     Button(action: send) {
-                        if store.uploading && !textOnlyReady {
-                            ProgressView().frame(width: 26, height: 26)
-                        } else {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 26))
-                                .foregroundColor(canSend ? Theme.accent : Theme.ink4)
-                        }
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 26))
+                            .foregroundColor(sendEnabled ? Theme.accent : Theme.ink4)
                     }
-                    // An upload in flight (one store-wide `uploading` flag, and
-                    // a big one can now run for minutes) blocks a second
-                    // attachment send, never a plain text send.
-                    .disabled(!canSend || (store.uploading && !pendingAttachments.isEmpty))
+                    .disabled(!sendEnabled)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -2726,9 +2385,11 @@ struct MessageListView: View {
         !pendingAttachments.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Text and no picks: sendable even while an upload is running.
-    private var textOnlyReady: Bool {
-        pendingAttachments.isEmpty && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// Something to send, and not a second attachment send while one is
+    /// uploading (send() refuses that too). Text with no picks is sendable
+    /// even then.
+    private var sendEnabled: Bool {
+        canSend && !(store.uploading && !pendingAttachments.isEmpty)
     }
 
     private var composerPlaceholder: String {
@@ -2813,6 +2474,9 @@ struct MessageListView: View {
                 // whatever `selectedChannel` happens to hold.
                 let ok = await store.sendAttachments(
                     saved.map { (data: $0.data, filename: $0.filename, contentType: $0.mime) },
+                    // The chips' own thumbnails: what the uploading bubble
+                    // draws under its progress rings.
+                    previews: saved.map(\.preview),
                     caption: caption,
                     in: channel
                 )
@@ -3045,7 +2709,7 @@ struct MessageListView: View {
     /// must not take the share into a conversation the user isn't looking at.
     private func takePendingShare() {
         guard let share = store.pendingShare else { return }
-        if share.isExpired { store.discardPendingShare(); return }
+        if share.isExpired { store.expirePendingShare(); return }
         guard share.channelId == nil || share.channelId == channel.id,
               store.isShowingMessages(of: channel) else { return }
         store.pendingShare = nil
@@ -3418,17 +3082,12 @@ struct MessageRowData: Equatable {
     /// "<name> set …") or a Zekk Pet notice ("You and Sam adopted …"); nil
     /// for every other row.
     var noticeText: String?
-    /// A Zekk Pet notice's glyph colours: the pet's colour when the notice
-    /// was posted (ZekkPetPalette.forPet of its metadata.petColor and
-    /// channel), resolved in rowData like everything else here, since this
-    /// row is Equatable and must not read the store or Theme.current; nil
-    /// for every other row.
-    var petPalette: ZekkPetPalette?
     var emojiCatalogVersion: Int
     var mentionContextVersion: Int
     var e2eeUnlockVersion: Int
-    /// The Appearance theme (store.themeId). Not read by the row: it's here so
-    /// == differs on a theme switch. The row draws its mention chips, links
+    /// The Appearance theme (store.themeId). A Zekk Pet notice draws its
+    /// glyph in it (ZekkPetPalette.forTheme); every other row only needs ==
+    /// to differ on a theme switch. The row draws its mention chips, links
     /// and other accents with Theme.*, a plain static nothing observes, so
     /// rows on screen during a switch (the chat under the Settings sheet)
     /// kept the old accent until their data next changed.
@@ -3584,17 +3243,15 @@ struct MessageRow: View, Equatable {
     }
 
     /// Something happened to the DM's Zekk Pet — a centered notice with a
-    /// small pet glyph in the pet's colour at the time, the same for both
-    /// people ("You and Sam adopted a Zekk Pet! 🥚", "Zekk grew into a
-    /// Kid!"). The line and the colour are resolved in rowData from the
-    /// notice's metadata; the content is the server's fallback.
+    /// small pet glyph in the viewer's theme ("You and Sam adopted a Zekk
+    /// Pet! 🥚", "Zekk grew into a Kid!"). The line is resolved in rowData
+    /// from the notice's metadata; the content is the server's fallback.
     private var petNoticeRow: some View {
         let art = ZekkPet.noticeArt(event: message.metadata?.event, stage: message.metadata?.stage)
-        let palette = data.petPalette
-            ?? ZekkPetPalette.forPet(message.metadata?.petColor, channelId: message.channelId)
         return HStack(spacing: 6) {
             Spacer(minLength: 0)
-            ZekkPetArt(stage: art.stage, mood: art.mood, palette: palette, animated: false)
+            ZekkPetArt(stage: art.stage, mood: art.mood, palette: ZekkPetPalette.forTheme(data.themeId),
+                       animated: false)
                 .frame(width: 16, height: 16)
                 .accessibilityHidden(true)
             Text(data.noticeText ?? message.text)
@@ -3715,7 +3372,8 @@ struct MessageRow: View, Equatable {
     /// Drives the image actions folded into `menuItems`. nil for text-only,
     /// single-video, multi-media (grid), and file/voice messages.
     private var singleSavableImage: Attachment? {
-        guard let attachments = message.attachments else { return nil }
+        // Not while it's still uploading: its url is a local stand-in.
+        guard message.sendState == nil, let attachments = message.attachments else { return nil }
         let media = attachments.filter { att in
             att.isVoiceMessage != true &&
             (isEncrypted(att) ? encryptedInnerIsImage(att) : (att.isImage || att.isVideo))
@@ -3988,7 +3646,13 @@ struct MessageRow: View, Equatable {
 
     @ViewBuilder
     private var sendStatusView: some View {
-        if message.sendState == "sending" {
+        if message.sendState == "sending", let job = store.uploadJob(message.id) {
+            // An attachment send: its phase, observed from the job itself so a
+            // progress tick redraws this line and not the row — "Encrypting
+            // 2/3…", "Uploading 42% · 12.3 of 29.1 MB", "Processing…".
+            UploadStatusLine(job: job)
+                .padding(.top, 2)
+        } else if message.sendState == "sending" {
             HStack(spacing: 5) {
                 ProgressView().scaleEffect(0.6)
                 Text("Sending…")
@@ -4509,7 +4173,19 @@ struct MessageRow: View, Equatable {
 
     @ViewBuilder
     private var attachmentsView: some View {
-        if let attachments = message.attachments, !attachments.isEmpty {
+        if let attachments = message.attachments, !attachments.isEmpty, message.sendState != nil {
+            // An attachment send still uploading (AppStore.sendAttachments'
+            // bubble): the user's own photos under progress rings, videos and
+            // documents as bar rows, each with its ×. The `zk-upload://` urls
+            // stand for the job's previews and are never fetched. No job (it
+            // ended a moment before its row was replaced): nothing to draw.
+            if let job = store.uploadJob(message.id) {
+                PendingUploadAttachmentsView(job: job, attachments: attachments) {
+                    store.cancelUpload(message.id)
+                }
+                .padding(.top, 2)
+            }
+        } else if let attachments = message.attachments, !attachments.isEmpty {
             // Voice first (own decrypting view), then a GRID of photos/videos —
             // including ENCRYPTED photos — so 2+ group into a tidy 2-col grid
             // instead of a messy stack. Encrypted videos/files (and plain
@@ -4536,7 +4212,10 @@ struct MessageRow: View, Equatable {
                 return (v, m, l)
             }()
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(voice) { VoiceMessageView(store: store, attachment: $0, channel: channel) }
+                ForEach(voice) {
+                    VoiceMessageView(store: store, attachment: $0, channel: channel,
+                                     e2eeUnlockVersion: data.e2eeUnlockVersion)
+                }
                 if media.count >= 2 {
                     mediaGrid(media)
                 } else {
@@ -7332,6 +7011,19 @@ private struct SaveAllButton: View {
     let channel: Channel
     @State private var label = "Save all to Photos"
     @State private var busy = false
+    /// Which item is being fetched, and how far: "Saving 2 of 3 · 42%". A
+    /// video used to sit on a bare "Saving…" for as long as it took.
+    @StateObject private var meter = TransferMeter()
+
+    private var busyLabel: String {
+        var text = meter.itemCount > 1 ? "Saving \(meter.item) of \(meter.itemCount)" : "Saving"
+        if meter.received > 0, let f = meter.fraction, f < 1 {
+            text += " · \(Int((f * 100).rounded(.down)))%"
+        } else {
+            text += "…"
+        }
+        return text
+    }
 
     var body: some View {
         Button {
@@ -7339,16 +7031,17 @@ private struct SaveAllButton: View {
             busy = true
             label = "Saving…"
             Task {
-                let n = await store.saveMediaToPhotos(media, in: channel)
+                let n = await store.saveMediaToPhotos(media, in: channel, meter: meter)
                 await MainActor.run {
                     label = n > 0 ? "Saved \(n) to Photos" : "Couldn't save"
                     busy = false
                 }
             }
         } label: {
-            Label(label, systemImage: "square.and.arrow.down")
+            Label(busy && meter.active ? busyLabel : label, systemImage: "square.and.arrow.down")
                 .font(.zkSans(12, weight: .medium))
                 .foregroundColor(Theme.accent)
+                .monospacedDigit()
                 .padding(.vertical, 2)
         }
         .buttonStyle(.plain)
@@ -8405,8 +8098,11 @@ private struct AttachmentFileChip: View {
     @State private var locked = false
     /// The temporary copy Quick Look is showing; nil while it isn't presented.
     @State private var previewURL: URL?
-    /// The open in flight, cancelled if the chip goes away before it lands.
+    /// The open in flight, cancelled if the chip goes away before it lands
+    /// (or when it is tapped again: see openFile).
     @State private var openTask: Task<Void, Never>?
+    /// How far the open's download has got.
+    @StateObject private var meter = TransferMeter()
 
     private var isEncrypted: Bool {
         channel.isE2EE && (attachment.filename?.hasSuffix(".zke") == true)
@@ -8421,7 +8117,16 @@ private struct AttachmentFileChip: View {
     private var subtitle: String? {
         if locked { return "Unlock this conversation to open" }
         if failed { return "Couldn't open. Tap to try again." }
-        if loading { return isEncrypted ? "Decrypting…" : "Downloading…" }
+        if loading {
+            // All of the ciphertext is here: what's left is the decrypt.
+            if isEncrypted, let f = meter.fraction, f >= 1 { return "Decrypting…" }
+            // "Downloading 42% · 14.7 of 35.0 MB" — it used to say only
+            // "Downloading…" for however long a big file took.
+            if meter.received > 0 {
+                return TransferText.downloadStatus(received: meter.received, expected: meter.expected)
+            }
+            return isEncrypted ? "Decrypting…" : "Downloading…"
+        }
         if isEncrypted && !attachment.blobExpired { return "Encrypted file" }
         return chipSubtitle(attachment)
     }
@@ -8442,10 +8147,14 @@ private struct AttachmentFileChip: View {
                         Text(sub)
                             .font(.zkSans(11))
                             .foregroundColor(failed || locked ? Theme.dangerSoft : Theme.ink3)
+                            .monospacedDigit()
                     }
                 }
                 if loading {
-                    ProgressView().scaleEffect(0.7)
+                    // Determinate once the length is known; tapping cancels.
+                    TransferRing(fraction: meter.received > 0 ? meter.fraction : nil,
+                                 size: 18, lineWidth: 2,
+                                 color: Theme.accent, track: Theme.ink4.opacity(0.5))
                 } else if !attachment.blobExpired {
                     Image(systemName: "arrow.down.circle").foregroundColor(Theme.ink3)
                 }
@@ -8455,9 +8164,10 @@ private struct AttachmentFileChip: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        // Retention aged the bytes out: nothing left to open. And no second
-        // download while one is running.
-        .disabled(loading || attachment.blobExpired)
+        // Retention aged the bytes out: nothing left to open. (A tap while it
+        // downloads cancels the download — see openFile.)
+        .disabled(attachment.blobExpired)
+        .accessibilityHint(loading ? "Cancels the download" : "")
         .quickLookPreview($previewURL)
         .onChange(of: previewURL) { shown, now in
             // Dismissed: the temporary copy (plaintext, for an encrypted file)
@@ -8467,11 +8177,23 @@ private struct AttachmentFileChip: View {
         .onDisappear {
             openTask?.cancel()
             openTask = nil
+            // The cancelled open leaves the chip's state alone (see openFile).
+            loading = false
+            meter.end()
         }
     }
 
     private func openFile() {
-        guard !loading, !attachment.blobExpired else { return }
+        guard !attachment.blobExpired else { return }
+        // A tap while it downloads cancels it: a 100 MB file on a slow link
+        // can take minutes, and there was no way out but leaving the chat.
+        if loading {
+            openTask?.cancel()
+            openTask = nil
+            loading = false
+            meter.end()
+            return
+        }
         failed = false
         // No key for this conversation on this device: nothing to decrypt
         // with, so say what will help instead of downloading a blob that can't
@@ -8479,16 +8201,19 @@ private struct AttachmentFileChip: View {
         locked = isEncrypted && !store.hasE2EEKey(for: channel)
         guard !locked else { return }
         loading = true
+        meter.begin()
         openTask = Task { @MainActor in
-            let url = await fetchTempCopy()
-            loading = false
-            // The chip went away mid-open (Back, or its row scrolled off):
-            // nothing will present or later delete this copy, plaintext for
-            // an encrypted file, so delete it now.
+            let url = await fetchTempCopy(progress: meter.sink())
+            // The chip went away mid-open (Back, or its row scrolled off), or
+            // the open was cancelled: nothing will present or later delete
+            // this copy, plaintext for an encrypted file, so delete it now —
+            // and leave the chip's state to whatever came after.
             if Task.isCancelled {
                 if let url { Self.removeTempCopy(url) }
                 return
             }
+            loading = false
+            meter.end()
             if let url {
                 previewURL = url
             } else if isEncrypted && !store.hasE2EEKey(for: channel) {
@@ -8504,14 +8229,15 @@ private struct AttachmentFileChip: View {
     /// The attachment's plaintext bytes in a fresh temporary file named like
     /// the original, or nil when they couldn't be had. Each open gets its own
     /// directory, so the real filename can be used as-is without colliding.
-    private func fetchTempCopy() async -> URL? {
+    /// `progress` follows the download.
+    private func fetchTempCopy(progress: @escaping @Sendable (Int64, Int64?) -> Void) async -> URL? {
         let dir = OpenedFileCopies.directory(for: channel.id)
         let dest = dir.appendingPathComponent(Self.safeFileName(displayName))
         guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
             return nil
         }
         if isEncrypted {
-            guard let plain = await store.decryptedAttachmentData(attachment, in: channel) else {
+            guard let plain = await store.decryptedAttachmentData(attachment, in: channel, onProgress: progress) else {
                 Self.removeTempCopy(dest)
                 return nil
             }
@@ -8528,15 +8254,15 @@ private struct AttachmentFileChip: View {
             return nil
         }
         // A download task streams to disk, so a big file never sits in memory
-        // whole. The file it hands back is not deleted for us: it is moved
-        // into place, and removed here whatever happened (a no-op once moved).
-        guard let (downloaded, resp) = try? await URLSession.shared.download(from: src) else {
+        // whole, and says how far it has got. The file it hands back is not
+        // deleted for us: it is moved into place, and removed here whatever
+        // happened (a no-op once moved). A non-2xx answer throws there.
+        guard let (downloaded, _) = try? await store.api.download(src, onProgress: progress) else {
             Self.removeTempCopy(dest)
             return nil
         }
         defer { try? FileManager.default.removeItem(at: downloaded) }
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              (try? FileManager.default.moveItem(at: downloaded, to: dest)) != nil else {
+        guard (try? FileManager.default.moveItem(at: downloaded, to: dest)) != nil else {
             Self.removeTempCopy(dest)
             return nil
         }
@@ -8583,6 +8309,9 @@ struct EncryptedAttachmentView: View {
     /// The image was let go because the row went far; don't repaint it from
     /// the cache until the row comes back near.
     @State private var released = false
+    /// A video's download (videos have no thumbnail: the whole blob comes
+    /// down before anything plays).
+    @StateObject private var meter = TransferMeter()
 
     /// Original name without the .zke wire suffix.
     private var displayName: String {
@@ -8611,6 +8340,20 @@ struct EncryptedAttachmentView: View {
         guard !isVideo else { return false }
         let ext = (displayName as NSString).pathExtension.lowercased()
         return !(UTType(filenameExtension: ext)?.conforms(to: .image) ?? false)
+    }
+
+    /// The video's ciphertext is coming down (and not all here yet).
+    private var downloading: Bool {
+        meter.active && meter.received > 0 && (meter.fraction ?? 0) < 1
+    }
+
+    /// The loading line: "Downloading 42% · 14.7 of 35.0 MB" while a video
+    /// comes down — it used to read "Decrypting…" for the whole download —
+    /// then "Decrypting…".
+    private var loadingText: String {
+        downloading
+            ? TransferText.downloadStatus(received: meter.received, expected: meter.expected)
+            : "Decrypting…"
     }
 
     /// Slot to reserve from the (plaintext) image dims so the row doesn't reflow
@@ -8716,11 +8459,17 @@ struct EncryptedAttachmentView: View {
                              ? "Couldn't decrypt"
                              : (attachment.blobExpired
                                 ? (chipSubtitle(attachment) ?? "Original expired")
-                                : (loading ? "Decrypting…" : "Encrypted file")))
+                                : (loading ? loadingText : "Encrypted file")))
                             .font(.zkSans(11))
                             .foregroundColor(failed ? Theme.dangerSoft : Theme.ink3)
+                            .monospacedDigit()
                     }
-                    if loading && !failed && !attachment.blobExpired { ProgressView().scaleEffect(0.7) }
+                    if loading && !failed && !attachment.blobExpired {
+                        // A video's download fills the ring; otherwise it spins.
+                        TransferRing(fraction: downloading ? meter.fraction : nil,
+                                     size: 18, lineWidth: 2,
+                                     color: Theme.accent, track: Theme.ink4.opacity(0.5))
+                    }
                 }
                 .padding(8)
                 .background(Theme.bg3)
@@ -8782,8 +8531,15 @@ struct EncryptedAttachmentView: View {
                     loading = false
                     return
                 }
-                // Video has no thumbnail — decrypt the full blob to a temp file.
-                guard let data = await store.decryptedAttachmentData(attachment, in: channel) else {
+                // Video has no thumbnail — decrypt the full blob to a temp file,
+                // the download's progress shown on the way.
+                meter.begin()
+                let decrypted = await store.decryptedAttachmentData(attachment, in: channel, onProgress: meter.sink())
+                meter.end()
+                guard let data = decrypted else {
+                    // Cancelled (the row went, or a relock moved the key's
+                    // version on): not a failure — the next run takes over.
+                    if Task.isCancelled { return }
                     loading = false
                     failed = true
                     return
@@ -9065,26 +8821,11 @@ private struct GalleryFileRow: View {
 
 // MARK: - Poke history popover
 
-/// Compact relative time for the poke-history rows ("just now", "2m", "3h", "5d").
-/// The server emits fractional-second ISO timestamps, so parse with millis.
-private let pokeIsoParser: ISO8601DateFormatter = {
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return f
-}()
-
-private func pokeAgo(_ iso: String) -> String {
-    guard let then = pokeIsoParser.date(from: iso) else { return "" }
-    let s = max(0, Int(Date().timeIntervalSince(then)))
-    if s < 45 { return "just now" }
-    if s < 3600 { return "\(s / 60)m" }
-    if s < 86400 { return "\(s / 3600)h" }
-    return "\(s / 86400)d"
-}
-
 /// Poke button popover: recent pokes received on this DM (max 6) above the
-/// poke palette. Kept simple/dependency-free so it renders reliably inside the
-/// header popover.
+/// poke palette, each with how long ago ("just now", "2m", "3h", "5d") and an
+/// accent dot on the ones that are new since the DM was opened.
+/// Kept simple/dependency-free so it renders reliably inside the header
+/// popover.
 private struct PokePopover: View {
     let history: [PokeHistoryEntry]
     let loading: Bool
@@ -9117,7 +8858,16 @@ private struct PokePopover: View {
                                         .lineLimit(1)
                                     Text(p.variant.verb).font(.zkSans(13)).foregroundColor(Theme.ink2)
                                     Spacer(minLength: 8)
-                                    Text(pokeAgo(p.createdAt)).font(.zkSans(11)).foregroundColor(Theme.ink3)
+                                    // Unseen when this DM was opened (the
+                                    // fetches since marked it seen on the
+                                    // server; AppStore.pokeHistory keeps it).
+                                    if p.seen == false {
+                                        Circle().fill(Theme.accent)
+                                            .frame(width: 6, height: 6)
+                                            .accessibilityLabel("New")
+                                    }
+                                    Text(PendingPokes.ago(p.createdAt, now: Date()))
+                                        .font(.zkSans(11)).foregroundColor(Theme.ink3)
                                 }
                             }
                         }
@@ -9476,7 +9226,8 @@ private struct RowProximity: ViewModifier {
 
 /// `.task(id:)` key for media that waits until its row is near the viewport:
 /// re-runs on an E2EE unlock (version) and when the row first comes near.
-private struct MediaTaskKey: Equatable {
+/// Shared with VoiceMessageView.
+struct MediaTaskKey: Equatable {
     let version: Int
     let near: Bool
 }

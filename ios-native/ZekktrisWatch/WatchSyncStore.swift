@@ -52,6 +52,11 @@ final class WatchSyncStore: NSObject, ObservableObject {
     @Published var token: String?
     @Published var apiBaseURL: String?
     @Published var targets: [PokeTarget] = []
+    /// The phone's Appearance theme, which the app is drawn in (ContentView).
+    /// Kept in the App Group, so a cold launch starts in it, and the phone
+    /// re-sends it with every context — so a theme picked while the watch
+    /// app was closed arrives through the background WatchConnectivity task.
+    @Published var themeId: String = WatchWidgetBridge.themeId()
     /// The long-lived token sends and pokes carry as `Authorization: Intent`
     /// (nil from a server without them), and when it expires. No view shows
     /// them, so they aren't published.
@@ -125,6 +130,11 @@ final class WatchSyncStore: NSObject, ObservableObject {
            let list = try? JSONDecoder().decode([WatchDirectoryEntry].self, from: data) {
             siriDirectory = list
         }
+        // Absent (a sign-out, an older phone) keeps the theme: it belongs to
+        // the device, not the account.
+        if let theme = ThemeSync.themeId(inContext: ctx), theme != themeId {
+            themeId = theme
+        }
         publishToWidget()
     }
 
@@ -134,6 +144,7 @@ final class WatchSyncStore: NSObject, ObservableObject {
     /// timelines. The tokens land in the app-group keychain (encrypted) — the
     /// price of one-tap-from-the-face.
     private func publishToWidget() {
+        WatchWidgetBridge.publishTheme(themeId)
         WatchWidgetBridge.publish(baseURL: apiBaseURL, token: token)
         WatchWidgetBridge.publishIntentToken(intentToken, expiresAt: intentTokenExpiresAt)
         WatchWidgetBridge.publishDirectory(siriDirectory)

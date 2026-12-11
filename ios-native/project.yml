@@ -14,7 +14,14 @@ settings:
     # MARKETING_VERSION so a future `xcodegen generate` doesn't regress the
     # shipping version. Bump all three together on release.
     MARKETING_VERSION: "5.0"
-    CURRENT_PROJECT_VERSION: "6"
+    # THE build number, for every target: each one's CFBundleVersion is
+    # "$(CURRENT_PROJECT_VERSION)", so they can't drift apart (App Store
+    # Connect rejects an extension whose build differs from its app's). Bump
+    # it for EVERY build that has to reach the Apple Watch — the phone skips
+    # pushing a watch app whose version and build it already has, which is
+    # how months of watch-Siri tests ran against an old build (stuck at 6
+    # since Sep 25).
+    CURRENT_PROJECT_VERSION: "7"
     # Apple Developer Team — set here (not only in Xcode) so `xcodegen generate`
     # doesn't drop code signing and break the archive. Applies to all targets.
     DEVELOPMENT_TEAM: "4QF34MB8R3"
@@ -76,7 +83,7 @@ targets:
       properties:
         CFBundleDisplayName: Zekktris
         CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -186,24 +193,42 @@ targets:
         # or uncomment and fill in here:
         # DEVELOPMENT_TEAM: XXXXXXXXXX
 
-  # Notification Service Extension — decrypts E2EE DM message previews
-  # on-device. Reuses E2EE.swift + AppGroupConfig.swift (compiled directly, no
-  # LiveKit) and reads the per-DM key from the shared app-group keychain. The
-  # server ships the ciphertext with mutable-content so this runs before the
-  # notification is shown; see apps/api/src/routes/messages.ts.
+  # Share Extension — Zekktris in the system share sheet. A compose sheet
+  # ("To: <name>", the photos, a caption, Send) that sends on its own when it
+  # safely can: text as a JSON POST, files through a background upload from
+  # the App Group, encrypted first in an E2EE DM with this iPhone's key. What
+  # it can't send it stages for the app. Compiles the send path it shares with
+  # the app (no APIClient, no LiveKit) — see ShareExtension/ShareComposer.swift.
   ShareExtension:
     type: app-extension
     platform: iOS
     deploymentTarget: "17.0"
     sources:
       - path: ShareExtension
+      # The App Group, its keychain and the server's address (the token
+      # copies, the per-DM E2EE keys, Config.apiBaseURL).
+      - path: Zekktris/AppGroupConfig.swift
+      - path: Zekktris/Keychain.swift
+      - path: Zekktris/Config.swift
+      # The intent token and its scopes, the recent DMs, JWTClaims.
+      - path: Zekktris/WidgetShared.swift
+      - path: Zekktris/E2EE.swift
+      # What the app's send does to a photo or video first, and the multipart
+      # body it sends — byte for byte the same.
+      - path: Zekktris/MediaPrep.swift
+      - path: Zekktris/MultipartBody.swift
+      # Staging, the outbox records and the rules shared with the app.
+      - path: Zekktris/ShareOutbox.swift
+      # The app's theme, so the sheet is drawn in it.
+      - path: Zekktris/ThemePalette.swift
     entitlements:
       path: ShareExtension/ShareExtension.entitlements
       properties:
-        # REQUIRED: the extension stages the share (text + copied files) in
-        # the App Group for the app to pick up. Without it the shared container
-        # is nil and the staged payload lands in the extension's own defaults,
-        # where the app never sees it.
+        # REQUIRED: the extension stages shares (text + copied files) and
+        # writes its upload bodies in the App Group, reads the token and keys
+        # from its keychain, and runs its background uploads in its shared
+        # container. Without it the shared container is nil and nothing here
+        # reaches the app.
         com.apple.security.application-groups:
           - group.com.zekktris.native
     info:
@@ -212,7 +237,7 @@ targets:
         CFBundleDisplayName: Zekktris
         # MUST match the app's version/build or App Store upload is rejected.
         CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
@@ -239,12 +264,20 @@ targets:
             # without it extensionContext.intent is always nil.
             IntentsSupported:
               - INSendMessageIntent
+        # Sends to the server directly — see the NotificationService note.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zekktris.native.share
         CODE_SIGN_ENTITLEMENTS: ShareExtension/ShareExtension.entitlements
         GENERATE_INFOPLIST_FILE: NO
 
+  # Notification Service Extension — decrypts E2EE DM message previews
+  # on-device. Reuses E2EE.swift + AppGroupConfig.swift (compiled directly, no
+  # LiveKit) and reads the per-DM key from the shared app-group keychain. The
+  # server ships the ciphertext with mutable-content so this runs before the
+  # notification is shown; see apps/api/src/routes/messages.ts.
   NotificationService:
     type: app-extension
     platform: iOS
@@ -261,7 +294,7 @@ targets:
         # (ITMS). Bump alongside the app's CFBundleShortVersionString / the
         # MARKETING_VERSION + CURRENT_PROJECT_VERSION base settings.
         CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
@@ -305,7 +338,7 @@ targets:
       properties:
         CFBundleDisplayName: Zekktris
         CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
         # Pokes the server directly — see the NotificationService note.
@@ -336,6 +369,9 @@ targets:
       # Shared with the watch widget: app-group keychain (token) + the group id.
       - path: Zekktris/Keychain.swift
       - path: Zekktris/AppGroupConfig.swift
+      # The iPhone's theme palette (SwiftUI only), so the watch is drawn in
+      # the theme the phone relays (WatchTheme.swift).
+      - path: Zekktris/ThemePalette.swift
     dependencies:
       # Bundles + embeds the watchOS widget/complication extension into the
       # watch app.
@@ -368,7 +404,7 @@ targets:
       properties:
         CFBundleDisplayName: Zekktris
         CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         WKApplication: true
         # Ties this watch app to the iOS app so it installs alongside it.
         WKCompanionAppBundleIdentifier: com.zekktris.native
@@ -404,6 +440,11 @@ targets:
         # Talks to the server directly — see the NotificationService note.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # The commit this build was made from, shown on the watch's Siri
+        # status screen (SiriStatusView) so a test can prove which build is
+        # on the wrist. A placeholder here; the "Stamp git commit" script
+        # below writes the real one into the built Info.plist.
+        ZKGitSHA: unknown
     entitlements:
       path: ZekktrisWatch/ZekktrisWatch.entitlements
       properties:
@@ -424,6 +465,29 @@ targets:
         # AppIcon asset the build omits CFBundleIconName and the upload is
         # rejected (error 90713). Reuses the iOS 1024 marketing icon.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Abyssal cyan (#3DD7EC): the tint before the phone has relayed a
+        # theme. Fixed at build time — the live theme is WatchTheme.swift's.
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # The commit stamp below runs git against the repository, outside
+        # anything a sandboxed script may read. Explicit, so an Xcode
+        # "recommended settings" upgrade can't switch it on underneath.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    postBuildScripts:
+      # Writes ZKGitSHA (short hash, "+" when the tree had uncommitted
+      # changes) into the BUILT Info.plist, before code signing. The input
+      # file orders it after Info.plist processing; it runs on every build.
+      - name: Stamp git commit
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
+        script: |
+          PLIST="${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
+          SHA=$(git -C "${SRCROOT}" rev-parse --short=10 HEAD 2>/dev/null || echo unknown)
+          if [ "$SHA" != "unknown" ] && [ -n "$(git -C "${SRCROOT}" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+            SHA="${SHA}+"
+          fi
+          /usr/libexec/PlistBuddy -c "Set :ZKGitSHA ${SHA}" "$PLIST" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :ZKGitSHA string ${SHA}" "$PLIST"
 
   # watchOS WidgetKit extension — complications + Smart Stack widgets for the
   # watch face: one-tap Poke, Open DM, and a Streaks readout. Reads the DM list
@@ -443,7 +507,7 @@ targets:
       properties:
         CFBundleDisplayName: Zekktris
         CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
         # Pokes the server directly — see the NotificationService note.
@@ -474,6 +538,8 @@ targets:
       - path: Zekktris/SiriMatching.swift
       - path: ZekktrisWatch/WatchWidgetBridge.swift
       - path: ZekktrisWatch/WatchPokeAPI.swift
+      # The trail the watch app's Siri status screen shows.
+      - path: ZekktrisWatch/SiriBreadcrumbs.swift
       - path: Zekktris/Keychain.swift
       - path: Zekktris/AppGroupConfig.swift
     info:
@@ -481,7 +547,7 @@ targets:
       properties:
         CFBundleDisplayName: Zekktris
         CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.intents-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).IntentHandler
@@ -532,7 +598,7 @@ targets:
         CFBundleDisplayName: Zekktris
         # MUST match the app's version/build or App Store upload is rejected.
         CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.intents-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).IntentHandler
@@ -570,6 +636,8 @@ targets:
       - path: Zekktris/SiriMatching.swift
       - path: ZekktrisWatch/WatchWidgetBridge.swift
       - path: ZekktrisWatch/WatchPokeAPI.swift
+      # The trail the watch app's Siri status screen shows.
+      - path: ZekktrisWatch/SiriBreadcrumbs.swift
       - path: Zekktris/Keychain.swift
       - path: Zekktris/AppGroupConfig.swift
     info:
@@ -577,9 +645,23 @@ targets:
       properties:
         CFBundleDisplayName: Zekktris
         CFBundleShortVersionString: "5.0"
-        CFBundleVersion: "6"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         EXAppExtensionAttributes:
           EXExtensionPointIdentifier: com.apple.appintents-extension
+        # What Apple's own App Intents extensions (Calendar, Weather) declare.
+        CFBundlePackageType: "XPC!"
+        # The same spoken name and spellings as the watch app (see the note
+        # there): this bundle holds the App Shortcuts provider whose phrases
+        # carry `\(.applicationName)`, so it says how the name may be heard
+        # too. Keep all three lists — iPhone, watch app, here — identical.
+        CFBundleSpokenName: "Zeck triss"
+        INAlternativeAppNames:
+          - INAlternativeAppName: Zektris
+            INAlternativeAppNamePronunciationHint: zeck triss
+          - INAlternativeAppName: Zeck Tris
+            INAlternativeAppNamePronunciationHint: zeck triss
+          - INAlternativeAppName: Zecktris
+            INAlternativeAppNamePronunciationHint: zeck triss
         # Sends to the server directly — see the NotificationService note.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
@@ -613,6 +695,35 @@ targets:
       - path: Zekktris/Config.swift
       # Multi-device presence: device activity, gateway reporting, own dot.
       - path: Zekktris/DevicePresence.swift
+      # The caller's ringback: the shared spec, the loop it renders and the
+      # when-to-ring predicate. LiveKit-free on purpose — its player
+      # (RingbackPlayer) lives in Voice.swift. In the app target already, by
+      # its folder.
+      - path: Zekktris/CallRingback.swift
+      # Voice notes: a decrypted clip's temp-file extension, WebM sniffing,
+      # the 5-minute cap.
+      - path: Zekktris/VoiceClipFormat.swift
+      # Attachment progress: the per-file fractions, the phases and the words
+      # the UI shows (the multipart body itself is MultipartBody.swift, below).
+      - path: Zekktris/TransferProgress.swift
+      # Pending pokes: reading the DM list / POKE_STATE shapes and the rules
+      # that keep the app's copy in step with the server. Foundation only.
+      - path: Zekktris/PendingPokes.swift
+      # Notification photos: the extension's decrypt + ImageIO thumbnail
+      # (E2EE.swift and AppGroupConfig.swift, above, are what it uses). In the
+      # NotificationService target already, by its folder.
+      - path: NotificationService/NotificationMedia.swift
+      # The 'poke' category rule the extension applies.
+      - path: NotificationService/NotificationCategory.swift
+      # The multipart body (TransferProgressTests use it too) and the share
+      # sheet's hand-off rules: staging, the outbox record, when it can send
+      # itself, the key it picks, the DM list it reads.
+      - path: Zekktris/MultipartBody.swift
+      - path: Zekktris/ShareOutbox.swift
+      # The theme palettes (shared with the watch) and the watch context the
+      # phone builds.
+      - path: Zekktris/ThemePalette.swift
+      - path: Zekktris/WatchSync.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zekktris.native.tests

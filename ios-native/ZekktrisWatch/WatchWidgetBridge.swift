@@ -52,6 +52,12 @@ enum WatchWidgetBridge {
     /// The Siri directory (see WatchDirectoryEntry). Names only, so it sits in
     /// `UserDefaults` beside the DM list rather than in the keychain.
     static let directoryKey = "watch.widget.siriDirectory"
+    /// The phone's Appearance theme id ("forest-oled"), as last relayed. The
+    /// watch app draws itself in it, and so do its notifications — which run
+    /// without the app's memory, hence the App Group. A plain string, so the
+    /// extensions compiling this file need no SwiftUI (ThemePalette turns it
+    /// into colours where colours are drawn).
+    static let themeKey = "watch.theme"
 
     private static var defaults: UserDefaults? { UserDefaults(suiteName: AppGroupConfig.identifier) }
     private static var keychain: KeychainStore { KeychainStore(accessGroup: AppGroupConfig.identifier) }
@@ -78,6 +84,19 @@ enum WatchWidgetBridge {
 
     static func publishDirectory(_ entries: [WatchDirectoryEntry]) {
         if let data = try? JSONEncoder().encode(entries) { defaults?.set(data, forKey: directoryKey) }
+    }
+
+    /// Keep the theme the phone relayed (nil/empty: nothing to change).
+    static func publishTheme(_ themeId: String?) {
+        guard let themeId, !themeId.isEmpty else { return }
+        if defaults?.string(forKey: themeKey) != themeId { defaults?.set(themeId, forKey: themeKey) }
+    }
+
+    /// The theme to draw in: the last one the phone relayed, "default"
+    /// (Abyssal) before any has arrived.
+    static func themeId() -> String {
+        guard let id = defaults?.string(forKey: themeKey), !id.isEmpty else { return "default" }
+        return id
     }
 
     /// Write a keychain item, or delete it for nil / empty — but only when it

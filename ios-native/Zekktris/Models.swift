@@ -230,6 +230,13 @@ struct Channel: Codable, Identifiable, Hashable {
     /// 1:1 DM messaging streak (consecutive days both sides messaged).
     /// Absent/0 while broken; capped at 10,000.
     var streak: Int?
+    /// 1:1 DMs, on servers with READY features.poke_state: the newest poke
+    /// the user got here in the last 72 hours and hasn't answered (poked
+    /// back, messaged or dismissed); absent when there's none, and from
+    /// older servers. Only what the DM list said when it was fetched:
+    /// AppStore.pendingPokes is the live state (seeded from this, then kept
+    /// by POKE / POKE_STATE), so read that instead.
+    var pendingPoke: PendingPoke?
 
     var isText: Bool { type == "guild_text" }
     var isCategory: Bool { type == "guild_category" }
@@ -328,13 +335,6 @@ struct MessageMetadata: Codable, Hashable {
     var petName: String?
     var stage: String?
     var actorId: String?
-    /// kind == "pet": the pet's colour when the notice was posted (a
-    /// ZekkPetPalette colour id), so its glyph keeps the egg it showed then.
-    /// Absent on notices from before pets had colours and from older
-    /// servers: drawn in ZekkPetPalette.forPet(petColor, channelId:
-    /// message.channelId), the DM's colour. A NEW key, always a JSON string
-    /// (a different type under it would fail the whole page decode).
-    var petColor: String?
 }
 
 /// Poke/nudge variants — emoji + verb. Mirror of the server POKE_VARIANTS
@@ -392,6 +392,11 @@ struct PokeHistoryEntry: Decodable, Identifiable {
     let recipientId: String
     let createdAt: String
     let initiatorName: String
+    /// Whether it had been looked at BEFORE this fetch (the fetch itself
+    /// marks them all seen). AppStore.pokeHistory hands the popover false for
+    /// one unseen when the DM was opened, too: that open's own fetch marked
+    /// it. nil from servers before migration 0120: read as seen.
+    let seen: Bool?
     /// The matching variant (falls back to .poke for an unknown type).
     var variant: PokeVariant { PokeVariant(rawValue: pokeType) ?? .poke }
 }
@@ -898,12 +903,6 @@ struct PetDTO: Decodable, Hashable {
     /// Who sent the adoption invite.
     var invitedBy: String?
     var name: String
-    /// The pet's own colour (a ZekkPetPalette colour id), the same for both
-    /// people. nil from a server without READY features.zekk_pet_color, and
-    /// possibly an id this build doesn't know from a newer one: draw with
-    /// ZekkPetPalette.forPet(color, channelId: channelId), never the viewer's
-    /// theme.
-    var color: String?
     var level: Int
     var stage: PetStage
     /// Total points earned.
@@ -928,7 +927,7 @@ struct PetDTO: Decodable, Hashable {
     var dayEndsAt: String
 
     private enum CodingKeys: String, CodingKey {
-        case channelId, status, invitedBy, name, color, level, stage, points, levelFloor, nextLevelAt
+        case channelId, status, invitedBy, name, level, stage, points, levelFloor, nextLevelAt
         case mood, tasks, fedToday, lastFedDay, wakeBy, adoptedAt, today, dayEndsAt
     }
 
@@ -939,10 +938,6 @@ struct PetDTO: Decodable, Hashable {
         invitedBy = try? c.decode(String.self, forKey: .invitedBy)
         let rawName = (try? c.decode(String.self, forKey: .name)) ?? ""
         name = rawName.isEmpty ? ZekkPet.defaultName : rawName
-        // Kept as sent, even an id this build doesn't know: the drawing
-        // resolves it (ZekkPetPalette.forPet), and a colour change still
-        // reads as a change to the pet.
-        color = try? c.decode(String.self, forKey: .color)
         level = max(0, (try? c.decode(Int.self, forKey: .level)) ?? 0)
         // An unknown stage (a newer server's) follows from the level.
         let rawStage = (try? c.decode(String.self, forKey: .stage)) ?? ""
@@ -1478,12 +1473,15 @@ struct AuthSession: Codable {
 }
 
 /// `POST /auth/intent-token`: the scoped, 30-day credential the Siri
-/// extension, the widget and the watch send instead of a copy of the
-/// 15-minute access token. `expiresAt` is ISO-8601, kept as the server wrote
-/// it (see WidgetBridge.intentTokenExpiry).
+/// extension, the widget, the watch and the share extension send instead of
+/// a copy of the 15-minute access token. `expiresAt` is ISO-8601, kept as the
+/// server wrote it (see WidgetBridge.intentTokenExpiry). `scopes` lists what
+/// it may do ("dm-list", "dm-send", "dm-upload", "poke"); an older server
+/// sends none, and its tokens are JSON-only (no 'dm-upload').
 struct IntentTokenGrant: Codable {
     let token: String
     let expiresAt: String
+    var scopes: [String]?
 }
 
 /// A short-lived, single-use quick-login code for signing in on another

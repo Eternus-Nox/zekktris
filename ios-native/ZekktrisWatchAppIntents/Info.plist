@@ -14,15 +14,40 @@
 	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
 	<string>5.0</string>
+	<key>CFBundleSpokenName</key>
+	<string>Zeck triss</string>
 	<key>CFBundleVersion</key>
-	<string>6</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>EXAppExtensionAttributes</key>
 	<dict>
 		<key>EXExtensionPointIdentifier</key>
 		<string>com.apple.appintents-extension</string>
 	</dict>
+	<key>INAlternativeAppNames</key>
+	<array>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Zektris</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>zeck triss</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Zeck Tris</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>zeck triss</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Zecktris</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>zeck triss</string>
+		</dict>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

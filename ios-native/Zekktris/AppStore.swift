@@ -121,7 +121,8 @@ struct IncomingCall: Identifiable {
 }
 
 /// A poke that just arrived — the transient top banner shown on the phone
-/// (the watch gets the big-emoji flash instead). No history; purely a nudge.
+/// (the watch gets the big-emoji flash instead). Purely a nudge: what
+/// outlives it is the DM's pending poke (AppStore.pendingPokes).
 struct PokeBanner: Identifiable, Equatable {
     let id = UUID()
     let emoji: String
@@ -335,15 +336,41 @@ final class AppStore: ObservableObject {
     /// The watch gets the big-emoji flash; the phone shows this small banner.
     @Published var pokeBanner: PokeBanner?
 
-    /// The last poke received in each DM, as its emoji, waiting to be seen.
+    /// The poke waiting for an answer in each 1:1 DM, by channel id: what the
+    /// DM row's pill, the pokes strip atop the DM list, the bar under the DM
+    /// header, the poke button's dot, the rail's DM-tile badge and Mentions'
+    /// Pokes section show.
     ///
-    /// The banner above lasts five seconds, which means a poke sent while the
-    /// phone was in a pocket left no trace at all. This is the trace: the DM
-    /// row shows the emoji until that conversation is opened.
-    ///
-    /// Deliberately not persisted — a nudge, not a ledger. Surviving a relaunch
-    /// would make it a second unread system to clear.
-    @Published var pokePills: [String: String] = [:]
+    /// The banner above lasts eight seconds, so a poke sent while the phone
+    /// was in a pocket needs a trace that outlives it. On a server with READY
+    /// features.poke_state (pokeStateEnabled) this is the server's own
+    /// pending state: seeded from the DM list (`pendingPoke`), a new poke
+    /// from POKE, kept in step with our other devices by POKE_STATE. Opening
+    /// the DM only marks it seen; poking back, sending a message there or
+    /// dismissing it (×) answers it. An older server keeps nothing: entries
+    /// come from the live POKE and clear when the DM is opened, as the pill
+    /// always did. Never persisted: the DM list brings back whatever is still
+    /// pending. The rules are in PendingPokes.swift.
+    @Published private(set) var pendingPokes: [String: PendingPoke] = [:]
+    /// The server keeps pending pokes (READY features.poke_state).
+    @Published private(set) var pokeStateEnabled = false
+    /// Bumped by every change to pendingPokes that isn't a DM-list fetch,
+    /// with the DM it touched in pokeChangedAt, so a list fetched before
+    /// that change can't undo it (PendingPokes.hydrated).
+    private var pokeChangeSeq = 0
+    private var pokeChangedAt: [String: Int] = [:]
+    /// DMs whose Poke back is in flight, so a second tap on the strip, the
+    /// bar or the banner can't send a second poke.
+    @Published private(set) var pokeBackInFlight: Set<String> = []
+    /// DMs whose poke is being marked seen (notePokeDMOpened).
+    private var pokeSeenInFlight: Set<String> = []
+    /// Poke ids the open DM's history listed as unseen since it was opened:
+    /// what the poke popover marks "New" (pokeHistory). Every GET …/pokes
+    /// marks them all seen on the server, and opening the DM already sends one
+    /// (notePokeDMOpened), so the popover's own fetch only ever saw them seen
+    /// and the dot never showed for the poke that was waiting. Emptied when
+    /// another conversation opens or the open one is left.
+    private var pokesUnseenAtOpen: [String: Set<String>] = [:]
 
     /// An achievement just unlocked — drives the transient top celebration
     /// banner (foreground only). Set by the ACHIEVEMENT_UNLOCK gateway event.
@@ -442,6 +469,9 @@ final class AppStore: ObservableObject {
         // Apply the saved theme before the first render so there's no flash
         // of the default palette on launch.
         Theme.current = ThemePalette.palette(for: themeId)
+        // The share sheet draws itself in the app's theme (WidgetBridge
+        // .themeKey); a theme picked before it read one is published here.
+        WidgetBridge.publishTheme(themeId)
         // Share Suggestions are switched off (see `ShareSuggestions
         // .donationsEnabled`), but a build that shipped with them ON may have
         // written contacts into this device's system share/Siri index — turning
@@ -623,6 +653,16 @@ final class AppStore: ObservableObject {
             guard let self, let id = self.voiceChannelId else { return }
             Task { await self.api.updateVoiceState(channelId: id, selfMute: muted, selfDeaf: nil) }
         }
+        // The caller's ringback follows the Room (rings only once it is up,
+        // stops on a failure) and deafen.
+        voice.onStateChange = { [weak self] in self?.updateRingback() }
+        // LiveKit's word that the callee is in the Room: the backup stop for a
+        // ringback whose "answered" VOICE_STATE_UPDATE was lost.
+        voice.onRemoteParticipantSeen = { [weak self] userId in
+            guard let self, userId != self.currentUserId, let cid = self.voiceChannelId else { return }
+            if self.ringOutPeerSeenChannelId != cid { self.ringOutPeerSeenChannelId = cid }
+            self.updateRingback()
+        }
         NotificationDelegate.shared.visibleChannelId = { [weak self] in
             self?.selectedChannel?.id
         }
@@ -637,8 +677,34 @@ final class AppStore: ObservableObject {
                   let channelId = dict["channelId"] as? String else { return }
             let autojoin = (dict["autojoin"] as? Bool) ?? false
             let messageId = dict["messageId"] as? String
+            let consumeShare = (dict["consumeShare"] as? Bool) ?? false
             Task { @MainActor in
-                self?.openFromPush(channelId: channelId, messageId: messageId, autojoin: autojoin)
+                guard let self else { return }
+                // A share upload's "Couldn't send": the share it says is
+                // waiting goes into that composer — consumeStagedShare opens
+                // the conversation itself. Nothing waiting any more (already
+                // picked up), or not signed in yet (sign-in picks it up):
+                // just open the conversation.
+                if consumeShare, self.currentUserId != nil, self.consumeStagedShare() { return }
+                self.openFromPush(channelId: channelId, messageId: messageId, autojoin: autojoin)
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .zkShareRestaged, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let channelId = note.object as? String else { return }
+            Task { @MainActor in
+                // The failed share's conversation is the one on screen: put
+                // it back in this composer now, and say why it's there (also
+                // without notification permission). Its "Couldn't send"
+                // banner then stays away (NotificationDelegate: nothing
+                // staged). Anywhere else, or locked, the banner shows, and
+                // its tap brings the share.
+                guard let self, self.currentUserId != nil, self.readsCountAsSeen,
+                      self.isShowingMessages(ofChannelId: channelId) else { return }
+                if self.consumeStagedShare() {
+                    self.errorText = "Your share couldn't be sent, so it's back in the composer. Send it again from here."
+                }
             }
         }
         NotificationCenter.default.addObserver(
@@ -725,6 +791,9 @@ final class AppStore: ObservableObject {
                 railContent = .normal
             }
             if alreadyOpen {
+                // Nor does anything mark its poke seen (openChannel does, on a
+                // remount): the tapped push is often that very poke.
+                markOnScreenPokeSeenIfNeeded()
                 // We're already sitting in this conversation, so the view will NOT
                 // remount and nothing reloads on its own — this Task is the only
                 // thing that fetches. Do exactly ONE latest-window merge.
@@ -799,7 +868,12 @@ final class AppStore: ObservableObject {
         Theme.current = ThemePalette.palette(for: id)
         themeId = id
         UserDefaults.standard.set(id, forKey: "zk.theme")
+        WidgetBridge.publishTheme(id)
         applyAppIcon(for: id)
+        // The watch draws itself in this theme too (WatchSnapshot.themeId).
+        // The context alone: syncWatch() would also reload every widget
+        // timeline and re-index Siri, for a change that touches neither.
+        WatchSync.shared.sync(watchSnapshot())
     }
 
     /// Switch the home-screen icon to match the theme's accent scheme. iOS
@@ -932,13 +1006,30 @@ final class AppStore: ObservableObject {
     @Published var threadList: [Channel] = []
 
     /// Voice: connected channel id, the roster of voice states, and flags.
-    @Published var voiceChannelId: String?
+    /// (Each of the didSets below re-decides the caller's ringback: see
+    /// updateRingback.)
+    @Published var voiceChannelId: String? {
+        didSet {
+            // A different call (or none): the "peer was here" latch belonged
+            // to the one before.
+            if voiceChannelId != oldValue { ringOutPeerSeenChannelId = nil }
+            updateRingback()
+        }
+    }
     @Published var voiceStates: [VoiceState] = []
     /// Global per-user voice presence (every channel, not just the active
     /// call) — powers the participant lists under voice rows in the channel
     /// sidebar, mirroring the web's voiceStatesByUser map.
-    @Published var voiceStatesByUser: [String: VoiceState] = [:]
-    @Published var voiceConnecting = false
+    @Published var voiceStatesByUser: [String: VoiceState] = [:] {
+        didSet { updateRingback() }
+    }
+    /// True while joinVoice runs — the REST join, then the Room's connect and
+    /// mic publish. The ringback waits for it to end: only then has the
+    /// server accepted the join (the callee's ring push goes out from inside
+    /// it) and the Room is this call's, not the one it replaces.
+    @Published var voiceConnecting = false {
+        didSet { if voiceConnecting != oldValue { updateRingback() } }
+    }
     @Published var voiceTokenMissing = false
     /// Re-entrancy guard: leaveCurrentVoice has many overlapping callers and
     /// must run exactly once per teardown (concurrent Room teardowns crashed
@@ -948,7 +1039,12 @@ final class AppStore: ObservableObject {
     /// state naming that channel again. Non-move removals and another device joining
     /// elsewhere send one; an old server's move never does. The late "left" for the
     /// channel we just switched from is followed by our own state for the new one.
-    private var ownLeftChannelId: String?
+    /// An own "left" for the call ringing out (a decline, a kick) stops the
+    /// ringback at once — the eviction re-check in applyVoiceState takes a
+    /// round trip before it hangs up.
+    private var ownLeftChannelId: String? {
+        didSet { if ownLeftChannelId != oldValue { updateRingback() } }
+    }
     @Published var stageParticipants: [StageParticipant] = []
     @Published var stageChannelId: String?
     @Published var stageConnecting = false
@@ -1598,14 +1694,16 @@ final class AppStore: ObservableObject {
         openChannelPollTimer = nil
     }
 
-    /// Show the transient poke banner (emoji + sender) for ~5s, then clear it.
+    /// Show the transient poke banner (emoji + sender) for 8 s, then clear it.
     /// The id guard means a newer poke landing mid-display owns the dismissal.
-    /// 5s gives time to tap it (open the sender) or tap the emoji (poke back).
+    /// 8 s — the one duration every app uses — gives time to tap it (open the
+    /// sender) or tap the emoji (poke back); what outlives it is the pending
+    /// poke (pendingPokes).
     func showPokeBanner(channelId: String, emoji: String, name: String, pokeType: String) {
         let banner = PokeBanner(emoji: emoji, name: name, channelId: channelId, pokeType: pokeType)
         pokeBanner = banner
         Task {
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
             if pokeBanner?.id == banner.id { pokeBanner = nil }
         }
     }
@@ -1668,9 +1766,15 @@ final class AppStore: ObservableObject {
         let files: [String]
         let receivedAt = Date()
 
-        /// A share nobody placed within this window is dropped rather than
-        /// turning up in some unrelated conversation opened much later.
-        var isExpired: Bool { Date().timeIntervalSince(receivedAt) > 600 }
+        /// How long a share the app has taken waits for its conversation —
+        /// to be picked from the DM list, or to open. Past it, the share is
+        /// dropped rather than turning up in some unrelated conversation
+        /// opened much later, and the user is told (expirePendingShare).
+        /// Only this wait is short: a share the share sheet staged keeps for
+        /// a day until the app is opened (ShareHandoff.stagedLifetime).
+        static let waitLimit: TimeInterval = 600
+
+        var isExpired: Bool { Date().timeIntervalSince(receivedAt) > Self.waitLimit }
     }
 
     /// Most recent staged share. MessageListView.takePendingShare puts it in
@@ -1679,35 +1783,74 @@ final class AppStore: ObservableObject {
     @Published var pendingShare: StagedShare?
 
     /// Drop the waiting share and its files (the DM list banner's close button,
-    /// or an expired share).
+    /// a newer share, sign-out).
     func discardPendingShare() {
         if let share = pendingShare { removeSharedFiles(share.files) }
         pendingShare = nil
     }
 
+    /// The waiting share ran out of time (StagedShare.waitLimit): drop it,
+    /// and say so — it used to just vanish, and a photo someone shared was
+    /// simply never seen again.
+    func expirePendingShare() {
+        guard pendingShare != nil else { return }
+        discardPendingShare()
+        errorText = "Your share waited 10 minutes for a conversation, so it was dropped. Share it again to send it."
+    }
+
+    /// Expire `shareId` when its wait is up, if it is still the one waiting.
+    /// Re-checks the wall clock after each sleep: a suspended app's sleep can
+    /// end early or late, and the share's age is what counts.
+    private func scheduleShareExpiry(_ shareId: UUID) {
+        Task { [weak self] in
+            while true {
+                guard let share = self?.pendingShare, share.id == shareId else { return }
+                let left = StagedShare.waitLimit - Date().timeIntervalSince(share.receivedAt)
+                if left <= 0 {
+                    self?.expirePendingShare()
+                    return
+                }
+                try? await Task.sleep(nanoseconds: UInt64((left + 0.5) * 1_000_000_000))
+            }
+        }
+    }
+
     /// Read and CLEAR what the Share Extension staged in the App Group. Called
     /// whenever the app becomes active while signed in (RootView) — the
-    /// extension cannot open the app itself. It deliberately does not send
-    /// anything — it has no session, no network stack and no E2EE keys for the
-    /// target channel, so sending there would mean a second, weaker copy of
-    /// the send path. Never auto-sent, matching Android.
+    /// extension cannot open the app itself. The extension sends on its own
+    /// when it can (ShareExtension/ShareComposer.swift); what lands here is
+    /// what it handed over instead: "Save for Zekktris", a conversation
+    /// locked on this iPhone or outside the DMs, a share too large for it,
+    /// or a background upload that failed (re-staged by ShareUploads). Never
+    /// auto-sent, matching Android.
     ///
     /// Clearing is not optional: leaving it behind means the next unrelated
     /// launch re-opens someone's conversation with a stale photo attached.
-    func consumeStagedShare() {
-        let key = "zk.share.staged.v1"
-        guard let d = UserDefaults(suiteName: AppGroupConfig.identifier),
-              let raw = d.dictionary(forKey: key) else { return }
-        d.removeObject(forKey: key)
+    ///
+    /// Returns whether there was a staged share to take.
+    @discardableResult
+    func consumeStagedShare() -> Bool {
+        guard let d = UserDefaults(suiteName: AppGroupConfig.identifier) else { return false }
+        let raw = d.dictionary(forKey: ShareHandoff.stagedKey)
+        // On EVERY activation, not only when a share is waiting: the sheet
+        // sends by itself now and stages nothing, so a sweep that ran only
+        // after a staged share hardly ever ran — and what a sheet swiped away,
+        // an extension killed mid-prepare, or a failure nobody saw leaves in
+        // the App Group (full-size originals, plaintext copies of encrypted
+        // media) stayed there for good.
+        sweepSharedInbox(keeping: (raw?["files"] as? [String]) ?? [])
+        guard let raw else { return false }
+        d.removeObject(forKey: ShareHandoff.stagedKey)
         let files = (raw["files"] as? [String]) ?? []
-        sweepSharedInbox(keeping: files)
 
-        // Ignore anything stale — a payload staged days ago is not what the user
-        // is doing now, and silently attaching it would be baffling.
-        if let at = raw["at"] as? TimeInterval,
-           Date().timeIntervalSince1970 - at > 300 {
+        // Ignore anything stale — a payload staged days ago is not what the
+        // user is doing now, and silently attaching it would be baffling. A
+        // day, not the 5 minutes this was: opening Zekktris six minutes after
+        // sharing lost the photo without a word. Dropping one is said out loud.
+        if ShareHandoff.isStale(stagedAt: raw["at"] as? TimeInterval) {
             removeSharedFiles(files)
-            return
+            errorText = "A share from more than a day ago was too old to add. Share it again to send it."
+            return true
         }
 
         // A newer share replaces one still waiting for its conversation.
@@ -1736,6 +1879,8 @@ final class AppStore: ObservableObject {
             showDMs()
             pendingShare = staged
         }
+        scheduleShareExpiry(staged.id)
+        return true
     }
 
     /// The conversation picked in the share sheet couldn't be opened: drop
@@ -1754,24 +1899,28 @@ final class AppStore: ObservableObject {
 
     /// Delete SharedInbox files older than a day that no share refers to any
     /// more — left behind when the app was killed with a share still waiting,
-    /// or the extension was dismissed half-way through copying.
+    /// or the extension was dismissed or killed half-way (while copying,
+    /// preparing or encrypting). ShareOutbox too: a background upload's body,
+    /// working folder and record are gone once it ends, unless the process
+    /// that saw the end was killed first, and no upload lives a day (its
+    /// session gives up after an hour). Runs on every activation
+    /// (consumeStagedShare).
     private func sweepSharedInbox(keeping staged: [String]) {
-        guard let dir = sharedInboxURL,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
-        let keep = Set(staged + (pendingShare?.files ?? []))
         let cutoff = Date().addingTimeInterval(-86_400)
-        for name in names where !keep.contains(name) {
-            let url = dir.appendingPathComponent(name)
-            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            if let modified, modified < cutoff { try? FileManager.default.removeItem(at: url) }
+        func sweep(_ dir: URL?, keeping keep: Set<String>) {
+            guard let dir, let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+            for name in names where !keep.contains(name) {
+                let url = dir.appendingPathComponent(name)
+                let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                if let modified, modified < cutoff { try? FileManager.default.removeItem(at: url) }
+            }
         }
+        sweep(sharedInboxURL, keeping: Set(staged + (pendingShare?.files ?? [])))
+        sweep(ShareHandoff.outboxURL, keeping: [])
     }
 
     /// The App Group directory the Share Extension copies shared files into.
-    private var sharedInboxURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppGroupConfig.identifier)?
-            .appendingPathComponent("SharedInbox", isDirectory: true)
-    }
+    private var sharedInboxURL: URL? { ShareHandoff.inboxURL }
 
     /// Read a staged share's files and delete them — once they are in the
     /// composer, the copies in the App Group are only leftovers. Returns
@@ -1782,9 +1931,8 @@ final class AppStore: ObservableObject {
         for name in names where !name.contains("/") {
             let url = dir.appendingPathComponent(name)
             if let data = try? Data(contentsOf: url) {
-                // "<36-char UUID>-<original name>", see ShareViewController.
-                let original = name.count > 37 ? String(name.dropFirst(37)) : name
-                out.append((original, data))
+                // "<36-char UUID>-<original name>" (ShareHandoff.newInboxURL).
+                out.append((ShareHandoff.originalName(name), data))
             }
             try? FileManager.default.removeItem(at: url)
         }
@@ -1812,13 +1960,22 @@ final class AppStore: ObservableObject {
     /// Tapped the emoji on the poke banner → poke them back with the SAME variant.
     func pokeBack(_ banner: PokeBanner) {
         pokeBanner = nil
-        let cid = banner.channelId
-        guard !cid.isEmpty else { return }
-        let variant = PokeVariant(rawValue: banner.pokeType) ?? .poke
+        pokeBack(channelId: banner.channelId, pokeType: banner.pokeType)
+    }
+
+    /// Poke back with the variant they used — the banner's emoji, the pokes
+    /// strip's chip, the bar under the DM header. Answers their pending poke
+    /// (the server resolves it, on every device). Cold-launch safe: loads
+    /// the DM list if the DM isn't in it yet. One at a time per DM.
+    func pokeBack(channelId cid: String, pokeType: String) {
+        guard !cid.isEmpty, !pokeBackInFlight.contains(cid) else { return }
+        let variant = PokeVariant(rawValue: pokeType) ?? .poke
+        pokeBackInFlight.insert(cid)
         Task {
             var channel = dms.first(where: { $0.id == cid })
             if channel == nil { await loadDMs(); channel = dms.first(where: { $0.id == cid }) }
             if let channel { await poke(channel, variant: variant) }
+            pokeBackInFlight.remove(cid)
         }
     }
 
@@ -1893,6 +2050,9 @@ final class AppStore: ObservableObject {
         WatchSync.shared.sync(.signedOut)
         // Opened attachments, decrypted ones included, belong to this account.
         OpenedFileCopies.sweep(includingPlayback: true)
+        // So do its attachment sends still uploading: stopped, so none can
+        // land in (or be shown to) whoever signs in next.
+        for job in uploadJobs.values { job.task?.cancel() }
         // A share still waiting for a conversation belongs to this account.
         discardPendingShare()
         currentUserId = nil
@@ -1925,10 +2085,20 @@ final class AppStore: ObservableObject {
         petRefreshTask?.cancel()
         petRefreshTask = nil
         zekkPetEnabled = false
-        zekkPetColorEnabled = false
         dmPets = [:]
         dmPetRevision = [:]
         dismissedPetBanners = []
+        // Pending pokes are this account's; the next sign-in may be to a
+        // server that keeps none.
+        pendingPokes = [:]
+        pokeStateEnabled = false
+        // (pokeChangeSeq only ever grows: a DM-list fetch still in flight
+        // compares against the count it started at.)
+        pokeChangedAt = [:]
+        pokeBackInFlight = []
+        pokeSeenInFlight = []
+        pokesUnseenAtOpen = [:]
+        pokeBanner = nil
         dms = []
         relationships = []
         dmNicknames = [:]
@@ -2155,6 +2325,7 @@ final class AppStore: ObservableObject {
         resetOpenWindowState()
         messages = []
         selectedChannel = nil
+        pokesUnseenAtOpen = [:]
         typing = [:]
         replyingTo = nil
         pins = []
@@ -2166,21 +2337,78 @@ final class AppStore: ObservableObject {
     /// True when `channel`'s message list is the page on screen — not merely
     /// the selected channel, which outlives its view (showMentions keeps it).
     func isShowingMessages(of channel: Channel) -> Bool {
+        isShowingMessages(ofChannelId: channel.id)
+    }
+
+    func isShowingMessages(ofChannelId channelId: String) -> Bool {
         guard railPage == nil, case .messages(let c)? = stack.last else { return false }
-        return c.id == channel.id
+        return c.id == channelId
+    }
+
+    /// Opening a DM shows its poke (the bar under the header says who poked
+    /// and offers Poke back). Separate from the read path: a poke creates no
+    /// message, so a DM with nothing unread is never marked read. On a server
+    /// that keeps pending pokes, opening marks it seen there — GET …/pokes
+    /// flips it, and our other devices hear POKE_STATE — but it stays pending
+    /// until it's answered. An older server keeps nothing to mark: the poke
+    /// clears on open, as the pill always did.
+    private func notePokeDMOpened(_ channelId: String) {
+        guard let pending = pendingPokes[channelId] else { return }
+        guard serverKeeps(pending) else {
+            setPendingPoke(channelId, nil)
+            return
+        }
+        // Once per open: a re-appear (the keyboard, a sheet) mustn't ask again
+        // while the first answer is on its way.
+        guard !pending.seen, !pokeSeenInFlight.contains(channelId) else { return }
+        pokeSeenInFlight.insert(channelId)
+        Task {
+            _ = await fetchPokeHistory(channelId)
+            pokeSeenInFlight.remove(channelId)
+        }
+    }
+
+    /// The server keeps this poke's state: READY said so, or the poke came
+    /// from the server with an id (the DM list, or a POKE carrying one —
+    /// only such servers send them), which also covers a cold start that
+    /// opens the DM before READY arrives.
+    private func serverKeeps(_ poke: PendingPoke) -> Bool {
+        pokeStateEnabled || UInt64(poke.id) != nil
+    }
+
+    /// The DM on screen has a poke nobody marked seen: mark it, as opening
+    /// the DM does (notePokeDMOpened). A DM that was ALREADY open never runs
+    /// that open again — the app came back to it (a push tap into the open
+    /// chat, the app icon, Face ID), or its poke came in only through the DM
+    /// list (a fresh READY after the socket slept replays no POKE) — so the
+    /// user looked at the bar saying who poked while the DM row, the rail
+    /// badge and their other devices went on calling it unseen. Called from
+    /// those three places (openFromPush, resumeReading, hydratePendingPokes),
+    /// with a read's gates (readsCountAsSeen: in use, not under the app
+    /// lock). A poke sent a moment ago is looked at once more a little later
+    /// instead: the server sends POKE just before it stores the poke, and a
+    /// mark in between would mark nothing there while it read as seen here.
+    private func markOnScreenPokeSeenIfNeeded(waitingForStore: Bool = true) {
+        guard let c = selectedChannel, c.type == "dm", isShowingMessages(ofChannelId: c.id),
+              readsCountAsSeen, let poke = pendingPokes[c.id], !poke.seen, serverKeeps(poke) else { return }
+        if waitingForStore, PendingPokes.isJustSent(poke, now: Date()) {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(PendingPokes.storeGraceSeconds * 1_000_000_000))
+                self?.markOnScreenPokeSeenIfNeeded(waitingForStore: false)
+            }
+            return
+        }
+        notePokeDMOpened(c.id)
     }
 
     /// Called by MessageListView.onAppear to load the channel it shows.
     /// Guarded by id so a re-appear (keyboard etc.) doesn't reload.
-    /// Opening a conversation answers its poke. Separate from the read path:
-    /// a poke creates no message, so a DM with nothing unread is never marked
-    /// read and the pill would stay on the row for good.
-    private func clearPokePill(_ channelId: String) {
-        if pokePills[channelId] != nil { pokePills[channelId] = nil }
-    }
-
     func openChannel(_ channel: Channel) {
-        clearPokePill(channel.id)
+        // Another conversation opening: what its poke history calls new is
+        // what is unseen as of now (pokesUnseenAtOpen, filled by the fetch
+        // notePokeDMOpened sends).
+        if selectedChannel?.id != channel.id { pokesUnseenAtOpen = [:] }
+        notePokeDMOpened(channel.id)
         guard selectedChannel?.id != channel.id else {
             // The view remounted for the channel that's ALREADY selected — e.g.
             // tapping a push notification INTO the open channel, re-tapping the
@@ -2222,6 +2450,14 @@ final class AppStore: ObservableObject {
         // passed while the chat was closed (or the app suspended) stay gone.
         messages = withoutExpired(messageCache[channel.id] ?? [])
         if messageCache[channel.id] != nil { touchMessageCache(channel.id) }
+        // Attachment sends still uploading into this chat: their bubbles went
+        // with its rows when it was left, but the uploads ran on. (The fetch
+        // below keeps them: in-flight sends always survive installWindow.)
+        let uploading = uploadPlaceholders(in: channel.id, besides: messages)
+        if !uploading.isEmpty {
+            messages.append(contentsOf: uploading)
+            messages.sort { $0.createdAt < $1.createdAt }
+        }
         // Drop decrypted E2EE plaintext from the channel we're leaving —
         // it otherwise stayed resident for the whole session (only relock/
         // sign-out cleared it), defeating the "plaintext doesn't linger in
@@ -2472,6 +2708,9 @@ final class AppStore: ObservableObject {
         // against this snapshot tells `seedPresence` which users got a fresher
         // live status mid-fetch.
         let presenceBefore = presenceSnapshot()
+        // Pending pokes changed live while this fetch is in flight are newer
+        // than its answer (see hydratePendingPokes).
+        let pokeSeqAtStart = pokeChangeSeq
         do {
             var fetched = try await api.listDMs()
             for i in fetched.indices {
@@ -2501,6 +2740,7 @@ final class AppStore: ObservableObject {
             dms = fetched.sorted {
                 snowflakeGreater($0.lastMessageId ?? $0.id, than: $1.lastMessageId ?? $1.id)
             }
+            hydratePendingPokes(from: fetched, changedAfter: pokeSeqAtStart)
             // Every legacy encrypted DM we already hold the key for, not just
             // the open one (a cold start can select a DM before this loads).
             for dm in dms { registerE2EEPurgeProofIfNeeded(dm) }
@@ -2579,6 +2819,7 @@ final class AppStore: ObservableObject {
             intentTokenExpiresAt: WidgetBridge.intentTokenExpiresAt(),
             targets: watchTargets(),
             directory: watchDirectory(),
+            themeId: themeId,
         )
     }
 
@@ -2658,11 +2899,19 @@ final class AppStore: ObservableObject {
     /// the access-token copy as before. Called on sign-in, on foreground and
     /// after a token refresh; at most one try per 10 minutes unless one
     /// succeeds.
+    ///
+    /// Also once when the stored token has no scopes recorded with it: it was
+    /// minted before this build kept them, so whether it may upload files
+    /// (the share sheet's photo send, 'dm-upload') is unknown, and a new one
+    /// says. An older server lists none, which is stored as an empty list
+    /// (see WidgetBridge.intentTokenScopes), so that is asked once, not on
+    /// every foreground.
     func ensureIntentToken() {
         guard api.token?.isEmpty == false else { return }
         if WidgetBridge.intentToken() != nil,
            let expiry = WidgetBridge.intentTokenExpiry(),
-           expiry.timeIntervalSinceNow > 7 * 86_400 {
+           expiry.timeIntervalSinceNow > 7 * 86_400,
+           WidgetBridge.intentTokenScopes() != nil {
             return
         }
         if let last = intentTokenAttemptAt, Date().timeIntervalSince(last) < 10 * 60 { return }
@@ -2674,7 +2923,7 @@ final class AppStore: ObservableObject {
                 // Signed out while it was in flight: stop() cancelled this,
                 // and has already wiped the App Group.
                 guard !Task.isCancelled, let self else { return }
-                WidgetBridge.publishIntentToken(grant.token, expiresAt: grant.expiresAt)
+                WidgetBridge.publishIntentToken(grant.token, expiresAt: grant.expiresAt, scopes: grant.scopes ?? [])
                 // The watch gets it in the same context as everything else.
                 self.syncWatch()
             } catch let err as APIError where err.status == 404 {
@@ -3578,6 +3827,9 @@ final class AppStore: ObservableObject {
     private func resumeReading() {
         replayHeldAck()
         if let c = selectedChannel, isShowingMessages(of: c) { markChannelRead(c) }
+        // Its poke too: one that landed while the app wasn't in use (the
+        // POKE handler's own look found it inactive and never looked again).
+        markOnScreenPokeSeenIfNeeded()
     }
 
     /// The app lock (Face ID) just cleared: the chat it covered is on screen
@@ -3931,6 +4183,9 @@ final class AppStore: ObservableObject {
         isLeavingVoice = true
         defer { isLeavingVoice = false }
         let id = voiceChannelId
+        // Also stops a ringback, synchronously (voiceChannelId's didSet →
+        // updateRingback): its stop is queued before the HANGUP cue below and
+        // before the teardown.
         voiceChannelId = nil
         voiceStates = []
         voiceTokenMissing = false
@@ -4087,7 +4342,16 @@ final class AppStore: ObservableObject {
     }
     /// When set, we're the caller of a 1:1 DM and the callee hasn't answered.
     var outgoingCall: (channel: Channel, callee: PublicUser)? {
-        guard let cid = voiceChannelId, let dm = dms.first(where: { $0.id == cid }) else { return nil }
+        // A 1:1 DM by its TYPE: a group DM down to one other member is still
+        // a group DM, which the server never rings, so "Calling…" would sit
+        // there for good.
+        guard let cid = voiceChannelId, let dm = dms.first(where: { $0.id == cid }),
+              dm.type == "dm" else { return nil }
+        // Once the callee has been in this call, it is never "Calling…" again.
+        // When they hang up they're briefly absent until our auto-end runs,
+        // which flashed this overlay at the end of every answered call (web's
+        // partnerSeenRef does the same).
+        guard ringOutPeerSeenChannelId != cid else { return nil }
         let others = dm.recipients ?? []
         guard others.count == 1, let callee = others.first else { return nil }
         // Read the callee's presence from the GLOBAL voice map, not the
@@ -4100,6 +4364,104 @@ final class AppStore: ObservableObject {
         if voiceStatesByUser.values.contains(where: { $0.channelId == cid && $0.userId == callee.id }) { return nil }
         return (dm, callee)
     }
+
+    // MARK: Ringback (the caller's "ring… ring…")
+
+    /// The call whose peer has been in it: the ringback latch. Once they have
+    /// answered, "nobody else here" never rings again for that call — when
+    /// they hang up it is briefly true until our own auto-end runs, and
+    /// without the latch every answered call ended on a ringback blip. Set
+    /// from the voice states and from LiveKit (onRemoteParticipantSeen),
+    /// dropped whenever voiceChannelId changes. Published because
+    /// outgoingCall reads it: a latch set by LiveKit alone must still take
+    /// the "Calling…" overlay down.
+    @Published private(set) var ringOutPeerSeenChannelId: String?
+    /// Whether RingbackPlayer is ringing; it is only told on a change.
+    private var ringingOut = false
+    /// The no-answer hang-up for the call ringing out, and that call's id.
+    private var ringOutCapTask: Task<Void, Never>?
+    private var ringOutCapChannelId: String?
+
+    /// Re-decide the caller's ringback (CallRingback.shouldRing) and start or
+    /// stop it. Called from every input's change: our voice channel, the
+    /// voice-state map, joinVoice finishing, our own "left", and the Room's
+    /// state and deafen (VoiceManager.onStateChange). Synchronous, so a stop
+    /// is queued before whatever the caller does next — leaveCurrentVoice's
+    /// HANGUP cue, a teardown.
+    ///
+    /// Rings only on THIS device, the one that placed the call: another of
+    /// our devices sees the same voice states but has no voiceChannelId. No
+    /// server change, so it works the same against older servers.
+    func updateRingback() {
+        var ring = false
+        if let cid = voiceChannelId, stageChannelId == nil {
+            let peerPresent = voiceStatesByUser.values.contains {
+                $0.channelId == cid && $0.userId != currentUserId
+            }
+            if peerPresent, ringOutPeerSeenChannelId != cid { ringOutPeerSeenChannelId = cid }
+            ring = CallRingback.shouldRing(
+                isOneToOneDM: dms.first(where: { $0.id == cid })?.type == "dm",
+                roomConnected: voice.state == .connected && !voiceConnecting && !voiceTokenMissing,
+                peerPresent: peerPresent,
+                peerEverPresent: ringOutPeerSeenChannelId == cid,
+                selfRemoved: ownLeftChannelId == cid,
+                deafened: voice.isDeafened,
+                // The cap hangs the call up (armRingOutCap), which ends the
+                // ring through voiceChannelId.
+                capExpired: false
+            )
+            if ring { armRingOutCap(cid) }
+        }
+        // Answered, ended, or a different call: no no-answer hang-up for it.
+        if let capped = ringOutCapChannelId,
+           voiceChannelId != capped || ringOutPeerSeenChannelId == capped {
+            ringOutCapTask?.cancel()
+            ringOutCapTask = nil
+            ringOutCapChannelId = nil
+        }
+        guard ring != ringingOut else { return }
+        ringingOut = ring
+        if ring {
+            callLog.info("ringback: start")
+            RingbackPlayer.shared.start()
+        } else {
+            callLog.info("ringback: stop")
+            RingbackPlayer.shared.stop()
+        }
+    }
+
+    /// Hang up a 1:1 call nobody answered after CallRingback.noAnswerSeconds,
+    /// with "No answer". Longer than the iOS callee's 45 s ring, which
+    /// declines server-side, so it only ever ends calls to web and Android
+    /// callees, which don't time out and would let a caller ring forever.
+    /// Armed once per call, when it first rings, and kept through a deafen
+    /// (still unanswered). The hang-up is an ordinary leave, so the server
+    /// records the missed call as usual.
+    private func armRingOutCap(_ channelId: String) {
+        guard ringOutCapChannelId != channelId else { return }
+        ringOutCapTask?.cancel()
+        ringOutCapChannelId = channelId
+        ringOutCapTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(CallRingback.noAnswerSeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self,
+                  self.voiceChannelId == channelId,
+                  self.ringOutPeerSeenChannelId != channelId else { return }
+            // Last look at LiveKit's own roster before hanging up: someone in
+            // the Room has answered, whatever the voice states (and every
+            // presence signal before this) missed. Latch it instead, which
+            // stops the ring and the "Calling…" overlay.
+            if self.voice.hasRemoteParticipants {
+                callLog.info("ringback: peer in the Room at the no-answer cap — keeping the call")
+                self.ringOutPeerSeenChannelId = channelId
+                self.updateRingback()
+                return
+            }
+            callLog.info("ringback: no answer — hanging up")
+            self.errorText = "No answer"
+            await self.leaveCurrentVoice()
+        }
+    }
+
     func leaveActiveCall() async {
         if stageChannelId != nil { await leaveStage() } else { await leaveCurrentVoice() }
     }
@@ -5030,6 +5392,7 @@ final class AppStore: ObservableObject {
     @discardableResult
     func sendAttachments(
         _ attachments: [(data: Data, filename: String, contentType: String)],
+        previews: [UIImage?] = [],
         caption: String,
         in channel: Channel
     ) async -> Bool {
@@ -5042,7 +5405,111 @@ final class AppStore: ObservableObject {
         let sentReplyId = replyingTo?.id
         activeUploads += 1
         defer { activeUploads -= 1 }
+        // Switching apps mid-upload used to freeze the send on the spot (and
+        // fail it on the way back): ask for background time while it runs.
+        let hold = BackgroundHold("zk.attachment-send")
+        defer { hold.end() }
 
+        // The optimistic bubble, in the chat at once: the user's own photos
+        // under a progress ring each, videos and documents as rows with a bar
+        // (PendingUploadAttachmentsView), and the phase in its footer — where
+        // all there used to be was a spinner on the Send button, for however
+        // long a video took. Its attachments point at `zk-upload://<nonce>/<i>`,
+        // the job's previews, and are never fetched. The confirmed message
+        // replaces it by nonce exactly like a text send's placeholder (upsert),
+        // and like that one it is never cached (snapshotCurrentChannel keeps
+        // confirmed rows only).
+        let jobPreviews: [UIImage?] = attachments.indices.map { previews.indices.contains($0) ? previews[$0] : nil }
+        var placeholder = Message(
+            optimisticNonce: nonce, channelId: channel.id, content: caption,
+            author: selfPublicUser, authorId: currentUserId,
+            replyToId: sentReplyId, createdAt: isoNow()
+        )
+        placeholder.attachments = attachments.enumerated().map { i, att in
+            Attachment(id: "\(nonce)-\(i)", url: "zk-upload://\(nonce)/\(i)",
+                       filename: att.filename, contentType: att.contentType, size: att.data.count)
+        }
+        if channel.isDM { placeholder.expireAfterSeconds = dmTimer(channel.id) }
+        let job = UploadJob(id: nonce, channelId: channel.id, placeholder: placeholder, previews: jobPreviews)
+        uploadJobs[nonce] = job
+        uploadJobIds.append(nonce)
+        // Same landing rule as the confirmed message below.
+        if selectedChannel == nil || channel.id == selectedChannel?.id {
+            messages.append(placeholder)
+        }
+
+        // The work runs as the job's own Task, so the bubble's × (cancelUpload)
+        // reaches whichever step it is in: a video export, the encryption, or
+        // the request.
+        let work = Task { () -> Bool in
+            await self.performAttachmentSend(
+                attachments, caption: caption, in: channel,
+                nonce: nonce, replyToId: sentReplyId, job: job)
+        }
+        job.task = work
+        let ok = await work.value
+
+        uploadJobs[nonce] = nil
+        uploadJobIds.removeAll { $0 == nonce }
+        // Failed or cancelled: the bubble goes, and the composer puts the
+        // picks and the caption back (it does on `false`) for another go.
+        // Sent: the confirmed message has replaced it by nonce already
+        // (upsert, or the gateway echo); one still here would be drawing a
+        // job that's gone, so it goes too.
+        if let idx = messages.firstIndex(where: { $0.id == nonce && $0.sendState != nil }) {
+            messages.remove(at: idx)
+        }
+        return ok
+    }
+
+    /// Attachment sends in flight, by nonce. NOT @Published: each job is its
+    /// own ObservableObject, observed only by its bubble (see UploadJob), so
+    /// progress never re-renders the chat. `uploadJobIds` is the published
+    /// part, and it changes only when a send starts or ends.
+    private var uploadJobs: [String: UploadJob] = [:]
+    @Published private(set) var uploadJobIds: [String] = []
+    /// Nonces of sends the user cancelled. The × can race the last bytes, and
+    /// the server doesn't de-duplicate by nonce, so such a message can still
+    /// be posted: its echo is deleted instead of shown (MESSAGE_CREATE).
+    private var cancelledUploadNonces: Set<String> = []
+
+    /// The in-flight send behind an optimistic bubble (its message id is the
+    /// send's nonce), if that bubble is an attachment upload.
+    func uploadJob(_ nonce: String) -> UploadJob? { uploadJobs[nonce] }
+
+    /// The bubble's ×: stop that send. The composer gets the picks back, as
+    /// after a failure. Refused once every byte is up (UploadJob.cancel).
+    func cancelUpload(_ nonce: String) {
+        guard let job = uploadJobs[nonce], job.cancel() else { return }
+        cancelledUploadNonces.insert(nonce)
+    }
+
+    /// A cancelled send reached the server anyway: delete it, so cancelled
+    /// means not sent.
+    private func discardCancelledSend(channelId: String, messageId: String) {
+        Task { try? await api.deleteMessage(channelId: channelId, messageId: messageId) }
+    }
+
+    /// The bubbles of sends still uploading into `channelId` — put back when
+    /// the chat is reopened mid-upload (leaving it dropped its rows). Not one
+    /// whose message is among `rows` already (its echo reached the cache
+    /// while the request was still waiting on its answer).
+    private func uploadPlaceholders(in channelId: String, besides rows: [Message]) -> [Message] {
+        let landed = Set(rows.compactMap(\.nonce))
+        return uploadJobs.values
+            .filter { $0.channelId == channelId && !landed.contains($0.id) }
+            .map { $0.placeholder }
+    }
+
+    /// The steps of one attachment send (see sendAttachments), each moving the
+    /// job's phase: Preparing (with a video export's percentage) → Encrypting
+    /// i/n (E2EE) → Uploading → Processing. Returns false on failure or
+    /// cancel; an error is shown for a failure only.
+    private func performAttachmentSend(
+        _ attachments: [(data: Data, filename: String, contentType: String)],
+        caption: String, in channel: Channel,
+        nonce: String, replyToId sentReplyId: String?, job: UploadJob
+    ) async -> Bool {
         // STEP 1 — shrink the media BEFORE anything else touches it, and in
         // particular before encryption. Once a blob is encrypted it is opaque
         // `application/octet-stream` to the server, which skips both the WebP
@@ -5051,14 +5518,23 @@ final class AppStore: ObservableObject {
         // See MediaPrep for the measured 37x gap this closes.
         //
         // Detached so a 1920px re-encode (and especially a 720p video export)
-        // never runs on the main actor; `uploading` is already true, so the
-        // composer shows its spinner for the duration.
+        // never runs on the main actor. A detached task doesn't inherit
+        // cancellation, so the job's cancel is handed on to it; and a video
+        // export's progress is the bubble's "Preparing NN%".
         let inputs = attachments.map {
             MediaPrep.Input(data: $0.data, filename: $0.filename, contentType: $0.contentType)
         }
-        let prepared = await Task.detached(priority: .userInitiated) {
-            await MediaPrep.prepareAll(inputs)
-        }.value
+        let prep = Task.detached(priority: .userInitiated) {
+            await MediaPrep.prepareAll(inputs, onProgress: { @Sendable fraction in
+                Task { @MainActor in job.preparing(fraction) }
+            })
+        }
+        let prepared = await withTaskCancellationHandler {
+            await prep.value
+        } onCancel: {
+            prep.cancel()
+        }
+        if Task.isCancelled { return false }
         for item in prepared {
             if item.videoExportFailed {
                 // Non-fatal by design: the original goes up rather than
@@ -5082,7 +5558,8 @@ final class AppStore: ObservableObject {
                     e2eeError = "Unlock this conversation to send."
                     return false
                 }
-                for att in prepared {
+                for (i, att) in prepared.enumerated() {
+                    job.setPhase(.encrypting(i + 1, prepared.count))
                     // A THUMBNAIL IS MANDATORY for an E2EE image. The server
                     // cannot generate one (it only ever sees ciphertext), so if
                     // the client doesn't ship one this attachment is stored as a
@@ -5091,19 +5568,19 @@ final class AppStore: ObservableObject {
                     // unpreviewable. This used to be best-effort and silent.
                     // Failing the send loudly is the lesser harm: the composer
                     // restores the picks on `false`, so the user just retries.
-                    var thumbData: Data?
-                    if att.isImage {
-                        guard let plainThumb = att.thumbnail else {
-                            errorText = "Couldn't build a preview for \(att.filename), so it wasn't sent. Try again, or pick a different photo."
-                            return false
-                        }
-                        guard let encThumb = E2EE.encryptData(plainThumb, key: key) else {
-                            errorText = "Encryption failed."
-                            return false
-                        }
-                        thumbData = encThumb
+                    if att.isImage, att.thumbnail == nil {
+                        errorText = "Couldn't build a preview for \(att.filename), so it wasn't sent. Try again, or pick a different photo."
+                        return false
                     }
-                    guard let enc = E2EE.encryptData(att.data, key: key) else {
+                    // Sealed off the main actor: one AES-GCM pass over a whole
+                    // 100 MB video held the UI for as long as it ran — the
+                    // very moment "Encrypting 2/3" has to be drawn.
+                    let sealed = await Task.detached(priority: .userInitiated) { () -> (file: Data?, thumb: Data?) in
+                        (E2EE.encryptData(att.data, key: key),
+                         att.isImage ? att.thumbnail.flatMap { E2EE.encryptData($0, key: key) } : nil)
+                    }.value
+                    if Task.isCancelled { return false }
+                    guard let enc = sealed.file, !att.isImage || sealed.thumb != nil else {
                         errorText = "Encryption failed."
                         return false
                     }
@@ -5116,7 +5593,7 @@ final class AppStore: ObservableObject {
                         data: enc,
                         filename: att.filename + ".zke",
                         contentType: "application/octet-stream",
-                        width: att.width, height: att.height, thumbData: thumbData
+                        width: att.width, height: att.height, thumbData: sealed.thumb
                     ))
                 }
                 if !caption.isEmpty {
@@ -5136,9 +5613,21 @@ final class AppStore: ObservableObject {
                     UploadFile(data: $0.data, filename: $0.filename, contentType: $0.contentType)
                 }
             }
+            job.setFileSizes(files.map { Int64($0.data.count) })
+            job.setPhase(.uploading)
             let message = try await api.sendMessageMultipart(
-                channelId: channel.id, content: wireCaption, nonce: nonce, files: files, replyToId: sentReplyId
+                channelId: channel.id, content: wireCaption, nonce: nonce, files: files, replyToId: sentReplyId,
+                onProgress: { @Sendable progress in
+                    Task { @MainActor in job.apply(progress) }
+                }
             )
+            // The × raced the last bytes and the server answered anyway:
+            // cancelled means not sent. (The nonce stays in
+            // cancelledUploadNonces, so the gateway echo is dropped too.)
+            if job.cancelRequested {
+                discardCancelledSend(channelId: channel.id, messageId: message.id)
+                return false
+            }
             // Same landing rule as send(_:in:): still viewing this channel, or
             // selection momentarily unknown (nil) while its chat is on screen.
             if selectedChannel == nil || channel.id == selectedChannel?.id {
@@ -5149,14 +5638,31 @@ final class AppStore: ObservableObject {
             }
             return true
         } catch {
+            // A cancel lands here too (URLError.cancelled): the user's own
+            // doing, not an error to show.
+            if job.cancelRequested || Task.isCancelled { return false }
             errorText = (error as? APIError)?.message ?? error.localizedDescription
             return false
         }
     }
 
+    /// Where a fetched ciphertext is: in memory, or in a download's temp file.
+    private enum CipherSource: Sendable {
+        case bytes(Data)
+        case file(URL)
+    }
+
     /// Fetch + decrypt an encrypted attachment (.zke) with the channel key.
     /// Returns nil when the key isn't unlocked or the blob doesn't verify.
-    func decryptedAttachmentData(_ attachment: Attachment, in channel: Channel) async -> Data? {
+    ///
+    /// `onProgress` gets (bytes received, bytes expected — nil without a
+    /// length) as the ciphertext downloads: the file chip's and the encrypted
+    /// video's "Downloading 42% · 14.7 of 35.0 MB". Cancelling the calling
+    /// task cancels the download (nil back).
+    func decryptedAttachmentData(
+        _ attachment: Attachment, in channel: Channel,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async -> Data? {
         // Return cached plaintext if we've already decrypted this attachment this
         // session — avoids re-fetching the .zke blob and re-running crypto every
         // time the row reappears. The cache is cleared on relock/sign-out, so a
@@ -5166,12 +5672,33 @@ final class AppStore: ObservableObject {
         }
         guard channel.isE2EE, let key = e2eeKey(for: channel),
               let url = assetURL(attachment.url) else { return nil }
-        guard let (blob, _) = try? await URLSession.shared.data(from: url) else { return nil }
+        // With a progress reader: a download task, not the whole-body
+        // data(from:) — it says how far it has got, where a 100 MB video used
+        // to sit behind a spinner that said nothing for as long as it took.
+        // Its temp file holds CIPHERTEXT and is deleted as soon as it has been
+        // read; the plaintext stays in memory, as before. Without one (inline
+        // photos, the lightbox) the data path stays, URL cache and all.
+        let source: CipherSource
+        if let onProgress {
+            guard let (file, _) = try? await api.download(url, onProgress: onProgress) else { return nil }
+            source = .file(file)
+        } else {
+            guard let (blob, _) = try? await URLSession.shared.data(from: url) else { return nil }
+            source = .bytes(blob)
+        }
         // AES-GCM open over the whole (multi-MB) blob runs OFF the main actor so
         // it doesn't jank scroll the moment an encrypted photo realizes — the
         // PBKDF2 path already hops off-main the same way (deriveKeyOffMain).
-        let plain = await Task.detached(priority: .userInitiated) {
-            E2EE.decryptData(blob, key: key)
+        // The file read too: it can be 100 MB.
+        let plain = await Task.detached(priority: .userInitiated) { () -> Data? in
+            switch source {
+            case .bytes(let blob):
+                return E2EE.decryptData(blob, key: key)
+            case .file(let file):
+                defer { try? FileManager.default.removeItem(at: file) }
+                guard let blob = try? Data(contentsOf: file) else { return nil }
+                return E2EE.decryptData(blob, key: key)
+            }
         }.value
         guard let plain else { return nil }
         // Don't cache stale plaintext if the conversation was relocked while we
@@ -5254,11 +5781,14 @@ final class AppStore: ObservableObject {
     /// content leak) so the player can draw the bars before decrypting.
     /// `channel` is the conversation on screen — see sendAttachments for why
     /// not `selectedChannel` (a nil selection silently dropped the recording).
-    func sendVoiceMessage(fileURL: URL, duration: Int, waveform: String, in channel: Channel) async {
-        // The recording is a temp file from VoiceRecorder — remove it once we've
-        // read + uploaded it (on every path) so recordings don't pile up in tmp.
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-        guard let data = try? Data(contentsOf: fileURL) else { errorText = "Couldn't read recording."; return }
+    ///
+    /// Returns whether it was sent. The recording (a temp file from
+    /// VoiceRecorder) is deleted only then: a failed send leaves it for the
+    /// composer's recorder bar to send again. It used to be deleted on every
+    /// path, so a failure lost the recording along with the error.
+    @discardableResult
+    func sendVoiceMessage(fileURL: URL, duration: Int, waveform: String, in channel: Channel) async -> Bool {
+        guard let data = try? Data(contentsOf: fileURL) else { errorText = "Couldn't read recording."; return false }
         let nonce = UUID().uuidString
         leaveGappedWindow(toSendIn: channel)
         // Read once, as in sendAttachments: text can be sent during the upload.
@@ -5268,31 +5798,58 @@ final class AppStore: ObservableObject {
         do {
             var sendData = data
             var sendName = "voice-message.m4a"
-            var sendType = "audio/mp4"
+            // audio/mp4 in an encrypted DM too — NOT the octet-stream every
+            // other sealed file goes up as. A server checks a voice part's
+            // DECLARED type and refuses anything that isn't audio/* (every
+            // server before 2026-12, self-hosted ones included), which is why
+            // no encrypted voice note was ever delivered: each send came back
+            // 400 "Voice message attachment must be an audio file". It reveals
+            // nothing — a server stores any .zke part as octet-stream whatever
+            // it was declared as. Don't "fix" this back to octet-stream.
+            let sendType = "audio/mp4"
             // The conversation's current E2EE state, not the snapshot (see
             // liveCopy).
             let live = liveCopy(of: channel)
             if live.isE2EE {
-                guard let key = e2eeKey(for: live), let enc = E2EE.encryptData(data, key: key) else {
+                guard let key = e2eeKey(for: live) else {
                     e2eeError = "Unlock this conversation to send."
-                    return
+                    return false
+                }
+                // Off the main actor, like an attachment's (sendAttachments).
+                let sealed = await Task.detached(priority: .userInitiated) {
+                    E2EE.encryptData(data, key: key)
+                }.value
+                guard let enc = sealed else {
+                    errorText = "Encryption failed."
+                    return false
                 }
                 sendData = enc
                 sendName = "voice-message.m4a.zke"
-                sendType = "application/octet-stream"
             }
             let file = UploadFile(data: sendData, filename: sendName, contentType: sendType)
             let message = try await api.sendMessageMultipart(
                 channelId: channel.id, content: "", nonce: nonce, files: [file],
                 replyToId: sentReplyId,
-                voiceMessage: ["durationSeconds": duration, "waveform": waveform]
+                // 1…300 whole seconds, or the server refuses the note.
+                voiceMessage: ["durationSeconds": min(VoiceClipFormat.maxDurationSeconds, max(1, duration)),
+                               "waveform": waveform]
             )
+            // Sent: the recording is the server's now.
+            try? FileManager.default.removeItem(at: fileURL)
+            // Our own clip, its plaintext already in hand: playing it back
+            // needn't download and decrypt what this device just recorded.
+            // (Only while the key is still here — the cache goes with it.)
+            if live.isE2EE, e2eeKey(for: live) != nil, let att = message.attachments?.first {
+                cacheMedia(att.id, data)
+            }
             if selectedChannel == nil || channel.id == selectedChannel?.id {
                 upsert(message)
                 if replyingTo?.id == sentReplyId { replyingTo = nil }
             }
+            return true
         } catch {
             errorText = (error as? APIError)?.message ?? error.localizedDescription
+            return false
         }
     }
 
@@ -5917,17 +6474,172 @@ final class AppStore: ObservableObject {
         updateAppBadge()
     }
 
-    /// Poke/nudge the other party in a DM. The poke comes back over the
-    /// gateway as a system message (rendered in-chat + buzzes them), so we
-    /// just fire-and-forget the request and surface any error.
+    /// Poke/nudge the other party in a DM. The poke reaches them as a live
+    /// POKE event (and a push), so we just fire the request and surface any
+    /// error. Poking is also an ANSWER: any poke waiting for us in this DM
+    /// is resolved by the server, so it goes here at once (the POKE echo and
+    /// POKE_STATE confirm it).
     func poke(_ channel: Channel, variant: PokeVariant) async {
-        do { try await api.poke(channelId: channel.id, pokeType: variant.rawValue) }
-        catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
+        do {
+            try await api.poke(channelId: channel.id, pokeType: variant.rawValue)
+            setPendingPoke(channel.id, nil)
+        } catch {
+            errorText = (error as? APIError)?.message ?? error.localizedDescription
+        }
     }
 
     /// Recent pokes received on this DM (max 6), for the poke history popover.
+    /// `seen == false` marks one as new since the DM was opened — not since
+    /// this fetch: opening it already asked the server, which marked them all
+    /// seen then (pokesUnseenAtOpen).
     func pokeHistory(_ channel: Channel) async -> [PokeHistoryEntry] {
-        (try? await api.listPokes(channelId: channel.id)) ?? []
+        let history = await fetchPokeHistory(channel.id) ?? []
+        let newSinceOpen = pokesUnseenAtOpen[channel.id] ?? []
+        guard !newSinceOpen.isEmpty else { return history }
+        return history.map { p in
+            guard p.seen != false, newSinceOpen.contains(p.id) else { return p }
+            return PokeHistoryEntry(id: p.id, pokeType: p.pokeType, initiatorId: p.initiatorId,
+                                    recipientId: p.recipientId, createdAt: p.createdAt,
+                                    initiatorName: p.initiatorName, seen: false)
+        }
+    }
+
+    /// GET …/pokes — the history, and the "looked at" signal: the server
+    /// marks this DM's pokes seen, so ours is too once it answers. Only the
+    /// poke that was pending when we asked: a newer one that landed during
+    /// the request is still unseen. nil when the request failed (nothing is
+    /// marked then; a server before the history route answers 404 and has
+    /// no pending pokes to mark).
+    private func fetchPokeHistory(_ channelId: String) async -> [PokeHistoryEntry]? {
+        let askedAbout = pendingPokes[channelId]?.id
+        guard let history = try? await api.listPokes(channelId: channelId) else { return nil }
+        if let askedAbout, var pending = pendingPokes[channelId], pending.id == askedAbout, !pending.seen {
+            pending.seen = true
+            setPendingPoke(channelId, pending)
+        }
+        // This answer is the last to see them unseen (the request marked
+        // them seen): remember which were, for the popover's "New" dot.
+        let unseen = history.filter { $0.seen == false }.map(\.id)
+        if !unseen.isEmpty, selectedChannel?.id == channelId {
+            pokesUnseenAtOpen[channelId, default: []].formUnion(unseen)
+        }
+        return history
+    }
+
+    /// The × on a pending poke (the pokes strip, the bar under the DM
+    /// header): "seen it, not poking back". Gone here at once; the server
+    /// resolves it on every device (POKE_STATE). An older server (404: no
+    /// such route) keeps nothing to dismiss, so the local dismissal is the
+    /// whole of it. Any other failure puts it back — unless something newer
+    /// has changed it since — and says so.
+    func dismissPoke(_ channelId: String) {
+        guard let dismissed = pendingPokes[channelId] else { return }
+        setPendingPoke(channelId, nil)
+        guard serverKeeps(dismissed) else { return }
+        let changeAtDismiss = pokeChangedAt[channelId]
+        Task {
+            do {
+                try await api.dismissPoke(channelId: channelId)
+            } catch let error as APIError where error.status == 404 {
+                return
+            } catch {
+                guard pendingPokes[channelId] == nil, pokeChangedAt[channelId] == changeAtDismiss else { return }
+                setPendingPoke(channelId, dismissed)
+                errorText = (error as? APIError)?.message ?? "Couldn't dismiss the poke."
+            }
+        }
+    }
+
+    /// A poke back sent from outside the app's own screens (a notification's
+    /// Poke back, QuickReply.pokeBack): the poke waiting here is answered.
+    func noteAnsweredPoke(_ channelId: String) {
+        setPendingPoke(channelId, nil)
+    }
+
+    /// Write one DM's pending poke (nil = none), recording the change so a
+    /// DM list fetched before it can't undo it. A poke that goes away —
+    /// answered, dismissed, or the server says so — also takes its delivered
+    /// notification out of Notification Center: nothing is left to act on.
+    private func setPendingPoke(_ channelId: String, _ poke: PendingPoke?) {
+        pokeChangeSeq += 1
+        pokeChangedAt[channelId] = pokeChangeSeq
+        let had = pendingPokes[channelId] != nil
+        if pendingPokes[channelId] != poke { pendingPokes[channelId] = poke }
+        if had, poke == nil { clearDeliveredPokeNotifications(forChannel: channelId) }
+    }
+
+    /// Seed pendingPokes from a fetched DM list: what it carries, unless a
+    /// live event or one of our own actions changed that DM after `seq`, the
+    /// change count when the fetch was sent (PendingPokes.hydrated).
+    private func hydratePendingPokes(from fetched: [Channel], changedAfter seq: Int) {
+        var listed: [String: PendingPoke] = [:]
+        for dm in fetched where dm.type == "dm" {
+            if let poke = dm.pendingPoke, poke.isUsable { listed[dm.id] = poke }
+        }
+        let changed = Set(pokeChangedAt.filter { $0.value > seq }.keys)
+        let next = PendingPokes.hydrated(pendingPokes, fetched: listed,
+                                         authoritative: pokeStateEnabled, changedSince: changed)
+        // A poke the list took away — answered or dismissed on another device
+        // while this one couldn't hear POKE_STATE — takes its delivered
+        // notification with it, as setPendingPoke does (this assignment goes
+        // around that). Left there, its Poke back sent a poke nobody meant.
+        for channelId in PendingPokes.droppedByFetch(pendingPokes, next, now: Date()) {
+            clearDeliveredPokeNotifications(forChannel: channelId)
+        }
+        if next != pendingPokes { pendingPokes = next }
+        // The DM on screen may have just got its poke this way (nothing
+        // marks it seen otherwise).
+        markOnScreenPokeSeenIfNeeded()
+    }
+
+    /// Take a DM's delivered poke notifications (thread `poke-<channelId>`)
+    /// out of Notification Center. The getDeliveredNotifications completion is
+    /// `@Sendable` and runs off the main actor, so it captures only the
+    /// thread id and re-acquires the center (as clearDeliveredNotifications).
+    private func clearDeliveredPokeNotifications(forChannel channelId: String) {
+        let thread = "poke-\(channelId)"
+        UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
+            let ids = delivered
+                .filter { $0.request.content.threadIdentifier == thread }
+                .map { $0.request.identifier }
+            guard !ids.isEmpty else { return }
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+        }
+    }
+
+    /// Pokes in this DM are muted: its notifications are set to Nothing. Its
+    /// poke then stays off the loud surfaces — the banner, the haptic, the
+    /// watch flash, the pokes strip, Mentions, the rail badge — as its push
+    /// does; the row's pill and the bar inside the DM stay, quietly.
+    func isPokeMuted(_ channelId: String) -> Bool {
+        channelLevel(channelId, guildId: nil) == "nothing"
+    }
+
+    /// A DM's pending poke, while it's within the server's 72-hour window.
+    func pendingPoke(for channelId: String) -> PendingPoke? {
+        guard let poke = pendingPokes[channelId], !poke.isExpired(at: Date()) else { return nil }
+        return poke
+    }
+
+    /// What the pokes strip and Mentions' Pokes section list: one row per
+    /// 1:1 DM in the DM list with a poke waiting, newest first, muted DMs
+    /// left out.
+    var visiblePendingPokes: [(dm: Channel, poke: PendingPoke)] {
+        guard !pendingPokes.isEmpty else { return [] }
+        let now = Date()
+        return dms
+            .compactMap { dm -> (dm: Channel, poke: PendingPoke)? in
+                guard dm.type == "dm", let poke = pendingPokes[dm.id], !poke.isExpired(at: now),
+                      !isPokeMuted(dm.id) else { return nil }
+                return (dm, poke)
+            }
+            .sorted { PendingPokes.newestFirst($0.poke, $1.poke) }
+    }
+
+    /// The newest of those not looked at yet — the rail's DM-tile badge
+    /// shows its emoji. nil once every waiting poke has been seen.
+    var newestUnseenPoke: PendingPoke? {
+        visiblePendingPokes.first { !$0.poke.seen }?.poke
     }
 
 
@@ -6613,11 +7325,6 @@ final class AppStore: ObservableObject {
     /// The server has Zekk Pets (READY features.zekk_pet). The app shows no
     /// pet UI without it.
     @Published private(set) var zekkPetEnabled = false
-    /// Its pets have a colour of their own and the invite takes one (READY
-    /// features.zekk_pet_color): Adopt opens the egg picker. Without it Adopt
-    /// invites straight away with no colour, as before — an older or
-    /// self-hosted server would drop the pick.
-    @Published private(set) var zekkPetColorEnabled = false
     /// Each 1:1 DM's pet, by channel id; absent = not fetched yet. Fed by
     /// loadDmPet (when a 1:1 DM or its pet card opens, on reconnect /
     /// foreground, at the clock boundaries the mood turns on, and after a
@@ -6700,11 +7407,7 @@ final class AppStore: ObservableObject {
     }
 
     enum PetChange {
-        /// `color`: the egg picked in the picker (a ZekkPetPalette colour
-        /// id), nil without one (no picker on this server): the server gives
-        /// the pet its DM's colour.
-        case invite(color: String?)
-        case accept, decline
+        case invite, accept, decline
         case rename(String)
     }
 
@@ -6718,7 +7421,7 @@ final class AppStore: ObservableObject {
         do {
             let pet: PetDTO?
             switch change {
-            case .invite(let color): pet = try await api.inviteDmPet(channelId: channelId, color: color)
+            case .invite: pet = try await api.inviteDmPet(channelId: channelId)
             case .accept: pet = try await api.acceptDmPet(channelId: channelId)
             case .decline:
                 try await api.declineDmPet(channelId: channelId)
@@ -7123,7 +7826,7 @@ final class AppStore: ObservableObject {
         // empty, dead chat. Same shape as openFromPush's alreadyOpen path.
         if selectedChannel?.id == dm.id, case .messages(let open)? = stack.last, open.id == dm.id {
             showDMs(preservingSelection: true)
-            clearPokePill(dm.id)
+            notePokeDMOpened(dm.id)
             pendingJumpMessageId = nil
             Task { await refreshOpenChannelLatest() }
             return
@@ -7210,12 +7913,17 @@ final class AppStore: ObservableObject {
 
     /// Save every photo/video in a message to the Photos library; returns how
     /// many were saved. Handles encrypted photos (decrypt then save) too.
-    func saveMediaToPhotos(_ media: [Attachment], in channel: Channel) async -> Int {
+    /// `meter`, when given, follows along — which item of how many, and that
+    /// item's download (the Save-all button's "Saving 2 of 3 · 42%").
+    func saveMediaToPhotos(_ media: [Attachment], in channel: Channel, meter: TransferMeter? = nil) async -> Int {
+        defer { meter?.end() }
         var saved = 0
-        for att in media {
+        for (i, att) in media.enumerated() {
+            meter?.begin(item: i + 1, of: media.count)
+            let progress = meter?.sink()
             if channel.isE2EE, att.filename?.hasSuffix(".zke") == true {
                 // Grid only groups encrypted IMAGES, so decrypt → save the bytes.
-                if let data = await decryptedAttachmentData(att, in: channel),
+                if let data = await decryptedAttachmentData(att, in: channel, onProgress: progress),
                    await PhotoSaver.save(data: data) {
                     saved += 1
                 }
@@ -7223,7 +7931,7 @@ final class AppStore: ObservableObject {
             }
             guard let url = assetURL(att.url) else { continue }
             if att.isVideo {
-                if await saveVideoToPhotos(from: url) { saved += 1 }
+                if await saveVideoToPhotos(from: url, onProgress: progress) { saved += 1 }
             } else if att.isImage,
                       let data = await RetryingImage.loadData(url),
                       await PhotoSaver.save(data: data) {
@@ -7233,15 +7941,26 @@ final class AppStore: ObservableObject {
         return saved
     }
 
-    private func saveVideoToPhotos(from url: URL) async -> Bool {
+    private func saveVideoToPhotos(
+        from url: URL, onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async -> Bool {
+        // Photos goes by the extension; the download's own temp file has none.
+        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString + ".mp4")
+            .appendingPathComponent(UUID().uuidString + "." + ext)
         // performChanges copies the file into the library before it returns, so
         // deleting the temp afterward (defer) is safe and leaves nothing behind.
         defer { try? FileManager.default.removeItem(at: tmp) }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            try data.write(to: tmp)
+            // Straight to disk, with progress. data(from:) pulled the whole
+            // video into memory first, behind a "Saving…" that never moved.
+            let (downloaded, _) = try await api.download(url, onProgress: onProgress)
+            do {
+                try FileManager.default.moveItem(at: downloaded, to: tmp)
+            } catch {
+                try? FileManager.default.removeItem(at: downloaded)
+                throw error
+            }
             if PHPhotoLibrary.authorizationStatus(for: .addOnly) == .notDetermined {
                 _ = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             }
@@ -7390,11 +8109,16 @@ final class AppStore: ObservableObject {
             let features = jsonDict(data)?["features"] as? [String: Any]
             let petsOn = features?["zekk_pet"] as? Bool == true
             if zekkPetEnabled != petsOn { zekkPetEnabled = petsOn }
-            let petColorsOn = petsOn && features?["zekk_pet_color"] as? Bool == true
-            if zekkPetColorEnabled != petColorsOn { zekkPetColorEnabled = petColorsOn }
             if petsOn, let c = selectedChannel, c.type == "dm" {
                 Task { await loadDmPet(c.id) }
             }
+            // Pending pokes: this server keeps them (opening a DM marks its
+            // poke seen rather than clearing it, × dismisses it everywhere,
+            // and a DM the list carries none for has none), so the DM list a
+            // reconnect reloads below is the whole truth. Without the flag,
+            // entries come from live pokes and clear on open, as before.
+            let pokeStateOn = features?["poke_state"] as? Bool == true
+            if pokeStateEnabled != pokeStateOn { pokeStateEnabled = pokeStateOn }
             if didInitialReady {
                 // A READY after the first one means we reconnected following a
                 // drop. Re-sync state, since dispatch events were missed while
@@ -7471,6 +8195,15 @@ final class AppStore: ObservableObject {
                 }
                 return
             }
+            // An attachment send the user cancelled whose last bytes beat the
+            // ×: the server posted it anyway (it doesn't de-duplicate by
+            // nonce). Cancelled means not sent — delete it rather than show it.
+            if let nonce = message.nonce, cancelledUploadNonces.contains(nonce),
+               (message.authorId ?? message.author?.id) == currentUserId {
+                cancelledUploadNonces.remove(nonce)
+                discardCancelledSend(channelId: message.channelId, messageId: message.id)
+                return
+            }
             // A Zekk Pet notice is quiet (no buzz, no push) and, as on the
             // server (which never moves the DM's last_message_id for one) and
             // the web, it isn't activity: it doesn't lift the DM to the top
@@ -7502,6 +8235,20 @@ final class AppStore: ObservableObject {
                     if prev == nil || snowflakeGreater(message.id, than: prev!) {
                         readStates[message.channelId] = ReadState(
                             channelId: message.channelId, lastMessageId: message.id, mentionCount: 0)
+                    }
+                    // Our own message in a DM with a poke waiting for us
+                    // answers it: the server resolves it on any live send and
+                    // says so in POKE_STATE, and an older server keeps no
+                    // state, so it goes as the message lands (from any of our
+                    // devices). Not for a notice (a pet or timer notice is no
+                    // reply) and, where the server keeps the state, not for a
+                    // message without a nonce: a scheduled message firing
+                    // carries none and isn't an answer (its author wasn't
+                    // there), so the server's word decides those.
+                    if let pending = pendingPokes[message.channelId],
+                       !(message.type ?? "default").hasPrefix("system"),
+                       message.nonce != nil || !serverKeeps(pending) {
+                        setPendingPoke(message.channelId, nil)
                     }
                 }
             }
@@ -7608,23 +8355,80 @@ final class AppStore: ObservableObject {
                 Task { await loadDmPet(cid) }
             }
         case "POKE":
-            // Ephemeral nudge — no message, no history. Payload snake_case:
-            // { channel_id, poke_type, emoji, initiator_id, initiator_name }.
-            // Skip our own poke (echoed to the DM channel audience). Relay to
-            // the watch (big-emoji flash + haptic if the watch app is up) and
-            // show a transient banner on the phone.
-            if let d = jsonDict(data),
-               let initiator = d["initiator_id"] as? String, initiator != currentUserId {
-                let emoji = (d["emoji"] as? String) ?? "👉"
-                let name = (d["initiator_name"] as? String) ?? "Someone"
+            // A nudge, not a message. Payload snake_case: { channel_id,
+            // poke_type, emoji, initiator_id, initiator_name, id, created_at }
+            // (id and created_at only from servers with features.poke_state).
+            // Sent to both people in the DM. Ours — from this device or
+            // another — answers the poke waiting for us there. Theirs becomes
+            // the DM's pending poke (what outlives the banner for someone who
+            // wasn't looking) and, unless the DM is muted, buzzes, flashes on
+            // the watch (if its app is up) and shows the banner — not while
+            // the DM is on screen, where the bar under its header says it.
+            if let d = jsonDict(data), let initiator = d["initiator_id"] as? String {
                 let channelId = (d["channel_id"] as? String) ?? ""
-                let pokeType = (d["poke_type"] as? String) ?? "poke"
-                WatchSync.shared.sendPoke(emoji: emoji, name: name)
-                // Outlives the banner: this is what the poke leaves behind for
-                // someone who wasn't looking at the screen.
-                if !channelId.isEmpty { pokePills[channelId] = emoji }
-                showPokeBanner(channelId: channelId, emoji: emoji, name: name, pokeType: pokeType)
-                Haptics.poke()
+                if initiator == currentUserId {
+                    if !channelId.isEmpty { setPendingPoke(channelId, nil) }
+                } else {
+                    let emoji = (d["emoji"] as? String) ?? "👉"
+                    let name = (d["initiator_name"] as? String) ?? "Someone"
+                    let pokeType = (d["poke_type"] as? String) ?? "poke"
+                    if !channelId.isEmpty {
+                        let now = Date()
+                        let poke = PendingPokes.incoming(
+                            id: d["id"] as? String, pokeType: pokeType, emoji: emoji,
+                            initiatorId: initiator, createdAt: d["created_at"] as? String, now: now)
+                        setPendingPoke(channelId, PendingPokes.receiving(pendingPokes[channelId], poke, now: now))
+                        // Both follow-ups wait a second: the server sends POKE
+                        // just BEFORE it stores the poke, and a read in between
+                        // wouldn't see it yet.
+                        //
+                        // A DM this list doesn't have yet (they just opened it):
+                        // fetch it, so its row and the pokes strip can show it
+                        // (a list read too soon would say nothing is pending
+                        // there and take this entry away). Landing in the DM on
+                        // screen while the app is in use, it's seen as it lands
+                        // — the bar under the header shows it — where the server
+                        // keeps it (marked too soon, the server's copy would
+                        // stay unseen); an older server's stays until the DM is
+                        // next opened, as before.
+                        let unlisted = !dms.contains(where: { $0.id == channelId })
+                        let onScreen = isShowingMessages(ofChannelId: channelId)
+                        if unlisted || onScreen {
+                            Task {
+                                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                                if unlisted { await loadDMs() }
+                                if isShowingMessages(ofChannelId: channelId), readsCountAsSeen,
+                                   let held = pendingPokes[channelId], serverKeeps(held) {
+                                    notePokeDMOpened(channelId)
+                                }
+                            }
+                        }
+                    }
+                    if channelId.isEmpty || !isPokeMuted(channelId) {
+                        WatchSync.shared.sendPoke(emoji: emoji, name: name)
+                        if !isShowingMessages(ofChannelId: channelId) {
+                            showPokeBanner(channelId: channelId, emoji: emoji, name: name, pokeType: pokeType)
+                        }
+                        Haptics.poke()
+                    }
+                }
+            }
+        case "POKE_STATE":
+            // Our pending poke on one DM changed somewhere else: looked at on
+            // another device (seen), answered or dismissed anywhere, or a
+            // block either way (pending: null). Only to our own connections,
+            // only from servers with features.poke_state; snake_case like
+            // POKE: { channel_id, pending: { id, poke_type, emoji,
+            // initiator_id, created_at, count, seen } | null }.
+            if let d = jsonDict(data), let channelId = d["channel_id"] as? String, !channelId.isEmpty {
+                if let raw = d["pending"] as? [String: Any] {
+                    // One this build can't read changes nothing.
+                    if let state = PendingPoke(wire: raw) {
+                        setPendingPoke(channelId, PendingPokes.applyingState(pendingPokes[channelId], state))
+                    }
+                } else {
+                    setPendingPoke(channelId, nil)
+                }
             }
         case "ACHIEVEMENT_UNLOCK":
             // A new achievement just unlocked (only sent to our own connections).

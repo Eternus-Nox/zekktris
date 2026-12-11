@@ -7,52 +7,78 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		01C3F8CC7F4E8AA92DD8B247 /* TransferProgressTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2AE7CA39CF31447B9F882D /* TransferProgressTests.swift */; };
+		01D2E8FA51FB265ABA2EBA31 /* MultipartBodyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F53C9AFEF72E472F0004621A /* MultipartBodyTests.swift */; };
 		04F310F95E72468127D62847 /* ZekktrisWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 348070364D0F2CD557EC0A83 /* ZekktrisWatchApp.swift */; };
+		0647DF97B0BED4116859F452 /* SiriBreadcrumbs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FF9B8BD043275E10B7DF41A /* SiriBreadcrumbs.swift */; };
 		08E3953FF3F26CE678E0E278 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 682FD7D3EE885FC488962C33 /* NotificationService.swift */; };
+		0A6C2EFD5A27329C0C9327A7 /* ThemePalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E256817C8B4EA6428EC4958 /* ThemePalette.swift */; };
 		0DE415A258AB346699002B14 /* LICENSE-SpaceGrotesk-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 0F28B4D6989428AF6FAB483B /* LICENSE-SpaceGrotesk-OFL.txt */; };
 		0E9037B20AAE876D7DDCE9B8 /* WatchSendMessageIntentHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA7AFD539FE25C1424933986 /* WatchSendMessageIntentHandler.swift */; };
 		0EFBBAFB7A69E99A08A0F085 /* Voice.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F187A696EC8CAC9D837A4F /* Voice.swift */; };
+		0F1D91CD65D7219F6A0E4ED7 /* ThemePalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E256817C8B4EA6428EC4958 /* ThemePalette.swift */; };
 		0FC78BDB61C2EAD86E677849 /* E2EE.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */; };
 		10EA7076B4CB653C04A45FE9 /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42797CA878D26DB332BEF804 /* Config.swift */; };
+		11082E65F63DB36BC06B960A /* ZekkPet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496AC671175A609DE66E98BF /* ZekkPet.swift */; };
+		18831582630E2A38B4840CF1 /* SiriBreadcrumbs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FF9B8BD043275E10B7DF41A /* SiriBreadcrumbs.swift */; };
+		19E30C55FC95D9E91BC0A6F3 /* ShareComposeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84E448A30D52490694B5B5B0 /* ShareComposeView.swift */; };
 		1ECD00762CE6B71CBD905B52 /* Push.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3049E4EB8347C9C4E63FA39 /* Push.swift */; };
+		2148D422166CF5058FAB6AAB /* MultipartBody.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12922ED04EB1988FC69F41E3 /* MultipartBody.swift */; };
 		227DD5A0D5676051EA56657B /* JetBrainsMono-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 86ECD5DCF6CB056EA07F1A9B /* JetBrainsMono-Medium.ttf */; };
+		22BEE30549056B57E7A8B38E /* DevicePresence.swift in Sources */ = {isa = PBXBuildFile; fileRef = F98C9B3D62DC610FFED41E79 /* DevicePresence.swift */; };
+		25808EBAC1C86B9110BC5A26 /* AppGroupConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 434FBD6DE9C340459E70525C /* AppGroupConfig.swift */; };
+		261F34A18687651755864923 /* CallRingbackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4794C4E6DB9F8F93F409CCC5 /* CallRingbackTests.swift */; };
 		27638A6C8F63388B3B895964 /* ShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 37A083098F843E8AF223886B /* ShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		2C2672024252799B5D014E44 /* AppGroupConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 434FBD6DE9C340459E70525C /* AppGroupConfig.swift */; };
 		2D16875745A1CBD992981562 /* WidgetViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0EE40EF9EADCC209250FFCE /* WidgetViews.swift */; };
 		2F6F138EE71E68A44DC859A1 /* AppGroupConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 434FBD6DE9C340459E70525C /* AppGroupConfig.swift */; };
 		3259E7D959A061BFF99A02AF /* ZekktrisWatchWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 99031E00C093F83039CEEAED /* ZekktrisWatchWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		32704E7C7F0F97ED39671026 /* DevicePresence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CB5979E500109008CE7AA29 /* DevicePresence.swift */; };
 		32D53DCF81B0EFED3DE4E271 /* WatchWidgetBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB1DABCBB91052FA798E7BFE /* WatchWidgetBridge.swift */; };
 		3441AE559F956CE8C64D8687 /* WatchWidgetIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 609F7D5BBAA10FCDC2739F91 /* WatchWidgetIntents.swift */; };
 		3445E237D9A0C54F32D81D30 /* WatchWidgetBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB1DABCBB91052FA798E7BFE /* WatchWidgetBridge.swift */; };
 		3512C4E47D6EE2F62135C154 /* LICENSE-JetBrainsMono-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 7FEDAB3BA09017209BA445AF /* LICENSE-JetBrainsMono-OFL.txt */; };
+		36E3A40C6F4D5A79166EEFCF /* SiriStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89F50B5B9718A6575FA2A1D2 /* SiriStatusView.swift */; };
 		384A537D59460C34162951DE /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2232CBA6A56F9DFE142335BF /* Theme.swift */; };
+		388BEDA29FEBAF9F3FE36043 /* TransferViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBDBDEFA7512B172E313681F /* TransferViews.swift */; };
+		3901B053EC9B26F0223DA7C7 /* WatchTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E79E90FB1B66248E08F7C02 /* WatchTheme.swift */; };
+		396EDF79B1D5CF513564043D /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42797CA878D26DB332BEF804 /* Config.swift */; };
 		3D375D89C2D2EA9038BD8BFC /* WatchSendMessageAppIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A4B7A3CAC7D2604AFAA0EE /* WatchSendMessageAppIntent.swift */; };
+		3DFECA550F41257F1077CD10 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
 		3EEA0E4C4651B14A20C4AD48 /* IntentHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 948F2C5334D21E3761CC6BC4 /* IntentHandler.swift */; };
 		3F707AE86EF22A50780080F5 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
-		3F9C74F98CB98BF24E16921D /* ZekktrisWatchAppIntents.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = 4CDB833D21765549FFC75B16 /* ZekktrisWatchAppIntents.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		4004C4BD933108C115018DFD /* SiriBreadcrumbs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FF9B8BD043275E10B7DF41A /* SiriBreadcrumbs.swift */; };
 		40F515E3FE190F65007139CA /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
+		4178DB874B50DCA2A950B4E3 /* TransferProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEFD03601F4BEA07A05F1A45 /* TransferProgress.swift */; };
 		43B77E13B6DB8308F37E1EFF /* ContactsLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = D47A145B58B78674470C0838 /* ContactsLink.swift */; };
 		44BB1EC928BC05DEF0633060 /* E2EE.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */; };
+		451C42D2C4B43F467884BA75 /* ShareComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A938AD5454F4461223F5F500 /* ShareComposer.swift */; };
 		45CBA0EA8048F14DBAF07740 /* AppGroupConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 434FBD6DE9C340459E70525C /* AppGroupConfig.swift */; };
 		46BE11148DE40BA2B0C8E075 /* WidgetShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FC2ECC7C7A8019B6C7482EF /* WidgetShared.swift */; };
 		4A157541F71EEB8CB62501A6 /* ZekktrisWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = 8CD61D15591F11BF7866AFF1 /* ZekktrisWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		4BF0691D77D2DE7954FC2B3E /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42797CA878D26DB332BEF804 /* Config.swift */; };
 		4D498E1525844A5D4C185BC1 /* CallManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28D62C793B7AAB9778AA116F /* CallManager.swift */; };
 		4E98C4C4898973F36A45B4FC /* NotificationMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = F044CCA495FD5434BA02A43A /* NotificationMedia.swift */; };
+		5080DBB148AB5784D445CA48 /* NotificationViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3392166FB74D10EC96FF5BA /* NotificationViews.swift */; };
+		50E5E5071E2E51B21223DA0B /* ShareOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD705965C3FC56C76A287E6B /* ShareOutbox.swift */; };
 		52C7268DCE951A927EA1438C /* SiriMatching.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95659B3908C06735E72CF67 /* SiriMatching.swift */; };
 		530883EAFD5497B28B9B9AA0 /* WatchPokeAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 233EF9A75E0571B25B186F9F /* WatchPokeAPI.swift */; };
+		5423550EEA8084149B788780 /* VoiceClipFormatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0DCD1199B58885C4529D29 /* VoiceClipFormatTests.swift */; };
 		55F6CBB55B4D73852E4C6094 /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = D29D733AAD46444723023905 /* Session.swift */; };
+		57D862BA15363000A4CF65DF /* MediaPrep.swift in Sources */ = {isa = PBXBuildFile; fileRef = 558E081AFED7FBA2C9A1ED8C /* MediaPrep.swift */; };
+		580AFB92F4401DA23DFD69B6 /* DevicePresence.swift in Sources */ = {isa = PBXBuildFile; fileRef = F98C9B3D62DC610FFED41E79 /* DevicePresence.swift */; };
 		583583622BA465A94561DE6B /* LiveKit in Frameworks */ = {isa = PBXBuildFile; productRef = 83FB276D06CBDD1F5974ABD0 /* LiveKit */; };
 		5AC3D41FB4CE1E5564AE373A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C6F2371BB09C7603E340AE1B /* Assets.xcassets */; };
 		5AEEE3EF7DCDDE65046CBB01 /* AppIntentVocabulary.plist in Resources */ = {isa = PBXBuildFile; fileRef = FAD3BA3800A7BBB4DD4F29F5 /* AppIntentVocabulary.plist */; };
 		5F41FABD554532C5B318DDCB /* MessageViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F5AACAE9FF771E91106E82E /* MessageViews.swift */; };
-		5FF31DD19CA88FE3DE078298 /* ZekkPet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C95927D758162F0BD86674C /* ZekkPet.swift */; };
 		61FF74D009D65D2054199944 /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42797CA878D26DB332BEF804 /* Config.swift */; };
+		636F00109761F4C0BE2327D2 /* PendingPokes.swift in Sources */ = {isa = PBXBuildFile; fileRef = C379BEBBDB0E73908E3C491D /* PendingPokes.swift */; };
+		6547CF042424ACC69275C28B /* ShareRulesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 677156C08E97184D6004987A /* ShareRulesTests.swift */; };
+		65E1B834E07A37B2757D9D7E /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42797CA878D26DB332BEF804 /* Config.swift */; };
 		66811E7792C3A4A9EBA86603 /* SpaceGrotesk-Bold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = F6D2DCE87AACD4BDB1B2308C /* SpaceGrotesk-Bold.ttf */; };
+		69549CE64B1ED2A9923CC832 /* PendingPokes.swift in Sources */ = {isa = PBXBuildFile; fileRef = C379BEBBDB0E73908E3C491D /* PendingPokes.swift */; };
 		6C711B99A11473E325C45E6E /* WatchSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 002FCEE55B6853EFA7C8C882 /* WatchSync.swift */; };
 		6DB4127EA620B78D8D2A1FB6 /* ZekktrisWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD09BDD3AE92E7DDA94230FD /* ZekktrisWidgetBundle.swift */; };
 		6F3430211F07DF723F0F9C49 /* ZekktrisWatchIntents.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = CD46A1C913D57FEF5EF82DBC /* ZekktrisWatchIntents.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		6FA36F4FFC3A4DF4F3A8244A /* PokeViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6C7A582B13E93A06633877C /* PokeViews.swift */; };
 		72BB8B765B1F4DCF3CB0BDF5 /* SpaceGrotesk-SemiBold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = ABAE826182443C3B6DBED3E3 /* SpaceGrotesk-SemiBold.ttf */; };
 		787CBE24BA15F79C5F8F3D60 /* SpaceGrotesk-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 288DB70E168617B9512AA1B4 /* SpaceGrotesk-Medium.ttf */; };
 		7B46A372B1B4F4978FC7F546 /* VoiceSounds.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC1F393C4A0BBFFFEDDCA4AA /* VoiceSounds.swift */; };
@@ -63,23 +89,31 @@
 		7FFE9C1022362E63D1008651 /* AdminAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDB00B7B04C2A44DA18AA67B /* AdminAccountView.swift */; };
 		8441C5402E701E7FD9C315A9 /* JetBrainsMono-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 06D6D8F74FFD0D41F2A07C57 /* JetBrainsMono-Regular.ttf */; };
 		858ABCCC32EE73463A04909D /* NotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 9F04BA5F3CFE3113F86B1600 /* NotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		878730A5D8D77A0D80DF6C56 /* VoiceClipFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = E034546E2FFF84E12AC301B0 /* VoiceClipFormat.swift */; };
+		8A17A6832AC891C9194E0117 /* ShareOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD705965C3FC56C76A287E6B /* ShareOutbox.swift */; };
 		8CA4C9BE5E60A7819733AEAC /* WatchWidgetBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB1DABCBB91052FA798E7BFE /* WatchWidgetBridge.swift */; };
+		8D8F75187EF1AB9D4879DBF7 /* MediaPrep.swift in Sources */ = {isa = PBXBuildFile; fileRef = 558E081AFED7FBA2C9A1ED8C /* MediaPrep.swift */; };
 		8E99A2F05E4F879FA6B3CF0C /* MainView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B29C5101ACD0AD964CE564A4 /* MainView.swift */; };
 		8FB40EE668DAB651B1A36DC6 /* AuthViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17409CC125FA64E8BD4AB3AA /* AuthViews.swift */; };
 		906E635F36708A5EBEBB8442 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAE4782BEFCECFF65F8EAD34 /* Components.swift */; };
 		927EF8923215A96F66A136F6 /* Gateway.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2136069A842EF82A1167EBC /* Gateway.swift */; };
+		92C4AD1FCD2142309F6AACE4 /* NotificationCategory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42E4ABD29265E203DD4046A0 /* NotificationCategory.swift */; };
 		92E6E84B74CF01CF64C5210C /* AppGroupConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 434FBD6DE9C340459E70525C /* AppGroupConfig.swift */; };
 		9330D51D07F8A62847C1E2AC /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
 		945EBB0F93E4183EF692AF1E /* AppGroupConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 434FBD6DE9C340459E70525C /* AppGroupConfig.swift */; };
 		9537BD424046C27022CC2387 /* WidgetShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FC2ECC7C7A8019B6C7482EF /* WidgetShared.swift */; };
+		95731EBD6A6F30C97A60BC74 /* CallRingback.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE9152F06F4F500EC2A60FAA /* CallRingback.swift */; };
 		9C1E60E7802356A65D7C1CDD /* WidgetImageLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = E56F3B9B18649AA5DCAF83CB /* WidgetImageLoader.swift */; };
 		9E1A75A8BAB2748E9A35535E /* SpaceGrotesk-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = DF250E920030B813A94072A4 /* SpaceGrotesk-Regular.ttf */; };
+		9E5341512B7DEBA867A92EE5 /* E2EE.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */; };
 		9ECF08B0968CA9FBA09E6362 /* ZekktrisIntents.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 6661A5CF9DA76B2731A6AAB5 /* ZekktrisIntents.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A514C1446C16D0AF24BB8D9B /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B649CA162B4B72D1D2BBD4CC /* ContentView.swift */; };
+		A5913BC6E9AD60BCF16591B2 /* DevicePresenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA00AD2EE6EC781961750E20 /* DevicePresenceTests.swift */; };
 		A8063E459DE41FBCAAC5EC8D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B00D99F1C7CCFC6FE3B52D73 /* Assets.xcassets */; };
 		A90F73EFD16C394262103F98 /* PokeVariant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D00B64A7AC23ACDD826C35B /* PokeVariant.swift */; };
 		ABCEA9F732358EDF3CB28667 /* SendMessageIntentHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF547DB82BDDE0604BB84EB0 /* SendMessageIntentHandler.swift */; };
 		AC5DD2CA02E1E5818E809D8B /* WatchWidgetBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB1DABCBB91052FA798E7BFE /* WatchWidgetBridge.swift */; };
+		ACEF57445AD6DB547AC80F45 /* MultipartBody.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12922ED04EB1988FC69F41E3 /* MultipartBody.swift */; };
 		ADE28B0A40BB7A253482C5D0 /* AppGroupConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 434FBD6DE9C340459E70525C /* AppGroupConfig.swift */; };
 		AF2C74E0B31E81C6B6F9546F /* SharedKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F69951F17F4C7BBEDE00D3C /* SharedKeychain.swift */; };
 		B2139FAC05F3E1635D368E64 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
@@ -89,38 +123,52 @@
 		B732344CDFFAFFFE8A324419 /* WatchSyncStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8884A77FFC709AF748B2E291 /* WatchSyncStore.swift */; };
 		BBD9EE37F74230292A31026A /* WatchWidgetViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 715C83CE44FC0812FC56D391 /* WatchWidgetViews.swift */; };
 		BC4FC81F63EC0455F9867E7C /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCD6E4D657E7A9B38D5F14DB /* ShareViewController.swift */; };
+		BCA8567028DFFBDD82662954 /* WatchThemeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87DEACB39FE67C272CE2B91B /* WatchThemeTests.swift */; };
 		BCB44DF8959CFB3129DB636A /* SiriMatching.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95659B3908C06735E72CF67 /* SiriMatching.swift */; };
 		BD2551CE3ADEB90798C56DFF /* WatchPokeAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 233EF9A75E0571B25B186F9F /* WatchPokeAPI.swift */; };
+		BDCB211069606AD2B61B44D1 /* ZekktrisWatchAppIntents.appex in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 4CDB833D21765549FFC75B16 /* ZekktrisWatchAppIntents.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		C0474CE9029E8D6E4B0B3837 /* ThemePalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E256817C8B4EA6428EC4958 /* ThemePalette.swift */; };
 		C0985C16FCB2E569EB51D256 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
 		C11C9FD38A8F9B33DF12D3B2 /* AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4B0548FCFD7075D00943D03 /* AppStore.swift */; };
+		C1EA29746364EF5C60C0900E /* WatchSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 002FCEE55B6853EFA7C8C882 /* WatchSync.swift */; };
 		C234B5240DBA7B0A01661E94 /* E2EE.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */; };
 		C3976E6FD63A600530C3F66D /* SiriMatching.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95659B3908C06735E72CF67 /* SiriMatching.swift */; };
 		C5D817A008230AC223C44C4A /* BotViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C38FD52C3DBB5206CBB9098 /* BotViews.swift */; };
 		C66B0BD7A401E333F0979B08 /* ZekktrisWatchAppIntentsExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7911F9BC258B5D6B59F8EDDD /* ZekktrisWatchAppIntentsExtension.swift */; };
 		C6A4BE6E0A33510E3630CCE0 /* SiriMatching.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95659B3908C06735E72CF67 /* SiriMatching.swift */; };
 		CC942197498968307D596A2A /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
+		CDC33E27975018B6E2FA38D1 /* PendingPokesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0CB057A2150BFFCEAFA1146 /* PendingPokesTests.swift */; };
+		CFDE28B642E1C96B9CB38079 /* NotificationMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = F044CCA495FD5434BA02A43A /* NotificationMedia.swift */; };
 		D0F37BFCBEE259ACED492D79 /* ZekktrisApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B171229A0C558CF65D219D70 /* ZekktrisApp.swift */; };
-		D16F8E1428D264004E7C88E7 /* DevicePresence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CB5979E500109008CE7AA29 /* DevicePresence.swift */; };
 		D332A340A90AB44568410F28 /* ThreadViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9FA9F6B39015D93E0C768A2 /* ThreadViews.swift */; };
 		D3334478A455BF1E2ADB4E82 /* ZekktrisWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = CE1387DD790845EB4E42BE03 /* ZekktrisWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		D5E81CD7254C619BE4F569AA /* NotificationCategory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42E4ABD29265E203DD4046A0 /* NotificationCategory.swift */; };
 		D63503865DDA963277F6CD34 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
-		DE8699F057E3EEE58013A978 /* DevicePresenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0017ED9C6E17509525A5C37 /* DevicePresenceTests.swift */; };
+		DC376BE95CED92D4BC369B14 /* TransferProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEFD03601F4BEA07A05F1A45 /* TransferProgress.swift */; };
+		DE182B0311ADE5D93FB9EA46 /* MultipartBody.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12922ED04EB1988FC69F41E3 /* MultipartBody.swift */; };
+		DF42EFF9BEBE8F4155BF235E /* CallRingback.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE9152F06F4F500EC2A60FAA /* CallRingback.swift */; };
 		DFCE95102F87E5BA0DFF397C /* AppGroupConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 434FBD6DE9C340459E70525C /* AppGroupConfig.swift */; };
 		E0A1444989BB2F9A5B791B35 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
 		E3A9D7AF651C5C6724220ED4 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E9D6FF0387EF512329B39D5 /* Models.swift */; };
+		E48CD709207D5F798633BDE7 /* ThemePalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E256817C8B4EA6428EC4958 /* ThemePalette.swift */; };
 		E4AB58F4FB01793924E57D89 /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9F3789F4ADB83F7BDF66983 /* APIClient.swift */; };
 		E5E21274421C59B237724A61 /* E2EECallKeyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB43CE87C9AB5904A9B51CBD /* E2EECallKeyTests.swift */; };
 		E64B9F7A95C88E6C6B25CC72 /* VoiceMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32957B535EA27A17B00EEBCF /* VoiceMessage.swift */; };
 		E6D3344CDE49D7FC3EC16854 /* SiriMatching.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95659B3908C06735E72CF67 /* SiriMatching.swift */; };
 		E83032F43892573E5435BA1B /* SendMessageAppIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8163DC224B917BB85006D44 /* SendMessageAppIntent.swift */; };
 		EB8ECC29D87BB4388F1A8AB0 /* E2EE.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */; };
+		EDD9AC446836CEC4290E21F9 /* WidgetShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FC2ECC7C7A8019B6C7482EF /* WidgetShared.swift */; };
 		EEA12A32B69FC0AAA2C19229 /* AppGroupConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 434FBD6DE9C340459E70525C /* AppGroupConfig.swift */; };
 		F082A7FF9275D75777E1D74D /* WidgetShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FC2ECC7C7A8019B6C7482EF /* WidgetShared.swift */; };
 		F24D38116C5941C2D8004ADE /* PasskeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB8B74BA93612A97CCC5774D /* PasskeyManager.swift */; };
 		F3C4943EE5FC3B46FFE78387 /* QuickReply.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFE18E68345DE840AF9E6901 /* QuickReply.swift */; };
 		F3EBD149CC0B0179BD3F768F /* SiriRecipientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C401E906C22A9E53C7908A8E /* SiriRecipientTests.swift */; };
+		F3FCC6528FFECE93F5F1DA58 /* ShareOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD705965C3FC56C76A287E6B /* ShareOutbox.swift */; };
 		F4402FE8FFBA4C809D2DD0FD /* SendMessageIntentHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF547DB82BDDE0604BB84EB0 /* SendMessageIntentHandler.swift */; };
+		F62817E394CD82887DD5300E /* VoiceClipFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = E034546E2FFF84E12AC301B0 /* VoiceClipFormat.swift */; };
 		F816A18B6CB5F68B337E8717 /* IntentHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F175F018043C54FCDA4B7EC /* IntentHandler.swift */; };
+		F8CCD7A6E6EDAD390F3B6852 /* NotificationMediaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA7B96D1D69E98BDDEFEBF04 /* NotificationMediaTests.swift */; };
+		F982C8F45342C7A021055AFF /* ShareUploads.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C20D84D6F1C959F301F95A8 /* ShareUploads.swift */; };
 		FC5535B3D3B221AE63A95A60 /* ZekktrisWatchWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D19B4E695D14C90A678D638 /* ZekktrisWatchWidgetBundle.swift */; };
 /* End PBXBuildFile section */
 
@@ -195,17 +243,6 @@
 			name = "Embed Watch Content";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		33A0772DED038870C8C4B540 /* Embed ExtensionKit Extensions */ = {
-			isa = PBXCopyFilesBuildPhase;
-			buildActionMask = 2147483647;
-			dstPath = Extensions;
-			dstSubfolderSpec = 1;
-			files = (
-				3F9C74F98CB98BF24E16921D /* ZekktrisWatchAppIntents.appex in Embed ExtensionKit Extensions */,
-			);
-			name = "Embed ExtensionKit Extensions";
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 		62398F0725E36E95168B2E4B /* Embed Foundation Extensions */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
@@ -218,6 +255,17 @@
 				9ECF08B0968CA9FBA09E6362 /* ZekktrisIntents.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9AECC6B55622AB3E5E88C007 /* Embed Dependencies */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Extensions;
+			dstSubfolderSpec = 1;
+			files = (
+				BDCB211069606AD2B61B44D1 /* ZekktrisWatchAppIntents.appex in Embed Dependencies */,
+			);
+			name = "Embed Dependencies";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		E0ECD8EC716045CBFEFF8F23 /* Embed Foundation Extensions */ = {
@@ -238,12 +286,11 @@
 		002FCEE55B6853EFA7C8C882 /* WatchSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSync.swift; sourceTree = "<group>"; };
 		0503A3312574F4248568EACD /* Keychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Keychain.swift; sourceTree = "<group>"; };
 		06D6D8F74FFD0D41F2A07C57 /* JetBrainsMono-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "JetBrainsMono-Regular.ttf"; sourceTree = "<group>"; };
-		0CB5979E500109008CE7AA29 /* DevicePresence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePresence.swift; sourceTree = "<group>"; };
 		0F28B4D6989428AF6FAB483B /* LICENSE-SpaceGrotesk-OFL.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-SpaceGrotesk-OFL.txt"; sourceTree = "<group>"; };
 		0FA8F7066C8638882AAE23AC /* ZekktrisWatch.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZekktrisWatch.entitlements; sourceTree = "<group>"; };
+		12922ED04EB1988FC69F41E3 /* MultipartBody.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultipartBody.swift; sourceTree = "<group>"; };
 		17409CC125FA64E8BD4AB3AA /* AuthViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthViews.swift; sourceTree = "<group>"; };
 		1B91C6A351E7D36AA6D65F4A /* NotificationService.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NotificationService.entitlements; sourceTree = "<group>"; };
-		1C95927D758162F0BD86674C /* ZekkPet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZekkPet.swift; sourceTree = "<group>"; };
 		1E9D6FF0387EF512329B39D5 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		2232CBA6A56F9DFE142335BF /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		233EF9A75E0571B25B186F9F /* WatchPokeAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPokeAPI.swift; sourceTree = "<group>"; };
@@ -258,22 +305,34 @@
 		36FEFAB678FA08C9AE279DA9 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist; name = en; path = en.lproj/AppIntentVocabulary.plist; sourceTree = "<group>"; };
 		37A083098F843E8AF223886B /* ShareExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		42797CA878D26DB332BEF804 /* Config.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Config.swift; sourceTree = "<group>"; };
+		42E4ABD29265E203DD4046A0 /* NotificationCategory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationCategory.swift; sourceTree = "<group>"; };
 		434FBD6DE9C340459E70525C /* AppGroupConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppGroupConfig.swift; sourceTree = "<group>"; };
+		4794C4E6DB9F8F93F409CCC5 /* CallRingbackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallRingbackTests.swift; sourceTree = "<group>"; };
+		496AC671175A609DE66E98BF /* ZekkPet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZekkPet.swift; sourceTree = "<group>"; };
 		4CDB833D21765549FFC75B16 /* ZekktrisWatchAppIntents.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = ZekktrisWatchAppIntents.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		4FC2ECC7C7A8019B6C7482EF /* WidgetShared.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetShared.swift; sourceTree = "<group>"; };
+		4FF9B8BD043275E10B7DF41A /* SiriBreadcrumbs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriBreadcrumbs.swift; sourceTree = "<group>"; };
 		51B39BD5E80E2319B2140181 /* ZekktrisIntents.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZekktrisIntents.entitlements; sourceTree = "<group>"; };
+		558E081AFED7FBA2C9A1ED8C /* MediaPrep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPrep.swift; sourceTree = "<group>"; };
 		609F7D5BBAA10FCDC2739F91 /* WatchWidgetIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchWidgetIntents.swift; sourceTree = "<group>"; };
 		6661A5CF9DA76B2731A6AAB5 /* ZekktrisIntents.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ZekktrisIntents.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		677156C08E97184D6004987A /* ShareRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareRulesTests.swift; sourceTree = "<group>"; };
 		682FD7D3EE885FC488962C33 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		6A7CB777C26F090990345AE1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2EE.swift; sourceTree = "<group>"; };
 		715C83CE44FC0812FC56D391 /* WatchWidgetViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchWidgetViews.swift; sourceTree = "<group>"; };
 		7911F9BC258B5D6B59F8EDDD /* ZekktrisWatchAppIntentsExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZekktrisWatchAppIntentsExtension.swift; sourceTree = "<group>"; };
 		7D19B4E695D14C90A678D638 /* ZekktrisWatchWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZekktrisWatchWidgetBundle.swift; sourceTree = "<group>"; };
+		7E0DCD1199B58885C4529D29 /* VoiceClipFormatTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceClipFormatTests.swift; sourceTree = "<group>"; };
+		7E79E90FB1B66248E08F7C02 /* WatchTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTheme.swift; sourceTree = "<group>"; };
 		7F69951F17F4C7BBEDE00D3C /* SharedKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedKeychain.swift; sourceTree = "<group>"; };
 		7FEDAB3BA09017209BA445AF /* LICENSE-JetBrainsMono-OFL.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-JetBrainsMono-OFL.txt"; sourceTree = "<group>"; };
+		84E448A30D52490694B5B5B0 /* ShareComposeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareComposeView.swift; sourceTree = "<group>"; };
 		86ECD5DCF6CB056EA07F1A9B /* JetBrainsMono-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "JetBrainsMono-Medium.ttf"; sourceTree = "<group>"; };
+		87DEACB39FE67C272CE2B91B /* WatchThemeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchThemeTests.swift; sourceTree = "<group>"; };
 		8884A77FFC709AF748B2E291 /* WatchSyncStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSyncStore.swift; sourceTree = "<group>"; };
+		89F50B5B9718A6575FA2A1D2 /* SiriStatusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriStatusView.swift; sourceTree = "<group>"; };
+		8C20D84D6F1C959F301F95A8 /* ShareUploads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareUploads.swift; sourceTree = "<group>"; };
 		8C2D0AA2123EF716F7A20584 /* ZekktrisWatchWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZekktrisWatchWidgets.entitlements; sourceTree = "<group>"; };
 		8CD61D15591F11BF7866AFF1 /* ZekktrisWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ZekktrisWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8D00B64A7AC23ACDD826C35B /* PokeVariant.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PokeVariant.swift; sourceTree = "<group>"; };
@@ -281,13 +340,16 @@
 		948F2C5334D21E3761CC6BC4 /* IntentHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntentHandler.swift; sourceTree = "<group>"; };
 		99031E00C093F83039CEEAED /* ZekktrisWatchWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ZekktrisWatchWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		9E03AF7C94CE193F00A5245E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		9E256817C8B4EA6428EC4958 /* ThemePalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemePalette.swift; sourceTree = "<group>"; };
 		9F04BA5F3CFE3113F86B1600 /* NotificationService.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = NotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		9F0F4C460850141D6C535AB2 /* ZekktrisWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZekktrisWidgets.entitlements; sourceTree = "<group>"; };
 		9F175F018043C54FCDA4B7EC /* IntentHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntentHandler.swift; sourceTree = "<group>"; };
 		9FC6CCA0DA58A6D7980AB2C0 /* WidgetIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetIntents.swift; sourceTree = "<group>"; };
+		A0CB057A2150BFFCEAFA1146 /* PendingPokesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingPokesTests.swift; sourceTree = "<group>"; };
 		A663FAE653FFAB4BAAA80B5C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		A7B5BE3EA780224AC21D96B1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		A8163DC224B917BB85006D44 /* SendMessageAppIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendMessageAppIntent.swift; sourceTree = "<group>"; };
+		A938AD5454F4461223F5F500 /* ShareComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareComposer.swift; sourceTree = "<group>"; };
 		ABAE826182443C3B6DBED3E3 /* SpaceGrotesk-SemiBold.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "SpaceGrotesk-SemiBold.ttf"; sourceTree = "<group>"; };
 		AFE18E68345DE840AF9E6901 /* QuickReply.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickReply.swift; sourceTree = "<group>"; };
 		AFED22885A10A418DFBA519C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -299,18 +361,21 @@
 		B4B0548FCFD7075D00943D03 /* AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStore.swift; sourceTree = "<group>"; };
 		B5F187A696EC8CAC9D837A4F /* Voice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Voice.swift; sourceTree = "<group>"; };
 		B649CA162B4B72D1D2BBD4CC /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		B6C7A582B13E93A06633877C /* PokeViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PokeViews.swift; sourceTree = "<group>"; };
 		BC1F393C4A0BBFFFEDDCA4AA /* VoiceSounds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceSounds.swift; sourceTree = "<group>"; };
 		BF547DB82BDDE0604BB84EB0 /* SendMessageIntentHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendMessageIntentHandler.swift; sourceTree = "<group>"; };
 		C374F4D26FF9A00B145E91BE /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		C379BEBBDB0E73908E3C491D /* PendingPokes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingPokes.swift; sourceTree = "<group>"; };
 		C401E906C22A9E53C7908A8E /* SiriRecipientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriRecipientTests.swift; sourceTree = "<group>"; };
 		C5E87B49AAA6A0A8608F489C /* ZekktrisWatchAppIntents.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ZekktrisWatchAppIntents.entitlements; sourceTree = "<group>"; };
 		C6F2371BB09C7603E340AE1B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		CA00AD2EE6EC781961750E20 /* DevicePresenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePresenceTests.swift; sourceTree = "<group>"; };
 		CBE3E96F8CE23FAF737BDDF0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		CC2AE7CA39CF31447B9F882D /* TransferProgressTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferProgressTests.swift; sourceTree = "<group>"; };
 		CCD6E4D657E7A9B38D5F14DB /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		CD46A1C913D57FEF5EF82DBC /* ZekktrisWatchIntents.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ZekktrisWatchIntents.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		CD7CC7291325678F55762B95 /* JetBrainsMono-SemiBold.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "JetBrainsMono-SemiBold.ttf"; sourceTree = "<group>"; };
 		CE1387DD790845EB4E42BE03 /* ZekktrisWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ZekktrisWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-		D0017ED9C6E17509525A5C37 /* DevicePresenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePresenceTests.swift; sourceTree = "<group>"; };
 		D29D733AAD46444723023905 /* Session.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
 		D47A145B58B78674470C0838 /* ContactsLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContactsLink.swift; sourceTree = "<group>"; };
 		D4A4B7A3CAC7D2604AFAA0EE /* WatchSendMessageAppIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSendMessageAppIntent.swift; sourceTree = "<group>"; };
@@ -321,19 +386,28 @@
 		DB1DABCBB91052FA798E7BFE /* WatchWidgetBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchWidgetBridge.swift; sourceTree = "<group>"; };
 		DB43CE87C9AB5904A9B51CBD /* E2EECallKeyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2EECallKeyTests.swift; sourceTree = "<group>"; };
 		DD09BDD3AE92E7DDA94230FD /* ZekktrisWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZekktrisWidgetBundle.swift; sourceTree = "<group>"; };
+		DD705965C3FC56C76A287E6B /* ShareOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareOutbox.swift; sourceTree = "<group>"; };
+		DEFD03601F4BEA07A05F1A45 /* TransferProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferProgress.swift; sourceTree = "<group>"; };
 		DF250E920030B813A94072A4 /* SpaceGrotesk-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "SpaceGrotesk-Regular.ttf"; sourceTree = "<group>"; };
+		E034546E2FFF84E12AC301B0 /* VoiceClipFormat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceClipFormat.swift; sourceTree = "<group>"; };
 		E3049E4EB8347C9C4E63FA39 /* Push.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Push.swift; sourceTree = "<group>"; };
+		E3392166FB74D10EC96FF5BA /* NotificationViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationViews.swift; sourceTree = "<group>"; };
 		E56F3B9B18649AA5DCAF83CB /* WidgetImageLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetImageLoader.swift; sourceTree = "<group>"; };
 		EB81E750BA7CB1A3A391D61C /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist; name = en; path = en.lproj/AppIntentVocabulary.plist; sourceTree = "<group>"; };
 		EB8B74BA93612A97CCC5774D /* PasskeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasskeyManager.swift; sourceTree = "<group>"; };
+		EBDBDEFA7512B172E313681F /* TransferViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferViews.swift; sourceTree = "<group>"; };
 		F044CCA495FD5434BA02A43A /* NotificationMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationMedia.swift; sourceTree = "<group>"; };
+		F53C9AFEF72E472F0004621A /* MultipartBodyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultipartBodyTests.swift; sourceTree = "<group>"; };
 		F6D2DCE87AACD4BDB1B2308C /* SpaceGrotesk-Bold.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "SpaceGrotesk-Bold.ttf"; sourceTree = "<group>"; };
 		F73381ACD912C04D2E50CF06 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		F7CF64E610D3120A721D2BCB /* ShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ShareExtension.entitlements; sourceTree = "<group>"; };
 		F8BBAD9D14CEB87EDC845C3A /* Zekktris.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Zekktris.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F95659B3908C06735E72CF67 /* SiriMatching.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriMatching.swift; sourceTree = "<group>"; };
+		F98C9B3D62DC610FFED41E79 /* DevicePresence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePresence.swift; sourceTree = "<group>"; };
 		FA7AFD539FE25C1424933986 /* WatchSendMessageIntentHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSendMessageIntentHandler.swift; sourceTree = "<group>"; };
+		FA7B96D1D69E98BDDEFEBF04 /* NotificationMediaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationMediaTests.swift; sourceTree = "<group>"; };
 		FDB00B7B04C2A44DA18AA67B /* AdminAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdminAccountView.swift; sourceTree = "<group>"; };
+		FE9152F06F4F500EC2A60FAA /* CallRingback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallRingback.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -365,6 +439,7 @@
 			isa = PBXGroup;
 			children = (
 				A663FAE653FFAB4BAAA80B5C /* Info.plist */,
+				42E4ABD29265E203DD4046A0 /* NotificationCategory.swift */,
 				F044CCA495FD5434BA02A43A /* NotificationMedia.swift */,
 				1B91C6A351E7D36AA6D65F4A /* NotificationService.entitlements */,
 				682FD7D3EE885FC488962C33 /* NotificationService.swift */,
@@ -388,9 +463,17 @@
 		20559DE324DFD23DBD140716 /* ZekktrisTests */ = {
 			isa = PBXGroup;
 			children = (
-				D0017ED9C6E17509525A5C37 /* DevicePresenceTests.swift */,
+				4794C4E6DB9F8F93F409CCC5 /* CallRingbackTests.swift */,
+				CA00AD2EE6EC781961750E20 /* DevicePresenceTests.swift */,
 				DB43CE87C9AB5904A9B51CBD /* E2EECallKeyTests.swift */,
+				F53C9AFEF72E472F0004621A /* MultipartBodyTests.swift */,
+				FA7B96D1D69E98BDDEFEBF04 /* NotificationMediaTests.swift */,
+				A0CB057A2150BFFCEAFA1146 /* PendingPokesTests.swift */,
+				677156C08E97184D6004987A /* ShareRulesTests.swift */,
 				C401E906C22A9E53C7908A8E /* SiriRecipientTests.swift */,
+				CC2AE7CA39CF31447B9F882D /* TransferProgressTests.swift */,
+				7E0DCD1199B58885C4529D29 /* VoiceClipFormatTests.swift */,
+				87DEACB39FE67C272CE2B91B /* WatchThemeTests.swift */,
 			);
 			path = ZekktrisTests;
 			sourceTree = "<group>";
@@ -423,31 +506,42 @@
 				17409CC125FA64E8BD4AB3AA /* AuthViews.swift */,
 				2C38FD52C3DBB5206CBB9098 /* BotViews.swift */,
 				28D62C793B7AAB9778AA116F /* CallManager.swift */,
+				FE9152F06F4F500EC2A60FAA /* CallRingback.swift */,
 				DAE4782BEFCECFF65F8EAD34 /* Components.swift */,
 				42797CA878D26DB332BEF804 /* Config.swift */,
 				D47A145B58B78674470C0838 /* ContactsLink.swift */,
-				0CB5979E500109008CE7AA29 /* DevicePresence.swift */,
+				F98C9B3D62DC610FFED41E79 /* DevicePresence.swift */,
 				6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */,
 				B2136069A842EF82A1167EBC /* Gateway.swift */,
 				928A96BF32CD0722F5B2AD6B /* Info.plist */,
 				0503A3312574F4248568EACD /* Keychain.swift */,
 				B29C5101ACD0AD964CE564A4 /* MainView.swift */,
+				558E081AFED7FBA2C9A1ED8C /* MediaPrep.swift */,
 				2F5AACAE9FF771E91106E82E /* MessageViews.swift */,
 				1E9D6FF0387EF512329B39D5 /* Models.swift */,
+				12922ED04EB1988FC69F41E3 /* MultipartBody.swift */,
 				EB8B74BA93612A97CCC5774D /* PasskeyManager.swift */,
+				C379BEBBDB0E73908E3C491D /* PendingPokes.swift */,
+				B6C7A582B13E93A06633877C /* PokeViews.swift */,
 				E3049E4EB8347C9C4E63FA39 /* Push.swift */,
 				AFE18E68345DE840AF9E6901 /* QuickReply.swift */,
 				A8163DC224B917BB85006D44 /* SendMessageAppIntent.swift */,
 				D29D733AAD46444723023905 /* Session.swift */,
+				DD705965C3FC56C76A287E6B /* ShareOutbox.swift */,
+				8C20D84D6F1C959F301F95A8 /* ShareUploads.swift */,
 				F95659B3908C06735E72CF67 /* SiriMatching.swift */,
 				2232CBA6A56F9DFE142335BF /* Theme.swift */,
+				9E256817C8B4EA6428EC4958 /* ThemePalette.swift */,
 				D9FA9F6B39015D93E0C768A2 /* ThreadViews.swift */,
+				DEFD03601F4BEA07A05F1A45 /* TransferProgress.swift */,
+				EBDBDEFA7512B172E313681F /* TransferViews.swift */,
 				B5F187A696EC8CAC9D837A4F /* Voice.swift */,
+				E034546E2FFF84E12AC301B0 /* VoiceClipFormat.swift */,
 				32957B535EA27A17B00EEBCF /* VoiceMessage.swift */,
 				BC1F393C4A0BBFFFEDDCA4AA /* VoiceSounds.swift */,
 				002FCEE55B6853EFA7C8C882 /* WatchSync.swift */,
 				4FC2ECC7C7A8019B6C7482EF /* WidgetShared.swift */,
-				1C95927D758162F0BD86674C /* ZekkPet.swift */,
+				496AC671175A609DE66E98BF /* ZekkPet.swift */,
 				2FE126AEC7DC839E13F12E94 /* Zekktris.entitlements */,
 				B171229A0C558CF65D219D70 /* ZekktrisApp.swift */,
 				DF766700F3A8966451E20908 /* AppIntentVocabulary.plist */,
@@ -471,6 +565,8 @@
 			isa = PBXGroup;
 			children = (
 				C374F4D26FF9A00B145E91BE /* Info.plist */,
+				A938AD5454F4461223F5F500 /* ShareComposer.swift */,
+				84E448A30D52490694B5B5B0 /* ShareComposeView.swift */,
 				F7CF64E610D3120A721D2BCB /* ShareExtension.entitlements */,
 				CCD6E4D657E7A9B38D5F14DB /* ShareViewController.swift */,
 			);
@@ -527,9 +623,13 @@
 				C6F2371BB09C7603E340AE1B /* Assets.xcassets */,
 				B649CA162B4B72D1D2BBD4CC /* ContentView.swift */,
 				F73381ACD912C04D2E50CF06 /* Info.plist */,
+				E3392166FB74D10EC96FF5BA /* NotificationViews.swift */,
 				8D00B64A7AC23ACDD826C35B /* PokeVariant.swift */,
+				4FF9B8BD043275E10B7DF41A /* SiriBreadcrumbs.swift */,
+				89F50B5B9718A6575FA2A1D2 /* SiriStatusView.swift */,
 				233EF9A75E0571B25B186F9F /* WatchPokeAPI.swift */,
 				8884A77FFC709AF748B2E291 /* WatchSyncStore.swift */,
+				7E79E90FB1B66248E08F7C02 /* WatchTheme.swift */,
 				DB1DABCBB91052FA798E7BFE /* WatchWidgetBridge.swift */,
 				0FA8F7066C8638882AAE23AC /* ZekktrisWatch.entitlements */,
 				348070364D0F2CD557EC0A83 /* ZekktrisWatchApp.swift */,
@@ -610,7 +710,8 @@
 				D5B65C144F1FC2F8FDDC6F3E /* Sources */,
 				CB36054612143B0FF8C4BDB0 /* Resources */,
 				E0ECD8EC716045CBFEFF8F23 /* Embed Foundation Extensions */,
-				33A0772DED038870C8C4B540 /* Embed ExtensionKit Extensions */,
+				9AECC6B55622AB3E5E88C007 /* Embed Dependencies */,
+				F7A24BBD644DB1ACAE58EC36 /* Stamp git commit */,
 			);
 			buildRules = (
 			);
@@ -849,6 +950,29 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		F7A24BBD644DB1ACAE58EC36 /* Stamp git commit */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+			);
+			name = "Stamp git commit";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "PLIST=\"${TARGET_BUILD_DIR}/${INFOPLIST_PATH}\"\nSHA=$(git -C \"${SRCROOT}\" rev-parse --short=10 HEAD 2>/dev/null || echo unknown)\nif [ \"$SHA\" != \"unknown\" ] && [ -n \"$(git -C \"${SRCROOT}\" status --porcelain --untracked-files=no 2>/dev/null)\" ]; then\n  SHA=\"${SHA}+\"\nfi\n/usr/libexec/PlistBuddy -c \"Set :ZKGitSHA ${SHA}\" \"$PLIST\" 2>/dev/null \\\n  || /usr/libexec/PlistBuddy -c \"Add :ZKGitSHA string ${SHA}\" \"$PLIST\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		1221DFE68DDAA2906B271BF0 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -871,6 +995,7 @@
 			files = (
 				945EBB0F93E4183EF692AF1E /* AppGroupConfig.swift in Sources */,
 				44BB1EC928BC05DEF0633060 /* E2EE.swift in Sources */,
+				92C4AD1FCD2142309F6AACE4 /* NotificationCategory.swift in Sources */,
 				4E98C4C4898973F36A45B4FC /* NotificationMedia.swift in Sources */,
 				08E3953FF3F26CE678E0E278 /* NotificationService.swift in Sources */,
 				AF2C74E0B31E81C6B6F9546F /* SharedKeychain.swift in Sources */,
@@ -884,6 +1009,7 @@
 				ADE28B0A40BB7A253482C5D0 /* AppGroupConfig.swift in Sources */,
 				3EEA0E4C4651B14A20C4AD48 /* IntentHandler.swift in Sources */,
 				3F707AE86EF22A50780080F5 /* Keychain.swift in Sources */,
+				18831582630E2A38B4840CF1 /* SiriBreadcrumbs.swift in Sources */,
 				C3976E6FD63A600530C3F66D /* SiriMatching.swift in Sources */,
 				530883EAFD5497B28B9B9AA0 /* WatchPokeAPI.swift in Sources */,
 				0E9037B20AAE876D7DDCE9B8 /* WatchSendMessageIntentHandler.swift in Sources */,
@@ -896,15 +1022,33 @@
 			buildActionMask = 2147483647;
 			files = (
 				2F6F138EE71E68A44DC859A1 /* AppGroupConfig.swift in Sources */,
-				4BF0691D77D2DE7954FC2B3E /* Config.swift in Sources */,
-				D16F8E1428D264004E7C88E7 /* DevicePresence.swift in Sources */,
-				DE8699F057E3EEE58013A978 /* DevicePresenceTests.swift in Sources */,
+				DF42EFF9BEBE8F4155BF235E /* CallRingback.swift in Sources */,
+				261F34A18687651755864923 /* CallRingbackTests.swift in Sources */,
+				65E1B834E07A37B2757D9D7E /* Config.swift in Sources */,
+				580AFB92F4401DA23DFD69B6 /* DevicePresence.swift in Sources */,
+				A5913BC6E9AD60BCF16591B2 /* DevicePresenceTests.swift in Sources */,
 				C234B5240DBA7B0A01661E94 /* E2EE.swift in Sources */,
 				E5E21274421C59B237724A61 /* E2EECallKeyTests.swift in Sources */,
 				C0985C16FCB2E569EB51D256 /* Keychain.swift in Sources */,
+				2148D422166CF5058FAB6AAB /* MultipartBody.swift in Sources */,
+				01D2E8FA51FB265ABA2EBA31 /* MultipartBodyTests.swift in Sources */,
+				D5E81CD7254C619BE4F569AA /* NotificationCategory.swift in Sources */,
+				CFDE28B642E1C96B9CB38079 /* NotificationMedia.swift in Sources */,
+				F8CCD7A6E6EDAD390F3B6852 /* NotificationMediaTests.swift in Sources */,
+				69549CE64B1ED2A9923CC832 /* PendingPokes.swift in Sources */,
+				CDC33E27975018B6E2FA38D1 /* PendingPokesTests.swift in Sources */,
 				ABCEA9F732358EDF3CB28667 /* SendMessageIntentHandler.swift in Sources */,
+				8A17A6832AC891C9194E0117 /* ShareOutbox.swift in Sources */,
+				6547CF042424ACC69275C28B /* ShareRulesTests.swift in Sources */,
 				C6A4BE6E0A33510E3630CCE0 /* SiriMatching.swift in Sources */,
 				F3EBD149CC0B0179BD3F768F /* SiriRecipientTests.swift in Sources */,
+				E48CD709207D5F798633BDE7 /* ThemePalette.swift in Sources */,
+				4178DB874B50DCA2A950B4E3 /* TransferProgress.swift in Sources */,
+				01C3F8CC7F4E8AA92DD8B247 /* TransferProgressTests.swift in Sources */,
+				F62817E394CD82887DD5300E /* VoiceClipFormat.swift in Sources */,
+				5423550EEA8084149B788780 /* VoiceClipFormatTests.swift in Sources */,
+				C1EA29746364EF5C60C0900E /* WatchSync.swift in Sources */,
+				BCA8567028DFFBDD82662954 /* WatchThemeTests.swift in Sources */,
 				9537BD424046C27022CC2387 /* WidgetShared.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -913,7 +1057,18 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				25808EBAC1C86B9110BC5A26 /* AppGroupConfig.swift in Sources */,
+				396EDF79B1D5CF513564043D /* Config.swift in Sources */,
+				9E5341512B7DEBA867A92EE5 /* E2EE.swift in Sources */,
+				3DFECA550F41257F1077CD10 /* Keychain.swift in Sources */,
+				8D8F75187EF1AB9D4879DBF7 /* MediaPrep.swift in Sources */,
+				DE182B0311ADE5D93FB9EA46 /* MultipartBody.swift in Sources */,
+				19E30C55FC95D9E91BC0A6F3 /* ShareComposeView.swift in Sources */,
+				451C42D2C4B43F467884BA75 /* ShareComposer.swift in Sources */,
+				50E5E5071E2E51B21223DA0B /* ShareOutbox.swift in Sources */,
 				BC4FC81F63EC0455F9867E7C /* ShareViewController.swift in Sources */,
+				0F1D91CD65D7219F6A0E4ED7 /* ThemePalette.swift in Sources */,
+				EDD9AC446836CEC4290E21F9 /* WidgetShared.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -928,30 +1083,41 @@
 				8FB40EE668DAB651B1A36DC6 /* AuthViews.swift in Sources */,
 				C5D817A008230AC223C44C4A /* BotViews.swift in Sources */,
 				4D498E1525844A5D4C185BC1 /* CallManager.swift in Sources */,
+				95731EBD6A6F30C97A60BC74 /* CallRingback.swift in Sources */,
 				906E635F36708A5EBEBB8442 /* Components.swift in Sources */,
 				61FF74D009D65D2054199944 /* Config.swift in Sources */,
 				43B77E13B6DB8308F37E1EFF /* ContactsLink.swift in Sources */,
-				32704E7C7F0F97ED39671026 /* DevicePresence.swift in Sources */,
+				22BEE30549056B57E7A8B38E /* DevicePresence.swift in Sources */,
 				EB8ECC29D87BB4388F1A8AB0 /* E2EE.swift in Sources */,
 				927EF8923215A96F66A136F6 /* Gateway.swift in Sources */,
 				40F515E3FE190F65007139CA /* Keychain.swift in Sources */,
 				8E99A2F05E4F879FA6B3CF0C /* MainView.swift in Sources */,
+				57D862BA15363000A4CF65DF /* MediaPrep.swift in Sources */,
 				5F41FABD554532C5B318DDCB /* MessageViews.swift in Sources */,
 				E3A9D7AF651C5C6724220ED4 /* Models.swift in Sources */,
+				ACEF57445AD6DB547AC80F45 /* MultipartBody.swift in Sources */,
 				F24D38116C5941C2D8004ADE /* PasskeyManager.swift in Sources */,
+				636F00109761F4C0BE2327D2 /* PendingPokes.swift in Sources */,
+				6FA36F4FFC3A4DF4F3A8244A /* PokeViews.swift in Sources */,
 				1ECD00762CE6B71CBD905B52 /* Push.swift in Sources */,
 				F3C4943EE5FC3B46FFE78387 /* QuickReply.swift in Sources */,
 				E83032F43892573E5435BA1B /* SendMessageAppIntent.swift in Sources */,
 				55F6CBB55B4D73852E4C6094 /* Session.swift in Sources */,
+				F3FCC6528FFECE93F5F1DA58 /* ShareOutbox.swift in Sources */,
+				F982C8F45342C7A021055AFF /* ShareUploads.swift in Sources */,
 				E6D3344CDE49D7FC3EC16854 /* SiriMatching.swift in Sources */,
 				384A537D59460C34162951DE /* Theme.swift in Sources */,
+				0A6C2EFD5A27329C0C9327A7 /* ThemePalette.swift in Sources */,
 				D332A340A90AB44568410F28 /* ThreadViews.swift in Sources */,
+				DC376BE95CED92D4BC369B14 /* TransferProgress.swift in Sources */,
+				388BEDA29FEBAF9F3FE36043 /* TransferViews.swift in Sources */,
 				0EFBBAFB7A69E99A08A0F085 /* Voice.swift in Sources */,
+				878730A5D8D77A0D80DF6C56 /* VoiceClipFormat.swift in Sources */,
 				E64B9F7A95C88E6C6B25CC72 /* VoiceMessage.swift in Sources */,
 				7B46A372B1B4F4978FC7F546 /* VoiceSounds.swift in Sources */,
 				6C711B99A11473E325C45E6E /* WatchSync.swift in Sources */,
 				F082A7FF9275D75777E1D74D /* WidgetShared.swift in Sources */,
-				5FF31DD19CA88FE3DE078298 /* ZekkPet.swift in Sources */,
+				11082E65F63DB36BC06B960A /* ZekkPet.swift in Sources */,
 				D0F37BFCBEE259ACED492D79 /* ZekktrisApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -963,9 +1129,14 @@
 				2C2672024252799B5D014E44 /* AppGroupConfig.swift in Sources */,
 				A514C1446C16D0AF24BB8D9B /* ContentView.swift in Sources */,
 				D63503865DDA963277F6CD34 /* Keychain.swift in Sources */,
+				5080DBB148AB5784D445CA48 /* NotificationViews.swift in Sources */,
 				A90F73EFD16C394262103F98 /* PokeVariant.swift in Sources */,
+				0647DF97B0BED4116859F452 /* SiriBreadcrumbs.swift in Sources */,
+				36E3A40C6F4D5A79166EEFCF /* SiriStatusView.swift in Sources */,
+				C0474CE9029E8D6E4B0B3837 /* ThemePalette.swift in Sources */,
 				B26BC052C9E385A53EC2292A /* WatchPokeAPI.swift in Sources */,
 				B732344CDFFAFFFE8A324419 /* WatchSyncStore.swift in Sources */,
+				3901B053EC9B26F0223DA7C7 /* WatchTheme.swift in Sources */,
 				3445E237D9A0C54F32D81D30 /* WatchWidgetBridge.swift in Sources */,
 				04F310F95E72468127D62847 /* ZekktrisWatchApp.swift in Sources */,
 			);
@@ -992,6 +1163,7 @@
 			files = (
 				45CBA0EA8048F14DBAF07740 /* AppGroupConfig.swift in Sources */,
 				B2139FAC05F3E1635D368E64 /* Keychain.swift in Sources */,
+				4004C4BD933108C115018DFD /* SiriBreadcrumbs.swift in Sources */,
 				52C7268DCE951A927EA1438C /* SiriMatching.swift in Sources */,
 				BD2551CE3ADEB90798C56DFF /* WatchPokeAPI.swift in Sources */,
 				3D375D89C2D2EA9038BD8BFC /* WatchSendMessageAppIntent.swift in Sources */,
@@ -1082,8 +1254,10 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = ZekktrisWatch/ZekktrisWatch.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_FILE = ZekktrisWatch/Info.plist;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zekktris.native.watchkitapp;
 				SDKROOT = watchos;
@@ -1235,7 +1409,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 4QF34MB8R3;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -1375,8 +1549,10 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = ZekktrisWatch/ZekktrisWatch.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_FILE = ZekktrisWatch/Info.plist;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zekktris.native.watchkitapp;
 				SDKROOT = watchos;
@@ -1528,7 +1704,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = 4QF34MB8R3;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;

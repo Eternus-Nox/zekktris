@@ -38,20 +38,9 @@ enum RefreshOutcome: Sendable {
     }
 }
 
-/// One file part for a multipart message send.
-struct UploadFile {
-    let data: Data
-    let filename: String
-    let contentType: String
-    /// Plaintext pixel dims (images only) — sent as positional metadata so the
-    /// recipient reserves the exact slot for an E2EE image the server can't
-    /// measure (it only sees ciphertext). nil for non-images / unknown.
-    var width: Int? = nil
-    var height: Int? = nil
-    /// Already-encrypted (.zke) thumbnail bytes for an E2EE image — uploaded as
-    /// a sibling `thumbs[i]` part so the recipient loads a tiny preview inline.
-    var thumbData: Data? = nil
-}
+// (UploadFile and the multipart message body live in MultipartBody.swift,
+// the progress types in TransferProgress.swift, where the unit tests and the
+// share extension can reach them.)
 
 /// Thin REST client mirroring `packages/client/src/rest.ts`. Sends
 /// `Authorization: Bearer <token>` when a token is set and the call is
@@ -757,41 +746,53 @@ final class APIClient {
 
     // ── Multipart plumbing (shared by every upload below) ────────────────────
 
-    /// A filename as it may appear inside a multipart `filename="…"` header.
-    /// A raw `"` ends the quoted string early and a CR or LF ends the header
-    /// line; either breaks the framing, and the server's parser then rejects
-    /// the whole body (500 "Failed to parse body as FormData.") — reproduced
-    /// with `My "draft".pdf`. Percent-encoding exactly those three is what
-    /// browsers send (WHATWG multipart/form-data) and what the server's undici
-    /// parser decodes back, so the name is stored as the user saw it. Walked
-    /// by Unicode scalar rather than with `replacingOccurrences`, because a
-    /// CR LF pair is ONE Character in Swift and a per-character search can
-    /// step over it.
+    /// A filename as it may appear inside a multipart `filename="…"` header —
+    /// see MultipartMessageBody.filename for why exactly `"`, CR and LF are
+    /// escaped.
     private static func multipartFilename(_ name: String) -> String {
-        var out = ""
-        for scalar in name.unicodeScalars {
-            switch scalar {
-            case "\"": out += "%22"
-            case "\r": out += "%0D"
-            case "\n": out += "%0A"
-            default: out.unicodeScalars.append(scalar)
-            }
-        }
-        return out
+        MultipartMessageBody.filename(name)
     }
 
     /// Counts the request-body bytes a task has handed to the network, so a
-    /// failed upload can tell "never left the device" from "may have arrived".
-    /// The callbacks come in on the session's delegate queue while the caller
-    /// is suspended in `data(for:delegate:)`, hence the lock.
+    /// failed upload can tell "never left the device" from "may have arrived",
+    /// and hands them on as upload progress. The callbacks come in on the
+    /// session's delegate queue while the caller is suspended in
+    /// `data(for:delegate:)`, hence the lock.
+    ///
+    /// Progress is thinned out here, at the source: URLSession reports every
+    /// few KB, and each report the UI takes is a hop to the main actor and a
+    /// re-render of the uploading bubble. At most every 1% or 100 ms, plus the
+    /// first report and the last (all bytes sent — the bubble's cue to switch
+    /// to "Processing…").
     private final class BodyBytesSentProbe: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         private let lock = NSLock()
         private var sent: Int64 = 0
+        private var reportedBytes: Int64 = -1
+        private var reportedAt: TimeInterval = 0
+        private let onProgress: (@Sendable (Int64, Int64) -> Void)?
         var totalSent: Int64 { lock.withLock { sent } }
+
+        init(onProgress: (@Sendable (Int64, Int64) -> Void)? = nil) {
+            self.onProgress = onProgress
+        }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                         totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-            lock.withLock { sent = max(sent, totalBytesSent) }
+            let now = ProcessInfo.processInfo.systemUptime
+            let report: Int64? = lock.withLock {
+                sent = max(sent, totalBytesSent)
+                guard onProgress != nil, sent > reportedBytes else { return nil }
+                let step = max(1, totalBytesExpectedToSend / 100)
+                let due = reportedBytes < 0
+                    || sent >= totalBytesExpectedToSend
+                    || sent - reportedBytes >= step
+                    || now - reportedAt >= 0.1
+                guard due else { return nil }
+                reportedBytes = sent
+                reportedAt = now
+                return sent
+            }
+            if let report { onProgress?(report, totalBytesExpectedToSend) }
         }
     }
 
@@ -802,10 +803,21 @@ final class APIClient {
     /// the Authorization header is set here so a replay picks up a rotated
     /// token. Non-2xx answers are returned, not thrown: each caller words its
     /// own failure.
-    private func performUpload(_ req: URLRequest, path: String, isRetry: Bool = false) async throws -> (Data, HTTPURLResponse) {
+    ///
+    /// `onProgress` gets (bytes sent, body size, attempt). A replay sends the
+    /// body again from byte 0 under the next attempt number, so whoever draws
+    /// the bar can tell that restart from a reading that merely arrived late.
+    /// Cancelling the calling Task cancels the request (URLError.cancelled,
+    /// which is not a stale connection, so it is never replayed).
+    private func performUpload(
+        _ req: URLRequest, path: String, isRetry: Bool = false, attempt: Int = 0,
+        onProgress: (@Sendable (Int64, Int64, Int) -> Void)? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
         var req = req
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let probe = BodyBytesSentProbe()
+        let probe = BodyBytesSentProbe(onProgress: onProgress.map { report in
+            { @Sendable sent, expected in report(sent, expected, attempt) }
+        })
         let data: Data
         let resp: URLResponse
         do {
@@ -823,7 +835,7 @@ final class APIClient {
             // sends by nonce: replaying then could post the message, with every
             // attachment, twice. Once bytes are out the error goes to the
             // caller instead, and the composer puts the picks back for a retry.
-            return try await performUpload(req, path: path, isRetry: true)
+            return try await performUpload(req, path: path, isRetry: true, attempt: attempt + 1, onProgress: onProgress)
         } catch let err as URLError where err.code == .timedOut {
             // The system wording ("The request timed out.") says nothing about
             // what to do; the two things that help are a better connection and
@@ -835,9 +847,136 @@ final class APIClient {
         // one: refresh via the cookie and replay once, exactly like send().
         if http.statusCode == 401, canRetryAfterRefresh(path, authorized: true, isRetry: isRetry),
            await refreshAccessToken().isSuccess {
-            return try await performUpload(req, path: path, isRetry: true)
+            // The whole body goes up again: the bar restarts from 0.
+            onProgress?(0, Int64(req.httpBody?.count ?? 0), attempt + 1)
+            return try await performUpload(req, path: path, isRetry: true, attempt: attempt + 1, onProgress: onProgress)
         }
         return (data, http)
+    }
+
+    // ── Downloads with progress ─────────────────────────────────────────────
+
+    /// Fetch `url` into a temporary file, reporting (bytes received, bytes
+    /// expected — nil when the server sent no length) as it streams. The
+    /// caller owns the returned file and must delete it.
+    ///
+    /// For the big things a user waits on — an encrypted file or video, a
+    /// video saved to Photos — which used to come through whole-body calls
+    /// behind a spinner that said nothing about how long. A download task
+    /// writes to disk as it goes, so a 100 MB file never sits in memory before
+    /// the caller wants it.
+    ///
+    /// Progress is read by KVO on the task's countOfBytesReceived, not from
+    /// the per-task delegate of the async download(from:delegate:), whose
+    /// didWriteData callbacks aren't something to rely on there. Reports are
+    /// thinned out like an upload's (see BodyBytesSentProbe). Cancelling the
+    /// calling Task cancels the download. A non-2xx answer throws an APIError
+    /// and leaves no file behind.
+    func download(_ url: URL, onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil) async throws -> (URL, HTTPURLResponse) {
+        let box = DownloadBox(onProgress: onProgress)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(URL, HTTPURLResponse), Error>) in
+                let task = URLSession.shared.downloadTask(with: url) { tmp, resp, err in
+                    box.finish()
+                    if let err {
+                        cont.resume(throwing: err)
+                        return
+                    }
+                    guard let tmp, let http = resp as? HTTPURLResponse else {
+                        cont.resume(throwing: APIError(status: 0, message: "No HTTP response"))
+                        return
+                    }
+                    guard (200..<300).contains(http.statusCode) else {
+                        cont.resume(throwing: APIError(status: http.statusCode, message: "Download failed (\(http.statusCode))"))
+                        return
+                    }
+                    // The system deletes `tmp` as soon as this handler
+                    // returns, so it is moved somewhere of ours first.
+                    let dest = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("zk-dl-" + UUID().uuidString)
+                    do {
+                        try FileManager.default.moveItem(at: tmp, to: dest)
+                        cont.resume(returning: (dest, http))
+                    } catch {
+                        cont.resume(throwing: error)
+                    }
+                }
+                box.start(task)
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    /// One download's task, progress observation and throttle, shared by the
+    /// continuation and the cancellation handler — which can run FIRST, for a
+    /// Task cancelled before the download began; start() then cancels the
+    /// task instead of resuming it.
+    private final class DownloadBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: URLSessionDownloadTask?
+        private var observation: NSKeyValueObservation?
+        private var cancelled = false
+        private var reportedBytes: Int64 = -1
+        private var reportedAt: TimeInterval = 0
+        private let onProgress: (@Sendable (Int64, Int64?) -> Void)?
+
+        init(onProgress: (@Sendable (Int64, Int64?) -> Void)?) {
+            self.onProgress = onProgress
+        }
+
+        func start(_ task: URLSessionDownloadTask) {
+            if onProgress != nil {
+                let obs = task.observe(\.countOfBytesReceived, options: [.new]) { [weak self] task, _ in
+                    self?.progressed(task.countOfBytesReceived, task.countOfBytesExpectedToReceive, final: false)
+                }
+                lock.withLock { observation = obs }
+            }
+            let cancelledFirst: Bool = lock.withLock {
+                self.task = task
+                return cancelled
+            }
+            if cancelledFirst { task.cancel() } else { task.resume() }
+        }
+
+        func cancel() {
+            let running: URLSessionDownloadTask? = lock.withLock {
+                cancelled = true
+                return task
+            }
+            running?.cancel()
+        }
+
+        /// The download ended, either way: one last reading, then let go.
+        func finish() {
+            let (obs, task): (NSKeyValueObservation?, URLSessionDownloadTask?) = lock.withLock {
+                defer { observation = nil }
+                return (observation, self.task)
+            }
+            obs?.invalidate()
+            if let task, task.error == nil {
+                progressed(task.countOfBytesReceived, task.countOfBytesExpectedToReceive, final: true)
+            }
+        }
+
+        private func progressed(_ received: Int64, _ expected: Int64, final: Bool) {
+            guard let onProgress else { return }
+            // NSURLSessionTransferSizeUnknown (-1): no Content-Length.
+            let total: Int64? = expected > 0 ? expected : nil
+            let now = ProcessInfo.processInfo.systemUptime
+            let due: Bool = lock.withLock {
+                guard received > reportedBytes else { return false }
+                // Every 1% of a known size; with no length, time alone
+                // (or every 256 KB) paces it.
+                let step = total.map { max(1, $0 / 100) } ?? 256 * 1024
+                guard final || reportedBytes < 0 || received - reportedBytes >= step
+                        || now - reportedAt >= 0.1 else { return false }
+                reportedBytes = received
+                reportedAt = now
+                return true
+            }
+            if due { onProgress(received, total) }
+        }
     }
 
     // ── Generic multipart upload (name/description + single file) ──────────────
@@ -1083,10 +1222,21 @@ final class APIClient {
 
     /// Recent pokes RECEIVED by the current user on a 1:1 DM, newest first
     /// (capped at 6 server-side). Feeds the poke button's history popover.
+    /// Reading it is also the "looked at" signal: the server marks them all
+    /// seen (a pending poke stays pending, now seen) and tells our other
+    /// devices (POKE_STATE).
     func listPokes(channelId: String) async throws -> [PokeHistoryEntry] {
         struct Wrap: Decodable { let pokes: [PokeHistoryEntry] }
         let wrap: Wrap = try await send("GET", "/channels/\(channelId)/pokes")
         return wrap.pokes
+    }
+
+    /// "Seen it, not poking back": resolves the user's pending poke on this
+    /// 1:1 DM on all their devices (POKE_STATE). Idempotent. Servers without
+    /// READY features.poke_state answer 404 (no such route): the caller
+    /// dismisses locally.
+    func dismissPoke(channelId: String) async throws {
+        try await sendVoid("POST", "/channels/\(channelId)/pokes/dismiss")
     }
 
     /// The user's notification overrides (per-guild / per-channel mute levels).
@@ -1301,62 +1451,51 @@ final class APIClient {
     // ── Attachments (multipart send) ────────────────────────────────────────
     /// Send a message with file attachments. Mirrors the web contract:
     /// a `payload_json` text field + `files[N]` file parts.
-    func sendMessageMultipart(channelId: String, content: String, nonce: String, files: [UploadFile], replyToId: String? = nil, voiceMessage: [String: Any]? = nil) async throws -> Message {
+    ///
+    /// `onProgress` reports the body going up, with each file's own fraction
+    /// (MultipartMessageBody records exactly where each file sits). It is
+    /// called off the main actor, already thinned out (see
+    /// BodyBytesSentProbe). nil — every caller before progress existed —
+    /// sends exactly as before.
+    func sendMessageMultipart(
+        channelId: String, content: String, nonce: String, files: [UploadFile],
+        replyToId: String? = nil, voiceMessage: [String: Any]? = nil,
+        onProgress: (@Sendable (UploadProgress) -> Void)? = nil
+    ) async throws -> Message {
         let path = "/channels/\(channelId)/messages"
         guard let url = URL(string: Config.apiBaseURL + path) else {
             throw APIError(status: 0, message: "Bad URL")
         }
         let boundary = "ZkBoundary-\(UUID().uuidString)"
-        var payload: [String: Any] = ["content": content, "nonce": nonce]
-        if let rid = replyToId { payload["replyToId"] = rid } else { payload["replyToId"] = NSNull() }
-        if let vm = voiceMessage { payload["voiceMessage"] = vm }
-        // Per-file dims, POSITIONAL to files[i], so an E2EE image reserves its
-        // exact slot before decrypt. NSNull for files with no dims; the whole
-        // key is omitted when nothing has dims (byte-identical to old sends).
-        let attMeta: [Any] = files.map { f in
-            if f.width == nil, f.height == nil, f.thumbData == nil { return NSNull() }
-            var m: [String: Any] = [:]
-            if let w = f.width { m["width"] = w }
-            if let h = f.height { m["height"] = h }
-            if f.thumbData != nil { m["hasThumbnail"] = true }
-            return m
-        }
-        if attMeta.contains(where: { !($0 is NSNull) }) { payload["attachments"] = attMeta }
-        let payloadJSON = try JSONSerialization.data(withJSONObject: payload)
+        // Per-file dims, POSITIONAL to files[i] (MultipartMessageBody
+        // .payloadJSON, which the share extension's sends use too).
+        let payloadJSON = try MultipartMessageBody.payloadJSON(
+            content: content, nonce: nonce, replyToId: replyToId,
+            voiceMessage: voiceMessage, attachments: files.map(\.meta))
 
-        var body = Data()
-        func append(_ s: String) { body.append(Data(s.utf8)) }
-        append("--\(boundary)\r\n")
-        append("Content-Disposition: form-data; name=\"payload_json\"\r\n")
-        append("Content-Type: application/json\r\n\r\n")
-        body.append(payloadJSON)
-        append("\r\n")
-        for (i, file) in files.enumerated() {
-            append("--\(boundary)\r\n")
-            append("Content-Disposition: form-data; name=\"files[\(i)]\"; filename=\"\(Self.multipartFilename(file.filename))\"\r\n")
-            append("Content-Type: \(file.contentType)\r\n\r\n")
-            body.append(file.data)
-            append("\r\n")
-            // Sibling encrypted-thumbnail part for this image (E2EE only).
-            if let thumb = file.thumbData {
-                append("--\(boundary)\r\n")
-                append("Content-Disposition: form-data; name=\"thumbs[\(i)]\"; filename=\"thumb.zke\"\r\n")
-                append("Content-Type: application/octet-stream\r\n\r\n")
-                body.append(thumb)
-                append("\r\n")
-            }
-        }
-        append("--\(boundary)--\r\n")
+        // payload_json, then files[i] (each E2EE image followed by its
+        // thumbs[i]) — byte-identical to the body this used to build inline.
+        let body = MultipartMessageBody.build(boundary: boundary, payloadJSON: payloadJSON, files: files)
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        req.httpBody = body
+        req.httpBody = body.data
+
+        let ranges = body.fileRanges
+        let report: (@Sendable (Int64, Int64, Int) -> Void)? = onProgress.map { sink in
+            { @Sendable sent, expected, attempt in
+                sink(UploadProgress(
+                    sent: sent, total: expected,
+                    perFile: TransferMath.partFractions(ranges: ranges, sent: sent),
+                    attempt: attempt))
+            }
+        }
 
         // On the upload session (no 60 s whole-request cap), with the
         // stale-socket replay and the 401 refresh-and-replay — see performUpload.
-        let (data, http) = try await performUpload(req, path: path)
+        let (data, http) = try await performUpload(req, path: path, onProgress: report)
         guard (200..<300).contains(http.statusCode) else {
             throw APIError(status: http.statusCode, message: Self.extractError(data) ?? "Upload failed (\(http.statusCode))")
         }
@@ -1806,20 +1945,10 @@ extension APIClient {
     }
     /// Invite the other person to adopt a pet. 409 when the DM isn't eligible
     /// (streak under 3 days or broken) or a pet / invite already exists.
-    /// `color` is the egg the inviter picked (a ZekkPetPalette colour id;
-    /// servers with READY features.zekk_pet_color, others ignore it). Only
-    /// then is there a JSON body: without one the POST has no body and no
-    /// Content-Type, exactly as before, and the server gives the pet its
-    /// DM's colour.
-    func inviteDmPet(channelId: String, color: String?) async throws -> PetDTO? {
-        let path = "/users/@me/channels/\(channelId)/pet/invite"
-        let wrap: PetWrap
-        if let color {
-            let data = try JSONSerialization.data(withJSONObject: ["color": color])
-            wrap = try await send("POST", path, bodyData: data)
-        } else {
-            wrap = try await send("POST", path)
-        }
+    /// No body: pets are drawn in each viewer's own theme, so there's no egg
+    /// colour to pick (servers that store one give the pet its DM's colour).
+    func inviteDmPet(channelId: String) async throws -> PetDTO? {
+        let wrap: PetWrap = try await send("POST", "/users/@me/channels/\(channelId)/pet/invite")
         return wrap.pet
     }
     /// Accept the other person's invite; the egg appears. Invitee only.

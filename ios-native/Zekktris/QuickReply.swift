@@ -54,17 +54,7 @@ enum QuickReply {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
 
-        let api = APIClient.shared
-        if api.token == nil {
-            // Background launch: APIClient wasn't bootstrapped. APIClient
-            // refreshes a stale access token via the /auth/refresh cookie on a
-            // 401, so restore that cookie first and persist whatever the
-            // refresh rotates — exactly as Session.bootstrap() does — or the
-            // next cold launch restores a superseded refresh token.
-            StoredCredentials.prepare(api)
-            api.token = KeychainStore().get(StoredCredentials.accessTokenKey)
-        }
-        guard api.token?.isEmpty == false else {
+        guard let api = restoredAPI() else {
             return .needsApp("Open Zekktris to reply.")
         }
 
@@ -88,6 +78,46 @@ enum QuickReply {
         }
     }
 
+    /// Poke back from a notification (the poke category's background
+    /// action): the variant they sent (`pokeType`, from the push), so the
+    /// poke is answered on every device. Self-contained like `send` — iOS may
+    /// launch the app into the background just for this — and, like the
+    /// reply, says why in a local notification when it can't go (signed out
+    /// here, the keychain still locked before the first unlock, or the server
+    /// refused: a block, the 10-second limit per person).
+    @MainActor
+    static func pokeBack(channelId: String, pokeType: String) async {
+        guard let api = restoredAPI() else {
+            await notify(channelId: channelId, "Open Zekktris to poke back.", kind: "poke")
+            return
+        }
+        let variant = PokeVariant(rawValue: pokeType) ?? .poke
+        do {
+            try await api.poke(channelId: channelId, pokeType: variant.rawValue)
+            // A running app drops the answered poke now; otherwise the DM
+            // list it loads next no longer has it.
+            AppStore.shared?.noteAnsweredPoke(channelId)
+        } catch {
+            await notify(channelId: channelId, "Couldn't poke back — tap to open Zekktris.", kind: "poke")
+        }
+    }
+
+    /// The API client, ready to send for the signed-in user. After a
+    /// background launch APIClient wasn't bootstrapped: APIClient refreshes a
+    /// stale access token via the /auth/refresh cookie on a 401, so restore
+    /// that cookie first and persist whatever the refresh rotates — exactly as
+    /// Session.bootstrap() does — or the next cold launch restores a
+    /// superseded refresh token. nil when there's no session to use (signed
+    /// out, or the keychain is unreadable before the first unlock).
+    private static func restoredAPI() -> APIClient? {
+        let api = APIClient.shared
+        if api.token == nil {
+            StoredCredentials.prepare(api)
+            api.token = KeychainStore().get(StoredCredentials.accessTokenKey)
+        }
+        return api.token?.isEmpty == false ? api : nil
+    }
+
     /// Per-DM E2EE key by channel id, without needing the signed-in user id (a
     /// background launch may not have it). Tries the shared app-group keychain
     /// first, then the app's default group, matching the channel suffix of the
@@ -104,16 +134,17 @@ enum QuickReply {
         return nil
     }
 
-    /// The notification reply field gives no success/failure feedback on its
-    /// own, so on failure we post a local notification (tapping it opens the
-    /// conversation via the normal channelId routing).
-    private static func notify(channelId: String, _ body: String) async {
+    /// The notification reply field (and Poke back) gives no success/failure
+    /// feedback on its own, so on failure we post a local notification
+    /// (tapping it opens the conversation via the normal channelId routing).
+    /// `kind` keeps a failed poke back from replacing a failed reply's notice.
+    private static func notify(channelId: String, _ body: String, kind: String = "reply") async {
         let content = UNMutableNotificationContent()
         content.title = "Zekktris"
         content.body = body
         content.userInfo = ["channelId": channelId]
         let request = UNNotificationRequest(
-            identifier: "reply-failed-\(channelId)", content: content, trigger: nil)
+            identifier: "\(kind)-failed-\(channelId)", content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)
     }
 }
@@ -159,37 +190,26 @@ enum QuickReply {
 /// carries an epoch (see `generation`) so a donation caught in flight by a
 /// sign-out drops — or undoes — its result instead of landing afterwards.
 ///
-/// SCOPE / WHY THE FLAG IS OFF. Donating alone powers only Siri and Spotlight
-/// suggestions. For a *tapped share-sheet suggestion* to actually hand the
-/// payload to Zekktris, the app additionally needs a Share Extension target
-/// (`NSExtensionPointIdentifier` = `com.apple.share-services`, with
-/// `INSendMessageIntent` listed under `NSExtension > IntentsSupported`). No such
-/// target exists in Zekktris.xcodeproj — adding one is a project-file change
-/// that needs sign-off. Until it does, donating routes no share anywhere while
-/// still publishing contact names and faces to a system-wide index: all of the
-/// privacy cost, none of the feature. Everything here is written so that
-/// extension can be dropped in without touching this code: it resolves the
-/// tapped suggestion with `INSendMessageIntent.conversationIdentifier` (channel
-/// id) or, failing that, `userId(fromHandle:)` on a recipient handle.
+/// SCOPE. Donating powers Siri and Spotlight suggestions and, through the
+/// ShareExtension target (`com.apple.share-services`, with
+/// `INSendMessageIntent` under `NSExtension > IntentsSupported`), the share
+/// sheet's row of suggested conversations. A tapped suggestion opens the
+/// extension with the intent on its context, and the extension resolves it
+/// with `INSendMessageIntent.conversationIdentifier` (channel id) or, failing
+/// that, the `zekktris:<userId>` recipient handle (`userId(fromHandle:)`), then
+/// sends from the sheet (ShareExtension/ShareComposer.swift). The extension
+/// donates nothing itself: every rule above lives here, in the app.
 @MainActor
 enum ShareSuggestions {
-    /// MASTER SWITCH — donations are OFF, and this is the only thing standing
-    /// between the races listed below and a live contact leak.
+    /// MASTER SWITCH — donations are ON. Setting it false stops every new
+    /// write at once (revocation stays unconditional either way).
     ///
-    /// WHY OFF: a donation publishes a contact's display name and face into the
+    /// A donation publishes a contact's display name and face into the
     /// system-wide share/Siri/Spotlight index, outside anything Zekktris can
-    /// gate, and with no Share Extension target a tapped suggestion cannot route
-    /// a share back into Zekktris at all. So the feature currently delivers
-    /// nothing a user can see while carrying a contact-leak surface that has
-    /// produced a *fresh* privacy defect on each of two consecutive fix rounds.
-    ///
-    /// THE ONE CONDITION THAT FLIPS IT BACK ON: a Share Extension target exists
-    /// in Zekktris.xcodeproj (`com.apple.share-services`, with
-    /// `INSendMessageIntent` under `IntentsSupported`). Nothing else qualifies —
-    /// not a tidier gate, not a new caller, not "it looks fixed now".
-    ///
-    /// AND WHEN YOU DO, SOLVE THESE FIRST. All three are still present in the
-    /// code below; none is fixed, because the flag is what holds them shut:
+    /// gate, so it was held off until the Share Extension target existed and
+    /// the three gating defects below — each a contact-leak path — were fixed.
+    /// They are, in the code below and in AppStore; re-check all three before
+    /// changing a gate:
     ///
     ///  • NEW-1 (HIGH) — the sign-out latch is re-armable BY A SIGNED-OUT
     ///    SESSION. `AppStore.stop()` calls `deleteAll()` and also sets
@@ -217,6 +237,11 @@ enum ShareSuggestions {
     ///    corrected again, so a blocked member's name and face stay frozen in the
     ///    system index permanently. That guard must match `blockUser`'s scope —
     ///    1:1 DMs only.
+    ///
+    /// The fixes: NEW-1, `AppStore.shareSuggestionsAllowed` requires a live
+    /// session (`currentUserId`); NEW-2, the per-channel `revoked` set checked
+    /// before each write; NEW-3, the block guard in `donateShareSuggestion`
+    /// scoped to 1:1 DMs.
     static let donationsEnabled = true
 
     /// Namespace for `INPersonHandle.value`, so a consumer can tell a Zekktris
@@ -269,10 +294,9 @@ enum ShareSuggestions {
     /// off and it stays off until `enable()`. Mirrors Android's
     /// `ShareShortcuts.enabled`.
     ///
-    /// NOT SUFFICIENT ON ITS OWN — see NEW-1 above: the caller's "is this a live
-    /// session" test currently passes on a signed-out one, so a late
-    /// continuation can re-arm this latch after sign-out. `donationsEnabled` is
-    /// what actually keeps donations off today.
+    /// NOT SUFFICIENT ON ITS OWN: a late continuation could re-arm it, which
+    /// is why the caller must see a live session (NEW-1 above) and every
+    /// donation carries an epoch (`generation`) as well.
     private static var enabled = true
 
     /// Bumped by every `deleteAll()`. A donation captures the value it started
@@ -286,7 +310,7 @@ enum ShareSuggestions {
     /// Re-arm donations after a `deleteAll()`. The donate path calls this once
     /// the session and the supervision gate both say yes. Inert while
     /// `donationsEnabled` is false — a disabled feature must not be un-latchable
-    /// by anything, least of all by the caller NEW-1 says can be signed out.
+    /// by anything.
     static func enable() {
         guard donationsEnabled else { return }
         enabled = true
@@ -340,8 +364,8 @@ enum ShareSuggestions {
     /// deletes by.
     ///
     /// UNCONDITIONAL, and stays that way while `donationsEnabled` is false: this
-    /// is a *revocation*, and the entries it revokes were written by builds that
-    /// shipped with donation on. See NEW-2 for the race this does not yet close.
+    /// is a *revocation*, and the entries it revokes may have been written by
+    /// any build. The `revoked` set below closes the in-flight race (NEW-2).
     /// Channels whose donation was revoked while one may still be in flight.
     ///
     /// NEW-2 FIX. `generation` is global — it says "the whole session died",
