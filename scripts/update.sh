@@ -51,6 +51,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Git refuses a checkout owned by another user, the normal state of an Unraid
+# share (this runs as root); lib/git-trust.sh says why the exception lives in
+# the environment. Exported, so backup.sh, run below, inherits it. --check
+# promises to change nothing, so it never falls back to the global git config.
+# shellcheck source=lib/git-trust.sh
+. "$SCRIPT_DIR/lib/git-trust.sh"
+if [[ "$MODE" == "check" ]]; then zk_git_trust "$ROOT" --no-write; else zk_git_trust "$ROOT"; fi
+
 command -v docker >/dev/null 2>&1 || fail "docker not found in PATH"
 if docker compose version >/dev/null 2>&1; then COMPOSE="docker compose"
 elif command -v docker-compose >/dev/null 2>&1; then COMPOSE="docker-compose"
@@ -63,16 +71,17 @@ else fail "docker compose not found"; fi
 
 # ── What would change ───────────────────────────────────────────────────────
 step "Checking for updates"
-# Git refuses to operate on a repo owned by another user, which is the normal
-# state on an Unraid share (the files belong to the share's uid, this runs as
-# root). The raw "dubious ownership" fatal reads like corruption, so name it.
-if ! git rev-parse HEAD >/dev/null 2>&1; then
-    if git rev-parse HEAD 2>&1 | grep -q 'dubious ownership'; then
-        fail "git refuses this directory because it is owned by another user. Fix it once with:
-      git config --global --add safe.directory $ROOT
-    (or run ./scripts/doctor.sh --fix, which does it for you)"
+# The error is captured rather than piped into grep: under pipefail a pipeline
+# takes git's failure even when grep matches, so the ownership case was never
+# recognised and always fell through to the vaguer message below.
+if ! GIT_ERR="$(LC_ALL=C git rev-parse HEAD 2>&1 >/dev/null)"; then
+    if zk_git_is_ownership_error "$GIT_ERR"; then
+        fail "git refuses this directory because another user owns it ($ROOT). Allow it for root with:
+      git config --global --add safe.directory '$(pwd -P)'
+    (Unraid forgets that setting at every reboot)"
     fi
-    fail "not a usable git repository: $ROOT"
+    fail "not a usable git repository: $ROOT
+    git said: ${GIT_ERR%%$'\n'*}"
 fi
 CURRENT="$(git rev-parse HEAD)"
 # Where an update that moved the code started from, until it ends healthy or
@@ -234,8 +243,11 @@ if ! $COMPOSE build api proxy; then
     # Nothing has been restarted, so the previous build is still what runs.
     echo
     if [[ "$DEPLOY_ONLY" == "1" ]]; then
-        fail "The build failed. Nothing was restarted and the code is unchanged.
-    Fix the error above, then run this again."
+        # This run deploys the checkout as it stands, so there is no earlier
+        # commit here to go back to, but nothing was restarted either.
+        fail "The build failed. Nothing was restarted, so the previous build is still running.
+    Don't run '$COMPOSE up -d' by hand until a build succeeds: an image that finished
+    building is already tagged with the new code. Fix the error above, then run this again."
     fi
     # The code goes back too: left at $TARGET, every later run would find it
     # already up to date and never build it again.
@@ -284,14 +296,17 @@ fi
 # the backup above is not optional and why new migrations are called out before
 # anything is touched.
 if [[ "$DEPLOY_ONLY" == "1" ]]; then
-    # Nothing to roll back TO: the code never moved, this was a rebuild of what
-    # was already checked out. Pretending to roll back would just rebuild the
-    # same failing tree.
+    # Nothing to roll back TO: this run deploys the checkout as it stands, and
+    # what ran before it is not recorded. In the push topology the code DID
+    # move (the push moved it), so don't call it unchanged; rebuilding the same
+    # tree would only fail the same way.
     echo
-    fail "The rebuild did not come up healthy. The code is unchanged, so this is
-    a build or runtime failure rather than a bad update.
+    fail "The rebuild of $(git rev-parse --short HEAD) did not come up healthy, and the api is now
+    running it. This run deploys the checkout as it stands, so there is no earlier commit
+    here to roll back to.
     Check: $COMPOSE logs api --tail 80
-    Once the cause is fixed, start it with: $COMPOSE up -d"
+    If the new code arrived by a push into this folder, push the previous commit back and
+    run this script again. Once the cause is fixed, start it with: $COMPOSE up -d"
 fi
 
 warn "the new build did not come up healthy — rolling the code back to $CURRENT"

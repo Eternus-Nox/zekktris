@@ -661,6 +661,10 @@ $COMPOSE up -d || fail "The server is running, but the rest of Zekktris didn't s
 ok "Server is running"
 # This code now runs healthy, which finishes any update.sh run that stopped
 # halfway; left marked, its next run would roll back past it on a failure.
+# Run as root in a checkout another user owns, git refuses without the
+# scripts' exception (scripts/lib/git-trust.sh), and the marker would stay.
+# shellcheck source=scripts/lib/git-trust.sh
+[[ -f "$ROOT/scripts/lib/git-trust.sh" ]] && . "$ROOT/scripts/lib/git-trust.sh" && zk_git_trust "$ROOT"
 if GITDIR="$(git rev-parse --absolute-git-dir 2>/dev/null)"; then rm -f "$GITDIR/zekktris-update-unfinished"; fi
 admin_account_create
 

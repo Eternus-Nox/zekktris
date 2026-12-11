@@ -38,6 +38,13 @@ cd "$ROOT"
 FIX=0
 [[ "${1:-}" == "--fix" ]] && FIX=1
 
+# The same exception for git's ownership guard that update.sh and the agent
+# use, so this reports what THEY will see. lib/git-trust.sh says why. Without
+# --fix this changes nothing, so it never falls back to the global git config.
+# shellcheck source=lib/git-trust.sh
+. "$SCRIPT_DIR/lib/git-trust.sh"
+if [[ "$FIX" == "1" ]]; then zk_git_trust "$ROOT"; else zk_git_trust "$ROOT" --no-write; fi
+
 if [[ -t 1 ]]; then
     BOLD="$(printf '\033[1m')"; GREEN="$(printf '\033[32m')"
     YELLOW="$(printf '\033[33m')"; RED="$(printf '\033[31m')"; RESET="$(printf '\033[0m')"
@@ -93,18 +100,21 @@ if [[ -z "$COMPOSE" ]]; then bad "docker compose not found"; else ok "docker com
 
 # Git's ownership guard. On an Unraid share the files belong to the share's
 # uid while this runs as root, so git refuses every command with a "dubious
-# ownership" fatal — which blocks update.sh entirely and reads like the repo
-# is broken rather than a one-line config away from working.
-if git rev-parse HEAD >/dev/null 2>&1; then
+# ownership" fatal. The scripts carry their own exception (above), which a
+# reboot cannot undo; `git config --global` alone can't be the fix, because
+# Unraid forgets root's home at every reboot. The error is captured, not piped
+# into grep: under pipefail that pipeline failed even on a match.
+if GIT_ERR="$(LC_ALL=C git rev-parse HEAD 2>&1 >/dev/null)"; then
     ok "git can read this repository"
-elif git rev-parse HEAD 2>&1 | grep -q 'dubious ownership'; then
-    if [[ "$FIX" == "1" ]] && git config --global --add safe.directory "$ROOT" 2>/dev/null; then
-        fixed "marked $ROOT as a safe.directory for git"
+elif zk_git_is_ownership_error "$GIT_ERR"; then
+    # Only git older than 2.38 gets here: it ignores the scripts' exception.
+    if [[ "$FIX" == "1" ]]; then
+        bad "git refuses this directory (another user owns it) — updates cannot run. Allow it for root: git config --global --add safe.directory '$(pwd -P)' (Unraid forgets it at reboot)"
     else
-        bad "git refuses this directory (dubious ownership) — updates cannot run"
+        bad "git refuses this directory (another user owns it) and is too old for the scripts' own exception — run with --fix, which adds it to the global git config"
     fi
 else
-    bad "not a usable git repository — updates cannot run"
+    bad "not a usable git repository — updates cannot run (git said: ${GIT_ERR%%$'\n'*})"
 fi
 
 # Cron, the agent's jobs and this script all run our scripts through bash, so

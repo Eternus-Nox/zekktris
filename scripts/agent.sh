@@ -37,6 +37,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT"
 
+# Root running git in a checkout the share's user owns: without this, git
+# refuses, restart_stack can't find the unfinished-update marker, and the
+# backups it starts record git_commit=unknown. lib/git-trust.sh says why the
+# exception lives in the environment.
+# shellcheck source=lib/git-trust.sh
+. "$SCRIPT_DIR/lib/git-trust.sh"
+zk_git_trust "$ROOT"
+
 APPDATA="$(grep -E '^APPDATA_PATH=' .env 2>/dev/null | cut -d= -f2- | tr -d '"'"'"'' || true)"
 APPDATA="${APPDATA:-/mnt/user/appdata/zekktris}"
 CONTROL="$APPDATA/control"

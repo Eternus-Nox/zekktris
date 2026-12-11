@@ -41,6 +41,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT"
 
+# So the manifest's git_commit names the code this backup came from, even run
+# as root on a share the checkout doesn't belong to. lib/git-trust.sh says why.
+# shellcheck source=lib/git-trust.sh
+. "$SCRIPT_DIR/lib/git-trust.sh"
+zk_git_trust "$ROOT"
+
 if [[ -t 1 ]]; then
     BOLD="$(printf '\033[1m')"; GREEN="$(printf '\033[32m')"
     YELLOW="$(printf '\033[33m')"; RED="$(printf '\033[31m')"; RESET="$(printf '\033[0m')"
