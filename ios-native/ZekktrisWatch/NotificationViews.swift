@@ -17,8 +17,9 @@ import WatchKit
 ///
 /// No network here: didReceive only reads what the notification carries,
 /// because the system falls back to its default interface if this is slow.
-/// Not interactive: the category's actions (Reply, Poke back) are added by
-/// the system as before.
+/// Not interactive: the category's actions (Reply, Poke back) are the
+/// system's buttons, as before. Reply works only because the controller
+/// answers suggestionsForResponseToAction — see there.
 struct ZKNotificationView: View {
     struct Content {
         /// The sender (the push's title), and where, for a server message.
@@ -144,6 +145,28 @@ class ZKNotificationController: WKUserNotificationHostingController<ZKNotificati
             body: c.body,
             image: c.attachments.lazy.compactMap(Self.image(from:)).first,
             pokeEmoji: c.userInfo["pokeEmoji"] as? String)
+    }
+
+    /// One-tap answers on Reply's screen, under dictation, Scribble and emoji.
+    static let quickReplies = ["OK", "On my way", "Can't talk now", "Thanks!", "👍"]
+
+    /// REQUIRED for Reply to do anything. Tapping a text-input action makes
+    /// watchOS ask the controller drawing the long look for suggestions
+    /// before it opens the reply screen; the base class answers nil, and then
+    /// watchOS opens nothing — the tap is simply ignored, with only "got nil
+    /// text suggestions" in the watch's log. Build 7 shipped exactly that: the
+    /// themed long look replaced the system's own (which opens the reply
+    /// screen by itself), and Reply went dead. Any list, even an empty one,
+    /// opens the screen. Reproduced and verified on a watch simulator.
+    ///
+    /// The reply itself goes where it always has: Reply is the iPhone's
+    /// background action (Push.swift registers the category), and watchOS
+    /// runs a background action on the device the notification was sent to —
+    /// so the typed text goes back to the phone, which sends it (QuickReply).
+    override func suggestionsForResponseToAction(
+        withIdentifier identifier: String, for notification: UNNotification, inputLanguage: String
+    ) -> [String] {
+        identifier == "reply" ? Self.quickReplies : []
     }
 
     /// The first attachment that is a picture, shrunk through ImageIO to the
