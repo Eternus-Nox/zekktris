@@ -1,5 +1,6 @@
 package com.zekktris.data
 
+import androidx.compose.ui.graphics.toArgb
 import com.zekktris.data.ZekkPet.Mood
 import com.zekktris.data.ZekkPet.Stage
 import com.zekktris.data.ZekkPetArt.Ellipse
@@ -10,16 +11,17 @@ import com.zekktris.data.ZekkPetArt.PetShape
 import com.zekktris.data.ZekkPetArt.Point
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
 import kotlin.math.hypot
 
-/** The Zekk Pet's drawing as data (ZekkPetArt.kt): the pet colours (one per
- *  pet, the same for both people) and how a DM without one gets its own, the
- *  geometry of every stage, the faces, the back-to-front order, and the
- *  motion curves. The same numbers web and iOS draw. */
+/** The Zekk Pet's drawing as data (ZekkPetArt.kt): the theme colours (each
+ *  viewer's own Appearance theme), the geometry of every stage, the faces,
+ *  the back-to-front order, and the motion curves. The same numbers web and
+ *  iOS draw. */
 class ZekkPetArtTest {
     private fun near(expected: Float, actual: Float, msg: String = "") =
         assertEquals(msg, expected.toDouble(), actual.toDouble(), 1e-4)
@@ -56,91 +58,28 @@ class ZekkPetArtTest {
         assertEquals(ZekkPetArt.colorsFor(0x3DD7EC, 0x9D7BFF), ZekkPetArt.colorsFor(0xFF3DD7EC.toInt(), 0xFF9D7BFF.toInt()))
     }
 
-    /** The pet colours are packages/shared/src/pets.ts's PET_COLOR_IDS /
-     *  PET_PALETTES, id for id and byte for byte, and each is its theme
-     *  family's two accents (the [themes] table, as ZkAccentSchemes has
-     *  them), so a pet in a family's colour is exactly the pet that theme
-     *  used to draw: same body, belly, outline and antenna tips. */
-    @Test fun petColorsAreTheSharedTable() {
-        assertEquals(
-            listOf("default", "sunset", "forest", "crimson", "blossom", "amethyst"),
-            ZekkPetArt.PET_COLORS.map { it.id },
-        )
-        assertEquals(
-            listOf("Abyssal", "Sunset", "Forest", "Crimson", "Blossom", "Amethyst"),
-            ZekkPetArt.PET_COLORS.map { it.label },
-        )
-        assertEquals(
-            listOf("#3DD7EC/#9D7BFF", "#FF8A3D/#FFD13D", "#3D9BFF/#4FDD8F", "#FF4D4D/#9AA3B8", "#FF5FA2/#FFB088", "#A855F7/#F5B942"),
-            ZekkPetArt.PET_COLORS.map { "${hex(it.accent)}/${hex(it.accent2)}" },
-        )
-        assertEquals(themes.size, ZekkPetArt.PET_COLORS.size)
-        for ((ids, v) in themes) {
-            val c = ZekkPetArt.petColor(ids[0])
-            assertEquals("${ids[0]} accent", v[0], c?.accent)
-            assertEquals("${ids[0]} accent2", v[1], c?.accent2)
-            val inks = ZekkPetArt.colorsOf(ids[0])
-            assertEquals("${ids[0]} body", v[2], hex(inks.body))
-            assertEquals("${ids[0]} belly", v[3], hex(inks.belly))
-            assertEquals("${ids[0]} outline", v[4], hex(inks.outline))
-            assertEquals("${ids[0]} accent", v[5], hex(inks.accent))
+    /** The pet takes its colours from the viewer's own theme, so a theme
+     *  switch recolours it: every theme Settings offers (both ladders of a
+     *  family alike) gives the pet its family's body, belly, outline and
+     *  antenna tips, read through the palette exactly as the Canvas does. */
+    @Test fun everyThemeDrawsThePetInItsOwnColours() {
+        val byId = themes.flatMap { (ids, v) -> ids.map { it to v } }.toMap()
+        assertEquals(com.zekktris.ui.theme.ZK_THEMES.map { it.first }.toSet(), byId.keys)
+        for ((id, v) in byId) {
+            val palette = com.zekktris.ui.theme.ZkPalette.forId(id)
+            val c = ZekkPetArt.colorsFor(palette.accent.toArgb(), palette.accent2.toArgb())
+            assertEquals("$id body", v[2], hex(c.body))
+            assertEquals("$id belly", v[3], hex(c.belly))
+            assertEquals("$id outline", v[4], hex(c.outline))
+            assertEquals("$id accent", v[5], hex(c.accent))
         }
-        // Ids only, and exactly: no other spelling, nothing inherited.
-        for (id in listOf(null, "", "Sunset", " sunset", "oled", "teal", "toString")) {
-            assertNull("$id", ZekkPetArt.petColor(id))
-            assertFalse("$id", ZekkPetArt.isColorId(id))
-        }
-        assertTrue(ZekkPetArt.PET_COLORS.all { ZekkPetArt.isColorId(it.id) })
-        // An unknown id draws as the default colour rather than failing.
-        assertEquals(ZekkPetArt.colorsOf("default"), ZekkPetArt.colorsOf("teal"))
-    }
-
-    /** A DM's own colour: the channel id mod 6 into the frozen order, the
-     *  answers packages/shared/src/pets.ts's petColorForChannel gives (run
-     *  on the shared code for these ids). */
-    @Test fun aDmsOwnColourIsItsIdModSix() {
-        val expected = listOf(
-            "0" to "default", "1" to "sunset", "2" to "forest", "3" to "crimson", "4" to "blossom",
-            "5" to "amethyst", "6" to "default", "7" to "sunset", "100" to "blossom", "101" to "amethyst",
-            // Snowflake-sized, the largest signed 64-bit id, and one past 64
-            // bits (2^64 + 5), which the shared code's BigInt still reads.
-            "1234567890123456789" to "crimson", "1311768467463790320" to "default",
-            "9223372036854775807" to "sunset", "18446744073709551621" to "crimson",
-            // A negative id counts by its size, as the shared code does.
-            "-7" to "sunset",
+        // Two themes, two pets: nothing pins a pet to one colour any more.
+        val abyssal = com.zekktris.ui.theme.ZkPalette.forId("default")
+        val sunset = com.zekktris.ui.theme.ZkPalette.forId("sunset")
+        assertNotEquals(
+            ZekkPetArt.colorsFor(abyssal.accent.toArgb(), abyssal.accent2.toArgb()),
+            ZekkPetArt.colorsFor(sunset.accent.toArgb(), sunset.accent2.toArgb()),
         )
-        for ((id, color) in expected) assertEquals(id, color, ZekkPetArt.colorForChannel(id))
-        // An id that won't parse gets the default colour.
-        for (id in listOf("", "abc", "12x", "1.5")) assertEquals(id, "default", ZekkPetArt.colorForChannel(id))
-    }
-
-    /** What a pet (or a notice) draws in: its own colour when this app knows
-     *  it, else its DM's — never anything from the viewer. */
-    @Test fun resolvingAPetsColour() {
-        // DM "100" is blossom (100 mod 6 = 4).
-        assertEquals("sunset", ZekkPetArt.resolveColor("sunset", "100"))
-        assertEquals("default", ZekkPetArt.resolveColor("default", "100"))
-        // None (an older server, an older notice), or one from a newer
-        // server this app doesn't know: the DM's, the same on both sides.
-        assertEquals("blossom", ZekkPetArt.resolveColor(null, "100"))
-        assertEquals("blossom", ZekkPetArt.resolveColor("teal", "100"))
-        assertEquals("blossom", ZekkPetArt.resolveColor("Sunset", "100"))
-        assertEquals("blossom", ZekkPetArt.resolveColor("", "100"))
-        assertEquals("default", ZekkPetArt.resolveColor(null, "not-an-id"))
-        // Its colours are that colour's.
-        assertEquals(ZekkPetArt.colorsFor(0x3D9BFF, 0x4FDD8F), ZekkPetArt.colorsForPet("forest", "100"))
-        assertEquals(ZekkPetArt.colorsFor(0xFF5FA2, 0xFFB088), ZekkPetArt.colorsForPet(null, "100"))
-        assertEquals(ZekkPetArt.colorsFor(0xFF5FA2, 0xFFB088), ZekkPetArt.colorsForPet("teal", "100"))
-    }
-
-    /** The egg picker starts on the viewer's theme family (both ladders of
-     *  a family, OLED too); a theme this app doesn't know starts on the
-     *  default. */
-    @Test fun thePickerStartsOnTheViewersThemeFamily() {
-        for ((ids, _) in themes) for (id in ids) assertEquals(id, ids[0], ZekkPetArt.colorForTheme(id))
-        for (id in listOf(null, "", "neon", "neon-oled", "-oled", "Sunset")) {
-            assertEquals("$id", "default", ZekkPetArt.colorForTheme(id))
-        }
     }
 
     @Test fun mixRoundsHalfUpPerChannel() {

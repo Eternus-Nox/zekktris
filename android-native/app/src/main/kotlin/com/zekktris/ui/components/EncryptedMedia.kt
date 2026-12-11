@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,8 +32,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -42,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -50,6 +54,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zekktris.AppStore
+import com.zekktris.data.TransferProgress
 import com.zekktris.data.model.Attachment
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkTheme
@@ -84,6 +89,36 @@ private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "gif", "webp", "heic", "hei
 fun isZkeImage(att: Attachment): Boolean =
     isZke(att) && zkeInnerName(att).substringAfterLast('.', "").lowercase() in IMAGE_EXTS
 
+/**
+ * A download's progress for one view: bytes received of the length (null =
+ * unknown). Fed from the network thread, but moved on only once per whole
+ * percent (or 256 KB without a length), so a fast download recomposes the
+ * view about a hundred times, not once per network chunk.
+ */
+@Stable
+internal class DownloadMeter {
+    var received by mutableLongStateOf(0L)
+        private set
+    var expected by mutableStateOf<Long?>(null)
+        private set
+
+    /** 0..1, or null while the length is unknown (or nothing has arrived). */
+    val fraction: Float? get() = TransferProgress.downloadFraction(received, expected)
+
+    fun update(got: Long, total: Long?) {
+        val step = if (total != null && total > 0) (total / 100).coerceAtLeast(1) else 256 * 1024L
+        if (total != expected || got - received >= step || (total != null && got >= total)) {
+            received = got
+            expected = total
+        }
+    }
+
+    fun reset() {
+        received = 0
+        expected = null
+    }
+}
+
 /** Decode bytes to a bitmap, downsampled so the longest side is ~[maxDim]px
  *  (bounds pass + inSampleSize — never decodes a 12MP image at full size for
  *  an inline thumb). */
@@ -114,15 +149,18 @@ fun EncryptedImageThumb(
 ) {
     var bitmap by remember(att.id) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(att.id) { mutableStateOf(false) }
+    // The full blob's download (the fallback below can be megabytes); the
+    // small thumbnail just spins.
+    val meter = remember(att.id) { DownloadMeter() }
     LaunchedEffect(att.id, unlocked) {
-        if (!unlocked) { bitmap = null; failed = false; return@LaunchedEffect }
+        if (!unlocked) { bitmap = null; failed = false; meter.reset(); return@LaunchedEffect }
         if (bitmap != null) return@LaunchedEffect
         // Full-blob fallback is for pre-thumbnail messages ONLY. Once retention
         // has aged the original out there is nothing at that path, so skip the
         // doomed fetch and let the placeholder stand (the caller draws the
         // "Original expired" badge over it).
         val bytes = store.decryptedThumbnail(channelId, att)
-            ?: if (att.blobExpired) null else store.decryptedAttachment(channelId, att)
+            ?: if (att.blobExpired) null else store.decryptedAttachment(channelId, att) { got, total -> meter.update(got, total) }
         val decoded = bytes?.let { withContext(Dispatchers.Default) { decodeDownsampled(it, 720) } }
         bitmap = decoded
         failed = decoded == null
@@ -139,9 +177,17 @@ fun EncryptedImageThumb(
         val p = ZkTheme.palette
         Box(modifier.background(p.bg2), contentAlignment = Alignment.Center) {
             if (unlocked && !failed) {
-                CircularProgressIndicator(
-                    color = ZkInk.ink3, strokeWidth = 2.dp, modifier = Modifier.size(20.dp),
-                )
+                val f = meter.fraction
+                if (f != null) {
+                    CircularProgressIndicator(
+                        progress = { f }, color = ZkInk.ink3, trackColor = ZkInk.ink4.copy(alpha = 0.4f),
+                        strokeWidth = 2.dp, strokeCap = StrokeCap.Round, modifier = Modifier.size(20.dp),
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        color = ZkInk.ink3, strokeWidth = 2.dp, modifier = Modifier.size(20.dp),
+                    )
+                }
             } else {
                 Icon(
                     if (failed) Icons.Filled.BrokenImage else Icons.Filled.Lock,
@@ -223,12 +269,15 @@ private fun EncryptedZoomablePage(store: AppStore, channelId: String, att: Attac
     var scale by remember(att.id) { mutableFloatStateOf(1f) }
     var offsetX by remember(att.id) { mutableFloatStateOf(0f) }
     var offsetY by remember(att.id) { mutableFloatStateOf(0f) }
+    // The full blob's download: a ring with how far it is, rather than a
+    // spinner that says nothing for however long a large original takes.
+    val meter = remember(att.id) { DownloadMeter() }
     LaunchedEffect(att.id) {
         if (bitmap != null) return@LaunchedEffect
         // Callers keep aged-out originals out of the pageable set; if one slips
         // through, say so instead of firing a fetch that can only 404.
         if (att.blobExpired) { failed = true; return@LaunchedEffect }
-        val bytes = store.decryptedAttachment(channelId, att)
+        val bytes = store.decryptedAttachment(channelId, att) { got, total -> meter.update(got, total) }
         // Cap the decode at ~2560px so a huge original can't blow past the
         // canvas texture limit; the bytes themselves stay full-res for Save.
         val decoded = bytes?.let { withContext(Dispatchers.Default) { decodeDownsampled(it, 2560) } }
@@ -263,7 +312,26 @@ private fun EncryptedZoomablePage(store: AppStore, channelId: String, att: Attac
                 if (att.blobExpired) "Original expired" else "Couldn't decrypt",
                 tint = Color.White.copy(alpha = 0.6f), modifier = Modifier.size(40.dp),
             )
-            else -> CircularProgressIndicator(color = Color.White.copy(alpha = 0.7f), strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
+            else -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                val f = meter.fraction
+                if (f != null) {
+                    CircularProgressIndicator(
+                        progress = { f }, color = Color.White.copy(alpha = 0.85f),
+                        trackColor = Color.White.copy(alpha = 0.2f), strokeWidth = 2.dp,
+                        strokeCap = StrokeCap.Round, modifier = Modifier.size(28.dp),
+                    )
+                } else {
+                    CircularProgressIndicator(color = Color.White.copy(alpha = 0.7f), strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
+                }
+                // "Downloading 42% · 14.7 of 35.0 MB" once bytes are moving.
+                if (meter.received > 0) {
+                    Text(
+                        TransferProgress.downloadStatus(meter.received, meter.expected),
+                        color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                }
+            }
         }
     }
 }

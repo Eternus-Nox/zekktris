@@ -2,4 +2,7 @@
 <paths>
     <!-- Camera captures written to <cacheDir>/captures/ and shared via FileProvider. -->
     <cache-path name="captures" path="captures/" />
+    <!-- A message notification's photo (plaintext images only; a decrypted
+         E2EE one is served from memory by NotificationImageProvider). -->
+    <cache-path name="notif" path="notif_images/" />
 </paths>

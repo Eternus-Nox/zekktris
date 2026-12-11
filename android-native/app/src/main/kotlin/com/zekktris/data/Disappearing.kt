@@ -444,6 +444,77 @@ object Disappearing {
     }
 
     /**
+     * Whether older history may exist before a window fetched `around`
+     * [targetId] (a jump to a mention, a notification or a reply's original):
+     * the window's half up to and including the target came back full.
+     * Counted with the target, so it reads the same on servers whose half
+     * includes the anchor (before 2026-06) and on those that fetch the anchor
+     * apart and fill [limit]/2 older rows besides — at worst one extra page
+     * request that comes back empty. The whole page's size can't tell: a
+     * target within half a page of the newest comes back short with years of
+     * history behind it. Same rule as iOS aroundWindowHasOlder.
+     */
+    fun aroundWindowHasOlder(page: List<Message>, targetId: String, limit: Int): Boolean =
+        page.count { compareIds(it.id, targetId) <= 0 } >= limit / 2
+
+    /**
+     * Whether a window fetched `around` [targetId] reaches the conversation's
+     * newest message. The server returns [limit]/2 rows before the target,
+     * the target, and fills the rest with rows after it (listMessages in the
+     * API's services/messages.ts; servers from before 2026-06 return
+     * [limit]/2 after it): fewer after it than that means nothing newer
+     * exists. A window holding [knownLast], the newest id this device knows
+     * of, reaches it too. Errs towards "doesn't": a window wrongly marked
+     * gapped heals the first time the reader reaches its bottom (the newer
+     * page finds nothing after it), while one wrongly left unmarked would
+     * have the catch-ups fill its gap 50 rows a tick. Same rule as iOS
+     * aroundWindowReachesNewest.
+     */
+    fun aroundWindowReachesNewest(page: List<Message>, targetId: String, limit: Int, knownLast: String?): Boolean {
+        val anchorFound = page.any { it.id == targetId }
+        val newerSlots = maxOf(1, limit - limit / 2 - (if (anchorFound) 1 else 0))
+        if (page.count { isServerId(it.id) && compareIds(it.id, targetId) > 0 } < newerSlots) return true
+        val newest = newestConfirmedId(page) ?: return false
+        if (knownLast == null || !isServerId(knownLast)) return false
+        return compareIds(knownLast, newest) <= 0
+    }
+
+    /**
+     * Whether [id] lies past the gap of a window that stops short of the
+     * newest — [gapEnd] is that window's newest row as fetched (null: no gap).
+     * Such a row belongs to history nothing has loaded: put in below the
+     * window it would sit under a hole nothing fills, and the after-cursor
+     * catch-up would jump the hole for good.
+     */
+    fun isPastGap(id: String, gapEnd: String?): Boolean =
+        gapEnd != null && isServerId(id) && compareIds(id, gapEnd) > 0
+
+    /**
+     * The rows a conversation's latest page [latest] (ascending) replaces
+     * [rows] with: the page, plus what [rows] hold that it can't — sends
+     * still in flight (an optimistic row whose echo isn't in it) and
+     * confirmed rows newer than its newest (a live arrival, such as our own
+     * send's echo, that landed while the page was in flight) — in the order
+     * the server lists them ([upsertRow]). Everything older goes: it belonged
+     * to the window the page replaces.
+     */
+    fun replaceWithLatest(rows: List<Message>, latest: List<Message>): List<Message> {
+        val have = latest.mapTo(HashSet()) { it.id }
+        val nonces = latest.mapNotNullTo(HashSet()) { it.nonce }
+        val newest = newestConfirmedId(latest)
+        var out = latest
+        rows.forEach { r ->
+            val keep = if (isServerId(r.id)) {
+                r.id !in have && newest != null && compareIds(r.id, newest) > 0
+            } else {
+                r.nonce == null || r.nonce !in nonces
+            }
+            if (keep) out = upsertRow(out, r)
+        }
+        return out
+    }
+
+    /**
      * [rows] with an older [page] (ascending) put in front, or null when the
      * page no longer belongs there: it was fetched before [before], and the
      * list's oldest row that isn't a send in flight, the one older paging

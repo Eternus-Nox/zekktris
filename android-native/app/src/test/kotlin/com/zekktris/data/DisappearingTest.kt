@@ -546,6 +546,105 @@ class DisappearingTest {
         assertNull(Disappearing.prependOlderPage(emptyList(), "200", range(150, 199)))
     }
 
+    /** A window fetched around a jump target has older history behind it when
+     *  its half up to the target came back full — read the same from both
+     *  server shapes, and never from the page's size alone. */
+    @Test fun aJumpWindowHasOlderHistoryWhenItsOlderHalfIsFull() {
+        fun range(from: Int, to: Int) = (from..to).map { msg(it.toString()) }
+        // Current servers: 25 older, the target, 24 newer.
+        assertTrue(Disappearing.aroundWindowHasOlder(range(175, 224), "200", limit = 50))
+        // Pre-2026-06 servers: 25 up to and including the target, 25 after.
+        assertTrue(Disappearing.aroundWindowHasOlder(range(176, 225), "200", limit = 50))
+        // A target within half a page of the newest comes back short — 25
+        // older, the target, 3 newer — with history behind it all the same.
+        // (The page-size test, 29 >= 50, read it as the start of history.)
+        assertTrue(Disappearing.aroundWindowHasOlder(range(175, 203), "200", limit = 50))
+        // Near the conversation's start: only 4 rows up to the target.
+        assertFalse(Disappearing.aroundWindowHasOlder(range(1, 29), "4", limit = 50))
+        // Snowflake order across the digit rollover (998, 999 < 1000).
+        assertTrue(Disappearing.aroundWindowHasOlder(listOf(msg("998"), msg("999"), msg("1000"), msg("1001")), "1000", limit = 6))
+        assertFalse(Disappearing.aroundWindowHasOlder(listOf(msg("999"), msg("1000"), msg("1001")), "1000", limit = 6))
+    }
+
+    /** A jump window stops short of the newest (a gap below it the catch-ups
+     *  must not fill) unless the server ran out of newer rows to give, or it
+     *  holds the newest id this device knows of. Same rule as iOS. */
+    @Test fun aJumpWindowReachesTheNewestOnlyWhenItsNewerHalfRanOutOrHoldsTheNewest() {
+        fun range(from: Int, to: Int) = (from..to).map { msg(it.toString()) }
+        // Current servers: 25 older, the target, 24 newer — a full newer half.
+        val full = range(175, 224)
+        assertFalse(Disappearing.aroundWindowReachesNewest(full, "200", limit = 50, knownLast = "300"))
+        // It holds the newest known (or something newer than a stale pointer).
+        assertTrue(Disappearing.aroundWindowReachesNewest(full, "200", limit = 50, knownLast = "224"))
+        assertTrue(Disappearing.aroundWindowReachesNewest(full, "200", limit = 50, knownLast = "210"))
+        // Nothing known to compare with: gapped (a newer page heals it).
+        assertFalse(Disappearing.aroundWindowReachesNewest(full, "200", limit = 50, knownLast = null))
+        assertFalse(Disappearing.aroundWindowReachesNewest(full, "200", limit = 50, knownLast = "pending-x"))
+        // The newer half came back short: nothing newer exists.
+        assertTrue(Disappearing.aroundWindowReachesNewest(range(175, 203), "200", limit = 50, knownLast = "300"))
+        assertTrue(Disappearing.aroundWindowReachesNewest(range(175, 200), "200", limit = 50, knownLast = null))
+        // The target is gone (deleted): its slot went to a 25th newer row.
+        val noAnchor = range(175, 199) + range(201, 225)
+        assertFalse(Disappearing.aroundWindowReachesNewest(noAnchor, "200", limit = 50, knownLast = "300"))
+        assertTrue(Disappearing.aroundWindowReachesNewest(noAnchor, "200", limit = 50, knownLast = "225"))
+        assertTrue(Disappearing.aroundWindowReachesNewest(range(175, 199) + range(201, 224), "200", limit = 50, knownLast = "300"))
+        // Pre-2026-06 servers: 25 up to and including the target, 25 after.
+        assertFalse(Disappearing.aroundWindowReachesNewest(range(176, 225), "200", limit = 50, knownLast = "300"))
+        assertTrue(Disappearing.aroundWindowReachesNewest(range(176, 225), "200", limit = 50, knownLast = "225"))
+        // Snowflake order across the digit rollover (a bare string compare
+        // reads 1000 and 1001 as older than 999).
+        val rollover = listOf(msg("997"), msg("998"), msg("999"), msg("1000"), msg("1001"))
+        assertFalse(Disappearing.aroundWindowReachesNewest(rollover, "999", limit = 6, knownLast = "1002"))
+        assertTrue(Disappearing.aroundWindowReachesNewest(rollover, "999", limit = 6, knownLast = "1001"))
+    }
+
+    @Test fun onlyNewRowsPastAGapAreHeldBack() {
+        assertFalse(Disappearing.isPastGap("300", null)) // no gap
+        assertTrue(Disappearing.isPastGap("300", "224"))
+        assertFalse(Disappearing.isPastGap("224", "224"))
+        assertFalse(Disappearing.isPastGap("100", "224"))
+        // A send in flight has no place in history yet.
+        assertFalse(Disappearing.isPastGap("pending-a", "224"))
+        // Snowflake order across the digit rollover.
+        assertTrue(Disappearing.isPastGap("1000", "999"))
+        assertFalse(Disappearing.isPastGap("999", "1000"))
+    }
+
+    /** "Jump to present": the latest page replaces a window, keeping only
+     *  what the page can't hold — sends in flight, and live rows newer than
+     *  it (our own echo that landed while it was in flight). */
+    @Test fun theLatestPageReplacesAWindowKeepingSendsAndNewerLiveRows() {
+        fun page(vararg ids: String) = ids.map { msg(it) }
+        val sendingA = Message(id = "pending-a", channelId = "c1", createdAt = "", nonce = "a")
+        val sendingB = Message(id = "pending-b", channelId = "c1", createdAt = "", nonce = "b")
+        // The window's rows go; the send in flight stays last.
+        assertEquals(
+            listOf("40", "41", "42", "pending-a"),
+            ids(Disappearing.replaceWithLatest(page("10", "11", "12") + sendingA, page("40", "41", "42"))),
+        )
+        // A send whose echo the page carries is that row now.
+        val echoB = msg("42").copy(nonce = "b")
+        assertEquals(
+            listOf("40", "41", "42", "pending-a"),
+            ids(Disappearing.replaceWithLatest(page("10") + sendingA + sendingB, page("40", "41") + echoB)),
+        )
+        // Our echo, newer than the page (it landed while the page was in
+        // flight), stays in id order above the sends in flight; a row older
+        // than the page's newest that it lacks (deleted, or the window's) goes.
+        assertEquals(
+            listOf("40", "41", "42", "50", "pending-a"),
+            ids(Disappearing.replaceWithLatest(page("10", "39", "50") + sendingA, page("40", "41", "42"))),
+        )
+        // The page's copy of a row wins over the window's.
+        val stale = msg("41").copy(content = "old")
+        val fresh = msg("41").copy(content = "new")
+        assertEquals("new", Disappearing.replaceWithLatest(listOf(stale), listOf(msg("40"), fresh))[1].content)
+        // An empty conversation keeps only what is still sending.
+        assertEquals(listOf("pending-a"), ids(Disappearing.replaceWithLatest(page("10") + sendingA, emptyList())))
+        // Snowflake order across the digit rollover.
+        assertEquals(listOf("998", "999", "1000"), ids(Disappearing.replaceWithLatest(page("1000"), page("998", "999"))))
+    }
+
     @Test fun settingsPatchCarriesAnExplicitNullForOff() {
         assertEquals("""{"ttlSecondsAfterRead":null}""", Disappearing.settingsPatchBody(null).toString())
         assertEquals("""{"ttlSecondsAfterRead":2419200}""", Disappearing.settingsPatchBody(2_419_200).toString())

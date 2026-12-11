@@ -87,6 +87,11 @@ import com.zekktris.ui.components.AbyssBackground
 import androidx.compose.ui.layout.ContentScale
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.NameTag
+import com.zekktris.ui.components.PokePill
+import com.zekktris.ui.components.PokeRow
+import com.zekktris.ui.components.PokesStrip
+import com.zekktris.ui.components.RailPokeBadge
+import com.zekktris.ui.components.pokeMuted
 import com.zekktris.ui.components.StaffName
 import com.zekktris.ui.components.StreakPill
 import com.zekktris.ui.components.GuildIcon
@@ -169,7 +174,15 @@ private fun ServerRail(store: AppStore, state: AppState) {
                 .padding(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            RailTile(Icons.Filled.QuestionAnswer, active = home && state.homeTab == HomeTab.Dms) { store.showDMs() }
+            Box {
+                RailTile(Icons.Filled.QuestionAnswer, active = home && state.homeTab == HomeTab.Dms) { store.showDMs() }
+                // A poke nobody has looked at yet: its emoji on the DM tile,
+                // where the Family tile has its dot. Gone once seen (opened, or
+                // its pokes listed on any device); muted DMs never badge.
+                com.zekktris.data.Pokes.railBadge(state.pendingPokes) { state.pokeMuted(it) }?.let { emoji ->
+                    RailPokeBadge(emoji, Modifier.align(Alignment.TopEnd).padding(end = 6.dp))
+                }
+            }
             RailTile(Icons.Filled.AlternateEmail, active = home && state.homeTab == HomeTab.Mentions) { store.showMentions() }
             RailDivider()
             // Saved order + folder entries interleaved with standalone guilds
@@ -696,9 +709,10 @@ private fun voiceUser(state: AppState, userId: String): com.zekktris.data.model.
 /** The mention count on channel and DM rows: the theme's accent→accent2
  *  gradient, top left to bottom right, with the count in bg0 (iOS and web
  *  match). Not white: white on the accents is as low as about 1.7:1, while bg0
- *  clears 4.8:1 on both ends of every theme's gradient (ZkThemePrefsTest). */
+ *  clears 4.8:1 on both ends of every theme's gradient (ZkThemePrefsTest).
+ *  Also the count on the chat's "Jump to present" (ChatScreen), as on iOS. */
 @Composable
-private fun MentionCapsule(count: Int) {
+internal fun MentionCapsule(count: Int) {
     val p = ZkTheme.palette
     Text(
         if (count > 99) "99+" else "$count",
@@ -725,8 +739,18 @@ private fun channelIcon(ch: Channel): ImageVector = when {
 
 @Composable
 private fun DmListPane(store: AppStore, state: AppState, onOverlay: (DmOverlay) -> Unit) {
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        // Pokes waiting for an answer, pinned above the list rather than
+        // scrolled away with it (iOS: the slot its share banner uses).
+        PokesStrip(store, state)
+        DmListBody(store, state, onOverlay, Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun DmListBody(store: AppStore, state: AppState, onOverlay: (DmOverlay) -> Unit, modifier: Modifier) {
     Column(
-        Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
+        modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
     ) {
         QuickRow(Icons.Filled.People, "Friends") { onOverlay(DmOverlay.Friends) }
         QuickRow(Icons.Filled.CalendarMonth, "Your events") { onOverlay(DmOverlay.Events) }
@@ -815,22 +839,12 @@ private fun DmRow(store: AppStore, state: AppState, dm: Channel) {
         )
         (dm.streak ?: 0).takeIf { it > 0 }?.let { Spacer(Modifier.width(6.dp)); StreakPill(it) }
         Spacer(Modifier.weight(1f))
-        // The poke someone left while you weren't looking. Ahead of the unread
-        // indicators because it is the more specific signal: the dot says
-        // something happened, this says what. Accent-tinted (15% fill, 45%
-        // stroke, the E2EE lock idiom above) like iOS and web.
-        state.pokePills[dm.id]?.let { emoji ->
-            Text(
-                emoji,
-                fontSize = 13.sp,
-                modifier = Modifier
-                    .padding(end = 6.dp)
-                    .clip(CircleShape)
-                    .background(p.accent.copy(alpha = 0.15f))
-                    .border(1.dp, p.accent.copy(alpha = 0.45f), CircleShape)
-                    .padding(horizontal = 6.dp, vertical = 3.dp),
-            )
-        }
+        // The poke waiting here for an answer. Ahead of the unread indicators
+        // because it is the more specific signal: the dot says something
+        // happened, this says what. It stays after the DM is opened — opening
+        // isn't answering — but sits still once seen. A muted DM keeps this
+        // quiet pill even though its poke stays off the strip and badges.
+        state.pendingPokes[dm.id]?.let { poke -> PokePill(poke, Modifier.padding(end = 6.dp)) }
         val mentions = state.readStates[dm.id]?.mentionCount ?: 0
         when {
             mentions > 0 -> MentionCapsule(mentions)
@@ -868,7 +882,10 @@ private fun MentionsPane(store: AppStore, state: AppState) {
                 )
             }
         }
-        if (state.mentions.isEmpty()) {
+        // Pokes waiting for an answer lead the inbox: the same rows as the DM
+        // list's strip, muted DMs left out. Clear above is for mentions only.
+        val pokeRows = com.zekktris.data.Pokes.rows(state.pendingPokes) { state.pokeMuted(it) }
+        if (state.mentions.isEmpty() && pokeRows.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Filled.AlternateEmail, null, tint = ZkInk.ink3, modifier = Modifier.size(48.dp))
@@ -878,6 +895,18 @@ private fun MentionsPane(store: AppStore, state: AppState) {
             return
         }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+            if (pokeRows.isNotEmpty()) {
+                MentionsSectionLabel("POKES")
+                val now = System.currentTimeMillis()
+                pokeRows.forEach { PokeRow(store, state, it, now) }
+                MentionsSectionLabel("MENTIONS")
+                if (state.mentions.isEmpty()) {
+                    Text(
+                        "No mentions", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                }
+            }
             state.mentions.forEach { m ->
                 // A system_join "welcome" mention is attributed to the SERVER
                 // (guild name + icon), not the newcomer (iOS MainView.swift:4135-4146).
@@ -935,6 +964,15 @@ private fun MentionsPane(store: AppStore, state: AppState) {
             }
         }
     }
+}
+
+/** A section label in the Mentions pane (shown once it has pokes as well). */
+@Composable
+private fun MentionsSectionLabel(text: String) {
+    Text(
+        text, color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 11.sp, letterSpacing = 0.5.sp,
+        modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 4.dp),
+    )
 }
 
 // ── Shared ───────────────────────────────────────────────────────────────────

@@ -102,11 +102,13 @@ fun VoiceCallScreen(store: AppStore, state: AppState, onMinimize: () -> Unit) {
         else -> channel.name ?: "voice"
     }
     val roster = state.voiceStates.values.filter { it.channelId == state.activeVoiceChannelId }
-    // Outgoing 1:1 call: it's a DM and the peer hasn't joined voice yet → show a
-    // dedicated "Calling…" screen instead of a lone self-tile grid (iOS parity).
-    val peerJoined = roster.any { it.userId != state.me?.id }
-    val outgoing = channel?.isDM == true && !peerJoined && !state.voiceTokenMissing &&
-        state.voiceConn != com.zekktris.voice.VoiceManager.ConnState.Failed
+    // Outgoing 1:1 call: the peer hasn't joined voice yet → show a dedicated
+    // "Calling…" screen instead of a lone self-tile grid (iOS parity). The
+    // ringback's own predicate, so the two never disagree: a 1:1 DM only (a
+    // group DM never rings, so it gets the call view), and never once the
+    // peer has been in the call — their hang-up must not flash "Calling…"
+    // while the auto-hangup runs.
+    val outgoing = com.zekktris.voice.Ringback.callingOut(state)
     val conn = state.voiceConn
     val connecting = conn == com.zekktris.voice.VoiceManager.ConnState.Connecting
     val reconnecting = conn == com.zekktris.voice.VoiceManager.ConnState.Reconnecting
@@ -162,7 +164,7 @@ fun VoiceCallScreen(store: AppStore, state: AppState, onMinimize: () -> Unit) {
                         reconnecting -> "Reconnecting…"
                         connecting -> "Connecting…"
                         state.voiceTokenMissing -> "Voice not available"
-                        channel?.isDM == true && roster.size <= 1 -> "Calling…"
+                        outgoing -> "Calling…"
                         else -> "${roster.size} in voice"
                     },
                     color = if (failed) ZkStatus.dangerSoft else if (reconnecting) ZkStatus.idle else ZkInk.ink3,

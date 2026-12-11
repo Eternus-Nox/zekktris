@@ -3,6 +3,7 @@ package com.zekktris.push
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.zekktris.ZekApp
+import com.zekktris.data.Pokes
 
 /**
  * FCM entry point. The server sends Android pushes DATA-ONLY, so this runs for
@@ -38,6 +39,31 @@ class ZekMessagingService : FirebaseMessagingService() {
         }
 
         val channelId = data["channelId"]
+
+        // A poke (data.pokeEmoji): its own notification with a Poke back
+        // action, tagged poke-<channelId> ([NotificationHelper.showPoke]).
+        // Servers before 2026-12-08 send no channelId with it, only the tag.
+        // A poke without either falls through to the plain notification below.
+        data["pokeEmoji"]?.let { emoji ->
+            val pokeChannel = channelId ?: data["tag"]?.removePrefix("poke-")
+                ?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+            if (pokeChannel != null) {
+                // The app on screen has the banner and the pokes strip for it
+                // (gateway POKE): a notification as well would say it twice.
+                if (store?.isForeground == true) return
+                val variant = Pokes.variant(
+                    data["pokeType"] ?: Pokes.VARIANTS.firstOrNull { it.emoji == emoji }?.type,
+                )
+                // Older servers' body is the emoji alone, which read as nothing
+                // on a lock screen: say what happened.
+                val body = data["body"]?.takeIf { it.isNotBlank() && it != emoji } ?: "$emoji ${variant.verb}"
+                NotificationHelper.showPoke(
+                    applicationContext, pokeChannel, data["title"] ?: "Zekktris", body, variant.type,
+                )
+                return
+            }
+        }
+
         // A push for the conversation the user is LOOKING AT: sync it into the
         // open view and skip the banner — the message paints in place instead.
         if (channelId != null && store?.onPushForChannel(channelId) == true) return
@@ -61,13 +87,29 @@ class ZekMessagingService : FirebaseMessagingService() {
         val body = decrypted ?: message.notification?.body ?: data["body"].orEmpty()
         val isE2EE = data["isE2EE"] == "true"
 
+        // Sender identity for the MessagingStyle conversation notification —
+        // only on a push whose title already NAMES the sender (iOS applies the
+        // same rule). A hidden-preview push ("New message") must not put a
+        // name or a face to a message the recipient chose not to preview, and
+        // servers before 2026-12-08 still sent authorId / authorName with one.
+        val senderName = data["authorName"]?.takeIf { it.isNotBlank() && it == title }
+        val senderId = data["authorId"]?.takeIf { senderName != null }
+        // The message's photo, on the same condition: a plaintext image's
+        // address (imageUrl), or on an E2EE DM whose previews are on, its
+        // ENCRYPTED thumbnail (e2eeImageUrl), decrypted here in memory with the
+        // DM key. No key on this device: the text alone.
+        val plainImage = data["imageUrl"]?.takeIf { it.isNotBlank() }
+        val encryptedImage = data["e2eeImageUrl"]?.takeIf { it.isNotBlank() }
+        val image = when {
+            senderName == null -> null
+            plainImage != null -> NotificationImages.Source.Plain(plainImage)
+            encryptedImage != null && channelId != null && store != null ->
+                NotificationImages.Source.Encrypted { store.decryptPushImage(channelId, encryptedImage) }
+            else -> null
+        }
+
         // messageId (when the server push carries it, same field iOS reads from
         // userInfo) lets a tap deep-link to the exact message.
-        // Sender identity for the MessagingStyle conversation notification. The
-        // server sends these on the same payloads that already put the sender's
-        // NAME in the title; a preview-off E2EE push carries none of them and so
-        // falls back to a plain notification, which is the point — it must not
-        // put a face to a message the recipient chose not to preview.
         NotificationHelper.showMessage(
             applicationContext,
             channelId,
@@ -75,10 +117,12 @@ class ZekMessagingService : FirebaseMessagingService() {
             body,
             isE2EE,
             data["messageId"],
-            senderId = data["authorId"],
-            senderName = data["authorName"],
-            senderAvatarUrl = data["senderAvatar"],
+            senderId = senderId,
+            senderName = senderName,
+            senderAvatarUrl = data["senderAvatar"].takeIf { senderName != null },
             groupName = data["groupName"],
+            image = image,
+            imageCount = data["imageCount"]?.toIntOrNull()?.coerceAtLeast(1) ?: 1,
         )
     }
 }

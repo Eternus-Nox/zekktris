@@ -42,6 +42,19 @@ class PushManager(
         runCatching { NotificationHelper.clearForChannel(appContext, channelId) }
     }
 
+    /** Take down [channelId]'s poke notification: the poke was answered or
+     *  dismissed (here or, via POKE_STATE, on another device). */
+    fun clearPokeNotification(channelId: String) {
+        runCatching { NotificationHelper.cancelPoke(appContext, channelId) }
+    }
+
+    /** Drop the photos held for message notifications — [channelId]'s, or
+     *  all of them — when the key or session they came from goes. A
+     *  notification still showing keeps its text. */
+    fun dropNotificationImages(channelId: String? = null) {
+        runCatching { NotificationImages.drop(appContext, channelId) }
+    }
+
     /**
      * Dismiss the incoming-call ring. The ring is posted `setOngoing(true)`, so
      * without this the caller hanging up (or the call being answered on another

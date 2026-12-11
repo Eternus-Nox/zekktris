@@ -17,16 +17,18 @@ import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
-import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -134,13 +136,21 @@ object MediaPrep {
      * to 720p; anything else (documents, audio) passes through untouched.
      *
      * Suspends: image work runs on [Dispatchers.Default], the video export
-     * hands off to Main for Transformer's Looper.
+     * hands off to Main for Transformer's Looper. Cancelling the caller stops
+     * a video export too.
+     *
+     * [onProgress]: a video export's own fraction (0..1) while it runs — the
+     * sending bubble's "Preparing 42%…". Called on Main.
      */
-    suspend fun prepareAll(ctx: Context, inputs: List<Input>): List<Prepared> {
+    suspend fun prepareAll(
+        ctx: Context,
+        inputs: List<Input>,
+        onProgress: ((Float) -> Unit)? = null,
+    ): List<Prepared> {
         val out = ArrayList<Prepared>(inputs.size)
         for (input in inputs) {
             out += when {
-                input.mime.startsWith("video/") -> prepareVideo(ctx, input)
+                input.mime.startsWith("video/") -> prepareVideo(ctx, input, onProgress)
                 input.mime.startsWith("image/") -> withContext(Dispatchers.Default) { prepareImage(input) }
                 else -> passthrough(input, isImage = false)
             }
@@ -403,7 +413,7 @@ object MediaPrep {
      * usually the real problem), and the "keep whichever is smaller" guard
      * below means a pointless transcode costs time, never bytes.
      */
-    private suspend fun prepareVideo(ctx: Context, input: Input): Prepared {
+    private suspend fun prepareVideo(ctx: Context, input: Input, onProgress: ((Float) -> Unit)? = null): Prepared {
         if (input.bytes.size <= VIDEO_EXPORT_MIN_BYTES) return passthrough(input, isImage = false)
 
         val dir = File(ctx.cacheDir, "mediaprep").apply { mkdirs() }
@@ -416,7 +426,7 @@ object MediaPrep {
             // null = dimensions unreadable; see [runExport] for what that does.
             val target = withContext(Dispatchers.IO) { displaySize(src) }
                 ?.let { targetSize(it, VIDEO_TARGET_SHORT_SIDE) }
-            if (!runExport(ctx, src, dst, target)) {
+            if (!runExport(ctx, src, dst, target, onProgress)) {
                 return passthrough(input, isImage = false, videoExportFailed = true)
             }
             val exported = withContext(Dispatchers.IO) { dst.readBytes() }
@@ -515,10 +525,14 @@ object MediaPrep {
      * requires a thread with a Looper and delivers its callbacks there; the
      * actual encode runs on its own internal threads, so Main is not blocked.
      *
-     * If the calling coroutine is cancelled the export is left to finish and its
-     * result dropped (the temp files are deleted by the caller's `finally`
-     * either way): `Transformer.cancel()` is itself Looper-confined and calling
-     * it from an arbitrary cancellation thread would crash.
+     * If the calling coroutine is cancelled (the user stopped the send) the
+     * export is cancelled too, from the `finally` below: that runs on Main, the
+     * Looper the Transformer was built on — `Transformer.cancel()` is confined
+     * to it, and calling it from an arbitrary cancellation thread would crash.
+     * The temp files are deleted by the caller's `finally` either way.
+     *
+     * [onProgress] is polled from the Transformer ([Transformer.getProgress],
+     * on the same Looper) every [EXPORT_PROGRESS_POLL_MS] while it runs.
      *
      * A null [target] means the source dimensions could not be read. We then
      * transcode at the SOURCE resolution rather than guess a box: the bitrate
@@ -526,47 +540,70 @@ object MediaPrep {
      * a portrait clip to a third of the intended size.
      */
     @androidx.annotation.OptIn(UnstableApi::class)
-    private suspend fun runExport(ctx: Context, src: File, dst: File, target: VideoSize?): Boolean =
-        withContext(Dispatchers.Main) {
-            suspendCancellableCoroutine<Boolean> { cont ->
-                val transformer = Transformer.Builder(ctx)
-                    .setVideoMimeType(MimeTypes.VIDEO_H264)
-                    .setAudioMimeType(MimeTypes.AUDIO_AAC)
-                    .addListener(object : Transformer.Listener {
-                        override fun onCompleted(composition: Composition, result: ExportResult) {
-                            if (cont.isActive) cont.resume(true)
-                        }
+    private suspend fun runExport(
+        ctx: Context,
+        src: File,
+        dst: File,
+        target: VideoSize?,
+        onProgress: ((Float) -> Unit)? = null,
+    ): Boolean = withContext(Dispatchers.Main) {
+        val done = CompletableDeferred<Boolean>()
+        val transformer = Transformer.Builder(ctx)
+            .setVideoMimeType(MimeTypes.VIDEO_H264)
+            .setAudioMimeType(MimeTypes.AUDIO_AAC)
+            .addListener(object : Transformer.Listener {
+                override fun onCompleted(composition: Composition, result: ExportResult) {
+                    done.complete(true)
+                }
 
-                        override fun onError(
-                            composition: Composition,
-                            result: ExportResult,
-                            exception: ExportException,
-                        ) {
-                            Log.w(TAG, "video export failed", exception)
-                            if (cont.isActive) cont.resume(false)
-                        }
-                    })
-                    .build()
-                val videoEffects: List<androidx.media3.common.Effect> =
-                    if (target == null) emptyList()
-                    else listOf(
-                        Presentation.createForWidthAndHeight(
-                            target.width,
-                            target.height,
-                            Presentation.LAYOUT_SCALE_TO_FIT,
-                        ),
-                    )
-                val effects = Effects(emptyList(), videoEffects)
-                val edited = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(src)))
-                    .setEffects(effects)
-                    .build()
-                runCatching { transformer.start(edited, dst.absolutePath) }
-                    .onFailure {
-                        Log.w(TAG, "transformer.start threw", it)
-                        if (cont.isActive) cont.resume(false)
+                override fun onError(
+                    composition: Composition,
+                    result: ExportResult,
+                    exception: ExportException,
+                ) {
+                    Log.w(TAG, "video export failed", exception)
+                    done.complete(false)
+                }
+            })
+            .build()
+        val videoEffects: List<androidx.media3.common.Effect> =
+            if (target == null) emptyList()
+            else listOf(
+                Presentation.createForWidthAndHeight(
+                    target.width,
+                    target.height,
+                    Presentation.LAYOUT_SCALE_TO_FIT,
+                ),
+            )
+        val effects = Effects(emptyList(), videoEffects)
+        val edited = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(src)))
+            .setEffects(effects)
+            .build()
+        val started = runCatching { transformer.start(edited, dst.absolutePath) }
+            .onFailure { Log.w(TAG, "transformer.start threw", it) }
+            .isSuccess
+        if (!started) return@withContext false
+        val poll = onProgress?.let { report ->
+            launch {
+                val holder = ProgressHolder()
+                while (true) {
+                    delay(EXPORT_PROGRESS_POLL_MS)
+                    if (transformer.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
+                        report(holder.progress.coerceIn(0, 100) / 100f)
                     }
+                }
             }
         }
+        try {
+            done.await()
+        } finally {
+            poll?.cancel()
+            if (!done.isCompleted) runCatching { transformer.cancel() }
+        }
+    }
+
+    /** How often a running export is asked how far it is. */
+    private const val EXPORT_PROGRESS_POLL_MS = 250L
 
     // ---- reporting ----------------------------------------------------------
 

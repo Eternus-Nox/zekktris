@@ -92,6 +92,10 @@
         <receiver
             android:name=".push.CallActionReceiver"
             android:exported="false" />
+        <!-- A poke notification's "Poke back" action. Not exported either. -->
+        <receiver
+            android:name=".push.PokeBackReceiver"
+            android:exported="false" />
 
         <!-- Full-screen incoming-call ring, shown over the lock screen. -->
         <activity
@@ -110,7 +114,9 @@
             android:foregroundServiceType="microphone" />
 
         <!-- FileProvider for camera capture: the system camera app writes the
-             photo to a cache file we expose via a content:// URI. -->
+             photo to a cache file we expose via a content:// URI. Also the
+             (plaintext) photo on a message notification, which the system
+             reads from <cacheDir>/notif_images/. -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -120,6 +126,16 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- The decrypted photo of an E2EE message notification, served to the
+             system from memory (a decrypted attachment never touches disk).
+             Not exported: the notification UI reads it only through the read
+             grant the notification carries. -->
+        <provider
+            android:name=".push.NotificationImageProvider"
+            android:authorities="${applicationId}.notifimages"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!-- Small status-bar icon + channel used for system-drawn (backgrounded)
              notifications. Must match the channel we create in NotificationHelper. -->

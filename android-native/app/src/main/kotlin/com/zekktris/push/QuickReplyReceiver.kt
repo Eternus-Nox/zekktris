@@ -36,7 +36,10 @@ class QuickReplyReceiver : BroadcastReceiver() {
         store.sendQuickReply(channelId, text, isE2EE) {
             // The reply landed (or failed) — dismiss the notification either way;
             // a failed send stays queued optimistically and surfaces in-app.
-            NotificationHelper.clearForChannel(context, channelId)
+            // Best-effort, so the broadcast is always finished: a throw from
+            // the notification manager here would otherwise crash the process
+            // and leave goAsync() unfinished (as in PokeBackReceiver).
+            runCatching { NotificationHelper.clearForChannel(context, channelId) }
             pending.finish()
         }
     }

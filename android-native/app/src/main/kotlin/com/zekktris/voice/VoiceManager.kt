@@ -152,6 +152,27 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
     fun playPeerJoined() { if (!_deafened.value) sounds.play(VoiceSounds.Cue.JOIN) }
     fun playPeerLeft() { if (!_deafened.value) sounds.play(VoiceSounds.Cue.LEAVE) }
 
+    /**
+     * The caller's ringback on or off. AppStore decides WHEN
+     * ([Ringback.shouldRingback], from a store-level collector); this only
+     * refuses to start one without a live, connected room or while deafened,
+     * and starts it [Ringback.START_DELAY_MS] late so it follows the CONNECT
+     * chime. Off is immediate.
+     */
+    fun setRingback(on: Boolean) {
+        if (on && room != null && !tearingDown && !_deafened.value && _connState.value == ConnState.Connected) {
+            sounds.startRingback(Ringback.START_DELAY_MS)
+        } else {
+            sounds.stopRingback()
+        }
+    }
+
+    /** Someone else joined the LiveKit room or published audio to it: the
+     *  call was answered. Set by AppStore (it latches the call as answered —
+     *  the backup for a VOICE_STATE_UPDATE that never arrived). Called on the
+     *  events collector; the ringback is already stopped by then. */
+    @Volatile var onRemoteJoined: (() -> Unit)? = null
+
     /** The user's saved push-to-talk preference. Same SharedPreferences file +
      *  key the settings switch writes (SettingsScreen.kt), so the two cannot
      *  drift. */
@@ -360,9 +381,15 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
                     }
                 }
             }
+            // The other person reached the room: the call was answered. Stop the
+            // ringback now, not when the server's voice state arrives — a lost
+            // frame would otherwise leave it ringing over the live call, where
+            // the caller's mic can pick it up.
+            is RoomEvent.ParticipantConnected -> remoteJoined()
             // A newly-subscribed remote track: reconcile audio (deafen/mute-for-me),
             // and register a remote CAMERA video track for its tile.
             is RoomEvent.TrackSubscribed -> {
+                if (ev.track.kind == Track.Kind.AUDIO) remoteJoined()
                 applyRemoteAudio()
                 val track = ev.track
                 // Same muted guard as syncRemoteTracks: subscribing to an
@@ -401,6 +428,12 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
                 }
             else -> {}
         }
+    }
+
+    /** See [RoomEvent.ParticipantConnected] above. */
+    private fun remoteJoined() {
+        sounds.stopRingback()
+        onRemoteJoined?.invoke()
     }
 
     /** Reconcile every remote audio publication's local playback against the
@@ -458,6 +491,9 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
     suspend fun toggleDeafen() {
         if (room == null || tearingDown) return
         _deafened.value = !_deafened.value
+        // Deafened means no audio at all, the ringback included — at once,
+        // ahead of the store's collector (which restarts it on undeafen).
+        if (_deafened.value) sounds.stopRingback()
         applyRemoteAudio()
         reconcileMic()
     }
@@ -616,6 +652,9 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
     }
 
     private suspend fun performDisconnect() {
+        // The ringback stops first, ahead of the HANGUP cue below, on every
+        // path — a teardown that finds no room too (a failed connect).
+        sounds.stopRingback()
         val r = room ?: return
         tearingDown = true
         room = null

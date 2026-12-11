@@ -71,6 +71,8 @@ import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.cookies.HttpCookies
+import io.ktor.client.plugins.onDownload
+import io.ktor.client.plugins.onUpload
 import io.ktor.client.plugins.timeout
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.request.HttpRequestBuilder
@@ -78,18 +80,22 @@ import io.ktor.client.request.accept
 import io.ktor.client.request.forms.MultiPartFormDataContent
 import io.ktor.client.request.forms.formData
 import io.ktor.client.request.get
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.header
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentLength
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -485,6 +491,17 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
     /** Lift a multipart upload out of the client-wide 30 s; see
      *  [UPLOAD_REQUEST_TIMEOUT_MS]. Connect timeout stays the default. */
     private fun HttpRequestBuilder.uploadTimeout() {
+        timeout {
+            requestTimeoutMillis = UPLOAD_REQUEST_TIMEOUT_MS
+            socketTimeoutMillis = UPLOAD_SOCKET_TIMEOUT_MS
+        }
+    }
+
+    /** The same lift for an attachment download ([fetchBytes]): the request
+     *  timeout spans reading the whole body, and a 100 MB encrypted file is
+     *  a long read on a slow connection. A minute with nothing arriving still
+     *  fails it. */
+    private fun HttpRequestBuilder.downloadTimeout() {
         timeout {
             requestTimeoutMillis = UPLOAD_REQUEST_TIMEOUT_MS
             socketTimeoutMillis = UPLOAD_SOCKET_TIMEOUT_MS
@@ -959,7 +976,14 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
     )
 
     /** Send a message with attachments — the web/iOS contract: a `payload_json`
-        text field + positional `files[N]` file parts. */
+        text field + positional `files[N]` file parts.
+
+        [onProgress]: readings of the body going up, with each file's share
+        ([TransferProgress.Reading]), from the request's own byte count —
+        nothing changes on the wire. Called on the request's writer coroutine,
+        often (every chunk): the caller throttles. A replay after a 401
+        refresh sends the body again, so its readings start again from 0.
+        Cancelling the calling coroutine cancels the request. */
     suspend fun sendMessageMultipart(
         channelId: String,
         content: String,
@@ -967,6 +991,7 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         replyToId: String?,
         files: List<UploadFilePart>,
         voiceMessage: kotlinx.serialization.json.JsonObject? = null,
+        onProgress: (suspend (TransferProgress.Reading) -> Unit)? = null,
     ): Message {
         val payload = buildJsonObject {
             put("content", JsonPrimitive(content))
@@ -996,13 +1021,29 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
                 )
             }
         }
+        val payloadText = payload.toString()
+        // The parts in body order for the per-file estimate: payload_json,
+        // then each file with its encrypted thumbnail, which goes right
+        // behind it (thumbs[i] follows files[i] below).
+        val partSizes = buildList {
+            add(payloadText.encodeToByteArray().size.toLong())
+            files.forEach { add(it.bytes.size.toLong() + (it.thumbBytes?.size ?: 0)) }
+        }
         val resp = authorized(HttpMethod.Post, "/channels/$channelId/messages") {
             uploadTimeout()
+            // Ktor's body-progress plugin (installed by default) reports the
+            // bytes written. Every file part carries its size, so the total
+            // is known.
+            onProgress?.let { report ->
+                onUpload { sent, total ->
+                    report(TransferProgress.Reading(sent, total, TransferProgress.partFractions(partSizes, sent, total).drop(1)))
+                }
+            }
             setBody(
                 MultiPartFormDataContent(
                     formData {
                         append(
-                            formName("payload_json"), payload.toString(),
+                            formName("payload_json"), payloadText,
                             Headers.build { append(HttpHeaders.ContentType, "application/json") },
                         )
                         files.forEachIndexed { i, f ->
@@ -1038,11 +1079,59 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
      * by the E2EE layer to download .zke ciphertext for in-memory decryption —
      * deliberately NOT a disk-caching image loader: decrypted output must
      * never touch disk, and the ciphertext fetch stays a plain streamed GET.
+     *
+     * [onProgress]: (bytes received, Content-Length or null), as the body
+     * arrives. Lifted out of the client-wide 30 s ([downloadTimeout]): that
+     * covers reading the whole body, so a large encrypted video or file on a
+     * slow connection was cut off part-way. Cancelling the caller cancels the
+     * download (and is rethrown, never turned into a null that reads as a
+     * failed decrypt).
      */
-    suspend fun fetchBytes(absoluteUrl: String): ByteArray? = runCatching {
-        val resp = http.get(absoluteUrl)
+    suspend fun fetchBytes(
+        absoluteUrl: String,
+        onProgress: (suspend (Long, Long?) -> Unit)? = null,
+    ): ByteArray? = try {
+        val resp = http.get(absoluteUrl) {
+            downloadTimeout()
+            onProgress?.let { report -> onDownload { got, total -> report(got, total) } }
+        }
         if (resp.status.value in 200..299) resp.body<ByteArray>() else null
-    }.getOrNull()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * [fetchBytes] on a memory budget: null for a body over [maxBytes]. A
+     * declared Content-Length over it is refused before any of the body is
+     * read, and an undeclared one stops being read as soon as it passes it —
+     * [fetchBytes] would hold the whole thing first. For what a notification
+     * decrypts in the background (an E2EE push's encrypted thumbnail), where
+     * the address comes from a push. Same ciphertext-only, never-on-disk rule;
+     * the caller bounds the time.
+     */
+    suspend fun fetchBytesCapped(absoluteUrl: String, maxBytes: Long): ByteArray? = try {
+        http.prepareGet(absoluteUrl) { downloadTimeout() }.execute { resp ->
+            if (resp.status.value !in 200..299) return@execute null
+            if ((resp.contentLength() ?: 0L) > maxBytes) return@execute null
+            val body = resp.bodyAsChannel()
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = body.readAvailable(buf, 0, buf.size)
+                if (n < 0) break
+                if (n == 0 && body.isClosedForRead) break
+                out.write(buf, 0, n)
+                if (out.size() > maxBytes) return@execute null
+            }
+            out.toByteArray()
+        }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
 
     // ---- push tokens --------------------------------------------------------
 
@@ -1065,19 +1154,36 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
 
     // ---- pokes / per-DM settings ---------------------------------------------
 
-    /** Fire-and-forget nudge; the poke echoes back over the gateway (no message). */
+    /** Fire-and-forget nudge; the poke echoes back over the gateway (no message).
+     *  Throws on any refusal, not just the rate limit: a notification's Poke
+     *  back has to know it failed, and the server refuses a poke across a
+     *  block (404) or a supervision restriction (403, with its reason). */
     suspend fun poke(channelId: String, pokeType: String) {
         val resp = authorized(HttpMethod.Post, "/channels/$channelId/poke") {
             contentType(ContentType.Application.Json)
             setBody(com.zekktris.data.model.PokeBody(pokeType))
         }
         if (resp.status.value == 429) throw ApiException(429, "Easy there — wait a few seconds between pokes.")
+        if (!resp.status.isSuccess()) throw resp.apiError("Couldn't poke.")
     }
 
-    /** The last pokes RECEIVED on this DM (max 6, newest-first). */
-    suspend fun listPokes(channelId: String): List<com.zekktris.data.model.PokeHistoryEntry> =
-        authorized(HttpMethod.Get, "/channels/$channelId/pokes")
-            .decodeOrThrow<com.zekktris.data.model.PokesWrap>().pokes
+    /** The last pokes RECEIVED on this DM (max 6, newest-first), and how many
+     *  of them were unseen. Listing them marks them seen — on a server with
+     *  READY features.poke_state that includes the DM's pending poke (it stays
+     *  pending; POKE_STATE tells our other devices). */
+    suspend fun listPokes(channelId: String): com.zekktris.data.model.PokesWrap =
+        authorized(HttpMethod.Get, "/channels/$channelId/pokes").decodeOrThrow()
+
+    /** Dismiss the DM's pending poke without poking back, on all of our
+     *  devices (POKE_STATE pending: null). Idempotent. False when the server
+     *  has no such route (404: older than features.poke_state) — the caller
+     *  dismisses locally; throws on anything else. */
+    suspend fun dismissPoke(channelId: String): Boolean {
+        val resp = authorized(HttpMethod.Post, "/channels/$channelId/pokes/dismiss")
+        if (resp.status.value == 404) return false
+        if (!resp.status.isSuccess()) throw resp.apiError()
+        return true
+    }
 
     suspend fun getDmSettings(channelId: String): com.zekktris.data.model.DmChannelSettings =
         authorized(HttpMethod.Get, "/users/@me/channels/$channelId/settings").decodeOrThrow()
@@ -1117,22 +1223,14 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
     suspend fun getDmPet(channelId: String): com.zekktris.data.model.DmPetState =
         authorized(HttpMethod.Get, "/users/@me/channels/$channelId/pet").decodeOrThrow()
 
-    /**
-     * Invite the other person to adopt a pet. [color]: the egg the inviter
-     * picked (a pet colour id; servers with READY features.zekk_pet_color,
-     * others ignore it). Without one the request has no body and no
-     * Content-Type, exactly as before, and the server gives the pet its DM's
-     * colour: the server reads a body-less request as no colour, but a JSON
-     * Content-Type with an empty body is a malformed request, so the two only
-     * ever go together.
-     */
-    suspend fun inviteDmPet(channelId: String, color: String? = null): com.zekktris.data.model.PetDTO? =
-        authorized(HttpMethod.Post, "/users/@me/channels/$channelId/pet/invite") {
-            if (color != null) {
-                contentType(ContentType.Application.Json)
-                setBody(com.zekktris.data.model.PetInviteBody(color))
-            }
-        }.decodeOrThrow<com.zekktris.data.model.DmPetWrap>().pet
+    /** Invite the other person to adopt a pet. No body and no Content-Type:
+     *  pets are drawn in each viewer's own theme, so there is no colour to
+     *  send (a server that still keeps one per pet reads a body-less invite
+     *  as "no colour"; a JSON Content-Type with an empty body would be a
+     *  malformed request there). */
+    suspend fun inviteDmPet(channelId: String): com.zekktris.data.model.PetDTO? =
+        authorized(HttpMethod.Post, "/users/@me/channels/$channelId/pet/invite")
+            .decodeOrThrow<com.zekktris.data.model.DmPetWrap>().pet
 
     /** Accept the other person's invite; the egg appears. Invitee only. */
     suspend fun acceptDmPet(channelId: String): com.zekktris.data.model.PetDTO? =

@@ -438,9 +438,15 @@ data class PokeHistoryEntry(
     val recipientId: String = "",
     val createdAt: String = "",
     val initiatorName: String = "Someone",
+    /** Whether it had been looked at BEFORE this listing (the listing marks
+     *  them all seen). Null from servers older than the badge (0120): no
+     *  unseen dot then. */
+    val seen: Boolean? = null,
 )
 
-@Serializable data class PokesWrap(val pokes: List<PokeHistoryEntry> = emptyList())
+/** GET /channels/:id/pokes. [unread]: how many weren't seen before this
+ *  call (absent from servers older than the badge). */
+@Serializable data class PokesWrap(val pokes: List<PokeHistoryEntry> = emptyList(), val unread: Int? = null)
 
 // ── Per-DM settings ──────────────────────────────────────────────────────────
 @Serializable
@@ -461,14 +467,6 @@ data class DmChannelSettings(
 /** The invite / accept / decline / rename answers: `{ pet }` (null after a decline). */
 @Serializable data class DmPetWrap(val pet: PetDTO? = null)
 @Serializable data class PetRenameBody(val name: String)
-
-/** POST …/pet/invite's body: the egg the inviter picked (a pet colour id).
- *  Sent only with a colour — no colour is no body at all
- *  ([com.zekktris.data.ApiClient.inviteDmPet]). NO DEFAULT, deliberately:
- *  with encodeDefaults off, a value equal to its default is dropped from
- *  the request even when passed explicitly (the [DeviceTokenBody] trap),
- *  and the server would quietly give the pet its DM's colour instead. */
-@Serializable data class PetInviteBody(val color: String)
 
 // ── Account security ─────────────────────────────────────────────────────────
 @Serializable data class ChangePasswordBody(val currentPassword: String, val newPassword: String)

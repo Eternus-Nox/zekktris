@@ -2,7 +2,9 @@ package com.zekktris.voice
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.ToneGenerator
 import android.os.Handler
 import android.os.Looper
 import kotlin.math.exp
@@ -34,6 +36,17 @@ import kotlin.math.sin
  * PCM is synthesized once per cue and cached; playback allocates only a short
  * MODE_STATIC AudioTrack, which is released as soon as the tone finishes (and
  * unconditionally on [release] at voice disconnect).
+ *
+ * The RINGBACK ([startRingback] / [stopRingback]) is the one looping sound:
+ * the caller's "it's ringing" tone ([Ringback] has its spec). One MODE_STATIC
+ * track loops the 4 s period until stopped, always on the call stream
+ * (USAGE_VOICE_COMMUNICATION + CONTENT_TYPE_SONIFICATION, like the in-call
+ * cues), so it follows the in-call volume and the earpiece/speaker route and
+ * still plays with the ringer on silent or vibrate — call-progress audio, as
+ * in the stock dialer. Not USAGE_VOICE_COMMUNICATION_SIGNALLING: that maps to
+ * the DTMF stream, which many phones alias to the ring stream, so silent mode
+ * would mute it. If the track can't be built (some OEMs), a [ToneGenerator]
+ * plays the platform's ringback on the voice-call stream instead.
  */
 class VoiceSounds {
 
@@ -49,6 +62,8 @@ class VoiceSounds {
         const val AMBIENT_MIN_GAP_MS = 300L
         /** Long enough for the hangup tone to finish before we reclaim tracks. */
         const val END_RELEASE_DELAY_MS = 800L
+        /** The [ToneGenerator] fallback's volume (0-100), on the call stream. */
+        const val RINGBACK_TONE_VOLUME = 80
     }
 
     /** [note1Hz, note2Hz, secondsPerNote, peakGain] per the shared spec. */
@@ -73,6 +88,19 @@ class VoiceSounds {
     @Volatile private var epoch = 0
 
     private var lastAmbientAtMs = 0L
+
+    // ---- ringback state (guarded by ringLock) -----------------------------
+
+    private val ringLock = Any()
+    /** Wanted on: [startRingback] ran and no [stopRingback] since. */
+    private var ringWanted = false
+    /** Bumped by every start/stop, so a delayed start that lost the race to a
+     *  stop (an answer within the start delay) never plays. */
+    private var ringToken = 0
+    private var ringTrack: AudioTrack? = null
+    private var ringTone: ToneGenerator? = null
+    /** [Ringback.render], synthesized on first use and kept (about 128 KB). */
+    private var ringPcm: ShortArray? = null
 
     /** A call is up: route cues through the voice-communication stream. */
     fun beginCall() {
@@ -191,9 +219,103 @@ class VoiceSounds {
         runCatching { track.release() }
     }
 
-    /** Release every outstanding track — called on voice disconnect. The cached
-     *  PCM is kept (a few KB) so the next call doesn't re-synthesize. */
+    // ---- ringback -------------------------------------------------------------
+
+    /**
+     * Start the looping ringback after [delayMs] (so it follows the CONNECT
+     * chime). Idempotent while it is wanted; [stopRingback] before the delay
+     * runs out cancels it. Allocation failures fall back to [ToneGenerator],
+     * and a failure of that too is silent — never a crash in the call path.
+     */
+    fun startRingback(delayMs: Long = 0L) {
+        val token = synchronized(ringLock) {
+            if (ringWanted) return
+            ringWanted = true
+            ++ringToken
+        }
+        handler.postDelayed({ beginRingback(token) }, delayMs.coerceAtLeast(0L))
+    }
+
+    private fun beginRingback(token: Int) {
+        synchronized(ringLock) {
+            if (!ringWanted || token != ringToken || ringTrack != null || ringTone != null) return
+        }
+        val track = runCatching { loopingRingbackTrack() }.getOrNull()
+        val tone = if (track == null) {
+            runCatching {
+                ToneGenerator(AudioManager.STREAM_VOICE_CALL, RINGBACK_TONE_VOLUME).also {
+                    // The platform's ringback: region-dependent cadence (the
+                    // ANSI one is 440+480 Hz, 2 s on / 4 s off), looped by the
+                    // generator itself until stopTone().
+                    if (!it.startTone(ToneGenerator.TONE_SUP_RINGTONE)) { it.release(); error("tone refused") }
+                }
+            }.getOrNull()
+        } else null
+        val keep = synchronized(ringLock) {
+            // A stop landed while we were building: hand back what we made.
+            if (!ringWanted || token != ringToken) false
+            else { ringTrack = track; ringTone = tone; true }
+        }
+        if (!keep) {
+            track?.let { runCatching { it.stop() }; runCatching { it.release() } }
+            tone?.let { runCatching { it.stopTone() }; runCatching { it.release() } }
+        }
+    }
+
+    /** One MODE_STATIC track looping [Ringback.render] forever, playing; null
+     *  when the platform won't give us one. */
+    private fun loopingRingbackTrack(): AudioTrack? {
+        val pcm = synchronized(ringLock) { ringPcm ?: Ringback.render().also { ringPcm = it } }
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(Ringback.SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .setBufferSizeInBytes(pcm.size * 2)
+            .build()
+        // The same MODE_STATIC readiness dance as [start].
+        if (track.state == AudioTrack.STATE_UNINITIALIZED) { runCatching { track.release() }; return null }
+        track.write(pcm, 0, pcm.size)
+        if (track.state != AudioTrack.STATE_INITIALIZED ||
+            track.setLoopPoints(0, pcm.size, -1) != AudioTrack.SUCCESS
+        ) {
+            runCatching { track.release() }
+            return null
+        }
+        track.play()
+        return track
+    }
+
+    /** Stop the ringback now (and cancel a pending start). Safe from any
+     *  thread and when nothing plays. */
+    fun stopRingback() {
+        val (track, tone) = synchronized(ringLock) {
+            ringWanted = false
+            ringToken++
+            val t = ringTrack to ringTone
+            ringTrack = null
+            ringTone = null
+            t
+        }
+        track?.let { runCatching { it.stop() }; runCatching { it.release() } }
+        tone?.let { runCatching { it.stopTone() }; runCatching { it.release() } }
+    }
+
+    /** Release every outstanding track — called on voice disconnect — the
+     *  ringback's included. The cached PCM is kept (a few KB per cue, the
+     *  ringback's ~128 KB) so the next call doesn't re-synthesize. */
     fun release() {
+        stopRingback()
         val snapshot = synchronized(live) { live.toList().also { live.clear() } }
         snapshot.forEach {
             runCatching { it.stop() }

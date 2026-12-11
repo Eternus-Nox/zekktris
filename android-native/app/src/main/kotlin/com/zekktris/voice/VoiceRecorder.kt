@@ -59,7 +59,9 @@ class VoiceRecorder(private val ctx: Context) {
         val r = recorder ?: return null
         val f = file
         recorder = null; file = null
-        val durSec = (elapsedRoundSec(startMs)).coerceAtLeast(1)
+        // Clamped to what the server takes (1..300): the sheet stops the
+        // recording at the cap, and a tick's overshoot must not round past it.
+        val durSec = com.zekktris.data.VoiceNotes.clampSeconds(elapsedRoundSec(startMs))
         // stop() throws ("stop failed") when no frames were captured (sub-second
         // clip); the file is left without a valid moov atom → discard it.
         val stopped = runCatching { r.stop() }.isSuccess

@@ -4,6 +4,7 @@ import com.zekktris.data.ApiClient
 import com.zekktris.data.Disappearing
 import com.zekktris.data.Gateway
 import com.zekktris.data.LoginResult
+import com.zekktris.data.Pokes
 import com.zekktris.data.RefreshOutcome
 import com.zekktris.data.ZekkPet
 import com.zekktris.data.model.AdminGuild
@@ -35,8 +36,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -73,7 +77,8 @@ sealed class DeviceLoginOutcome {
     data class Failed(val message: String) : DeviceLoginOutcome()
 }
 
-/** Transient poke pill shown at the top of the app for ~5s. */
+/** Transient poke banner shown at the top of the app for
+ *  [com.zekktris.data.Pokes.BANNER_MS]. */
 data class PokeBanner(
     val id: String,
     val emoji: String,
@@ -133,6 +138,29 @@ data class AppState(
     val hasMoreOlderByChannel: Map<String, Boolean> = emptyMap(),
     // channelId currently prepending an older page (top spinner row).
     val loadingOlderChannelIds: Set<String> = emptySet(),
+    // channelId → where its gap starts, for a conversation whose rows are a
+    // window around an older message (a reply, mention or notification jump)
+    // that stops short of the newest: that window's newest row as fetched,
+    // and the cursor its newer pages continue from. Past it is history
+    // nothing has loaded. While a channel is here, nothing fills the gap
+    // behind the reader's back: a live message isn't put in below the window
+    // (it's counted in heldBelowGap) and the catch-ups (the 3 s poll, a push,
+    // a resume, a foreground) stand aside — merged, each 50-row chunk was
+    // followed by a reader at the window's bottom, and the chat walked
+    // itself through history. Newer pages come in as the reader nears the
+    // window's bottom (AppStore.loadNewerMessages), and the jump button reads
+    // "Jump to present" (AppStore.loadLatestWindow). iOS openWindowIsGapped.
+    val gappedWindows: Map<String, String> = emptyMap(),
+    // channelId → live messages from others held back past a gapped window's
+    // gap (see gappedWindows): the count on "Jump to present".
+    val heldBelowGap: Map<String, Int> = emptyMap(),
+    // channelId whose latest page is on its way in place of a gapped window
+    // (Jump to present, a send, a re-tap): the button's spinner.
+    val loadingLatestChannelIds: Set<String> = emptySet(),
+    // Bumped each time the open conversation's gapped window is replaced by
+    // its latest page: the reader's place went with the window's rows, so the
+    // list lands at the bottom on each bump. iOS presentWindowToken.
+    val presentWindowToken: Int = 0,
     // One-shot: message id to scroll to + flash when its channel opens
     // (mention tap / notification deep-link). Consumed by ChatScreen.
     val pendingJumpMessageId: String? = null,
@@ -153,14 +181,21 @@ data class AppState(
     val typingByChannel: Map<String, Map<String, Long>> = emptyMap(),
     val pokeBanner: PokeBanner? = null,
     /**
-     * The last poke received in each DM, as its emoji, waiting to be seen.
+     * 1:1 DM channelId → the poke waiting there for an answer (poke back,
+     * a message, or the ×), which the DM list's strip, the row pill, the
+     * chat's pending bar, the header dot, the rail badge and the Mentions
+     * pane's Pokes section all read.
      *
-     * The banner lasts five seconds, so a poke sent while the phone was in a
-     * pocket left no trace at all. This is the trace: the DM row shows the
-     * emoji until that conversation is opened. Not persisted — a nudge, not a
-     * ledger.
+     * The banner is gone in seconds, so a poke sent while the phone was in a
+     * pocket used to leave no trace. On a server with [pokeStateEnabled] this
+     * is the server's state — hydrated from the DM list (`pendingPoke`), kept
+     * live by POKE and POKE_STATE — so it survives a dead socket, a restart
+     * and another device. On an older server it lives for the session only
+     * and opening the DM clears it, as before ([com.zekktris.data.Pokes]).
      */
-    val pokePills: Map<String, String> = emptyMap(),
+    val pendingPokes: Map<String, com.zekktris.data.model.PendingPoke> = emptyMap(),
+    /** The server keeps pending pokes (READY features.poke_state). */
+    val pokeStateEnabled: Boolean = false,
     val achievementBanner: AchievementBanner? = null,
     val relationships: List<Relationship> = emptyList(),
     val profileUser: com.zekktris.data.model.PublicUser? = null,
@@ -182,12 +217,6 @@ data class AppState(
     // The server has Zekk Pets (READY features.zekk_pet). False before the
     // first READY and on servers without them: no pet UI at all then.
     val zekkPetEnabled: Boolean = false,
-    // Pets have a colour of their own there and the invite takes one (READY
-    // features.zekk_pet_color): Adopt opens the egg picker. Without it Adopt
-    // invites straight away with no colour, as before — an older server would
-    // drop a picked colour without a word. Pets draw in their own colour (or
-    // their DM's) either way.
-    val zekkPetColorEnabled: Boolean = false,
     // 1:1 DM channelId → its Zekk Pet (pet null = none) with whether the DM
     // may adopt one and its streak (absent = not fetched yet). Fed by GET /pet
     // when the DM opens, DM_PET_UPDATE (the pet alone: the eligibility from
@@ -234,6 +263,11 @@ data class AppState(
     val remoteVideo: Map<String, io.livekit.android.room.track.VideoTrack> = emptyMap(),
     val remoteScreen: Map<String, io.livekit.android.room.track.VideoTrack> = emptyMap(),
     val voiceTokenMissing: Boolean = false,
+    // The active call's channel once anyone else has been in it during this
+    // call (com.zekktris.voice.Ringback.peerSeenLatch); null otherwise and
+    // after the call. A 1:1 call whose peer answered and then left must not
+    // ring back or flash "Calling…" while the auto-hangup runs.
+    val callPeerSeenChannelId: String? = null,
     val incomingCall: IncomingCall? = null,
     val pendingVoiceChannelId: String? = null,
     // stage channels — speaker/audience rooms (iOS AppStore stage block).
@@ -285,6 +319,38 @@ class AppStore(
      *  outlive the key, and must never be written to disk. */
     private val mediaCache = com.zekktris.crypto.DecryptedMediaCache()
 
+    // ---- attachment sends in flight ------------------------------------------
+
+    /**
+     * Attachment sends in flight, by their optimistic row's id
+     * ("pending-<nonce>"): the phase and byte counts the sending bubble draws
+     * ([com.zekktris.data.TransferProgress.Upload]). A flow of its OWN, never
+     * part of [AppState], on purpose: progress ticks up to ten times a second,
+     * and every AppState emit recomposes the whole chat. Only the bubble's
+     * progress views collect this, each for its own row, so a tick redraws a
+     * ring and a percentage and nothing else (iOS UploadJob, web
+     * state/uploadProgress.ts).
+     */
+    private val _uploads = MutableStateFlow<Map<String, com.zekktris.data.TransferProgress.Upload>>(emptyMap())
+    val uploads: StateFlow<Map<String, com.zekktris.data.TransferProgress.Upload>> = _uploads.asStateFlow()
+
+    /** The work behind an upload ([cancelUpload] stops it) and what the
+     *  composer asked to hear when it ends. */
+    private class UploadWork(val job: kotlinx.coroutines.Job, val onDone: (Boolean, String?) -> Unit)
+
+    private val uploadWork = java.util.concurrent.ConcurrentHashMap<String, UploadWork>()
+
+    /** Each sending (or failed) attachment bubble's own pictures, by row id
+     *  then file index: the image bytes as prepared for upload, a Coil model;
+     *  null for a video or document, which shows a row with a bar instead.
+     *  Memory only, and dropped with the row. */
+    private val uploadPreviewBytes = java.util.concurrent.ConcurrentHashMap<String, List<ByteArray?>>()
+
+    /** Nonces of sends the user cancelled. The × can race the last bytes and
+     *  the server doesn't de-duplicate by nonce, so such a message can still be
+     *  posted: its echo is deleted instead of shown (MESSAGE_CREATE). */
+    private val cancelledUploadNonces: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     // ---- disappearing messages: state ----------------------------------------
     //
     // Declared ABOVE init on purpose: the expiry scheduler that init launches
@@ -327,6 +393,16 @@ class AppStore(
      *  never moves lastMessageId back ([rollBackLastMessage]). */
     private val tailGapped: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
+    /** Conversations with a page of newer history on its way into their
+     *  gapped window ([loadNewerMessages]). */
+    private val loadingNewer: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** channelId → a count bumped each time a jump puts a window in place of
+     *  the rows ([aroundWindow]). A latest page fetched before the jump landed
+     *  must not replace the window the reader just jumped to: the later
+     *  action wins ([loadLatestWindow]). */
+    private val windowEpoch = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
     init {
         // Fan gateway connection-state + dispatches into the store.
         scope.launch { gateway.state.collect { s -> _state.update { it.copy(gatewayState = s) } } }
@@ -355,6 +431,42 @@ class AppStore(
         scope.launch { voice.localScreen.collect { t -> _state.update { it.copy(localScreen = t) } } }
         scope.launch { voice.remoteVideo.collect { m -> _state.update { it.copy(remoteVideo = m) } } }
         scope.launch { voice.remoteScreen.collect { m -> _state.update { it.copy(remoteScreen = m) } } }
+        // Ringback — what the caller hears while a 1:1 call rings out. Driven
+        // HERE, at the store, never from a Composable: minimizing the call
+        // screen must not silence it. One decision over the whole state
+        // (Ringback.shouldRingback); distinctUntilChanged keeps the AudioTrack
+        // work to the edges. The paths that end a call (leave, eviction) also
+        // stop it synchronously, ahead of the hangup chime.
+        scope.launch {
+            _state.map { com.zekktris.voice.Ringback.shouldRingback(it) }
+                .distinctUntilChanged()
+                .collect { voice.setRingback(it) }
+        }
+        // Its cap: nobody answered within Ringback.CAP_MS → hang up with "No
+        // answer". An ordinary leave, which the server records as a missed
+        // call. Keyed on the call still ringing out (deafen doesn't stop the
+        // clock, a reconnect doesn't restart it); an answer, a decline or a
+        // hang-up cancels it.
+        scope.launch {
+            _state.map { com.zekktris.voice.Ringback.ringingOutChannel(it) }
+                .distinctUntilChanged()
+                .collectLatest { cid ->
+                    if (cid == null) return@collectLatest
+                    delay(com.zekktris.voice.Ringback.CAP_MS)
+                    if (com.zekktris.voice.Ringback.ringingOutChannel(_state.value) != cid) return@collectLatest
+                    leaveCurrentVoice()
+                    android.widget.Toast.makeText(appContext, "No answer", android.widget.Toast.LENGTH_LONG).show()
+                }
+        }
+        // Backup for a lost gateway frame: LiveKit itself saw the other person
+        // (they joined the room or published audio), so the call was answered.
+        // VoiceManager stops the tone at once; this latches it for the call.
+        voice.onRemoteJoined = {
+            _state.update { st ->
+                val cid = st.activeVoiceChannelId
+                if (cid == null || st.callPeerSeenChannelId == cid) st else st.copy(callPeerSeenChannelId = cid)
+            }
+        }
         // Premium camera-quality gate (iOS AppStore.start): give the voice layer
         // a LIVE read of the admin-configured matrix vs the signed-in tier. The
         // closure re-reads state on every call, so a gift, a lapse or a renewal
@@ -486,9 +598,13 @@ class AppStore(
         _state.value.selectedGuildId?.let { reconcileGuildVoice(it) }
         scope.launch {
             val presenceBefore = _state.value.presence
+            val pokesBefore = _state.value.pendingPokes
             val dms = runCatching { api.listDMs() }.getOrNull()
             if (dms != null) {
                 _state.update { it.copy(dms = sortDms(dms)) }
+                // A poke that landed (or was answered on another device) while
+                // the socket was asleep reaches us through the list.
+                hydratePendingPokes(dms, pokesBefore)
                 seedPresence(dms.flatMap { it.recipients ?: emptyList() }, presenceBefore)
                 registerE2EEPurgeProofsForDms()
                 // Recency (and names/avatars) may have moved on another device.
@@ -684,6 +800,9 @@ class AppStore(
             gateway.stop()
             api.clearSession()
             mediaCache.clear()
+            // And the photos decrypted for notifications (held in memory for
+            // the system to draw), with the plain ones on disk.
+            push.dropNotificationImages()
             // Contact names + faces must not outlive the session in the SYSTEM
             // share sheet, which is outside the app and outside the app lock.
             clearShareShortcuts()
@@ -715,9 +834,14 @@ class AppStore(
         relationshipsLoaded = false
         locallyBlockedIds = emptySet()
         val presenceBefore = _state.value.presence
+        val pokesBefore = _state.value.pendingPokes
         val guilds = runCatching { api.listGuilds() }.getOrDefault(emptyList())
-        val dms = runCatching { api.listDMs() }.getOrDefault(emptyList())
+        val dmsResult = runCatching { api.listDMs() }
+        val dms = dmsResult.getOrDefault(emptyList())
         _state.update { it.copy(guilds = guilds, dms = sortDms(dms)) }
+        // Only from a list that actually came back: a failed fetch's empty
+        // stand-in would read as "nothing pending" and wipe every poke.
+        dmsResult.getOrNull()?.let { hydratePendingPokes(it, pokesBefore) }
         seedPresence(dms.flatMap { it.recipients ?: emptyList() }, presenceBefore)
         registerE2EEPurgeProofsForDms()
         loadNotificationOverrides()
@@ -1025,6 +1149,7 @@ class AppStore(
             // and every decrypted plaintext derived from them.
             runCatching { e2eeStore.clearAll() }
             mediaCache.clear()
+            push.dropNotificationImages()
             // Same reason as forceSignOut: a signed-out phone must stop offering
             // this account's contacts in the system share sheet.
             clearShareShortcuts()
@@ -1246,8 +1371,10 @@ class AppStore(
                 // The target may have aged out of the cached list (opened on
                 // another device, or the shortcut outlived a closed DM).
                 if (_state.value.dms.none { it.id == channelId }) {
+                    val pokesBefore = _state.value.pendingPokes
                     runCatching { api.listDMs() }.getOrNull()?.let { fresh ->
                         _state.update { it.copy(dms = sortDms(fresh)) }
+                        hydratePendingPokes(fresh, pokesBefore)
                     }
                 }
                 if (_state.value.dms.any { it.id == channelId }) {
@@ -1643,16 +1770,27 @@ class AppStore(
 
     // ---- pokes / per-DM settings ---------------------------------------------
 
-    /** Send a poke; the server's 429 rate-limit message surfaces via onError. */
+    /** Send a poke; the server's refusal (the 429 rate limit, a block, a
+     *  supervision restriction) surfaces via onError. Poking back answers the
+     *  poke waiting for us in that DM, so it goes at once — the server
+     *  resolves it in the same step, and our other devices hear POKE_STATE. */
     fun poke(channelId: String, pokeType: String, onError: (String) -> Unit = {}) {
         scope.launch {
             runCatching { api.poke(channelId, pokeType) }
+                .onSuccess { answerPendingPoke(channelId) }
                 .onFailure { onError((it as? com.zekktris.data.ApiException)?.message ?: "Couldn't poke.") }
         }
     }
 
-    suspend fun pokeHistory(channelId: String) =
-        runCatching { api.listPokes(channelId) }.getOrDefault(emptyList())
+    /** The DM's recent pokes for the poke sheet. Listing them marks them seen
+     *  on the server, which on a poke_state server includes the DM's pending
+     *  poke (still pending, now seen): mirrored here at once rather than on
+     *  the POKE_STATE that follows. */
+    suspend fun pokeHistory(channelId: String): List<com.zekktris.data.model.PokeHistoryEntry> {
+        val wrap = runCatching { api.listPokes(channelId) }.getOrNull() ?: return emptyList()
+        if (_state.value.pokeStateEnabled) updatePendingPoke(channelId) { it?.let(Pokes::seen) }
+        return wrap.pokes
+    }
 
     fun dismissPokeBanner() = _state.update { it.copy(pokeBanner = null) }
     fun dismissAchievementBanner() = _state.update { it.copy(achievementBanner = null) }
@@ -1661,7 +1799,7 @@ class AppStore(
     fun openPokeSender() {
         val banner = _state.value.pokeBanner ?: return
         dismissPokeBanner()
-        if (banner.channelId.isNotEmpty()) selectChannel(banner.channelId)
+        if (banner.channelId.isNotEmpty()) openPokeDm(banner.channelId)
     }
 
     /** Tap the banner's emoji chip: send the SAME variant back. */
@@ -1669,6 +1807,110 @@ class AppStore(
         val banner = _state.value.pokeBanner ?: return
         dismissPokeBanner()
         if (banner.channelId.isNotEmpty()) poke(banner.channelId, banner.pokeType)
+    }
+
+    /** The strip's / pending bar's Poke back: the same variant as the poke
+     *  waiting in [channelId]. */
+    fun pokeBack(channelId: String, onError: (String) -> Unit = {}) {
+        val pending = _state.value.pendingPokes[channelId] ?: return
+        poke(channelId, pending.pokeType, onError)
+    }
+
+    /**
+     * A poke notification's Poke back, from [com.zekktris.push.PokeBackReceiver]
+     * — possibly in a process the broadcast just woke, where nothing is loaded
+     * (the request refreshes its own session, as a quick reply's does).
+     * [onDone]: null once the poke went, or why it didn't.
+     */
+    fun pokeBackFromNotification(channelId: String, pokeType: String, onDone: (String?) -> Unit) {
+        scope.launch {
+            val r = runCatching { api.poke(channelId, pokeType) }
+            if (r.isSuccess) answerPendingPoke(channelId)
+            onDone(r.exceptionOrNull()?.let { (it as? com.zekktris.data.ApiException)?.message ?: "Couldn't poke back." })
+        }
+    }
+
+    /**
+     * The × on the strip / pending bar: seen it, not poking back. Gone here at
+     * once; on a poke_state server the dismiss reaches our other devices
+     * (POKE_STATE). An older server has no such route (false): the session
+     * state was all there was. A failed request leaves it dismissed here — the
+     * next DM list brings it back if the server still holds it.
+     */
+    fun dismissPoke(channelId: String) {
+        val serverKeepsIt = _state.value.pokeStateEnabled
+        updatePendingPoke(channelId) { null }
+        push.clearPokeNotification(channelId)
+        if (serverKeepsIt) scope.launch { runCatching { api.dismissPoke(channelId) } }
+    }
+
+    /** Open the DM a poke came from (a strip row, the Mentions section, the
+     *  banner). A DM this device hasn't loaded (closed here, or new) is
+     *  opened through its poker, the way the friends list opens one. */
+    fun openPokeDm(channelId: String) {
+        val st = _state.value
+        val known = st.dms.any { it.id == channelId }
+        val initiator = st.pendingPokes[channelId]?.initiatorId?.takeIf { it.isNotEmpty() }
+        if (!known && initiator != null) openDM(initiator) else selectChannel(channelId)
+    }
+
+    /** A DM whose notifications are off ('nothing'): its pokes stay off the
+     *  banner, the strip and the badges (the server skips their push too). */
+    fun isDmMuted(channelId: String): Boolean = channelLevel(channelId, null) == "nothing"
+
+    /** Answered (poked back / a message from us): nothing pending there any
+     *  more, and its notification goes. */
+    private fun answerPendingPoke(channelId: String) {
+        if (_state.value.pendingPokes.containsKey(channelId)) updatePendingPoke(channelId) { null }
+        push.clearPokeNotification(channelId)
+    }
+
+    /**
+     * The DM is being looked at (opened, or a poke landed in it while open).
+     * On a poke_state server that marks its pending poke seen — still pending
+     * until answered — through GET …/pokes, which is also what tells our other
+     * devices (POKE_STATE); only when there is something unseen, so opening a
+     * DM costs no request otherwise. On an older server [opened] clears it, as
+     * opening a DM always did; one that lands in the open DM is just seen.
+     */
+    private fun lookAtPendingPoke(channelId: String, opened: Boolean) {
+        val st = _state.value
+        val pending = st.pendingPokes[channelId] ?: return
+        if (!st.pokeStateEnabled) {
+            updatePendingPoke(channelId) { if (opened) null else it?.let(Pokes::seen) }
+            return
+        }
+        if (pending.seen) return
+        updatePendingPoke(channelId) { it?.let(Pokes::seen) }
+        scope.launch { runCatching { api.listPokes(channelId) } }
+    }
+
+    private fun updatePendingPoke(
+        channelId: String,
+        change: (com.zekktris.data.model.PendingPoke?) -> com.zekktris.data.model.PendingPoke?,
+    ) {
+        _state.update { st ->
+            val cur = st.pendingPokes[channelId]
+            val next = change(cur)
+            when {
+                next == cur -> st
+                next == null -> st.copy(pendingPokes = st.pendingPokes - channelId)
+                else -> st.copy(pendingPokes = st.pendingPokes + (channelId to next))
+            }
+        }
+    }
+
+    /** A DM list came back: take its pending pokes (see [Pokes.hydrate]).
+     *  [before]: the map when the request left. */
+    private fun hydratePendingPokes(dms: List<Channel>, before: Map<String, com.zekktris.data.model.PendingPoke>) {
+        _state.update { st ->
+            val auth = Pokes.authoritative(st.pokeStateEnabled, dms)
+            val next = Pokes.hydrate(st.pendingPokes, before, dms, auth)
+            if (next == st.pendingPokes) st else st.copy(pendingPokes = next)
+        }
+        // One the list brought into the DM on screen is being looked at — a
+        // notification tap on a cold start opens the DM before the list is in.
+        _state.value.selectedChannelId?.takeIf { appForeground }?.let { lookAtPendingPoke(it, opened = false) }
     }
 
     /** The DM's settings (null = request failed). Also refreshes the
@@ -1760,7 +2002,7 @@ class AppStore(
             val gen = dmPetGen[channelId] ?: 0
             val error = try {
                 val pet = when (change) {
-                    is ZekkPet.Change.Invite -> api.inviteDmPet(channelId, change.color)
+                    ZekkPet.Change.Invite -> api.inviteDmPet(channelId)
                     ZekkPet.Change.Accept -> api.acceptDmPet(channelId)
                     ZekkPet.Change.Decline -> api.declineDmPet(channelId)
                     is ZekkPet.Change.Rename -> api.renameDmPet(channelId, change.name)
@@ -1881,6 +2123,7 @@ class AppStore(
         if (com.zekktris.crypto.E2EE.verifier(key) != expected) {
             e2eeStore.remove(channelId)
             mediaCache.clear()
+            push.dropNotificationImages(channelId)
             markUnlocked(channelId, false)
             return null
         }
@@ -1946,12 +2189,20 @@ class AppStore(
      * Plaintext lives in [mediaCache] ONLY (in-memory LRU) — never on disk.
      * Null when the key isn't held, the download fails, or the blob doesn't
      * verify. Crypto runs off-main; safe to call from a LaunchedEffect.
+     *
+     * [onProgress]: (bytes received, length or null) while the ciphertext
+     * downloads — for a determinate ring; not called on a cache hit. Called
+     * on the network thread.
      */
-    suspend fun decryptedAttachment(channelId: String, att: com.zekktris.data.model.Attachment): ByteArray? {
+    suspend fun decryptedAttachment(
+        channelId: String,
+        att: com.zekktris.data.model.Attachment,
+        onProgress: (suspend (Long, Long?) -> Unit)? = null,
+    ): ByteArray? {
         mediaCache.get(att.id)?.let { return it }
         val key = e2eeKeyFor(channelId) ?: return null
         val url = com.zekktris.data.Config.absoluteUrl(att.url) ?: return null
-        val blob = api.fetchBytes(url) ?: return null
+        val blob = api.fetchBytes(url, onProgress) ?: return null
         val plain = withContext(Dispatchers.Default) { com.zekktris.crypto.E2EE.decryptBytes(blob, key) }
             ?: return null
         // Don't cache stale plaintext if the key vanished while we were off-main
@@ -2034,8 +2285,9 @@ class AppStore(
             if (ok) {
                 e2eeStore.remove(channelId)
                 // Decrypted media is plaintext derived from the (now-dropped)
-                // key — it must not outlive it.
+                // key — it must not outlive it (a notification's photo neither).
                 mediaCache.clear()
+                push.dropNotificationImages(channelId)
                 _state.update { st ->
                     st.copy(
                         dms = st.dms.map { if (it.id == channelId) it.copy(e2eeEnabled = false, e2eeSalt = null, e2eeVerifier = null) else it },
@@ -2295,19 +2547,20 @@ class AppStore(
         api.userAchievements(userId)
 
     fun selectChannel(channelId: String, jumpToMessageId: String? = null) {
-        // Opening a conversation answers its poke. Separate from the read path:
-        // a poke creates no message, so a DM with nothing unread is never acked
-        // and the pill would stay on the row for good.
-        if (_state.value.pokePills.containsKey(channelId)) {
-            _state.update { it.copy(pokePills = it.pokePills - channelId) }
-        }
+        // Opening a conversation looks at its poke: seen, but still waiting
+        // for an answer (the chat's pending bar offers one). Separate from the
+        // read path: a poke creates no message, so a DM with nothing unread is
+        // never acked. An older server's session-only poke is cleared, as
+        // opening the DM always did.
+        lookAtPendingPoke(channelId, opened = true)
         // Freeze the pre-ack read pointer as the unread boundary for the
         // "New messages" divider (iOS unreadBoundaryId) — ack() below moves it.
         val preAckPointer = _state.value.readStates[channelId]?.lastMessageId
         val chanLastMessageId = (_state.value.dms.firstOrNull { it.id == channelId }
             ?: _state.value.channelsByGuild.values.asSequence().flatten().firstOrNull { it.id == channelId })
             ?.lastMessageId
-        _state.update { st ->
+        _state.update { cur ->
+            val st = openingFresh(cur, channelId)
             val boundaries = if (preAckPointer != null && chanLastMessageId != null && preAckPointer < chanLastMessageId) {
                 st.unreadBoundaryByChannel + (channelId to preAckPointer)
             } else {
@@ -2332,21 +2585,56 @@ class AppStore(
             refreshDmPet(channelId)
         }
         scope.launch {
-            val fetched = if (_state.value.messagesByChannel[channelId] == null) {
-                loadMessages(channelId)
-            } else {
-                // Cached conversation: paint instantly from cache, then top up.
-                // Use the LATEST-window merge (not the after-cursor sync) so a
-                // re-open — or a notification tap into the chat you're already
-                // in — can NEVER show the stale cache; this is the one recovery
-                // that always works. Without it, re-opening a DM showed the
-                // STALE cache until the safety-net poll fired (or never).
-                refreshOpenChannelLatest(channelId)
-            }
+            val fetched = topUpOpened(channelId, jumping = jumpToMessageId != null)
             // A newest message that was deleted or disappeared before this
             // device could load it is acked past, or its dot would stay.
             ack(channelId, Disappearing.pastTailAck(chanLastMessageId, fetched))
         }
+    }
+
+    /**
+     * [st] about to open [channelId]. A window around an older message left
+     * there ([AppState.gappedWindows]) isn't its latest page, so it isn't
+     * painted from the cache — old history first, swapped for the present a
+     * moment later, with the open's landing spent on the old rows: it goes,
+     * with its gap, and the open loads the latest page cold. Sends still in
+     * flight stay. Re-selecting the conversation already open keeps it (the
+     * open's top-up puts the present in its place instead). iOS drops such a
+     * window from its cache the same way (snapshotCurrentChannel).
+     */
+    private fun openingFresh(st: AppState, channelId: String): AppState {
+        if (channelId == st.selectedChannelId || channelId !in st.gappedWindows) return st
+        val sending = st.messagesByChannel[channelId].orEmpty().filter { it.id.startsWith("pending-") }
+        return st.copy(
+            messagesByChannel = if (sending.isEmpty()) st.messagesByChannel - channelId
+            else st.messagesByChannel + (channelId to sending),
+            gappedWindows = st.gappedWindows - channelId,
+            heldBelowGap = st.heldBelowGap - channelId,
+            // The window may have found the start of history; the latest page
+            // learns its own (older paging decides from what it fetched).
+            hasMoreOlderByChannel = st.hasMoreOlderByChannel - channelId,
+        )
+    }
+
+    /**
+     * Top up a conversation being opened. Returns the rows kept, or null
+     * when the fetch failed or stood aside.
+     *  - Not loaded: its latest page.
+     *  - A gapped window (only the conversation already open keeps one, see
+     *    [openingFresh] — a notification tap into it): the present in its
+     *    place, as its "Jump to present" would. Not when [jumping]: the jump
+     *    target decides where the reader lands.
+     *  - Cached: paint instantly from cache, then merge the LATEST window
+     *    (not the after-cursor sync), so a re-open — or a notification tap
+     *    into the chat you're already in — can NEVER show the stale cache;
+     *    this is the one recovery that always works. Without it, re-opening
+     *    a DM showed the STALE cache until the safety-net poll fired (or
+     *    never).
+     */
+    private suspend fun topUpOpened(channelId: String, jumping: Boolean): List<Message>? = when {
+        _state.value.messagesByChannel[channelId] == null -> loadMessages(channelId)
+        !jumping && channelId in _state.value.gappedWindows -> loadLatestWindow(channelId)
+        else -> refreshOpenChannelLatest(channelId)
     }
 
     /** Open (or create) a 1:1 DM and select it. With [thenCall], immediately
@@ -2362,14 +2650,16 @@ class AppStore(
             )
             _state.update {
                 val dms = (listOf(ch) + it.dms.filterNot { d -> d.id == ch.id })
-                it.copy(dms = dms, selectedGuildId = null, selectedChannelId = ch.id, guildEmojis = emptyList())
+                openingFresh(it, ch.id)
+                    .copy(dms = dms, selectedGuildId = null, selectedChannelId = ch.id, guildEmojis = emptyList())
             }
+            lookAtPendingPoke(ch.id, opened = true) // as selectChannel does
+            push.clearChannelNotifications(ch.id)
             if (thenCall) requestVoice(ch.id)
             refreshShareShortcuts()
             scope.launch { getDmSettings(ch.id) } // the header's disappearing timer
             refreshDmPet(ch.id) // and its Zekk Pet
-            val fetched = if (_state.value.messagesByChannel[ch.id] == null) loadMessages(ch.id)
-            else refreshOpenChannelLatest(ch.id)
+            val fetched = topUpOpened(ch.id, jumping = false)
             // opening a DM reads it (selectChannel does this; openDM must too)
             ack(ch.id, Disappearing.pastTailAck(knownLast, fetched))
         }
@@ -2381,9 +2671,151 @@ class AppStore(
         // API returns newest-first; store ascending (oldest→newest) for the chat view.
         val page = runCatching { api.listMessages(channelId, limit = 50) }.getOrNull()
         val msgs = dropExpired((page ?: emptyList()).reversed())
-        _state.update { it.copy(messagesByChannel = it.messagesByChannel + (channelId to msgs)) }
+        _state.update {
+            val next = it.copy(messagesByChannel = it.messagesByChannel + (channelId to msgs))
+            // The latest page: no gap below it, whatever window was here
+            // before its rows were dropped (AppState.gappedWindows).
+            if (page == null) next
+            else next.copy(gappedWindows = next.gappedWindows - channelId, heldBelowGap = next.heldBelowGap - channelId)
+        }
         if (page != null) tailGapped -= channelId
         return msgs.takeIf { page != null }
+    }
+
+    /**
+     * Replace [channelId]'s gapped window ([AppState.gappedWindows]) with its
+     * latest page — the list's "Jump to present", a send from the window, a
+     * notification tap into it — and land the list at the bottom
+     * ([AppState.presentWindowToken]: the reader's place went with the
+     * window). Sends in flight stay, and so does our own row that landed below
+     * the window while this was in flight ([Disappearing.replaceWithLatest]).
+     * A jump that put another window in place meanwhile wins: nothing
+     * changes. Returns the page kept (ascending), or null when the fetch
+     * failed (the window stays, and so does its button) or was superseded.
+     * iOS loadLatestWindow.
+     */
+    suspend fun loadLatestWindow(channelId: String): List<Message>? {
+        val epoch = windowEpoch[channelId]
+        _state.update { it.copy(loadingLatestChannelIds = it.loadingLatestChannelIds + channelId) }
+        try {
+            val page = try {
+                api.listMessages(channelId, limit = 50)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return null
+            }
+            if (windowEpoch[channelId] != epoch) return null
+            val fetched = dropExpired(page.reversed()) // API is newest-first → ascending
+            _state.update { st ->
+                st.copy(
+                    messagesByChannel = st.messagesByChannel +
+                        (channelId to Disappearing.replaceWithLatest(st.messagesByChannel[channelId].orEmpty(), fetched)),
+                    // A full page has older history behind it; the window's
+                    // own answer (maybe the start of history) is gone with it.
+                    hasMoreOlderByChannel = st.hasMoreOlderByChannel + (channelId to (page.size >= 50)),
+                    gappedWindows = st.gappedWindows - channelId,
+                    heldBelowGap = st.heldBelowGap - channelId,
+                    // Landed on whenever it is the conversation on screen,
+                    // even if newer paging met the present meanwhile: the
+                    // rows the reader was on are gone either way.
+                    presentWindowToken = if (st.selectedChannelId == channelId) {
+                        st.presentWindowToken + 1
+                    } else st.presentWindowToken,
+                )
+            }
+            tailGapped -= channelId           // the loaded rows reach the tail again
+            reconcilePointer(channelId, page) // advance unread pointer + recency
+            return fetched
+        } finally {
+            _state.update { it.copy(loadingLatestChannelIds = it.loadingLatestChannelIds - channelId) }
+        }
+    }
+
+    /**
+     * Page NEWER history into [channelId]'s gapped window
+     * ([AppState.gappedWindows]): the rows after where its gap starts, put in
+     * below. ChatScreen asks as the reader nears the window's bottom; the
+     * rows go in below them, so they read on from where they are. An empty
+     * page means the window now meets the present: the gap closes, and the
+     * poll and live messages carry on as usual. (A short page doesn't close
+     * it yet, as it does on iOS: closed by the same update that put the rows
+     * in, the list's follow would take a reader near the bottom straight
+     * down past them. The reader's next approach to the bottom asks once more
+     * and closes it without moving anything.) What a page brings is on
+     * screen below the reader, as a latest window's rows are on an open, so
+     * the open conversation reads it (iOS ackCaughtUpRows).
+     */
+    fun loadNewerMessages(channelId: String) {
+        val st0 = _state.value
+        val after = st0.gappedWindows[channelId] ?: return
+        // The present is on its way in its place: a page for this window
+        // would be dropped on arrival.
+        if (channelId in st0.loadingLatestChannelIds) return
+        if (!loadingNewer.add(channelId)) return
+        scope.launch {
+            try {
+                val page = try {
+                    api.listMessages(channelId, limit = NEWER_PAGE, after = after)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@launch
+                }
+                // `after=` comes back oldest-first; sorted all the same (by
+                // length first: the ids grew a digit once).
+                val ascending = dropExpired(page.sortedWith(compareBy({ it.id.length }, { it.id })))
+                var applied = false
+                _state.update { st ->
+                    // The window it continues is still the one loaded: not
+                    // replaced (the present, another jump) and not extended by
+                    // another page meanwhile.
+                    applied = st.gappedWindows[channelId] == after
+                    when {
+                        !applied -> st
+                        page.isEmpty() -> st.copy(
+                            gappedWindows = st.gappedWindows - channelId,
+                            heldBelowGap = st.heldBelowGap - channelId,
+                        )
+                        else -> {
+                            var rows = st.messagesByChannel[channelId].orEmpty()
+                            ascending.forEach { rows = Disappearing.upsertRow(rows, it) }
+                            st.copy(
+                                messagesByChannel = st.messagesByChannel + (channelId to rows),
+                                // Still short of the present: the gap now
+                                // starts after this page (as fetched, so a row
+                                // expired here doesn't move it back).
+                                gappedWindows = st.gappedWindows +
+                                    (channelId to (Disappearing.newestConfirmedId(page) ?: after)),
+                            )
+                        }
+                    }
+                }
+                if (!applied) return@launch
+                if (page.isEmpty()) {
+                    tailGapped -= channelId // the loaded rows reach the tail again
+                    return@launch
+                }
+                reconcilePointer(channelId, ascending.asReversed())
+                // Launched apart: this page's request must be over before the
+                // list asks for the next (it asks as soon as these rows are
+                // laid out, if the reader is still near the bottom).
+                if (appForeground && _state.value.selectedChannelId == channelId) scope.launch { ack(channelId) }
+            } finally {
+                loadingNewer.remove(channelId)
+            }
+        }
+    }
+
+    /** Sending from a gapped window ([AppState.gappedWindows]): the message
+     *  goes to the end of the conversation, not the end of this window, so
+     *  the present comes in — concurrently: the send's own row is kept by the
+     *  replace and lands at the bottom of the latest page. Discord and Slack
+     *  do the same. iOS leaveGappedWindow. */
+    private fun leaveGappedWindow(channelId: String) {
+        val st = _state.value
+        if (channelId !in st.gappedWindows || channelId in st.loadingLatestChannelIds) return
+        scope.launch { loadLatestWindow(channelId) }
     }
 
     fun refreshMessages(channelId: String) {
@@ -2404,7 +2836,7 @@ class AppStore(
         val oldest = st.messagesByChannel[channelId]?.firstOrNull { !it.id.startsWith("pending-") }?.id ?: return
         _state.update { it.copy(loadingOlderChannelIds = it.loadingOlderChannelIds + channelId) }
         scope.launch {
-            val older = runCatching { api.listMessages(channelId, limit = 50, before = oldest) }.getOrNull()
+            val older = runCatching { api.listMessages(channelId, limit = OLDER_PAGE, before = oldest) }.getOrNull()
             val ascending = older?.let { dropExpired(it.reversed()) } // API is newest-first
             var stale = false
             _state.update { s ->
@@ -2420,7 +2852,7 @@ class AppStore(
                     } else {
                         next = next.copy(
                             messagesByChannel = next.messagesByChannel + (channelId to merged),
-                            hasMoreOlderByChannel = next.hasMoreOlderByChannel + (channelId to (older.size >= 50)),
+                            hasMoreOlderByChannel = next.hasMoreOlderByChannel + (channelId to (older.size >= OLDER_PAGE)),
                         )
                     }
                 }
@@ -2450,8 +2882,32 @@ class AppStore(
     /** Load a window AROUND [messageId] and show it, for jump targets outside
      *  the loaded window (iOS `loadMessages` around: fetch). Returns true when
      *  the target is now present. */
-    suspend fun loadAround(channelId: String, messageId: String): Boolean {
-        val batch = runCatching { api.listMessages(channelId, limit = 50, around = messageId) }.getOrNull() ?: return false
+    suspend fun loadAround(channelId: String, messageId: String): Boolean =
+        aroundWindow(channelId, messageId, onlyIfFound = false) == JumpResult.Shown
+
+    /** What [jumpToOriginal] found. */
+    enum class JumpResult { Shown, Missing, Failed }
+
+    /**
+     * A tap on a reply's quote whose original isn't loaded (iOS
+     * jumpToMessage): fetch a window around it BEFORE touching anything, and
+     * only when the original is in it put that window in place of the rows
+     * ([loadAround]'s rules) — [JumpResult.Shown]. When it's gone (deleted, or
+     * past its disappearing deadline: `around` still returns its neighbours)
+     * the reader stays where they are — [JumpResult.Missing]. A fetch that
+     * failed (or a conversation left meanwhile) is [JumpResult.Failed].
+     */
+    suspend fun jumpToOriginal(channelId: String, messageId: String): JumpResult =
+        aroundWindow(channelId, messageId, onlyIfFound = true)
+
+    private suspend fun aroundWindow(channelId: String, messageId: String, onlyIfFound: Boolean): JumpResult {
+        val batch = try {
+            api.listMessages(channelId, limit = AROUND_PAGE, around = messageId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return JumpResult.Failed
+        }
         // SORT, never reverse. Only the no-cursor and `before=` forms come back
         // newest-first; the `around=` branch already returns oldest-first, so a
         // blind reverse inverts the whole transcript. iOS sorts for the same
@@ -2462,14 +2918,28 @@ class AppStore(
         // The fetch suspends, so the user may have switched channels meanwhile.
         // Committing anyway would swap a live conversation for a mid-history
         // slice of a different one (iOS guards the same way at AppStore.swift:1835).
-        if (_state.value.selectedChannelId != channelId) return false
+        if (_state.value.selectedChannelId != channelId) return JumpResult.Failed
+        val found = window.any { it.id == messageId }
+        if (onlyIfFound && !found) return JumpResult.Missing
+        // A window ends about 25 rows past its target, so it may stop short of
+        // the newest messages: then past its last row is a gap nothing has
+        // loaded (AppState.gappedWindows), starting after its newest row as
+        // fetched. iOS marks its jump windows the same way.
+        val gapEnd = if (Disappearing.aroundWindowReachesNewest(batch, messageId, AROUND_PAGE, knownLastMessageId(channelId))) {
+            null
+        } else {
+            Disappearing.newestConfirmedId(batch)
+        }
+        // A latest page fetched before this lands mustn't replace it.
+        windowEpoch.merge(channelId, 1, Int::plus)
         // REPLACE the channel's list, never merge (iOS replaces `messages` with
         // the around window). The window is a slice from the MIDDLE of history,
         // so keeping the loaded newest page alongside it leaves an unbridgeable
         // hole between the two: `before=` paging would then walk back from the
-        // window's oldest row, skipping the missing span forever (there is no
-        // load-newer path), and the transcript reads as continuous while
-        // silently jumping in time. Only optimistic sends survive — dropping a
+        // window's oldest row, skipping the missing span forever (newer paging
+        // continues from the window's own end, [loadNewerMessages]), and the
+        // transcript reads as continuous while silently jumping in time.
+        // Only optimistic sends survive — dropping a
         // message the user is still sending would look like a lost send.
         _state.update { st ->
             val nonces = window.mapNotNullTo(HashSet()) { it.nonce }
@@ -2478,13 +2948,26 @@ class AppStore(
             }
             st.copy(
                 messagesByChannel = st.messagesByChannel + (channelId to (window + pending)),
-                // A full window implies older history behind it; without this a
-                // channel already paged to its start stays flagged exhausted and
-                // could never page back from the new window.
-                hasMoreOlderByChannel = st.hasMoreOlderByChannel + (channelId to (batch.size >= 50)),
+                // Older history behind the window when its half up to the target
+                // came back full; without this a channel already paged to its
+                // start stays flagged exhausted and could never page back from
+                // the new window. Not the whole page's size: a target within
+                // half a page of the newest comes back short, and older paging
+                // then never started there (Disappearing.aroundWindowHasOlder).
+                hasMoreOlderByChannel = st.hasMoreOlderByChannel +
+                    (channelId to Disappearing.aroundWindowHasOlder(batch, messageId, AROUND_PAGE)),
+                gappedWindows = if (gapEnd != null) st.gappedWindows + (channelId to gapEnd)
+                else st.gappedWindows - channelId,
+                heldBelowGap = st.heldBelowGap - channelId,
             )
         }
-        return window.any { it.id == messageId }
+        // A slice from the middle of history doesn't reach the newest rows: a
+        // deletion in it must not roll the unread pointer back onto it
+        // ([rollBackLastMessage]'s reachTail) until a latest-window fetch tops
+        // the rows up again (refreshOpenChannelLatest clears this). iOS marks
+        // its jump windows the same way.
+        tailGapped += channelId
+        return if (found) JumpResult.Shown else JumpResult.Missing
     }
 
     /** Highest-position colored role → RGB int for the member's display name
@@ -2502,12 +2985,30 @@ class AppStore(
             ?.coerceIn(0, 0xFFFFFF)
     }
 
+    /** The newest message id this device knows of in [channelId] (its DM or
+     *  guild channel's lastMessageId), or null. */
+    private fun knownLastMessageId(channelId: String): String? {
+        val st = _state.value
+        return (st.dms.firstOrNull { it.id == channelId }
+            ?: st.channelsByGuild.values.asSequence().flatten().firstOrNull { it.id == channelId })
+            ?.lastMessageId
+    }
+
     /** Pull messages newer than what we hold and merge them (no clobber, no scroll thrash). */
     private suspend fun syncNewMessages(channelId: String) {
+        // A window around an older message (AppState.gappedWindows): "newer
+        // than the newest loaded" is its gap, not a catch-up. Filling it 50
+        // rows a tick — each chunk followed down by a reader at the window's
+        // bottom — was the chat that walked itself through history after a
+        // reply or mention jump. The reader pages it in (loadNewerMessages)
+        // or jumps to the present. Covers the 3 s poll, a push and a resume.
+        if (channelId in _state.value.gappedWindows) return
         val lastReal = _state.value.messagesByChannel[channelId]?.let(Disappearing::newestConfirmedId)
         val fresh = runCatching { api.listMessages(channelId, limit = 50, after = lastReal) }
             .getOrDefault(emptyList())
         if (fresh.isEmpty()) return
+        // (Or became one while this was in flight: a jump replaced the rows.)
+        if (channelId in _state.value.gappedWindows) return
         // SORT, don't reverse. The shape depends on the cursor: `after=` comes
         // back OLDEST-first, but the no-cursor form (lastReal == null, an empty
         // channel) comes back NEWEST-first — so neither a blind reverse nor a
@@ -2550,7 +3051,14 @@ class AppStore(
         cached conversation (incl. a notification tap) and every foreground.
         Returns the window kept (ascending), or null when the fetch failed. */
     private suspend fun refreshOpenChannelLatest(channelId: String): List<Message>? {
+        // A window around an older message (AppState.gappedWindows): the
+        // reader is reading it. Merged below it, the latest page would sit
+        // under a hole nothing fills; replacing it would pull the reader out.
+        // Its "Jump to present" — or a send — brings the present in.
+        if (channelId in _state.value.gappedWindows) return null
         val latest = runCatching { api.listMessages(channelId, limit = 50) }.getOrNull() ?: return null
+        // (Or became one while this was in flight: a jump replaced the rows.)
+        if (channelId in _state.value.gappedWindows) return null
         if (latest.isEmpty()) return latest
         // Disappeared rows are dropped BEFORE the window is computed, so a
         // cached copy inside it is pruned below like any other deletion.
@@ -2678,6 +3186,7 @@ class AppStore(
         )
         upsertMessage(channelId, optimistic)
         bumpRecency(channelId)
+        leaveGappedWindow(channelId)
         scope.launch {
             val sent = runCatching { api.sendMessage(channelId, wire, nonce, replyToId) }.getOrNull()
             if (sent != null) {
@@ -2695,6 +3204,11 @@ class AppStore(
      *  dedupes), mirroring iOS retrySend. */
     fun retrySend(channelId: String, pendingId: String) {
         val msg = _state.value.messagesByChannel[channelId]?.firstOrNull { it.id == pendingId } ?: return
+        // An attachment send isn't retried from its bubble: its files went
+        // with the send, and re-posting the caption alone used to turn it into
+        // a text message. The bubble offers Delete only; the composer already
+        // has the picks back.
+        if (msg.attachments.isNotEmpty()) return
         val nonce = msg.nonce ?: return
         val wire: String = if (dmById(channelId)?.isE2EE == true) {
             val key = e2eeKeyFor(channelId) ?: return
@@ -2712,6 +3226,7 @@ class AppStore(
 
     /** Drop a failed optimistic message locally (iOS discardFailed). */
     fun discardFailedSend(channelId: String, pendingId: String) {
+        uploadPreviewBytes.remove(pendingId)
         _state.update { st ->
             val list = st.messagesByChannel[channelId]?.filterNot { it.id == pendingId }
             st.copy(
@@ -2721,12 +3236,19 @@ class AppStore(
         }
     }
 
-    /** Send with attachments (multipart). Optimistic text bubble immediately;
-     *  the attachments render when the server echo replaces it (by nonce).
+    /** Send with attachments (multipart). The bubble goes in at once with the
+     *  attachments drawn from the device — the user's own photos under a
+     *  progress ring each, videos and documents as rows with a bar — and its
+     *  footer says where the send is: Preparing → Encrypting i/n (E2EE) →
+     *  Uploading NN% → Processing ([uploads]; ChatScreen's
+     *  PendingUploadMedia). The server's echo replaces it by nonce, as for a
+     *  text send. The bubble's × ([cancelUpload]) stops the send until the
+     *  last byte is up.
      *
      *  [onDone] reports `(ok, error)`; on a failure `error` is a user-facing
      *  sentence saying why — a photo we couldn't build a preview for, the
-     *  server's reason for refusing the upload, a timeout. */
+     *  server's reason for refusing the upload, a timeout. A cancel reports
+     *  `(false, null)`: the composer puts the picks back, with nothing to say. */
     fun sendMessageWithFiles(
         channelId: String,
         content: String,
@@ -2742,9 +3264,10 @@ class AppStore(
             e2eeKeyFor(channelId) ?: run { onDone(false, "Unlock this conversation to send."); return }
         } else null
         val nonce = UUID.randomUUID().toString()
+        val pendingId = "pending-$nonce"
         val me = _state.value.me
         val optimistic = Message(
-            id = "pending-$nonce",
+            id = pendingId,
             channelId = channelId,
             createdAt = Instant.now().toString(),
             authorId = me?.id,
@@ -2753,110 +3276,267 @@ class AppStore(
             replyToId = replyToId,
             nonce = nonce,
             expireAfterSeconds = _state.value.dmTimerByChannel[channelId],
+            // The attachments as they will land, so the real message replaces
+            // the bubble without a jump. Their urls stand for the device's own
+            // copy (TransferProgress.localUrl) and are never fetched; plaintext
+            // names and types, even in an E2EE DM — this row never leaves the
+            // device.
+            attachments = files.mapIndexed { i, f ->
+                com.zekktris.data.model.Attachment(
+                    id = "$pendingId-$i",
+                    url = com.zekktris.data.TransferProgress.localUrl(nonce, i),
+                    filename = f.filename,
+                    contentType = f.mime,
+                    size = f.bytes.size.toLong(),
+                )
+            },
         )
+        uploadPreviewBytes[pendingId] = files.map { f -> f.bytes.takeIf { f.mime.startsWith("image/") } }
+        _uploads.update { it + (pendingId to com.zekktris.data.TransferProgress.Upload()) }
         upsertMessage(channelId, optimistic)
         bumpRecency(channelId)
-        scope.launch {
-            // STEP 1 — shrink the media BEFORE anything else touches it, and in
-            // particular BEFORE encryption. Once a blob is encrypted it is
-            // opaque `application/octet-stream` to the server, which skips both
-            // the WebP backstop and the nightly compression sweep, and holds no
-            // key anyway — so this is the ONLY moment an E2EE photo or video
-            // can be made smaller. See MediaPrep for the measured 37x gap this
-            // closes. The plain path gets it too: it saves the same bytes on
-            // the way UP, and the server asks clients to do it regardless.
-            //
-            // MediaPrep does its own dispatching (image work on Default, the
-            // video export on Main for Transformer's Looper), so nothing heavy
-            // runs on this Main.immediate coroutine.
-            // OOM is caught rather than left to kill the process: a batch of
-            // large photos or a long video can exceed the heap while preparing
-            // or encrypting, and a crash loses the user's whole draft with no
-            // explanation. The composer restores the picks on a failed send.
-            val media = try {
-                com.zekktris.media.MediaPrep.prepareAll(
-                    appContext,
-                    files.map { com.zekktris.media.MediaPrep.Input(it.bytes, it.filename, it.mime) },
-                )
-            } catch (oom: OutOfMemoryError) {
-                _state.update { it.copy(failedSendIds = it.failedSendIds + optimistic.id) }
-                onDone(false, "Ran out of memory preparing these attachments. Try sending fewer at once.")
-                return@launch
-            }
-            com.zekktris.media.MediaPrep.logOutcome(media)
-
-            // Encrypt off the main thread — AES-GCM over multi-MB images plus
-            // the thumbnail re-encode would jank the composer on Main.immediate.
-            val prep: PreparedParts = if (e2eeKey != null) {
-                try {
-                    withContext(Dispatchers.Default) { encryptAll(media, e2eeKey) }
-                } catch (oom: OutOfMemoryError) {
-                    _state.update { it.copy(failedSendIds = it.failedSendIds + optimistic.id) }
-                    onDone(false, "Ran out of memory encrypting these attachments. Try sending fewer at once.")
-                    return@launch
-                }
-            } else {
-                // Plain uploads carry no client metadata: the server measures
-                // the pixels and generates the thumbnail itself.
-                PreparedParts(
-                    media.map {
-                        EncryptedPart(ApiClient.UploadFilePart(it.filename, it.mime, it.bytes), it.bytes, null)
-                    },
-                    null,
-                )
-            }
-            val prepared = prep.parts
-            val wireCaption: String? = when {
-                e2eeKey != null && content.isNotBlank() ->
-                    com.zekktris.crypto.E2EE.encrypt(content.trim(), e2eeKey)
-                else -> content.trim()
-            }
-            if (prepared == null || wireCaption == null) {
-                // Encryption (or the mandatory preview) failed — surface as a
-                // failed send, nothing uploaded.
-                _state.update { it.copy(failedSendIds = it.failedSendIds + optimistic.id) }
-                onDone(false, prep.error ?: "Encryption failed.")
-                return@launch
-            }
-            // The reason travels to the composer's toast: the server's own
-            // sentence (file over the size cap, no Attach Files permission,
-            // slow mode, rate limit) or a timeout. Every one of these used to
-            // end as a bare Failed bubble with the picks restored and nothing
-            // to say why.
-            var uploadError: String? = null
-            val sent = try {
-                api.sendMessageMultipart(channelId, wireCaption, nonce, replyToId, prepared.map { it.part })
+        leaveGappedWindow(channelId)
+        // Lazy, so the work is registered before it can end (or be cancelled).
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                sendAttachments(channelId, content, replyToId, files, e2eeKey, nonce, optimistic, onDone)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                uploadError = uploadFailureReason(e)
-                null
+                // Nothing the steps expect (they report their own failures):
+                // still a failed send with the picks back — never a bubble stuck
+                // on "Preparing…", or a crash of the whole app scope.
+                if (uploadWork.containsKey(pendingId)) failUpload(optimistic, "Couldn't send these attachments.", onDone)
+            } finally {
+                // Every way out, a throw included: the progress goes with the
+                // send. (A cancel has tidied up already — see cancelUpload.)
+                endUpload(pendingId)
             }
-            if (sent != null) {
-                // Seed the in-memory cache with the plaintext we still hold, so
-                // the sender's own encrypted images render instantly with no
-                // re-download + re-decrypt (iOS optimistic-preview behavior).
-                // Positional: the server returns attachment rows in files order
-                // (thumbnails are separate isThumbnail rows excluded from the
-                // message DTO).
-                if (e2eeKey != null) {
-                    sent.attachments.forEachIndexed { i, att ->
-                        prepared.getOrNull(i)?.let { p ->
-                            mediaCache.put(att.id, p.plainBytes)
-                            p.plainThumb?.let { mediaCache.put(att.id + ":thumb", it) }
+        }
+        uploadWork[pendingId] = UploadWork(job, onDone)
+        job.start()
+    }
+
+    /** The steps of one attachment send ([sendMessageWithFiles]), each moving
+     *  its upload's phase. Runs as the upload's own job, so the bubble's ×
+     *  reaches whichever step it is in: a video export, the encryption, or
+     *  the request. */
+    private suspend fun sendAttachments(
+        channelId: String,
+        content: String,
+        replyToId: String?,
+        files: List<ApiClient.UploadFilePart>,
+        e2eeKey: ByteArray?,
+        nonce: String,
+        optimistic: Message,
+        onDone: (Boolean, String?) -> Unit,
+    ) {
+        val pendingId = optimistic.id
+        // STEP 1 — shrink the media BEFORE anything else touches it, and in
+        // particular BEFORE encryption. Once a blob is encrypted it is
+        // opaque `application/octet-stream` to the server, which skips both
+        // the WebP backstop and the nightly compression sweep, and holds no
+        // key anyway — so this is the ONLY moment an E2EE photo or video
+        // can be made smaller. See MediaPrep for the measured 37x gap this
+        // closes. The plain path gets it too: it saves the same bytes on
+        // the way UP, and the server asks clients to do it regardless.
+        //
+        // MediaPrep does its own dispatching (image work on Default, the
+        // video export on Main for Transformer's Looper), so nothing heavy
+        // runs on this Main.immediate coroutine.
+        // OOM is caught rather than left to kill the process: a batch of
+        // large photos or a long video can exceed the heap while preparing
+        // or encrypting, and a crash loses the user's whole draft with no
+        // explanation. The composer restores the picks on a failed send.
+        val media = try {
+            com.zekktris.media.MediaPrep.prepareAll(
+                appContext,
+                files.map { com.zekktris.media.MediaPrep.Input(it.bytes, it.filename, it.mime) },
+                // A video export's own percentage: "Preparing 42%…".
+                onProgress = { f ->
+                    updateUpload(pendingId) {
+                        if (it.phase == com.zekktris.data.TransferProgress.Phase.Preparing) it.copy(prepared = f) else it
+                    }
+                },
+            )
+        } catch (oom: OutOfMemoryError) {
+            failUpload(optimistic, "Ran out of memory preparing these attachments. Try sending fewer at once.", onDone)
+            return
+        }
+        com.zekktris.media.MediaPrep.logOutcome(media)
+
+        // Encrypt off the main thread — AES-GCM over multi-MB images plus
+        // the thumbnail re-encode would jank the composer on Main.immediate.
+        val prep: PreparedParts = if (e2eeKey != null) {
+            try {
+                withContext(Dispatchers.Default) {
+                    encryptAll(media, e2eeKey) { step, steps ->
+                        updateUpload(pendingId) {
+                            it.copy(phase = com.zekktris.data.TransferProgress.Phase.Encrypting, step = step, steps = steps)
                         }
                     }
                 }
-                upsertMessage(channelId, sent)
-                _state.update { it.copy(failedSendIds = it.failedSendIds - optimistic.id) }
-            } else {
-                // Text can be retried; the file parts are gone with this scope,
-                // so a failed multipart shows Failed + Delete (retry re-sends
-                // the caption only — matching the optimistic text-only bubble).
-                _state.update { it.copy(failedSendIds = it.failedSendIds + optimistic.id) }
+            } catch (oom: OutOfMemoryError) {
+                failUpload(optimistic, "Ran out of memory encrypting these attachments. Try sending fewer at once.", onDone)
+                return
             }
-            onDone(sent != null, uploadError)
+        } else {
+            // Plain uploads carry no client metadata: the server measures
+            // the pixels and generates the thumbnail itself.
+            PreparedParts(
+                media.map {
+                    EncryptedPart(ApiClient.UploadFilePart(it.filename, it.mime, it.bytes), it.bytes, null)
+                },
+                null,
+            )
         }
+        val prepared = prep.parts
+        val wireCaption: String? = when {
+            e2eeKey != null && content.isNotBlank() ->
+                com.zekktris.crypto.E2EE.encrypt(content.trim(), e2eeKey)
+            else -> content.trim()
+        }
+        if (prepared == null || wireCaption == null) {
+            // Encryption (or the mandatory preview) failed — surface as a
+            // failed send, nothing uploaded.
+            failUpload(optimistic, prep.error ?: "Encryption failed.", onDone)
+            return
+        }
+        // Each attachment's size as it goes up (an encrypted image with its
+        // encrypted thumbnail) — what the file rows' "x of y MB" count against.
+        val sizes = prepared.map { it.part.bytes.size.toLong() + (it.part.thumbBytes?.size ?: 0) }
+        updateUpload(pendingId) {
+            it.copy(
+                phase = com.zekktris.data.TransferProgress.Phase.Uploading,
+                fileSizes = sizes,
+                perFile = sizes.map { 0f },
+            )
+        }
+        val meter = UploadMeter(pendingId)
+        // The reason travels to the composer's toast: the server's own
+        // sentence (file over the size cap, no Attach Files permission,
+        // slow mode, rate limit) or a timeout. Every one of these used to
+        // end as a bare Failed bubble with the picks restored and nothing
+        // to say why.
+        var uploadError: String? = null
+        val sent = try {
+            api.sendMessageMultipart(
+                channelId, wireCaption, nonce, replyToId, prepared.map { it.part },
+                onProgress = { meter.onReading(it) },
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            uploadError = uploadFailureReason(e)
+            null
+        }
+        if (sent != null) {
+            // Seed the in-memory cache with the plaintext we still hold, so
+            // the sender's own encrypted images render instantly with no
+            // re-download + re-decrypt (iOS optimistic-preview behavior).
+            // Positional: the server returns attachment rows in files order
+            // (thumbnails are separate isThumbnail rows excluded from the
+            // message DTO).
+            if (e2eeKey != null) {
+                sent.attachments.forEachIndexed { i, att ->
+                    prepared.getOrNull(i)?.let { p ->
+                        mediaCache.put(att.id, p.plainBytes)
+                        p.plainThumb?.let { mediaCache.put(att.id + ":thumb", it) }
+                    }
+                }
+            }
+            upsertMessage(channelId, sent)
+            uploadPreviewBytes.remove(pendingId)
+            _state.update { it.copy(failedSendIds = it.failedSendIds - optimistic.id) }
+        } else {
+            // Failed + Delete, never Retry: the files went with this send
+            // (holding up to a gigabyte of prepared parts in memory for a
+            // retry isn't an option), and the composer already has the picks
+            // and the caption back for another go. The bubble keeps its
+            // pictures so it is clear what didn't go.
+            _state.update { it.copy(failedSendIds = it.failedSendIds + optimistic.id) }
+        }
+        endUpload(pendingId)
+        onDone(sent != null, uploadError)
+    }
+
+    /** A step before the request failed: the bubble flips to Failed (+
+     *  Delete) and the composer hears why. */
+    private fun failUpload(optimistic: Message, reason: String, onDone: (Boolean, String?) -> Unit) {
+        _state.update { it.copy(failedSendIds = it.failedSendIds + optimistic.id) }
+        endUpload(optimistic.id)
+        onDone(false, reason)
+    }
+
+    /** Move upload [pendingId] on — only while it is still in flight, so a
+     *  reading that lands after the send ended can't bring it back. */
+    private fun updateUpload(
+        pendingId: String,
+        change: (com.zekktris.data.TransferProgress.Upload) -> com.zekktris.data.TransferProgress.Upload,
+    ) {
+        _uploads.update { all -> all[pendingId]?.let { all + (pendingId to change(it)) } ?: all }
+    }
+
+    /** The send behind [pendingId] is over (sent, failed or cancelled). */
+    private fun endUpload(pendingId: String) {
+        uploadWork.remove(pendingId)
+        _uploads.update { it - pendingId }
+    }
+
+    /**
+     * Readings from one upload's request, down to what the bubble can use
+     * ([com.zekktris.data.TransferProgress.shouldPublish]: about ten a second,
+     * in 1% steps, the end and a restart always). The body is up once every
+     * byte is written: Processing then — indeterminate, and no more Cancel.
+     * Called on the request's writer coroutine.
+     */
+    private inner class UploadMeter(private val pendingId: String) {
+        private var lastFraction: Float? = null
+        private var lastAtMs = 0L
+
+        @Synchronized
+        fun onReading(r: com.zekktris.data.TransferProgress.Reading) {
+            val total = r.total
+            val fraction = if (total != null && total > 0) (r.sent.toFloat() / total).coerceIn(0f, 1f) else 0f
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (!com.zekktris.data.TransferProgress.shouldPublish(lastFraction, lastAtMs, fraction, now)) return
+            lastFraction = fraction
+            lastAtMs = now
+            val done = total != null && total > 0 && r.sent >= total
+            updateUpload(pendingId) {
+                it.copy(
+                    phase = if (done) com.zekktris.data.TransferProgress.Phase.Processing
+                    else com.zekktris.data.TransferProgress.Phase.Uploading,
+                    sentBytes = r.sent,
+                    totalBytes = total,
+                    perFile = r.perFile,
+                )
+            }
+        }
+    }
+
+    /** The pictures of a sending (or failed) attachment bubble, by file index
+     *  ([sendMessageWithFiles]); empty for any other row. */
+    fun uploadPreviews(pendingId: String): List<ByteArray?> = uploadPreviewBytes[pendingId] ?: emptyList()
+
+    /**
+     * The sending bubble's ×: stop that send. The bubble goes, and the
+     * composer gets the picks back (its onDone hears `(false, null)`), as
+     * after a failure but with nothing to say. Refused once every byte is up
+     * ([com.zekktris.data.TransferProgress.Upload.canCancel]): the server may
+     * be storing the message by then. A cancel that still races the last
+     * bytes has its echo deleted ([cancelledUploadNonces]).
+     */
+    fun cancelUpload(pendingId: String) {
+        if (_uploads.value[pendingId]?.canCancel != true) return
+        val work = uploadWork.remove(pendingId) ?: return
+        val row = _state.value.messagesByChannel.values.asSequence().flatten().firstOrNull { it.id == pendingId }
+        row?.nonce?.let { cancelledUploadNonces += it }
+        work.job.cancel()
+        _uploads.update { it - pendingId }
+        uploadPreviewBytes.remove(pendingId)
+        row?.let { discardFailedSend(it.channelId, pendingId) }
+        work.onDone(false, null)
     }
 
     /** What the composer says about a multipart send that didn't go through. */
@@ -2911,9 +3591,15 @@ class AppStore(
      * be best-effort and silent. Failing the send loudly is the lesser harm:
      * the composer restores the picks, so the user just retries.
      */
-    private fun encryptAll(media: List<com.zekktris.media.MediaPrep.Prepared>, key: ByteArray): PreparedParts {
+    private fun encryptAll(
+        media: List<com.zekktris.media.MediaPrep.Prepared>,
+        key: ByteArray,
+        // Before each attachment: (1-based index, count) — "Encrypting 2/3…".
+        onStep: (Int, Int) -> Unit = { _, _ -> },
+    ): PreparedParts {
         val out = ArrayList<EncryptedPart>(media.size)
-        for (m in media) {
+        for ((i, m) in media.withIndex()) {
+            onStep(i + 1, media.size)
             if (m.isImage && m.thumbnail == null) {
                 return PreparedParts(
                     null,
@@ -2963,22 +3649,61 @@ class AppStore(
         )
     }
 
-    /** Send a recorded voice message (audio + duration/waveform metadata).
-     *  Blocked in E2EE DMs (attachment encryption is deferred). */
-    fun sendVoiceMessage(channelId: String, rec: com.zekktris.voice.VoiceRecorder.Recording, onDone: (Boolean) -> Unit = {}) {
-        if (dmById(channelId)?.isE2EE == true) { onDone(false); return }
+    /**
+     * Send a recorded voice message (audio + duration/waveform metadata).
+     *
+     * In an E2EE DM the clip is encrypted with the DM key first (iv‖ct‖tag,
+     * "<name>.zke", declared audio/mp4 — see [com.zekktris.data.VoiceNotes]).
+     * Duration and waveform stay plaintext metadata, as on iOS and web: the
+     * server checks the duration. Locked (no key) → refused with the reason,
+     * NEVER sent in the clear.
+     *
+     * [onDone] reports `(ok, error)`; on a failure `error` says why — the
+     * server's own sentence (a duration it won't take, an attachment it
+     * refuses) or the connection — so the recorder can show it and keep the
+     * clip for another try.
+     */
+    fun sendVoiceMessage(
+        channelId: String,
+        rec: com.zekktris.voice.VoiceRecorder.Recording,
+        onDone: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
+        val key: ByteArray? = if (dmById(channelId)?.isE2EE == true) {
+            e2eeKeyFor(channelId) ?: run { onDone(false, "Unlock this conversation to send."); return }
+        } else null
         val nonce = UUID.randomUUID().toString()
         val vm = buildJsonObject {
-            put("durationSeconds", JsonPrimitive(rec.durationSec))
+            put("durationSeconds", JsonPrimitive(com.zekktris.data.VoiceNotes.clampSeconds(rec.durationSec)))
             put("waveform", JsonPrimitive(rec.waveform))
         }
-        val part = ApiClient.UploadFilePart(rec.filename, "audio/mp4", rec.bytes)
+        leaveGappedWindow(channelId)
         scope.launch {
-            val sent = runCatching {
+            val part = if (key != null) {
+                // AES-GCM over a clip of up to 5 minutes (~2.5 MB) is off Main.
+                val enc = withContext(Dispatchers.Default) { com.zekktris.crypto.E2EE.encryptBytes(rec.bytes, key) }
+                    ?: run { onDone(false, "Encryption failed."); return@launch }
+                com.zekktris.data.VoiceNotes.part(rec.filename, enc, encrypted = true)
+            } else {
+                com.zekktris.data.VoiceNotes.part(rec.filename, rec.bytes, encrypted = false)
+            }
+            var error: String? = null
+            val sent = try {
                 api.sendMessageMultipart(channelId, "", nonce, null, listOf(part), vm)
-            }.getOrNull()
-            if (sent != null) { upsertMessage(channelId, sent); bumpRecency(channelId) }
-            onDone(sent != null)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = uploadFailureReason(e)
+                null
+            }
+            if (sent != null) {
+                // Our own clip plays from the plaintext we still hold — no
+                // download and decrypt of what we just sent (memory only, as
+                // every decrypted attachment).
+                if (key != null) sent.attachments.firstOrNull()?.let { mediaCache.put(it.id, rec.bytes) }
+                upsertMessage(channelId, sent)
+                bumpRecency(channelId)
+            }
+            onDone(sent != null, error)
         }
     }
 
@@ -3358,7 +4083,15 @@ class AppStore(
     fun purgeChannel(channelId: String, onDone: (Boolean) -> Unit = {}) {
         scope.launch {
             val ok = runCatching { api.purgeChannel(channelId) }.isSuccess
-            if (ok) _state.update { it.copy(messagesByChannel = it.messagesByChannel + (channelId to emptyList())) }
+            // Emptied: nothing left for a gap to sit below (a mark left behind
+            // would hold back every new message).
+            if (ok) _state.update {
+                it.copy(
+                    messagesByChannel = it.messagesByChannel + (channelId to emptyList()),
+                    gappedWindows = it.gappedWindows - channelId,
+                    heldBelowGap = it.heldBelowGap - channelId,
+                )
+            }
             onDone(ok)
         }
     }
@@ -3580,6 +4313,7 @@ class AppStore(
      *  The returned message is inserted immediately (deduped by the gateway echo). */
     suspend fun sendPoll(channelId: String, question: String, options: List<String>, multipleChoice: Boolean, durationHours: Int): String? {
         val nonce = UUID.randomUUID().toString()
+        leaveGappedWindow(channelId)
         return try {
             val msg = api.sendPoll(channelId, question.trim(), options, multipleChoice, durationHours, nonce)
             upsertMessage(channelId, msg)
@@ -3690,6 +4424,7 @@ class AppStore(
                     _state.update {
                         it.copy(
                             activeVoiceChannelId = null,
+                            callPeerSeenChannelId = null,
                             speakingUserIds = emptySet(),
                             selfMuted = false,
                             voiceStates = it.voiceStates - (it.me?.id ?: ""),
@@ -3713,6 +4448,12 @@ class AppStore(
                     st.copy(
                         voiceStates = seeded,
                         activeVoiceChannelId = channelId,
+                        // A new call (a rejoin too): seen only if someone is
+                        // in it already — answering a call has the caller
+                        // there, so the callee never hears a ringback.
+                        callPeerSeenChannelId = com.zekktris.voice.Ringback.peerSeenLatch(
+                            null, channelId, st.me?.id, seeded.values,
+                        ),
                         incomingCall = null,
                         voiceTokenMissing = res.token == null || res.wsUrl == null,
                     )
@@ -3762,8 +4503,13 @@ class AppStore(
         // A call answered from the ring on a cold start can get here before
         // loadInitial has the DM list, and an unknown channel must not be taken
         // for a plain one. Guild voice channels are always loaded by then.
-        val ch = dmById(channelId)
-            ?: runCatching { api.listDMs() }.getOrNull()?.firstOrNull { it.id == channelId }
+        val ch = dmById(channelId) ?: run {
+            val pokesBefore = _state.value.pendingPokes
+            runCatching { api.listDMs() }.getOrNull()
+                // A whole DM list is a whole set of pending pokes too.
+                ?.also { hydratePendingPokes(it, pokesBefore) }
+                ?.firstOrNull { it.id == channelId }
+        }
         // Still unknown (offline): only a DM we hold a key for can be E2EE.
         val isE2EE = ch?.isE2EE ?: (e2eeStore.key(channelId) != null)
         if (!isE2EE) return CallMedia.Plain
@@ -3781,12 +4527,16 @@ class AppStore(
         val cid = _state.value.activeVoiceChannelId ?: return
         if (leavingVoice) return
         leavingVoice = true
+        // Silence the ringback NOW, before the teardown below plays the hangup
+        // chime: the state that drives it only changes once the leave is done.
+        voice.setRingback(false)
         scope.launch {
             voice.disconnect()
             runCatching { api.leaveVoice(cid) }
             _state.update {
                 it.copy(
                     activeVoiceChannelId = null,
+                    callPeerSeenChannelId = null,
                     speakingUserIds = emptySet(),
                     selfMuted = false,
                     voiceTokenMissing = false,
@@ -3906,6 +4656,7 @@ class AppStore(
                     _state.update {
                         it.copy(
                             activeVoiceChannelId = null,
+                            callPeerSeenChannelId = null,
                             speakingUserIds = emptySet(),
                             selfMuted = false,
                             voiceTokenMissing = false,
@@ -4091,6 +4842,21 @@ class AppStore(
         return runCatching { com.zekktris.crypto.E2EE.decrypt(wire, key) }.getOrNull()
     }
 
+    /**
+     * The photo of an E2EE push: fetch the ENCRYPTED thumbnail at [url] (the
+     * push's `e2eeImageUrl` — only sent while previews are on for this DM)
+     * and decrypt it with the channel key, in memory: the plaintext never
+     * touches disk (com.zekktris.push.NotificationImages serves it to the
+     * system from memory). Null without the key on this device, over
+     * [PUSH_IMAGE_MAX_BYTES] (a 480px thumbnail is a few dozen KB), on a
+     * failed download or a blob that doesn't verify. The caller bounds the time.
+     */
+    suspend fun decryptPushImage(channelId: String, url: String): ByteArray? {
+        val key = e2eeKeyFor(channelId) ?: return null
+        val blob = api.fetchBytesCapped(url, PUSH_IMAGE_MAX_BYTES) ?: return null
+        return withContext(Dispatchers.Default) { com.zekktris.crypto.E2EE.decryptBytes(blob, key) }
+    }
+
     /** Send an inline notification quick-reply. Uses the push's explicit [isE2EE]
      *  flag + the stored key (state may not be loaded), so an E2EE DM reply is
      *  never sent in plaintext. [onDone] fires with success once the POST lands
@@ -4118,14 +4884,20 @@ class AppStore(
         push.cancelIncomingCall(channelId)
     }
 
-    /** The server dropped us from our own call → tear down LiveKit locally. */
+    /** The server dropped us from our own call → tear down LiveKit locally.
+     *  A declined outgoing call ends here (the decline evicts the caller):
+     *  the ringback stops at once, before the teardown's hangup chime. */
     private fun handleSelfVoiceEnd() {
+        voice.setRingback(false)
         scope.launch { voice.disconnect() }
         // A ring posted by the push (cold process) outlives the call itself —
         // clear it here too or it hangs around after the call has ended.
         _state.value.activeVoiceChannelId?.let { clearRingFor(it) }
         _state.update {
-            it.copy(activeVoiceChannelId = null, speakingUserIds = emptySet(), selfMuted = false, voiceTokenMissing = false)
+            it.copy(
+                activeVoiceChannelId = null, callPeerSeenChannelId = null,
+                speakingUserIds = emptySet(), selfMuted = false, voiceTokenMissing = false,
+            )
         }
     }
 
@@ -4212,7 +4984,8 @@ class AppStore(
             val ch = runCatching { api.openDM(userId) }.getOrNull() ?: return@launch
             _state.update {
                 val dms = listOf(ch) + it.dms.filterNot { d -> d.id == ch.id }
-                it.copy(dms = dms, selectedGuildId = null, selectedChannelId = ch.id, guildEmojis = emptyList())
+                openingFresh(it, ch.id)
+                    .copy(dms = dms, selectedGuildId = null, selectedChannelId = ch.id, guildEmojis = emptyList())
             }
             // The header's disappearing timer and Zekk Pet, as openDM fetches them.
             scope.launch { getDmSettings(ch.id) }
@@ -4539,11 +5312,20 @@ class AppStore(
                 }
             }
             "MESSAGE_CREATE", "MESSAGE_UPDATE" -> decodeMessage(d.data)?.let { m ->
+                // The echo of an attachment send the user cancelled, which beat
+                // the cancel to the server: cancelled means not sent, so it is
+                // deleted rather than shown (its MESSAGE_DELETE follows).
+                if (d.type == "MESSAGE_CREATE" && m.nonce != null && cancelledUploadNonces.remove(m.nonce)) {
+                    scope.launch { runCatching { api.deleteMessage(m.channelId, m.id) } }
+                    return@let
+                }
                 // An update (an edit, an embed resolving, a poll tally) only
                 // patches a row that is loaded, as web does: one for a row
                 // older than the loaded window would otherwise land at its
                 // top, and history paging would skip everything between.
-                upsertMessage(m.channelId, m, insert = d.type == "MESSAGE_CREATE")
+                // A new message past a gapped window's gap is held back
+                // (upsertMessage), not put in below it.
+                val held = upsertMessage(m.channelId, m, insert = d.type == "MESSAGE_CREATE")
                 if (d.type == "MESSAGE_CREATE") {
                     // Advance the channel/DM's lastMessageId so unread state is
                     // computed against the true latest — not a pointer that only
@@ -4589,10 +5371,30 @@ class AppStore(
                             } else st
                         }
                     }
-                    // A message arriving in the conversation we're actively viewing
-                    // is already read — advance the ack so an open chat can never
-                    // flip to unread under us.
-                    if (appForeground && _state.value.selectedChannelId == m.channelId) {
+                    // Our own live message in a 1:1 DM answers the poke waiting
+                    // there, from whichever of our devices sent it (the server
+                    // says so in POKE_STATE too; this is just sooner). Not a
+                    // scheduled message firing: Pokes.answeredBy. Only 1:1 DMs
+                    // ever hold one, so holding one is the 1:1 test.
+                    val pokeWaits = m.channelId in _state.value.pendingPokes
+                    if (Pokes.answeredBy(m, _state.value.me?.id, pokeWaits)) answerPendingPoke(m.channelId)
+                    if (held) {
+                        // Below a gapped window's gap: counted on "Jump to
+                        // present" — not our own (from another device), nor a
+                        // quiet notice — and never acked: that would start a
+                        // disappearing countdown for a row the reader can't
+                        // see. Counted only while the gap is still there.
+                        if (authorId != _state.value.me?.id && !Disappearing.isNotice(m) && !ZekkPet.isNotice(m)) {
+                            _state.update { st ->
+                                if (m.channelId !in st.gappedWindows) st
+                                else st.copy(heldBelowGap = st.heldBelowGap +
+                                    (m.channelId to ((st.heldBelowGap[m.channelId] ?: 0) + 1)))
+                            }
+                        }
+                    } else if (appForeground && _state.value.selectedChannelId == m.channelId) {
+                        // A message arriving in the conversation we're actively
+                        // viewing is already read — advance the ack so an open
+                        // chat can never flip to unread under us.
                         scope.launch { ack(m.channelId) }
                     }
                 }
@@ -4628,7 +5430,15 @@ class AppStore(
                 _state.update { st ->
                     val map = st.voiceStates.toMutableMap()
                     if (vs.channelId == null) map.remove(vs.userId) else map[vs.userId] = vs
-                    st.copy(voiceStates = map)
+                    // Latched in this same update, so the ringback can't see the
+                    // peer gone without having seen them there: a quick answer
+                    // and hang-up mustn't ring the caller again.
+                    st.copy(
+                        voiceStates = map,
+                        callPeerSeenChannelId = com.zekktris.voice.Ringback.peerSeenLatch(
+                            st.callPeerSeenChannelId, st.activeVoiceChannelId, meId, map.values,
+                        ),
+                    )
                 }
                 if (vs.userId == meId && vs.channelId == null && _state.value.activeVoiceChannelId != null) {
                     handleSelfVoiceEnd(); return
@@ -4690,32 +5500,62 @@ class AppStore(
             }
             "POKE" -> {
                 // Snake_case: { channel_id, poke_type, emoji, initiator_id,
-                // initiator_name }. Broadcast to the whole DM audience INCLUDING
-                // the sender — skip our own echo.
-                val obj = d.data?.jsonObject ?: return
-                val initiator = obj["initiator_id"]?.jsonPrimitive?.contentOrNull
-                if (initiator == _state.value.me?.id) return
+                // initiator_name, id, created_at } (no id / created_at from a
+                // server without poke_state). Broadcast to the whole DM
+                // audience INCLUDING the poker.
+                val e = Pokes.parseEvent(d.data) ?: return
+                val cid = e.channelId
+                if (e.initiatorId == _state.value.me?.id) {
+                    // Our own poke, from this or another of our devices. Poking
+                    // back answers the poke waiting for us there (a poke_state
+                    // server also says so in POKE_STATE).
+                    if (cid.isNotEmpty()) answerPendingPoke(cid)
+                    return
+                }
+                val openOnScreen = appForeground && cid.isNotEmpty() && _state.value.selectedChannelId == cid
+                val muted = cid.isNotEmpty() && isDmMuted(cid)
+                // The pending poke outlives the banner: it is what the poke
+                // leaves behind for someone who wasn't looking at the screen.
+                if (cid.isNotEmpty()) {
+                    updatePendingPoke(cid) {
+                        Pokes.afterPoke(it, e, Instant.now().toString(), "local-${UUID.randomUUID()}")
+                    }
+                    // Landed in the DM on screen: its pending bar shows it, so
+                    // it has been seen. After a beat: the server stores the
+                    // poke just AFTER sending this event, and the listing that
+                    // marks it seen must find it there.
+                    if (openOnScreen) {
+                        scope.launch {
+                            delay(POKE_SEEN_DELAY_MS)
+                            if (appForeground && _state.value.selectedChannelId == cid) lookAtPendingPoke(cid, opened = false)
+                        }
+                    }
+                }
+                if (!Pokes.showsBanner(openOnScreen, muted)) return
                 val banner = PokeBanner(
                     id = UUID.randomUUID().toString(),
-                    emoji = obj["emoji"]?.jsonPrimitive?.contentOrNull ?: "👉",
-                    name = obj["initiator_name"]?.jsonPrimitive?.contentOrNull ?: "Someone",
-                    channelId = obj["channel_id"]?.jsonPrimitive?.contentOrNull ?: "",
-                    pokeType = obj["poke_type"]?.jsonPrimitive?.contentOrNull ?: "poke",
+                    emoji = e.emoji,
+                    name = e.initiatorName,
+                    channelId = cid,
+                    pokeType = e.pokeType,
                 )
-                // The pill outlives the banner: it is what the poke leaves
-                // behind for someone who wasn't looking at the screen.
-                _state.update {
-                    it.copy(
-                        pokeBanner = banner,
-                        pokePills = if (banner.channelId.isEmpty()) it.pokePills
-                                    else it.pokePills + (banner.channelId to banner.emoji),
-                    )
-                }
-                // Auto-dismiss after 5s; a newer poke mid-display owns dismissal.
+                _state.update { it.copy(pokeBanner = banner) }
+                // Auto-dismiss (the same time on every platform); a newer poke
+                // mid-display owns dismissal.
                 scope.launch {
-                    delay(5_000)
+                    delay(Pokes.BANNER_MS)
                     _state.update { if (it.pokeBanner?.id == banner.id) it.copy(pokeBanner = null) else it }
                 }
+            }
+            "POKE_STATE" -> {
+                // Our pending poke on one DM, now — seen, answered or
+                // dismissed on any of our devices (servers with poke_state;
+                // only ever sent to our own connections). A new poke comes as
+                // POKE, never here.
+                val s = Pokes.parseState(d.data) ?: return
+                updatePendingPoke(s.channelId) { cur -> Pokes.afterState(cur, s.pending) }
+                // Answered or dismissed elsewhere: its notification goes too.
+                if (s.pending == null) push.clearPokeNotification(s.channelId)
             }
             "ACHIEVEMENT_UNLOCK" -> {
                 // Only sent to our own connections. Payload (snake-free): { id,
@@ -5086,6 +5926,13 @@ class AppStore(
         // live message removed meanwhile can't move lastMessageId back past
         // them; the open one's refresh below clears its mark.
         tailGapped += _state.value.messagesByChannel.keys
+        // Whether this server keeps pending pokes, settled BEFORE the DM list
+        // below is fetched: that list's pending pokes replace ours only when
+        // it does (Pokes.authoritative).
+        val pokeStateOn = (d as? kotlinx.serialization.json.JsonObject)?.get("features")
+            ?.let { runCatching { api.json.decodeFromJsonElement<com.zekktris.data.model.ReadyFeatures>(it) }.getOrNull() }
+            ?.pokeState == true
+        if (_state.value.pokeStateEnabled != pokeStateOn) _state.update { it.copy(pokeStateEnabled = pokeStateOn) }
         // guilds/private_channels in READY are ID-only stubs; refetch the real
         // trees, and reconcile the open channel (a fresh READY replays nothing).
         scope.launch {
@@ -5136,17 +5983,13 @@ class AppStore(
         }
         val obj = d?.jsonObject ?: return
         // Capabilities come with every READY (a RESUMED keeps the last): a
-        // server without Zekk Pets shows no pet UI, and one without pet
-        // colours no egg picker. On a reconnect the open DM's pet is
-        // refetched — a DM_PET_UPDATE may have been missed, and a DM selected
-        // before the first READY couldn't fetch it yet.
+        // server without Zekk Pets shows no pet UI. On a reconnect the open
+        // DM's pet is refetched — a DM_PET_UPDATE may have been missed, and a
+        // DM selected before the first READY couldn't fetch it yet.
         val features = obj["features"]
             ?.let { runCatching { api.json.decodeFromJsonElement<com.zekktris.data.model.ReadyFeatures>(it) }.getOrNull() }
         val petsOn = features?.zekkPet == true
-        val petColorsOn = features?.zekkPetColor == true
-        if (_state.value.zekkPetEnabled != petsOn || _state.value.zekkPetColorEnabled != petColorsOn) {
-            _state.update { it.copy(zekkPetEnabled = petsOn, zekkPetColorEnabled = petColorsOn) }
-        }
+        if (_state.value.zekkPetEnabled != petsOn) _state.update { it.copy(zekkPetEnabled = petsOn) }
         _state.value.selectedChannelId?.let { refreshDmPet(it) }
         // Our chosen status may have been changed on another device while this
         // one was away. Only the choice: READY's `effectiveStatus` can predate
@@ -5196,12 +6039,19 @@ class AppStore(
 
     /** Merge [msg] into [channelId]'s rows, kept in id order with optimistic
      *  sends last ([Disappearing.upsertRow]). [insert] false: only replace a
-     *  row that is already there. */
-    private fun upsertMessage(channelId: String, msg: Message, insert: Boolean = true) {
+     *  row that is already there. Returns true when a new row was held back
+     *  instead: it lies past a gapped window's gap ([AppState.gappedWindows]),
+     *  where it would sit under a hole nothing fills — it comes in with the
+     *  window's newer pages or the present. Decided in the same update as the
+     *  write, so a jump landing on another thread can't slip in between. A
+     *  row already there (an edit, an optimistic send's echo) still updates. */
+    private fun upsertMessage(channelId: String, msg: Message, insert: Boolean = true): Boolean {
         // A row whose disappearing deadline has passed is gone: never
         // (re)inserted, and an existing copy goes with it.
         val expired = dropExpired(listOf(msg)).isEmpty()
+        var held = false
         _state.update { st ->
+            held = false
             val list = st.messagesByChannel[channelId] ?: if (insert) emptyList() else return@update st
             val idx = Disappearing.rowIndex(list, msg)
             if (expired) {
@@ -5214,8 +6064,13 @@ class AppStore(
                 )
             }
             if (idx < 0 && !insert) return@update st
+            if (idx < 0 && Disappearing.isPastGap(msg.id, st.gappedWindows[channelId])) {
+                held = true
+                return@update st
+            }
             st.copy(messagesByChannel = st.messagesByChannel + (channelId to Disappearing.upsertRow(list, msg)))
         }
+        return held
     }
 
     // ---- disappearing messages: local expiry ---------------------------------
@@ -5450,9 +6305,32 @@ class AppStore(
     private companion object {
         const val OPEN_CHANNEL_POLL_MS = 3_000L
 
+        /** Rows per older-history page (the server's cap, as on iOS): half
+         *  the round trips while scrolling up, and a page lands well before a
+         *  fast flick reaches the top. A full page means more lies behind it. */
+        const val OLDER_PAGE = 100
+
+        /** Rows fetched `around` a jump target (mention, notification,
+         *  reply), as on iOS: half before it, half after. */
+        const val AROUND_PAGE = 50
+
+        /** Rows per newer page paged into a gapped jump window
+         *  ([loadNewerMessages]), as an older page (and iOS). */
+        const val NEWER_PAGE = 100
+
         /** The expiry scheduler wakes a hair after a deadline, so the
          *  wall-clock re-check in [pruneExpired] sees it as passed. */
         const val EXPIRY_SLACK_MS = 50L
+
+        /** The most ciphertext [decryptPushImage] will hold for a
+         *  notification's photo: an encrypted thumbnail is 480px (tens of
+         *  KB); anything near this isn't one. */
+        const val PUSH_IMAGE_MAX_BYTES = 3L * 1024 * 1024
+
+        /** How long a poke that lands in the open DM waits before it is
+         *  marked seen (GET …/pokes): the server sends the event before it
+         *  stores the poke. */
+        const val POKE_SEEN_DELAY_MS = 1_500L
 
         /**
          * How long [refreshShareShortcuts] waits before republishing. Every

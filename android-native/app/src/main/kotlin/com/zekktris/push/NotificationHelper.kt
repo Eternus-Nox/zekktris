@@ -19,6 +19,8 @@ import com.zekktris.MainActivity
 import com.zekktris.R
 import com.zekktris.share.ShareShortcuts
 import com.zekktris.ui.theme.ZkThemePrefs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -35,6 +37,11 @@ object NotificationHelper {
 
     private const val NOTIFICATION_ID = 1
     private const val CALL_NOTIFICATION_ID = 4300
+    private const val POKE_NOTIFICATION_ID = 4310
+
+    /** What a message notification waits for the sender's face and its photo,
+     *  each — side by side, inside the ~10 s FCM gives the whole message. */
+    private const val MEDIA_TIMEOUT_MS = 4_000L
 
     /** Low-importance channel for the ongoing-call foreground-service notification. */
     const val CALL_CHANNEL_ID = "zk_call"
@@ -46,9 +53,15 @@ object NotificationHelper {
     const val KEY_REPLY_TEXT = "zk_reply_text"
     const val ACTION_REPLY = "com.zekktris.action.REPLY"
     const val ACTION_DECLINE_CALL = "com.zekktris.action.DECLINE_CALL"
+    const val ACTION_POKE_BACK = "com.zekktris.action.POKE_BACK"
     const val EXTRA_CHANNEL_ID = "zk_channel_id"
     const val EXTRA_IS_E2EE = "zk_is_e2ee"
     const val EXTRA_ANSWER_CALL_CHANNEL_ID = "answerCallChannelId"
+    // A poke notification's Poke back (read back in PokeBackReceiver): what
+    // to send, and what to show again if it doesn't go.
+    const val EXTRA_POKE_TYPE = "zk_poke_type"
+    const val EXTRA_POKE_TITLE = "zk_poke_title"
+    const val EXTRA_POKE_BODY = "zk_poke_body"
 
     fun notificationChannelId(context: Context): String =
         context.getString(R.string.default_notification_channel_id)
@@ -98,10 +111,13 @@ object NotificationHelper {
      * Post a message notification with an inline Reply action. [channelId] routes
      * a tap (and the reply) back to the right conversation; [isE2EE] tells the
      * reply handler to encrypt on-device before sending.
-     */
-    /**
+     *
+     * [image]: the message's photo, if the push named one ([NotificationImages]);
+     * [imageCount]: how many photos the message has, for its label.
+     *
      * MUST be called off the main thread — it blocks briefly on the sender's
-     * avatar. [ZekMessagingService.onMessageReceived] already runs on a worker.
+     * avatar and the photo. [ZekMessagingService.onMessageReceived] already
+     * runs on a worker.
      */
     fun showMessage(
         context: Context,
@@ -114,6 +130,8 @@ object NotificationHelper {
         senderName: String? = null,
         senderAvatarUrl: String? = null,
         groupName: String? = null,
+        image: NotificationImages.Source? = null,
+        imageCount: Int = 1,
     ) {
         if (!canPost(context)) return
         ensureChannel(context)
@@ -134,9 +152,9 @@ object NotificationHelper {
         val builder = NotificationCompat.Builder(context, notificationChannelId(context))
             .setSmallIcon(R.drawable.ic_stat_notify)
             // The viewer's theme accent, read at post time so it is the theme
-            // in force now. Every non-call push comes through here: DMs,
-            // mentions, pokes, friend requests, streak warnings, event
-            // reminders, achievement unlocks.
+            // in force now. Every push but a call or a poke ([showPoke], which
+            // matches it) comes through here: DMs, mentions, friend requests,
+            // streak warnings, event reminders, achievement unlocks.
             .setColor(ZkThemePrefs.accentArgb(context))
             .setContentTitle(title)
             .setContentText(body)
@@ -157,28 +175,51 @@ object NotificationHelper {
         // that fell out of the published set, or a guild channel), the styling
         // still applies and only the Conversations placement is lost.
         val displayName = senderName?.takeIf { it.isNotBlank() } ?: title
+        // Blocking, bounded: this runs on the FCM worker thread, and a
+        // notification nobody can see yet is worth a moment's wait. The face
+        // and the photo load side by side, each under its own timeout, so a
+        // slow server costs one of them (or both), never the notification.
+        val (icon, photo) = runBlocking {
+            val face = async(Dispatchers.IO) {
+                senderId?.let { id ->
+                    withTimeoutOrNull(MEDIA_TIMEOUT_MS) {
+                        ShareShortcuts.personIcon(context, id, displayName, senderAvatarUrl)
+                    }
+                }
+            }
+            val pic = async(Dispatchers.IO) {
+                image?.let { src -> withTimeoutOrNull(MEDIA_TIMEOUT_MS) { NotificationImages.prepare(context, channelId, src) } }
+            }
+            face.await() to pic.await()
+        }
         val sender = Person.Builder()
             .setKey(senderId ?: displayName)   // stable across a rename
             .setName(displayName)
-            .apply {
-                // Blocking, bounded: this runs on the FCM worker thread, and a
-                // notification nobody can see yet is worth a moment's wait. A
-                // timeout costs the face, never the notification.
-                val icon = senderId?.let { id ->
-                    runBlocking {
-                        withTimeoutOrNull(3_000) {
-                            ShareShortcuts.personIcon(context, id, displayName, senderAvatarUrl)
-                        }
-                    }
-                }
-                if (icon != null) setIcon(icon)
-            }
+            .apply { if (icon != null) setIcon(icon) }
             .build()
         val style = NotificationCompat.MessagingStyle(
             // "You" is the local participant. Only ever rendered for messages
             // attributed to us, which this notification never carries.
             Person.Builder().setName("You").build(),
-        ).addMessage(body, System.currentTimeMillis(), sender)
+        )
+        val now = System.currentTimeMillis()
+        val photoUri = photo?.uri
+        if (photoUri != null) {
+            // Android 9+: the photo inline, as a message of its own under its
+            // label ("📷 Photo", "📷 3 photos"), after the caption when there
+            // is one. Without a caption the server's body IS that label (in a
+            // server channel with "  ·  #channel" after it, which the
+            // conversation title already says).
+            val label = photoLabel(imageCount)
+            val captioned = body.isNotBlank() && body != label && !body.startsWith("$label  ·  ")
+            if (captioned) style.addMessage(body, now, sender)
+            style.addMessage(NotificationCompat.MessagingStyle.Message(label, now, sender).setData(photo.mime, photoUri))
+        } else {
+            style.addMessage(body, now, sender)
+            // Android 8–8.1 draw no picture in a conversation: the photo is the
+            // notification's large icon there.
+            if (photo != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) builder.setLargeIcon(photo.bitmap)
+        }
         // A guild channel (or group DM) names itself; a 1:1 is named by its
         // sender, so it gets no conversation title at all.
         if (!groupName.isNullOrBlank()) {
@@ -214,6 +255,73 @@ object NotificationHelper {
 
         NotificationManagerCompat.from(context)
             .notify(channelId ?: "zekktris", NOTIFICATION_ID, builder.build())
+        // This replaced the conversation's notification. Without a photo of
+        // its own (a text message, or one whose photo couldn't be had), the
+        // photo the old one showed is read by nothing now: it goes, with the
+        // system's read of it (NotificationImages.prepare only drops it when
+        // a newer photo takes its place). After notify, so the replaced
+        // notification never loses its picture while it is still up. Never
+        // for a push without a conversation: null drops every photo.
+        if (channelId != null && photo?.uri == null) runCatching { NotificationImages.drop(context, channelId) }
+    }
+
+    /** A photo message's label, as the server words it for the push body. */
+    private fun photoLabel(count: Int) = if (count > 1) "📷 $count photos" else "📷 Photo"
+
+    private fun pokeTag(channelId: String) = "poke-$channelId"
+
+    /**
+     * A poke from [title] in [channelId]: its own notification — tagged
+     * poke-<channelId>, so a newer poke from that DM replaces it rather than
+     * stacking, and opening the DM takes it down ([clearForChannel]) — with a
+     * Poke back action that answers with the same [pokeType] without opening
+     * the app ([PokeBackReceiver]). A tap opens the DM.
+     *
+     * [note]: shown instead of [body], quietly, when a Poke back from here
+     * didn't go (its reason), so it can be tried again.
+     */
+    fun showPoke(context: Context, channelId: String, title: String, body: String, pokeType: String, note: String? = null) {
+        if (!canPost(context)) return
+        ensureChannel(context)
+        val open = PendingIntent.getActivity(
+            context,
+            pokeTag(channelId).hashCode(),
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("channelId", channelId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val pokeBack = PendingIntent.getBroadcast(
+            context,
+            ("pokeback-$channelId").hashCode(),
+            Intent(context, PokeBackReceiver::class.java).apply {
+                action = ACTION_POKE_BACK
+                putExtra(EXTRA_CHANNEL_ID, channelId)
+                putExtra(EXTRA_POKE_TYPE, pokeType)
+                putExtra(EXTRA_POKE_TITLE, title)
+                putExtra(EXTRA_POKE_BODY, body)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = NotificationCompat.Builder(context, notificationChannelId(context))
+            .setSmallIcon(R.drawable.ic_stat_notify)
+            .setColor(ZkThemePrefs.accentArgb(context))
+            .setContentTitle(title)
+            .setContentText(note ?: body)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+            .setContentIntent(open)
+            .addAction(R.drawable.ic_stat_notify, "Poke back", pokeBack)
+        if (note != null) builder.setOnlyAlertOnce(true).setSilent(true)
+        NotificationManagerCompat.from(context).notify(pokeTag(channelId), POKE_NOTIFICATION_ID, builder.build())
+    }
+
+    /** Take down [channelId]'s poke notification (answered, dismissed, or
+     *  Poke back tapped). */
+    fun cancelPoke(context: Context, channelId: String) {
+        NotificationManagerCompat.from(context).cancel(pokeTag(channelId), POKE_NOTIFICATION_ID)
     }
 
     /**
@@ -306,16 +414,22 @@ object NotificationHelper {
      * Dismiss any delivered notifications for [channelId] once the user has read
      * the conversation. Notifications are tagged with the channel id, so we sweep
      * the active set and cancel every notification carrying that tag (plus our
-     * own known (tag,id) as a fallback if the tag was stripped).
+     * own known (tag,id) as a fallback if the tag was stripped) — and its poke,
+     * tagged poke-<channelId>: the DM is open, and its pending bar offers the
+     * Poke back. The photos those notifications showed go with them.
      */
     fun clearForChannel(context: Context, channelId: String) {
-        val mgr = context.getSystemService(NotificationManager::class.java) ?: return
-        runCatching {
-            mgr.activeNotifications.forEach { sbn ->
-                if (sbn.tag == channelId) mgr.cancel(sbn.tag, sbn.id)
+        val mgr = context.getSystemService(NotificationManager::class.java)
+        if (mgr != null) {
+            runCatching {
+                mgr.activeNotifications.forEach { sbn ->
+                    if (sbn.tag == channelId || sbn.tag == pokeTag(channelId)) mgr.cancel(sbn.tag, sbn.id)
+                }
             }
         }
         NotificationManagerCompat.from(context).cancel(channelId, NOTIFICATION_ID)
+        cancelPoke(context, channelId)
+        runCatching { NotificationImages.drop(context, channelId) }
     }
 
     private fun canPost(context: Context): Boolean =

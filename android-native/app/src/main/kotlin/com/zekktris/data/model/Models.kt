@@ -122,12 +122,17 @@ data class ReadyFeatures(
     /** Zekk Pets (GET/POST /users/@me/channels/:id/pet…, DM_PET_UPDATE,
      *  'system_pet' notices). No pet UI at all without it. */
     @SerialName("zekk_pet") val zekkPet: Boolean = false,
-    /** Pets have a colour of their own ([PetDTO.color], the same for both
-     *  people) and POST …/pet/invite takes an optional `{ color }`: Adopt
-     *  opens the egg picker. Without it Adopt invites with no body, as
-     *  before, and a pet with no colour draws in its DM's colour
-     *  ([com.zekktris.data.ZekkPetArt.colorForChannel]). */
-    @SerialName("zekk_pet_color") val zekkPetColor: Boolean = false,
+    // `zekk_pet_color` (servers from 2026-11-13 to 2026-12-08: pets with a
+    // colour of their own and an egg picker) is deliberately not read: pets
+    // are drawn in each viewer's own theme, and the invite never sends a
+    // colour, so it changes nothing here. Current servers don't send it.
+    /** Pending pokes: the DM list carries each 1:1 DM's unanswered poke
+     *  ([Channel.pendingPoke]), POKE carries the stored poke's `id` /
+     *  `created_at`, POKE_STATE keeps this user's devices in step, and
+     *  POST …/pokes/dismiss exists. Without it a poke only lives for the
+     *  session: set by the live POKE, cleared when its DM is opened
+     *  ([com.zekktris.data.Pokes]). */
+    @SerialName("poke_state") val pokeState: Boolean = false,
 )
 
 @Serializable
@@ -359,6 +364,11 @@ data class Channel(
     // Whether the server holds a purge-proof hash (never the hash itself).
     // false on an encrypted DM ⇒ register ours once we hold the key. null on older servers.
     val e2eePurgeProofSet: Boolean? = null,
+    /** 1:1 DMs on the DM list only: the newest poke the current user got here
+     *  and hasn't answered. Absent when nothing is pending, and from servers
+     *  without READY features.poke_state. AppStore copies it into
+     *  `pendingPokes`, which is what the UI reads; this copy goes stale. */
+    val pendingPoke: PendingPoke? = null,
 ) {
     val isE2EE: Boolean get() = e2eeEnabled == true
     val isDM: Boolean get() = type == "dm" || type == "group_dm"
@@ -370,6 +380,38 @@ data class Channel(
     val isThread: Boolean get() = type == "thread" || parentId != null && (type == "public_thread" || type == "private_thread")
     val isTextLike: Boolean get() = !isVoice && !isCategory
 }
+
+/**
+ * A 1:1 DM's PENDING poke (servers with READY features.poke_state): the
+ * newest poke the current user got there in the last 72 hours and hasn't
+ * answered — by poking back, sending a message there, or dismissing it.
+ * Opening the DM doesn't answer it; looking at its pokes (GET …/pokes) only
+ * marks it [seen]. The DM list's `pendingPoke` (camelCase); POKE_STATE sends
+ * the same fields snake_case, read by [com.zekktris.data.Pokes.parseState].
+ * [pokeType] stays a plain string so a variant a newer server adds can't
+ * fail the DM list's decode.
+ */
+@Serializable
+data class PendingPoke(
+    /** The newest pending poke's id (snowflake) — the POKE event's `id`. A
+     *  server without poke_state sends none; the app then makes one up
+     *  ("local-…") for the session. */
+    val id: String,
+    /** poke | heart | wave | like | fire. */
+    val pokeType: String = "poke",
+    val emoji: String = "👉",
+    /** Who poked: the other person in the DM. */
+    val initiatorId: String = "",
+    /** ISO-8601. */
+    val createdAt: String = "",
+    /** Unanswered pokes in this DM (1..6). */
+    val count: Int = 1,
+    /** Every one of them has been looked at. */
+    val seen: Boolean = false,
+    /** Never on the wire: the poker's name as the live POKE gave it, for a
+     *  DM this device hasn't loaded yet (the strip names the row with it). */
+    val initiatorName: String? = null,
+)
 
 @Serializable
 data class Attachment(
@@ -511,8 +553,9 @@ data class Message(
  *  `durationMs` / `initiatorId`; the disappearing-messages notice (type
  *  'system_disappearing') carries `timerSeconds` (0 = turned off) and
  *  `initiatorId`; the Zekk Pet notice (type 'system_pet', kind 'pet')
- *  carries `event`, `petName`, `stage`, `actorId` (null for what the
- *  server's daily check caused: asleep, ran_away) and `petColor`. */
+ *  carries `event`, `petName`, `stage` and `actorId` (null for what the
+ *  server's daily check caused: asleep, ran_away). Its `petColor` (servers
+ *  from 2026-11-13) isn't read: the glyph is drawn in the viewer's theme. */
 @Serializable
 data class MessageMetadata(
     val kind: String? = null,
@@ -525,21 +568,14 @@ data class MessageMetadata(
     val petName: String? = null,
     val stage: String? = null,
     val actorId: String? = null,
-    /** The pet's colour when the notice was posted (a pet colour id). A
-     *  plain string, so one a newer server adds can't fail the decode.
-     *  Absent on notices from before pets had colours and from older
-     *  servers: the glyph then takes the DM's colour
-     *  ([com.zekktris.data.ZekkPet.noticeColor]). */
-    val petColor: String? = null,
 )
 
 // ── Zekk Pet ─────────────────────────────────────────────────────────────────
 // The shared pet of a 1:1 DM (packages/client/src/types.ts PetDTO & co).
 // Server-authoritative: the app shows these values and never works out
-// points, level, status or mood itself. status / stage / mood / task keys /
-// color stay plain strings so a value a newer server adds can't fail the
-// decode; com.zekktris.data.ZekkPet maps them (unknown → egg / happy /
-// skipped / the DM's colour).
+// points, level, status or mood itself. status / stage / mood / task keys stay
+// plain strings so a value a newer server adds can't fail the decode;
+// com.zekktris.data.ZekkPet maps them (unknown → egg / happy / skipped).
 
 /** One person's `chatty` count today, capped at the goal. */
 @Serializable
@@ -572,13 +608,8 @@ data class PetDTO(
     /** Who sent the adoption invite. */
     val invitedBy: String? = null,
     val name: String = "Zekk",
-    /** The pet's own colour (a pet colour id: default | sunset | forest |
-     *  crimson | blossom | amethyst), the same for both people. Null, with
-     *  no default, when an older server sends none; it may also be an id
-     *  this app doesn't know, from a newer one. Either way the pet draws in
-     *  its DM's colour ([com.zekktris.data.ZekkPet.artColor]), never the
-     *  viewer's theme, so both people still see the same egg. */
-    val color: String? = null,
+    // The `color` servers still send (a per-pet colour, 2026-11-13 on) is not
+    // decoded: each viewer draws the pet in their own Appearance theme.
     val level: Int = 0,
     /** egg | baby | kid | teen | adult | legendary. */
     val stage: String = "egg",

@@ -260,10 +260,4 @@ private fun PokeBannerView(
     }
 }
 
-private fun pokeBannerVerb(t: String) = when (t) {
-    "heart" -> "sent you a heart"
-    "wave" -> "waved at you"
-    "like" -> "liked you"
-    "fire" -> "sent you fire"
-    else -> "poked you"
-}
+private fun pokeBannerVerb(t: String) = com.zekktris.data.Pokes.variant(t).verb

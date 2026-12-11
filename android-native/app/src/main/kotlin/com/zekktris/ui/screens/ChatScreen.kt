@@ -140,13 +140,30 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.unit.Dp
+import com.zekktris.data.TransferProgress
 import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.data.ApiClient
 import com.zekktris.data.Config
 import com.zekktris.data.Disappearing
+import com.zekktris.data.Pokes
 import com.zekktris.data.ZekkPet
 import com.zekktris.data.model.Attachment
 import com.zekktris.data.model.Channel
@@ -179,6 +196,11 @@ import com.zekktris.crypto.E2EE
 import com.zekktris.util.ProfanityFilter
 
 private const val AVATAR_LANE = 52 // avatar area width so grouped lines align
+// How close (in rows) to a gapped window's bottom the reader gets before its
+// next newer page is fetched: a little early, so reading on rarely meets the
+// end, yet not so early that landing on a jump target (about 25 rows from its
+// window's end) fetches before the reader has moved.
+private const val NEWER_LOOKAHEAD_ROWS = 10
 private val QUICK_REACTIONS = listOf("👍", "❤️", "😂", "🎉", "😮", "😢", "🙏", "🔥")
 
 private fun isRecent(createdAt: String, seconds: Long): Boolean =
@@ -186,15 +208,11 @@ private fun isRecent(createdAt: String, seconds: Long): Boolean =
         java.time.Duration.between(java.time.Instant.parse(createdAt), java.time.Instant.now()).seconds < seconds
     }.getOrDefault(true)
 
-// Poke variants (keep in sync with server POKE_VARIANTS / iOS PokeVariant).
-private val POKE_VARIANTS = listOf("poke" to "👉", "heart" to "❤️", "wave" to "👋", "like" to "👍", "fire" to "🔥")
-private fun pokeEmoji(t: String) = POKE_VARIANTS.firstOrNull { it.first == t }?.second ?: "👉"
-private fun pokeVerb(t: String) = when (t) {
-    "heart" -> "sent you a heart"; "wave" -> "waved at you"; "like" -> "liked you"; "fire" -> "sent you fire"; else -> "poked you"
-}
-private fun pokeSentVerb(t: String) = when (t) {
-    "heart" -> "sent a heart"; "wave" -> "waved"; "like" -> "liked them"; "fire" -> "sent fire"; else -> "poked them"
-}
+// Poke variants: com.zekktris.data.Pokes (in step with the server's
+// POKE_VARIANTS and iOS PokeVariant).
+private fun pokeEmoji(t: String) = Pokes.variant(t).emoji
+private fun pokeVerb(t: String) = Pokes.variant(t).verb
+private fun pokeSentVerb(t: String) = Pokes.variant(t).sentVerb
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -361,20 +379,21 @@ fun ChatScreen(store: AppStore, state: AppState) {
             onPet = { showPet = true },
         )
         Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
+        // The poke waiting here for an answer (1:1 DMs): Poke back or ✕. It
+        // stays while the DM is open — looking at it isn't answering it.
+        if (channel?.type == "dm" && channelId != null) {
+            state.pendingPokes[channelId]?.let { poke ->
+                com.zekktris.ui.components.PokePendingBar(store, state, channelId, poke)
+            }
+        }
         // Zekk Pet adopt / invite bar (dismissible for the session). Keyed by
-        // channel so a pending action (or an open egg picker) never carries
-        // over to another DM. Adopt opens the egg picker only on a server
-        // that keeps the colour (READY features.zekk_pet_color).
+        // channel so a pending action never carries over to another DM.
         if (petsHere && channelId != null) {
             ZekkPet.banner(petState, state.me?.id, petPeerName)
                 ?.takeIf { ZekkPet.bannerKey(channelId, it.kind) !in state.petBannersDismissed }
                 ?.let { banner ->
                     androidx.compose.runtime.key(channelId) {
-                        PetAdoptBanner(
-                            store, channelId, banner,
-                            canAct = petState?.canAct ?: true,
-                            pickColor = state.zekkPetColorEnabled,
-                        )
+                        PetAdoptBanner(store, channelId, banner, canAct = petState?.canAct ?: true)
                     }
                 }
         }
@@ -652,8 +671,9 @@ private fun ForwardSheet(state: AppState, onPick: (String) -> Unit, onDismiss: (
 @Composable
 private fun PokeSheet(store: AppStore, channelId: String, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
+    val ctx = LocalContext.current
     var history by remember { mutableStateOf<List<com.zekktris.data.model.PokeHistoryEntry>?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    // Listing them marks them seen (and the DM's pending poke with them).
     LaunchedEffect(channelId) { history = store.pokeHistory(channelId) }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 28.dp)) {
@@ -663,8 +683,18 @@ private fun PokeSheet(store: AppStore, channelId: String, onDismiss: () -> Unit)
                 h == null -> Text("Loading…", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 13.sp, modifier = Modifier.padding(vertical = 10.dp))
                 h.isEmpty() -> Text("No pokes yet — say hi below.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 13.sp, modifier = Modifier.padding(vertical = 10.dp))
                 else -> Column(Modifier.padding(vertical = 8.dp)) {
+                    // An unseen dot on the pokes nobody had looked at before
+                    // this listing (servers older than the badge say nothing:
+                    // no dots, and no room kept for them).
+                    val dots = h.any { it.seen != null }
                     h.forEach { e ->
                         Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (dots) {
+                                Box(
+                                    Modifier.padding(end = 6.dp).size(6.dp).clip(CircleShape)
+                                        .background(if (e.seen == false) p.accent else Color.Transparent),
+                                )
+                            }
                             Text(pokeEmoji(e.pokeType), fontSize = 15.sp)
                             Text(e.initiatorName, color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 6.dp))
                             Text(pokeVerb(e.pokeType), color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 13.sp, modifier = Modifier.padding(start = 4.dp).weight(1f))
@@ -678,21 +708,26 @@ private fun PokeSheet(store: AppStore, channelId: String, onDismiss: () -> Unit)
                 Modifier.fillMaxWidth().padding(top = 12.dp),
                 horizontalArrangement = Arrangement.Center,
             ) {
-                POKE_VARIANTS.forEach { (type, emoji) ->
+                Pokes.VARIANTS.forEach { v ->
+                    val type = v.type
+                    val emoji = v.emoji
                     Text(
                         emoji, fontSize = 24.sp,
                         modifier = Modifier
                             .padding(horizontal = 5.dp)
                             .clip(CircleShape)
                             .clickable {
-                                store.poke(channelId, type) { error = it }
+                                // The sheet closes at once, so a refusal (the
+                                // rate limit, a block) is a toast.
+                                store.poke(channelId, type) { err ->
+                                    android.widget.Toast.makeText(ctx, err, android.widget.Toast.LENGTH_SHORT).show()
+                                }
                                 onDismiss()
                             }
                             .padding(8.dp),
                     )
                 }
             }
-            error?.let { Text(it, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 12.sp) }
         }
     }
 }
@@ -1212,10 +1247,27 @@ private fun ChatHeader(
                         Icons.Filled.Call, "Start call", tint = ZkInk.ink3,
                         modifier = Modifier.clip(CircleShape).clickable(onClick = onCall).padding(8.dp).size(18.dp),
                     )
-                    Icon(
-                        Icons.Filled.TouchApp, "Poke", tint = ZkInk.ink3,
-                        modifier = Modifier.clip(CircleShape).clickable(onClick = onPoke).padding(8.dp).size(18.dp),
-                    )
+                    // An accent dot while a poke waits here for an answer.
+                    val pokeWaiting = state.pendingPokes.containsKey(channel.id)
+                    Box {
+                        Icon(
+                            Icons.Filled.TouchApp, if (pokeWaiting) "Poke (they poked you)" else "Poke", tint = ZkInk.ink3,
+                            modifier = Modifier.clip(CircleShape).clickable(onClick = onPoke).padding(8.dp).size(18.dp),
+                        )
+                        if (pokeWaiting) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 6.dp, end = 5.dp)
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(p.bg1)
+                                    .padding(1.5.dp)
+                                    .clip(CircleShape)
+                                    .background(p.accent),
+                            )
+                        }
+                    }
                 }
                 Icon(
                     Icons.Filled.Settings, "Conversation settings", tint = ZkInk.ink3,
@@ -1393,6 +1445,19 @@ private fun MessageList(
     // Message count at the last scroll decision. Distinguishes a genuine APPEND
     // from a tail DELETION — both change `last.id`, but only one should scroll.
     var lastSeenCount by remember(channelId) { mutableStateOf(0) }
+    // A jump is landing (a window fetched around a reply's original or a
+    // mention, then scrolled to): the follow below stands aside meanwhile, or
+    // a window swap that happens to grow the list would race the jump's own
+    // scroll and pull the reader to the window's end.
+    var landingJump by remember(channelId) { mutableStateOf(false) }
+    // The rows are a window around an older message that stops short of the
+    // newest (AppState.gappedWindows): its bottom isn't the conversation's.
+    // The follow below stands aside for all but our own send — a newer page
+    // going in below a reader at the window's bottom would carry them down
+    // into the next, and the next — and the jump button reads "Jump to
+    // present".
+    val gapEnd = channelId?.let { state.gappedWindows[it] }
+    val gapped = gapEnd != null
     // The baseline the next decision compares against: [rows]' tails and size.
     fun markSeen(rows: List<Message>) {
         lastSeenId = rows.lastOrNull()?.id
@@ -1445,7 +1510,12 @@ private fun MessageList(
         // only from the bottom, like anyone else's message.
         val ownerId = tail?.let(ZekkPet::ownerId)
         val mine = ownerId != null && ownerId == state.me?.id
-        if (appended && (mine || atBottom)) {
+        // In a gapped window only our own send still going follows: anything
+        // else that grows it there is a newer page going in below the reader
+        // (its newest row may well be ours), and following that would carry
+        // them down into the next page, and the next.
+        val follow = if (gapped) mine && tail?.id?.startsWith("pending-") == true else mine || atBottom
+        if (appended && follow && !landingJump) {
             listState.animateScrollToItem(messages.lastIndex)
         }
         // Every run moves the baseline, a shrink too: left at the larger count
@@ -1460,10 +1530,13 @@ private fun MessageList(
     // page) took it for a new tail and, ours, pulled a reader in history to
     // the bottom. A change in size is the follow's to decide.
     SideEffect { if (positionedFor == channelId && messages.size == lastSeenCount) markSeen(messages) }
-    // Older-history pagination: prefetch the next older page when the reader
-    // nears the top of the loaded window (iOS prefetch-within-10 parity).
+    // Older-history pagination: prefetch the next older page while the reader
+    // is still a good way from the top of the loaded window — 30 rows, a few
+    // screens on a phone — so a fast flick finds the page already there
+    // instead of stopping at the spinner (iOS looks ahead max(1500pt, three
+    // screens)). Pages are 100 rows (AppStore.loadOlderMessages).
     val nearTop by remember {
-        derivedStateOf { listState.firstVisibleItemIndex <= 10 }
+        derivedStateOf { listState.firstVisibleItemIndex <= 30 }
     }
     // A full page fetched has older history behind it even when expired rows
     // leave fewer than a page loaded (a window that replaced a gapped cache).
@@ -1471,25 +1544,65 @@ private fun MessageList(
     LaunchedEffect(channelId, nearTop, messages.size, moreOlder) {
         if (channelId != null && nearTop && (messages.size >= 50 || moreOlder)) store.loadOlderMessages(channelId)
     }
-    // Jump-to-message: tapping a reply reference scrolls to the quoted message
-    // when it's in the loaded window, and flashes it. Older-history pagination
-    // (an `around:` fetch) is a separate, larger feature — for now a target
-    // outside the window just tells the user it isn't loaded.
+    // Jump-to-message: a tap on a reply's quote shows the message it answers
+    // (iOS jumpToMessage). Loaded: centre it and wash it. Not loaded: fetch a
+    // window around it FIRST, and only when the original is in it put that
+    // window in place of the rows (sends in flight stay) and land on it,
+    // centred and washed; when it's gone (deleted, or past its disappearing
+    // deadline) say so and leave the reader where they are.
     val jumpScope = rememberCoroutineScope()
     val ctx = LocalContext.current
     var highlightedId by remember(channelId) { mutableStateOf<String?>(null) }
+    // A reply jump's fetch is in flight: a second tap waits for it.
+    var replyJumpInFlight by remember(channelId) { mutableStateOf(false) }
+    // The list's item index for message [messageIndex]: the older-page
+    // spinner, while it shows, is item 0.
+    fun itemIndexOf(messageIndex: Int): Int =
+        messageIndex + if (channelId != null && store.state.value.loadingOlderChannelIds.contains(channelId)) 1 else 0
+    fun toast(text: String) = android.widget.Toast.makeText(ctx, text, android.widget.Toast.LENGTH_SHORT).show()
     val onJumpTo: (String) -> Unit = onJump@{ targetId ->
+        val cid = channelId ?: return@onJump
         val idx = messages.indexOfFirst { it.id == targetId }
-        if (idx < 0) {
-            android.widget.Toast.makeText(ctx, "Message not loaded", android.widget.Toast.LENGTH_SHORT).show()
+        if (idx >= 0) {
+            highlightedId = targetId
+            jumpScope.launch { listState.animateCenterOn(itemIndexOf(idx)) }
             return@onJump
         }
-        highlightedId = targetId
-        jumpScope.launch { listState.animateScrollToItem(idx.coerceAtLeast(0)) }
+        if (replyJumpInFlight) return@onJump
+        replyJumpInFlight = true
+        jumpScope.launch {
+            landingJump = true
+            try {
+                val result = store.jumpToOriginal(cid, targetId)
+                // The composition scope outlives this conversation (see the
+                // one-shot jump below): never toast or scroll into another one.
+                if (store.state.value.selectedChannelId != cid) return@launch
+                when (result) {
+                    AppStore.JumpResult.Shown -> {
+                        val at = (store.state.value.messagesByChannel[cid] ?: emptyList()).indexOfFirst { it.id == targetId }
+                        if (at >= 0) {
+                            highlightedId = targetId
+                            val item = itemIndexOf(at)
+                            // The swapped-in rows are laid out on the next frame.
+                            kotlinx.coroutines.withTimeoutOrNull(1_000) {
+                                androidx.compose.runtime.snapshotFlow { listState.layoutInfo.totalItemsCount }
+                                    .first { it > item }
+                            }
+                            listState.animateCenterOn(item)
+                        }
+                    }
+                    AppStore.JumpResult.Missing -> toast("Original message isn't available")
+                    AppStore.JumpResult.Failed -> toast("Couldn't load the original message.")
+                }
+            } finally {
+                landingJump = false
+                replyJumpInFlight = false
+            }
+        }
     }
-    // Clear the flash after a beat.
+    // The wash holds about 1.5 s, then fades out (MessageRow), as on iOS.
     LaunchedEffect(highlightedId) {
-        if (highlightedId != null) { kotlinx.coroutines.delay(1200); highlightedId = null }
+        if (highlightedId != null) { kotlinx.coroutines.delay(1500); highlightedId = null }
     }
     // One-shot jump target (mention tap / notification deep-link): scroll to
     // the message + flash; fetch a window around it when it's outside ours.
@@ -1501,20 +1614,66 @@ private fun MessageList(
         // effect is cancelled the moment it suspends — the around-fetch and the
         // scroll have to run on the composition scope, which survives it.
         jumpScope.launch {
-            var idx = messages.indexOfFirst { it.id == target }
-            if (idx < 0 && store.loadAround(channelId, target)) {
-                idx = (store.state.value.messagesByChannel[channelId] ?: emptyList()).indexOfFirst { it.id == target }
-            }
-            // The composition scope outlives this channel, and `listState` is
-            // shared across channel switches — an around-fetch that resolves
-            // after the user moved on would scroll the NEW conversation to an
-            // index computed from the OLD one.
-            if (store.state.value.selectedChannelId != channelId) return@launch
-            if (idx >= 0) {
-                highlightedId = target
-                listState.animateScrollToItem(idx)
+            landingJump = true
+            try {
+                var idx = messages.indexOfFirst { it.id == target }
+                if (idx < 0 && store.loadAround(channelId, target)) {
+                    idx = (store.state.value.messagesByChannel[channelId] ?: emptyList()).indexOfFirst { it.id == target }
+                }
+                // The composition scope outlives this channel, and `listState` is
+                // shared across channel switches — an around-fetch that resolves
+                // after the user moved on would scroll the NEW conversation to an
+                // index computed from the OLD one.
+                if (store.state.value.selectedChannelId != channelId) return@launch
+                if (idx >= 0) {
+                    highlightedId = target
+                    // A mention or notification lands at the top, as on iOS.
+                    listState.animateScrollToItem(itemIndexOf(idx))
+                }
+            } finally {
+                landingJump = false
             }
         }
+    }
+    // A gapped window pages NEWER history in as the reader nears its bottom
+    // (AppStore.loadNewerMessages): the rows go in below them, so they read on
+    // from where they are (the follow above stands aside while gapped). Not
+    // while a jump is landing: the list may pass the window's bottom on its
+    // way to the target. An emptied window (every row deleted) counts as at
+    // its bottom, so it fills from its gap rather than strand the reader.
+    // Keyed on where the gap starts, not just whether there is one: a page
+    // that moved it without growing the list (its rows already here) still
+    // asks again while the reader stays near the bottom — the empty page
+    // that closes the gap comes that way.
+    val nearBottomForNewer by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            last == null || last.index >= info.totalItemsCount - 1 - NEWER_LOOKAHEAD_ROWS
+        }
+    }
+    LaunchedEffect(channelId, gapEnd, nearBottomForNewer, messages.size, landingJump) {
+        if (channelId != null && gapEnd != null && nearBottomForNewer && !landingJump) store.loadNewerMessages(channelId)
+    }
+    // The present replaced a gapped window (Jump to present, a send from it, a
+    // notification tap into it: AppState.presentWindowToken). The reader's
+    // place went with the window's rows, so the list lands at the bottom. The
+    // token seen when the list was composed is the baseline: composing alone
+    // never lands.
+    var presentSeen by remember { mutableIntStateOf(state.presentWindowToken) }
+    LaunchedEffect(state.presentWindowToken) {
+        if (state.presentWindowToken == presentSeen) return@LaunchedEffect
+        presentSeen = state.presentWindowToken
+        val cid = channelId ?: return@LaunchedEffect
+        val rows = store.state.value.messagesByChannel[cid].orEmpty()
+        if (rows.isEmpty()) return@LaunchedEffect
+        val item = itemIndexOf(rows.lastIndex)
+        // The swapped-in rows are laid out on the next frame.
+        kotlinx.coroutines.withTimeoutOrNull(1_000) {
+            androidx.compose.runtime.snapshotFlow { listState.layoutInfo.totalItemsCount }
+                .first { it > item }
+        }
+        listState.scrollToItem(item)
     }
     if (messages.isEmpty()) {
         Box(modifier.background(p.bg1), contentAlignment = Alignment.Center) {
@@ -1676,13 +1835,77 @@ private fun MessageList(
                 )
             }
         }
-        // Jump to newest. Gated on the SAME `atBottom` derivation the
-        // auto-follow above uses, so the two can never disagree: the button
-        // is visible exactly when an incoming message would NOT follow.
-        // Composed conditionally rather than faded out — at the bottom it must
-        // not exist at all, or its 44dp tap target would sit over the
-        // composer's send button and swallow taps meant for it.
-        if (!atBottom) {
+        // Jump to present: in a gapped window (AppState.gappedWindows) the
+        // button stays, even at the window's bottom — that bottom isn't the
+        // conversation's — as a capsule that brings the latest page in
+        // (AppStore.loadLatestWindow; its arrival lands the list at the bottom
+        // through presentWindowToken). It counts the live messages held back
+        // past the gap, in the pill the DM rows count mentions with. Same
+        // trailing inset, 2dp gap, fill, border and shadow as the disc below,
+        // whose right edge it shares; its 44dp-tall tap target grows UP and
+        // LEFT from there (iOS jumpToLatestButton's gapped capsule).
+        val gappedId = channelId?.takeIf { gapped }
+        if (gappedId != null) {
+            val presentLoading = gappedId in state.loadingLatestChannelIds
+            val held = state.heldBelowGap[gappedId] ?: 0
+            Box(Modifier.align(Alignment.BottomEnd).padding(end = 15.dp, bottom = 2.dp)) {
+                Box(
+                    Modifier
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .clickable(enabled = !presentLoading) {
+                            jumpScope.launch { store.loadLatestWindow(gappedId) }
+                        },
+                    contentAlignment = Alignment.BottomEnd,
+                ) {
+                    Row(
+                        Modifier
+                            .height(36.dp)
+                            .shadow(4.dp, CircleShape)
+                            .clip(CircleShape)
+                            .background(p.bg2)
+                            .border(1.dp, p.line, CircleShape)
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            "Jump to present",
+                            color = ZkInk.ink2,
+                            fontFamily = ZkSans,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                        )
+                        // The latest page is on its way (a tap, a send): on a
+                        // slow network it can take a moment.
+                        if (presentLoading) {
+                            CircularProgressIndicator(
+                                color = ZkInk.ink2, strokeWidth = 1.5.dp, modifier = Modifier.size(12.dp),
+                            )
+                        } else {
+                            Icon(
+                                Icons.Filled.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = ZkInk.ink2,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                }
+                // Riding the capsule's top-trailing edge, outside the tap
+                // target's clip.
+                if (held > 0) {
+                    Box(Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = 3.dp)) { MentionCapsule(held) }
+                }
+            }
+        } else if (!atBottom) {
+            // Jump to newest. Gated on the SAME `atBottom` derivation the
+            // auto-follow above uses, so the two can never disagree: the
+            // button is visible exactly when an incoming message would NOT
+            // follow. Composed conditionally rather than faded out — at the
+            // bottom it must not exist at all, or its 44dp tap target would
+            // sit over the composer's send button and swallow taps meant for
+            // it.
             Box(
                 Modifier
                     .align(Alignment.BottomEnd)
@@ -1816,9 +2039,8 @@ private fun DisappearingNoticeRow(me: com.zekktris.data.model.SelfUser?, nicknam
 
 /** A Zekk Pet notice ('system_pet'): centered and quiet like the timer
  *  notice, with a small still pet of the stage it reached (asleep for the
- *  asleep notice, lonely when it ran away), in the colour the pet had when
- *  the notice was posted ([ZekkPet.noticeColor]). No long-press: it can't be
- *  edited or deleted, and it's never grouped or a receipt anchor. */
+ *  asleep notice, lonely when it ran away). No long-press: it can't be edited
+ *  or deleted, and it's never grouped or a receipt anchor. */
 @Composable
 private fun PetNoticeRow(text: String, msg: Message) {
     val (stage, mood) = ZekkPet.noticeArt(msg)
@@ -1827,7 +2049,7 @@ private fun PetNoticeRow(text: String, msg: Message) {
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ZekkPetArt(stage = stage, mood = mood, color = ZekkPet.noticeColor(msg), size = 16.dp, animated = false)
+        ZekkPetArt(stage = stage, mood = mood, size = 16.dp, animated = false)
         Text(
             text, color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 12.sp,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -1926,11 +2148,18 @@ private fun MessageRow(
     // Parental control: one flag for BOTH the body and the reply quote, matching
     // iOS rowData (display + repliedDisplay are masked together).
     val maskProfane = maskProfane
-    // Brief accent wash when this row is the jump-to target.
+    // A jump's target (a reply's original, a mention): the jump wash — iOS
+    // Theme.jumpFlash, the web's .message-flash — in quickly, then fading out
+    // when the highlight clears. Toward its own colour at zero alpha, so the
+    // fade never passes through grey.
     val flash by androidx.compose.animation.animateColorAsState(
-        if (highlighted) p.accent.copy(alpha = 0.14f) else androidx.compose.ui.graphics.Color.Transparent,
+        if (highlighted) JUMP_FLASH else JUMP_FLASH.copy(alpha = 0f),
+        animationSpec = androidx.compose.animation.core.tween(if (highlighted) 120 else 700),
         label = "jumpFlash",
     )
+    // An attachment send still in the bubble ([PendingUploadMedia] draws its
+    // pictures and progress).
+    val uploading = pending && msg.attachments.isNotEmpty()
 
     Column(
         Modifier
@@ -1941,10 +2170,14 @@ private fun MessageRow(
             .background(flash)
             .combinedClickable(onClick = {}, onLongClick = { onLongPress(msg) })
             .padding(top = if (grouped) 1.dp else 8.dp, bottom = 1.dp)
-            .alpha(if (pending) 0.55f else 1f),
+            // A send in flight is dimmed — not an attachment send that is
+            // still going: its own progress (the rings and the footer) says
+            // so, and dimmed white rings on dimmed photos would read as dead.
+            .alpha(if (pending && (!uploading || failed)) 0.55f else 1f),
     ) {
         // Reply reference: small quoted line above the message. Tapping it jumps
-        // to the quoted message when it's in the loaded window.
+        // to the quoted message — fetched first when it isn't loaded
+        // (MessageList's onJumpTo).
         msg.replyToId?.let { rid ->
             val ref = repliedTo
             // Same treatment as the body below: decrypt E2EE replies (else the
@@ -1962,7 +2195,9 @@ private fun MessageRow(
                 Modifier
                     .padding(start = AVATAR_LANE.dp, end = 14.dp, bottom = 1.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable { onJumpTo(rid) },
+                    // TalkBack: "Double-tap to jump to original message", as
+                    // iOS labels the quote.
+                    .clickable(onClickLabel = "Jump to original message") { onJumpTo(rid) },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(Icons.AutoMirrored.Filled.Reply, null, tint = ZkInk.ink4, modifier = Modifier.size(12.dp))
@@ -2069,11 +2304,17 @@ private fun MessageRow(
                 }
                 msg.sticker?.let { StickerView(it) }
                 msg.poll?.let { PollCard(msg, it, store) }
-                MessageMedia(
-                    store, msg.channelId, msg.attachments,
-                    e2eeUnlocked = e2eeUnlocked,
-                    onImageTap = onImageTap, onVideoTap = onVideoTap, onEncImageTap = onEncImageTap,
-                )
+                if (uploading) {
+                    // Our own attachments, from the device, until the echo
+                    // replaces this row: nothing here is on the server yet.
+                    PendingUploadMedia(store, msg, failed)
+                } else {
+                    MessageMedia(
+                        store, msg.channelId, msg.attachments,
+                        e2eeUnlocked = e2eeUnlocked,
+                        onImageTap = onImageTap, onVideoTap = onVideoTap, onEncImageTap = onEncImageTap,
+                    )
+                }
                 msg.embeds?.takeIf { it.isNotEmpty() }?.forEach { EmbedView(it) }
                 // A grouped row with no text (attachments, a sticker, a poll):
                 // the timer goes under its content.
@@ -2098,22 +2339,30 @@ private fun MessageRow(
                     )
                 }
                 // Optimistic-send status footer (iOS MessageViews.swift:1759-1786):
-                // "Sending…" while in flight; red Failed + Retry/Delete on error.
+                // "Sending…" while in flight — for an attachment send, where it
+                // is ("Encrypting 2/3…", "Uploading 42% · …", "Processing…");
+                // red Failed + Retry/Delete on error. An attachment send offers
+                // Delete only: its files went with the send, and the composer
+                // has the picks (and the caption) back for another go.
                 if (pending) {
                     if (failed) {
                         Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text("Failed to send", color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 11.sp)
-                            Text(
-                                "Retry", color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 11.sp,
-                                modifier = Modifier.padding(start = 10.dp).clip(RoundedCornerShape(6.dp))
-                                    .clickable { store.retrySend(msg.channelId, msg.id) }.padding(horizontal = 4.dp, vertical = 2.dp),
-                            )
+                            if (!uploading) {
+                                Text(
+                                    "Retry", color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 11.sp,
+                                    modifier = Modifier.padding(start = 10.dp).clip(RoundedCornerShape(6.dp))
+                                        .clickable { store.retrySend(msg.channelId, msg.id) }.padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                            }
                             Text(
                                 "Delete", color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 11.sp,
-                                modifier = Modifier.padding(start = 6.dp).clip(RoundedCornerShape(6.dp))
+                                modifier = Modifier.padding(start = if (uploading) 10.dp else 6.dp).clip(RoundedCornerShape(6.dp))
                                     .clickable { store.discardFailedSend(msg.channelId, msg.id) }.padding(horizontal = 4.dp, vertical = 2.dp),
                             )
                         }
+                    } else if (uploading) {
+                        UploadStatusLine(store, msg.id)
                     } else {
                         Text("Sending…", color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
                     }
@@ -2392,7 +2641,8 @@ private fun PollCard(msg: Message, poll: com.zekktris.data.model.Poll, store: Ap
  *  attachments (video/file) fall through to the file chip. E2EE (.zke)
  *  attachments are bucketed by their INNER filename (the server only sees
  *  octet-stream ciphertext): images render via EncryptedImageThumb from
- *  in-memory decrypted bytes, everything else shows a sealed-file chip. */
+ *  in-memory decrypted bytes, voice notes play through VoiceMessageView the
+ *  same way, everything else shows a sealed-file chip. */
 @Composable
 private fun MessageMedia(
     store: AppStore,
@@ -2403,14 +2653,16 @@ private fun MessageMedia(
     onVideoTap: (String) -> Unit,
     onEncImageTap: (List<Attachment>, Int) -> Unit,
 ) {
-    // Playable voice notes first (E2EE .zke clips need the crypto layer, so
-    // they fall through to the sealed chip below).
-    val voice = attachments.filter { it.isVoiceMessage == true && !com.zekktris.ui.components.isZke(it) }
-    voice.forEach { VoiceMessageView(it) }
+    // Voice notes first — encrypted (.zke) ones too: VoiceMessageView
+    // decrypts those in memory once the DM is unlocked (a lock until then).
+    val voice = attachments.filter { it.isVoiceMessage == true }
+    voice.forEach { VoiceMessageView(it, store = store, channelId = channelId, e2eeUnlocked = e2eeUnlocked) }
     // Video attachments → tappable poster card that opens the full-screen player.
     // Once retention has aged the original out there is nothing to play, so the
     // card keeps its (permanently-kept) poster but loses the play affordance.
-    attachments.filter { it.isVideo }.forEach { v ->
+    // Not voice notes: a web clip (WebM/Opus) was stored as video/webm by
+    // servers before 2026-12-08, and drew as a video card under its player.
+    attachments.filter { it.isVideo && it.isVoiceMessage != true }.forEach { v ->
         VideoCard(v, playUrl = if (v.blobExpired) null else Config.absoluteUrl(v.url), onTap = onVideoTap)
     }
     val images = attachments.filter { it.isImage && it.isVoiceMessage != true }
@@ -2516,10 +2768,11 @@ private fun MessageMedia(
             }
         }
     }
-    // Encrypted non-images (files / voice clips): a sealed chip showing the
-    // INNER filename — opening/decrypting these buckets is phase 2.
-    attachments.filter { com.zekktris.ui.components.isZke(it) && !com.zekktris.ui.components.isZkeImage(it) }
-        .forEach { EncryptedFileChip(it) }
+    // Encrypted files: a sealed chip showing the INNER filename — opening /
+    // decrypting these is phase 2. Not voice notes: they play above.
+    attachments.filter {
+        com.zekktris.ui.components.isZke(it) && !com.zekktris.ui.components.isZkeImage(it) && it.isVoiceMessage != true
+    }.forEach { EncryptedFileChip(it) }
     // File chips for the rest — but NOT the playable voice notes already rendered
     // by VoiceMessageView above (else they'd double-render as a chip too), and
     // NOT .zke attachments (all rendered by the encrypted buckets above).
@@ -2674,6 +2927,226 @@ private fun AttachmentView(att: Attachment) {
     }
 }
 
+/** The jump wash on a jump's target row: iOS Theme.jumpFlash, the web's
+ *  .message-flash (amber at 25%). */
+private val JUMP_FLASH = Color(0xFFF59E0B).copy(alpha = 0.25f)
+
+/**
+ * Scroll so item [index] sits in the middle of the list — where a reply jump
+ * lands, as on iOS. One that isn't laid out yet is brought in first; the rest
+ * of the way is worked out from its measured size.
+ */
+private suspend fun LazyListState.animateCenterOn(index: Int) {
+    if (layoutInfo.visibleItemsInfo.none { it.index == index }) animateScrollToItem(index)
+    val info = layoutInfo
+    val item = info.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+    val middle = (info.viewportStartOffset + info.viewportEndOffset) / 2f
+    animateScrollBy(item.offset + item.size / 2f - middle)
+}
+
+/** The upload behind sending bubble [pendingId] ([AppStore.uploads]), null
+ *  once it has ended. Collected per bubble, so a progress tick recomposes
+ *  only the views reading it — never the chat. */
+@Composable
+private fun rememberUpload(store: AppStore, pendingId: String): State<TransferProgress.Upload?> {
+    val flow = remember(pendingId) { store.uploads.map { it[pendingId] }.distinctUntilChanged() }
+    return flow.collectAsState(initial = store.uploads.value[pendingId])
+}
+
+/**
+ * The attachments of an outgoing message that is still uploading (iOS
+ * PendingUploadAttachmentsView): its own photos from the device, each under a
+ * progress ring with the percentage and a ×, and its videos and documents as
+ * rows with a bar. Laid out like the message will be — one photo in the
+ * single-image box, two or more in the two-column grid — so the real message
+ * lands without a jump. A failed send keeps its pictures, still, so it is
+ * clear what didn't go (its footer offers Delete).
+ */
+@Composable
+private fun PendingUploadMedia(store: AppStore, msg: Message, failed: Boolean) {
+    val p = ZkTheme.palette
+    val upload by rememberUpload(store, msg.id)
+    val live = upload?.takeUnless { failed }
+    val previews = remember(msg.id) { store.uploadPreviews(msg.id) }
+    val photos = msg.attachments.indices.filter { previews.getOrNull(it) != null }
+    val others = msg.attachments.indices.filter { previews.getOrNull(it) == null }
+    val onCancel = { store.cancelUpload(msg.id) }
+    when {
+        photos.size == 1 -> {
+            val i = photos[0]
+            Box(Modifier.padding(top = 4.dp).clip(RoundedCornerShape(10.dp))) {
+                AsyncImage(
+                    model = previews[i], contentDescription = msg.attachments[i].filename,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 120.dp, minHeight = 120.dp, maxWidth = 260.dp, maxHeight = 320.dp)
+                        .background(p.bg3),
+                )
+                UploadTileOverlay(live, i, onCancel)
+            }
+        }
+        photos.size >= 2 -> {
+            Column(Modifier.padding(top = 4.dp).widthIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                photos.chunked(2).forEach { pair ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        pair.forEach { i ->
+                            Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(8.dp)).background(p.bg3)) {
+                                AsyncImage(
+                                    model = previews[i], contentDescription = msg.attachments[i].filename,
+                                    contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize(),
+                                )
+                                UploadTileOverlay(live, i, onCancel)
+                            }
+                        }
+                        if (pair.size == 1) Box(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+    others.forEach { i -> PendingFileRow(msg.attachments[i], i, live, onCancel) }
+}
+
+/** A sending photo's veil (iOS photoTile): dimmed, a ring with its own
+ *  percentage while uploading (spinning while preparing, encrypting or
+ *  processing), and the × while the send can still be stopped. Nothing over
+ *  a failed send's photo. */
+@Composable
+private fun BoxScope.UploadTileOverlay(upload: TransferProgress.Upload?, index: Int, onCancel: () -> Unit) {
+    if (upload == null) return
+    val uploadingNow = upload.phase == TransferProgress.Phase.Uploading
+    Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.35f)), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            TransferRing(if (uploadingNow) upload.fileFraction(index) else null)
+            if (uploadingNow) {
+                Text(
+                    "${TransferProgress.percent(upload.fileFraction(index))}%",
+                    color = Color.White, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 11.sp,
+                )
+            }
+        }
+    }
+    if (upload.canCancel) UploadCancelButton(onCancel, onMedia = true, modifier = Modifier.align(Alignment.TopEnd))
+}
+
+/** A sending video or document (iOS fileRow): its icon, name, its own line
+ *  and bar, and the ×. */
+@Composable
+private fun PendingFileRow(att: Attachment, index: Int, upload: TransferProgress.Upload?, onCancel: () -> Unit) {
+    val p = ZkTheme.palette
+    val cancellable = upload?.canCancel == true
+    Row(
+        Modifier
+            .padding(top = 4.dp)
+            .widthIn(max = 260.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(p.bg3)
+            .padding(start = 8.dp, top = 6.dp, bottom = 6.dp, end = if (cancellable) 0.dp else 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)).background(p.bg1),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (att.isVideo) Icons.Filled.Videocam else Icons.AutoMirrored.Filled.InsertDriveFile,
+                contentDescription = null, tint = ZkInk.ink3, modifier = Modifier.size(18.dp),
+            )
+        }
+        Column(Modifier.weight(1f).padding(start = 8.dp)) {
+            Text(
+                att.filename ?: if (att.isVideo) "video" else "file",
+                color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.Medium, fontSize = 13.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (upload != null) {
+                Text(
+                    TransferProgress.fileUploadStatus(upload, index),
+                    color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 11.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp),
+                )
+                val bar = Modifier.padding(top = 4.dp)
+                when (upload.phase) {
+                    TransferProgress.Phase.Uploading -> TransferBar(upload.fileFraction(index), p.accent, bar)
+                    TransferProgress.Phase.Processing -> TransferBar(1f, p.accent, bar)
+                    TransferProgress.Phase.Preparing -> upload.prepared?.let { TransferBar(it, ZkInk.ink3, bar) }
+                    TransferProgress.Phase.Encrypting -> {}
+                }
+            }
+        }
+        if (cancellable) UploadCancelButton(onCancel, onMedia = false)
+    }
+}
+
+/** The footer under a sending attachment bubble (iOS UploadStatusLine):
+ *  "Encrypting 2/3…", "Uploading 42% · 12.3 of 29.1 MB", "Processing…",
+ *  beside a small ring — determinate while uploading. */
+@Composable
+private fun UploadStatusLine(store: AppStore, pendingId: String) {
+    val upload by rememberUpload(store, pendingId)
+    val u = upload
+    Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        TransferRing(
+            fraction = if (u?.phase == TransferProgress.Phase.Uploading) u.fraction ?: 0f else null,
+            size = 11.dp, stroke = 1.6.dp, color = ZkInk.ink3, track = ZkInk.ink4.copy(alpha = 0.6f),
+        )
+        Text(
+            u?.let(TransferProgress::uploadStatus) ?: "Sending…",
+            color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 11.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 5.dp),
+        )
+    }
+}
+
+/** A determinate ring for [fraction] — white over a photo by default, as on
+ *  iOS — or the spinner while there is no fraction (Preparing, Encrypting,
+ *  Processing). Never drawn empty: a sliver shows from the start. */
+@Composable
+private fun TransferRing(
+    fraction: Float?,
+    size: Dp = 40.dp,
+    stroke: Dp = 3.dp,
+    color: Color = Color.White,
+    track: Color = Color.White.copy(alpha = 0.28f),
+) {
+    if (fraction != null) {
+        val shown by animateFloatAsState(fraction.coerceIn(0.02f, 1f), tween(150), label = "transferRing")
+        CircularProgressIndicator(
+            progress = { shown }, modifier = Modifier.size(size), color = color, strokeWidth = stroke,
+            trackColor = track, strokeCap = StrokeCap.Round, gapSize = 0.dp,
+        )
+    } else {
+        CircularProgressIndicator(modifier = Modifier.size(size), color = color, strokeWidth = stroke)
+    }
+}
+
+/** A thin determinate bar for a sending file row (iOS TransferBar). */
+@Composable
+private fun TransferBar(fraction: Float, color: Color, modifier: Modifier = Modifier) {
+    val shown by animateFloatAsState(fraction.coerceIn(0f, 1f), tween(150), label = "transferBar")
+    Box(modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(ZkInk.ink4.copy(alpha = 0.5f))) {
+        Box(Modifier.fillMaxWidth(shown).fillMaxHeight().clip(CircleShape).background(color))
+    }
+}
+
+/** The × that stops a send (iOS UploadCancelButton): a small disc in a 44dp
+ *  target — white on a dark disc over a photo, ink2 on bg1 beside a file. */
+@Composable
+private fun UploadCancelButton(onCancel: () -> Unit, onMedia: Boolean, modifier: Modifier = Modifier) {
+    val p = ZkTheme.palette
+    Box(modifier.size(44.dp).clip(CircleShape).clickable(onClick = onCancel), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.size(20.dp).clip(CircleShape).background(if (onMedia) Color.Black.copy(alpha = 0.55f) else p.bg1),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Filled.Close, "Cancel upload",
+                tint = if (onMedia) Color.White else ZkInk.ink2, modifier = Modifier.size(13.dp),
+            )
+        }
+    }
+}
+
 /** "X is typing…" above the composer, resolved from the open channel's typing map. */
 @Composable
 private fun TypingLine(state: AppState, channelId: String, messages: List<Message>) {
@@ -2750,6 +3223,10 @@ private fun Composer(
         androidx.compose.runtime.snapshotFlow { text }.collect { Drafts.save(ctx, channelId, it) }
     }
     var pendingFiles by remember(channelId) { mutableStateOf<List<PendingFile>>(emptyList()) }
+    // Picks still being read in (and images prepared) off the main thread: a
+    // spinner chip each until they land, and no send until then, or the text
+    // would go on its own and the attachment turn up after it.
+    var reading by remember(channelId) { mutableIntStateOf(0) }
 
     // @-mention autocomplete: the trailing @word (at start or after whitespace,
     // no spaces) drives a suggestion list. Tapping inserts the <@id> token the
@@ -2839,20 +3316,25 @@ private fun Composer(
     // OOMing the process.
     fun attachUris(uris: List<android.net.Uri>, fromCamera: Boolean = false) {
         if (uris.isEmpty()) return
+        reading += uris.size
         ioScope.launch {
-            val loaded = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val out = uris.mapNotNull { loadPendingFile(ctx, it, withPreview = fromCamera) }
-                // Delete only AFTER the read has finished, on this same IO
-                // dispatcher — deleting back in the ActivityResult callback
-                // would race the read and lose the attachment outright. Files
-                // rejected for size are deleted too: the plaintext must go
-                // either way.
-                if (fromCamera) uris.forEach { deleteCapture(it) }
-                out
+            try {
+                val loaded = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val out = uris.mapNotNull { loadPendingFile(ctx, it, withPreview = fromCamera) }
+                    // Delete only AFTER the read has finished, on this same IO
+                    // dispatcher — deleting back in the ActivityResult callback
+                    // would race the read and lose the attachment outright. Files
+                    // rejected for size are deleted too: the plaintext must go
+                    // either way.
+                    if (fromCamera) uris.forEach { deleteCapture(it) }
+                    out
+                }
+                val tooBig = uris.size - loaded.size
+                pendingFiles = (pendingFiles + loaded).take(10)
+                if (tooBig > 0) android.widget.Toast.makeText(ctx, "File too large (max $MAX_ATTACH_MB MB)", android.widget.Toast.LENGTH_SHORT).show()
+            } finally {
+                reading -= uris.size
             }
-            val tooBig = uris.size - loaded.size
-            pendingFiles = (pendingFiles + loaded).take(10)
-            if (tooBig > 0) android.widget.Toast.makeText(ctx, "File too large (max $MAX_ATTACH_MB MB)", android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2946,7 +3428,7 @@ private fun Composer(
     val e2eeOn = state.dms.firstOrNull { it.id == channelId }?.isE2EE == true
 
     fun submit() {
-        if (e2eeLocked) return
+        if (e2eeLocked || reading > 0) return
         val t = text.trim()
         val e = editing
         if (e != null) {
@@ -2976,11 +3458,14 @@ private fun Composer(
         if (pendingFiles.isNotEmpty()) {
             // Attachment captions are sent verbatim — iOS applies no slash
             // transform to the caption path. On failure (encryption or upload)
-            // the picked files are restored so the user can retry without
-            // re-selecting everything (iOS sendAttachments behavior).
+            // or a cancel from the bubble's ×, the picked files — and the
+            // caption, if nothing has been typed since — are restored so the
+            // user can retry without re-selecting everything (iOS
+            // sendAttachments behavior).
             val toSend = pendingFiles
             store.sendMessageWithFiles(channelId, t, replyTo?.id, toSend.map { it.part }) { ok, err ->
                 if (!ok && pendingFiles.isEmpty()) pendingFiles = toSend
+                if (!ok && t.isNotEmpty() && text.isBlank()) text = t
                 // Why it failed: a pre-upload problem ("we couldn't build the
                 // mandatory E2EE preview for this photo"), the server's reason
                 // for refusing the upload, or a timeout. Restoring the picks
@@ -3117,8 +3602,9 @@ private fun Composer(
                 )
             }
         }
-        // Pending attachment chips.
-        if (pendingFiles.isNotEmpty()) {
+        // Pending attachment chips (and a spinner chip for each pick still
+        // being read in).
+        if (pendingFiles.isNotEmpty() || reading > 0) {
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3157,6 +3643,14 @@ private fun Composer(
                         )
                     }
                 }
+                repeat(reading.coerceIn(0, (10 - pendingFiles.size).coerceAtLeast(0))) {
+                    Box(
+                        Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)).background(p.bg2),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(color = ZkInk.ink3, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                    }
+                }
             }
         }
         Row(
@@ -3165,9 +3659,10 @@ private fun Composer(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // "+" menu (hidden while editing — edits are text-only). In E2EE DMs
-            // photos/camera ARE available — image bytes are encrypted with the
-            // channel key before upload (.zke). Arbitrary files, voice notes and
-            // polls stay suppressed there (phase 2); scheduling pre-encrypts.
+            // photos/camera and voice notes ARE available — their bytes are
+            // encrypted with the channel key before upload (.zke). Arbitrary
+            // files and polls stay suppressed there (phase 2); scheduling
+            // pre-encrypts.
             if (editing == null) {
                 Box(
                     Modifier
@@ -3203,7 +3698,7 @@ private fun Composer(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = { submit() }),
             )
-            val canSend = (text.isNotBlank() || pendingFiles.isNotEmpty()) && !e2eeLocked
+            val canSend = (text.isNotBlank() || pendingFiles.isNotEmpty()) && !e2eeLocked && reading == 0
             // iOS (MessageViews.swift:1297-1303) is a 26pt `arrow.up.circle.fill`
             // with no container — and that SF symbol is itself a FILLED disc with
             // the arrow knocked out of it. So "no container" means no button
@@ -3245,7 +3740,9 @@ private fun Composer(
             allowFiles = !e2eeOn,
             // Polls are a guild-channel feature (not DMs) and can't be encrypted.
             allowPoll = state.currentChannel?.isDM == false && !e2eeOn,
-            allowVoice = !e2eeOn,
+            // Voice works in E2EE DMs too: the clip is encrypted with the DM
+            // key before upload (AppStore.sendVoiceMessage), like photos.
+            allowVoice = true,
             // E2EE: images only — encrypted video playback isn't wired yet, so
             // don't let a video slip into the (image-scoped) send path.
             mediaLabel = if (e2eeOn) "Photo" else "Photo or video",
@@ -3504,11 +4001,18 @@ private fun VoiceRecordSheet(store: AppStore, channelId: String, onDismiss: () -
     LaunchedEffect(Unit) {
         if (permGranted) recording = recorder.start() else permLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
     }
-    // Tick the timer + sample the waveform while recording.
+    // Tick the timer + sample the waveform while recording. At the server's
+    // limit (5 minutes — it refuses a longer clip, plaintext or encrypted) the
+    // recording stops by itself and waits to be sent, as on web.
     LaunchedEffect(recording) {
         while (recording) {
             recorder.sample()
             elapsed = recorder.elapsedMs()
+            if (elapsed >= com.zekktris.data.VoiceNotes.MAX_MS) {
+                recording = false
+                clip = recorder.stop()
+                break
+            }
             kotlinx.coroutines.delay(100)
         }
     }
@@ -3535,6 +4039,8 @@ private fun VoiceRecordSheet(store: AppStore, channelId: String, onDismiss: () -
                 when {
                     !permGranted -> "Microphone permission needed."
                     recording -> "Recording… tap Stop when done."
+                    clip != null && clip!!.durationSec >= com.zekktris.data.VoiceNotes.MAX_SECONDS ->
+                        "Voice messages can be up to 5 minutes. Ready to send."
                     clip != null -> "Ready to send."
                     else -> "Tap to record."
                 },
@@ -3555,12 +4061,19 @@ private fun VoiceRecordSheet(store: AppStore, channelId: String, onDismiss: () -
                     Box(Modifier.size(52.dp).clip(CircleShape).background(p.bg3).clickable {
                         clip = null; elapsed = 0L; recording = recorder.start()
                     }, contentAlignment = Alignment.Center) { Icon(Icons.Filled.Mic, "Re-record", tint = ZkInk.ink1, modifier = Modifier.size(24.dp)) }
-                    // Send.
+                    // Send. A failure keeps the clip here for another try and
+                    // says why (locked DM, the server's refusal, the network).
                     Box(
                         Modifier.size(64.dp).clip(CircleShape).background(if (busy) p.bg3 else p.accent).clickable(enabled = !busy) {
-                            busy = true
                             val c = clip ?: return@clickable
-                            store.sendVoiceMessage(channelId, c) { ok -> busy = false; if (ok) onDismiss() }
+                            busy = true
+                            store.sendVoiceMessage(channelId, c) { ok, err ->
+                                busy = false
+                                if (ok) onDismiss()
+                                else android.widget.Toast.makeText(
+                                    ctx, err ?: "Couldn't send the voice message.", android.widget.Toast.LENGTH_LONG,
+                                ).show()
+                            }
                         },
                         contentAlignment = Alignment.Center,
                     ) { Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = p.bg0, modifier = Modifier.size(26.dp)) }
