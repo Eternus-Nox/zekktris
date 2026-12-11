@@ -267,6 +267,7 @@ vi.mock('livekit-client', () => {
 
 // ── voice.ts's sibling modules ─────────────────────────────────────────────
 vi.mock('../src/lib/sounds', () => ({
+  primeSounds: () => {},
   playCallConnect: () => {
     h.state.counts.connectChime++;
     h.mark('CONNECT chime');
@@ -780,6 +781,63 @@ describe('the OS / browser media controls’ Hang Up', () => {
     onHangup();
     await until(() => voice.getConnectionState() === 'disconnected');
     expect(h.state.counts.endChime).toBe(1);
+    await expectNoLeftovers(voice);
+  });
+});
+
+describe('subscribeRemoteParticipants (OutgoingCallModal’s LiveKit word that the callee answered)', () => {
+  type Remotes = { channelId: string | null; identities: ReadonlySet<string> };
+  const seen = (log: Remotes[]) => log.map((r) => `${r.channelId}:${[...r.identities].sort().join(',')}`);
+  const peer = (identity: string) => ({ identity, trackPublications: new Map(), on() {} });
+
+  it('has the people already in the room at join (LiveKit sends no event for them), then follows joins and leaves', async () => {
+    const voice = await freshVoice();
+    const log: Remotes[] = [];
+    voice.subscribeRemoteParticipants((r) => log.push(r));
+    expect(seen(log)).toEqual(['null:']);
+
+    // The callee answered while we were still connecting: LiveKit fills the
+    // map from the join response without a ParticipantConnected.
+    const connectD = h.deferred<void>();
+    h.state.ctl.connect = () => connectD.promise;
+    const c = track(voice.connectToVoice(ARGS), 'connectToVoice');
+    await until(() => h.state.rooms[0]?.connectCalls === 1);
+    const room = h.state.rooms[0];
+    room.remoteParticipants.set('peer', peer('peer'));
+    connectD.resolve();
+    await until(() => c.settled);
+    expect(c.ok).toBe(true);
+    expect(seen(log)).toEqual(['null:', 'chan-1:peer']);
+
+    // LiveKit drops them from the map before it says so.
+    room.remoteParticipants.delete('peer');
+    room.emit('ParticipantDisconnected', peer('peer'));
+    room.remoteParticipants.set('peer2', peer('peer2'));
+    room.emit('ParticipantConnected', peer('peer2'));
+    // Our own identity is never a remote.
+    room.remoteParticipants.set('me', peer('me'));
+    room.emit('ParticipantConnected', peer('me'));
+    expect(seen(log)).toEqual(['null:', 'chan-1:peer', 'chan-1:', 'chan-1:peer2']);
+  });
+
+  it('is empty from the hang-up click on, and a late event from the Room going away can’t bring a peer back', async () => {
+    const voice = await freshVoice();
+    const c = track(voice.connectToVoice(ARGS), 'connectToVoice');
+    await until(() => c.settled);
+    const room = h.state.rooms[0];
+    room.remoteParticipants.set('peer', peer('peer'));
+    room.emit('ParticipantConnected', peer('peer'));
+    const log: Remotes[] = [];
+    voice.subscribeRemoteParticipants((r) => log.push(r));
+    expect(seen(log)).toEqual(['chan-1:peer']);
+
+    // Closing takes a moment, during which LiveKit can still speak.
+    h.state.ctl.closeMs = 30;
+    const d = track(voice.hangUpVoice(), 'hangUpVoice');
+    expect(seen(log)).toEqual(['chan-1:peer', 'null:']);
+    room.emit('ParticipantConnected', peer('peer'));
+    await until(() => d.settled);
+    expect(seen(log)).toEqual(['chan-1:peer', 'null:']);
     await expectNoLeftovers(voice);
   });
 });

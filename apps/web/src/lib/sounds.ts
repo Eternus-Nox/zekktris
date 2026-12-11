@@ -9,30 +9,96 @@
  *   - playMessagePing()  a soft bell for new mentions / DMs (one-shot)
  *   - startRingtone()    a looping phone-style ring for incoming calls
  *   - stopRingtone()     stops the loop (on answer / decline / timeout)
+ *   - startRingback()    what the CALLER hears while a 1:1 call rings out
+ *   - stopRingback()     stops it (answer, cancel, decline, deafen, cap)
  *   - playCallConnect()  you joined/answered a call
  *   - playCallEnd()      the call ended (either side)
  *   - playVoiceJoin()    someone ELSE entered your voice channel
  *   - playVoiceLeave()   someone ELSE left your voice channel
  *
  * A single shared AudioContext is lazily created on first use. Browsers
- * suspend audio until a user gesture; we resume best-effort and the
- * next sound retries if it's still suspended.
+ * suspend audio until a user gesture, so call-start buttons prime it inside
+ * their click (primeSounds, via voice.ts prepareVoiceAudio). One that is
+ * still suspended resumes on the next gesture anywhere on the page, and the
+ * looping rings don't schedule into it meanwhile.
  */
 
 let audioCtx: AudioContext | null = null;
 
-function getCtx(): AudioContext | null {
+function createCtx(): AudioContext | null {
   if (typeof window === 'undefined') return null;
   type AudioCtor = typeof AudioContext;
   const Ctor: AudioCtor | undefined =
     window.AudioContext ??
     (window as unknown as { webkitAudioContext?: AudioCtor }).webkitAudioContext;
   if (!Ctor) return null;
-  if (!audioCtx) audioCtx = new Ctor();
-  if (audioCtx.state === 'suspended') {
-    void audioCtx.resume().catch(() => undefined);
+  if (!audioCtx || audioCtx.state === 'closed') {
+    try {
+      audioCtx = new Ctor();
+    } catch {
+      return null;
+    }
   }
   return audioCtx;
+}
+
+function getCtx(): AudioContext | null {
+  const ctx = createCtx();
+  if (ctx && ctx.state === 'suspended') {
+    void ctx.resume().catch(() => undefined);
+    // resume() outside a gesture is refused (and on Safari it can even
+    // resolve while the context stays inert): try again on the user's next
+    // interaction, which the autoplay policy honours.
+    armResumeOnGesture();
+  }
+  return ctx;
+}
+
+/**
+ * Create and resume this module's AudioContext NOW, inside the caller's
+ * user gesture: the call buttons' click (voice.ts prepareVoiceAudio calls
+ * it). Before this the ringback's context was born later, outside any
+ * gesture — Chrome and Electron let it play on the page's sticky
+ * activation, but WebKit (Safari, the iOS PWA) kept it suspended and the
+ * caller heard nothing.
+ */
+export function primeSounds(): void {
+  const ctx = createCtx();
+  if (ctx && ctx.state === 'suspended') {
+    void ctx.resume().catch(() => undefined);
+    armResumeOnGesture();
+  }
+}
+
+/**
+ * A one-shot listener that resumes the context on the next pointer / key /
+ * touch (capture phase, ahead of app handlers that stop propagation).
+ * Idempotent — repeated calls while suspended arm it once. The same
+ * pattern as voice.ts's shared context (armSharedContextResumeOnGesture).
+ */
+let resumeArmed = false;
+function armResumeOnGesture(): void {
+  if (resumeArmed || typeof document === 'undefined') return;
+  resumeArmed = true;
+  const tryResume = () => {
+    resumeArmed = false;
+    document.removeEventListener('pointerdown', tryResume, true);
+    document.removeEventListener('keydown', tryResume, true);
+    document.removeEventListener('touchstart', tryResume, true);
+    if (audioCtx && audioCtx.state === 'suspended') {
+      void audioCtx.resume().catch(() => undefined);
+    }
+  };
+  document.addEventListener('pointerdown', tryResume, true);
+  document.addEventListener('keydown', tryResume, true);
+  document.addEventListener('touchstart', tryResume, true);
+}
+
+/** Whether a looping ring may schedule its next burst: only into a running
+    context. A suspended one's clock is frozen, so bursts scheduled into it
+    pile up at the same instant and all sound at once on resume. */
+function canSchedule(ctx: AudioContext): boolean {
+  return ctx.state === 'running';
 }
 
 // ── Shared one-shot tone scheduler ──────────────────────────────────────────
@@ -141,10 +207,12 @@ export function startRingtone(): void {
   // Already ringing — don't stack a second loop.
   if (ringInterval) return;
   try {
-    scheduleOneRing(ctx);
+    // Suspended (no gesture yet): the loop still runs, and the first ring
+    // after the context resumes is the first one heard.
+    if (canSchedule(ctx)) scheduleOneRing(ctx);
     ringInterval = setInterval(() => {
       const c = getCtx();
-      if (c) scheduleOneRing(c);
+      if (c && canSchedule(c)) scheduleOneRing(c);
     }, RING_PERIOD_MS);
   } catch {
     stopRingtone();
@@ -171,22 +239,40 @@ export function stopRingtone(): void {
 // What the *caller* hears while waiting for the other side to answer.
 // Softer and slower than the incoming ringtone (single longer tone,
 // longer gap) so the two are clearly different sounds.
+//
+// RINGBACK — a CROSS-PLATFORM CONTRACT, like the voice cues below. iOS
+// (CallRingback.swift) and Android (voice/Ringback.kt) render the same tone
+// as a looping 16 kHz PCM buffer; keep all three in step:
+//
+//   440 Hz + 480 Hz summed (the North American ringback pair), a 1.2 s
+//   burst with a ~50 ms attack and ~100 ms release, then 2.8 s of silence:
+//   a 4.0 s period, looping until stopped.
+//   Peak per partial: 0.06 here (speakers and headphones); the phones play
+//   0.08, where LiveKit's voice processing ducks it under the call.
+//
+// When it rings is lib/callRing.ts shouldRingback: only on the device that
+// placed a 1:1 call, while the peer hasn't joined yet, not deafened; a ring
+// unanswered for RINGBACK_NO_ANSWER_MS hangs up ("No answer").
 
 const RINGBACK_PERIOD_MS = 4000;
+const RINGBACK_BURST_S = 1.2;
+const RINGBACK_ATTACK_S = 0.05;
+const RINGBACK_RELEASE_S = 0.1;
+const RINGBACK_PEAK = 0.06;
 let ringbackInterval: ReturnType<typeof setInterval> | null = null;
 let ringbackNodes: Array<OscillatorNode> = [];
 
 function scheduleOneRingback(ctx: AudioContext): void {
   const t0 = ctx.currentTime + 0.02;
-  const dur = 1.2;
+  const dur = RINGBACK_BURST_S;
   for (const f of [440, 480]) {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
     osc.frequency.value = f;
     gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.exponentialRampToValueAtTime(0.06, t0 + 0.05);
-    gain.gain.setValueAtTime(0.06, t0 + dur - 0.1);
+    gain.gain.exponentialRampToValueAtTime(RINGBACK_PEAK, t0 + RINGBACK_ATTACK_S);
+    gain.gain.setValueAtTime(RINGBACK_PEAK, t0 + dur - RINGBACK_RELEASE_S);
     gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
     osc.connect(gain);
     gain.connect(ctx.destination);
@@ -202,16 +288,26 @@ function scheduleOneRingback(ctx: AudioContext): void {
 export function startRingback(): void {
   const ctx = getCtx();
   if (!ctx) return;
+  // Already ringing back — never stack a second loop.
   if (ringbackInterval) return;
   try {
-    scheduleOneRingback(ctx);
+    // Only into a running context (canSchedule): while it's suspended the
+    // loop keeps time and the first burst after it resumes is heard alone,
+    // instead of every missed burst at once.
+    if (canSchedule(ctx)) scheduleOneRingback(ctx);
     ringbackInterval = setInterval(() => {
       const c = getCtx();
-      if (c) scheduleOneRingback(c);
+      if (c && canSchedule(c)) scheduleOneRingback(c);
     }, RINGBACK_PERIOD_MS);
   } catch {
     stopRingback();
   }
+}
+
+/** Whether the ringback loop is running (tests, and callers that must not
+    start a second). */
+export function isRingbackActive(): boolean {
+  return ringbackInterval !== null;
 }
 
 export function stopRingback(): void {

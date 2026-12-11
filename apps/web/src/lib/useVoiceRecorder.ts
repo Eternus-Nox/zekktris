@@ -12,9 +12,11 @@
  *     bytes (Uint8Array, length 48) + duration seconds
  *
  * Browser quirks:
- *   - iOS Safari (≥14.3): MediaRecorder works but only with audio/mp4
- *     (AAC). Other browsers prefer audio/webm;codecs=opus. We
- *     feature-detect and fall back.
+ *   - Format: AAC in MP4 wherever the browser can record it (Safari,
+ *     Chromium 126+, Electron), because that's the one every client
+ *     plays — the iOS app can't play WebM at all. WebM/Opus is only the
+ *     fallback where nothing else records (Firefox). See
+ *     lib/voiceFormat.pickRecorderMime.
  *   - The first sample on iOS sometimes arrives ~200ms late while the
  *     audio context warms up. We slice the leading silence from the
  *     final waveform so the UI doesn't show empty bars at the start.
@@ -25,11 +27,12 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { isMediaCaptureAvailable, mediaUnavailableMessage } from './mediaSupport';
+import { VOICE_MAX_SECONDS, pickRecorderMime, recordingFormat, sendableVoiceDuration } from './voiceFormat';
 
 const WAVEFORM_BUCKETS = 48; // final stored waveform length
 const LIVE_WAVEFORM_BUCKETS = 32; // shown while recording (rolling)
 const SAMPLE_INTERVAL_MS = 50; // sample the analyser every 50ms
-const MAX_DURATION_MS = 5 * 60 * 1000; // 5 min hard cap (Discord cap is 10)
+const MAX_DURATION_MS = VOICE_MAX_SECONDS * 1000; // 5 min hard cap (the server's; Discord's is 10)
 
 type Status = 'idle' | 'recording' | 'finalizing' | 'ready' | 'error';
 
@@ -55,26 +58,12 @@ interface UseVoiceRecorderReturn {
 }
 
 /**
- * Pick the most-supported MIME type for MediaRecorder. iOS Safari only
- * supports audio/mp4 (AAC); other modern browsers all support
- * audio/webm with opus. We probe in order and use the first that
- * works.
+ * The format MediaRecorder records into: AAC/MP4 first, WebM only where
+ * nothing else records (lib/voiceFormat). null without MediaRecorder.
  */
 function pickMimeType(): { mime: string; ext: string } | null {
   if (typeof MediaRecorder === 'undefined') return null;
-  const candidates: Array<{ mime: string; ext: string }> = [
-    { mime: 'audio/webm;codecs=opus', ext: 'webm' },
-    { mime: 'audio/webm', ext: 'webm' },
-    { mime: 'audio/mp4', ext: 'm4a' }, // iOS
-    { mime: 'audio/mpeg', ext: 'mp3' },
-    { mime: 'audio/ogg;codecs=opus', ext: 'ogg' },
-  ];
-  for (const c of candidates) {
-    if (MediaRecorder.isTypeSupported(c.mime)) return c;
-  }
-  // Some browsers throw on unsupported types but accept an empty
-  // string (default codec). Fall through to that.
-  return { mime: '', ext: 'webm' };
+  return pickRecorderMime((mime) => MediaRecorder.isTypeSupported(mime));
 }
 
 export function useVoiceRecorder(): UseVoiceRecorderReturn {
@@ -99,6 +88,8 @@ export function useVoiceRecorder(): UseVoiceRecorderReturn {
   const stopHandlerRef = useRef<(() => void) | null>(null);
   const cancelledRef = useRef(false);
   const mimeRef = useRef<{ mime: string; ext: string } | null>(null);
+  /** The latest stop(), for the cap's auto-stop inside start()'s timer. */
+  const stopRef = useRef<() => void>(() => undefined);
 
   // Free all the recording infrastructure. Idempotent — safe to call
   // multiple times. Called from cleanup paths and on unmount.
@@ -160,6 +151,9 @@ export function useVoiceRecorder(): UseVoiceRecorderReturn {
     setLiveWaveform([]);
     setElapsedMs(0);
     cancelledRef.current = false;
+    // A stop left pending by a recorder that never fired onstop must not
+    // block this recording's Stop (see the guard in stop()).
+    stopHandlerRef.current = null;
 
     let stream: MediaStream;
     // Guard the capture API first: in the iOS WebView / insecure contexts
@@ -244,6 +238,10 @@ export function useVoiceRecorder(): UseVoiceRecorderReturn {
       if (h) h();
     };
     recorder.start();
+    // What it is actually recording into (it can differ from the request:
+    // the browser's default when we asked for none, a codecs parameter).
+    // Read once it has started — some engines leave it empty before.
+    if (recorder.mimeType) mimeRef.current = recordingFormat(recorder.mimeType, mime);
     startedAtRef.current = Date.now();
     setStatus('recording');
 
@@ -274,21 +272,20 @@ export function useVoiceRecorder(): UseVoiceRecorderReturn {
       const ms = Date.now() - startedAtRef.current;
       setElapsedMs(ms);
       if (ms >= MAX_DURATION_MS) {
-        // Auto-stop at hard cap. Fire stop handler synchronously by
-        // calling MediaRecorder.stop(); the onstop handler picks up.
-        if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-          try {
-            recorderRef.current.stop();
-          } catch {
-            // ignore
-          }
-        }
+        // Auto-stop at the hard cap, through the same path as the Stop
+        // button. This used to call MediaRecorder.stop() bare: onstop then
+        // found no handler (only stop() installs one), so a 5-minute note
+        // sat in "recording" until Stop was pressed and was then built with
+        // however long that took — over the server's 300 s.
+        stopRef.current();
       }
     }, 100);
   }, [teardown]);
 
   const stop = useCallback(() => {
-    if (status !== 'recording' || !recorderRef.current) return;
+    // stopHandlerRef set = a stop is already on its way (the Stop button
+    // and the cap's auto-stop can both land before the re-render).
+    if (status !== 'recording' || !recorderRef.current || stopHandlerRef.current) return;
     setStatus('finalizing');
 
     // Set up the post-stop handler before triggering stop, so onstop
@@ -297,7 +294,9 @@ export function useVoiceRecorder(): UseVoiceRecorderReturn {
       const mime = mimeRef.current;
       const allSamples = samplesRef.current.slice();
       const ms = Date.now() - startedAtRef.current;
-      const durationSec = Math.max(1, Math.round(ms / 1000));
+      // Whole seconds within the server's 1…300 (the cap's auto-stop lands
+      // a tick past 5:00).
+      const durationSec = sendableVoiceDuration(ms);
 
       // Tear down audio infrastructure but DON'T null the chunks
       // (we need them).
@@ -365,6 +364,9 @@ export function useVoiceRecorder(): UseVoiceRecorderReturn {
       if (h) h();
     }
   }, [status]);
+  useEffect(() => {
+    stopRef.current = stop;
+  }, [stop]);
 
   const cancel = useCallback(() => {
     cancelledRef.current = true;

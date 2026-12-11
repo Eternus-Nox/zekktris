@@ -402,7 +402,7 @@ import * as voicePrefs from './voicePrefs';
 import { enterCallBackgroundMode, exitCallBackgroundMode } from './callBackground';
 import { getCallKeyString } from './e2ee';
 import { isMediaCaptureAvailable, mediaUnavailableMessage } from './mediaSupport';
-import { playCallConnect, playCallEnd } from './sounds';
+import { playCallConnect, playCallEnd, primeSounds } from './sounds';
 
 function loadLivekit(): Promise<typeof import('livekit-client')> {
   if (!livekitModule) {
@@ -1759,6 +1759,21 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
     update();
   };
 
+  // Who else is in the room (subscribeRemoteParticipants), read from the
+  // Room's own map: LiveKit has already updated it when either event fires,
+  // and fills it in for the people present at join WITHOUT an event (synced
+  // where this Room becomes the session, below). Only for the session's Room,
+  // and not once it is hung up (connectedChannelId goes null at the click):
+  // a late event must not put back a peer for a call that is over.
+  const syncRemotes = () => {
+    if (room !== (r as unknown as RoomLike) || connectedChannelId !== (args.channelId ?? null)) return;
+    const identities = new Set<string>();
+    for (const id of (r.remoteParticipants as Map<string, unknown>).keys()) {
+      if (id !== localIdentity) identities.add(id);
+    }
+    publishRemoteParticipants({ channelId: args.channelId ?? null, identities });
+  };
+
   // Wire up any remotes that were already present when we connected
   // (the ParticipantConnected event won't fire retroactively for them).
   for (const [, p] of r.remoteParticipants as Map<string, SpeakingParticipant & QualityParticipant>) {
@@ -1769,8 +1784,10 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
   r.on(RoomEvent.ParticipantConnected, ((p: unknown) => {
     attachSpeakingListener(p as SpeakingParticipant);
     attachQualityListener(p as QualityParticipant);
+    syncRemotes();
   }) as never);
   r.on(RoomEvent.ParticipantDisconnected, ((p: unknown) => {
+    syncRemotes();
     const identity = (p as { identity: string }).identity;
     if (currentQuality.has(identity)) {
       const nextQ = new Map(currentQuality);
@@ -2343,6 +2360,10 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
   // reconnected them (getConnectedChannelId() was null → the detector
   // early-returned and the user's audio silently died in the old room).
   connectedChannelId = args.channelId ?? null;
+  // The people already in the room: LiveKit filled them in during the join
+  // without a ParticipantConnected (a callee who answered while we were
+  // still connecting).
+  syncRemotes();
   // Settled state now describes this join, so its claim has done its job.
   if (args.channelId) releaseVoiceChannel(args.channelId);
   // Own the session for the takeover watcher from the SAME instant. This
@@ -2717,6 +2738,9 @@ export function hangUpVoice(): Promise<void> {
   fired.fire();
   connectedChannelId = null;
   activeSessionId = null;
+  // Nobody is in this device's call any more either: a call placed again
+  // at once must not find the last one's peer (subscribeRemoteParticipants).
+  publishRemoteParticipants(NO_REMOTES);
   const building = connectingRoom;
   if (building) {
     try {
@@ -2837,6 +2861,7 @@ async function performDisconnect(
   publishSpeakers(new Set());
   publishTracks([]);
   publishQuality(new Map());
+  publishRemoteParticipants(NO_REMOTES);
   publishConnectionState('disconnected');
   deafenedFlag = false;
 }
@@ -3343,6 +3368,16 @@ const qualityListeners = new Set<QualityListener>();
 /** Local connection round-trip time (ms) for the header connection pill. */
 type RttListener = (rttMs: number | null) => void;
 const rttListeners = new Set<RttListener>();
+/** Who else is in this device's LiveKit room, and which channel that room is
+    (subscribeRemoteParticipants). */
+export interface RemoteParticipants {
+  channelId: string | null;
+  identities: ReadonlySet<string>;
+}
+type RemoteParticipantsListener = (remotes: RemoteParticipants) => void;
+const remoteParticipantsListeners = new Set<RemoteParticipantsListener>();
+const NO_REMOTES: RemoteParticipants = { channelId: null, identities: new Set() };
+let currentRemotes: RemoteParticipants = NO_REMOTES;
 let currentSpeakers: Set<string> = new Set();
 let currentTracks: VoiceTrackInfo[] = [];
 let currentConnectionState: VoiceConnectionState = 'disconnected';
@@ -3564,6 +3599,36 @@ function publishQuality(m: Map<string, VoiceQuality>): void {
   for (const l of qualityListeners) l(m);
 }
 
+/**
+ * The room's remote participants — everyone in this device's LiveKit room but
+ * itself (identity = user id) — with the channel the room is for, so a reader
+ * can't take a room it is leaving for the call it is placing. Told at once,
+ * then on every change; empty with no room.
+ *
+ * LiveKit's own word that someone is in the call, apart from the gateway's
+ * voice states: OutgoingCallModal's backup for an answer whose
+ * VOICE_STATE_UPDATE was lost or is late (iOS onRemoteParticipantSeen).
+ */
+export function subscribeRemoteParticipants(listener: RemoteParticipantsListener): () => void {
+  remoteParticipantsListeners.add(listener);
+  listener(currentRemotes);
+  return () => {
+    remoteParticipantsListeners.delete(listener);
+  };
+}
+function publishRemoteParticipants(next: RemoteParticipants): void {
+  const prev = currentRemotes;
+  if (
+    prev.channelId === next.channelId &&
+    prev.identities.size === next.identities.size &&
+    [...next.identities].every((id) => prev.identities.has(id))
+  ) {
+    return;
+  }
+  currentRemotes = next;
+  for (const l of remoteParticipantsListeners) l(next);
+}
+
 export function subscribeRtt(listener: RttListener): () => void {
   rttListeners.add(listener);
   return () => {
@@ -3714,9 +3779,15 @@ function armSharedContextResumeOnGesture(): void {
  * clicks something that will end up triggering audio. The function
  * is intentionally narrow (no parameters, no return inspection
  * required) so adding it at the top of a handler is one line.
+ *
+ * It primes lib/sounds' context too — a different one, which plays the
+ * caller's ringback and the call cues. That one used to be created later,
+ * outside any gesture, so WebKit (Safari, the iOS PWA) kept it suspended
+ * and a caller there heard no ringback at all.
  */
 export function prepareVoiceAudio(): void {
   getOrCreateSharedAudioContext();
+  primeSounds();
 }
 
 function closeSharedAudioContext(): void {

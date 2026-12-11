@@ -13,7 +13,6 @@
 import type {
   AchievementsResponse,
   DmPetState,
-  PetColorId,
   PetDTO,
   Attachment,
   AuthSession,
@@ -156,6 +155,126 @@ const REFRESH_RETRY_DELAYS_MS = [400, 1_200, 4_000];
  */
 function jittered(delayMs: number): number {
   return Math.round(delayMs * (0.5 + Math.random()));
+}
+
+/**
+ * Upload progress and cancel for one request — sendMessage passes it through
+ * for an attachment send. Every member is optional and the argument itself
+ * is, so a caller that passes nothing gets exactly the fetch request it
+ * always got.
+ *
+ * fetch() can't report upload progress in every browser, so a request that
+ * asks for progress (or a cancel) goes out on XMLHttpRequest instead, where
+ * there is one — but the Response it builds goes through the same handling
+ * as fetch's: the 401 refresh-and-replay, the error envelope, the friendly
+ * messages, the server Date. Tests and Node (an injected `fetch`, no
+ * XMLHttpRequest) stay on fetch, which still honours `signal`.
+ */
+export interface RequestTransport {
+  /** Request-body bytes sent so far, and the body's size (null when the
+   *  browser can't tell). Starts again from 0 when a 401 refresh replays the
+   *  request. */
+  onUploadProgress?(loaded: number, total: number | null): void;
+  /** The whole body is sent: the server is working on it (storing files,
+   *  making thumbnails) until the response lands. */
+  onUploadComplete?(): void;
+  /** Aborting it cancels the request: it rejects with ApiError(0, 'ABORTED'). */
+  signal?: AbortSignal;
+}
+
+/** The DOMException a cancelled request rejects with (fetch's shape). */
+function abortError(): Error {
+  return typeof DOMException === 'function'
+    ? new DOMException('The request was cancelled.', 'AbortError')
+    : Object.assign(new Error('The request was cancelled.'), { name: 'AbortError' });
+}
+
+function isAbortError(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'AbortError';
+}
+
+/** "Name: value" lines of getAllResponseHeaders() as Headers. */
+function parseXhrHeaders(raw: string): Headers {
+  const headers = new Headers();
+  for (const line of raw.trim().split(/[\r\n]+/)) {
+    const at = line.indexOf(':');
+    if (at <= 0) continue;
+    try {
+      headers.append(line.slice(0, at).trim(), line.slice(at + 1).trim());
+    } catch {
+      // A header Headers won't hold (odd bytes from a proxy): skip it.
+    }
+  }
+  return headers;
+}
+
+/**
+ * One request on XMLHttpRequest, settled as fetch would settle it: a
+ * Response for any HTTP answer, a TypeError for a network failure or a
+ * timeout, an AbortError when `t.signal` aborts it. Upload events feed the
+ * transport's callbacks.
+ */
+function xhrFetch(
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: XMLHttpRequestBodyInit },
+  t: RequestTransport,
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const signal = t.signal;
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    const onAbort = () => xhr.abort();
+    const done = () => signal?.removeEventListener('abort', onAbort);
+    xhr.open(init.method, url, true);
+    // fetch's credentials: 'include' (the refresh cookie).
+    xhr.withCredentials = true;
+    xhr.responseType = 'text';
+    for (const [name, value] of Object.entries(init.headers)) xhr.setRequestHeader(name, value);
+    // Upload listeners go on before send(): a browser may skip the upload
+    // events altogether for a request that had none when it went out.
+    if (xhr.upload) {
+      xhr.upload.onprogress = (e) => t.onUploadProgress?.(e.loaded, e.lengthComputable ? e.total : null);
+      xhr.upload.onload = () => t.onUploadComplete?.();
+    }
+    xhr.onload = () => {
+      done();
+      const status = xhr.status;
+      // fetch's Response refuses a body on these, and a status outside
+      // 200-599 (0 is what a failed request looks like).
+      const nullBody = status === 101 || status === 204 || status === 205 || status === 304;
+      const headers = parseXhrHeaders(xhr.getAllResponseHeaders());
+      const body = nullBody ? null : xhr.responseText;
+      try {
+        resolve(new Response(body, { status, statusText: xhr.statusText, headers }));
+      } catch {
+        // A reason phrase the constructor won't take must not turn an
+        // answered upload into a "network" failure (and a Retry into a
+        // second copy): the status is what matters.
+        try {
+          resolve(new Response(body, { status, headers }));
+        } catch {
+          reject(new TypeError('Network request failed'));
+        }
+      }
+    };
+    xhr.onerror = () => {
+      done();
+      reject(new TypeError('Network request failed'));
+    };
+    xhr.ontimeout = () => {
+      done();
+      reject(new TypeError('Network request timed out'));
+    };
+    xhr.onabort = () => {
+      done();
+      reject(abortError());
+    };
+    signal?.addEventListener('abort', onAbort);
+    xhr.send(init.body ?? null);
+  });
 }
 
 /**
@@ -303,6 +422,8 @@ export class RestClient {
     extraHeaders?: HeadersInit,
     /** Internal — blocks the refresh-then-retry recursion at depth 1. */
     isRetry = false,
+    /** Upload progress / cancel (RequestTransport). */
+    transport?: RequestTransport,
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -313,23 +434,39 @@ export class RestClient {
     if (body !== undefined && !(body instanceof FormData)) {
       headers['Content-Type'] = 'application/json';
     }
+    const url = `${this.opts.baseUrl}${path}`;
+    const payload: BodyInit | undefined =
+      body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body);
 
-    const fetchImpl = this.opts.fetch ?? fetch;
+    // XMLHttpRequest only when it's the only way to give the caller what it
+    // asked for (upload progress), it exists (not Node), and no fetch was
+    // injected (tests keep theirs). A cancel alone works on fetch too.
+    const useXhr =
+      !!transport &&
+      (!!transport.onUploadProgress || !!transport.onUploadComplete) &&
+      typeof XMLHttpRequest !== 'undefined' &&
+      !this.opts.fetch;
     let res: Response;
     try {
-      res = await fetchImpl(`${this.opts.baseUrl}${path}`, {
-        method,
-        headers,
-        // Cookies are needed for the refresh endpoint; harmless elsewhere.
-        credentials: 'include',
-        body:
-          body === undefined
-            ? undefined
-            : body instanceof FormData
-              ? body
-              : JSON.stringify(body),
-      });
-    } catch {
+      if (useXhr) {
+        res = await xhrFetch(url, { method, headers, body: payload as XMLHttpRequestBodyInit | undefined }, transport);
+      } else {
+        const fetchImpl = this.opts.fetch ?? fetch;
+        res = await fetchImpl(url, {
+          method,
+          headers,
+          // Cookies are needed for the refresh endpoint; harmless elsewhere.
+          credentials: 'include',
+          body: payload,
+          ...(transport?.signal ? { signal: transport.signal } : {}),
+        });
+      }
+    } catch (e) {
+      // The caller cancelled (RequestTransport.signal): not a failure to
+      // explain, so its own code — callers drop the send quietly.
+      if (isAbortError(e) || transport?.signal?.aborted) {
+        throw new ApiError(0, 'ABORTED', 'The upload was cancelled.');
+      }
       // fetch() rejects on network-level failure (server unreachable, DNS,
       // offline, CORS). The raw "Failed to fetch" / "Load failed" is opaque —
       // surface a plain, actionable message instead (status 0 = no response).
@@ -345,7 +482,16 @@ export class RestClient {
       return undefined as unknown as T;
     }
 
-    const text = await res.text();
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (e) {
+      // A cancel can also land while the body is still being read.
+      if (isAbortError(e) || transport?.signal?.aborted) {
+        throw new ApiError(0, 'ABORTED', 'The upload was cancelled.');
+      }
+      throw e;
+    }
     // Report after the success path's last await, so the listener runs just
     // ahead of the caller's handling of this response.
     this.reportServerDate(res, receivedAtMs);
@@ -388,7 +534,9 @@ export class RestClient {
       ) {
         const refresh = await this.tryRefresh();
         if (refresh.accessToken !== null) {
-          return this.request<T>(method, path, body, extraHeaders, true);
+          // The replay sends the whole body again: its progress starts over.
+          transport?.onUploadProgress?.(0, null);
+          return this.request<T>(method, path, body, extraHeaders, true, transport);
         }
         // Only a 401/403 from /auth/refresh proves the session is gone. A
         // network blip, a 5xx mid-deploy, or a lost rotation race must NOT wipe
@@ -2403,6 +2551,10 @@ export class RestClient {
    * with a `payload_json` field plus `files[N]` parts — the same shape the
    * Discord protocol uses, and what the API expects in `routes/messages.ts`
    * for single-step uploads.
+   *
+   * `transport` (optional) reports the upload's progress and lets the caller
+   * cancel it (RequestTransport). The body and the wire format are the same
+   * either way, so it works against any server version.
    */
   sendMessage(
     channelId: string,
@@ -2456,18 +2608,26 @@ export class RestClient {
           forward doesn't open the destination (web's Forward dialog). */
       notARead?: boolean;
     },
+    transport?: RequestTransport,
   ): Promise<{ message: Message }> {
     const files = input.files ?? [];
     if (files.length === 0) {
-      return this.request('POST', `/channels/${channelId}/messages`, {
-        content: input.content,
-        replyToId: input.replyToId,
-        ...(input.poll ? { poll: input.poll } : {}),
-        ...(input.forwardFromMessageId ? { forwardFromMessageId: input.forwardFromMessageId } : {}),
-        ...(input.stickerId ? { stickerId: input.stickerId } : {}),
-        ...(input.nonce ? { nonce: input.nonce } : {}),
-        ...(input.notARead ? { notARead: true } : {}),
-      });
+      return this.request(
+        'POST',
+        `/channels/${channelId}/messages`,
+        {
+          content: input.content,
+          replyToId: input.replyToId,
+          ...(input.poll ? { poll: input.poll } : {}),
+          ...(input.forwardFromMessageId ? { forwardFromMessageId: input.forwardFromMessageId } : {}),
+          ...(input.stickerId ? { stickerId: input.stickerId } : {}),
+          ...(input.nonce ? { nonce: input.nonce } : {}),
+          ...(input.notARead ? { notARead: true } : {}),
+        },
+        undefined,
+        false,
+        transport,
+      );
     }
     const fd = new FormData();
     fd.append(
@@ -2495,7 +2655,7 @@ export class RestClient {
         if (t) fd.append(`thumbs[${i}]`, t, t.name);
       }
     }
-    return this.request('POST', `/channels/${channelId}/messages`, fd);
+    return this.request('POST', `/channels/${channelId}/messages`, fd, undefined, false, transport);
   }
 
   // ── Polls ──────────────────────────────────────────────────────────────
@@ -2705,15 +2865,10 @@ export class RestClient {
   }
 
   /** Invite the other person to adopt a pet. 409 when the DM isn't eligible
-   *  (streak under 3 days or broken) or a pet / invite already exists.
-   *  `color` is the egg the inviter picked (servers with READY
-   *  features.zekk_pet_color; others ignore it). Without one the request
-   *  has no body, exactly as before, and the server gives the pet its DM's
-   *  colour. */
-  inviteDmPet(channelId: string, color?: PetColorId): Promise<{ pet: PetDTO }> {
-    return color
-      ? this.request('POST', `/users/@me/channels/${channelId}/pet/invite`, { color })
-      : this.request('POST', `/users/@me/channels/${channelId}/pet/invite`);
+   *  (streak under 3 days or broken) or a pet / invite already exists. No
+   *  body: there is no egg to pick — a pet wears each viewer's own theme. */
+  inviteDmPet(channelId: string): Promise<{ pet: PetDTO }> {
+    return this.request('POST', `/users/@me/channels/${channelId}/pet/invite`);
   }
 
   /** Accept the other person's invite; the egg appears. Invitee only. */
@@ -3084,22 +3239,22 @@ export class RestClient {
   /** Ask the HOST to run one maintenance action. Queued, not immediate: the
    *  agent polls once a minute. Instance-admin gated. */
   adminRunMaintenance(
-    action:
-      | 'backup'
-      | 'backup-full'
-      | 'verify'
-      | 'restore'
-      | 'update'
-      | 'restart'
-      | 'schedule-on'
-      | 'schedule-off'
-      | 'doctor',
+    action: MaintenanceAction,
     /** Restore only, and required for it: the exact bundle filename. A restore
      *  replaces the whole database, so naming the bundle IS the confirmation —
      *  there is deliberately no "restore the latest one" shortcut. */
     file?: string,
   ): Promise<{ queued: boolean; action: string }> {
     return this.request('POST', '/admin/maintenance', file ? { action, file } : { action });
+  }
+
+  /** Who is in voice right now, from LiveKit itself, beside the app's own
+   *  voice_states (ghosts / orphans). Always 200: an unreachable or
+   *  unconfigured SFU is reported in `status` / `error`. Instance-admin gated
+   *  (it names who is on which call, so it isn't in the moderator scope) and
+   *  audited at most once per admin per 10 minutes. */
+  adminVoiceLive(): Promise<{ live: AdminVoiceLive }> {
+    return this.request('GET', '/admin/voice-live');
   }
 
   // ── Admin: instance security ──────────────────────────────────────────────
@@ -3784,9 +3939,19 @@ export interface HostBackupStatus {
   snapshots: HostBackupSnapshot[];
   pending: boolean;
   /** Null when the host agent has never run — which means the buttons here
-   *  would queue work nothing picks up. */
-  schedule: { enabled: boolean; nightly: string; weekly: string } | null;
+   *  would queue work nothing picks up. `paused` (newer agents): the host's
+   *  control/paused file is there, so the agent leaves requests queued. */
+  schedule: { enabled: boolean; nightly: string; weekly: string; paused?: boolean } | null;
+  /** The agent's heartbeat is recent, or it is in the middle of a job (newer
+   *  servers; older ones only checked that the heartbeat file existed). */
   agentRunning: boolean;
+  /** The agent is running a job right now — while one runs (an update, a
+   *  full backup) its heartbeat goes quiet. Absent from older servers. */
+  jobRunning?: boolean;
+  /** What the host's LiveKit guard (ops/livekit-guard.sh) last reported.
+   *  Null when the guard has never run on this server; absent (undefined)
+   *  from servers older than the guard — hide anything about it then. */
+  voiceGuard?: VoiceGuardStatus | null;
   lastJob: {
     action: string;
     startedAt: string;
@@ -3795,6 +3960,126 @@ export interface HostBackupStatus {
     ok: boolean;
     output: string;
   } | null;
+}
+
+/** What POST /admin/maintenance can ask the host agent to run. An agent older
+ *  than an action answers 64 (unknown action): a failed job, nothing worse. */
+export type MaintenanceAction =
+  | 'backup'
+  | 'backup-full'
+  | 'verify'
+  | 'restore'
+  | 'update'
+  | 'restart'
+  | 'schedule-on'
+  | 'schedule-off'
+  | 'doctor'
+  /** Restart the bundled LiveKit SFU now (`ops/livekit-guard.sh --restart-now
+   *  admin`): every call in progress drops for a few seconds while the apps
+   *  reconnect. Never within 2 minutes of the previous restart (exit 75). */
+  | 'livekit-restart';
+
+/**
+ * The LiveKit guard's status file (control/status/livekit.json), passed
+ * through by GET /admin/backups as `voiceGuard`. Codes, counts and times only
+ * — the guard never writes keys or addresses. Every field the guard writes is
+ * optional here: a newer or older guard may add or lack any of them. The api
+ * adds `ageSec` and `stale`.
+ */
+export interface VoiceGuardStatus {
+  version?: number;
+  /** ISO time of the check (UTC), and the same as epoch seconds. */
+  checkedAt?: string | null;
+  checkedAtEpoch?: number;
+  /** LIVEKIT_GUARD: on | report (checks, never restarts) | off. */
+  guard?: string | null;
+  /** ok | starting | degraded | down | crash-loop | stopped | missing | auth |
+   *  path | wan | unknown | external | voice-off | disabled. */
+  health?: string | null;
+  /** Why the check stopped early: paused | agent-job | update-running |
+   *  docker-unavailable, or null. */
+  skipped?: string | null;
+  /** none | restarted | restart-failed | waiting | gave-up | held. */
+  action?: string | null;
+  /** down | not-ready | path | wan | preventive | admin | manual, or null. */
+  actionReason?: string | null;
+  /** apply-env | start-livekit | check-logs | check-network | reset-guard |
+   *  apply-config, or null. */
+  advice?: string | null;
+  /** Docker's state for zekktris-livekit: running | restarting | exited | … */
+  container?: string | null;
+  startedAt?: string | null;
+  uptimeSec?: number | null;
+  rssMb?: number | null;
+  openFiles?: number | null;
+  /** From the api's voice-health check; `known` false when it didn't answer. */
+  occupancy?: {
+    known?: boolean | null;
+    rooms?: number | null;
+    participants?: number | null;
+    publishers?: number | null;
+    voiceStates?: number | null;
+    recentJoins?: number | null;
+  } | null;
+  /** ok | changed | persistent-mismatch | lookup-failed | unknown | not-used |
+   *  skipped. */
+  wan?: string | null;
+  /** The last restart of any kind; `ok` false = it didn't answer afterwards. */
+  lastRestart?: { at?: string | null; reason?: string | null; ok?: boolean | null } | null;
+  restarts24h?: number | null;
+  autoRestarts24h?: number | null;
+  /** The earliest the next automatic restart may happen (the 30-minute gap). */
+  nextAutoRestartAt?: string | null;
+  /** 4 automatic restarts in 24 h didn't fix it: none until `gaveUpUntil`. */
+  gaveUp?: boolean | null;
+  gaveUpUntil?: string | null;
+  /** The weekly restart: every `everyDays` days of uptime, inside `window`
+   *  (host-local, zone `tz` / `utcOffset`), only while nobody is in a call. */
+  preventive?: {
+    everyDays?: number | null;
+    rssLimitMb?: number | null;
+    window?: string | null;
+    tz?: string | null;
+    utcOffset?: string | null;
+    inWindow?: boolean | null;
+    due?: boolean | null;
+    dueReason?: string | null;
+    dueAt?: string | null;
+    overdue?: boolean | null;
+    /** What held a due restart: report-only | outside-window | gave-up |
+     *  unhealthy | occupancy-unknown | participants | recent-joins |
+     *  recently-busy | config-changed | budget, or null. */
+    blockedBy?: string | null;
+    nextWindowAt?: string | null;
+  } | null;
+  [field: string]: unknown;
+  /** Added by the api: seconds since the check (null when it can't tell). */
+  ageSec: number | null;
+  /** Added by the api: no check for 15 minutes (or the file can't be read) —
+   *  nothing is watching the voice server. Usually a cron line an Unraid
+   *  reboot took away. */
+  stale: boolean;
+  /** Added by the api when the file is there but isn't a status object. */
+  unreadable?: boolean;
+}
+
+/** GET /admin/voice-live — the parts the admin panel reads. */
+export interface AdminVoiceLive {
+  status: 'ok' | 'unconfigured' | 'error';
+  /** Classified and redacted; set when status is 'error'. */
+  error: string | null;
+  /** From LiveKit's full room list. `participants` is everyone connected. */
+  totals: {
+    rooms: number;
+    participants: number;
+    publishers: number;
+    ghosts: number;
+    orphans: number;
+  };
+  /** One entry per room (shape not used by the web app yet). */
+  rooms: unknown[];
+  tookMs: number;
+  generatedAt: string;
 }
 
 export interface InstanceRestoreResult {

@@ -11,6 +11,8 @@
  *   - Window size/position persistence.
  *   - Taskbar/dock unread badge, read from the web app's "(N) " title
  *     prefix — no web-app changes needed.
+ *   - Taskbar/dock progress bar while files download, plus progress
+ *     events the web app shows as a card (downloads.ts).
  *   - External links open in the default browser, not inside the app.
  *   - Single-instance lock (second launch focuses the existing window).
  *   - zekktris:// deep-link protocol.
@@ -46,6 +48,12 @@ import {
 import { findServer, isServerMove, probeServer } from './server';
 import { externalUrl, isSameOrigin, permissionAllowed } from './trust';
 import { IdleTracker, type IdleSample } from './idle';
+import {
+  aggregateProgress,
+  shouldSendProgress,
+  type DownloadEntry,
+  type DownloadProgressEvent,
+} from './downloads';
 
 const PROTOCOL = 'zekktris';
 
@@ -250,6 +258,58 @@ function applyBadge(count: number): void {
     mainWindow.flashFrame(false);
   }
   lastBadgeCount = count;
+}
+
+// ── Download progress ──────────────────────────────────────────────────────
+// Electron saves what the page downloads with no progress shown anywhere.
+// Watch each download (we never change where or how it saves): one
+// taskbar / dock bar across all of them, and throttled events to the page
+// (preload onDownloadProgress) for its own card. The page hears the file's
+// name and byte counts — never the path it was saved to.
+const downloads = new Map<string, DownloadEntry>();
+let downloadSeq = 0;
+
+function refreshDownloadBar(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.setProgressBar(aggregateProgress(downloads.values()));
+}
+
+function trackDownload(item: Electron.DownloadItem, wc: Electron.WebContents): void {
+  // Only the main window's page (the chosen server's), not the shell's own
+  // file:// windows.
+  if (!mainWindow || wc !== mainWindow.webContents) return;
+  const target = mainWindow.webContents;
+  downloadSeq += 1;
+  const id = `dl-${downloadSeq}`;
+  let lastSentAt: number | null = null;
+  const send = (state: DownloadProgressEvent['state']) => {
+    const now = Date.now();
+    if (!shouldSendProgress(lastSentAt, now, state)) return;
+    lastSentAt = now;
+    if (target.isDestroyed()) return;
+    const event: DownloadProgressEvent = {
+      id,
+      filename: item.getFilename(),
+      received: item.getReceivedBytes(),
+      total: item.getTotalBytes(),
+      state,
+    };
+    target.send('zk:download-progress', event);
+  };
+  downloads.set(id, { received: 0, total: item.getTotalBytes() });
+  refreshDownloadBar();
+  send('progressing');
+  item.on('updated', (_e, state) => {
+    downloads.set(id, { received: item.getReceivedBytes(), total: item.getTotalBytes() });
+    refreshDownloadBar();
+    // 'interrupted' here can still resume; only 'done' ends it.
+    if (state === 'progressing') send('progressing');
+  });
+  item.once('done', (_e, state) => {
+    downloads.delete(id);
+    refreshDownloadBar();
+    send(state === 'completed' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'interrupted');
+  });
 }
 
 // ── Windows ────────────────────────────────────────────────────────────────
@@ -1054,6 +1114,9 @@ app.whenReady().then(() => {
         .catch(() => callback(null));
     },
   );
+
+  // Download progress on the taskbar / dock and in the page (see above).
+  session.defaultSession.on('will-download', (_e, item, wc) => trackDownload(item, wc));
 
   createTray();
   setupJumpList();

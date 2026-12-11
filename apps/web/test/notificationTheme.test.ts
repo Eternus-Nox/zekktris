@@ -94,7 +94,9 @@ describe('toasts', () => {
 
   it('is what the gateway handlers push for a poke and an unlock', () => {
     const src = read('../src/state/AppState.tsx');
-    expect(src).toContain("toasts.push(d.initiator_name, 'poke', 15_000, {");
+    // 8 s, the same on every platform (the poke itself now waits as the DM's
+    // pending poke, so the toast no longer has to last).
+    expect(src).toContain("toasts.push(d.initiator_name, 'poke', 8_000, {");
     expect(src).toContain("ariaLabel: 'Poke back',");
     expect(src).toMatch(/toasts\.push\(a\.name, 'achievement', 6000, \{\s*caption: 'Achievement unlocked',\s*icon: badgeIcon\(a\.id\),/);
     expect(src).not.toContain('Achievement unlocked —');
@@ -385,5 +387,46 @@ describe('the service worker', () => {
       data: { json: () => ({ title: 'Sam', url: '/channels/@me/1' }), text: () => '' },
     });
     expect(sw.shown).toHaveLength(0);
+  });
+
+  // Photo notifications: the server's `data.imageUrl` (a plaintext image's
+  // thumbnail) becomes the banner's big image — only from this server.
+  it("shows a message's photo from this server's own CDN", async () => {
+    const sw = worker();
+    const o = await sw.push({
+      title: 'Sam',
+      body: '📷 Photo',
+      url: '/channels/@me/1',
+      data: { channelId: '1', imageUrl: 'https://zk.test/cdn/123/thumb.webp', imageCount: 1 },
+    });
+    expect((o as NotificationOptions & { image?: string }).image).toBe('https://zk.test/cdn/123/thumb.webp');
+    // The rest of the data still reaches the click handler.
+    expect(o.data).toMatchObject({ channelId: '1', imageUrl: 'https://zk.test/cdn/123/thumb.webp' });
+  });
+
+  it('never loads an image from anywhere else, and never the encrypted thumbnail', async () => {
+    const sw = worker();
+    const image = async (data: object) =>
+      ((await sw.push({ title: 'Sam', body: 'hi', data })) as NotificationOptions & { image?: string }).image;
+    expect(await image({ imageUrl: 'https://evil.example/cdn/1/x.webp' })).toBeUndefined();
+    expect(await image({ imageUrl: 'http://zk.test/cdn/1/x.webp' })).toBeUndefined(); // another origin (scheme)
+    expect(await image({ imageUrl: 'data:image/png;base64,AAAA' })).toBeUndefined();
+    expect(await image({ imageUrl: 'javascript:alert(1)' })).toBeUndefined();
+    expect(await image({ imageUrl: 42 })).toBeUndefined();
+    expect(await image({ imageUrl: `https://zk.test/${'a'.repeat(3000)}` })).toBeUndefined();
+    // An encrypted DM's photo is for the native apps, which hold the key.
+    expect(await image({ e2eeImageUrl: 'https://zk.test/cdn/9/thumb.webp.zke' })).toBeUndefined();
+    expect(await image({})).toBeUndefined();
+  });
+
+  it('gives a call no image', async () => {
+    const sw = worker();
+    const o = await sw.push({
+      title: 'Sam',
+      body: 'Incoming call',
+      kind: 'call',
+      data: { imageUrl: 'https://zk.test/cdn/1/x.webp' },
+    });
+    expect((o as NotificationOptions & { image?: string }).image).toBeUndefined();
   });
 });

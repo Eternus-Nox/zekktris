@@ -23,26 +23,15 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Attachment } from '@zekktris/client';
-import { decryptedMediaURL } from '../lib/e2ee';
+import { decryptedMediaURL, getKeyVersion, subscribeToKeyChanges } from '../lib/e2ee';
 import { EXPIRED_TITLE, isBlobExpired } from '../lib/mediaRetention';
 import { Play, Pause, Clock } from '../lib/icons';
+import { voiceMimeFromName } from '../lib/voiceFormat';
 
 interface Props {
   attachment: Attachment;
   /** Needed to decrypt a `.zke` (E2EE) voice note before playback. */
   channelId?: string;
-}
-
-/** Map a (decrypted) voice filename's extension to an audio MIME so the
-    blob URL plays. The encrypted attachment's own contentType is
-    octet-stream, so we recover the type from the inner filename. */
-function voiceMimeFromName(name: string): string {
-  const real = name.replace(/\.zke$/, '');
-  const ext = real.split('.').pop()?.toLowerCase();
-  if (ext === 'webm') return 'audio/webm';
-  if (ext === 'ogg') return 'audio/ogg';
-  if (ext === 'mp3') return 'audio/mpeg';
-  return 'audio/mp4'; // m4a / default
 }
 
 // Render exactly this many bars regardless of how many samples the
@@ -54,6 +43,8 @@ const BAR_COUNT = 32;
 
 export function VoiceMessagePlayer({ attachment, channelId }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  /** The url audioRef's element was made for. */
+  const audioSrcRef = useRef<string | null>(null);
   const [playing, setPlaying] = useState(false);
   const [currentSec, setCurrentSec] = useState(0);
   // The URL the <audio> element plays. For a plaintext voice note this is
@@ -67,6 +58,14 @@ export function VoiceMessagePlayer({ attachment, channelId }: Props) {
   const expired = isBlobExpired(attachment);
   const [srcUrl, setSrcUrl] = useState<string | null>(
     encrypted || expired ? null : attachment.url,
+  );
+  // An encrypted note decrypts again when the conversation's key changes:
+  // unlocking after the row mounted used to leave it unplayable until the
+  // row was rebuilt, and a relock revokes the url it was playing from.
+  const [keyVersion, setKeyVersion] = useState(getKeyVersion());
+  useEffect(
+    () => (encrypted ? subscribeToKeyChanges(() => setKeyVersion(getKeyVersion())) : undefined),
+    [encrypted],
   );
 
   useEffect(() => {
@@ -83,6 +82,8 @@ export function VoiceMessagePlayer({ attachment, channelId }: Props) {
       return;
     }
     let cancelled = false;
+    // Whatever was decrypted under the previous key is gone with it.
+    setSrcUrl(null);
     void (async () => {
       try {
         // Cached + owned by the shared decrypted-media cache — do not revoke.
@@ -100,7 +101,7 @@ export function VoiceMessagePlayer({ attachment, channelId }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [attachment.url, attachment.filename, channelId, encrypted, expired]);
+  }, [attachment.url, attachment.filename, channelId, encrypted, expired, keyVersion]);
   // Browsers can take a moment after play() before they report
   // currentTime > 0; we drive a stable progress fraction via an rAF
   // loop while playing rather than only on `timeupdate` events
@@ -138,6 +139,7 @@ export function VoiceMessagePlayer({ attachment, channelId }: Props) {
     if (audioRef.current) return audioRef.current;
     if (!srcUrl) return null; // still decrypting / locked
     const a = new Audio(srcUrl);
+    audioSrcRef.current = srcUrl;
     a.preload = 'metadata';
     a.addEventListener('ended', () => {
       setPlaying(false);
@@ -165,6 +167,19 @@ export function VoiceMessagePlayer({ attachment, channelId }: Props) {
     audioRef.current = a;
     return a;
   }
+
+  // The source changed (decrypted again under a new key, or gone): an
+  // <audio> made for the old one would play a revoked url — let it go, and
+  // the next play makes a fresh one.
+  useEffect(() => {
+    const a = audioRef.current;
+    if (!a || audioSrcRef.current === srcUrl) return;
+    a.pause();
+    a.src = '';
+    audioRef.current = null;
+    setPlaying(false);
+    setCurrentSec(0);
+  }, [srcUrl]);
 
   useEffect(() => {
     return () => {

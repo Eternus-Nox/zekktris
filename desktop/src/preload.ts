@@ -59,6 +59,24 @@ if (IS_SERVER_PAGE || IS_SHELL_PAGE) {
       ipcRenderer.on('zk:idle-state', listener);
       return () => ipcRenderer.removeListener('zk:idle-state', listener);
     },
+    /** Subscribe to the progress of the files this page downloads (the
+        shell saves them): { id, filename, received, total (0 = unknown),
+        state: 'progressing' | 'completed' | 'cancelled' | 'interrupted' }.
+        Returns an unsubscribe function. Builds before this have no such
+        member; the page checks for it. */
+    onDownloadProgress: (
+      cb: (p: {
+        id: string;
+        filename: string;
+        received: number;
+        total: number;
+        state: 'progressing' | 'completed' | 'cancelled' | 'interrupted';
+      }) => void,
+    ): (() => void) => {
+      const listener = (_e: unknown, p: Parameters<typeof cb>[0]) => cb(p);
+      ipcRenderer.on('zk:download-progress', listener);
+      return () => ipcRenderer.removeListener('zk:download-progress', listener);
+    },
     /** Which Zekktris server the app is loading ({ url, host, isDefault }). */
     getServer: (): Promise<{ url: string; host: string; isDefault: boolean }> =>
       ipcRenderer.invoke('zk:server-current'),

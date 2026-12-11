@@ -16,6 +16,22 @@
  * (call becomes active, DmCallBar at the top takes over) or the
  * caller hangs up.
  *
+ * Ringback (lib/sounds startRingback; when: lib/callRing shouldRingback):
+ * only on the device that placed the call — the caller's other signed-in
+ * devices show this modal too, silently — and not while deafened. Every
+ * shell plays it, the Capacitor Android wrapper included (no native shell
+ * makes an outgoing ringback of its own). Unanswered for
+ * RINGBACK_NO_ANSWER_MS, the call hangs up with "No answer" — after a last
+ * look at the server's roster (callRing answeredInRoster).
+ *
+ * Answered is read from the voice states AND from LiveKit (voice.ts
+ * subscribeRemoteParticipants): someone else in this call's room is an
+ * answer even when their VOICE_STATE_UPDATE was lost or is late (a gateway
+ * resume, a zombie socket) — until the 10 s roster reconcile brings it, the
+ * caller would hear ringback over them, and the no-answer hang-up could end
+ * a call they had joined. Latched for the call, as on iOS
+ * (onRemoteParticipantSeen): no "Calling…", ringback or hang-up after it.
+ *
  * Hangup: AppState's hangUpCall (the modal goes at the click, the
  * teardown and the server leave run behind it) + a "Call ended" toast
  * once the server has us out.
@@ -24,57 +40,107 @@
  * still ringing, so we just exit cleanly.
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { type Channel } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
-import { useAppState, voiceStatesForChannel, selfVoiceState } from '../state/AppState';
+import { useAppState, selfVoiceState } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
 import { startRingback, stopRingback } from '../lib/sounds';
+import { isDeafened, isSelfVoiceTarget, subscribeRemoteParticipants } from '../lib/voice';
+import { RINGBACK_NO_ANSWER_MS, answeredInRoster, isRingingOut, shouldRingback } from '../lib/callRing';
 import { PhoneOff } from '../lib/icons';
 import { AvatarImage } from '../lib/AvatarImage';
 import { avatarColor } from '../lib/avatar';
 import { Portal } from '../lib/Portal';
 
 export function OutgoingCallModal({ channel }: { channel: Channel }) {
-  const { state, hangUpCall } = useAppState();
+  const { state, hangUpCall, rest, mergeChannelVoiceStates } = useAppState();
   const { user } = useAuth();
   const toasts = useToasts();
   const [busy, setBusy] = useState(false);
 
   const selfId = user?.id;
   const myVoice = selfVoiceState(state.voiceStatesByUser, selfId);
-  const myInThis = myVoice?.channelId === channel.id;
-  const callStates = voiceStatesForChannel(state.voiceStatesByUser, channel.id);
-  const otherInThis = callStates.some((v) => v.userId !== selfId);
+
+  // The call whose room LiveKit has shown someone else in (see the header).
+  // Kept by channel id, so it can't carry over to another call.
+  const [peerSeenIn, setPeerSeenIn] = useState<string | null>(null);
+  useEffect(
+    () =>
+      subscribeRemoteParticipants((remotes) => {
+        if (remotes.channelId === channel.id && remotes.identities.size > 0) setPeerSeenIn(channel.id);
+      }),
+    [channel.id],
+  );
 
   // Gates: 1:1 DM only, we're in voice in THIS channel, and the
-  // other party isn't in voice yet. The moment they answer, the
-  // call becomes active and DmCallBar (in the chrome area) takes
-  // over — this modal naturally disappears.
-  const ringing =
-    channel.type === 'dm' && myInThis && !otherInThis;
+  // other party isn't in voice yet — by the voice states, or by LiveKit.
+  // The moment they answer, the call becomes active and DmCallBar (in the
+  // chrome area) takes over — this modal naturally disappears.
+  const ringing = peerSeenIn !== channel.id && isRingingOut(channel, selfId, state.voiceStatesByUser);
+  // This device placed the call (its join is claimed or connected here),
+  // not one of the caller's other signed-in devices.
+  const placedHere = ringing && isSelfVoiceTarget(channel.id);
+  const ringbackOn = shouldRingback({
+    ringing,
+    placedHere,
+    // The server's flag re-renders us on a deafen from any device; the
+    // local one is already set by a deafen on this one.
+    deafened: (myVoice?.selfDeaf ?? false) || isDeafened(),
+  });
 
   // Outgoing ringback — the tone the caller hears while waiting for an
-  // answer. Plays while ringing; stops on connect or hang-up. Hook runs
-  // unconditionally (Rules of Hooks); the body no-ops when not ringing.
-  // Suppressed on native, where the OS provides call audio.
+  // answer. Stops on answer, Cancel, a decline (our voice state goes),
+  // deafen and the no-answer cap; stopRingback is idempotent. This used
+  // to bail out under Capacitor ("the OS provides call audio") — no shell
+  // does for an outgoing call, so the Android wrapper's caller sat in
+  // silence.
   useEffect(() => {
-    if (!ringing) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const { isNative } = await import('../lib/native');
-        if (isNative() || cancelled) return;
-      } catch {
-        // not native — proceed
-      }
-      if (!cancelled) startRingback();
-    })();
-    return () => {
-      cancelled = true;
+    if (!ringbackOn) return;
+    startRingback();
+    return () => stopRingback();
+  }, [ringbackOn]);
+
+  // Nobody answered: hang up by ourselves ("No answer"), as iOS and Android
+  // do — callees on web and Android never stop ringing on their own, so a
+  // caller could otherwise ring forever. Only on the device that placed the
+  // call; the server records the missed call for the solo leave. Read
+  // through refs so a re-render can't restart the clock.
+  //
+  // It must never end a call the callee has joined, so it asks the server
+  // first: an answer the gateway never delivered is taken in instead (the
+  // roster merge ends the ring), and the call goes on.
+  const hangUpRef = useRef(hangUpCall);
+  hangUpRef.current = hangUpCall;
+  const toastsRef = useRef(toasts);
+  toastsRef.current = toasts;
+  const restRef = useRef(rest);
+  restRef.current = rest;
+  const mergeRef = useRef(mergeChannelVoiceStates);
+  mergeRef.current = mergeChannelVoiceStates;
+  useEffect(() => {
+    if (!placedHere) return;
+    // Answered, cancelled or no longer ours meanwhile (the effect re-ran):
+    // the last look's answer is for nobody.
+    let stale = false;
+    const t = setTimeout(() => {
       stopRingback();
+      void (async () => {
+        const roster = await answeredInRoster(() => restRef.current.listVoiceStates(channel.id), channel.id, selfId);
+        if (stale) return;
+        if (roster) {
+          mergeRef.current(channel.id, roster);
+          return;
+        }
+        const ended = await hangUpRef.current(channel.id);
+        if (ended) toastsRef.current.push('No answer', 'info');
+      })();
+    }, RINGBACK_NO_ANSWER_MS);
+    return () => {
+      stale = true;
+      clearTimeout(t);
     };
-  }, [ringing]);
+  }, [placedHere, channel.id, selfId]);
 
   if (!ringing) return null;
 

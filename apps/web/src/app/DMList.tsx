@@ -27,6 +27,8 @@ import { ChannelMenu } from './ChannelMenu';
 import { useGoneMessages, withoutGone } from '../lib/useGoneMessages';
 import { isPetNotice, petNoticeLine, petNoticePeer } from '../lib/zekkPet';
 import { ZekkPetArt } from '../lib/ZekkPetArt';
+import { pokeVerb } from '../lib/pendingPokes';
+import { PokesStrip } from './Pokes';
 
 export function DMList({ activeChannelId }: { activeChannelId: string | undefined }) {
   // Granular subscriptions (was `useAppState()`). Only the DM list + loaded
@@ -112,6 +114,9 @@ export function DMList({ activeChannelId }: { activeChannelId: string | undefine
         <DMSearch onClose={() => setSearching(false)} />
       ) : (
         <nav className="flex-1 overflow-y-auto scrollbar-thin pb-2">
+          {/* Pokes waiting for an answer, above the conversations (Pokes.tsx;
+              nothing while none are). */}
+          <PokesStrip />
           {/* 'Direct Messages' title now lives directly above the
               conversation list, with the search toggle beside it. */}
           <div className="px-4 pt-3 pb-1 flex items-center justify-between gap-2">
@@ -351,9 +356,7 @@ function DMSearchPetResult({ message, onClick }: { message: Message; onClick: ()
         className="w-full text-left px-3 py-2 hover:bg-bg-3 transition-colors flex items-start gap-2"
       >
         <div className="w-7 h-7 flex items-center justify-center shrink-0">
-          {/* The notice's own colour: the hit may come from a closed DM,
-              with no pet loaded to ask. */}
-          <ZekkPetArt stage={art.stage} mood={art.mood} size={16} animated={false} color={art.color} />
+          <ZekkPetArt stage={art.stage} mood={art.mood} size={16} animated={false} />
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline justify-between gap-2">
@@ -435,7 +438,7 @@ function DMRow({ channel, active }: { channel: Channel; active: boolean }) {
   // flag / mention count changes, instead of re-rendering every visible DM row
   // whenever the whole readStateByChannel map's reference flips (any message
   // anywhere).
-  const poke = useAppStateSelector((v) => v.state.pokePills[channel.id]);
+  const poke = useAppStateSelector((v) => v.state.pendingPokes[channel.id]);
   const unread = useAppStateSelector(
     (v) => !active && isChannelUnread(channel, v.state.readStateByChannel),
   );
@@ -564,18 +567,25 @@ function DMRow({ channel, active }: { channel: Channel; active: boolean }) {
             DMRow renders muted conversations identically to unmuted ones
             (mute only changes what notifies, not how the row looks). */}
         <span className="flex-1" />
-        {/* The poke someone left while you weren't looking. Sits before the
-            unread indicators because it is the more specific signal: an unread
-            dot says "something happened", this says what. Clears on open.
-            Accent-tinted (15% fill, 45% stroke), matching iOS DMRow: it marks
-            an event, not a state with a fixed colour. */}
+        {/* The poke waiting for an answer here (state.pendingPokes). Sits
+            before the unread indicators because it is the more specific
+            signal: an unread dot says "something happened", this says what.
+            It stays until answered or dismissed (on servers that keep
+            pending pokes; older ones clear it on open), popping in while
+            unseen and sitting still once seen. Shown in a muted DM too — the
+            one quiet trace a muted DM gets. Accent-tinted (15% fill, 45%
+            stroke), matching iOS DMRow: it marks an event, not a state with
+            a fixed colour. */}
         {poke && (
           <span
-            aria-label={`poked you ${poke}`}
-            title="Poked you"
-            className="text-[0.8rem] leading-none rounded-full bg-accent/15 border border-accent/45 px-1.5 py-1 shrink-0 animate-[zk-poke-pop_220ms_ease-out]"
+            key={poke.id || poke.createdAt}
+            aria-label={`${pokeVerb(poke.pokeType)} ${poke.emoji}`}
+            title={pokeVerb(poke.pokeType).replace(/^./, (c) => c.toUpperCase())}
+            className={`text-[0.8rem] leading-none rounded-full bg-accent/15 border border-accent/45 px-1.5 py-1 shrink-0 ${
+              poke.seen ? '' : 'animate-[zk-poke-pop_220ms_ease-out]'
+            }`}
           >
-            {poke}
+            {poke.emoji}
           </span>
         )}
         {/* Mention pill and unread dot follow the theme like the channel

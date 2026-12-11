@@ -43,6 +43,7 @@
  */
 
 import naclUtil from 'tweetnacl-util';
+import { mediaDownloadKey, readBodyWithProgress, setMediaDownloadProgress } from './mediaDownloadProgress';
 
 const STORAGE_PREFIX = 'zekktris.e2ee.shared.';
 const STORAGE_SUFFIX = '.v2';
@@ -570,8 +571,10 @@ const DECRYPTED_MEDIA_MAX_BYTES = 256 * 1024 * 1024; // 256 MB
 const DECRYPTED_MEDIA_MAX_COUNT = 256;
 const decryptedMediaInFlight = new Map<string, Promise<string | null>>();
 
+/** Channel + url — also the key its download progress is published under
+    (lib/mediaDownloadProgress), since concurrent callers share one fetch. */
 function decryptedMediaCacheKey(channelId: string, url: string): string {
-  return `${channelId}\u0000${url}`;
+  return mediaDownloadKey(channelId, url);
 }
 
 function revokeDecryptedMedia(key: string): void {
@@ -621,7 +624,13 @@ export async function decryptedMediaURL(
     try {
       const res = await fetch(attachmentUrl);
       if (!res.ok) return null;
-      const bytes = new Uint8Array(await res.arrayBuffer());
+      // Streamed so the card can show "Downloading 42% · …": a video or a
+      // file can be tens of MB. Progress is keyed like this cache, so every
+      // caller sharing this download sees it (useMediaDownloadProgress).
+      const bytes = await readBodyWithProgress(res, (loaded, total) =>
+        setMediaDownloadProgress(key, { phase: 'downloading', loaded, total }),
+      );
+      setMediaDownloadProgress(key, { phase: 'decrypting', loaded: bytes.byteLength, total: bytes.byteLength });
       const pt = await decryptBytesForDm(bytes, channelId);
       if (!pt) return null;
       // Relock landed while we were fetching/decrypting → drop the plaintext
@@ -645,6 +654,7 @@ export async function decryptedMediaURL(
       return null;
     } finally {
       decryptedMediaInFlight.delete(key);
+      setMediaDownloadProgress(key, undefined);
     }
   })();
   decryptedMediaInFlight.set(key, p);

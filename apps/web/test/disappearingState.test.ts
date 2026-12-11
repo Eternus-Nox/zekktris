@@ -475,7 +475,7 @@ describe('AppState — disappearing messages', () => {
       expect(Object.keys(s3.messagesByChannel)).toEqual(['d']);
     });
 
-    it('MESSAGES_SET carries unsent rows the page doesn’t echo after it, but not onto a jump window', () => {
+    it('MESSAGES_SET carries unsent rows the page doesn’t echo after it, onto a jump window too', () => {
       const s0 = run(
         initialAppState,
         { type: 'MESSAGES_SET', channelId: 'c', messages: [msg('1', 'c')] },
@@ -492,14 +492,34 @@ describe('AppState — disappearing messages', () => {
         reachesTail: true,
       });
       expect(ids(s1, 'c')).toEqual(['1', '3', '4', '5', 'local-a']);
-      // A jump to an older window takes neither.
+      // A jump to an older window (a reply quote, a search hit) leaves the
+      // live survivor behind, but not the unsent rows: no page brings those
+      // back, and their upload or Retry would be lost.
       const s2 = run(s0, {
         type: 'MESSAGES_SET',
         channelId: 'c',
         messages: [msg('1', 'c')],
         preserveNewerSurvivors: false,
       });
-      expect(ids(s2, 'c')).toEqual(['1']);
+      expect(ids(s2, 'c')).toEqual(['1', 'local-a', 'local-b']);
+      expect(s2.tailGapped.has('c')).toBe(true);
+      expect(s2.tailFrontier.c).toBe('1');
+      // The send lands while the jump window is up: swapped in place.
+      const s3 = run(s2, {
+        type: 'MESSAGE_REPLACE_LOCAL',
+        channelId: 'c',
+        localId: 'local-b',
+        message: msg('6', 'c', { nonce: 'local-b' }),
+      });
+      expect(ids(s3, 'c')).toEqual(['1', 'local-a', '6']);
+      // Jump to present: the newest window still carries the failed bubble.
+      const s4 = run(s3, {
+        type: 'MESSAGES_SET',
+        channelId: 'c',
+        messages: [msg('1', 'c'), msg('5', 'c'), msg('6', 'c', { nonce: 'local-b' })],
+        reachesTail: true,
+      });
+      expect(ids(s4, 'c')).toEqual(['1', '5', '6', 'local-a']);
     });
 
     it('a jump window may stop short of the tail: removing its newest row keeps the dot until a latest load', () => {

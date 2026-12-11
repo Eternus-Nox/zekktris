@@ -90,6 +90,30 @@ async function themedIcon() {
   }
 }
 
+// ── Photo in a message notification ───────────────────────────────────────
+// A message with a photo carries `data.imageUrl` (servers since June 2026):
+// the absolute address of a PLAINTEXT image's small thumbnail on this
+// server's CDN — never one from an end-to-end encrypted DM, and never for an
+// NSFW channel (the server leaves it out). Chromium shows it big in the
+// banner on Windows, Linux, ChromeOS and Android; Safari, Firefox and macOS
+// banners ignore `image`. Only an address on this server's own origin is
+// used, since the browser fetches it to draw the banner: a push can't make
+// it load anything from anywhere else. `data.e2eeImageUrl` (an ENCRYPTED
+// thumbnail, for the native apps that hold the DM's key) is never read —
+// this worker has no key, and the server keeps it out of Web Push anyway.
+function notificationImage(data) {
+  const v = data && typeof data === 'object' ? data.imageUrl : undefined;
+  if (typeof v !== 'string' || v.length === 0 || v.length > 2048) return null;
+  try {
+    const url = new URL(v, self.location.origin);
+    if (url.origin !== self.location.origin) return null;
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
 // ── Lifecycle ─────────────────────────────────────────────────────────────
 
 self.addEventListener('install', (event) => {
@@ -292,6 +316,9 @@ self.addEventListener('push', (event) => {
     // qualify; regular messages don't.
     timestamp: Date.now(),
   };
+  // The message's photo, where the server sent one (notificationImage).
+  const image = isCall ? null : notificationImage(payload.data);
+  if (image) options.image = image;
 
   // Suppress notifications when the user is already reading this channel
   // in a focused tab. See the long-form rationale below.

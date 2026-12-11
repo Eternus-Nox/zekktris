@@ -21,6 +21,7 @@ import { ensurePurgeProofRegistered } from '../lib/e2eePurgeProof';
 import type { Channel, Message, PokeHistoryEntry, PublicUser } from '@zekktris/client';
 import { ApiError } from '@zekktris/client';
 import { POKE_TYPES, POKE_VARIANTS, type PokeType } from '../lib/poke';
+import { pokeAge } from '../lib/pendingPokes';
 import { e2eeSupported, E2EE_INSECURE_MESSAGE } from '../lib/e2eeSupport';
 import { useAuth } from '../auth/AuthContext';
 import { useAppStateSelector, useDmNickname, voiceStatesForChannel, dmE2eeSuppressed } from '../state/AppState';
@@ -29,7 +30,7 @@ import { useToasts } from '../state/Toasts';
 import { MessageItem, replyPreviewText } from './MessageItem';
 import { PinPanel } from './PinPanel';
 import { SearchPanel } from './SearchPanel';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { Hash, Paperclip, Camera, Pin, Search, CornerUpLeft, X, MessageSquare, Smile, BarChart, StickerSquare, Mic, Trash, Settings as SettingsIcon, Phone, PhoneOff, Archive, ArrowDown, ArrowUp, Calendar, ChevronDown, ChevronLeft, ChevronRight, CheckCircle, Lock, Timer, Users as UsersIcon } from '../lib/icons';
 import { effectiveOffset, formatLong, formatShort, isDisappearingNotice, serverNow, showsUnstartedTimer, timeoutUntil } from '../lib/disappearing';
 import { newestConfirmedId, planReadAck } from '../lib/readAck';
@@ -39,6 +40,7 @@ import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
 import { DmStreakPill } from './DMList';
 import { DmPetButton, PetAdoptBanner } from './ZekkPet';
+import { PokePendingBar } from './Pokes';
 import {
   appendScrollKind,
   fetchPetWithRetry,
@@ -80,6 +82,7 @@ import { PollComposerModal, type PollDraft } from './PollComposerModal';
 import { StickerPicker } from './StickerPicker';
 import { useVoiceRecorder } from '../lib/useVoiceRecorder';
 import { compressImage } from '../lib/compressImage';
+import { screenNewAttachments, uploadLimitsForHost } from '../lib/transferProgress';
 import { Virtualizer, type VirtualizerHandle } from 'virtua';
 import { EmojiPicker } from './EmojiPicker';
 import { useMentionAutocomplete } from '../lib/useMentionAutocomplete';
@@ -131,10 +134,13 @@ export function MessageView({
   // The DM's Zekk Pet (undefined until fetched below; 1:1 DMs on a server
   // with the feature only).
   const zekkPetEnabled = useAppStateSelector((v) => v.state.zekkPetEnabled);
-  const zekkPetColorEnabled = useAppStateSelector((v) => v.state.zekkPetColorEnabled);
   const loadDmPet = useAppStateSelector((v) => v.loadDmPet);
   const petState = useAppStateSelector((v) => v.state.dmPets[channel.id]);
-  const clearPokePill = useAppStateSelector((v) => v.clearPokePill);
+  const pokeDmOpened = useAppStateSelector((v) => v.pokeDmOpened);
+  const markPokeSeen = useAppStateSelector((v) => v.markPokeSeen);
+  // The DM's pending poke (state.pendingPokes): the bar under the header, the
+  // dot on the poke button.
+  const pendingPoke = useAppStateSelector((v) => v.state.pendingPokes[channel.id]);
   const sendMessageOptimistic = useAppStateSelector((v) => v.sendMessageOptimistic);
   const messages = useAppStateSelector((v) => v.state.messagesByChannel[channel.id]);
   const loaded = useAppStateSelector((v) => v.state.loadedChannels.has(channel.id));
@@ -144,16 +150,27 @@ export function MessageView({
   const guildsById = useAppStateSelector((v) => v.state.guildsById);
   const rolesByGuild = useAppStateSelector((v) => v.state.rolesByGuild);
   const supervision = useAppStateSelector((v) => v.state.supervision);
-  // Opening the conversation answers the poke. Not folded into the ack: a poke
-  // creates no message, so a DM with nothing unread never acks and the pill
-  // would stay on the row for good.
+  // Opening the conversation clears a poke from a server without pending
+  // pokes, as it always did (not folded into the ack: a poke creates no
+  // message, so a DM with nothing unread never acks). A poke the server
+  // keeps stays, in the bar under the header, until it is answered or
+  // dismissed; being on screen only marks it seen (below).
   useEffect(() => {
-    clearPokePill(channel.id);
-  }, [channel.id, clearPokePill]);
+    pokeDmOpened(channel.id);
+  }, [channel.id, pokeDmOpened]);
 
   const nav = useNavigate();
+  const location = useLocation();
   const { user, rest } = useAuth();
   const toasts = useToasts();
+  // A jump is one NAVIGATION to a message, so the one-shot guards below key
+  // on the navigation too: the same message again — a reply quote clicked a
+  // second time after scrolling away — is a new jump, not a repeat of the
+  // last one.
+  const jumpKey = jumpToMessageId ? `${jumpToMessageId}@${location.key}` : undefined;
+  // Sent here by a reply quote (MessageItem): scroll and flash only. The
+  // reply prefill below is for a notification's deep link.
+  const replyJump = (location.state as { replyJump?: unknown } | null)?.replyJump === true;
 
   // Load messages whenever we land on a channel that hasn't been loaded.
   // When a jumpToMessageId is present we load the around-window so the
@@ -174,8 +191,8 @@ export function MessageView({
   const fetchedForJumpRef = useRef<string | null>(null);
   useEffect(() => {
     if (jumpToMessageId) {
-      if (fetchedForJumpRef.current === jumpToMessageId) return;
-      fetchedForJumpRef.current = jumpToMessageId;
+      if (fetchedForJumpRef.current === jumpKey) return;
+      fetchedForJumpRef.current = jumpKey ?? null;
       void loadMessagesAround(channel.id, jumpToMessageId)
         .then(({ found }) => {
           if (!found) {
@@ -201,7 +218,7 @@ export function MessageView({
       // only after a full page refresh. Append-only; cheap no-op when current.
       void reconcileChannel(channel.id).catch(() => undefined);
     }
-  }, [channel.id, loaded, loadMessages, loadMessagesAround, reconcileChannel, jumpToMessageId, toasts]);
+  }, [channel.id, loaded, loadMessages, loadMessagesAround, reconcileChannel, jumpToMessageId, jumpKey, toasts]);
 
   // Browsers (especially laptops) silently kill or stall a backgrounded
   // tab's WebSocket with no close event, so live MESSAGE_CREATE events stop
@@ -261,19 +278,25 @@ export function MessageView({
   // the user has scrolled away to read context.
   const scrolledForRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!jumpToMessageId) return;
-    if (scrolledForRef.current === jumpToMessageId) return;
+    if (!jumpToMessageId || !jumpKey) return;
+    if (scrolledForRef.current === jumpKey) return;
     if (!messages?.some((m) => m.id === jumpToMessageId)) return;
     const id = jumpToMessageId;
+    const key = jumpKey;
     let cancelled = false;
     let flashTimer: ReturnType<typeof setTimeout> | null = null;
     const tryScroll = (): boolean => {
       const el = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
       if (!el) return false;
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      // Restart the flash when it's still running from the last jump (a
+      // reply quote clicked twice): drop the class, force a style flush,
+      // add it again.
+      el.classList.remove('message-flash');
+      void el.offsetWidth;
       el.classList.add('message-flash');
       flashTimer = setTimeout(() => el.classList.remove('message-flash'), 1800);
-      scrolledForRef.current = id;
+      scrolledForRef.current = key;
       return true;
     };
     let tries = 0;
@@ -288,7 +311,7 @@ export function MessageView({
       cancelled = true;
       if (flashTimer) clearTimeout(flashTimer);
     };
-  }, [jumpToMessageId, messages]);
+  }, [jumpToMessageId, jumpKey, messages]);
 
   // Reset the one-shot guards whenever the user navigates to a new
   // channel — otherwise switching channels with the same chat open
@@ -605,7 +628,7 @@ export function MessageView({
     replyPrefillForRef.current = null;
   }, [channel.id]);
   useEffect(() => {
-    if (!jumpToMessageId || isDM) return;
+    if (!jumpToMessageId || isDM || replyJump) return;
     if (replyPrefillForRef.current === jumpToMessageId) return;
     const target = messages?.find((m) => m.id === jumpToMessageId);
     if (!target) return;
@@ -630,6 +653,18 @@ export function MessageView({
   const jumpToNewestRef = useRef<(() => void) | null>(null);
 
   const isDM1to1 = channel.type === 'dm';
+  // ── Pending poke ──────────────────────────────────────────────────────
+  // While the DM can actually be seen (tab visible, window focused — as for
+  // the read ack), its poke notifications close and a pending poke that
+  // hasn't been looked at becomes seen: on open, when one lands while it's
+  // open, and when the tab comes back. Seen isn't answered — it stays until
+  // a poke back, a message here, or ×.
+  const pendingPokeId = pendingPoke?.id;
+  const pendingPokeSeen = pendingPoke?.seen;
+  useEffect(() => {
+    if (!isDM1to1 || !conversationVisible()) return;
+    markPokeSeen(channel.id);
+  }, [channel.id, isDM1to1, pendingPokeId, pendingPokeSeen, markPokeSeen, wake]);
   // Auxiliary panel — pin list and search take up the same overlay slot
   // (the right-hand overlay above the message stream); they're mutually
   // exclusive. `null` collapses both. Search keeps its query string here
@@ -660,11 +695,8 @@ export function MessageView({
   // of those.
   const petsHere = isDM1to1 && zekkPetEnabled;
   const pet = petsHere ? (petState?.pet ?? null) : null;
-  // The pet card: 'card' from the header pet, 'adopt' from the bar's Adopt
-  // on a server with pet colours (the card opens on its egg picker).
-  const [petOpen, setPetOpen] = useState<false | 'card' | 'adopt'>(false);
+  const [petOpen, setPetOpen] = useState(false);
   const closePet = useCallback(() => setPetOpen(false), []);
-  const openPetPicker = useCallback(() => setPetOpen('adopt'), []);
   useEffect(() => {
     setPetOpen(false);
   }, [channel.id]);
@@ -914,7 +946,7 @@ export function MessageView({
               <DmStreakPill streak={channel.streak} />
             )}
             {/* Zekk Pet next to the streak (an egg while the invite is open). */}
-            {pet && <DmPetButton pet={pet} onOpen={() => setPetOpen('card')} />}
+            {pet && <DmPetButton pet={pet} onOpen={() => setPetOpen(true)} />}
             {/* Disappearing-messages indicator while the timer is on. Next
                 to a pet it's only the stopwatch on a phone: with the streak,
                 the pet, the timer text and four actions the row overflows a
@@ -969,7 +1001,7 @@ export function MessageView({
             <DmHeaderCallButton channel={channel} />
           )}
           {isDM1to1 && (
-            <DmHeaderPokeButton channel={channel} />
+            <DmHeaderPokeButton channel={channel} pending={!!pendingPoke} />
           )}
           {isDM1to1 && (
             <button
@@ -1112,22 +1144,30 @@ export function MessageView({
               selfId={user.id}
               onClose={closePet}
               returnFocus={focusDmSettingsToggle}
-              adopt={petOpen === 'adopt'}
             />
           </Suspense>
         )}
       </header>
+      {/* The poke waiting for an answer here (Pokes.tsx): "👉 Alice poked
+          you · 2h [Poke back] [×]". Keyed by channel like the pet bar below;
+          when it goes while focused, focus moves to the gear. */}
+      {isDM1to1 && pendingPoke && (
+        <PokePendingBar
+          key={channel.id}
+          channelId={channel.id}
+          name={headerLabel}
+          returnFocus={focusDmSettingsToggle}
+        />
+      )}
       {/* Zekk Pet adopt / invite bar. Keyed by channel so a pending action
           never carries over to another DM. When it goes while focused,
-          focus moves to the gear, as it does from the pet card. With pet
-          colours, Adopt opens the egg picker rather than inviting. */}
+          focus moves to the gear, as it does from the pet card. */}
       {petsHere && petBannerView && (
         <PetAdoptBanner
           key={channel.id}
           channelId={channel.id}
           banner={petBannerView}
           returnFocus={focusDmSettingsToggle}
-          onAdopt={zekkPetColorEnabled ? openPetPicker : undefined}
         />
       )}
 
@@ -1140,6 +1180,7 @@ export function MessageView({
             selfId={user?.id}
             onReply={onReply}
             jumpToMessageId={jumpToMessageId}
+            jumpKey={jumpKey}
             unreadBoundary={unreadBoundary}
             onScrolledUpChange={onScrolledUpChange}
             jumpToNewestRef={jumpToNewestRef}
@@ -1358,7 +1399,7 @@ export function MessageView({
                   try {
                     if (!e2eeSupported()) {
                       toasts.push(E2EE_INSECURE_MESSAGE, 'error');
-                      return; // abort send
+                      return false; // abort send
                     }
                     const { encryptForDm, hasLocalKey } = await import('../lib/e2ee');
                     if (!hasLocalKey(channel.id)) {
@@ -1366,7 +1407,7 @@ export function MessageView({
                         'Enter the conversation password to send encrypted messages.',
                         'error',
                       );
-                      return; // abort send
+                      return false; // abort send
                     }
                     const encrypted = await encryptForDm(
                       processedContent,
@@ -1383,7 +1424,7 @@ export function MessageView({
                           'This message is too long to send in an encrypted DM. Shorten it and try again.',
                           'error',
                         );
-                        return;
+                        return false;
                       }
                       outgoingContent = encrypted;
                     } else {
@@ -1394,11 +1435,11 @@ export function MessageView({
                         'Encryption failed — message not sent.',
                         'error',
                       );
-                      return;
+                      return false;
                     }
                   } catch {
                     toasts.push('Encryption failed — message not sent.', 'error');
-                    return;
+                    return false;
                   }
                 }
 
@@ -1420,18 +1461,18 @@ export function MessageView({
                       'Enter the conversation password to send encrypted attachments.',
                       'error',
                     );
-                    return;
+                    return false;
                   }
                   encryptAttachmentsForDm = channel.id;
                 }
 
                 // Optimistic insertion — bubble appears immediately, with
                 // upload progress and a retry affordance on failure. The
-                // promise resolves once the REST call settles either way
-                // (success → real DTO replaces placeholder; failure →
-                // bubble flips to `failed` state). We don't propagate
-                // failure to the caller because the in-stream UI handles
-                // retry; bubbling it would just re-show the toast on top.
+                // promise resolves as soon as the placeholder is in the
+                // chat, so the composer clears at once (iOS / Android) while
+                // an upload carries on behind the bubble; how the send ends
+                // (real DTO replaces the placeholder, or the bubble flips to
+                // `failed` with Retry) shows there, never here.
                 await sendMessageOptimistic(channel.id, {
                   content: outgoingContent,
                   files,
@@ -1442,6 +1483,7 @@ export function MessageView({
                   ...(encryptAttachmentsForDm ? { encryptAttachmentsForDm } : {}),
                 });
                 setReplyTo(null);
+                return true;
               }}
               onScheduleSend={async (content, scheduledForIso) => {
                 // Run slash commands so a "/me waves" scheduled for
@@ -1584,6 +1626,7 @@ function Scroller({
   selfId,
   onReply,
   jumpToMessageId,
+  jumpKey,
   unreadBoundary,
   onScrolledUpChange,
   jumpToNewestRef,
@@ -1598,6 +1641,9 @@ function Scroller({
   /** When set, scroll the matching message's group into view (the
       parent handles the flash highlight via the DOM). */
   jumpToMessageId?: string;
+  /** This jump's navigation (the id plus the location key): a new one for
+      the same message scrolls again. */
+  jumpKey?: string;
   /** Frozen last-read message id captured when the channel was opened
       (null when it had no unreads). Drives the red "New messages"
       divider, and guild channels land their initial scroll ON the
@@ -1901,13 +1947,14 @@ function Scroller({
       jumpedForRef.current = null;
       return;
     }
-    if (jumpedForRef.current === jumpToMessageId) return;
+    const key = jumpKey ?? jumpToMessageId;
+    if (jumpedForRef.current === key) return;
     const gi = messageGroups.findIndex((g) => g.some((m) => m.id === jumpToMessageId));
     if (gi < 0) return;
-    jumpedForRef.current = jumpToMessageId;
+    jumpedForRef.current = key;
     // +1 for the header item at index 0.
     vref.current?.scrollToIndex(gi + 1, { align: 'center' });
-  }, [jumpToMessageId, messageGroups]);
+  }, [jumpToMessageId, jumpKey, messageGroups]);
 
   /**
    * Scroll handler: pin tracking + scrollback trigger. Fires a single
@@ -2307,6 +2354,11 @@ function Composer({
    *   - 6th arg: optional voice metadata — when present, the FIRST
    *     file is treated as a voice message. Server requires exactly
    *     one audio file in `files`, no text, and no other body shape.
+   * Resolves false when the send never went out — refused before its
+   * bubble appeared (no conversation key, encryption failed, too long for
+   * an encrypted DM; a toast says why): the composer keeps the draft, the
+   * files and the recording for another go. True once the bubble is in the
+   * chat: the composer clears, and the upload carries on behind it.
    */
   onSend: (
     content: string,
@@ -2314,7 +2366,7 @@ function Composer({
     poll?: PollDraft,
     stickerId?: string,
     voiceMessage?: { durationSeconds: number; waveform: string },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /**
    * Schedule-send handler. Called from the schedule picker after
    * the user chooses a future timestamp. Receives (content, ISO).
@@ -2466,21 +2518,28 @@ function Composer({
     lastReplyId.current = replyTo?.id ?? null;
   }, [replyTo]);
 
+  // The picks as of the last add, kept in step synchronously: two adds can
+  // land before a re-render (a drop, then a paste), and each one checks the
+  // count and size caps against everything already taken.
+  const filesRef = useRef<File[]>(files);
+  filesRef.current = files;
+
   function addFiles(incoming: FileList | File[]) {
-    const arr = Array.from(incoming);
-    let accepted: File[] = [];
-    setFiles((prev) => {
-      const remaining = MAX_FILES - prev.length;
-      if (remaining <= 0) {
-        toasts.push(`At most ${MAX_FILES} files per message`, 'error');
-        return prev;
-      }
-      if (arr.length > remaining) {
-        toasts.push(`Only the first ${remaining} of ${arr.length} files were attached`, 'info');
-      }
-      accepted = arr.slice(0, remaining);
-      return [...prev, ...accepted];
-    });
+    // Count and size checks up front, as iOS does when files are picked
+    // (PickedFileReader: 100 MB a file and a message on the default host,
+    // whose Cloudflare Tunnel turns a bigger body away with a 413 only after
+    // the whole upload ran). A self-hosted server answers for its own limits.
+    const { accepted, notes } = screenNewAttachments(
+      filesRef.current,
+      Array.from(incoming),
+      uploadLimitsForHost(window.location.hostname),
+      MAX_FILES,
+    );
+    for (const note of notes) toasts.push(note, 'error');
+    if (accepted.length > 0) {
+      filesRef.current = [...filesRef.current, ...accepted];
+      setFiles((prev) => [...prev, ...accepted]);
+    }
     // Compress accepted images client-side, then swap each original in
     // state for its (smaller) compressed version by identity. Done off
     // the critical path so the previews appear instantly; the upload on
@@ -2521,7 +2580,12 @@ function Composer({
     if ((!trimmed && files.length === 0 && !pollDraft) || pending) return;
     setPending(true);
     try {
-      await onSend(trimmed, files, pollDraft ?? undefined);
+      // Resolves once the bubble is in the chat (not when an upload lands),
+      // so the composer is free again at once — or false when the send was
+      // refused before it went out, which keeps the draft (a toast says why;
+      // clearing used to lose the typed message too).
+      const sent = await onSend(trimmed, files, pollDraft ?? undefined);
+      if (!sent) return;
       setText('');
       setFiles([]);
       setPollDraft(null);
@@ -2792,11 +2856,14 @@ function Composer({
               if (!recorder.result) return;
               const { file, durationSeconds, waveformBase64 } = recorder.result;
               try {
-                await onSend('', [file], undefined, undefined, {
+                const sent = await onSend('', [file], undefined, undefined, {
                   durationSeconds,
                   waveform: waveformBase64,
                 });
-                recorder.reset();
+                // Refused before it went out (no conversation key yet): keep
+                // the recording so it can still be sent once unlocked — it
+                // used to be thrown away here.
+                if (sent) recorder.reset();
               } catch (e) {
                 toasts.push(
                   e instanceof ApiError ? e.message : 'Send failed',
@@ -3593,22 +3660,15 @@ function DmHeaderCallButton({ channel }: { channel: Channel }) {
 /**
  * DM header poke/nudge button. Tapping opens a small palette (the swipeable
  * variant set on iOS / the watch; a click-to-send row here); each emoji fires
- * POST /channels/:id/poke. The poke is an ephemeral nudge — it leaves no
- * message; the recipient gets a transient toast (or big-emoji push when away).
+ * POST /channels/:id/poke. The poke is a nudge — it leaves no message; the
+ * recipient gets a toast (or a push when away), and it waits for them as the
+ * DM's pending poke until they answer. Any poke sent here answers ours.
+ * `pending`: a poke waits for us here — an accent dot on the button, like an
+ * unread dot, until it is answered or dismissed.
  */
-/** Compact relative time for the poke-history lines ("just now", "2m", "3h", "5d"). */
-function pokeAgo(iso: string): string {
-  const then = new Date(iso).getTime();
-  if (!Number.isFinite(then)) return '';
-  const s = Math.max(0, Math.round((Date.now() - then) / 1000));
-  if (s < 45) return 'just now';
-  if (s < 3600) return `${Math.round(s / 60)}m`;
-  if (s < 86400) return `${Math.round(s / 3600)}h`;
-  return `${Math.round(s / 86400)}d`;
-}
-
-function DmHeaderPokeButton({ channel }: { channel: Channel }) {
-  const rest = useAppStateSelector((v) => v.rest);
+function DmHeaderPokeButton({ channel, pending }: { channel: Channel; pending: boolean }) {
+  const sendPoke = useAppStateSelector((v) => v.sendPoke);
+  const loadPokeHistory = useAppStateSelector((v) => v.loadPokeHistory);
   const toasts = useToasts();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -3616,15 +3676,16 @@ function DmHeaderPokeButton({ channel }: { channel: Channel }) {
   const [loadingHistory, setLoadingHistory] = useState(false);
 
   // Fetch the recent-pokes history each time the popover opens (refetch-on-open
-  // keeps it simple; the list is capped at 6 server-side).
+  // keeps it simple; the list is capped at 6 server-side). Listing them marks
+  // them seen; each row's `seen` is as it was BEFORE this listing, so the
+  // ones that were new still show their dot this time.
   const toggle = () => {
     setOpen((wasOpen) => {
       const next = !wasOpen;
       if (next) {
         setLoadingHistory(true);
-        void rest
-          .listPokes(channel.id)
-          .then((r) => setHistory(r.pokes))
+        void loadPokeHistory(channel.id)
+          .then((pokes) => setHistory(pokes))
           .catch(() => setHistory([]))
           .finally(() => setLoadingHistory(false));
       }
@@ -3637,7 +3698,7 @@ function DmHeaderPokeButton({ channel }: { channel: Channel }) {
     setBusy(true);
     setOpen(false);
     try {
-      await rest.poke(channel.id, pokeType);
+      await sendPoke(channel.id, pokeType);
     } catch (e) {
       toasts.push(e instanceof ApiError ? e.message : 'Could not send that poke', 'error');
     } finally {
@@ -3651,9 +3712,9 @@ function DmHeaderPokeButton({ channel }: { channel: Channel }) {
         type="button"
         onClick={toggle}
         disabled={busy}
-        className="group w-8 h-8 flex items-center justify-center rounded hover:bg-bg-3 transition-colors disabled:opacity-50"
-        aria-label="Poke"
-        title="Poke / nudge"
+        className="group relative w-8 h-8 flex items-center justify-center rounded hover:bg-bg-3 transition-colors disabled:opacity-50"
+        aria-label={pending ? 'Poke — a poke is waiting for you' : 'Poke'}
+        title={pending ? 'Poke / nudge — a poke is waiting for you' : 'Poke / nudge'}
         aria-expanded={open}
       >
         {/* The 👉 pointing-hand emoji, greyed out (grayscale + dimmed) so it
@@ -3665,6 +3726,13 @@ function DmHeaderPokeButton({ channel }: { channel: Channel }) {
         >
           👉
         </span>
+        {/* A poke waits for us: the accent dot the unread rows use. */}
+        {pending && (
+          <span
+            aria-hidden
+            className="absolute top-1 right-1 w-2 h-2 rounded-full bg-accent shadow-[0_0_6px_var(--accent-glow)]"
+          />
+        )}
       </button>
       {open && (
         <>
@@ -3696,8 +3764,16 @@ function DmHeaderPokeButton({ channel }: { channel: Channel }) {
                         <span className="text-ink-2">{v.verb}</span>
                       </span>
                       <span className="ml-auto shrink-0 text-[0.65rem] text-ink-3">
-                        {pokeAgo(p.createdAt)}
+                        {pokeAge(p.createdAt, Date.now())}
                       </span>
+                      {/* New since the last look (`seen` is from before this
+                          listing; absent from older servers: no dot). */}
+                      {p.seen === false && (
+                        <span
+                          aria-label="new"
+                          className="w-1.5 h-1.5 rounded-full bg-accent shrink-0"
+                        />
+                      )}
                     </li>
                   );
                 })}

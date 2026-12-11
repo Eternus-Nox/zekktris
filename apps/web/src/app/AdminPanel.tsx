@@ -47,7 +47,8 @@ import { AdminSecurityTab } from './AdminSecurityTab';
 import { AdminAccountPage } from './AdminAccountPage';
 import { AdminTabHeader, StatCard, fmtUptime } from './AdminUI';
 import { useToasts } from '../state/Toasts';
-import type { HostBackupStatus } from '@zekktris/client';
+import type { AdminVoiceLive, HostBackupStatus, MaintenanceAction, VoiceGuardStatus } from '@zekktris/client';
+import { restartConfirmText, restartJobText, voiceGuardView, type GuardTone } from '../lib/voiceGuard';
 import { AvatarImage } from '../lib/AvatarImage';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { TierBadge } from '../lib/TierBadge';
@@ -1724,20 +1725,7 @@ function HostBackupPanel() {
     return () => clearInterval(t);
   }, []);
 
-  const run = async (
-    action:
-      | 'backup'
-      | 'backup-full'
-      | 'verify'
-      | 'restore'
-      | 'update'
-      | 'restart'
-      | 'schedule-on'
-      | 'schedule-off'
-      | 'doctor',
-    label: string,
-    file?: string,
-  ) => {
+  const run = async (action: MaintenanceAction, label: string, file?: string) => {
     setBusy(true);
     try {
       await rest.adminRunMaintenance(action, file);
@@ -1754,162 +1742,282 @@ function HostBackupPanel() {
     n > 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : `${Math.round(n / 1024 ** 2)} MB`;
 
   return (
-    <section className="border border-line rounded-md p-4 space-y-3">
-      <h3 className="text-sm font-semibold text-ink-1">Server backups</h3>
+    <>
+      <section className="border border-line rounded-md p-4 space-y-3">
+        <h3 className="text-sm font-semibold text-ink-1">Server backups</h3>
 
-      {status === null || !status.configured ? (
-        <p className="text-xs text-amber-400 leading-relaxed">
-          No backup directory found. Backups are taken on the host by{' '}
-          <code>scripts/backup.sh</code>; until one runs, this instance has no restorable
-          copy of its messages, accounts or attachments.
+        {status === null || !status.configured ? (
+          <p className="text-xs text-amber-400 leading-relaxed">
+            No backup directory found. Backups are taken on the host by{' '}
+            <code>scripts/backup.sh</code>; until one runs, this instance has no restorable
+            copy of its messages, accounts or attachments.
+          </p>
+        ) : (
+          <>
+            <div
+              className={`text-xs leading-relaxed ${status.stale ? 'text-amber-400' : 'text-ink-2'}`}
+            >
+              {status.newest ? (
+                <>
+                  Newest backup <strong>{status.newest.ageHours}h ago</strong> (
+                  {fmtSize(status.newest.bytes)}) · {status.count} kept ·{' '}
+                  {fmtSize(status.totalBytes)} total
+                  {status.stale && ' — older than expected, check the backup cron'}
+                </>
+              ) : (
+                <>No backups yet — nothing here is recoverable.</>
+              )}
+            </div>
+            {status.lastJob && (
+              <div className="text-xs text-ink-3">
+                Last job: <strong>{status.lastJob.action}</strong>{' '}
+                {status.lastJob.ok ? 'succeeded' : `FAILED (exit ${status.lastJob.exitCode})`}
+              </div>
+            )}
+            {status.pending && (
+              <div className="text-xs text-ink-3">A job is queued, waiting for the host agent…</div>
+            )}
+            {/* Newer servers say when the agent is mid-job (an update or a full
+                backup can take many minutes); older ones send nothing. */}
+            {status.jobRunning && (
+              <div className="text-xs text-ink-3">The host agent is running a job right now…</div>
+            )}
+          </>
+        )}
+
+        {/* The agent is the thing that executes every button below. Without it
+            they queue requests nothing ever picks up, so say so plainly rather
+            than letting an admin click and wonder. It also cannot be installed
+            from here — a toggle's request would be picked up BY the agent. */}
+        {status && !status.agentRunning && (
+          <div className="text-xs rounded-md border border-amber-700/50 text-amber-400 p-2 leading-relaxed">
+            <strong>The maintenance agent isn't running.</strong> These controls queue work for it,
+            so nothing below will happen until it is installed on the host — once, by hand:
+            <code className="block mt-1 break-all">
+              * * * * * {status.directory.replace(/\/backups$/, '')}/../scripts/agent.sh
+            </code>
+          </div>
+        )}
+
+        {status?.schedule && (
+          <label className="flex items-center gap-2 text-xs text-ink-2">
+            <input
+              type="checkbox"
+              checked={status.schedule.enabled}
+              disabled={busy || status.pending}
+              onChange={(e) =>
+                void run(
+                  e.target.checked ? 'schedule-on' : 'schedule-off',
+                  e.target.checked ? 'Automatic backups' : 'Disabling automatic backups',
+                )
+              }
+            />
+            Automatic backups — {status.schedule.nightly}, {status.schedule.weekly}
+          </label>
+        )}
+
+        <div className="flex flex-wrap gap-2 pt-1">
+          <button
+            onClick={() => void run('backup', 'Database backup')}
+            disabled={busy || status?.pending}
+            className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
+          >
+            Back up database
+          </button>
+          <button
+            onClick={() => void run('backup-full', 'Full backup')}
+            disabled={busy || status?.pending}
+            className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
+          >
+            Full backup (with attachments)
+          </button>
+          <button
+            onClick={() => void run('doctor', 'Setup check')}
+            disabled={busy || status?.pending}
+            className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
+          >
+            Check &amp; repair setup
+          </button>
+          <button
+            onClick={() => void run('verify', 'Verification')}
+            disabled={busy || status?.pending || !status?.newest}
+            className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
+          >
+            Verify newest
+          </button>
+          <button
+            onClick={() => void run('update', 'Update')}
+            disabled={busy || status?.pending}
+            className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
+          >
+            Update &amp; restart
+          </button>
+        </div>
+
+        {/* Verification result, stated plainly. "A backup exists" and "a backup
+            would actually restore" are different claims, and only the second one
+            is worth anything — so the panel never asserts it without having run
+            the check. */}
+        {status?.lastJob?.action === 'verify' && (
+          <div
+            className={`text-xs rounded-md border p-2 leading-relaxed ${
+              status.lastJob.ok
+                ? 'border-emerald-700/50 text-emerald-400'
+                : 'border-red-700/50 text-red-400'
+            }`}
+          >
+            {status.lastJob.ok ? (
+              <>
+                <strong>Verified.</strong> The newest bundle's database dump was read end to end
+                and is safe to restore from.
+              </>
+            ) : (
+              <>
+                <strong>Verification FAILED.</strong> The newest bundle cannot restore this
+                instance. Take a fresh backup and verify it before relying on any of these.
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Restore. Destructive, so it is the only control here that makes you
+            name the thing you are replacing the instance with. */}
+        {status?.newest && (
+          <details className="pt-1">
+            <summary className="text-xs text-ink-3 cursor-pointer">Restore from a backup…</summary>
+            <div className="mt-2 space-y-2 border border-red-900/40 rounded-md p-3">
+              <p className="text-xs text-red-400 leading-relaxed">
+                Restoring <strong>replaces the entire database</strong> — every message and
+                account since that backup is gone. Verify the bundle first, then type its exact
+                filename to confirm.
+              </p>
+              <RestoreConfirm
+                expected={status.newest.filename}
+                disabled={busy || status.pending}
+                onConfirm={(file) => void run('restore', 'Restore', file)}
+              />
+            </div>
+          </details>
+        )}
+        <p className="text-xs text-ink-3 leading-relaxed">
+          Update takes its own backup first, applies any new migrations at boot, and rolls the
+          code back automatically if the new build fails its startup checks. Migrations are not
+          undone by that rollback — which is why it backs up first.
+        </p>
+      </section>
+      {/* The voice server's guard rides on the same poll. Absent (undefined)
+          on servers older than the guard: no section at all. */}
+      {status && status.voiceGuard !== undefined && (
+        <VoiceServerSection
+          guard={status.voiceGuard}
+          lastJob={status.lastJob}
+          disabled={busy || status.pending}
+          onRestart={() => void run('livekit-restart', 'Voice server restart')}
+        />
+      )}
+    </>
+  );
+}
+
+const GUARD_PILL: Record<GuardTone, string> = {
+  ok: 'border-emerald-700/50 bg-emerald-500/10 text-emerald-400',
+  warn: 'border-amber-700/50 bg-amber-500/10 text-amber-400',
+  bad: 'border-red-700/50 bg-red-500/10 text-red-400',
+  muted: 'border-line bg-bg-2 text-ink-2',
+};
+const GUARD_TEXT: Record<GuardTone, string> = {
+  ok: 'text-emerald-400',
+  warn: 'text-amber-400',
+  bad: 'text-red-400',
+  muted: 'text-ink-3',
+};
+
+/**
+ * Voice server — what the host's LiveKit guard (ops/livekit-guard.sh, every
+ * 5 minutes) last found, from the same poll as the backups above (GET
+ * /admin/backups `voiceGuard`; lib/voiceGuard has the words). It restarts
+ * LiveKit by itself when it stops answering, gets stuck, can't be reached the
+ * way calls reach it, or advertises an old WAN address, and once a week in a
+ * quiet window — so the thing to watch here is the red "guard not running":
+ * its checks stopped, usually because an Unraid reboot emptied root's crontab
+ * (which is how the old WAN watchdog vanished unnoticed).
+ *
+ * Restart asks the host agent to restart LiveKit now (the 'livekit-restart'
+ * action), after a confirm that says who is in a call right now (GET
+ * /admin/voice-live). `guard` null: the server knows the guard, but it has
+ * never run here.
+ */
+function VoiceServerSection({
+  guard,
+  lastJob,
+  disabled,
+  onRestart,
+}: {
+  guard: VoiceGuardStatus | null;
+  lastJob: HostBackupStatus['lastJob'];
+  disabled: boolean;
+  onRestart: () => void;
+}) {
+  const { rest } = useAuth();
+  const [checking, setChecking] = useState(false);
+  const view = guard ? voiceGuardView(guard) : null;
+  const job = restartJobText(lastJob);
+
+  const restart = async () => {
+    setChecking(true);
+    let live: AdminVoiceLive | null = null;
+    try {
+      live = (await rest.adminVoiceLive()).live;
+    } catch {
+      live = null;
+    } finally {
+      setChecking(false);
+    }
+    if (!window.confirm(restartConfirmText(live))) return;
+    onRestart();
+  };
+
+  return (
+    <section className="border border-line rounded-md p-4 space-y-2" aria-label="Voice server">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h3 className="text-sm font-semibold text-ink-1">Voice server</h3>
+        <span
+          className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+            GUARD_PILL[view ? view.pill.tone : 'muted']
+          }`}
+        >
+          {view ? view.pill.label : 'Not watched'}
+        </span>
+        {view?.canRestart && (
+          <button
+            onClick={() => void restart()}
+            disabled={disabled || checking}
+            className="ml-auto px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
+          >
+            {checking ? 'Checking calls…' : 'Restart voice server'}
+          </button>
+        )}
+      </div>
+
+      {view === null ? (
+        <p className="text-xs text-ink-3 leading-relaxed">
+          The voice guard hasn't run on this server, so nothing restarts LiveKit if it hangs or
+          your WAN address changes. On a Linux host, <strong>Check &amp; repair setup</strong> above
+          installs it (or on the host: <code>sudo ./scripts/doctor.sh --fix</code>).
         </p>
       ) : (
         <>
-          <div
-            className={`text-xs leading-relaxed ${status.stale ? 'text-amber-400' : 'text-ink-2'}`}
-          >
-            {status.newest ? (
-              <>
-                Newest backup <strong>{status.newest.ageHours}h ago</strong> (
-                {fmtSize(status.newest.bytes)}) · {status.count} kept ·{' '}
-                {fmtSize(status.totalBytes)} total
-                {status.stale && ' — older than expected, check the backup cron'}
-              </>
-            ) : (
-              <>No backups yet — nothing here is recoverable.</>
-            )}
-          </div>
-          {status.lastJob && (
-            <div className="text-xs text-ink-3">
-              Last job: <strong>{status.lastJob.action}</strong>{' '}
-              {status.lastJob.ok ? 'succeeded' : `FAILED (exit ${status.lastJob.exitCode})`}
-            </div>
-          )}
-          {status.pending && (
-            <div className="text-xs text-ink-3">A job is queued, waiting for the host agent…</div>
-          )}
+          <div className={`text-xs ${view.notRunning ? 'text-red-400' : 'text-ink-2'}`}>{view.facts}</div>
+          {view.notes.map((n, i) => (
+            <p key={i} className={`text-xs leading-relaxed ${GUARD_TEXT[n.tone]}`}>
+              {n.text}
+            </p>
+          ))}
+          {view.lastRestart && <div className="text-xs text-ink-3">{view.lastRestart}</div>}
+          {view.preventive && <div className="text-xs text-ink-3">{view.preventive}</div>}
         </>
       )}
-
-      {/* The agent is the thing that executes every button below. Without it
-          they queue requests nothing ever picks up, so say so plainly rather
-          than letting an admin click and wonder. It also cannot be installed
-          from here — a toggle's request would be picked up BY the agent. */}
-      {status && !status.agentRunning && (
-        <div className="text-xs rounded-md border border-amber-700/50 text-amber-400 p-2 leading-relaxed">
-          <strong>The maintenance agent isn't running.</strong> These controls queue work for it,
-          so nothing below will happen until it is installed on the host — once, by hand:
-          <code className="block mt-1 break-all">
-            * * * * * {status.directory.replace(/\/backups$/, '')}/../scripts/agent.sh
-          </code>
-        </div>
-      )}
-
-      {status?.schedule && (
-        <label className="flex items-center gap-2 text-xs text-ink-2">
-          <input
-            type="checkbox"
-            checked={status.schedule.enabled}
-            disabled={busy || status.pending}
-            onChange={(e) =>
-              void run(
-                e.target.checked ? 'schedule-on' : 'schedule-off',
-                e.target.checked ? 'Automatic backups' : 'Disabling automatic backups',
-              )
-            }
-          />
-          Automatic backups — {status.schedule.nightly}, {status.schedule.weekly}
-        </label>
-      )}
-
-      <div className="flex flex-wrap gap-2 pt-1">
-        <button
-          onClick={() => void run('backup', 'Database backup')}
-          disabled={busy || status?.pending}
-          className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
-        >
-          Back up database
-        </button>
-        <button
-          onClick={() => void run('backup-full', 'Full backup')}
-          disabled={busy || status?.pending}
-          className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
-        >
-          Full backup (with attachments)
-        </button>
-        <button
-          onClick={() => void run('doctor', 'Setup check')}
-          disabled={busy || status?.pending}
-          className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
-        >
-          Check &amp; repair setup
-        </button>
-        <button
-          onClick={() => void run('verify', 'Verification')}
-          disabled={busy || status?.pending || !status?.newest}
-          className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
-        >
-          Verify newest
-        </button>
-        <button
-          onClick={() => void run('update', 'Update')}
-          disabled={busy || status?.pending}
-          className="px-3 py-1.5 text-xs rounded-md border border-line hover:bg-bg-2 disabled:opacity-50"
-        >
-          Update &amp; restart
-        </button>
-      </div>
-
-      {/* Verification result, stated plainly. "A backup exists" and "a backup
-          would actually restore" are different claims, and only the second one
-          is worth anything — so the panel never asserts it without having run
-          the check. */}
-      {status?.lastJob?.action === 'verify' && (
-        <div
-          className={`text-xs rounded-md border p-2 leading-relaxed ${
-            status.lastJob.ok
-              ? 'border-emerald-700/50 text-emerald-400'
-              : 'border-red-700/50 text-red-400'
-          }`}
-        >
-          {status.lastJob.ok ? (
-            <>
-              <strong>Verified.</strong> The newest bundle's database dump was read end to end
-              and is safe to restore from.
-            </>
-          ) : (
-            <>
-              <strong>Verification FAILED.</strong> The newest bundle cannot restore this
-              instance. Take a fresh backup and verify it before relying on any of these.
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Restore. Destructive, so it is the only control here that makes you
-          name the thing you are replacing the instance with. */}
-      {status?.newest && (
-        <details className="pt-1">
-          <summary className="text-xs text-ink-3 cursor-pointer">Restore from a backup…</summary>
-          <div className="mt-2 space-y-2 border border-red-900/40 rounded-md p-3">
-            <p className="text-xs text-red-400 leading-relaxed">
-              Restoring <strong>replaces the entire database</strong> — every message and
-              account since that backup is gone. Verify the bundle first, then type its exact
-              filename to confirm.
-            </p>
-            <RestoreConfirm
-              expected={status.newest.filename}
-              disabled={busy || status.pending}
-              onConfirm={(file) => void run('restore', 'Restore', file)}
-            />
-          </div>
-        </details>
-      )}
-      <p className="text-xs text-ink-3 leading-relaxed">
-        Update takes its own backup first, applies any new migrations at boot, and rolls the
-        code back automatically if the new build fails its startup checks. Migrations are not
-        undone by that rollback — which is why it backs up first.
-      </p>
+      {job && <div className={`text-xs leading-relaxed ${GUARD_TEXT[job.tone]}`}>{job.text}</div>}
     </section>
   );
 }

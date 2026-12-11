@@ -14,6 +14,12 @@
  * Click-to-dismiss is the standard escape hatch for "I read it, hide it
  * now." Persistent toasts (no auto-expire) pass `ttlMs: 0`.
  *
+ * A toast pushed with a `key` replaces the one still up under that key in
+ * place (message, kind, expiry) instead of stacking another — a status
+ * that updates, like a download's progress (DesktopDownloadToasts). Once
+ * the user has dismissed a keyed toast, later pushes under its key stay
+ * quiet: a ticking update mustn't bring back what they closed.
+ *
  * Colour follows the theme (Settings → Appearance), except where colour
  * carries meaning:
  *   - info: a neutral bg-2 card with an accent edge (a leading
@@ -68,6 +74,9 @@ interface ToastOptions {
   /** Achievement: the badge's own glyph (lib/achievementGlyphs), drawn in
       the themed badge circle the shelf uses. */
   icon?: ToastGlyph;
+  /** Replace the toast still up under this key instead of adding one (see
+      the header). */
+  key?: string;
 }
 
 /** One toast as the renderer sees it. */
@@ -93,12 +102,21 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // pending auto-expire and provider unmount clears everything (untracked
   // timers fired into unmounted state).
   const timersRef = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  // Keyed toasts: key → the id of the one up now, and the keys the user
+  // has dismissed (see the header).
+  const keyedIdsRef = useRef(new Map<string, number>());
+  const closedKeysRef = useRef(new Set<string>());
 
-  const dismiss = useCallback((id: number) => {
+  const dismiss = useCallback((id: number, byUser = false) => {
     const timer = timersRef.current.get(id);
     if (timer !== undefined) {
       clearTimeout(timer);
       timersRef.current.delete(id);
+    }
+    for (const [key, keyedId] of keyedIdsRef.current) {
+      if (keyedId !== id) continue;
+      keyedIdsRef.current.delete(key);
+      if (byUser) closedKeysRef.current.add(key);
     }
     setToasts((arr) => arr.filter((t) => t.id !== id));
   }, []);
@@ -126,20 +144,32 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       // most important guidance flickered away unread.
       const effectiveTtl =
         ttlMs ?? (kind === 'error' ? Math.max(6000, message.length * 55) : 4000);
-      const id = nextIdRef.current++;
-      setToasts((arr) => [
-        ...arr,
-        {
-          id,
-          message,
-          kind,
-          onClick: opts?.onClick,
-          action: opts?.action,
-          caption: opts?.caption,
-          emoji: opts?.emoji,
-          icon: opts?.icon,
-        },
-      ]);
+      const key = opts?.key;
+      if (key !== undefined && closedKeysRef.current.has(key)) return;
+      const replacing = key !== undefined ? keyedIdsRef.current.get(key) : undefined;
+      const id = replacing ?? nextIdRef.current++;
+      if (key !== undefined) keyedIdsRef.current.set(key, id);
+      const toast: Toast = {
+        id,
+        message,
+        kind,
+        onClick: opts?.onClick,
+        action: opts?.action,
+        caption: opts?.caption,
+        emoji: opts?.emoji,
+        icon: opts?.icon,
+      };
+      setToasts((arr) =>
+        replacing !== undefined && arr.some((t) => t.id === id)
+          ? arr.map((t) => (t.id === id ? toast : t))
+          : [...arr, toast],
+      );
+      // A replaced toast's expiry starts over (or stops, with ttl 0).
+      const previous = timersRef.current.get(id);
+      if (previous !== undefined) {
+        clearTimeout(previous);
+        timersRef.current.delete(id);
+      }
       if (effectiveTtl > 0) {
         timersRef.current.set(
           id,
@@ -167,7 +197,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         aria-live="polite"
       >
         {toasts.map((t) => (
-          <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id)} />
+          <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id, true)} />
         ))}
       </div>
     </ToastContext.Provider>

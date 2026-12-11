@@ -15,7 +15,8 @@ import { Link, useLocation } from 'react-router-dom';
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { useSelfStatus } from '../lib/selfStatus';
-import { useAppStateSelector } from '../state/AppState';
+import { isChannelMuted, useAppStateSelector } from '../state/AppState';
+import { unseenPokeEmoji } from '../lib/pendingPokes';
 import type { Guild, GuildFolder } from '@zekktris/client';
 import { Plus, MessagesSquare, Compass, Folder, Trash, AtSign, Shield, Users } from '../lib/icons';
 import { useParentalControlsEnabled } from '../lib/familyPrefs';
@@ -541,8 +542,20 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
 
 /** Home / DMs tile. Same shape as GuildTile but routes to /channels/@me. */
 function HomeTile({ active }: { active: boolean }) {
+  // A poke you haven't looked at yet, outside muted DMs: its emoji badges
+  // the tile (lib/pendingPokes unseenPokeEmoji — a string, so this re-renders
+  // only when the badge changes). Opening that DM marks it seen; the strip
+  // atop the DM list keeps it until it's answered.
+  const pokeBadge = useAppStateSelector((v) =>
+    unseenPokeEmoji(v.state.pendingPokes, (cid) => isChannelMuted(v.state.notificationOverrides, cid, null)),
+  );
   return (
-    <Link to="/channels/@me" title="Direct messages" className="relative group">
+    <Link
+      to="/channels/@me"
+      title={pokeBadge ? 'Direct messages — a new poke' : 'Direct messages'}
+      aria-label={pokeBadge ? 'Direct messages, a new poke' : undefined}
+      className="relative group"
+    >
       {/* Active rail-pin. Sits in the left gutter; cyan with accent
           glow when active, dim white nub on hover when not. The
           box-shadow uses the accent-glow CSS var so it picks up
@@ -566,6 +579,19 @@ function HomeTile({ active }: { active: boolean }) {
             bubble.left.and.bubble.right.fill rail glyph. */}
         <MessagesSquare size={20} />
       </span>
+      {/* The new poke's badge: the emoji in the poke pill's accent tint,
+          cut out of the rail by a ring of the rail's own colour. Pops in. */}
+      {pokeBadge && (
+        <span
+          key={pokeBadge}
+          aria-hidden
+          className="absolute -top-1 -right-1 rounded-full bg-bg-0 p-[2px] animate-[zk-poke-pop_220ms_ease-out]"
+        >
+          <span className="w-[19px] h-[19px] rounded-full flex items-center justify-center text-[11px] leading-none bg-accent/25 border border-accent/60">
+            {pokeBadge}
+          </span>
+        </span>
+      )}
     </Link>
   );
 }

@@ -4,7 +4,8 @@
  * Top-rail inbox: lists the user's recent @-mentions across every
  * channel they can currently see. Click an entry to navigate to
  * `/channels/G/C/M` — the message-link route handles loading the
- * around-window and scrolling to the message.
+ * around-window and scrolling to the message. Pokes waiting for an
+ * answer lead it, in their own section (Pokes.tsx PokeInboxSection).
  *
  * Architecture:
  *   - Backed by GET /users/@me/mentions (server filters by current
@@ -30,6 +31,7 @@ import { AtSign, X } from '../lib/icons';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
 import { useGoneMessages, withoutGone } from '../lib/useGoneMessages';
+import { PokeInboxSection } from './Pokes';
 
 /** Mention rows carry channel + guild context the augmented endpoint
     attaches, so the view doesn't need to resolve channelId → guildId
@@ -225,6 +227,10 @@ export function MentionsView() {
         className="flex-1 min-h-0 overflow-y-auto scrollbar-thin"
         onScroll={onScroll}
       >
+        {/* Pokes waiting for an answer lead the inbox — the same rows as the
+            strip atop the DM list (Pokes.tsx). Clear all above is for
+            mentions only: a poke goes when it's answered or dismissed. */}
+        <PokeInboxSection />
         {loading && items.length === 0 && (
           <p className="text-sm text-ink-3 text-center py-8">Loading mentions…</p>
         )}

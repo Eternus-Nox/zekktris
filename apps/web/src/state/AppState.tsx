@@ -65,8 +65,11 @@ import {
   type DmSettingsUpdatePayload,
   type DmPetState,
   type DmPetUpdatePayload,
-  type PetColorId,
   type PetDTO,
+  type PendingPoke,
+  type PokeEventPayload,
+  type PokeHistoryEntry,
+  type PokeStatePayload,
   PET_MIN_STREAK,
 } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
@@ -105,9 +108,38 @@ import {
   serverOffsetFrom,
 } from '../lib/disappearing';
 import { newestConfirmedId } from '../lib/readAck';
+import {
+  isLegacyPoke,
+  mergeDmListPokes,
+  ownMessageAnswers,
+  pokeVerb,
+  withPokeEvent,
+  withPokeSeen,
+  withPokeState,
+  withoutPoke,
+} from '../lib/pendingPokes';
 import { isPetNotice } from '../lib/zekkPet';
 import { clearPetBannerDismissals } from '../lib/petBannerDismissals';
 import { badgeIcon } from '../lib/achievementGlyphs';
+import {
+  afterOrTimeout,
+  buildSendRequest,
+  SEND_CHAIN_MAX_WAIT_MS,
+  sendFailureToast,
+  uploadParts,
+  type AttachmentMeta,
+  type PreparedUpload,
+  type SendInput,
+} from '../lib/sendPayload';
+import { encryptedVoicePartType } from '../lib/voiceFormat';
+import {
+  beginUpload,
+  cancelAllUploads,
+  endUpload,
+  setUploadBytes,
+  setUploadParts,
+  setUploadPhase,
+} from './uploadProgress';
 
 // ── Shape ──────────────────────────────────────────────────────────────────
 
@@ -278,17 +310,25 @@ interface State {
   loadedNotificationOverrides: boolean;
 
   /**
-   * The last poke received in each DM, as its emoji, waiting to be seen.
+   * Each 1:1 DM's PENDING poke: the newest poke you got there that you haven't
+   * answered (lib/pendingPokes). It drives the pokes strip atop the DM list,
+   * the pill on the DM row, the bar under the DM's header, the dot on its
+   * poke button, the Home tile's badge and the Pokes section of Mentions.
    *
-   * A poke used to exist only as a toast, and a toast is gone in fifteen
-   * seconds whether or not anyone was looking — so a poke sent while you were
-   * away left no trace at all. This is the trace: the DM row shows the emoji
-   * until you open that conversation.
-   *
-   * Deliberately not persisted. It is a nudge, not a ledger: surviving a reload
-   * would make it a second unread system to clear.
+   * On servers with features.poke_state (`pokeStateEnabled`) it mirrors the
+   * server: hydrated from the DM list (on every READY), kept in step by POKE
+   * and POKE_STATE, cleared by answering — poking back, sending a message in
+   * the DM — or dismissing; opening the DM only marks it seen. On older
+   * servers it is what it always was: set by a live POKE, cleared when you
+   * open the DM, and gone on a reload (a nudge, not a ledger).
    */
-  pokePills: Record<string, string>;
+  pendingPokes: Record<string, PendingPoke>;
+  /** READY features.poke_state: the server keeps pending pokes (above), so
+      its DM list is the truth about them even when it lists none. False
+      before the first READY and on older servers. How one poke is treated
+      (cleared on open, dismissed locally) goes by the poke itself
+      (lib/pendingPokes isLegacyPoke), which READY can't race. */
+  pokeStateEnabled: boolean;
 
   /**
    * Relationships (friends, requests, blocks). Hydrated on connect so
@@ -347,10 +387,6 @@ interface State {
   /** The server has Zekk Pets (READY features.zekk_pet). False before the
       first READY and on servers without them: no pet UI at all then. */
   zekkPetEnabled: boolean;
-  /** Its pets have colours of their own (READY features.zekk_pet_color):
-      Adopt opens the egg picker and the invite carries the pick. Without
-      it Adopt invites straight away with no colour, as before. */
-  zekkPetColorEnabled: boolean;
   /**
    * Disappearing messages whose countdown has started: message id →
    * `expires_at` in SERVER epoch ms (compare with serverNow(offset), never
@@ -403,7 +439,8 @@ const initialState: State = {
   channelPinUpdateAt: {},
   notificationOverrides: {},
   loadedNotificationOverrides: false,
-  pokePills: {},
+  pendingPokes: {},
+  pokeStateEnabled: false,
   relationships: [],
   loadedRelationships: false,
   dmNicknames: {},
@@ -413,7 +450,6 @@ const initialState: State = {
   dmTimers: {},
   dmPets: {},
   zekkPetEnabled: false,
-  zekkPetColorEnabled: false,
   expiryDeadlines: {},
   serverClockOffsetMs: null,
   dateClockOffsetMs: null,
@@ -546,7 +582,10 @@ type Action =
   | { type: 'REACTION_ADD'; channelId: string; messageId: string; userId: string; emoji: string; selfId: string | null }
   | { type: 'REACTION_REMOVE'; channelId: string; messageId: string; userId: string; emoji: string; selfId: string | null }
   | { type: 'REACTION_REMOVE_ALL'; channelId: string; messageId: string; emoji?: string }
-  | { type: 'DMS_SET'; channels: Channel[] }
+  /** The DM list from REST. It also carries each DM's pending poke (servers
+      with features.poke_state); `keepPokes` names the DMs whose pending poke
+      moved while it was in flight — those keep ours (mergeDmListPokes). */
+  | { type: 'DMS_SET'; channels: Channel[]; keepPokes?: readonly string[] }
   | { type: 'DM_UPSERT'; channel: Channel }
   | { type: 'DM_STREAK_SET'; channelId: string; streak: number }
   /** A DM's disappearing-messages timer (null = off), from getDmSettings,
@@ -560,8 +599,9 @@ type Action =
   /** A DM's pet from DM_PET_UPDATE or our own invite / accept / decline /
       rename (null = no pet any more). */
   | { type: 'DM_PET_SET'; channelId: string; pet: PetDTO | null }
-  /** READY's features.zekk_pet, and zekk_pet_color (absent = off). */
-  | { type: 'ZEKK_PET_FEATURE_SET'; enabled: boolean; color?: boolean }
+  /** READY's features.zekk_pet. (features.zekk_pet_color, from servers of
+      Nov 13 – Dec 8 2026, is ignored: pets wear each viewer's own theme.) */
+  | { type: 'ZEKK_PET_FEATURE_SET'; enabled: boolean }
   /** MESSAGE_EXPIRY: a read started these messages' countdowns. `receivedAt`
       is the device time the event arrived, for the server-clock offset. */
   | {
@@ -587,8 +627,27 @@ type Action =
       carries forward. */
   | { type: 'CLOSED_CACHES_DROP'; keep: string | null }
   | { type: 'VOICE_STATES_MERGE_GUILD'; guildId: string; voiceStates: VoiceState[] }
-  | { type: 'POKE_PILL_SET'; channelId: string; emoji: string }
-  | { type: 'POKE_PILL_CLEAR'; channelId: string }
+  // ── Pending pokes (lib/pendingPokes) ──
+  /** READY's features.poke_state. */
+  | { type: 'POKE_FEATURE_SET'; enabled: boolean }
+  /** POKE from the other person: the DM's pending poke, unseen. */
+  | { type: 'POKE_RECEIVED'; payload: PokeEventPayload; receivedAt: number }
+  /** POKE_STATE: what the server says is pending on the DM now. */
+  | { type: 'POKE_STATE_SET'; payload: PokeStatePayload }
+  /** Looked at (the bar on screen, the poke history opened). */
+  | { type: 'POKE_PENDING_SEEN'; channelId: string }
+  /** Answered (our own poke there), or dismissed. */
+  | { type: 'POKE_PENDING_REMOVE'; channelId: string }
+  /** A dismiss the server refused: put it back, unless something newer came. */
+  | { type: 'POKE_PENDING_RESTORE'; channelId: string; pending: PendingPoke }
+  /** Our own message landed in a DM: it may answer the pending poke there
+      (ownMessageAnswers). */
+  | { type: 'POKE_OWN_MESSAGE'; message: Message }
+  /** The DM was opened, or acked. That clears a poke from a server without
+      features.poke_state, as it always did (lib/pendingPokes isLegacyPoke);
+      a poke the server keeps stays until answered — opening only marks it
+      seen. */
+  | { type: 'POKE_LEGACY_CLEAR'; channelId: string }
   | { type: 'READ_STATES_SET'; readStates: ReadState[] }
   | { type: 'READ_STATE_UPSERT'; readState: ReadState }
   | { type: 'MENTION_INCREMENT'; channelId: string }
@@ -1248,6 +1307,9 @@ function reducer(state: State, action: Action): State {
         loadedChannels,
         dmTimers,
         dmPets,
+        // A closed DM's poke can't be answered there any more (the server
+        // drops it from pending too).
+        pendingPokes: withoutPoke(state.pendingPokes, action.channelId),
       };
     }
 
@@ -1287,13 +1349,16 @@ function reducer(state: State, action: Action): State {
         : [];
       // Unsent rows (`local-`) the page doesn't echo ride along after it too,
       // so a mid-flight send or a failed bubble and its Retry survive a full
-      // load. Not onto a jump window, for the same reason as above.
-      const unsent = keepSurvivors
-        ? prior.filter(
-            (m) =>
-              m.id.startsWith('local-') && !fetched.some((f) => f.id === m.id || f.nonce === m.id),
-          )
-        : [];
+      // load — a jump window (a reply quote, a search hit) included. Unlike a
+      // survivor, an unsent row is in no page the server could hand back:
+      // dropped here, an upload's bubble (its progress and ×) and a failed
+      // send's Retry were gone for good, even once the newest page was back,
+      // while the upload ran on. At the end of a jump window it sits where
+      // MESSAGE_APPEND puts live rows on one, and MESSAGE_REPLACE_LOCAL swaps
+      // it in place when the send lands.
+      const unsent = prior.filter(
+        (m) => m.id.startsWith('local-') && !fetched.some((f) => f.id === m.id || f.nonce === m.id),
+      );
       const tail = unsent.length > 0 ? [...survivors, ...unsent] : survivors;
       const merged = dropExpired(
         tail.length > 0 ? [...fetched, ...tail] : fetched,
@@ -2009,8 +2074,15 @@ function reducer(state: State, action: Action): State {
       };
     }
 
-    case 'DMS_SET':
-      return { ...state, dmChannels: action.channels, loadedDMs: true };
+    case 'DMS_SET': {
+      const pendingPokes = mergeDmListPokes(
+        state.pendingPokes,
+        action.channels,
+        new Set(action.keepPokes ?? []),
+        state.pokeStateEnabled,
+      );
+      return { ...state, dmChannels: action.channels, loadedDMs: true, pendingPokes };
+    }
     case 'DM_UPSERT': {
       const idx = state.dmChannels.findIndex((c) => c.id === action.channel.id);
       // The gateway Channel DTO never carries `streak` (REST-only), so a
@@ -2068,13 +2140,8 @@ function reducer(state: State, action: Action): State {
       };
       return { ...state, dmPets: { ...state.dmPets, [action.channelId]: { ...prev, pet: action.pet } } };
     }
-    case 'ZEKK_PET_FEATURE_SET': {
-      // Colours only mean anything on a server with pets.
-      const color = action.enabled && action.color === true;
-      return state.zekkPetEnabled === action.enabled && state.zekkPetColorEnabled === color
-        ? state
-        : { ...state, zekkPetEnabled: action.enabled, zekkPetColorEnabled: color };
-    }
+    case 'ZEKK_PET_FEATURE_SET':
+      return state.zekkPetEnabled === action.enabled ? state : { ...state, zekkPetEnabled: action.enabled };
     case 'EXPIRY_STAMP': {
       // Ids we don't hold are recorded too: a message scrolled out of the
       // window (or loaded later) is still known to be counting down.
@@ -2157,17 +2224,41 @@ function reducer(state: State, action: Action): State {
       return { ...state, messagesByChannel, loadedChannels, olderExhausted, loadingOlder, tailGapped };
     }
 
-    case 'POKE_PILL_SET':
-      return {
-        ...state,
-        pokePills: { ...state.pokePills, [action.channelId]: action.emoji },
-      };
-
-    case 'POKE_PILL_CLEAR': {
-      if (!state.pokePills[action.channelId]) return state;   // no churn
-      const next = { ...state.pokePills };
-      delete next[action.channelId];
-      return { ...state, pokePills: next };
+    // ── Pending pokes. Each helper returns the same map when nothing
+    //    changed, and so does the reducer: no churn for the rows reading it.
+    case 'POKE_FEATURE_SET':
+      return state.pokeStateEnabled === action.enabled ? state : { ...state, pokeStateEnabled: action.enabled };
+    case 'POKE_RECEIVED': {
+      const pendingPokes = withPokeEvent(state.pendingPokes, action.payload, action.receivedAt);
+      return pendingPokes === state.pendingPokes ? state : { ...state, pendingPokes };
+    }
+    case 'POKE_STATE_SET': {
+      const pendingPokes = withPokeState(state.pendingPokes, action.payload);
+      return pendingPokes === state.pendingPokes ? state : { ...state, pendingPokes };
+    }
+    case 'POKE_PENDING_SEEN': {
+      const pendingPokes = withPokeSeen(state.pendingPokes, action.channelId);
+      return pendingPokes === state.pendingPokes ? state : { ...state, pendingPokes };
+    }
+    case 'POKE_PENDING_REMOVE': {
+      const pendingPokes = withoutPoke(state.pendingPokes, action.channelId);
+      return pendingPokes === state.pendingPokes ? state : { ...state, pendingPokes };
+    }
+    case 'POKE_PENDING_RESTORE':
+      if (state.pendingPokes[action.channelId]) return state;
+      return { ...state, pendingPokes: { ...state.pendingPokes, [action.channelId]: action.pending } };
+    case 'POKE_OWN_MESSAGE': {
+      const cid = action.message.channelId;
+      if (!ownMessageAnswers(state.pendingPokes[cid], action.message)) return state;
+      return { ...state, pendingPokes: withoutPoke(state.pendingPokes, cid) };
+    }
+    case 'POKE_LEGACY_CLEAR': {
+      // Only a poke the server doesn't keep: one from a live POKE with no id,
+      // i.e. from a server older than features.poke_state. Keyed on the poke,
+      // not on READY's flag, which can land after the DM opens (a page
+      // loaded straight into it) — a kept poke must survive that.
+      if (!isLegacyPoke(state.pendingPokes[action.channelId])) return state;
+      return { ...state, pendingPokes: withoutPoke(state.pendingPokes, action.channelId) };
     }
 
     case 'READ_STATES_SET': {
@@ -2593,8 +2684,17 @@ interface AppStateValue {
    * Idempotent on the same id: if the window we'd fetch contains the
    * id we're already displaying, this becomes a no-op. Returns
    * whether the message was found in the loaded window.
+   *
+   * `keepWindowIfMissing`: when the fetched window doesn't contain M
+   * (deleted, expired), leave the current list alone instead of
+   * replacing it with M's neighbours — a reply quote's jump, which only
+   * moves when there is somewhere to go.
    */
-  loadMessagesAround: (channelId: string, messageId: string) => Promise<{ found: boolean }>;
+  loadMessagesAround: (
+    channelId: string,
+    messageId: string,
+    opts?: { keepWindowIfMissing?: boolean },
+  ) => Promise<{ found: boolean }>;
   /** Append any messages newer than what we hold for an already-loaded
       channel (web analog of the native open-channel self-heal). */
   reconcileChannel: (channelId: string) => Promise<void>;
@@ -2632,11 +2732,36 @@ interface AppStateValue {
   /** Acknowledge a message — fires REST and updates state optimistically. */
   ackChannel: (channelId: string, messageId: string) => Promise<void>;
   /**
-   * Drop the poke pill on a DM row. Called when the conversation is opened,
-   * which `ackChannel` cannot cover: a poke creates no message, so a DM with
-   * nothing unread is never acked and the pill would sit there for good.
+   * MessageView opened this DM. A poke from a server without
+   * features.poke_state is cleared by that, as it always was — `ackChannel`
+   * alone can't: a poke creates no message, so a DM with nothing unread is
+   * never acked. A poke the server keeps stays until answered or dismissed.
    */
-  clearPokePill: (channelId: string) => void;
+  pokeDmOpened: (channelId: string) => void;
+  /**
+   * The DM is on screen (open, tab visible, window focused): close its
+   * delivered notifications — pokes included — and mark its pending poke
+   * seen. For a poke the server keeps, GET …/pokes tells the server, which
+   * tells our other devices (POKE_STATE); it stays pending.
+   */
+  markPokeSeen: (channelId: string) => void;
+  /**
+   * Poke the other person in a 1:1 DM (`pokeType`: poke | heart | wave |
+   * like | fire). Any poke we send there answers the poke waiting for us, so
+   * the DM's pending poke goes. Rejects with the server's error (429 when
+   * too fast, 404 across a block) for the caller to show.
+   */
+  sendPoke: (channelId: string, pokeType: string) => Promise<void>;
+  /**
+   * Dismiss the DM's pending poke without poking back: gone on all our
+   * devices (POST …/pokes/dismiss). Gone here at once; an older server's poke
+   * (or a 404 — no such route, or no longer in the DM) is just dismissed
+   * here. Any other failure puts it back and rejects.
+   */
+  dismissPoke: (channelId: string) => Promise<void>;
+  /** The DM's recent pokes for its poke button's history (newest first, at
+   *  most 6). Listing them marks them seen, here and on the server. */
+  loadPokeHistory: (channelId: string) => Promise<PokeHistoryEntry[]>;
   /**
    * Re-read who is in voice across a whole server and replace our copy of it.
    * The sidebar calls this for the server it is showing, so a dropped
@@ -2648,35 +2773,14 @@ interface AppStateValue {
    * Send a message with optimistic insertion. The bubble appears
    * immediately as a `pending` placeholder; on REST success it's
    * replaced by the real server-issued row. On failure it's marked
-   * `failed` for the retry affordance to pick up. Returns a Promise
-   * that resolves to the placeholder's local id (useful for UIs that
-   * want to track in-flight sends across re-renders).
+   * `failed` for the retry affordance to pick up. Resolves to the
+   * placeholder's local id as soon as the placeholder is in the chat —
+   * NOT when the send lands — so the composer can clear at once while an
+   * upload carries on behind the bubble (its progress: useUploadProgress).
+   * `input.encryptAttachmentsForDm`: the caller must have already
+   * confirmed the local key exists.
    */
-  sendMessageOptimistic: (
-    channelId: string,
-    input: {
-      content: string;
-      replyToId?: string | null;
-      files?: File[];
-      poll?: {
-        question: string;
-        options: string[];
-        multipleChoice?: boolean;
-        durationHours: number;
-      };
-      /** When set, this message is a forward of the source. */
-      forwardFromMessageId?: string;
-      /** When set, this message attaches the referenced sticker. */
-      stickerId?: string;
-      /** When set, the FIRST file is treated as a voice message. */
-      voiceMessage?: { durationSeconds: number; waveform: string };
-      /** When set, attachments are encrypted with this DM's shared key
-          before upload (the optimistic preview still uses the plaintext
-          originals). The caller must have already confirmed the local key
-          exists. */
-      encryptAttachmentsForDm?: string;
-    },
-  ) => Promise<string>;
+  sendMessageOptimistic: (channelId: string, input: SendInput) => Promise<string>;
   /** Retry a previously-failed optimistic send. */
   retrySendMessage: (channelId: string, localId: string) => Promise<void>;
   /** Discard a failed optimistic placeholder without retrying. */
@@ -2807,11 +2911,9 @@ interface AppStateValue {
   changeDmPet: (channelId: string, change: DmPetChange) => Promise<PetDTO | null>;
 }
 
-/** What changeDmPet does. An invite carries the egg picked for the pet
-    (servers with READY features.zekk_pet_color); without one the request
-    goes with no body and the server gives the pet its DM's colour. */
+/** What changeDmPet does. */
 export type DmPetChange =
-  | { kind: 'invite'; color?: PetColorId }
+  | { kind: 'invite' }
   | { kind: 'accept' }
   | { kind: 'decline' }
   | { kind: 'rename'; name: string };
@@ -2841,10 +2943,11 @@ function familyNotifyOnce(key: string, windowMs = 6000): boolean {
  * so Notification Center / the lock screen don't keep showing banners for a
  * conversation that's already open. Mirrors the iOS clearDeliveredNotifications
  * path. Message pushes tag their notification with the channelId AND carry
- * channelId in `data` (see public/sw.js), so we match on either — the `data`
- * match also catches pokes, whose tag is `poke-<channelId>`. Best-effort:
- * silently no-ops where the service worker or getNotifications() is
- * unavailable.
+ * channelId in `data` (see public/sw.js), so we match on either. A poke's tag
+ * is `poke-<channelId>`; its `data` carries the channelId only from servers
+ * with features.poke_state, so the tag is matched too, for older ones.
+ * Best-effort: silently no-ops where the service worker or getNotifications()
+ * is unavailable.
  */
 function clearChannelNotifications(channelId: string): void {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
@@ -2856,12 +2959,140 @@ function clearChannelNotifications(channelId: string): void {
           n.data && typeof n.data === 'object'
             ? (n.data as { channelId?: string }).channelId
             : undefined;
-        if (n.tag === channelId || dataChannel === channelId) n.close();
+        if (n.tag === channelId || n.tag === `poke-${channelId}` || dataChannel === channelId) n.close();
       }
     })
     .catch(() => {
       /* getNotifications unsupported or SW not ready — ignore */
     });
+}
+
+// ── Optimistic send: the parts outside the provider ───────────────────────
+
+/** One optimistic send the bubble can Retry: what the composer asked for,
+    and — once built — the upload it makes. */
+interface PendingSend {
+  channelId: string;
+  input: SendInput;
+  /** Built by the first try and kept (null until then, or after a try that
+      failed while building it). Under E2EE it holds the ciphertext, so a
+      Retry re-sends exactly those bytes: never re-encrypted, never
+      plaintext. */
+  upload: PreparedUpload | null;
+  /** The placeholder's blob: previews, revoked when the send is over. */
+  blobUrls: string[];
+}
+
+/** How long a cancelled send's echo is watched for (cancelledNoncesRef). */
+const CANCELLED_NONCE_TTL_MS = 5 * 60_000;
+
+/** Encrypting an attachment failed: the send stops (never plaintext). */
+class AttachmentEncryptionError extends Error {
+  constructor() {
+    super('attachment-encryption-failed');
+  }
+}
+
+function throwIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new ApiError(0, 'ABORTED', 'The upload was cancelled.');
+}
+
+/** An image's pixel dims from its plaintext bitmap; null for anything else
+    or when the browser can't decode it. */
+async function plainImageDims(f: File): Promise<{ width: number; height: number } | null> {
+  if (!f.type.startsWith('image/') || typeof createImageBitmap !== 'function') return null;
+  try {
+    const bmp = await createImageBitmap(f);
+    const d = bmp.width && bmp.height ? { width: bmp.width, height: bmp.height } : null;
+    bmp.close();
+    return d;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build the upload one send makes (state/uploadProgress phases: Preparing,
+ * then Encrypting i of n under E2EE). `signal` is the bubble's ×: checked
+ * between files.
+ */
+async function prepareUpload(
+  localId: string,
+  input: SendInput,
+  signal: AbortSignal | undefined,
+): Promise<PreparedUpload> {
+  const files = input.files ?? [];
+  if (files.length === 0) return { files: [] };
+
+  if (input.encryptAttachmentsForDm) {
+    // E2EE: encrypt attachments before they leave the device. The optimistic
+    // placeholder already used the plaintext originals for an instant local
+    // preview; only the uploaded bytes are encrypted, each whole file in one
+    // AES-GCM pass before the first byte goes up. Each encrypted file gets
+    // the `.zke` suffix the renderer/gallery use to detect it.
+    let e2ee: typeof import('../lib/e2ee');
+    try {
+      e2ee = await import('../lib/e2ee');
+    } catch {
+      throw new AttachmentEncryptionError();
+    }
+    const cid = input.encryptAttachmentsForDm;
+    const out: File[] = [];
+    const meta: AttachmentMeta[] = [];
+    const thumbs: (File | null)[] = [];
+    for (let i = 0; i < files.length; i++) {
+      throwIfCancelled(signal);
+      setUploadPhase(localId, 'encrypting', { index: i + 1, count: files.length });
+      const f = files[i]!;
+      let enc: Uint8Array | null = null;
+      try {
+        enc = await e2ee.encryptBytesForDm(new Uint8Array(await f.arrayBuffer()), cid);
+      } catch {
+        // The file can't be read any more (moved, deleted) or the cipher
+        // threw: the same failure as no key — the send stops.
+      }
+      if (!enc) throw new AttachmentEncryptionError();
+      out.push(
+        new File([enc as BlobPart], `${f.name}.zke`, {
+          // A voice note's part declares its bare audio type, every other
+          // encrypted part octet-stream. The send route wants audio/* for a
+          // voice message (and servers before 2026-12-08 hold ciphertext to
+          // that too), while every server files a .zke as octet-stream
+          // whatever is declared — see encryptedVoicePartType. Don't "fix"
+          // this back to octet-stream.
+          type: input.voiceMessage && i === 0 ? encryptedVoicePartType(f) : 'application/octet-stream',
+        }),
+      );
+      // For images: make a small ENCRYPTED thumbnail (loaded inline) and
+      // send the original's dims (slot reservation). The dims/thumb come
+      // from the plaintext original, never the ciphertext. If thumbnailing
+      // fails, still send dims so the slot is reserved.
+      if (f.type.startsWith('image/')) {
+        const r = await e2ee.makeEncryptedThumbnail(f, cid);
+        if (r) {
+          meta.push({ width: r.width, height: r.height, hasThumbnail: true });
+          thumbs.push(r.thumb);
+        } else {
+          const d = await e2ee.imageBitmapDims(f);
+          meta.push(d ? { width: d.width, height: d.height } : null);
+          thumbs.push(null);
+        }
+      } else {
+        meta.push(null);
+        thumbs.push(null);
+      }
+    }
+    throwIfCancelled(signal);
+    return { files: out, attachmentsMeta: meta, thumbs };
+  }
+
+  // Non-E2EE: read pixel dims from the plaintext bitmap and send them so
+  // the server persists width/height and every client reserves the image
+  // box up front — no reflow-on-load that makes the virtualized list jump
+  // while scrolling. Best-effort; unreserved is the pre-existing behavior.
+  const meta = await Promise.all(files.map(plainImageDims));
+  throwIfCancelled(signal);
+  return { files, ...(meta.some((m) => m) ? { attachmentsMeta: meta } : {}) };
 }
 
 export function AppStateProvider({ children }: { children: ReactNode }) {
@@ -3012,7 +3243,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   );
 
   const loadMessagesAround = useCallback(
-    async (channelId: string, messageId: string): Promise<{ found: boolean }> => {
+    async (
+      channelId: string,
+      messageId: string,
+      opts?: { keepWindowIfMissing?: boolean },
+    ): Promise<{ found: boolean }> => {
       // Cheap reuse: if the message is already in the current list,
       // skip the round trip. The scroll-to handler picks it up from
       // the existing DOM.
@@ -3024,6 +3259,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         around: messageId,
         limit: 50,
       });
+      const found = r.messages.some((m) => m.id === messageId);
+      // `around` on a deleted id answers with its neighbours alone: a reply
+      // jump then stays where it is (the caller says so) rather than
+      // swapping the reader's window for a spot with nothing to land on.
+      if (!found && opts?.keepWindowIfMissing) return { found };
       // `around` returns chronological order from the server (oldest
       // first) — no reverse needed. We REPLACE the current window
       // because mixing two disjoint windows would create gaps that
@@ -3036,7 +3276,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         messages: r.messages,
         preserveNewerSurvivors: false,
       });
-      const found = r.messages.some((m) => m.id === messageId);
       return { found };
     },
     [rest],
@@ -3313,9 +3552,30 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     [rest],
   );
 
+  // Pending pokes: a per-DM counter bumped by everything that moves a DM's
+  // pending poke here (a live POKE or POKE_STATE, our own answer, a dismiss,
+  // marking it seen). The DM list says what was pending when the server read
+  // it, so on a DM whose counter moved while the list was in flight, what we
+  // hold is newer than the list — and DMS_SET keeps it (mergeDmListPokes).
+  const pokeEpochRef = useRef(new Map<string, number>());
+  const bumpPokeEpoch = useCallback((channelId: string) => {
+    const m = pokeEpochRef.current;
+    m.set(channelId, (m.get(channelId) ?? 0) + 1);
+  }, []);
+  // The ids of the last pokes received (servers with features.poke_state
+  // send one). The same POKE delivered twice — a resume replaying what we
+  // already had — must neither toast again nor bring back a poke answered or
+  // dismissed since. Insertion-ordered, so the oldest go first.
+  const handledPokeIdsRef = useRef(new Set<string>());
+
   const loadDMs = useCallback(async () => {
+    const before = new Map(pokeEpochRef.current);
     const r = await rest.listDMs();
-    dispatch({ type: 'DMS_SET', channels: r.channels });
+    const keepPokes: string[] = [];
+    for (const [cid, epoch] of pokeEpochRef.current) {
+      if (before.get(cid) !== epoch) keepPokes.push(cid);
+    }
+    dispatch({ type: 'DMS_SET', channels: r.channels, keepPokes });
   }, [rest]);
 
   const loadReadStates = useCallback(async () => {
@@ -3540,9 +3800,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // guard so it fires on every read, even if the marker id is somehow
       // an optimistic placeholder.
       clearChannelNotifications(channelId);
-      // A poke is answered by looking at the conversation, same as a
-      // notification.
-      dispatch({ type: 'POKE_PILL_CLEAR', channelId });
+      // On a server without features.poke_state, reading the conversation
+      // clears its poke, as it always did. With it, only answering does.
+      dispatch({ type: 'POKE_LEGACY_CLEAR', channelId });
       // Defensive: reject any non-snowflake id outright. Optimistic
       // local-prefixed ids would crash the bigint comparison in the
       // READ_STATE_UPSERT reducer, AND would 400 on the server's ack
@@ -3566,6 +3826,80 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       }
     },
     [rest],
+  );
+
+  // ── Pending pokes (lib/pendingPokes) ──────────────────────────────────
+
+  const pokeDmOpened = useCallback((channelId: string) => {
+    dispatch({ type: 'POKE_LEGACY_CLEAR', channelId });
+  }, []);
+
+  const markPokeSeen = useCallback(
+    (channelId: string) => {
+      // The conversation is in front of the user: its banners in the
+      // notification centre have done their job — a poke's too, which no
+      // ack would ever close (a poke creates no message).
+      clearChannelNotifications(channelId);
+      const p = stateRef.current.pendingPokes[channelId];
+      if (!p || p.seen) return;
+      bumpPokeEpoch(channelId);
+      dispatch({ type: 'POKE_PENDING_SEEN', channelId });
+      // A poke the server keeps: listing the DM's pokes is what marks it seen
+      // there, which tells our other devices (POKE_STATE). Best-effort: if it
+      // fails, the next DM list says unseen and the pill pops once more,
+      // nothing worse. (An older server's poke is only marked seen here.)
+      if (!isLegacyPoke(p)) void rest.listPokes(channelId).catch(() => undefined);
+    },
+    [rest, bumpPokeEpoch],
+  );
+
+  const sendPoke = useCallback(
+    async (channelId: string, pokeType: string) => {
+      await rest.poke(channelId, pokeType);
+      // The server answered the poke waiting for us in this DM as it stored
+      // ours. Our POKE's echo and a POKE_STATE say the same while the socket
+      // is up; this covers it when it isn't.
+      bumpPokeEpoch(channelId);
+      dispatch({ type: 'POKE_PENDING_REMOVE', channelId });
+    },
+    [rest, bumpPokeEpoch],
+  );
+
+  const dismissPoke = useCallback(
+    async (channelId: string) => {
+      const prev = stateRef.current.pendingPokes[channelId];
+      bumpPokeEpoch(channelId);
+      dispatch({ type: 'POKE_PENDING_REMOVE', channelId });
+      // An older server's poke isn't kept there, so there's nothing to tell
+      // it: dismissing is local, as closing the toast always was.
+      if (!prev || isLegacyPoke(prev)) return;
+      try {
+        await rest.dismissPoke(channelId);
+      } catch (e) {
+        // A server without the route, or a DM we're no longer in: dismissed
+        // here, which is all there is to do.
+        if (e instanceof ApiError && e.status === 404) return;
+        if (prev) {
+          bumpPokeEpoch(channelId);
+          dispatch({ type: 'POKE_PENDING_RESTORE', channelId, pending: prev });
+        }
+        throw e;
+      }
+    },
+    [rest, bumpPokeEpoch],
+  );
+
+  const loadPokeHistory = useCallback(
+    async (channelId: string) => {
+      const r = await rest.listPokes(channelId);
+      // The listing marked them seen on the server; say so here too.
+      if (stateRef.current.pendingPokes[channelId]) {
+        bumpPokeEpoch(channelId);
+        dispatch({ type: 'POKE_PENDING_SEEN', channelId });
+      }
+      return r.pokes;
+    },
+    [rest, bumpPokeEpoch],
   );
 
   // ── Disappearing messages: the per-DM timer ───────────────────────────
@@ -3645,7 +3979,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       try {
         const r =
           change.kind === 'invite'
-            ? await rest.inviteDmPet(channelId, change.color)
+            ? await rest.inviteDmPet(channelId)
             : change.kind === 'accept'
               ? await rest.acceptDmPet(channelId)
               : change.kind === 'decline'
@@ -3753,72 +4087,169 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // The user shouldn't wait 200ms for the server before seeing their own
   // message in the stream. We insert a placeholder bubble immediately
   // with a temp id, then either replace it with the server-issued row
-  // on success or mark it failed on error. Files are kept on a parallel
-  // map keyed by localId so retries don't need to re-prompt the user
-  // for the same upload.
+  // on success or mark it failed on error. The send's whole input (and,
+  // once built, the upload it makes) is kept on a parallel map keyed by
+  // localId so a Retry replays exactly that send without re-prompting the
+  // user for the same upload.
+  //
+  // sendMessageOptimistic resolves as soon as the placeholder is in the
+  // chat, so the composer clears at once — like iOS and Android — while
+  // the upload carries on behind the bubble: its progress (rings, "Uploading
+  // 42%", Processing) lives in state/uploadProgress, outside this reducer,
+  // and the bubble's × cancels it (cancelUpload).
 
-  const pendingFilesRef = useRef<Map<string, File[]>>(new Map());
-  const pendingInputsRef = useRef<
-    Map<string, { content: string; replyToId: string | null; channelId: string }>
-  >(new Map());
+  const pendingSendsRef = useRef<Map<string, PendingSend>>(new Map());
+  /** Text-only sends per channel, chained so they reach the server in the
+      order they were sent. The composer used to hold every send until the
+      previous one's response landed; now that it clears at once, two quick
+      messages would otherwise race each other there. Attachment sends don't
+      join the chain (an upload can take minutes): a text sent meanwhile
+      lands first, as on iOS. Each waits at most SEND_CHAIN_MAX_WAIT_MS for
+      the one before it, so one hung request can't stall the rest. */
+  const sendChainRef = useRef<Map<string, Promise<void>>>(new Map());
+  /** Sends the user cancelled. The × can race the last bytes of the body,
+      and the server doesn't de-duplicate by nonce, so such a message can
+      still be posted: its MESSAGE_CREATE echo is deleted rather than shown
+      (cancelled means not sent). Entries expire after a few minutes. */
+  const cancelledNoncesRef = useRef<Set<string>>(new Set());
+
+  /** A send is over (landed, or cancelled / discarded): free its previews
+      and forget it. */
+  const forgetSend = useCallback((localId: string) => {
+    const send = pendingSendsRef.current.get(localId);
+    if (send) for (const url of send.blobUrls) URL.revokeObjectURL(url);
+    pendingSendsRef.current.delete(localId);
+  }, []);
+
+  /**
+   * One try of a send: build its upload if it isn't built yet (under E2EE:
+   * encrypt each file, its dims and encrypted thumbnail; otherwise read the
+   * images' dims), then POST the whole input. Never throws: a failure marks
+   * the bubble failed (Retry / Discard) with a toast where the server said
+   * why; a cancel removes the bubble.
+   */
+  const attemptSend = useCallback(
+    async (localId: string): Promise<void> => {
+      const send = pendingSendsRef.current.get(localId);
+      if (!send) return;
+      const { channelId, input } = send;
+      const files = input.files ?? [];
+      // Only attachment sends report progress (a text send is one small
+      // request) and only they can be cancelled.
+      const tracked = files.length > 0;
+      const signal = tracked ? beginUpload(localId, files.length) : undefined;
+      try {
+        let upload = send.upload;
+        if (!upload) {
+          upload = await prepareUpload(localId, input, signal);
+          // Kept for a Retry: the same bytes again — never re-encrypted,
+          // never plaintext under E2EE.
+          send.upload = upload;
+        }
+        if (signal?.aborted) throw new ApiError(0, 'ABORTED', 'The upload was cancelled.');
+        if (tracked) {
+          const parts = uploadParts(upload);
+          setUploadParts(localId, parts.partSizes, parts.fileParts);
+          setUploadPhase(localId, 'uploading');
+        }
+        const r = await rest.sendMessage(
+          channelId,
+          buildSendRequest(input, upload, localId),
+          tracked
+            ? {
+                onUploadProgress: (loaded, total) => setUploadBytes(localId, loaded, total),
+                // Every byte is up: the server is storing the files and making
+                // thumbnails until it answers (and a cancel can't stop it now).
+                onUploadComplete: () => setUploadPhase(localId, 'processing'),
+                signal,
+              }
+            : undefined,
+        );
+        dispatch({
+          type: 'MESSAGE_REPLACE_LOCAL',
+          channelId,
+          localId,
+          message: r.message,
+        });
+        // Free object URLs once the real DTO has the real CDN URLs.
+        forgetSend(localId);
+      } catch (err) {
+        if ((err instanceof ApiError && err.code === 'ABORTED') || signal?.aborted) {
+          // Cancelled from the bubble: it goes, and nothing is sent. Should
+          // the request have reached the server anyway, its echo is deleted.
+          cancelledNoncesRef.current.add(localId);
+          setTimeout(() => cancelledNoncesRef.current.delete(localId), CANCELLED_NONCE_TTL_MS);
+          dispatch({ type: 'MESSAGE_REMOVE', channelId, messageId: localId });
+          forgetSend(localId);
+          toasts.push("Upload cancelled — the message wasn't sent.", 'info');
+          return;
+        }
+        dispatch({ type: 'MESSAGE_MARK_FAILED', channelId, localId });
+        if (err instanceof AttachmentEncryptionError) {
+          // Never fall back to plaintext under E2EE — fail the bubble.
+          toasts.push('Could not encrypt attachment — message not sent.', 'error');
+          return;
+        }
+        // A refusal the server explains (timed out, automod, rules not
+        // accepted, a 400 such as a voice note it won't take, too large) is
+        // toasted; a network blip or a 5xx leaves the bubble's Retry as the
+        // signal.
+        const toast = sendFailureToast(err);
+        if (toast) toasts.push(toast.message, toast.kind);
+      } finally {
+        if (tracked) endUpload(localId);
+      }
+    },
+    [rest, toasts, forgetSend],
+  );
+
+  /** Run a try: at once for an attachment send, in order behind the
+      channel's earlier text sends for a text one (sendChainRef). */
+  const scheduleSend = useCallback(
+    (localId: string): Promise<void> => {
+      const send = pendingSendsRef.current.get(localId);
+      if (!send) return Promise.resolve();
+      if ((send.input.files ?? []).length > 0) return attemptSend(localId);
+      const { channelId } = send;
+      const prev = sendChainRef.current.get(channelId) ?? Promise.resolve();
+      // Bounded: a predecessor stuck on a dead connection delays this send,
+      // never holds it (SEND_CHAIN_MAX_WAIT_MS).
+      const run = afterOrTimeout(prev, SEND_CHAIN_MAX_WAIT_MS).then(() => attemptSend(localId));
+      sendChainRef.current.set(channelId, run);
+      void run.then(() => {
+        if (sendChainRef.current.get(channelId) === run) sendChainRef.current.delete(channelId);
+      });
+      return run;
+    },
+    [attemptSend],
+  );
 
   const sendMessageOptimistic = useCallback(
-    async (
-      channelId: string,
-      input: {
-        content: string;
-        replyToId?: string | null;
-        files?: File[];
-        /** Optional poll to attach. Polls aren't optimistically rendered;
-            the bubble shows just the (possibly empty) text content
-            until the server response arrives with the real poll DTO. */
-        poll?: {
-          question: string;
-          options: string[];
-          multipleChoice?: boolean;
-          durationHours: number;
-        };
-        /** When set, the message is a forward of the source. The
-            optimistic placeholder doesn't render the source snapshot
-            — it shows up when the real DTO replaces the placeholder. */
-        forwardFromMessageId?: string;
-        /** When set, this message attaches the referenced sticker. */
-        stickerId?: string;
-        /** When set, the FIRST file is treated as a voice message. */
-        voiceMessage?: { durationSeconds: number; waveform: string };
-        /** When set, attachments are encrypted with this DM's shared key
-            before upload (the optimistic preview still uses the plaintext
-            originals). The caller must have already confirmed the local
-            key exists. */
-        encryptAttachmentsForDm?: string;
-      },
-    ): Promise<string> => {
+    async (channelId: string, input: SendInput): Promise<string> => {
       // Build a temp id distinct from any server-issued snowflake (those
       // are pure digits). The `local-` prefix collides with nothing and
       // is unsigned-int-incompatible so it never accidentally matches.
       const localId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const files = input.files ?? [];
-      pendingInputsRef.current.set(localId, {
-        content: input.content,
-        replyToId: input.replyToId ?? null,
-        channelId,
-      });
 
-      // Insert placeholder. We synthesize an Attachment[] with object-URL
-      // previews so images render before the real upload completes.
+      // Insert placeholder. Every attachment previews from the device — a
+      // blob: url of the picked file itself (no copy) — so images render,
+      // a voice note plays and a file opens before the upload completes;
+      // the bubble draws its progress over them (Attachments). They used to
+      // be '#' for anything but an image: a dead link, a <video src="#">.
+      const blobUrls = files.map((f) => URL.createObjectURL(f));
       const placeholderAttachments = files.map((f, i) => ({
         id: `${localId}-att-${i}`,
         filename: f.name,
         contentType: f.type || 'application/octet-stream',
         size: f.size,
-        url: f.type.startsWith('image/') ? URL.createObjectURL(f) : '#',
+        url: blobUrls[i]!,
         width: null,
         height: null,
-        // Voice metadata: optimistic placeholder doesn't render the
-        // custom player (the real DTO arrives within ~1s with the
-        // proper waveform + duration). We carry the flag so the
-        // bubble's render logic can route correctly even before the
-        // server replaces the row.
+        // Voice metadata: the placeholder already plays the local clip; the
+        // real DTO brings the same waveform + duration. We carry the flag so
+        // the bubble's render logic routes correctly before the server
+        // replaces the row.
         isVoiceMessage: !!input.voiceMessage && i === 0,
         durationSeconds: input.voiceMessage && i === 0 ? input.voiceMessage.durationSeconds : null,
         waveform: input.voiceMessage && i === 0 ? input.voiceMessage.waveform : null,
@@ -3886,176 +4317,21 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         createdAt: new Date().toISOString(),
         pending: true,
       };
+      pendingSendsRef.current.set(localId, { channelId, input, upload: null, blobUrls });
       dispatch({ type: 'MESSAGE_APPEND', channelId, message: placeholder });
 
-      // E2EE: encrypt attachments before they leave the device. The
-      // optimistic placeholder above already used the plaintext originals
-      // for an instant local preview; only the uploaded bytes are
-      // encrypted. We store the ciphertext files in pendingFilesRef so a
-      // Retry re-uploads ciphertext too — never plaintext. Each encrypted
-      // file gets the `.zke` suffix the renderer/gallery use to detect it.
-      let uploadFiles = files;
-      let attachmentsMeta:
-        | ({ width?: number; height?: number; hasThumbnail?: boolean } | null)[]
-        | undefined;
-      let thumbFiles: (File | null)[] | undefined;
-      if (input.encryptAttachmentsForDm && files.length > 0) {
-        try {
-          const { encryptBytesForDm, imageBitmapDims, makeEncryptedThumbnail } = await import(
-            '../lib/e2ee'
-          );
-          const cid = input.encryptAttachmentsForDm;
-          const out: File[] = [];
-          const meta: ({ width?: number; height?: number; hasThumbnail?: boolean } | null)[] = [];
-          const thumbs: (File | null)[] = [];
-          for (const f of files) {
-            const bytes = new Uint8Array(await f.arrayBuffer());
-            const enc = await encryptBytesForDm(bytes, cid);
-            if (!enc) throw new Error('attachment-encryption-failed');
-            out.push(
-              new File([enc as BlobPart], `${f.name}.zke`, {
-                type: 'application/octet-stream',
-              }),
-            );
-            // For images: make a small ENCRYPTED thumbnail (loaded inline) and
-            // send the original's dims (slot reservation). The dims/thumb come
-            // from the plaintext original, never the ciphertext. If thumbnailing
-            // fails, still send dims so the slot is reserved.
-            if (f.type.startsWith('image/')) {
-              const r = await makeEncryptedThumbnail(f, cid);
-              if (r) {
-                meta.push({ width: r.width, height: r.height, hasThumbnail: true });
-                thumbs.push(r.thumb);
-              } else {
-                const d = await imageBitmapDims(f);
-                meta.push(d ? { width: d.width, height: d.height } : null);
-                thumbs.push(null);
-              }
-            } else {
-              meta.push(null);
-              thumbs.push(null);
-            }
-          }
-          uploadFiles = out;
-          attachmentsMeta = meta;
-          thumbFiles = thumbs;
-        } catch {
-          // Never fall back to plaintext under E2EE — fail the bubble.
-          dispatch({ type: 'MESSAGE_MARK_FAILED', channelId, localId });
-          toasts.push('Could not encrypt attachment — message not sent.', 'error');
-          return localId;
-        }
-      } else if (files.length > 0) {
-        // Non-E2EE: read pixel dims from the plaintext bitmap and send them so
-        // the server persists width/height and every client reserves the image
-        // box up front — no reflow-on-load that makes the virtualized list jump
-        // while scrolling. Best-effort; unreserved is the pre-existing behavior.
-        try {
-          const meta: ({ width?: number; height?: number } | null)[] = await Promise.all(
-            files.map(async (f) => {
-              if (!f.type.startsWith('image/') || typeof createImageBitmap !== 'function') {
-                return null;
-              }
-              try {
-                const bmp = await createImageBitmap(f);
-                const d = bmp.width && bmp.height ? { width: bmp.width, height: bmp.height } : null;
-                bmp.close();
-                return d;
-              } catch {
-                return null;
-              }
-            }),
-          );
-          if (meta.some((m) => m)) attachmentsMeta = meta;
-        } catch {
-          // best-effort — an unreserved box is the pre-existing behavior
-        }
-      }
-      pendingFilesRef.current.set(localId, uploadFiles);
-
-      // Fire the actual REST call in the background.
-      try {
-        const r = await rest.sendMessage(channelId, {
-          content: input.content,
-          replyToId: input.replyToId,
-          files: uploadFiles,
-          nonce: localId,
-          ...(input.poll ? { poll: input.poll } : {}),
-          ...(input.forwardFromMessageId ? { forwardFromMessageId: input.forwardFromMessageId } : {}),
-          ...(input.stickerId ? { stickerId: input.stickerId } : {}),
-          ...(input.voiceMessage ? { voiceMessage: input.voiceMessage } : {}),
-          ...(attachmentsMeta ? { attachmentsMeta } : {}),
-          ...(thumbFiles ? { thumbs: thumbFiles } : {}),
-        });
-        dispatch({
-          type: 'MESSAGE_REPLACE_LOCAL',
-          channelId,
-          localId,
-          message: r.message,
-        });
-        // Free object URLs once the real DTO has the real CDN URLs.
-        for (const att of placeholderAttachments) {
-          if (att.url.startsWith('blob:')) URL.revokeObjectURL(att.url);
-        }
-        pendingFilesRef.current.delete(localId);
-        pendingInputsRef.current.delete(localId);
-      } catch (err) {
-        dispatch({ type: 'MESSAGE_MARK_FAILED', channelId, localId });
-        // Timeout is the most user-confusing error path here: the
-        // bubble flips to failed and the user has no idea why. Surface
-        // the until-timestamp so they understand they're temporarily
-        // muted, not that their network is broken. Other errors keep
-        // the silent fail (in-stream Retry affordance handles them).
-        if (err instanceof ApiError && err.code === 'TIMED_OUT') {
-          const until = (err.details as { until?: string } | undefined)?.until;
-          const friendlyUntil = until
-            ? new Date(until).toLocaleString(undefined, {
-                hour: 'numeric',
-                minute: '2-digit',
-                month: 'short',
-                day: 'numeric',
-              })
-            : null;
-          toasts.push(
-            friendlyUntil
-              ? `You're timed out until ${friendlyUntil}`
-              : "You're timed out in this server",
-            'error',
-          );
-        } else if (err instanceof ApiError && err.code === 'AUTOMOD_BLOCKED') {
-          // Surface the rule name so the sender knows what tripped
-          // rather than guessing what to rephrase. If the rule also
-          // applied a timeout, mention that — the gateway member-
-          // update broadcast will populate the timeout state in the
-          // composer banner shortly after, but the toast is the
-          // immediate signal.
-          const details = err.details as
-            | { ruleName?: string; timeoutApplied?: boolean }
-            | undefined;
-          const rule = details?.ruleName ?? 'server rule';
-          const msg = details?.timeoutApplied
-            ? `Blocked by "${rule}" — you've been timed out`
-            : `Blocked by "${rule}"`;
-          toasts.push(msg, 'error');
-        } else if (err instanceof ApiError && err.code === 'PENDING_ACKNOWLEDGMENT') {
-          // The onboarding modal should already be rendered (same
-          // condition fires it). The toast is the in-context signal
-          // for users who somehow got around to trying to send (e.g.
-          // they had the composer focused before the modal mounted,
-          // or the member state took a beat to propagate).
-          toasts.push('Read and accept the server rules to participate', 'info');
-        }
-      }
+      // The request goes on behind the bubble; the caller (the composer)
+      // clears now. Failures show on the bubble, never here.
+      void scheduleSend(localId);
       return localId;
     },
-    [rest, user, toasts],
+    [user, scheduleSend],
   );
 
   const retrySendMessage = useCallback(
     async (channelId: string, localId: string) => {
-      const input = pendingInputsRef.current.get(localId);
-      if (!input || input.channelId !== channelId) return;
-      const files = pendingFilesRef.current.get(localId) ?? [];
+      const send = pendingSendsRef.current.get(localId);
+      if (!send || send.channelId !== channelId) return;
 
       // Flip back to pending state visually. Read via stateRef (not the closure)
       // so a stale callback instance can't miss the message in an old snapshot.
@@ -4071,83 +4347,28 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      try {
-        const r = await rest.sendMessage(channelId, {
-          content: input.content,
-          replyToId: input.replyToId,
-          files,
-          // Dedupe against a first attempt that actually landed server-side but
-          // whose response was lost (marked failed) — avoids a double-send.
-          nonce: localId,
-        });
-        // Revoke the placeholder's blob: previews before we replace it, or they
-        // leak (mirrors the first-send success path + discardFailedMessage).
-        stateRef.current.messagesByChannel[channelId]
-          ?.find((m) => m.id === localId)
-          ?.attachments?.forEach((a) => {
-            if (a.url?.startsWith('blob:')) URL.revokeObjectURL(a.url);
-          });
-        dispatch({
-          type: 'MESSAGE_REPLACE_LOCAL',
-          channelId,
-          localId,
-          message: r.message,
-        });
-        pendingFilesRef.current.delete(localId);
-        pendingInputsRef.current.delete(localId);
-      } catch (err) {
-        dispatch({ type: 'MESSAGE_MARK_FAILED', channelId, localId });
-        if (err instanceof ApiError && err.code === 'TIMED_OUT') {
-          const until = (err.details as { until?: string } | undefined)?.until;
-          const friendlyUntil = until
-            ? new Date(until).toLocaleString(undefined, {
-                hour: 'numeric',
-                minute: '2-digit',
-                month: 'short',
-                day: 'numeric',
-              })
-            : null;
-          toasts.push(
-            friendlyUntil
-              ? `You're timed out until ${friendlyUntil}`
-              : "You're timed out in this server",
-            'error',
-          );
-        } else if (err instanceof ApiError && err.code === 'AUTOMOD_BLOCKED') {
-          const details = err.details as
-            | { ruleName?: string; timeoutApplied?: boolean }
-            | undefined;
-          const rule = details?.ruleName ?? 'server rule';
-          const msg = details?.timeoutApplied
-            ? `Blocked by "${rule}" — you've been timed out`
-            : `Blocked by "${rule}"`;
-          toasts.push(msg, 'error');
-        } else if (err instanceof ApiError && err.code === 'PENDING_ACKNOWLEDGMENT') {
-          toasts.push('Read and accept the server rules to participate', 'info');
-        }
-      }
+      // The whole input again — the voice flag, the encrypted thumbnails and
+      // dims, a poll or sticker — through the same try as the first send
+      // (it used to re-send only the text, the reply and the files, so a
+      // retried voice note arrived as a plain file). Same nonce, so the
+      // echo still swaps the placeholder. The server does NOT de-duplicate
+      // by nonce: a first try that landed with its answer lost and is then
+      // retried posts twice.
+      await scheduleSend(localId);
     },
-    [rest, toasts],
+    [scheduleSend],
   );
 
   const discardFailedMessage = useCallback(
     (channelId: string, localId: string) => {
       dispatch({ type: 'MESSAGE_REMOVE', channelId, messageId: localId });
-      // Free any pending object URLs. Read via stateRef (not the closure) so a
-      // stale callback instance can't miss the message in an old snapshot, and
-      // so this callback's identity never flips on message events (which would
-      // re-render every mounted MessageItem — see MessageItem.tsx:94-97).
-      const existing = stateRef.current.messagesByChannel[channelId];
-      const m = existing?.find((m) => m.id === localId);
-      if (m) {
-        for (const att of m.attachments) {
-          if (att.url.startsWith('blob:')) URL.revokeObjectURL(att.url);
-        }
-      }
-      pendingFilesRef.current.delete(localId);
-      pendingInputsRef.current.delete(localId);
+      // Free the placeholder's object URLs (forgetSend). Through refs, not
+      // the closure, so this callback's identity never flips on message
+      // events (which would re-render every mounted MessageItem — see
+      // MessageItem.tsx:94-97).
+      forgetSend(localId);
     },
-    [],
+    [forgetSend],
   );
 
   // ── Initial bootstrap on auth ────────────────────────────────────────
@@ -4221,10 +4442,16 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // On logout, drop any pending optimistic-send state. The provider stays
   // mounted across auth changes, so without this the refs hold the previous
   // session's File objects + input metadata indefinitely (cross-session leak).
+  // Uploads still in flight are aborted: they'd go up under the old session.
   useEffect(() => {
     if (!token) {
-      pendingFilesRef.current.clear();
-      pendingInputsRef.current.clear();
+      cancelAllUploads();
+      for (const send of pendingSendsRef.current.values()) {
+        for (const url of send.blobUrls) URL.revokeObjectURL(url);
+      }
+      pendingSendsRef.current.clear();
+      sendChainRef.current.clear();
+      cancelledNoncesRef.current.clear();
     }
   }, [token]);
 
@@ -4240,6 +4467,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
     unsubs.push(
       gateway.on<Message>(GatewayEvent.MESSAGE_CREATE, (m) => {
+        // Our own send that we cancelled, posted anyway (the × raced the
+        // last bytes, and the server doesn't de-duplicate by nonce): delete
+        // it instead of showing it — cancelled means not sent.
+        if (m.nonce && cancelledNoncesRef.current.has(m.nonce)) {
+          cancelledNoncesRef.current.delete(m.nonce);
+          void rest.deleteMessage(m.channelId, m.id).catch(() => undefined);
+          return;
+        }
         dispatch({ type: 'MESSAGE_APPEND', channelId: m.channelId, message: m });
 
         // ── Notification surfacing rules ────────────────────────────
@@ -4270,6 +4505,16 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           // Zekk Pet notices never move it (ownEchoReadState).
           const own = ownEchoReadState(m, selfId);
           if (own) dispatch({ type: 'READ_STATE_UPSERT', readState: own });
+          // A message we sent live into a 1:1 DM answers the poke waiting for
+          // us there (lib/pendingPokes ownMessageAnswers — not a scheduled
+          // one firing). The server resolves it as well, and says so with
+          // POKE_STATE; this is just sooner.
+          if (selfId && m.authorId === selfId) {
+            if (ownMessageAnswers(stateRef.current.pendingPokes[m.channelId], m)) {
+              bumpPokeEpoch(m.channelId);
+            }
+            dispatch({ type: 'POKE_OWN_MESSAGE', message: m });
+          }
           return;
         }
 
@@ -4569,18 +4814,25 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           receivedAt: Date.now(),
         });
       }),
-      // Poke / nudge — an ephemeral notification (no message, no history). Show
-      // a transient toast (emoji + who) AND, in the desktop app, an OS banner;
-      // skip our own pokes echoed to the DM channel audience. A closed app is
-      // reached by the big-emoji push.
-      gateway.on<{
-        channel_id: string;
-        poke_type: string;
-        emoji: string;
-        initiator_id: string;
-        initiator_name: string;
-      }>(GatewayEvent.POKE, (d) => {
-        if (!selfId || d.initiator_id === selfId) return;
+      // Poke / nudge — a notification, not a message. It becomes the DM's
+      // pending poke (lib/pendingPokes) and shows a toast (emoji + who) AND,
+      // in the desktop app, an OS banner. A closed app is reached by the push.
+      gateway.on<PokeEventPayload>(GatewayEvent.POKE, (d) => {
+        if (!selfId || !d || typeof d.channel_id !== 'string') return;
+        if (typeof d.id === 'string' && d.id) {
+          const handled = handledPokeIdsRef.current;
+          if (handled.has(d.id)) return;
+          handled.add(d.id);
+          if (handled.size > 64) handled.delete(handled.values().next().value as string);
+        }
+        bumpPokeEpoch(d.channel_id);
+        // Our own poke, echoed to the DM's audience (from this device or
+        // another of ours): poking back answers whatever was waiting for us
+        // there — the server resolved it in the same transaction.
+        if (d.initiator_id === selfId) {
+          dispatch({ type: 'POKE_PENDING_REMOVE', channelId: d.channel_id });
+          return;
+        }
         // Mute resolution, mirroring MESSAGE_CREATE above and the server's own
         // poke fan-out (which skips any recipient whose level for this DM
         // resolves to 'nothing'). A poke is a nudge, not an exemption — it
@@ -4609,10 +4861,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           // whatever window has focus and is gone before the user looks.
           // Title / body / tag deliberately match the server's push copy
           // (routes/messages.ts poke) so both surfaces read identically —
-          // sender's name, the emoji as the body, one banner per DM.
+          // sender's name, the emoji and what they did ("👉 poked you"), one
+          // banner per DM.
           showDesktopNotification({
             title: d.initiator_name,
-            body: d.emoji,
+            body: `${d.emoji} ${pokeVerb(d.poke_type)}`,
             tag: `poke-${d.channel_id}`,
             onClick: () => {
               window.history.pushState({}, '', `/channels/@me/${d.channel_id}`);
@@ -4620,18 +4873,21 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             },
           });
         }
-        // Leave a mark on the DM row. The toast below is for someone looking
-        // at the screen right now; this is what the poke leaves behind for
-        // someone who wasn't, and it clears when they open the conversation.
-        dispatch({ type: 'POKE_PILL_SET', channelId: d.channel_id, emoji: d.emoji });
-        // 15s, not the 4s default: a poke is a deliberate nudge from another
-        // person and its toast carries the poke-back button, so it has to
-        // survive a glance away from the screen. 4s was short enough that the
-        // recipient routinely never saw it.
+        // What the poke leaves behind for someone who wasn't looking: the
+        // DM's pending poke (the strip, the row pill, the bar in the DM).
+        dispatch({ type: 'POKE_RECEIVED', payload: d, receivedAt: Date.now() });
+        // The toast is for someone looking at the app right now — but not
+        // when that DM is open (the bar under its header shows the poke,
+        // with the same poke-back) and not in a DM they muted (the quiet
+        // pill on its row is all a muted DM gets).
+        if (muted || routeChannelId() === d.channel_id) return;
+        // 8s, the same on every platform: long enough to survive a glance
+        // away (the 4s default routinely went unseen), and the poke no longer
+        // depends on it — it stays pending until answered.
         // The 'poke' kind is the themed in-app banner (iOS PokeBannerView):
         // the big emoji, the sender, the hint line, and an accent-tinted
         // poke-back chip, inside an accent stroke + glow.
-        toasts.push(d.initiator_name, 'poke', 15_000, {
+        toasts.push(d.initiator_name, 'poke', 8_000, {
           emoji: d.emoji,
           caption: 'Tap to open · tap the emoji to poke back',
           // Tap the toast → open the DM with the sender (the poke arrived on
@@ -4645,16 +4901,20 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             label: d.emoji,
             ariaLabel: 'Poke back',
             onClick: () => {
-              void (async () => {
-                try {
-                  await rest.poke(d.channel_id, d.poke_type);
-                } catch {
-                  /* best-effort poke-back */
-                }
-              })();
+              sendPoke(d.channel_id, d.poke_type).catch((e: unknown) => {
+                toasts.push(e instanceof ApiError ? e.message : 'Could not poke back', 'error');
+              });
             },
           },
         });
+      }),
+      // The current user's pending poke on a DM changed on the server: seen
+      // (they looked at it on another device), answered or dismissed (null).
+      // Our own connections only; a NEW poke comes as POKE instead.
+      gateway.on<PokeStatePayload>(GatewayEvent.POKE_STATE, (d) => {
+        if (!d || typeof d.channel_id !== 'string') return;
+        bumpPokeEpoch(d.channel_id);
+        dispatch({ type: 'POKE_STATE_SET', payload: d });
       }),
       // A new achievement just unlocked (sent only to this user's own
       // connections) → celebratory toast. The server already gates this on the
@@ -5020,12 +5280,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
         // Capabilities come with every READY (the gateway client has already
         // stored them); a server without Zekk Pets hides the pet UI, and one
-        // without pet colours gets no egg picker.
-        dispatch({
-          type: 'ZEKK_PET_FEATURE_SET',
-          enabled: gateway.getFeatures().zekk_pet === true,
-          color: gateway.getFeatures().zekk_pet_color === true,
-        });
+        // without pending pokes keeps the old in-memory poke rules. Before
+        // the DM list below is reloaded, so it is read under the right ones.
+        dispatch({ type: 'ZEKK_PET_FEATURE_SET', enabled: gateway.getFeatures().zekk_pet === true });
+        dispatch({ type: 'POKE_FEATURE_SET', enabled: gateway.getFeatures().poke_state === true });
         if (!readyOnceRef.current) {
           readyOnceRef.current = true;
           return;
@@ -5110,11 +5368,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     );
     // A READY that landed before this subscription (the gateway connects
     // in AuthProvider) isn't replayed, so take its features now.
-    dispatch({
-      type: 'ZEKK_PET_FEATURE_SET',
-      enabled: gateway.getFeatures().zekk_pet === true,
-      color: gateway.getFeatures().zekk_pet_color === true,
-    });
+    dispatch({ type: 'ZEKK_PET_FEATURE_SET', enabled: gateway.getFeatures().zekk_pet === true });
+    dispatch({ type: 'POKE_FEATURE_SET', enabled: gateway.getFeatures().poke_state === true });
 
       return unsubs;
     },
@@ -5123,6 +5378,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       loadDmSettings,
       bumpDmPetEpoch,
       loadDmPet,
+      bumpPokeEpoch,
+      sendPoke,
       user,
       token,
       loadChannels,
@@ -5172,10 +5429,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     };
   }, [user?.id]);
 
-  const clearPokePill = useCallback((channelId: string) => {
-    dispatch({ type: 'POKE_PILL_CLEAR', channelId });
-  }, []);
-
   const reconcileGuildVoice = useCallback(
     async (guildId: string) => {
       if (!token) return;
@@ -5192,7 +5445,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const value = useMemo<AppStateValue>(
     () => ({
       state,
-      clearPokePill,
+      pokeDmOpened,
+      markPokeSeen,
+      sendPoke,
+      dismissPoke,
+      loadPokeHistory,
       reconcileGuildVoice,
       refreshGuilds,
       loadChannels,
@@ -5251,7 +5508,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       loadDMs,
       loadReadStates,
       ackChannel,
-      clearPokePill,
+      pokeDmOpened,
+      markPokeSeen,
+      sendPoke,
+      dismissPoke,
+      loadPokeHistory,
       reconcileGuildVoice,
       sendMessageOptimistic,
       retrySendMessage,

@@ -45,6 +45,7 @@ import { decryptForDm, peekDecryptedText, encryptForDm, isEncryptedWireFormat, h
 import { POKE_VARIANTS, type PokeType } from '../lib/poke';
 import { ForwardModal } from './ForwardModal';
 import { EmojiPicker } from './EmojiPicker';
+import { UploadStatusLine } from './UploadProgressViews';
 
 interface Props {
   message: Message;
@@ -173,6 +174,8 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
       : null,
   );
   const guildsById = useAppStateSelector((v) => v.state.guildsById);
+  // Stable (useCallback) — selecting it costs no re-renders.
+  const loadMessagesAround = useAppStateSelector((v) => v.loadMessagesAround);
   const savedMessageIds = useAppStateSelector((v) => v.state.savedMessageIds);
   const toggleSavedMessage = useAppStateSelector((v) => v.toggleSavedMessage);
   const isSaved = savedMessageIds.has(message.id);
@@ -222,6 +225,34 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
     document.addEventListener('click', onDocClick, true);
     return () => document.removeEventListener('click', onDocClick, true);
   }, [actionsOpen]);
+
+  // The reply quote is a way to the original message (iOS parity: tapping a
+  // reply's preview jumps to it). Loaded or not: a message outside the
+  // window is fetched with its neighbours first, and only then does the
+  // jump route take over (MessageView: centre it and flash it). A quote whose
+  // original is gone — deleted, disappeared, aged out — leaves the reader
+  // where they are with a toast, rather than swapping their window for one
+  // with nothing in it to land on.
+  const jumpingRef = useRef(false);
+  async function jumpToOriginal() {
+    const target = message.replyToId;
+    if (!target || jumpingRef.current) return;
+    jumpingRef.current = true;
+    try {
+      const { found } = await loadMessagesAround(message.channelId, target, { keepWindowIfMissing: true });
+      if (!found) {
+        toasts.push("The original message isn't available.", 'info');
+        return;
+      }
+      nav(`/channels/${channel?.guildId ?? '@me'}/${message.channelId}/${target}`, {
+        state: { replyJump: true },
+      });
+    } catch {
+      toasts.push("Couldn't load the original message. Try again.", 'error');
+    } finally {
+      jumpingRef.current = false;
+    }
+  }
 
   const isOwn = selfId !== undefined && message.authorId === selfId;
   // Authors can edit/delete their own message only within a minute of posting
@@ -887,10 +918,13 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
       // mode the row is in — previous markup gated it on flex gap +
       // avatar presence, which left continuation content shifted
       // 16px from non-continuation content.
+      // Pending: a lighter fade than it was (60%), and none on a send with
+      // attachments, whose progress rings, bars and status line say it's
+      // on its way — faded, they read as disabled.
       className={`group relative flex flex-wrap ${
         continuation ? 'py-0.5' : 'py-1'
       } hover:bg-bg-2/40 -mx-4 px-4 ${message.pinned ? 'bg-amber-500/[0.04]' : ''} ${
-        message.pending ? 'opacity-60' : ''
+        message.pending && message.attachments.length === 0 ? 'opacity-70' : ''
       } ${message.failed ? 'bg-red-500/5' : ''}`}
     >
       {/* Replied-to quote bar — appears above the avatar + content
@@ -899,9 +933,26 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
           relationship is per-message, not per-author-cluster. The
           left padding (4.25rem) lines up with the username column —
           the preview visually sits under where the username starts
-          on the row below. */}
+          on the row below. A button: it jumps to the original
+          (jumpToOriginal). */}
       {(repliedTo || message.replyToId) && (
-        <div className="w-full flex items-center gap-1.5 text-xs text-ink-3 mb-0.5 pl-[4.25rem] pr-4 pointer-events-none">
+        <button
+          type="button"
+          // Kept to itself: in Search and Pins this row sits inside a result
+          // that jumps on click and on Enter/Space. Bubbling, a click ran both
+          // jumps, and Enter reached the result's handler, whose
+          // preventDefault cancelled this button's own activation.
+          onClick={(e) => {
+            e.stopPropagation();
+            void jumpToOriginal();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
+          }}
+          title="Jump to the original message"
+          className="w-full flex items-center gap-1.5 text-left text-xs text-ink-3 hover:text-ink-2 mb-0.5 pl-[4.25rem] pr-4 rounded-sm focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent/60 cursor-pointer"
+        >
+          <span className="sr-only">Jump to the original message: </span>
           <CornerUpLeft size={11} className="shrink-0" />
           {repliedTo ? (
             <>
@@ -929,7 +980,7 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
                renders the same italic placeholder. */
             <span className="italic truncate">Replying to a message</span>
           )}
-        </div>
+        </button>
       )}
 
       {/* Avatar gutter. Fixed width and ALWAYS rendered so the
@@ -1103,7 +1154,12 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
         )}
 
         {message.attachments.length > 0 && (
-          <Attachments attachments={message.attachments} channelId={message.channelId} />
+          <Attachments
+            attachments={message.attachments}
+            channelId={message.channelId}
+            // Our own send still on its way: its files draw their progress.
+            uploadId={message.pending ? message.id : undefined}
+          />
         )}
         {/* Sticker — standalone body at ~160px. The DTO carries a
             `stickerId` even when the sticker has been deleted (we
@@ -1171,11 +1227,14 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
           </button>
         )}
 
+        {/* An attachment send's progress: "Encrypting 2/3…", "Uploading
+            42% · 12.3 of 29.1 MB", "Processing…" (iOS UploadStatusLine).
+            A text send shows nothing extra — the row's fade is enough. */}
+        {message.pending && message.attachments.length > 0 && <UploadStatusLine localId={message.id} />}
+
         {/* Failed-send footer. The optimistic placeholder remains in the
             stream when the REST call fails (network, 4xx, etc); we offer
-            inline Retry + Discard so the user doesn't have to retype.
-            Pending state shows nothing extra — opacity-60 on the row is
-            enough signal. */}
+            inline Retry + Discard so the user doesn't have to retype. */}
         {message.failed && (
           <div className="mt-1 flex items-center gap-2 text-xs text-red-300">
             <span className="font-medium">Failed to send.</span>
@@ -1392,8 +1451,7 @@ function PetNotice({
       data-message-id={message.id}
       className="group relative flex items-center justify-center gap-1.5 py-1.5 px-4 text-center text-xs text-ink-2"
     >
-      {/* In the notice's own colour (its metadata), not the live pet's. */}
-      <ZekkPetArt stage={art.stage} mood={art.mood} size={16} animated={false} color={art.color} />
+      <ZekkPetArt stage={art.stage} mood={art.mood} size={16} animated={false} />
       <span>{text}</span>
       <span className="text-ink-3/70">·</span>
       <time

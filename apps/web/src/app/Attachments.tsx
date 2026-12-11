@@ -16,12 +16,18 @@
  * touching `url`: the kept thumbnail renders with a small badge, the tile
  * stops being a button, and the attachment is dropped from the lightbox
  * set entirely so no click can reach a dead path. See lib/mediaRetention.
+ *
+ * Our own message still uploading (`uploadId`, while it has progress)
+ * draws its files with their progress instead — rings, bars, the ×
+ * (UploadProgressViews.PendingUploadAttachments).
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Attachment } from '@zekktris/client';
-import { Lock, Paperclip } from '../lib/icons';
-import { decryptedMediaURL, getKeyVersion, subscribeToKeyChanges } from '../lib/e2ee';
+import { Download, Lock, Paperclip } from '../lib/icons';
+import { decryptedMediaURL, getKeyVersion, hasLocalKey, subscribeToKeyChanges } from '../lib/e2ee';
+import { useMediaDownloadProgress } from '../lib/mediaDownloadProgress';
+import { downloadStatusLabel } from '../lib/transferProgress';
 import {
   EXPIRED_TITLE,
   ExpiredBadge,
@@ -30,6 +36,8 @@ import {
 } from '../lib/mediaRetention';
 import { ImageLightbox } from './ImageLightbox';
 import { VoiceMessagePlayer } from './VoiceMessagePlayer';
+import { PendingUploadAttachments, TransferBar } from './UploadProgressViews';
+import { useUploadInFlight } from '../state/uploadProgress';
 
 const IMAGE_TYPES = /^image\/(png|jpeg|jpg|gif|webp|avif|svg\+xml)$/i;
 const VIDEO_TYPES = /^video\//i;
@@ -52,15 +60,31 @@ function videoMimeFromName(name: string): string {
 export function Attachments({
   attachments,
   channelId,
+  uploadId,
 }: {
   attachments: Attachment[];
   /** Needed to decrypt `.zke` E2EE attachments (channel-key lookup). */
+  channelId?: string;
+  /** The message is our own send still on its way (its local id): while
+      it uploads, its files draw their progress (PendingUploadAttachments). */
+  uploadId?: string;
+}) {
+  const uploading = useUploadInFlight(uploadId);
+  if (attachments.length === 0) return null;
+  if (uploadId && uploading) return <PendingUploadAttachments localId={uploadId} attachments={attachments} />;
+  return <AttachmentList attachments={attachments} channelId={channelId} />;
+}
+
+function AttachmentList({
+  attachments,
+  channelId,
+}: {
+  attachments: Attachment[];
   channelId?: string;
 }) {
   // Track WHICH image opened the lightbox so prev/next can start from
   // there. null = closed.
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
-  if (attachments.length === 0) return null;
 
   // Voice messages get their own custom player FIRST, regardless of
   // encryption: an encrypted voice note (.zke) must route to the player
@@ -449,9 +473,15 @@ function formatSize(bytes: number): string {
 /**
  * EncryptedAttachment — downloads the `.zke` payload, decrypts it with the
  * channel's shared key (same layout as iOS: iv(12) || ciphertext || tag),
- * and renders an inline image or a download card with the real filename.
- * Without the key it shows a locked placeholder; entering the key
+ * and renders an inline image or video, or a download card with the real
+ * filename. Without the key it shows a locked placeholder; entering the key
  * elsewhere re-renders via the key-version subscription.
+ *
+ * Images and videos fetch when the row mounts, with the card saying how far
+ * the download has got ("Downloading 42% · 14.7 of 35.0 MB", then
+ * "Decrypting…" — lib/mediaDownloadProgress). Any other file waits for a
+ * tap, like iOS's AttachmentFileChip: it used to download the whole .zke the
+ * moment its row scrolled into view, for a PDF nobody opened.
  */
 function EncryptedAttachment({
   attachment,
@@ -463,12 +493,6 @@ function EncryptedAttachment({
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   // Full-res decrypted URL for the lightbox (inline objectUrl is the thumbnail).
   const [fullUrl, setFullUrl] = useState<string | null>(null);
-  const [state, setState] = useState<'loading' | 'locked' | 'failed' | 'ready'>('loading');
-  const [keyVersion, setKeyVersion] = useState(getKeyVersion());
-  const [lightboxOpen, setLightboxOpen] = useState(false);
-
-  useEffect(() => subscribeToKeyChanges(() => setKeyVersion(getKeyVersion())), []);
-
   const realName = attachment.filename.replace(/\.zke$/, '');
   const looksImage = /\.(png|jpe?g|gif|webp|avif)$/i.test(realName);
   const looksVideo = VIDEO_EXT.test(realName);
@@ -476,24 +500,53 @@ function EncryptedAttachment({
   // still reads like a valid path but no longer resolves, so every fetch
   // below has to fall back to the (kept) thumbnail or to nothing at all.
   const expired = isBlobExpired(attachment);
+  // A document (neither image nor video): fetched and decrypted on a tap.
+  const onDemand = !looksImage && !looksVideo && !expired;
+  // 'idle': a document not asked for yet (key present).
+  const [state, setState] = useState<'idle' | 'loading' | 'locked' | 'failed' | 'ready'>(
+    onDemand ? 'idle' : 'loading',
+  );
+  const [keyVersion, setKeyVersion] = useState(getKeyVersion());
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  useEffect(() => subscribeToKeyChanges(() => setKeyVersion(getKeyVersion())), []);
+
+  // What the inline view fetches. Images load the small thumbnail when
+  // present; the lightbox decrypts the full image on open (see below).
+  // Videos and documents use the full url. Once the original has expired
+  // the thumbnail is the ONLY thing we may fetch, whatever the media type —
+  // and if there isn't one, nothing.
+  const inlineSrc = expired
+    ? attachment.thumbnailUrl
+    : looksImage && attachment.thumbnailUrl
+      ? attachment.thumbnailUrl
+      : attachment.url;
+  // The download under way, shared with anyone else fetching the same file.
+  const progress = useMediaDownloadProgress(channelId, state === 'loading' ? inlineSrc : null);
+
+  // Whether the card is still mounted, for a tap's download that outlives it.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
+    if (onDemand) {
+      // Nothing to fetch until it's asked for. A key change drops what was
+      // decrypted under the old one (the cache revoked its url).
+      setObjectUrl(null);
+      setState(channelId && hasLocalKey(channelId) ? 'idle' : 'locked');
+      return;
+    }
     let cancelled = false;
     (async () => {
       if (!channelId) {
         setState('locked');
         return;
       }
-      // Cached + owned by the shared decrypted-media cache — do not revoke.
-      // Images load the small thumbnail inline when present; the lightbox
-      // decrypts the full image on open (see below). Videos use the full url.
-      // Once the original has expired the thumbnail is the ONLY thing we may
-      // fetch, whatever the media type — and if there isn't one, nothing.
-      const inlineSrc = expired
-        ? attachment.thumbnailUrl
-        : looksImage && attachment.thumbnailUrl
-          ? attachment.thumbnailUrl
-          : attachment.url;
       if (!inlineSrc) {
         setObjectUrl(null);
         setState('failed');
@@ -501,6 +554,7 @@ function EncryptedAttachment({
       }
       setState('loading');
       try {
+        // Cached + owned by the shared decrypted-media cache — do not revoke.
         const url = await decryptedMediaURL(
           inlineSrc,
           channelId,
@@ -522,16 +576,7 @@ function EncryptedAttachment({
     return () => {
       cancelled = true;
     };
-  }, [
-    attachment.url,
-    attachment.thumbnailUrl,
-    channelId,
-    expired,
-    looksImage,
-    looksVideo,
-    realName,
-    keyVersion,
-  ]);
+  }, [inlineSrc, channelId, expired, looksVideo, realName, onDemand, keyVersion]);
 
   // Decrypt the FULL image only when the lightbox opens (inline is the thumb).
   // Never runs for an expired original — that lightbox is never opened.
@@ -554,6 +599,28 @@ function EncryptedAttachment({
     looksImage,
     keyVersion,
   ]);
+
+  // A document's tap: download + decrypt (with progress), then save it
+  // under its real name. Tapping a decrypted one saves it again.
+  async function downloadDocument() {
+    if (!channelId || state === 'loading' || state === 'locked') return;
+    if (objectUrl) {
+      saveObjectUrl(objectUrl, realName);
+      return;
+    }
+    setState('loading');
+    const url = await decryptedMediaURL(attachment.url, channelId).catch(() => null);
+    if (!mountedRef.current) return;
+    if (!url) {
+      // No key any more (relocked meanwhile), or the fetch / the decrypt
+      // failed — the card says which, and a failure can be tapped again.
+      setState(hasLocalKey(channelId) ? 'failed' : 'locked');
+      return;
+    }
+    setObjectUrl(url);
+    setState('ready');
+    saveObjectUrl(url, realName);
+  }
 
   // Expired original — decide BEFORE the image/video branches below, which
   // would otherwise put a decrypted *thumbnail* into a <video> element or
@@ -588,6 +655,54 @@ function EncryptedAttachment({
       );
     }
     return <ExpiredMediaCard filename={realName} subtitle={formatSize(attachment.size)} />;
+  }
+
+  if (onDemand) {
+    const downloading = state === 'loading';
+    const subtitle = downloading
+      ? progress
+        ? downloadStatusLabel(progress)
+        : 'Downloading…'
+      : state === 'locked'
+        ? 'Encrypted — unlock this conversation to download'
+        : state === 'failed'
+          ? "Couldn't download or decrypt it — tap to try again"
+          : formatSize(attachment.size);
+    const fraction =
+      downloading && progress?.phase === 'downloading' && progress.total
+        ? progress.loaded / progress.total
+        : downloading && progress?.phase === 'decrypting'
+          ? 1
+          : null;
+    return (
+      <button
+        type="button"
+        onClick={() => void downloadDocument()}
+        disabled={downloading || state === 'locked'}
+        title={state === 'locked' ? undefined : `Download ${realName}`}
+        aria-busy={downloading || undefined}
+        className="inline-flex items-center gap-3 max-w-md w-full sm:w-auto text-left bg-bg-2 border border-line enabled:hover:border-accent/60 rounded-lg px-3 py-2 transition-colors disabled:cursor-default"
+      >
+        <span className="w-8 h-8 flex items-center justify-center bg-bg-3 rounded text-accent shrink-0" aria-hidden>
+          <Lock size={14} />
+        </span>
+        <span className="flex-1 min-w-0">
+          <span className="block truncate text-sm text-ink-1">{realName}</span>
+          <span
+            className={`block truncate text-xs tabular-nums ${state === 'failed' ? 'text-red-300' : 'text-ink-3'}`}
+            role={downloading ? 'status' : undefined}
+          >
+            {subtitle}
+          </span>
+          {fraction !== null && <TransferBar fraction={fraction} />}
+        </span>
+        {!downloading && state !== 'locked' && (
+          <span className="text-ink-2 shrink-0" aria-hidden>
+            <Download size={14} />
+          </span>
+        )}
+      </button>
+    );
   }
 
   if (state === 'ready' && objectUrl && looksImage) {
@@ -637,6 +752,9 @@ function EncryptedAttachment({
     );
   }
 
+  const loadingLine = progress ? downloadStatusLabel(progress) : 'Decrypting…';
+  const loadingFraction =
+    progress?.phase === 'downloading' && progress.total ? progress.loaded / progress.total : null;
   return (
     <span className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-bg-2 border border-line text-sm max-w-[320px]">
       <Lock size={14} className="text-accent shrink-0" />
@@ -644,15 +762,30 @@ function EncryptedAttachment({
         <a href={objectUrl} download={realName} className="text-ink-1 hover:underline truncate">
           {realName}
         </a>
+      ) : state === 'loading' ? (
+        // "Downloading 42% · 14.7 of 35.0 MB", then "Decrypting…".
+        <span className="min-w-0 flex-1" role="status">
+          <span className="block text-ink-3 truncate tabular-nums">{loadingLine}</span>
+          {loadingFraction !== null && <TransferBar fraction={loadingFraction} />}
+        </span>
       ) : (
         <span className="text-ink-3 truncate">
-          {state === 'loading'
-            ? 'Decrypting…'
-            : state === 'locked'
-              ? 'Encrypted attachment — unlock this conversation to view'
-              : "Couldn't decrypt attachment"}
+          {state === 'locked'
+            ? 'Encrypted attachment — unlock this conversation to view'
+            : "Couldn't decrypt attachment"}
         </span>
       )}
     </span>
   );
+}
+
+/** Save a (decrypted) blob: url under `name` — the browser's own download. */
+function saveObjectUrl(url: string, name: string): void {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
