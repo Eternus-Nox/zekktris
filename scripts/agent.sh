@@ -4,7 +4,11 @@
 #
 # Run from cron every minute (./scripts/doctor.sh --fix installs it; on Unraid
 # in /boot/config/plugins/dynamix/zekktris.cron, which survives reboots):
-#   * * * * * [ -x <repo>/scripts/agent.sh ] && <repo>/scripts/agent.sh >> /var/log/zk-agent.log 2>&1 # zekktris-agent
+#   * * * * * [ -f <repo>/scripts/agent.sh ] && bash <repo>/scripts/agent.sh >> /var/log/zk-agent.log 2>&1 # zekktris-agent
+#
+# Everything here, and every job it runs, goes through `bash` rather than the
+# file's exec bit: this server's checkout is updated by a push over SMB, which
+# can land a script without +x (scripts/lib/cron.sh, zk_cron_job).
 #
 # Pause it (and the LiveKit guard) during delicate maintenance with
 #   touch $APPDATA_PATH/control/paused        …and rm it afterwards.
@@ -167,18 +171,18 @@ for req in "$REQ_DIR"/*.json; do
 
     case "$ACTION" in
         backup)
-            "$SCRIPT_DIR/backup.sh" --no-uploads > "$LOG" 2>&1
+            bash "$SCRIPT_DIR/backup.sh" --no-uploads > "$LOG" 2>&1
             RC=$?
             ;;
         backup-full)
-            "$SCRIPT_DIR/backup.sh" > "$LOG" 2>&1
+            bash "$SCRIPT_DIR/backup.sh" > "$LOG" 2>&1
             RC=$?
             ;;
         update)
             # update.sh takes its own pre-update backup and rolls the code back
             # if the new build fails to build or its health checks; one that
             # stopped halfway is finished by the next update request.
-            "$SCRIPT_DIR/update.sh" > "$LOG" 2>&1
+            bash "$SCRIPT_DIR/update.sh" > "$LOG" 2>&1
             RC=$?
             ;;
         verify)
@@ -189,7 +193,7 @@ for req in "$REQ_DIR"/*.json; do
             if [[ -z "$NEWEST" ]]; then
                 echo "no backups to verify" > "$LOG"; RC=66
             else
-                "$SCRIPT_DIR/restore.sh" --check "$NEWEST" > "$LOG" 2>&1
+                bash "$SCRIPT_DIR/restore.sh" --check "$NEWEST" > "$LOG" 2>&1
                 RC=$?
             fi
             ;;
@@ -210,7 +214,7 @@ for req in "$REQ_DIR"/*.json; do
                 # --force because a live instance always has users; that guard
                 # is what stops an ACCIDENTAL restore, and getting here means
                 # the admin named this exact bundle on purpose.
-                "$SCRIPT_DIR/restore.sh" --force "$TARGET" > "$LOG" 2>&1
+                bash "$SCRIPT_DIR/restore.sh" --force "$TARGET" > "$LOG" 2>&1
                 RC=$?
             fi
             ;;
@@ -233,7 +237,7 @@ for req in "$REQ_DIR"/*.json; do
             # redeploys production on its own initiative is worse than
             # whatever it was fixing. ZK_IN_AGENT tells the guard that the
             # agent lock it finds held is this job's own.
-            ZK_IN_AGENT=1 "$SCRIPT_DIR/doctor.sh" --fix > "$LOG" 2>&1; RC=$?
+            ZK_IN_AGENT=1 bash "$SCRIPT_DIR/doctor.sh" --fix > "$LOG" 2>&1; RC=$?
             ;;
         livekit-restart)
             # Restart only the voice server, now. Nothing from the request is
@@ -241,8 +245,8 @@ for req in "$REQ_DIR"/*.json; do
             # its own floor (two minutes after any restart) so a double-click
             # cannot stack restarts. Every call drops for a few seconds; the
             # apps reconnect by themselves.
-            if [[ -x "$ROOT/ops/livekit-guard.sh" ]]; then
-                ZK_IN_AGENT=1 "$ROOT/ops/livekit-guard.sh" --restart-now admin > "$LOG" 2>&1; RC=$?
+            if [[ -f "$ROOT/ops/livekit-guard.sh" ]]; then
+                ZK_IN_AGENT=1 bash "$ROOT/ops/livekit-guard.sh" --restart-now admin > "$LOG" 2>&1; RC=$?
             else
                 echo "ops/livekit-guard.sh is missing — update this server first" > "$LOG"; RC=69
             fi

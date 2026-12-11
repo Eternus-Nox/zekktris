@@ -206,7 +206,9 @@ if [[ "$DO_BACKUP" == "1" ]]; then
     # Database + config only: it is seconds rather than minutes, and the
     # attachments on disk are not what an update can damage. A schema migration
     # is, which is exactly what this protects.
-    if "$SCRIPT_DIR/backup.sh" --no-uploads >/dev/null 2>&1; then
+    # Through bash, not the exec bit, which a push over SMB can drop — and a
+    # backup.sh that "failed" that way would refuse every update.
+    if bash "$SCRIPT_DIR/backup.sh" --no-uploads >/dev/null 2>&1; then
         ok "backup taken"
     elif $COMPOSE exec -T db psql -U commune -d commune -tAc 'select 1' >/dev/null 2>&1; then
         fail "pre-update backup failed — refusing to update without one"

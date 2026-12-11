@@ -105,7 +105,7 @@ OLD=<the sha you picked>; git -c safe.directory="$PWD" merge-base --is-ancestor 
 md5sum docker-compose.yml ops/Caddyfile ops/Dockerfile.web ops/Dockerfile.api ops/livekit.yaml
 ```
 
-**How to read it:** Compare each line with this table (computed from the repository). docker-compose.yml: e75d092a6c40b1cbb405947e9ab955d1 = Era 1a/1b (91ec76a…64ba63a); f7efff94bf5147e5bcf5cc648be80a50 = d5dfda1/b031660; a80f75bff93c1cbe9f3cae73e1d1c348 = 45c7295…7a70f90; 96c08b65c165fd46002782ab4647029e = the NEW release (already on disk: STOP, see I6). ops/Caddyfile: 86306d7cf5892a7172a2c3b186f7b222 = Era 1a/1b; 9cd18fbeef8aa52ccffd9cf7d9fab564 = Era 3; 935278df67a5c9e298a508a4779a5faa = new. ops/Dockerfile.web: ddce0757560825450e0316702c81bea6 = Era 1a/1b; b7ee5a57c89a144d7a76504cf60ac944 = Era 3 or new. ops/Dockerfile.api: d544dc3791ff74fbd97aad0733b4fd2c = every old era; 2879baa8816eb3c4af382b848b7ca6e0 = new. ops/livekit.yaml: e271e735ebf7af8093ad8293390a79ab = unedited (any other value is your own edit; that is allowed and switchover step C7 keeps it). A value in none of these lists means a hand edit, which the copy in step C7 would silently remove (a cloudflared service, an extra network, a changed port). STOP and ask, and keep that file.
+**How to read it:** Compare each line with this table (computed from the repository). docker-compose.yml: e75d092a6c40b1cbb405947e9ab955d1 = Era 1a/1b (91ec76a…64ba63a); f7efff94bf5147e5bcf5cc648be80a50 = d5dfda1/b031660; a80f75bff93c1cbe9f3cae73e1d1c348 = 45c7295…7a70f90; 96c08b65c165fd46002782ab4647029e or 166ab793d4247d64325b08546bccf706 = the NEW release, before or after its LiveKit guard (already on disk: STOP, see I6). ops/Caddyfile: 86306d7cf5892a7172a2c3b186f7b222 = Era 1a/1b; 9cd18fbeef8aa52ccffd9cf7d9fab564 = Era 3; 935278df67a5c9e298a508a4779a5faa = new. ops/Dockerfile.web: ddce0757560825450e0316702c81bea6 = Era 1a/1b; b7ee5a57c89a144d7a76504cf60ac944 = Era 3 or new. ops/Dockerfile.api: d544dc3791ff74fbd97aad0733b4fd2c = every old era; 2879baa8816eb3c4af382b848b7ca6e0 = new. ops/livekit.yaml: e271e735ebf7af8093ad8293390a79ab = unedited (any other value is your own edit; that is allowed and switchover step C7 keeps it). A value in none of these lists means a hand edit, which the copy in step C7 would silently remove (a cloudflared service, an extra network, a changed port). STOP and ask, and keep that file.
 
 ### I8. What differs by era: only these things
 
@@ -645,7 +645,7 @@ for f in "$CTL"/requests/*.json; do [ -e "$f" ] && { printf '%s ' "$f"; grep -oE
 tail -5 /var/log/zk-agent.log 2>/dev/null; date
 ```
 
-**You should see:** 1: '* * * * * <folder>/scripts/agent.sh >> /var/log/zk-agent.log 2>&1 # zekktris-agent', '*/5 * * * * <folder>/ops/livekit-wan-watchdog.sh … # zekktris-livekit', and two '# zekktris-backup' lines if scheduled backups are on. (Lines written by a newer doctor.sh start with '[ -x <folder>/… ] &&', the LiveKit one calls ops/livekit-guard.sh, and on Unraid they come from /etc/cron.d/root rather than crontab -l; that is all fine.) Missing lines (after a reboot) change nothing for the update. 2: only QUEUE-LISTED, or file names with the action of each. 3: the last agent runs and the server time. Pick a quiet time outside 03:20–04:30 server time. Tell every admin of this instance not to press any Admin → Backup & Maintenance button, and not to start or stop the stack from the Unraid Docker or Compose Manager pages, until you say the update is finished.
+**You should see:** 1: '* * * * * <folder>/scripts/agent.sh >> /var/log/zk-agent.log 2>&1 # zekktris-agent', '*/5 * * * * <folder>/ops/livekit-wan-watchdog.sh … # zekktris-livekit', and two '# zekktris-backup' lines if scheduled backups are on. (Lines written by a newer doctor.sh start with '[ -x <folder>/… ] &&', or in the newest '[ -f <folder>/… ] && bash', the LiveKit one calls ops/livekit-guard.sh, and on Unraid they come from /etc/cron.d/root rather than crontab -l; that is all fine.) Missing lines (after a reboot) change nothing for the update. 2: only QUEUE-LISTED, or file names with the action of each. 3: the last agent runs and the server time. Pick a quiet time outside 03:20–04:30 server time. Tell every admin of this instance not to press any Admin → Backup & Maintenance button, and not to start or stop the stack from the Unraid Docker or Compose Manager pages, until you say the update is finished.
 
 **If not:** 2 lists a job you do not want run: rm -f "$CTL"/requests/*.json, then repeat 2 (only QUEUE-LISTED). The switchover repeats this check right before the agent comes back. The new release makes the lines survive reboots itself: its ./scripts/doctor.sh --fix (after-update check 13) writes them to /boot/config/plugins/dynamix/zekktris.cron on the flash and runs update_cron, which Unraid also runs at every boot.
 
@@ -1229,7 +1229,7 @@ rm -rf ../zk-new && mkdir ../zk-new && tar -xzf ../zk-new.tgz -C ../zk-new && NE
 ls "$NEW"packages/db/migrations | grep -c '\.sql$'; grep -c wait_for_api "$NEW"scripts/update.sh; md5sum "$NEW"docker-compose.yml
 ```
 
-**You should see:** NEW=../zk-new/<one folder>/; then 133; 3; and 96c08b65c165fd46002782ab4647029e.
+**You should see:** NEW=../zk-new/<one folder>/; then 133; 3; and 166ab793d4247d64325b08546bccf706.
 
 **If not:** Other values: wrong download; repeat C5. NEW is lost in a new terminal: repeat the NEW=… part.
 
@@ -1257,7 +1257,7 @@ rm -f apps/api/src/routes/billing.ts apps/api/src/services/billing.ts apps/web/s
 ls packages/db/migrations/0133_disappearing_messages.sql ops/livekit-entrypoint.sh scripts/lib/start-stack.sh ops/caddy-modes/edge-cloudflare.servers; ls apps/api/src/routes/billing.ts 2>&1; md5sum docker-compose.yml
 ```
 
-**You should see:** Four paths listed; 'No such file or directory' for billing.ts; 96c08b65c165fd46002782ab4647029e.
+**You should see:** Four paths listed; 'No such file or directory' for billing.ts; 166ab793d4247d64325b08546bccf706.
 
 **If not:** C-abandon, and ask.
 

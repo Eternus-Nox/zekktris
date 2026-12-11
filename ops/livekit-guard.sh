@@ -13,7 +13,8 @@
 #
 # Scheduled by ./scripts/doctor.sh --fix — on Unraid in a .cron file on the
 # flash drive, because root's crontab there is emptied at every reboot:
-#   */5 * * * * [ -x <repo>/ops/livekit-guard.sh ] && <repo>/ops/livekit-guard.sh >> /var/log/zk-livekit.log 2>&1 # zekktris-livekit
+#   */5 * * * * [ -f <repo>/ops/livekit-guard.sh ] && bash <repo>/ops/livekit-guard.sh >> /var/log/zk-livekit.log 2>&1 # zekktris-livekit
+# (through bash: a push over SMB can land this file without its exec bit).
 # ops/livekit-wan-watchdog.sh, which older cron lines still call, forwards here.
 #
 # WHY THIS EXISTS. Voice stopped working over time in ways nothing noticed:
@@ -141,7 +142,11 @@ logl() { printf '%s %s: %s\n' "$(date -Is)" "$ME" "$*"; }
 NOW="${ZK_GUARD_NOW:-$(date +%s)}"
 [[ "$NOW" =~ ^[0-9]+$ ]] || NOW="$(date +%s)"
 iso()       { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
-epoch_of()  { date -u -d "$1" +%s 2>/dev/null; }
+# Docker's StartedAt ("2026-12-08T13:14:25.123456789Z") as "2026-12-08
+# 13:14:25", which GNU and busybox date both read (with -u, as UTC). Busybox
+# reads neither the T nor the fraction, and an empty answer here meant "just
+# started" forever on such a host: no strike was ever counted.
+epoch_of()  { local s="${1%%.*}"; s="${s%Z}"; date -u -d "${s/T/ }" +%s 2>/dev/null; }
 local_day() { date -d "@$1" +%F; }
 nap()       { [[ "${ZK_GUARD_NO_SLEEP:-0}" == 1 ]] || sleep "$1"; }
 dur() {
@@ -164,6 +169,9 @@ case "$(uname -s)/$(uname -r)" in
 esac
 if [[ $ON_HOST -eq 0 ]]; then
     [[ $MODE == cron ]] || say "$ME: not a Linux Docker host — on Docker Desktop, colima and WSL the SFU runs inside a VM this cannot probe, so there is nothing to guard here."
+    # An admin's restart did not happen: 69 so the agent reports it as failed
+    # rather than done. Every other mode has simply nothing to check.
+    [[ $MODE == restart ]] && exit 69
     exit 0
 fi
 if [[ "$(id -u)" != 0 && $MODE != status && $MODE != dry ]]; then
@@ -266,7 +274,7 @@ print_status() {
         if [[ "$(lk_bool "$j" ok)" == true ]]; then v="$v, came back)"; else v="$v, did NOT come back)"; fi
     fi
     say "  restarts:   $v"
-    [[ "$(lk_bool "$j" gaveUp)" == true ]] && say "  GAVE UP:    until $(lk_local "$(lk_str "$j" gaveUpUntil)") — fix the cause, then: sudo $SELF --reset"
+    [[ "$(lk_bool "$j" gaveUp)" == true ]] && say "  GAVE UP:    until $(lk_local "$(lk_str "$j" gaveUpUntil)") — fix the cause, then: sudo bash $SELF --reset"
     due="$(lk_bool "$j" due)"
     blk="$(lk_str "$j" blockedBy)"
     v="every $(lk_num "$j" everyDays) days in $(lk_str "$j" window) $(lk_str "$j" tz) (UTC$(lk_str "$j" utcOffset)); "
@@ -286,7 +294,7 @@ print_status() {
 if [[ $MODE == status ]]; then
     if ! lk_status_read "$STATUS_FILE"; then
         say "No LiveKit guard status yet ($STATUS_FILE)."
-        say "It appears after the first check: sudo $SELF --once (or sudo ./scripts/doctor.sh --fix, which also schedules it)."
+        say "It appears after the first check: sudo bash $SELF --once (or sudo ./scripts/doctor.sh --fix, which also schedules it)."
         exit 1
     fi
     print_status
@@ -303,14 +311,17 @@ S_GAVE_UP_AT=0; S_WAN_PAIR=""; S_LOG_KEY=""; S_HEARTBEAT=""; S_BLOCK_NIGHT=""
 # keys with values of the expected shape are taken.
 load_state() {
     [[ -f "$STATE_FILE" && ! -L "$STATE_FILE" ]] || return 0
-    local k v re_n='^[0-9]{1,12}$' re_code='^[a-z:-]{0,40}$' re_hist='^[0-9a-z:,-]{0,800}$'
+    # history's length is checked apart from its pattern: musl's regex (Alpine)
+    # caps a repeat count at 255, so {0,800} did not even compile there, and
+    # every saved restart was dropped — the budget forgot them all.
+    local k v re_n='^[0-9]{1,12}$' re_code='^[a-z:-]{0,40}$' re_hist='^[0-9a-z:,-]*$'
     local re_pair='^[0-9.>]{0,40}$' re_key='^[a-z0-9|:-]{0,200}$' re_day='^[0-9-]{0,10}$'
     while IFS='=' read -r k v; do
         case "$k" in
             hard|soft|path|pathStuck|lastRestartOk|lastBusyAt|idleSince|lastObservedAt|lastRestartAt|gaveUpAt|dockerRestartCount)
                 [[ "$v" =~ $re_n ]] || continue ;;
             pathSig|pathRestartSig|lastRestartReason) [[ "$v" =~ $re_code ]] || continue ;;
-            history) [[ "$v" =~ $re_hist ]] || continue ;;
+            history) [[ "$v" =~ $re_hist && ${#v} -le 800 ]] || continue ;;
             wanPair) [[ "$v" =~ $re_pair ]] || continue ;;
             logKey) [[ "$v" =~ $re_key ]] || continue ;;
             heartbeatDay|blockNight) [[ "$v" =~ $re_day ]] || continue ;;
@@ -509,7 +520,7 @@ summary() {
     [[ $S_PATH_STUCK -eq 1 ]] && s="$s; a restart did not fix the proxy/api path — configuration (host.docker.internal must be the docker0 address LiveKit listens on)"
     [[ $GUARD_MODE == report && -n "$WANT" ]] && s="$s; report mode: would restart ($WANT)"
     [[ $ACTION == waiting ]] && s="$s; restart ($ACTION_REASON) waits for the 30-minute gap"
-    gave_up && s="$s; GAVE UP until $(date -d "@$(( S_GAVE_UP_AT + 86400 ))" '+%a %H:%M') — fix the cause, then: $SELF --reset"
+    gave_up && s="$s; GAVE UP until $(date -d "@$(( S_GAVE_UP_AT + 86400 ))" '+%a %H:%M') — fix the cause, then: bash $SELF --reset"
     [[ $UPDATE_UNFINISHED == true ]] && s="$s; an update did not finish (./scripts/update.sh finishes it)"
     local n
     for n in ${NOTES[@]+"${NOTES[@]}"}; do s="$s; settings: $n"; done
@@ -839,17 +850,36 @@ preventive_eval() {
         budget
         [[ -n "$BUDGET" ]] && P_BLOCKED=budget
     fi
-    # Inside the window the first hold of the night is worth a durable line:
-    # it is how an operator learns the weekly restart keeps being skipped.
-    if [[ -n "$P_BLOCKED" && $P_BLOCKED != outside-window && $P_IN_WINDOW == true ]]; then
-        local night
-        night="$(local_day "$NOW")"
-        if [[ "$S_BLOCK_NIGHT" != "$night" ]]; then
-            event "preventive-held reason=$P_DUE_REASON blockedBy=$P_BLOCKED uptime=$(dur "$C_UPTIME")"
-            S_BLOCK_NIGHT=$night
-        fi
-    fi
+    note_preventive_held
     return 0
+}
+# Inside the window the first hold of the night is worth a durable line: it is
+# how an operator learns the weekly restart keeps being skipped.
+note_preventive_held() {
+    [[ -n "$P_BLOCKED" && $P_BLOCKED != outside-window && $P_IN_WINDOW == true ]] || return 0
+    local night
+    night="$(local_day "$NOW")"
+    if [[ "$S_BLOCK_NIGHT" != "$night" ]]; then
+        event "preventive-held reason=$P_DUE_REASON blockedBy=$P_BLOCKED uptime=$(dur "$C_UPTIME")"
+        S_BLOCK_NIGHT=$night
+    fi
+}
+# The idle reading preventive_eval went by was taken before the WAN lookups
+# (seconds, up to ~40 s with slow lookups and a log read), and a call that
+# starts in that gap would be dropped by a restart nobody needed. So: ask the
+# api once more, right before restarting. Anything but "still nobody, and
+# nobody joining" holds it, as preventive_eval would have — a later check in
+# the window tries again.
+preventive_still_idle() {
+    OCC_KNOWN=false; probe_api
+    track_occupancy
+    if [[ $OCC_KNOWN != true ]]; then P_BLOCKED=occupancy-unknown
+    elif (( PARTICIPANTS > 0 )); then P_BLOCKED=participants
+    elif (( RECENT_JOINS > 0 )); then P_BLOCKED=recent-joins
+    else return 0; fi
+    WANT=""; ACTION_REASON=""
+    note_preventive_held
+    return 1
 }
 
 # ── Health, strikes and the decision ────────────────────────────────────────
@@ -1024,12 +1054,34 @@ recheck_after_restart() {
 }
 
 # ── The check ───────────────────────────────────────────────────────────────
+# lock_wait <seconds> <flock target…> → 0 locked, 1 still held at the deadline,
+# 2 flock failed some other way. `flock -w` in a one-second loop of `flock -n`:
+# busybox flock (Alpine-style hosts) has no -w and answers it with a usage
+# error and exit 1 — the code of a held lock — so a check that used -w found
+# the agent "busy" forever and --once / --restart-now always timed out.
+lock_wait() {
+    local secs="$1" rc
+    shift
+    while :; do
+        flock -n "$@" 2>/dev/null
+        rc=$?
+        (( rc == 0 )) && return 0
+        (( rc == 1 )) || return 2
+        (( secs-- > 0 )) || return 1
+        sleep 1
+    done
+}
 take_lock() {
     exec 8>>"$LOCK_FILE" || { say "$ME: cannot open $LOCK_FILE"; exit 1; }
     if [[ $MODE == cron ]]; then
         flock -n 8 || exit 0   # the previous check is still running; it reports
     else
-        flock -w 120 8 || { say "$ME: another check held the lock for 2 minutes — try again shortly"; exit 75; }
+        lock_wait 120 8
+        case $? in
+            0) ;;
+            1) say "$ME: another check held the lock for 2 minutes — try again shortly"; exit 75 ;;
+            *) say "$ME: cannot lock $LOCK_FILE (flock failed)"; exit 1 ;;
+        esac
     fi
 }
 
@@ -1087,6 +1139,7 @@ fi
 IFS='|' read -r d_os d_kernel d_name <<< "$dinfo"
 if [[ "$d_os" == *"Docker Desktop"* || "$d_name" == colima* || "$d_kernel" != "$(uname -r)" ]]; then
     [[ $MODE == cron ]] || say "$ME: Docker runs in a VM here ($d_os) — the SFU is out of this host's reach, so there is nothing to guard."
+    [[ $MODE == restart ]] && exit 69   # not restarted (see the host check above)
     exit 0
 fi
 
@@ -1138,8 +1191,11 @@ skip_check() {
     # The agent's lock, waited on briefly: its routine tick holds it for a
     # moment every minute, a real job (backup, update, restore) for minutes.
     # Not when the agent itself runs this (doctor --fix from the admin panel).
-    if [[ "${ZK_IN_AGENT:-0}" != 1 && -e "$CONTROL/.agent.lock" ]] && ! flock -w 5 "$CONTROL/.agent.lock" true 2>/dev/null; then
-        SKIPPED=agent-job; return 0
+    # Only "still held" is a job: a flock that fails some other way says
+    # nothing about the agent, and must not switch the guard off for good.
+    if [[ "${ZK_IN_AGENT:-0}" != 1 && -e "$CONTROL/.agent.lock" ]]; then
+        lock_wait 5 "$CONTROL/.agent.lock" true
+        [[ $? -eq 1 ]] && { SKIPPED=agent-job; return 0; }
     fi
     if pgrep -f 'scripts/(update|restore)\.sh' >/dev/null 2>&1; then SKIPPED=update-running; return 0; fi
     # update.sh marks an update unfinished until the new code is healthy and
@@ -1199,8 +1255,10 @@ if [[ -n "$WANT" ]]; then
     if [[ $GUARD_MODE != on ]]; then
         ACTION=held
     elif [[ $WANT == preventive ]]; then
-        restart_sfu preventive
-        recheck_after_restart
+        if preventive_still_idle; then
+            restart_sfu preventive
+            recheck_after_restart
+        fi
     else
         budget
         case "$BUDGET" in

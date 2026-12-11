@@ -65,6 +65,27 @@ env_val() { grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"'
 BUNDLED_SFU=1
 [[ -n "$(env_val LIVEKIT_WS_URL)" ]] && BUNDLED_SFU=0
 GUARD="$ROOT/ops/livekit-guard.sh"
+# Where the LiveKit guard can work — the test it applies itself (ops/livekit-
+# guard.sh, "Where it can run"): the Linux host whose kernel runs Docker. On
+# WSL, Docker Desktop or colima the SFU sits in a VM, and the guard exits
+# without a word, so scheduling it there, or reporting that it never ran, is a
+# problem nothing can fix. Docker not answering is not a VM: the guard runs
+# and reports that.
+guard_host() {
+    case "$(uname -s)/$(uname -r)" in
+        Linux/*[Mm]icrosoft*|Linux/*WSL*|Linux/*linuxkit*) return 1 ;;
+        Linux/*) ;;
+        *) return 1 ;;
+    esac
+    local info os kernel name
+    info="$(timeout 20 docker info --format '{{.OperatingSystem}}|{{.KernelVersion}}|{{.Name}}' 2>/dev/null)" || return 0
+    [[ -n "$info" ]] || return 0
+    IFS='|' read -r os kernel name <<< "$info"
+    [[ "$os" == *"Docker Desktop"* || "$name" == colima* || "$kernel" != "$(uname -r)" ]] && return 1
+    return 0
+}
+GUARD_HOST=0
+guard_host && GUARD_HOST=1
 
 # ── Host ────────────────────────────────────────────────────────────────────
 head2 "Host"
@@ -84,6 +105,21 @@ elif git rev-parse HEAD 2>&1 | grep -q 'dubious ownership'; then
     fi
 else
     bad "not a usable git repository — updates cannot run"
+fi
+
+# Cron, the agent's jobs and this script all run our scripts through bash, so
+# one that lost its exec bit — a push over SMB does that — still runs. Only a
+# person typing ./scripts/… notices, and --fix puts the bit back for them.
+NOEXEC=()
+for f in scripts/*.sh ops/*.sh install.sh; do
+    [[ -f "$f" && ! -x "$f" ]] && NOEXEC+=("$f")
+done
+if [[ ${#NOEXEC[@]} -gt 0 ]]; then
+    if [[ "$FIX" == "1" ]] && chmod +x "${NOEXEC[@]}" 2>/dev/null; then
+        fixed "restored the exec bit on ${NOEXEC[*]}"
+    else
+        warn "no exec bit on ${NOEXEC[*]} (a push over SMB drops it) — scheduled and admin jobs run them through bash anyway; for ./scripts/…: chmod +x ${NOEXEC[*]}"
+    fi
 fi
 
 FREE_G=$(df -Pk / 2>/dev/null | awk 'NR==2{printf "%d", $4/1048576}')
@@ -121,24 +157,63 @@ JOB_DESCS=("maintenance agent (admin buttons)")
 # silently skipped installing it, which is precisely the sort of quiet gap
 # this script exists to catch. Older installs call it by its previous name,
 # ops/livekit-wan-watchdog.sh, which forwards to it; --fix rewrites the line.
-if [[ -f "$GUARD" ]]; then
+# Not where it cannot work (guard_host).
+if [[ -f "$GUARD" && $GUARD_HOST -eq 1 ]]; then
     JOB_NAMES+=(zekktris-livekit)
     JOB_LINES+=("$(zk_cron_job '*/5 * * * *' /var/log/zk-livekit.log zekktris-livekit "$GUARD")")
     JOB_DESCS+=("LiveKit guard (voice self-healing)")
 fi
-# Backup lines belong to the admin panel's toggle (agent.sh): they are never
-# rewritten here, only carried over — on Unraid, to where they survive a reboot.
-BACKUP_LINES=()
+# Backup lines belong to the admin panel's toggle (agent.sh): they are carried
+# over — on Unraid, to where they survive a reboot — and rewritten in one way
+# only: the toggle's shape from before every line ran through bash,
+# "[ -x P ] && P …", which skips its job silently once the exec bit is gone,
+# becomes "[ -f P ] && bash P …", schedule and flags untouched.
+#
+# On Unraid the lines saved in the .cron file count too, applied or not. A boot
+# where update_cron did not run leaves them out of /etc/cron.d/root, and a
+# rewrite of that file from the active lines alone deleted the schedule from
+# the flash for good.
+bash_shape() {
+    local re='^(.*)\[ -x ([^ ]+) \] && ([^ ]+)( .*)?$'
+    if [[ "$1" =~ $re && "${BASH_REMATCH[2]}" == "${BASH_REMATCH[3]}" ]]; then
+        printf '%s[ -f %s ] && bash %s%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}"
+    else
+        printf '%s' "$1"
+    fi
+}
+BACKUP_ACTIVE=(); BACKUP_SAVED=(); BACKUP_LINES=()
+while IFS= read -r l; do
+    [[ -n "$l" ]] && BACKUP_ACTIVE+=("$l")
+done < <(zk_cron_lines zekktris-backup | awk '!seen[$0]++')
+if zk_cron_persistent; then
+    while IFS= read -r l; do
+        [[ -n "$l" ]] && BACKUP_SAVED+=("$l")
+    done < <(zk_cron_saved_lines zekktris-backup | awk '!seen[$0]++')
+fi
 while IFS= read -r l; do
     [[ -n "$l" ]] && BACKUP_LINES+=("$l")
-done < <(zk_cron_lines zekktris-backup | awk '!seen[$0]++')
+done < <(for l in ${BACKUP_ACTIVE[@]+"${BACKUP_ACTIVE[@]}"} ${BACKUP_SAVED[@]+"${BACKUP_SAVED[@]}"}; do
+             bash_shape "$l"; echo
+         done | awk 'NF && !seen[$0]++')
 BACKUP_STATE=off
 if [[ ${#BACKUP_LINES[@]} -gt 0 ]]; then
     BACKUP_STATE=ok
-    [[ "$(zk_cron_lines zekktris-backup | grep -c .)" -gt ${#BACKUP_LINES[@]} ]] && BACKUP_STATE=duplicate
-    if zk_cron_persistent; then
-        for l in "${BACKUP_LINES[@]}"; do
-            grep -qxF -- "$l" "$ZK_CRON_SYSTAB" 2>/dev/null || BACKUP_STATE=volatile
+    # Saved on the flash, but not among what cron runs.
+    for l in ${BACKUP_SAVED[@]+"${BACKUP_SAVED[@]}"}; do
+        printf '%s\n' ${BACKUP_ACTIVE[@]+"${BACKUP_ACTIVE[@]}"} | grep -qxF -- "$l" || BACKUP_STATE=unapplied
+    done
+    if [[ $BACKUP_STATE == ok ]]; then
+        if [[ "$(zk_cron_lines zekktris-backup | grep -c .)" -gt ${#BACKUP_ACTIVE[@]} ]]; then
+            BACKUP_STATE=duplicate
+        elif zk_cron_persistent; then
+            for l in ${BACKUP_ACTIVE[@]+"${BACKUP_ACTIVE[@]}"}; do
+                grep -qxF -- "$l" "$ZK_CRON_SYSTAB" 2>/dev/null || BACKUP_STATE=volatile
+            done
+        fi
+    fi
+    if [[ $BACKUP_STATE == ok ]]; then
+        for l in ${BACKUP_ACTIVE[@]+"${BACKUP_ACTIVE[@]}"}; do
+            [[ "$(bash_shape "$l")" == "$l" ]] || BACKUP_STATE=outdated
         done
     fi
 fi
@@ -155,7 +230,7 @@ CRON_RC=-1
 if [[ "$FIX" == "1" && "$NEEDS_FIX" == "1" ]]; then
     APPLY_NAMES="${JOB_NAMES[*]}"
     APPLY_LINES=("${JOB_LINES[@]}")
-    if zk_cron_persistent || [[ "$BACKUP_STATE" == duplicate ]]; then
+    if zk_cron_persistent || [[ "$BACKUP_STATE" == duplicate || "$BACKUP_STATE" == outdated ]]; then
         APPLY_NAMES="$APPLY_NAMES zekktris-backup"
         APPLY_LINES+=(${BACKUP_LINES[@]+"${BACKUP_LINES[@]}"})
     fi
@@ -163,17 +238,29 @@ if [[ "$FIX" == "1" && "$NEEDS_FIX" == "1" ]]; then
     CRON_RC=$?
 fi
 
-# A line that points at a script that is not there runs nothing at all.
-cron_dead() { local p; p="$(zk_cron_lines "$1" | grep -oE '/[^ ]+\.sh' | head -1)"; [[ -n "$p" && ! -x "$p" ]]; }
+# Why a scheduled line runs nothing at all, when it does not: its script is
+# not there (moved?), or the line runs the script on its exec bit — the shapes
+# from before every line went through bash — and the bit is gone.
+cron_dead() {
+    local line p
+    line="$(zk_cron_lines "$1" | head -1)"
+    p="$(grep -oE '/[^ ]+\.sh' <<< "$line" | head -1)"
+    [[ -n "$p" ]] || return 1
+    if [[ ! -f "$p" ]]; then echo "a script that does not exist (moved?)"
+    elif [[ "$line" != *"&& bash "* && ! -x "$p" ]]; then echo "a script without its exec bit, so it never runs"
+    else return 1; fi
+}
 cron_report() { # <name> <state> <description>
+    local why
     case "$2" in
         ok) ok "$3" ;;
         missing) bad "$3 is not scheduled" ;;
         duplicate) warn "$3 is scheduled more than once — every run happens twice (--fix keeps one)" ;;
         outdated)
-            if cron_dead "$1"; then bad "$3 is scheduled for a script that does not exist (moved?) — --fix rewrites the line"
+            if why="$(cron_dead "$1")"; then bad "$3 is scheduled for $why — --fix rewrites the line"
             else warn "$3 is scheduled with an older line (--fix rewrites it)"; fi ;;
         volatile) bad "$3 is in root's crontab, which Unraid empties at every reboot (--fix moves it to $ZK_CRON_FILE)" ;;
+        unapplied) bad "$3 is saved in $ZK_CRON_FILE but cron is not running it (update_cron did not run at this boot?) — --fix applies it" ;;
     esac
 }
 fix_verb() {
@@ -182,6 +269,7 @@ fix_verb() {
         duplicate) echo "removed the duplicate line" ;;
         outdated) echo "rewrote its cron line" ;;
         volatile) echo "moved to $ZK_CRON_FILE, which survives reboots" ;;
+        unapplied) echo "applied from $ZK_CRON_FILE" ;;
     esac
 }
 for i in "${!JOB_NAMES[@]}"; do
@@ -199,6 +287,7 @@ case "$BACKUP_STATE" in
     ok) ok "automatic backups" ;;
     *)
         if [[ $CRON_RC -eq 0 ]]; then fixed "the backup schedule: $(fix_verb "$BACKUP_STATE")"
+        elif [[ $CRON_RC -eq 2 ]]; then bad "the backup schedule runs now, but $ZK_CRON_NOTE"
         else cron_report zekktris-backup "$BACKUP_STATE" "the backup schedule"; fi ;;
 esac
 if zk_cron_persistent; then
@@ -323,10 +412,10 @@ LK_EVENTS="$APPDATA/control/status/livekit-events.log"
 
 voice_report() {
     if ! lk_status_read "$LK_STATUS"; then
-        if [[ -x "$GUARD" ]]; then
+        if [[ -f "$GUARD" ]]; then
             bad "the LiveKit guard has never run (sudo ./scripts/doctor.sh --fix schedules it and runs it once)"
         else
-            bad "ops/livekit-guard.sh is missing or not executable — voice is not being looked after"
+            bad "ops/livekit-guard.sh is missing — voice is not being looked after"
         fi
         return
     fi
@@ -382,7 +471,7 @@ voice_report() {
     at="$(lk_str "$j" at)"
     r24="$(lk_num "$j" restarts24h)"
     if [[ "$(lk_bool "$j" gaveUp)" == true ]]; then
-        bad "the LiveKit guard gave up: $(lk_num "$j" autoRestarts24h) automatic restarts in 24 h did not fix it — find the cause ($LK_EVENTS), then: sudo $GUARD --reset"
+        bad "the LiveKit guard gave up: $(lk_num "$j" autoRestarts24h) automatic restarts in 24 h did not fix it — find the cause ($LK_EVENTS), then: sudo bash $GUARD --reset"
     elif [[ "${r24:-0}" -gt 2 ]]; then
         bad "LiveKit was restarted $r24 times in the last 24 h — something keeps breaking it (see $LK_EVENTS)"
     elif [[ -n "$at" ]]; then
@@ -410,8 +499,8 @@ if [[ "$BUNDLED_SFU" == "0" ]]; then
     ok "voice uses an external SFU (LIVEKIT_WS_URL) — there is no bundled LiveKit to look after"
 elif [[ -z "$(env_val LIVEKIT_API_KEY)" || -z "$(env_val LIVEKIT_API_SECRET)" ]]; then
     warn "no LiveKit key/secret in .env — voice is off (./install.sh generates them)"
-elif [[ "$(uname -s)" != "Linux" ]]; then
-    warn "the LiveKit guard runs only on a Linux Docker host (here LiveKit runs inside Docker's VM)"
+elif [[ $GUARD_HOST -eq 0 ]]; then
+    warn "the LiveKit guard runs only on a Linux Docker host — here (WSL, Docker Desktop or colima) LiveKit runs inside a VM it cannot reach, so it is not scheduled"
 else
     # The running test compares the VALUE: `docker inspect` succeeds for a
     # stopped container too, so its exit status only says the container exists.
@@ -421,10 +510,10 @@ else
     # --fix runs one guard check now, sharing the guard's lock, strikes and
     # restart budget — instead of this script restarting LiveKit on its own
     # say-so, which it once did on a single WAN lookup.
-    if [[ "$FIX" == "1" && -x "$GUARD" ]]; then
+    if [[ "$FIX" == "1" && -f "$GUARD" ]]; then
         LK_BEFORE=""
         lk_status_read "$LK_STATUS" && LK_BEFORE="$(lk_str "$LKS_JSON" at)"
-        LK_OUT="$("$GUARD" --once 2>&1)"
+        LK_OUT="$(bash "$GUARD" --once 2>&1)"
         LK_RC=$?
         if lk_status_read "$LK_STATUS"; then
             LK_AFTER="$(lk_str "$LKS_JSON" at)"
@@ -447,7 +536,7 @@ fi
 NEWEST="$(ls -1t "$APPDATA"/backups/zekktris-*.tar.gz 2>/dev/null | head -1)"
 if [[ -z "$NEWEST" ]]; then
     if [[ "$FIX" == "1" ]]; then
-        "$SCRIPT_DIR/backup.sh" --no-uploads >/dev/null 2>&1 && fixed "took a first backup" \
+        bash "$SCRIPT_DIR/backup.sh" --no-uploads >/dev/null 2>&1 && fixed "took a first backup" \
             || bad "no backups exist and taking one failed"
     else
         bad "NO BACKUPS EXIST — nothing here is recoverable"

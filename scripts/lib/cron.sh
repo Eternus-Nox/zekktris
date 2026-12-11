@@ -43,16 +43,21 @@ ZK_CRON_HEADER="# Zekktris host jobs: the maintenance agent, the LiveKit guard a
 zk_cron_persistent() { [[ -f "$ZK_CRON_UNRAID" && -x "$ZK_CRON_UPDATE" ]]; }
 
 # zk_cron_job "<schedule>" <log> <name> <script> [arg…] → one cron line.
-# The -x test keeps it silent while the script is unreachable — on Unraid the
+# The -f test keeps it silent while the script is unreachable — on Unraid the
 # repository sits on the array, and cron starts running the .cron file at boot,
 # before the array does (or while it is stopped).
+#
+# The script runs through bash, never on its exec bit: this server's checkout
+# is updated by a push over SMB, which can land a file without +x. A line that
+# tested -x then skipped the job silently, every time — no run, no log, while
+# the line itself still looked right.
 zk_cron_job() {
     local sched="$1" log="$2" name="$3" script args=""
     shift 3
     script="$(printf '%q' "$1")"
     shift
     [[ $# -gt 0 ]] && args=" $*"
-    printf '%s [ -x %s ] && %s%s >> %s 2>&1 # %s' "$sched" "$script" "$script" "$args" "$log" "$name"
+    printf '%s [ -f %s ] && bash %s%s >> %s 2>&1 # %s' "$sched" "$script" "$script" "$args" "$log" "$name"
 }
 
 # Root's crontab, or nothing when there is none. Fails (1) when one exists but
@@ -83,6 +88,16 @@ zk_cron_lines() { _zk_cron_active | grep -E "# ${1}[[:space:]]*\$" || true; }
 
 # zk_cron_has <name> → 0 when at least one active line carries the marker.
 zk_cron_has() { [[ -n "$(zk_cron_lines "$1")" ]]; }
+
+# zk_cron_saved_lines <name> → the lines carrying "# <name>" in the Unraid
+# .cron file, applied or not. What a boot without update_cron — or a fallback
+# that only reached root's (RAM) crontab, then a reboot — leaves out of
+# /etc/cron.d/root is still here, and a rewrite that only knew the active
+# lines would delete it from the flash for good.
+zk_cron_saved_lines() {
+    grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$ZK_CRON_FILE" 2>/dev/null \
+        | grep -E "# ${1}[[:space:]]*\$" || true
+}
 
 # zk_cron_state <name> [<wanted line>] → prints one of, worst first:
 #   missing    not scheduled at all

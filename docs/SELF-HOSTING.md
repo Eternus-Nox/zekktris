@@ -274,11 +274,14 @@ set up).
 maintenance agent (`./install.sh` offers to run that at the end):
 
 ```
-*/5 * * * * [ -x <repo>/ops/livekit-guard.sh ] && <repo>/ops/livekit-guard.sh >> /var/log/zk-livekit.log 2>&1 # zekktris-livekit
+*/5 * * * * [ -f <repo>/ops/livekit-guard.sh ] && bash <repo>/ops/livekit-guard.sh >> /var/log/zk-livekit.log 2>&1 # zekktris-livekit
 ```
 
-Servers set up before the guard existed call `ops/livekit-wan-watchdog.sh`,
-which now forwards to it; `doctor.sh --fix` rewrites the line. On **Unraid**,
+Every line runs its script through `bash`, so a checkout that lost the exec
+bit (a push over SMB can do that) still runs it; `doctor.sh --fix` puts the
+bit back too. Servers set up before the guard existed call
+`ops/livekit-wan-watchdog.sh`, which now forwards to it; `doctor.sh --fix`
+rewrites the line, and older lines of its own. On **Unraid**,
 root's crontab lives in RAM and is emptied at every reboot, which is how the
 old WAN watchdog quietly disappeared. There `doctor.sh --fix` writes the lines
 to `/boot/config/plugins/dynamix/zekktris.cron` on the flash drive instead
