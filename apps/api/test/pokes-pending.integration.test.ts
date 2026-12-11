@@ -11,7 +11,8 @@
  *   - poking back moves it to the other side; a message clears it, a
  *     scheduled message firing does not; dismiss clears it, idempotently;
  *   - older than 72 h, a closed DM, or across a block: not pending; a block
- *     resolves it for good; supervision still refuses the poke;
+ *     resolves it for good; supervision still refuses the poke, and a pair
+ *     it has come to keep apart has nothing pending (hidden, not resolved);
  *   - an intent token (watch/Siri) reads it but can't dismiss;
  *   - POKE carries the stored poke's id + created_at; the poke push says what
  *     happened and carries the 'poke' category + routing data on every
@@ -30,7 +31,7 @@ import { __resetBlacklistStoreToMemory } from '../src/auth/session-blacklist';
 import { Connection } from '../src/gateway/connection';
 import { registry } from '../src/gateway/registry';
 import { closeDMForUser } from '../src/services/dms';
-import { blockUser, unblockUser } from '../src/services/relationships';
+import { blockUser, removeFriendOrRequest, unblockUser } from '../src/services/relationships';
 import { fireScheduled } from '../src/services/scheduledMessages';
 import { pendingForUser, POKE_PENDING_HOURS } from '../src/services/pokes';
 import { buildApnsPayload } from '../src/services/apns';
@@ -489,6 +490,49 @@ describe.runIf(dbReady)('pending pokes (integration)', () => {
     const sr = await poke(adult, sdm);
     expect(sr.status).toBe(403);
     expect(sr.json.error.details).toEqual({ supervisionRestricted: 'dm' });
+  });
+
+  it('a pair supervision now keeps apart: hidden on both sides and in POKE_STATE, not resolved', async () => {
+    // A guardian-linked minor gets the friends-only default.
+    const parent = await createUser({ dateOfBirth: dobForAge(40) });
+    const minor = await createUser({ dateOfBirth: dobForAge(15) });
+    await db
+      .insert(schema.parentChildLinks)
+      .values({ parentId: parent, childId: minor, status: 'active', initiatedBy: 'parent' });
+    const pal = await createUser({ dateOfBirth: dobForAge(30) });
+    await addRelationship(minor, pal, 'friend');
+    await addRelationship(pal, minor, 'friend');
+    const dm = await createDmChannel([minor, pal]);
+
+    // Friends: the poke goes through, and each side has one pending.
+    expect((await poke(pal, dm)).status).toBe(200);
+    await seedPoke({ dm, from: minor, to: pal });
+    expect(await pendingOf(minor, dm)).toMatchObject({ initiatorId: pal.toString(), count: 1 });
+    expect(await pendingOf(pal, dm)).toMatchObject({ initiatorId: minor.toString(), count: 1 });
+
+    // They stop being friends: a poke back is refused now, so neither shows
+    // as pending, though both still list the DM.
+    await removeFriendOrRequest(pal, minor);
+    const back = await poke(minor, dm);
+    expect(back.status).toBe(403);
+    expect(back.json.error.details).toEqual({ supervisionRestricted: 'dm' });
+    expect(await dmEntry(minor, dm)).toBeDefined();
+    expect(await pendingOf(minor, dm)).toBeUndefined();
+    expect(await dmEntry(pal, dm)).toBeDefined();
+    expect(await pendingOf(pal, dm)).toBeUndefined();
+    // Looking at the pokes tells the minor's devices nothing is pending.
+    const frames = listen(minor, [dm]);
+    const list = await listPokes(minor, dm);
+    expect(list.status).toBe(200);
+    expect(list.json.unread).toBe(1);
+    expect(framesOf(frames, 'POKE_STATE')).toEqual([{ channel_id: dm.toString(), pending: null }]);
+
+    // Hidden, not answered: friends again inside the window, it is back.
+    const rows = await db.select().from(schema.pokes).where(eq(schema.pokes.channelId, dm));
+    expect(rows.every((r) => !r.resolved)).toBe(true);
+    await addRelationship(minor, pal, 'friend');
+    await addRelationship(pal, minor, 'friend');
+    expect(await pendingOf(minor, dm)).toMatchObject({ initiatorId: pal.toString(), seen: true });
   });
 
   it('an intent token (watch / Siri) reads pendingPoke but cannot dismiss', async () => {

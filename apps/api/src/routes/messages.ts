@@ -622,9 +622,11 @@ messagesRouter.post(
     await assertNotInstanceMuted(userId);
     const channelId = BigInt(c.req.valid('param').channelId);
     const ctx = await loadChannelContext(channelId, userId);
-    // An intent token (Siri / widget / watch, see auth/middleware.ts) sends
-    // into DMs and group DMs only, and JSON only: requireAuth already refused
-    // its multipart bodies.
+    // An intent token (Siri / widget / watch / share extension, see
+    // auth/middleware.ts) sends into DMs and group DMs only. Files only on a
+    // token minted with the upload claim (the share extension's): requireAuth
+    // already refused a multipart body from any other intent token, and from
+    // every route but this one.
     if (c.get('authScope') === 'intents' && !ctx.isDM) {
       throw errors.forbidden('An intent token can only send direct messages');
     }

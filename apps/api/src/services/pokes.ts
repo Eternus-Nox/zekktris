@@ -16,7 +16,10 @@
  *     with a JS Date eq() — the µs/ms timestamptz trap),
  *   - in a DM both of them are still in (a closed DM drops out; a poke from
  *     someone who has left can't be poked back anyway),
- *   - between two people neither of whom has blocked the other.
+ *   - between two people neither of whom has blocked the other,
+ *   - between two people supervision still lets message each other (POST
+ *     /poke refuses a poke back across that gate, so a poke there could
+ *     never be answered).
  *
  * `count` is how many unresolved pokes it stands for (at most 6, the history
  * buffer) and `seen` whether all of them have been looked at (GET
@@ -33,6 +36,7 @@ import { and, desc, eq, exists, notExists, or, sql } from 'drizzle-orm';
 import { POKE_VARIANTS, type Database } from '@zekktris/db';
 import { db, schema } from '../db';
 import * as dispatch from '../gateway/dispatch';
+import { dmBlockedBySupervision } from './supervision';
 
 /** Accepts either the pooled db or a transaction handle. */
 type DbHandle = Omit<Database, '$client'>;
@@ -165,8 +169,26 @@ export async function loadPending(
     // Order by the snowflake id (monotonic), never created_at.
     .orderBy(p.channelId, desc(p.id));
 
+  // Supervision can come to keep a pair apart after the poke was sent: a
+  // friends-only minor and the poker stop being friends, a guardian tightens
+  // dm_policy or a guardian link ends. POST /poke then refuses the poke back
+  // (403 supervisionRestricted 'dm'), so a poke left pending there would sit
+  // on the DM list and in POKE_STATE with a "Poke back" that can only fail —
+  // hidden like a block's instead. Not resolved: if the pair may talk again
+  // within the window, it is theirs to answer. Checked here, on just the rows
+  // the SQL kept (usually none to a few), once per poker: the policy is age,
+  // guardian links and their defaults, not something a join can express.
+  const pokers = [...new Set(rows.map((r) => r.initiatorId.toString()))];
+  const apart = new Set<string>();
+  await Promise.all(
+    pokers.map(async (id) => {
+      if (await dmBlockedBySupervision(userId, BigInt(id))) apart.add(id);
+    }),
+  );
+
   const out = new Map<string, PendingPoke>();
   for (const r of rows) {
+    if (apart.has(r.initiatorId.toString())) continue;
     out.set(r.channelId.toString(), {
       id: r.id,
       channelId: r.channelId,
