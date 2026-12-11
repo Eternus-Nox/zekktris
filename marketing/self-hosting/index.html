@@ -137,6 +137,8 @@
   .sec-num { font-family:var(--mono); font-size:.7rem; letter-spacing:.26em; text-transform:uppercase; color:var(--cyan); margin-bottom:.55rem; }
   .article h2 { font-family:var(--display); font-weight:800; color:var(--ink-1); font-size:clamp(1.55rem,3.2vw,2rem); letter-spacing:-.015em; line-height:1.15; margin-bottom:1rem; text-wrap:balance; }
   .article h3 { font-family:var(--display); font-weight:700; color:var(--ink-1); font-size:1.12rem; line-height:1.3; margin:1.9rem 0 .6rem; }
+  /* A linked subsection lands below the sticky header, like the sections do. */
+  .article h3[id] { scroll-margin-top:84px; }
   .article h4 { font-family:var(--body); font-weight:600; color:var(--ink-1); font-size:1rem; margin:1.2rem 0 .4rem; }
   .article p { margin-bottom:1rem; text-wrap:pretty; }
   .article ul, .article ol { margin:0 0 1rem; padding-left:1.3rem; }
@@ -628,7 +630,7 @@ cd zekktris</code></pre>
         <li>Filled in only when they're empty: a voice key pair made just for your server (<code>LIVEKIT_API_KEY</code> and <code>LIVEKIT_API_SECRET</code>), <code>LIVEKIT_IMAGE_TAG=v1.9.12</code>, and the browser-notification keys (<code>VAPID_PUBLIC_KEY</code>, <code>VAPID_PRIVATE_KEY</code> and <code>VAPID_CONTACT_EMAIL</code>).</li>
         <li>The address settings for the option you chose (in the table below).</li>
         <li>The data folder, with <code>db</code>, <code>uploads</code>, <code>caddy-data</code>, <code>caddy-config</code>, <code>desktop-updates</code>, <code>backups</code> and <code>control</code> inside, plus a <code>secrets</code> folder in the zekktris folder.</li>
-        <li>Only if you agree: Docker itself, rules in ufw or firewalld, and port forwards on your router over UPnP (labelled "Zekktris").</li>
+        <li>Only if you agree: Docker itself, rules in ufw or firewalld, port forwards on your router over UPnP (labelled "Zekktris"), and on Linux the two scheduled jobs (below).</li>
         <li>Two images built from source on your machine (<code>zekktris-api</code> and <code>zekktris-proxy</code>; there are no prebuilt images), and the five containers.</li>
         <li>Your admin account.</li>
         <li>When you run it again: a copy of the previous <code>.env</code>, named <code>.env.bak.&lt;date-time&gt;</code>.</li>
@@ -650,7 +652,7 @@ cd zekktris</code></pre>
         </table>
       </div>
       <p>It also looks a few things up: your public IP through api.ipify.org (falling back to ipv4.icanhazip.com and ifconfig.me), your domain's DNS through dns.google, and your router's UPnP support from a throwaway alpine container, so nothing extra is installed on the machine.</p>
-      <p>It doesn't add any scheduled jobs. <code>sudo ./scripts/doctor.sh --fix</code> does that, if you want them (see <a href="#health">Health check and the maintenance agent</a>).</p>
+      <p>On Linux it ends by offering to run <code>sudo ./scripts/doctor.sh --fix</code> (the default answer is yes). That schedules the maintenance agent, which carries out the Admin panel's backup and update buttons, and the <a href="#voice-guard">voice guard</a>, which restarts the voice server if it hangs or your public IP changes. Answer no and it adds no scheduled jobs; you can run it any time later (see <a href="#health">Health check and the maintenance agent</a>).</p>
     </section>
 
     <!-- 6 ─────────────────────────────────────────────────────────── -->
@@ -781,10 +783,42 @@ cd zekktris</code></pre>
         <p><span class="label">Never forward port 7880.</span> It's the voice server's internal port. On a normal Linux install it only listens on the machine itself and on Docker's internal bridge.</p>
       </div>
 
+      <h3 id="voice-guard">Voice self-healing</h3>
+      <p>The voice server runs for weeks at a time, and a few things can break calls without any error: a new public IP (the voice server looks up its public address once, when it starts, and keeps offering the old one, so every call from outside fails), a voice server that is still running but no longer answering, or whatever builds up in a long-running process. The voice guard, <code>ops/livekit-guard.sh</code>, looks after it. Every 5 minutes it asks the voice server itself (on port 7880, three tries), checks that Caddy and the API can reach it the way calls do, compares the address it offers with your public IP (two lookup services must agree), and notes who is in a call. It restarts the voice server (<code>docker restart -t 5 zekktris-livekit</code>: calls drop for a few seconds and the apps reconnect by themselves) when:</p>
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <thead><tr><th scope="col">What</th><th scope="col">When</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">No answer on port 7880</th><td>2 checks in a row, whether or not anyone is in a call</td></tr>
+            <tr><th scope="row">"Not Ready" (hung, or starved of CPU)</th><td>3 checks in a row with nobody in a call, or 6 regardless</td></tr>
+            <tr><th scope="row">Caddy or the API can't reach it, though the server itself can</th><td>2 checks in a row, once. If that restart doesn't fix it, it's configuration: the guard stops and says so</td></tr>
+            <tr><th scope="row">It offers an old public IP</th><td>At once. If the fresh start finds the same address again (two internet connections, or carrier-grade NAT), that pair is remembered and never restarted for again</td></tr>
+            <tr><th scope="row">Weekly</th><td>After 7 days running, between 05:00 and 06:00 by the server's clock, and only with nobody in a call, nobody joining in the last 10 minutes and 15 quiet minutes before it, and only if <code>ops/livekit.yaml</code> and <code>ops/livekit-entrypoint.sh</code> haven't changed since the voice server started. Never forced: a busy night just waits</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Restarts are at least 30 minutes apart and at most 4 a day. Past that the guard gives up, and says so, until a day has passed or you run <code>sudo ./ops/livekit-guard.sh --reset</code>. It never touches a voice server Docker is already restarting (a crash loop), one that was stopped on purpose, or one that started less than 3 minutes ago. It skips its check while the maintenance agent runs a job, while an update or a restore runs, or while a file named <code>paused</code> exists in the data folder's <code>control</code> folder: create it (<code>touch</code>) to pause the agent and the guard during your own maintenance, and delete it afterwards.</p>
+      <p><strong>Admin → Backup &amp; Maintenance → Voice server</strong> shows the guard's last check, and turns red ("Guard not running") when its checks have stopped. Its <strong>Restart voice server</strong> button first tells you how many people are in calls; then, like <code>sudo ./ops/livekit-guard.sh --restart-now</code> on the server, it restarts the voice server right away whatever the limits above, only never within 2 minutes of the previous restart.</p>
+      <p>Its settings are all optional, in <code>.env</code>, and read at every check, so they need no restart:</p>
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <thead><tr><th scope="col">Setting</th><th scope="col">Default</th><th scope="col">What it does</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><code>LIVEKIT_GUARD</code></th><td><code>on</code></td><td><code>report</code> checks and reports, but never restarts; <code>off</code> stops checking</td></tr>
+            <tr><th scope="row"><code>LIVEKIT_RESTART_EVERY_DAYS</code></th><td><code>7</code></td><td>The weekly restart; <code>0</code> turns it off</td></tr>
+            <tr><th scope="row"><code>LIVEKIT_RESTART_WINDOW</code></th><td><code>05:00-06:00</code></td><td>In the server's local time (<code>doctor.sh</code> prints its time zone). It may cross midnight, for example <code>23:30-01:00</code></td></tr>
+            <tr><th scope="row"><code>LIVEKIT_RESTART_RSS_MB</code></th><td><code>1024</code></td><td>Also restart (in the window, with nobody in a call) once the voice server holds more memory than this; <code>0</code> turns it off</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>To see what it found, run <code>sudo ./ops/livekit-guard.sh --status</code>; <code>--dry-run</code> runs a check and says what it would do, without doing it. It records every restart in <code>control/status/livekit-events.log</code> in the data folder, which survives reboots, and writes a line to <code>/var/log/zk-livekit.log</code> whenever something changes.</p>
+      <p><strong>What a restart can't fix,</strong> so the guard doesn't try (<code>doctor.sh</code> says what's wrong): UDP 7882 or TCP 7881 not forwarded or blocked by a firewall; carrier-grade or double NAT; a <code>LIVEKIT_HOST</code> pinned to a LAN address that has since changed; voice keys edited in <code>.env</code> but not applied (<code>docker compose up -d livekit api</code>; a plain restart keeps the old ones); a broken <code>ops/livekit.yaml</code>; a server out of memory or disk.</p>
+      <p>The guard runs from root's schedule: <code>sudo ./scripts/doctor.sh --fix</code> sets it up next to the maintenance agent (the installer offers to run that at the end), and on Unraid it puts both on the flash drive, where a reboot can't remove them (see <a href="#health">Health check</a>). It needs a Linux server: with Docker Desktop or colima the voice server runs inside Docker's own virtual machine, out of its reach. With LiveKit Cloud there's nothing for it to do.</p>
+
       <h3>If calls don't work</h3>
       <ul>
         <li><strong>People can join a voice channel, but nobody outside your network hears or sees anything, and the call keeps reconnecting</strong> (LiveKit reports "negotiation timed out"): UDP 7882 and TCP 7881 aren't reachable. Forward and open them.</li>
-        <li><strong>Calls stopped working for outside people after your public IP changed:</strong> the voice server only looks up its public address when it starts. <code>sudo ./scripts/doctor.sh</code> spots this, and <code>sudo ./scripts/doctor.sh --fix</code> restarts the voice server and installs a watchdog that checks every 5 minutes and restarts it after a change. A restart drops every call in progress, including ones on your home network that were still working.</li>
+        <li><strong>Calls stopped working for outside people after your public IP changed:</strong> the voice server only looks up its public address when it starts. The <a href="#voice-guard">voice guard</a> notices the change at its next check and restarts it; that drops every call in progress for a few seconds, including ones on your home network that were still working. If calls are still broken, check that the guard is running with <code>sudo ./ops/livekit-guard.sh --status</code> (or <code>sudo ./scripts/doctor.sh</code>). <code>sudo ./scripts/doctor.sh --fix</code> schedules it and runs one check straight away.</li>
         <li><strong>The web and desktop apps say "Voice isn't set up on this server yet"</strong> (the iPhone app says "presence only — voice isn't configured on the server", and Android "Voice not available"): the voice keys are missing from <code>.env</code> (for example a hand-written one). Run <code>./install.sh</code> again; it fills in a fresh pair and restarts. Setting only one of <code>LIVEKIT_API_KEY</code> and <code>LIVEKIT_API_SECRET</code> stops the server at its startup checks.</li>
         <li><strong>In a web browser on a home-network (http) server:</strong> browsers only allow the microphone and camera over HTTPS. Use the apps there. The desktop app treats your home-network server as secure, so calls work in it.</li>
       </ul>
@@ -955,16 +989,17 @@ SMTP_SECURE=false</code></pre>
         <pre><code>sudo git config --system --add safe.directory "$(pwd)"</code></pre>
       </div>
       <p>The maintenance agent runs as root from its schedule, and git refuses to work in a folder that belongs to another user, so without this the Admin panel's <strong>Update &amp; restart</strong> fails. <code>sudo ./scripts/doctor.sh --fix</code> can't spot it, because under sudo git still trusts your own folder. The <strong>Check &amp; repair setup</strong> button in Admin → Backup &amp; Maintenance can: the agent runs it as root, and it fixes this too.</p>
-      <p><code>doctor.sh</code> on its own checks Docker Compose and git, free disk space (it flags under 5 GB), the data folders, the scheduled jobs, that the api, db, cache and proxy containers are running and the API answers, that visitor addresses look right behind Cloudflare, whether the voice server advertises your current public IP, and that a recent, readable backup exists. It exits with an error while anything is wrong, so it also works from cron.</p>
+      <p><code>doctor.sh</code> on its own checks Docker Compose and git, free disk space (it flags under 5 GB), the data folders, the scheduled jobs (and, on Unraid, that they're where a reboot can't remove them), that the api, db, cache and proxy containers and the bundled voice server are running and the API answers, that visitor addresses look right behind Cloudflare, what the <a href="#voice-guard">voice guard</a> found at its last check (whether it's still checking, whether the voice server answers and offers your current public IP, how often it was restarted, and when its weekly restart is due), and that a recent, readable backup exists. It exits with an error while anything is wrong, so it also works from cron.</p>
       <div class="callout note" role="note">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/></svg>
-        <p><span class="label">On a brand-new server</span> it reports four problems until you run <code>--fix</code> once: a missing <code>control/status</code> folder in the data folder (the agent makes it on its first run), no maintenance agent, no voice-address watchdog, and no backups.</p>
+        <p><span class="label">On a brand-new server</span> where you said no when the installer offered to run <code>--fix</code>, it reports five problems until you run it once: a missing <code>control/status</code> folder in the data folder (the agent makes it on its first run), no maintenance agent, no voice guard scheduled, a voice guard that has never run, and no backups.</p>
       </div>
-      <p><code>--fix</code> creates missing folders, schedules the maintenance agent (every minute) and the voice-address watchdog (every 5 minutes), restarts the voice server if its public address is out of date, takes a first database backup if there are none, and, when it runs as root without sudo, fixes git's "dubious ownership" refusal. It never rebuilds or restarts the whole stack; that's the update script's job.</p>
+      <p><code>--fix</code> creates missing folders, schedules the maintenance agent (every minute) and the voice guard (every 5 minutes), rewriting an older line and removing a doubled one, runs one check of the voice guard (which restarts the voice server only under the guard's own rules, for example after a public IP change), takes a first database backup if there are none, and, when it runs as root without sudo, fixes git's "dubious ownership" refusal. It never rebuilds or restarts the whole stack; that's the update script's job.</p>
       <p>Run <code>--fix</code> with sudo: the maintenance agent is meant to run from root's schedule, and it writes its logs to <code>/var/log</code>. The agent is what carries out the Admin → Backup &amp; Maintenance buttons. The API only drops a small request naming one of a fixed list of actions, so it never gets control of Docker. The agent needs a Linux host.</p>
       <div class="callout tip" role="note">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z"/></svg>
-        <p><span class="label">On Unraid,</span> a reboot can drop these scheduled jobs. Run <code>./scripts/doctor.sh --fix</code> again after a reboot, then turn <strong>Automatic backups</strong> back on in Admin → Backup &amp; Maintenance (of the scheduled jobs, <code>doctor.sh</code> only puts back the agent and the watchdog).</p>
+        <p><span class="label">On Unraid,</span> root's schedule lives in memory and is emptied at every reboot, which is how the old voice watchdog used to disappear. So there <code>./scripts/doctor.sh --fix</code> writes the agent's, the voice guard's and the backups' lines to <code>/boot/config/plugins/dynamix/zekktris.cron</code> on the flash drive (only when they change) and runs <code>update_cron</code>, which Unraid also runs at every boot. The <strong>Automatic backups</strong> switch in Admin → Backup &amp; Maintenance writes there too. Check with <code>grep zekktris /etc/cron.d/root</code>. After updating from an older version, run <code>./scripts/doctor.sh --fix</code> once: it moves the lines it finds in root's schedule.</p>
+        <p>On an Unraid without <code>/usr/local/sbin/update_cron</code>, save the schedule once with <code>crontab -l &gt; /boot/config/zekktris.crontab</code> and add the line <code>crontab /boot/config/zekktris.crontab</code> to <code>/boot/config/go</code>, which Unraid runs at boot.</p>
       </div>
 
       <h3>Day to day</h3>
@@ -976,6 +1011,7 @@ SMTP_SECURE=false</code></pre>
             <tr><td><code>docker compose logs -f api</code></td><td>The server's log, live (<kbd>Ctrl</kbd>+<kbd>C</kbd> to stop)</td></tr>
             <tr><td><code>docker compose logs proxy</code></td><td>What Caddy reported, including HTTPS certificates</td></tr>
             <tr><td><code>curl -s https://chat.example.com/health</code></td><td>With your own address, it should answer <code>{"status":"ok", …}</code></td></tr>
+            <tr><td><code>sudo ./ops/livekit-guard.sh --status</code></td><td>What the voice guard found at its last check, in words</td></tr>
           </tbody>
         </table>
       </div>
@@ -1097,7 +1133,7 @@ LIVEKIT_HOST=</code></pre>
         <h3>Calls</h3>
         <details class="qa">
           <summary>People join a call, but nobody outside your network hears or sees anything</summary>
-          <div class="qa-body"><p>UDP 7882 and TCP 7881 aren't reachable from outside. Forward and open them. If your public IP changed recently, run <code>sudo ./scripts/doctor.sh --fix</code>.</p></div>
+          <div class="qa-body"><p>UDP 7882 and TCP 7881 aren't reachable from outside. Forward and open them. If your public IP changed recently, the <a href="#voice-guard">voice guard</a> restarts the voice server at its next check; if that didn't happen, see whether it's running with <code>sudo ./ops/livekit-guard.sh --status</code>, and run <code>sudo ./scripts/doctor.sh --fix</code>.</p></div>
         </details>
         <details class="qa">
           <summary>"Voice isn't set up on this server yet", "presence only" or "Voice not available"</summary>
@@ -1141,6 +1177,10 @@ LIVEKIT_HOST=</code></pre>
         <details class="qa">
           <summary>Admin → Backup &amp; Maintenance says "The maintenance agent isn't running"</summary>
           <div class="qa-body"><p>Run <code>sudo ./scripts/doctor.sh --fix</code> on the server. (The cron line the panel shows uses a path from inside the container; <code>doctor.sh</code> installs the right one.)</p></div>
+        </details>
+        <details class="qa">
+          <summary>Admin → Backup &amp; Maintenance says "Guard not running" under Voice server</summary>
+          <div class="qa-body"><p>The voice guard hasn't checked the voice server for over 15 minutes, so nothing would restart it if it hung or your public IP changed. Usually an Unraid reboot emptied root's schedule, where older versions kept the jobs. Run <code>sudo ./scripts/doctor.sh --fix</code> on the server: it schedules the guard again, on Unraid where the next reboot can't remove it. <strong>Check &amp; repair setup</strong> does the same, but only while the maintenance agent runs, and a reboot that removed the guard usually removed the agent too.</p></div>
         </details>
         <details class="qa">
           <summary>After an update or a restore, <code>docker compose up -d</code> stops with "container zekktris-api is unhealthy"</summary>
@@ -1204,7 +1244,7 @@ sudo rm -rf zekktris</code></pre>
       <p>That deletes the zekktris folder, including the default data folder inside it (database, uploads, certificates and backups). <code>sudo</code> is needed because some of those files belong to the containers' users. If you chose another data folder (<code>--data-dir</code>, or <code>/mnt/user/appdata/zekktris</code> on Unraid), delete that too.</p>
       <p>Then tidy up what lives outside the folder:</p>
       <ul>
-        <li><strong>Scheduled jobs,</strong> if you ran <code>doctor.sh --fix</code> or turned on automatic backups: open root's schedule with <code>sudo crontab -e</code> and delete the lines ending in <code># zekktris-agent</code>, <code># zekktris-livekit</code> and <code># zekktris-backup</code>. Their logs are <code>/var/log/zk-agent.log</code>, <code>/var/log/zk-livekit.log</code> and <code>/var/log/zk-backup.log</code>.</li>
+        <li><strong>Scheduled jobs,</strong> if you ran <code>doctor.sh --fix</code> or turned on automatic backups: open root's schedule with <code>sudo crontab -e</code> and delete the lines ending in <code># zekktris-agent</code>, <code># zekktris-livekit</code> and <code># zekktris-backup</code>. On Unraid they're in <code>/boot/config/plugins/dynamix/zekktris.cron</code> instead: delete that file, then run <code>/usr/local/sbin/update_cron</code>. Their logs are <code>/var/log/zk-agent.log</code>, <code>/var/log/zk-livekit.log</code> and <code>/var/log/zk-backup.log</code>.</li>
         <li><strong>Router:</strong> remove the port forwards. The installer's UPnP ones are labelled "Zekktris".</li>
         <li><strong>Firewall:</strong> close the ports the installer opened. For example, with ufw:</li>
       </ul>
