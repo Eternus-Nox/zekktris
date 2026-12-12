@@ -20,7 +20,7 @@
  * Unicode char directly via their OS keyboard.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useAppStateSelector } from '../state/AppState';
 import { Search, X, Smile } from '../lib/icons';
 import type { GuildEmoji } from '@zekktris/client';
@@ -131,9 +131,16 @@ interface PickerProps {
   onClose: () => void;
   /** Optional anchor classes to position the picker (e.g. 'absolute right-0 bottom-full mb-2'). */
   className?: string;
+  /**
+   * The button that toggles this picker. A mousedown on it isn't an outside
+   * click: closing there let the button's own click (a toggle) reopen the
+   * picker straight away, so it could never close it (StickerPicker's
+   * anchorRef, the same fix).
+   */
+  anchorRef?: RefObject<HTMLElement | null>;
 }
 
-export function EmojiPicker({ guildId, onSelect, onClose, className }: PickerProps) {
+export function EmojiPicker({ guildId, onSelect, onClose, className, anchorRef }: PickerProps) {
   // Subscribe ONLY to this guild's emoji slice — not the whole app state, which
   // re-rendered the picker on every unrelated dispatch (typing, presence, …).
   const guildEmojis =
@@ -157,13 +164,14 @@ export function EmojiPicker({ guildId, onSelect, onClose, className }: PickerPro
   // close us — close first, click second).
   useEffect(() => {
     function onDoc(e: MouseEvent) {
+      if (anchorRef?.current?.contains(e.target as Node)) return;
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         onClose();
       }
     }
     document.addEventListener('mousedown', onDoc);
     return () => document.removeEventListener('mousedown', onDoc);
-  }, [onClose]);
+  }, [onClose, anchorRef]);
 
   // Close on Escape — standard popover affordance.
   useEffect(() => {

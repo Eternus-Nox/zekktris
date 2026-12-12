@@ -113,6 +113,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -201,6 +202,43 @@ private const val AVATAR_LANE = 52 // avatar area width so grouped lines align
 // end, yet not so early that landing on a jump target (about 25 rows from its
 // window's end) fetches before the reader has moved.
 private const val NEWER_LOOKAHEAD_ROWS = 10
+
+/**
+ * How much lower our own newest message sits when it ends the list (see
+ * MessageList's receiptEndsList): the list's 10dp bottom padding shrinks by
+ * this under it, so its "Sent" / "Delivered" / "Read …" line sits 5dp above
+ * the list's bottom edge (the row's 1dp + the 4dp left) instead of 11dp —
+ * its lettering about where iOS puts it (receiptDrop: 8pt above the
+ * composer's hairline). The jump button needs no gate for it: it shows only
+ * once the newest two rows are off screen.
+ */
+private val RECEIPT_DROP = 6.dp
+
+/**
+ * How close to the end of the list counts as "at the end" for MessageList's
+ * end-follow: a reader within this of it when something below moves the end
+ * away (the typing line, the keyboard, the newest row growing) is carried
+ * back down to it. Small, like iOS nearBottomSlop (18pt): a reader who has
+ * scrolled up to read is left where they are.
+ */
+private val END_SLOP = 24.dp
+
+/**
+ * One reading of where the end of MessageList's content sits (see its
+ * end-follow): `gap` is how far the content's end, bottom padding included,
+ * lies below the viewport's end (0 at the end, negative while everything
+ * fits, Int.MAX_VALUE with the last row off screen); the last row's key and
+ * the item count tell a new row from a row that changed; the first visible
+ * row's index and offset tell a scroll from a change in room or in the rows
+ * below, which leaves that row where it was.
+ */
+private data class EndReading(
+    val gap: Int,
+    val lastKey: Any?,
+    val count: Int,
+    val anchorIndex: Int,
+    val anchorOffset: Int,
+)
 private val QUICK_REACTIONS = listOf("👍", "❤️", "😂", "🎉", "😮", "😢", "🙏", "🔥")
 
 private fun isRecent(createdAt: String, seconds: Long): Boolean =
@@ -1450,6 +1488,10 @@ private fun MessageList(
     // a window swap that happens to grow the list would race the jump's own
     // scroll and pull the reader to the window's end.
     var landingJump by remember(channelId) { mutableStateOf(false) }
+    // Our own send's follow is on its way (the animateScrollToItem below): a
+    // send that fails at once fails during it, and the failure scroll further
+    // down waits for this, and only this, to finish.
+    var followingOwnSend by remember(channelId) { mutableStateOf(false) }
     // The rows are a window around an older message that stops short of the
     // newest (AppState.gappedWindows): its bottom isn't the conversation's.
     // The follow below stands aside for all but our own send — a newer page
@@ -1516,7 +1558,12 @@ private fun MessageList(
         // them down into the next page, and the next.
         val follow = if (gapped) mine && tail?.id?.startsWith("pending-") == true else mine || atBottom
         if (appended && follow && !landingJump) {
-            listState.animateScrollToItem(messages.lastIndex)
+            if (mine) followingOwnSend = true
+            try {
+                listState.animateScrollToItem(messages.lastIndex)
+            } finally {
+                if (mine) followingOwnSend = false
+            }
         }
         // Every run moves the baseline, a shrink too: left at the larger count
         // after a row expired from the top, the next arrival didn't count as
@@ -1530,6 +1577,64 @@ private fun MessageList(
     // page) took it for a new tail and, ours, pulled a reader in history to
     // the bottom. A change in size is the follow's to decide.
     SideEffect { if (positionedFor == channelId && messages.size == lastSeenCount) markSeen(messages) }
+    // Compose keeps a LazyColumn's TOP where it was when its room or its
+    // last row changes, so whatever moved the end of the list away from the
+    // bottom edge without the reader scrolling slid the newest row and its
+    // receipt under the composer: "X is typing…" (TypingLine sits between
+    // this list and the composer), the keyboard, the reply bar, a growing
+    // composer, or the newest row itself growing in place (a reaction, an
+    // embed, an edit, a send that failed and gained its Retry line). With the
+    // receipt lowered (RECEIPT_DROP), the typing line alone hid it. A reader
+    // who was at the end (within END_SLOP) just before is carried back down
+    // to it (iOS visibleAreaShrank / contentHeightChanged); one up in history
+    // is left where they are. New rows are the follow's above: a change of
+    // last row or of count is skipped here, and so is everything until this
+    // channel has been positioned, and a landing jump. Per channel: the list
+    // state is shared across switches, and the last channel's "at the end"
+    // pushed the next one's unread landing down.
+    // Only while the first visible row is where it was at the last reading
+    // (index and offset): a change in room or in the rows below leaves it in
+    // place, any scroll moves it. So the follow never undoes a scroll — not
+    // a small fling up from the end, nor a quote's short centring, whose last
+    // frame is judged here only after isScrollInProgress has gone false.
+    // dispatchRawDelta, not scrollBy: it applies at once and can't lose a race
+    // with a finger landing this instant (scrollBy would throw
+    // CancellationException out of this collector and end it for good). One
+    // frame behind: the change is measured and drawn before this runs, so
+    // each keyboard frame still shows the end clipped by that frame's step.
+    val endSlopPx = with(LocalDensity.current) { END_SLOP.roundToPx() }
+    LaunchedEffect(listState, channelId) {
+        var prev: EndReading? = null
+        androidx.compose.runtime.snapshotFlow {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            EndReading(
+                gap = if (last == null || last.index != info.totalItemsCount - 1) Int.MAX_VALUE
+                else last.offset + last.size + info.afterContentPadding - info.viewportEndOffset,
+                lastKey = last?.key,
+                count = info.totalItemsCount,
+                anchorIndex = listState.firstVisibleItemIndex,
+                anchorOffset = listState.firstVisibleItemScrollOffset,
+            )
+        }.collect { now ->
+            val was = prev
+            val follow = was != null && was.gap <= endSlopPx &&
+                now.gap > 0 && now.gap > was.gap && now.gap != Int.MAX_VALUE &&
+                now.lastKey == was.lastKey && now.count == was.count &&
+                now.anchorIndex == was.anchorIndex && now.anchorOffset == was.anchorOffset &&
+                positionedFor == channelId && !landingJump && !listState.isScrollInProgress
+            if (follow) listState.dispatchRawDelta(now.gap.toFloat())
+            // After a follow we ARE at the end, whatever this reading said, and
+            // the first row has moved by it (dispatchRawDelta lays out at once):
+            // the keyboard's next frame can move the end again before we'd see
+            // this one.
+            prev = if (!follow) now else now.copy(
+                gap = 0,
+                anchorIndex = listState.firstVisibleItemIndex,
+                anchorOffset = listState.firstVisibleItemScrollOffset,
+            )
+        }
+    }
     // Older-history pagination: prefetch the next older page while the reader
     // is still a good way from the top of the loaded window — 30 rows, a few
     // screens on a phone — so a fast flick finds the page already there
@@ -1687,12 +1792,81 @@ private fun MessageList(
     // recomposing every visible row while scrolling.
     val mentionResolve = com.zekktris.ui.components.rememberMentionResolver(state)
     val emojiUrl = com.zekktris.ui.components.rememberEmojiResolver(state)
+    // Anchor the Sent/Delivered/Read receipt on our newest confirmed message,
+    // in 1:1 DMs only (iOS dmReceiptAnchors, web isDM1to1) — notice rows
+    // (poke / streak_warning / system_*) never anchor it. None in a gapped
+    // window: the newest own message it holds isn't the conversation's (the
+    // anchor lies past the gap), and its "Jump to present" stays on screen at
+    // the window's bottom, in the receipt's column.
+    val isDm1to1 = state.currentChannel?.type == "dm"
+    val me = state.me?.id
+    val receiptAnchorId = if (isDm1to1 && !gapped) {
+        messages.lastOrNull {
+            it.authorId == me && !it.id.startsWith("pending-") &&
+                it.metadata?.kind == null && it.type == "default"
+        }?.id
+    } else null
+    // Our own message ENDS the list — sent, so it carries the receipt, or
+    // still sending ("Sending…", then the receipt): the list's bottom padding
+    // shrinks by RECEIPT_DROP under it, so the receipt sits closer to the
+    // composer (iOS receiptDrop). Dropping while it sends too keeps the
+    // message from hopping further down as it confirms; the typing line here
+    // is in the layout, not over the list, so it can't cover "Sending…" (iOS
+    // keeps an upload's band for that reason). Not under a failed send, whose
+    // Retry/Delete line needs the room.
+    val newest = messages.lastOrNull()
+    val receiptEndsList = newest != null && (
+        newest.id == receiptAnchorId ||
+            (isDm1to1 && !gapped && newest.authorId == me && newest.id.startsWith("pending-") &&
+                !state.failedSendIds.contains(newest.id) &&
+                newest.metadata?.kind == null && newest.type == "default")
+        )
+    // Our newest send has just failed with that row on screen: its
+    // "Failed to send · Retry · Delete" line must be in view. The end-follow
+    // above brings it up for a reader at the end; this also does from a tall
+    // row's top (where the own-send follow lands), by the distance to the end
+    // — not by lining the row's top up with the list's, which for a row
+    // taller than the list scrolled UP and hid the line. After a frame, so
+    // the failed footer has been laid out, and after the own-send follow if
+    // it is still on its way there (followingOwnSend): a send can fail at
+    // once (offline, or refused as too long), and giving up while that
+    // scroll ran left the line hidden. Anything else moving the list — a
+    // finger, a fling, a jump landing or just landed (its wash still on) —
+    // means the reader is somewhere on purpose: left there. A channel that
+    // opens on a failed send gets it in view too, unless the open lands
+    // elsewhere on purpose: on its "New messages" divider (a guild channel
+    // with unread) or on a notification's or mention's message. `landed` is
+    // read as the composition that saw the failure ran, so it tells a
+    // failure seen on opening from one that happened with the channel open.
+    val newestFailed = newest != null && state.failedSendIds.contains(newest.id)
+    val landed = positionedFor == channelId
+    val opensElsewhere = (!isDmChannel && unreadIdx >= 0) || state.pendingJumpMessageId != null
+    LaunchedEffect(newest?.id, newestFailed) {
+        if (!newestFailed || (!landed && opensElsewhere)) return@LaunchedEffect
+        withFrameNanos { }
+        if (followingOwnSend) {
+            val done = kotlinx.coroutines.withTimeoutOrNull(2_000) {
+                androidx.compose.runtime.snapshotFlow { followingOwnSend }.first { !it }
+                true
+            } ?: false
+            if (!done) return@LaunchedEffect
+        }
+        if (!atBottom || landingJump || highlightedId != null || listState.isScrollInProgress) return@LaunchedEffect
+        val info = listState.layoutInfo
+        val last = info.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
+        if (last.index != info.totalItemsCount - 1) return@LaunchedEffect
+        val gap = last.offset + last.size + info.afterContentPadding - info.viewportEndOffset
+        if (gap > 0) listState.animateScrollBy(gap.toFloat())
+    }
     // The list plus a floating "jump to newest" affordance, stacked.
     Box(modifier.background(p.bg1)) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(vertical = 10.dp),
+            contentPadding = PaddingValues(
+                top = 10.dp,
+                bottom = if (receiptEndsList) 10.dp - RECEIPT_DROP else 10.dp,
+            ),
         ) {
             // Top spinner row while an older page is loading.
             if (channelId != null && state.loadingOlderChannelIds.contains(channelId)) {
@@ -1704,22 +1878,12 @@ private fun MessageList(
                     }
                 }
             }
-            // Anchor the Sent/Delivered/Read receipt on our newest confirmed
-            // message (DMs only), mirroring iOS — notice rows (poke /
-            // streak_warning / system_*) never anchor it.
-            val isDm = state.currentChannel?.isDM == true
             // The other person, for the Zekk Pet notices' names.
             val petPeer = state.currentChannel?.let { c -> c.recipients?.firstOrNull { it.id != state.me?.id } ?: c.recipients?.firstOrNull() }
             val petPeerName = petPeerNameFor(store, state, state.currentChannel)
             // A supervised child's "Blur swear words" reaches the pet's name
             // (either person picks it) as it reaches message bodies.
             val maskPetNames = petNamesMasked(state)
-            val receiptAnchorId = if (isDm) {
-                messages.lastOrNull {
-                    it.authorId == state.me?.id && !it.id.startsWith("pending-") &&
-                        it.metadata?.kind == null && it.type == "default"
-                }?.id
-            } else null
             itemsIndexed(messages, key = { _, m -> m.id }) { i, m ->
                 val prev = messages.getOrNull(i - 1)
                 val newDay = prev == null || !com.zekktris.ui.components.sameLocalDay(prev.createdAt, m.createdAt)
@@ -1835,32 +1999,20 @@ private fun MessageList(
                 )
             }
         }
-        // How far the jump controls below sit above the list's bottom edge
-        // (the composer's top): clear of the newest message's receipt ("Sent"
-        // / "Delivered" / "Read …"), so they can't hide it. At the bottom of
-        // the list that line starts 11dp up (the list's 10dp content padding
-        // + the row's 1dp) and is a 10sp line — 12.8sp tall with the leading
-        // trimmed (Type.kt) — with 2dp of padding above it: ~26dp at the
-        // default font size, more at a larger one, hence the sp term. 15dp +
-        // 13sp leaves ~2dp of air above it at any font size. Scrolling up only
-        // carries the receipt DOWN, away from the controls, so clearing it
-        // here clears it at every scroll position. (It was 2dp, which put the
-        // disc over the receipt.) iOS jumpButtonLift (30pt); web mb-[3.1rem].
-        val jumpLift = 15.dp + with(LocalDensity.current) { 13.sp.toDp() }
         // Jump to present: in a gapped window (AppState.gappedWindows) the
         // button stays, even at the window's bottom — that bottom isn't the
         // conversation's — as a capsule that brings the latest page in
         // (AppStore.loadLatestWindow; its arrival lands the list at the bottom
         // through presentWindowToken). It counts the live messages held back
         // past the gap, in the pill the DM rows count mentions with. Same
-        // trailing inset, lift, fill, border and shadow as the disc below,
+        // trailing inset, 2dp gap, fill, border and shadow as the disc below,
         // whose right edge it shares; its 44dp-tall tap target grows UP and
         // LEFT from there (iOS jumpToLatestButton's gapped capsule).
         val gappedId = channelId?.takeIf { gapped }
         if (gappedId != null) {
             val presentLoading = gappedId in state.loadingLatestChannelIds
             val held = state.heldBelowGap[gappedId] ?: 0
-            Box(Modifier.align(Alignment.BottomEnd).padding(end = 15.dp, bottom = jumpLift)) {
+            Box(Modifier.align(Alignment.BottomEnd).padding(end = 15.dp, bottom = 2.dp)) {
                 Box(
                     Modifier
                         .heightIn(min = 44.dp)
@@ -1922,9 +2074,9 @@ private fun MessageList(
                 Modifier
                     .align(Alignment.BottomEnd)
                     // Padding OUTSIDE .size(), so the 44dp tap target itself
-                    // stops jumpLift short of the list's bottom edge — which
-                    // is the composer's top edge — and the ripple cannot reach
-                    // the newest message's receipt or the composer.
+                    // stops 2dp short of the list's bottom edge — which is the
+                    // composer's top edge. That 2dp is the gap; the ripple
+                    // cannot reach the composer either.
                     //
                     // The disc is bottom-end aligned inside the 44dp target, so
                     // the target grows UP and LEFT and the DISC is what sits on
@@ -1934,7 +2086,7 @@ private fun MessageList(
                     // padding) + 46/2 = 33dp in from the screen edge, and the
                     // disc's centre is 15 + 36/2 = 33dp. Both numbers move if
                     // the disc size changes — recompute, don't nudge.
-                    .padding(end = 15.dp, bottom = jumpLift)
+                    .padding(end = 15.dp, bottom = 2.dp)
                     .size(44.dp)
                     .clip(CircleShape)
                     .clickable { jumpScope.launch { listState.animateScrollToItem(messages.lastIndex) } },

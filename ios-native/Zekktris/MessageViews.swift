@@ -199,10 +199,23 @@ struct MessageListView: View {
     /// While it is open, incoming messages may pull the list down; once the
     /// user scrolls up into history it closes, so an incoming message can't
     /// yank them (the unread divider already handles catch-up). The user's OWN
-    /// sends always scroll. Written only from measured geometry, through
-    /// `setNearBottom`: NearBottomGeometry on iOS 18+, the content-container
-    /// reading (`nearBottomFallback`) on iOS 17.
+    /// sends always scroll. Written from measured geometry, through
+    /// `setNearBottom`: NearBottomGeometry on iOS 18+ (opens and closes it),
+    /// the content-container reading (`nearBottomFallback`) on iOS 17. A jump
+    /// closes it by hand (restoreAnchor, landInitial's divider landing); on
+    /// iOS 18+ the content reading may only REOPEN it, and only when the
+    /// UIScrollView's own distance agrees (reopenGateIfAtBottom).
     @State private var isNearBottom = true
+    /// A jump has just closed the gate by hand (restoreAnchor, the divider
+    /// landing) and hasn't settled: its scroll is applied over the next turn
+    /// or two, then reopenGateIfAtBottom looks. The jump button stays out of
+    /// the hierarchy meanwhile, so a jump that ends at the bottom — a quote
+    /// tapped while its reply is the newest message — never puts it, even for
+    /// a frame, over the newest message's receipt. One that lands up in
+    /// history shows it as soon as that check has run. Set only when the
+    /// button was hidden as the jump began: one already showing (the reader
+    /// was up in history) stays on screen rather than blinking off and on.
+    @State private var jumpSettling = false
     /// True while the top of the loaded history is within the older-page
     /// lookahead (`olderLookaheadMin` / `olderLookaheadScreens`) of the top of
     /// the viewport. `maybeLoadOlder()` reads it, and is the only thing that
@@ -296,34 +309,73 @@ struct MessageListView: View {
     /// stop calling it "at the bottom".
     ///
     /// Deliberately small: the button should appear as soon as you start
-    /// scrolling up, not after a screenful. It is not zero only so that a
-    /// sub-pixel overhang can't flicker the button on and off while the list
-    /// is stationary. (A programmatic scroll to the bottom now measures 0pt —
-    /// see bottomSentinelHeight — where it used to leave the content's 8pt
-    /// bottom padding below the screen: exactly the slop, so on a 3x screen a
-    /// third of a point of rounding read as "not at the bottom".)
-    private static let nearBottomSlop: CGFloat = 8
+    /// scrolling up, not after a screenful. Not zero, so that a sub-pixel
+    /// overhang can't flicker the button on and off while the list is
+    /// stationary (a programmatic scroll to the bottom measures 0pt — see
+    /// bottomSentinelHeight).
+    ///
+    /// 18, not smaller, because of the newest message's "Sent" / "Delivered"
+    /// / "Read …" line. It sits in the jump button's column, lowered toward
+    /// the composer (receiptDrop): its lettering reaches 15.7pt above the
+    /// composer's top hairline, and the button's disc starts 2pt above it.
+    /// Scrolling up carries the line DOWN, under the composer, so by the time
+    /// the reader is 18pt up — the button's cue to appear — the line has gone
+    /// under it entirely: the two are never on screen together. At 8, the
+    /// disc appeared over the line's top half.
+    ///
+    /// That cue is exact where the content container's reading drives the
+    /// gate (iOS 17) or reopens it (reopenGateIfAtBottom). On iOS 18+ the
+    /// scroll geometry closes it, and on iOS 26.5 that reading runs ~92pt
+    /// short (see NearBottomGeometry): there the button appears ~110pt up —
+    /// late, but never over the line.
+    private static let nearBottomSlop: CGFloat = 18
+
+    /// How far from the bottom the shrink re-pin's check (visibleAreaShrank)
+    /// must find the reader to take the re-pin as dropped and close the gate.
+    /// 24pt was 3 × the old 8pt slop; it is its own number since the slop
+    /// went to 18 for the receipt, which would have widened the check to
+    /// 54pt — a dropped re-pin of a reply bar's size left the gate open.
+    private static let shrinkCheckTolerance: CGFloat = 24
 
     /// The bottom sentinel's height: the 1pt scroll target plus the 8pt the
     /// content's bottom padding used to add, plus 4pt of room for the typing
     /// pill (see typingPill), which rises 12–13pt above the composer: with
     /// the row spacing above it, the newest row ends 15pt above the composer,
     /// so the pill clears it by 2–3pt. Inside the sentinel, a scroll to it
-    /// reaches the TRUE end of the content (see nearBottomSlop).
+    /// reaches the TRUE end of the content (see nearBottomSlop). Under our own
+    /// newest message it is `receiptDrop` shorter: that row's last line is
+    /// then its receipt, at the trailing edge, which the pill stops short of
+    /// (typingPillTrailingRoom) — or, while a text send is in flight, its
+    /// "Sending…" (see receiptDrop).
     private static let bottomSentinelHeight: CGFloat = 13
 
-    /// How far the jump control's disc (jumpToLatestButton) sits above the
-    /// composer's top hairline: just clear of the newest message's receipt
-    /// ("Sent" / "Delivered" / "Read …"), so the button can't hide it. At
-    /// the bottom of a conversation the newest row ends 15pt above the
-    /// hairline (bottomSentinelHeight + the list's 2pt row spacing). The
-    /// receipt's lettering measured 17–24.7pt up in the simulator, and its
-    /// line, with the 1pt of padding above it, ends ~29pt up. Scrolling up
-    /// only carries the receipt DOWN, away from the disc, so clearing it at
-    /// the bottom clears it at every scroll position. (It was 2, which put
-    /// the disc over the receipt whenever both were on screen.) Web and
-    /// Android mirror this.
-    private static let jumpButtonLift: CGFloat = 30
+    /// How much lower our own newest message sits when it ENDS the list
+    /// (ownMessageEndsList), so its "Sent" / "Delivered" / "Read …" line sits
+    /// close to the composer: the sentinel under it is this much shorter, the
+    /// row ends 6pt above the composer's top hairline instead of 15, and the
+    /// line's lettering sits 8–15.7pt up instead of the 17–24.7 measured in
+    /// the simulator. 8pt of air under it is what the composer leaves between
+    /// the hairline and its text box (its 8pt top padding), so the line reads
+    /// as the message's last line, not as part of the composer.
+    ///
+    /// The whole row moves, so the line stays under its message, and the
+    /// sentinel carries the change, so no row's Equatable data changes. The
+    /// drop also applies while a TEXT send is in flight: "Sending…" turns
+    /// into "Sent" with no more movement than before (that line is ~8pt
+    /// taller than the receipt), where dropping only once it is sent would
+    /// make the message hop ~17pt down as it confirms. The price: "Sending…"
+    /// sits at the LEADING edge, where the typing pill rises, so if they are
+    /// typing just then the pill covers its bottom ~3pt (the spinner's foot,
+    /// the "g") until the send lands, usually a moment. Not under an upload:
+    /// its status line ("Uploading 42% · …") can stay for minutes, so it
+    /// keeps the full band, clear of the pill, and drops once the message is
+    /// sent. Any other newest row (theirs, a notice, a failed send) keeps the
+    /// full band.
+    ///
+    /// The line shares the jump button's column: nearBottomSlop keeps the two
+    /// apart, and the typing pill stops short of it (typingPillTrailingRoom).
+    /// At most 12, which leaves the sentinel its 1pt scroll target.
+    private static let receiptDrop: CGFloat = 9
 
     /// How long a jump-button tap holds the list to the bottom (re-issued
     /// scrolls, the content-resize hold, older pages that land meanwhile
@@ -403,7 +455,9 @@ struct MessageListView: View {
                                         lastId: rows.last?.id,
                                         unreadBoundary: store.unreadBoundaryId,
                                         selfId: store.currentUserId,
-                                        receipts: ch.type == "dm",
+                                        // No receipt in a gapped window
+                                        // (dmReceiptAnchors).
+                                        receipts: ch.type == "dm" && !store.openWindowIsGapped,
                                         minute: Int(Date().timeIntervalSince1970 / 60)),
                             rows: rows,
                             flags: { rowFlags(for: rows) },
@@ -418,6 +472,9 @@ struct MessageListView: View {
                         let lookaheadScreens = Self.olderLookaheadScreens
                         let slop = Self.nearBottomSlop
                         let rowCount = rows.count
+                        // Our own message ends the list: the bottom band
+                        // shrinks under it (receiptDrop).
+                        let ownMessageLast = ownMessageEndsList(rows, channel: ch)
                         VStack(alignment: .leading, spacing: 2) {
                             if store.loadingMessages && rows.isEmpty {
                                 ProgressView().tint(Theme.accent)
@@ -462,8 +519,10 @@ struct MessageListView: View {
                             // off this view appearing. It ENDS the content (the
                             // container has no bottom padding — see
                             // bottomSentinelHeight), so a scroll to it is a scroll
-                            // to the true bottom.
-                            Color.clear.frame(height: Self.bottomSentinelHeight)
+                            // to the true bottom, at either height (receiptDrop).
+                            Color.clear
+                                .frame(height: Self.bottomSentinelHeight
+                                       - (ownMessageLast ? Self.receiptDrop : 0))
                                 .id(bottomAnchor)
                         }
                         .padding(.horizontal, 16)
@@ -509,7 +568,7 @@ struct MessageListView: View {
                         // 3. The content's bottom edge sits at (or within the slop
                         //    of) the viewport's → "at the bottom". The near-bottom
                         //    gate on iOS 17; on iOS 18+ NearBottomGeometry owns it
-                        //    and this is only recorded for the diagnostics overlay.
+                        //    and this may only reopen it (nearBottomFallback).
                         .onGeometryChange(for: Bool.self) { @Sendable geo in
                             let viewport = geo.bounds(of: .named(space))?.height ?? 0
                             guard viewport > 0 else { return true }
@@ -765,6 +824,10 @@ struct MessageListView: View {
                         // enough not to fight deliberate scrolling.
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                             stickToBottomOnGrow = false
+                            // A divider landing that turned out to be at the
+                            // bottom — on the last screen, so the list never
+                            // moved — closed the gate for nothing (landInitial).
+                            reopenGateIfAtBottom("open settled")
                         }
                     }
                     // (The keyboard re-pin that used to live here, on
@@ -794,13 +857,15 @@ struct MessageListView: View {
                         // the bottom the button must be ABSENT from the
                         // hierarchy, not invisible: a faded-out/transitioning
                         // view can linger as a hit-test region, and this one
-                        // hovers over the newest messages, in the send
-                        // button's column.
+                        // hovers 2pt above the send button.
                         //
                         // A gapped window (one around an older message) keeps
                         // it even at its bottom, as "Jump to present": that
                         // bottom isn't the conversation's.
-                        if !isNearBottom || store.openWindowIsGapped {
+                        //
+                        // Not while a jump settles (jumpSettling): the gate is
+                        // shut by hand then, wherever the jump ends.
+                        if (!isNearBottom && !jumpSettling) || store.openWindowIsGapped {
                             jumpToLatestButton(proxy)
                         }
                     }
@@ -868,9 +933,8 @@ struct MessageListView: View {
         // `spacing: 0` is load-bearing, not tidying. Without it SwiftUI
         // inserts its DEFAULT 8pt between the ScrollView and the inset, so
         // the list's bottom edge stops 8pt short of the composer's top
-        // hairline — dead band nobody drew, and it silently put the
-        // jump-to-newest button 8pt higher than its lift says (once, a
-        // measured 10pt where the code read 2).
+        // hairline — dead band nobody drew, and it silently turned the
+        // jump-to-newest button's 2pt gap into a measured 10pt.
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !isLocked { composer }
         }
@@ -929,9 +993,19 @@ struct MessageListView: View {
             // want to see on open).
             //
             // Landing mid-history: close the near-bottom gate — if the divider is
-            // in fact close to the bottom, the geometry pass reopens it.
+            // in fact close to the bottom, the geometry pass reopens it (or, if
+            // the list never moved, the check once the landing has been
+            // applied, and again as the open settles — reopenGateIfAtBottom).
+            if isNearBottom { jumpSettling = true }
             isNearBottom = false
             landing = .unread(boundary)
+            // After applyLanding's second pass (next turn) has been applied.
+            DispatchQueue.main.async {
+                DispatchQueue.main.async {
+                    reopenGateIfAtBottom("divider landing")
+                    jumpSettling = false
+                }
+            }
         } else {
             landing = .bottom
         }
@@ -952,7 +1026,12 @@ struct MessageListView: View {
         // Anchored jumps (deep links, reply quotes) land mid-history — close
         // the near-bottom gate so an incoming message can't yank the user off
         // the anchor. If the anchor is in fact near the bottom, the geometry
-        // pass reopens the gate on the next frame.
+        // pass reopens the gate on the next frame — and when the jump doesn't
+        // move the list at all, which that pass can't see, the check once it
+        // has settled does (reopenGateIfAtBottom). The jump button, if hidden
+        // as the jump begins, waits for that check (jumpSettling); one already
+        // showing stays.
+        if isNearBottom { jumpSettling = true }
         isNearBottom = false
         // The anchor now owns the position: retire this open's
         // landing so the settle window can't drag the user back
@@ -988,6 +1067,14 @@ struct MessageListView: View {
         let consume = {
             store.pendingScrollAnchorCentered = false
             store.pendingScrollAnchorId = nil
+            // Once the last restore has been applied (the next turn): a jump
+            // that ended at the bottom — often one that didn't move the list —
+            // reopens the gate, and the button, held back until now, stays
+            // away; one that ended up in history shows it from here on.
+            DispatchQueue.main.async {
+                reopenGateIfAtBottom("jump settled")
+                jumpSettling = false
+            }
         }
         // Two-phase restore: once synchronously (limits the
         // visible flash), then again on the next runloop turn
@@ -1224,7 +1311,7 @@ struct MessageListView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             guard isNearBottom, !scrollClock.isAnimatingScroll,
                   let distance = scrollClock.distanceFromBottom(),
-                  distance > 3 * Self.nearBottomSlop else { return }
+                  distance > Self.shrinkCheckTolerance else { return }
             setNearBottom(false, source: "shrink check")
         }
         return true
@@ -1284,6 +1371,11 @@ struct MessageListView: View {
         scrollClock.pin(for: Self.jumpPinDuration)
         for delay in [0.3, 0.7] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                // Arrived — or was there all along, with the gate shut by
+                // hand (see reopenGateIfAtBottom): a scroll to where the list
+                // already is changes no reading, so nothing else would hide
+                // the button.
+                reopenGateIfAtBottom("jump button")
                 guard landing == .bottom, scrollClock.pinActive(), !isNearBottom,
                       store.pendingScrollAnchorId == nil else { return }
                 renderProbe.log("scrollTo bottom (pin re-issue +\(delay)s)")
@@ -1291,6 +1383,7 @@ struct MessageListView: View {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.jumpPinDuration + 0.05) {
+            reopenGateIfAtBottom("jump button")
             maybeLoadOlder()
         }
     }
@@ -1428,6 +1521,33 @@ struct MessageListView: View {
         }
     }
 
+    /// Re-open the near-bottom gate if the list is in fact at the bottom.
+    ///
+    /// A jump closes the gate by hand as it scrolls — a reply quote, a
+    /// mention, a notification (restoreAnchor) or a guild channel's "New
+    /// messages" divider (landInitial) — so an incoming message can't pull
+    /// the reader off the message they jumped to. Each counted on the
+    /// geometry pass to reopen it should the jump end at the bottom after
+    /// all. But that pass acts only on a CHANGE of its reading, and a jump
+    /// that ends where the list already was — tapping the quote in a reply
+    /// whose original is on screen just above it — changes nothing. The gate
+    /// stayed shut at the bottom: the jump button on screen over the newest
+    /// message's receipt, and tapping it, one more scroll to where the list
+    /// already was, changed nothing either. So each of those asks again here
+    /// once it has settled, and the content container's reading can reopen
+    /// the gate whenever it sees the reader reach the bottom (see
+    /// nearBottomFallback).
+    ///
+    /// Open-only: closing stays with the geometry pass. Both readings that
+    /// are to hand must agree — the content container's and the backing
+    /// UIScrollView's own — so a reading taken before a jump's scroll had
+    /// landed can't reopen the gate under a reader it just carried up.
+    private func reopenGateIfAtBottom(_ source: String) {
+        guard !isNearBottom, scrollClock.contentAtBottom == true,
+              (scrollClock.distanceFromBottom() ?? 0) <= Self.nearBottomSlop else { return }
+        setNearBottom(true, source: source)
+    }
+
     /// Keep the eager part bounded. Live appends over a long session, or a
     /// jump that made everything from an old message down eager, can leave
     /// hundreds of rows built and measured on every render and scroll frame.
@@ -1449,10 +1569,21 @@ struct MessageListView: View {
     /// on iOS 17, where onScrollGeometryChange does not exist. On iOS 18+
     /// NearBottomGeometry owns the gate — two writers measuring differently is
     /// how the gate and the jump button drifted apart before — so there this
-    /// is only recorded for the diagnostics overlay.
+    /// only records itself (scrollClock.contentAtBottom, the diagnostics
+    /// overlay) and may REOPEN a gate a jump shut, never close it
+    /// (reopenGateIfAtBottom).
     private func nearBottomFallback(_ near: Bool) {
         renderProbe.nearBottomMeasured = near
-        if #available(iOS 18.0, *) { return }
+        scrollClock.contentAtBottom = near
+        if #available(iOS 18.0, *) {
+            // The scroll geometry drives the gate (NearBottomGeometry). This
+            // reading may still OPEN it, once a jump has closed it by hand:
+            // the scroll geometry can read "at the bottom" all through such a
+            // jump and the reader's way back down — nothing for it to act on —
+            // where this one sees them arrive. See reopenGateIfAtBottom.
+            if near { reopenGateIfAtBottom("content") }
+            return
+        }
         setNearBottom(near, source: "content")
     }
 
@@ -1491,6 +1622,11 @@ struct MessageListView: View {
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         let stackMode = forceLazyList ? "lazy-only" : "eager \(Self.eagerRowCount)"
         let events = fullLog ? p.events : Array(p.events.suffix(8))
+        // The near-bottom gate's two scroll-geometry measures (NearBottomGeometry
+        // takes the smaller), the backing UIScrollView's own, and the content
+        // container's reading (reopenGateIfAtBottom).
+        let uikitDistance = scrollClock.distanceFromBottom().map { String(Int($0.rounded())) } ?? "–"
+        let contentAtBottom = scrollClock.contentAtBottom.map { $0 ? "true" : "false" } ?? "–"
         return """
         iOS \(UIDevice.current.systemVersion) · \(Self.deviceModel) · build \(build) · \(stackMode)
         ch …\(channel.id.suffix(4)) \(channel.isDM ? "dm" : "guild") e2ee:\(channel.isE2EE) locked:\(isLocked)
@@ -1501,6 +1637,7 @@ struct MessageListView: View {
         rows live:\(p.liveRows) appeared:\(p.appearedRows) visible:\(visible.count) [\(visibleRange)]
         content:\(Int(p.contentHeight)) vp:\(Int(p.viewportHeight))
         geo off:\(Int(p.geoOffset)) content:\(Int(p.geoContent)) h:\(Int(p.geoContainer)) inset:\(Int(p.geoInsetTop))/\(Int(p.geoInsetBottom))
+        to bottom: byInsets:\(Int(p.geoContent + p.geoInsetBottom - p.geoOffset - p.geoContainer)) byVisible:\(Int(p.geoContent - p.geoVisibleMaxY)) uikit:\(uikitDistance) content:\(contentAtBottom)
         t+\(String(format: "%.1f", Date().timeIntervalSince(p.openedAt)))s nonce:\(listNonce) probe:\(p.lastProbe)
         \(events.joined(separator: "\n"))
         """
@@ -1567,9 +1704,12 @@ struct MessageListView: View {
     /// `Theme.line` border the composer box uses, inside a 44pt tap target.
     /// The target grows UP and LEFT only (`alignment: .bottomTrailing`), so
     /// the disc — not the padding — is what sits on the trailing inset and
-    /// `jumpButtonLift` (30pt) above the composer's top hairline: clear of
-    /// the newest message's "Sent" / "Delivered" / "Read" line, and well
-    /// clear of the send button, which the disc is centred over.
+    /// 2pt above the composer's top hairline. That is what keeps the
+    /// touchable area off the send button, which the disc is centred over.
+    /// The newest message's "Sent" / "Delivered" / "Read …" line sits in the
+    /// same column at the bottom of a conversation, where the button never
+    /// shows: it appears only once that line has scrolled under the composer
+    /// (nearBottomSlop, receiptDrop).
     /// In a gapped window the disc widens into a "Jump to present" capsule
     /// with the same height, fill, border, shadow and trailing edge.
     private func jumpToLatestButton(_ proxy: ScrollViewProxy) -> some View {
@@ -1658,12 +1798,12 @@ struct MessageListView: View {
         // which lands the disc 5.5pt right of the send button and reads as a
         // misalignment rather than a decision.
         .padding(.trailing, 21.5)
-        // The lift (see jumpButtonLift). Measured from the ScrollView's bottom
-        // edge, which IS the composer's top hairline — the composer is a
-        // bottom safeAreaInset on the page, so it shortens the list rather
-        // than covering it. True only because that inset is declared
-        // `spacing: 0`; with SwiftUI's default spacing it sits 8pt higher.
-        .padding(.bottom, Self.jumpButtonLift)
+        // The 2pt gap. Measured from the ScrollView's bottom edge, which IS
+        // the composer's top hairline — the composer is a bottom safeAreaInset
+        // on the page, so it shortens the list rather than covering it. True
+        // only because that inset is declared `spacing: 0`; with SwiftUI's
+        // default spacing this reads 10pt on device.
+        .padding(.bottom, 2)
     }
 
     /// One message's slot in the list: its optional date and "New messages"
@@ -1711,23 +1851,52 @@ struct MessageListView: View {
     /// newest own message when it's still unread. Group DMs and guild
     /// channels render no receipts. Computed at most ONCE per render pass
     /// (memoized across passes by RowMemo).
+    /// A gapped window (one around an older message, see
+    /// AppStore.openWindowIsGapped) shows no receipt: the newest own message
+    /// it holds isn't the conversation's — the receipt's anchor lies past the
+    /// gap — and its "Jump to present" stays on screen at the window's bottom,
+    /// in the receipt's column.
     private func dmReceiptAnchors(in rows: [Message], channel ch: Channel) -> (latest: Message?, lastRead: Message?) {
-        guard ch.type == "dm", let selfId = store.currentUserId else { return (nil, nil) }
+        guard ch.type == "dm", !store.openWindowIsGapped,
+              let selfId = store.currentUserId else { return (nil, nil) }
         var latest: Message? = nil
         var lastRead: Message? = nil
-        for m in rows
-        where (m.authorId ?? m.author?.id) == selfId
-            && m.sendState == nil
-            && m.metadata?.kind != "streak_warning"
-            && !DisappearingTimer.isNotice(m)
-            && !ZekkPet.isNotice(m) {
-            // ^ the streak-expiry, disappearing-timer and Zekk Pet notices are
-            //   authored by a participant but are system-style rows — none
-            //   may become the read-receipt anchor.
+        for m in rows where canAnchorReceipt(m, selfId: selfId) {
             latest = m
             if m.viewedAt != nil { lastRead = m }
         }
         return (latest, lastRead)
+    }
+
+    /// The rows the receipt may anchor on: our own CONFIRMED messages. The
+    /// notice rows (isNoticeRow: streak expiry, a poke, a call record, the
+    /// disappearing-timer and Zekk Pet notices) can be authored by us but are
+    /// system-style rows that MessageRow draws without a receipt — as the
+    /// anchor, they took the receipt off the conversation (after a call we
+    /// placed, until our next message). Web and Android skip them too.
+    private func canAnchorReceipt(_ m: Message, selfId: String) -> Bool {
+        (m.authorId ?? m.author?.id) == selfId
+            && m.sendState == nil
+            && !isNoticeRow(m)
+    }
+
+    /// The newest row is our own message in a 1:1 DM, sent, or a text send
+    /// still in flight: the case the list's bottom band shrinks for
+    /// (receiptDrop) and the typing pill makes room for
+    /// (typingPillTrailingRoom). A sent one carries the receipt — the receipt
+    /// anchors on the LAST row canAnchorReceipt accepts, so a last row it
+    /// accepts IS the anchor — and a text send carries "Sending…", then the
+    /// receipt. Not an upload in flight (see receiptDrop). One look at the
+    /// last row, no pass over the rest. A gapped window shows no receipt (see
+    /// dmReceiptAnchors).
+    private func ownMessageEndsList(_ rows: [Message], channel ch: Channel) -> Bool {
+        guard ch.type == "dm", !store.openWindowIsGapped,
+              let selfId = store.currentUserId, let last = rows.last else { return false }
+        if last.sendState == "sending" {
+            return (last.authorId ?? last.author?.id) == selfId
+                && (last.attachments?.isEmpty ?? true)
+        }
+        return canAnchorReceipt(last, selfId: selfId)
     }
 
     private func dmReceipt(for message: Message, anchors: (latest: Message?, lastRead: Message?)) -> String? {
@@ -2430,7 +2599,12 @@ struct MessageListView: View {
     /// chips, voice recorder). The rest of its ~16–17pt (font-dependent)
     /// rises, 12–13pt, into the 15pt the list leaves under its newest row
     /// (see bottomSentinelHeight), so at the bottom of a conversation it
-    /// covers no message text.
+    /// covers no message text. (Under our own newest message that band is
+    /// 6pt and holds the message's receipt, at the trailing edge, with the
+    /// message text ~20pt up; the pill stops short of the receipt — see
+    /// receiptDrop and typingPillTrailingRoom. While a text send is in flight
+    /// the band holds its "Sending…" instead, at the leading edge, and the
+    /// pill can cover that line's bottom ~3pt until the send lands.)
     /// Hit-testing is off: it is a label over whatever is beneath.
     ///
     /// The alignment guide that lifts it MUST sit on the ZStack, outside the
@@ -2457,14 +2631,32 @@ struct MessageListView: View {
                     .clipShape(Capsule())
                     .overlay(Capsule().strokeBorder(Theme.lineSoft, lineWidth: 1))
                     .padding(.leading, 16)
-                    // Full width: the jump control, the one thing at the
-                    // trailing edge, sits jumpButtonLift (30pt) up — well
-                    // above the pill's 12–13pt rise — so it needs no room.
-                    .padding(.trailing, 16)
+                    .padding(.trailing, typingPillTrailingRoom)
             }
         }
         .allowsHitTesting(false)
         .alignmentGuide(.top) { d in d.height - dip }
+    }
+
+    /// Room the typing pill leaves on its right. Rising into the list's
+    /// bottom band, it shares that band with the jump control, which hovers
+    /// 2pt above the hairline at the trailing edge (jumpToLatestButton) — and
+    /// the composer draws above the list, so a long "… are typing…" line
+    /// would paint over it. While that control shows, the line truncates
+    /// short of it instead: the disc reaches 57.5pt in from the trailing edge,
+    /// a gapped window's "Jump to present" capsule ~177pt (with its spinner).
+    /// Same conditions as the control itself (see where it is placed).
+    ///
+    /// It shares the band with our own newest message's receipt too, lowered
+    /// into it (receiptDrop) at the list's 16pt trailing inset. The widest is
+    /// ~70pt of zkSans(10) ("Read 12:00 AM"; ~75 where the locale writes
+    /// "p. m."), so 100 keeps the pill 9pt or more short of any of them at
+    /// any width — and of the jump disc as well.
+    private var typingPillTrailingRoom: CGFloat {
+        if store.openWindowIsGapped { return 184 }
+        if ownMessageEndsList(store.messages, channel: channel) { return 100 }
+        if !isNearBottom && !jumpSettling { return 64 }
+        return 16
     }
 
     /// How far the typing pill hangs below the composer's top hairline. Half
@@ -8964,13 +9156,14 @@ final class RenderProbe {
     /// Measured content and viewport heights (onGeometryChange).
     var contentHeight: CGFloat = 0
     var viewportHeight: CGFloat = 0
-    /// iOS 18+ scroll geometry: offset, content height, container height and
-    /// the content insets.
+    /// iOS 18+ scroll geometry: offset, content height, container height, the
+    /// content insets and the visible rect's bottom edge.
     var geoOffset: CGFloat = 0
     var geoContent: CGFloat = 0
     var geoContainer: CGFloat = 0
     var geoInsetTop: CGFloat = 0
     var geoInsetBottom: CGFloat = 0
+    var geoVisibleMaxY: CGFloat = 0
     /// Which measurement last moved the near-bottom gate ("seed" until one has).
     var nearSource = "seed"
     /// The content container's own at-the-bottom reading (nil until measured).
@@ -9043,6 +9236,10 @@ final class ScrollClock {
     var viewportHeight: CGFloat = 0
     /// When the near-bottom gate last closed (iOS 17's shrink re-pin).
     var nearBottomLostAt = Date.distantPast
+    /// The content container's own "at the bottom" reading (its bottom edge
+    /// within nearBottomSlop of the viewport's), as of its last change; nil
+    /// before the first. See MessageListView.reopenGateIfAtBottom.
+    var contentAtBottom: Bool?
     /// The view backing the chat's UIScrollView lookup (ScrollViewNudger).
     fileprivate weak var finder: ScrollViewNudger.FinderView?
 
@@ -9427,10 +9624,10 @@ private struct DiagnosticsGeometry: ViewModifier {
         if #available(iOS 18.0, *) {
             content.onScrollGeometryChange(for: [CGFloat].self) { geo in
                 [geo.contentOffset.y, geo.contentSize.height, geo.containerSize.height,
-                 geo.contentInsets.top, geo.contentInsets.bottom]
+                 geo.contentInsets.top, geo.contentInsets.bottom, geo.visibleRect.maxY]
             } action: { _, v in
                 probe.geoOffset = v[0]; probe.geoContent = v[1]; probe.geoContainer = v[2]
-                probe.geoInsetTop = v[3]; probe.geoInsetBottom = v[4]
+                probe.geoInsetTop = v[3]; probe.geoInsetBottom = v[4]; probe.geoVisibleMaxY = v[5]
             }
         } else {
             content
@@ -9466,19 +9663,29 @@ private struct NearBottomGeometry: ViewModifier {
                 // Distance from the bottom of the scrollable range, computed TWO
                 // ways, taking whichever says we are closer.
                 //
-                // Not belt-and-braces for its own sake. The slop is 8pt while
-                // the composer's bottom inset is many times that, so getting the
-                // inset term wrong in either direction misses by far more than
-                // the tolerance — and one of those directions leaves the button
-                // stuck on screen at the bottom of the conversation, which is
-                // the single worst outcome and the bug being fixed. `min` biases
-                // to hiding it: appearing an instant late while scrolling up is
-                // a blemish, refusing to disappear is broken.
+                // Not belt-and-braces for its own sake. The slop
+                // (nearBottomSlop, 18pt) is a fraction of the composer's bottom
+                // inset (~92pt), so getting the inset term wrong in either
+                // direction misses by far more than the tolerance — and one of
+                // those directions leaves the button stuck on screen at the
+                // bottom of the conversation, which is the single worst outcome
+                // and the bug being fixed. `min` biases to hiding it: appearing
+                // an instant late while scrolling up is a blemish, refusing to
+                // disappear is broken.
                 //
                 //  • bounds-based: at rest at the bottom, the scroll's maxY has
                 //    reached the content plus its bottom inset.
                 //  • visibleRect-based: visibleRect is already inset-adjusted,
                 //    so its maxY meets contentSize exactly at the bottom.
+                //
+                // Measured on iOS 26.5 (the diagnostics overlay's "to bottom"
+                // line), neither holds: at the true bottom byInsets reads +92
+                // and byVisible −92 (visibleRect includes the area under the
+                // composer), so `min` says "at the bottom" until the reader is
+                // ~92pt + slop up, and the button appears that late. The
+                // UIScrollView's own distance and the content container's
+                // reading are exact there (reopenGateIfAtBottom uses them).
+                // Re-deriving this needs iOS 18 readings too, so it waits.
                 let byInsets = (geo.contentSize.height + geo.contentInsets.bottom)
                     - (geo.contentOffset.y + geo.containerSize.height)
                 let byVisible = geo.contentSize.height - geo.visibleRect.maxY

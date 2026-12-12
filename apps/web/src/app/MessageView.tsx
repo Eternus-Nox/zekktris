@@ -638,17 +638,22 @@ export function MessageView({
 
   // ── Jump-to-newest chevron ──────────────────────────────────────────────
   // "The user has scrolled away from the newest message." Owned HERE rather
-  // than inside Scroller because the chevron is anchored to the composer —
-  // Scroller's *sibling* — at a fixed lift above it. Nothing inside the
-  // scroll area can hit that mark: a permanent 20px typing strip plus the
-  // timeout / locked-E2EE banners sit between the two, and their combined
-  // height varies.
+  // than inside Scroller because the chevron hangs 2px above the composer
+  // wrapper — Scroller's *sibling*, which holds the timeout / locked-E2EE
+  // banners and the composer, so the chevron sits above any banner. Only the
+  // fixed h-5 typing strip (18.75px at the 15px rem) separates the list from
+  // that point, and Scroller's overflow-y-auto box would clip anything it
+  // placed there.
   // Scroller publishes this from the SAME PIN_THRESHOLD_PX measurement that
   // gates auto-follow and the "New messages" pill, so the two affordances
   // can never disagree about where "the bottom" is.
   const [scrolledUp, setScrolledUp] = useState(false);
   // Stable identity so Scroller's prop doesn't change every render.
   const onScrolledUpChange = useCallback((v: boolean) => setScrolledUp(v), []);
+  // The composer's emoji picker is open: it opens over the chevron's corner,
+  // and the chevron would sit on top of it (see Composer's
+  // onEmojiPickerOpenChange), so the chevron steps aside meanwhile.
+  const [composerEmojiOpen, setComposerEmojiOpen] = useState(false);
   // Imperative handle to Scroller's scrollToBottom(). A ref, not a state
   // callback: publishing it must never re-render this (large) view.
   const jumpToNewestRef = useRef<(() => void) | null>(null);
@@ -672,6 +677,10 @@ export function MessageView({
   // too so re-opening doesn't lose state mid-session.
   const [overlay, setOverlay] = useState<'pins' | 'search' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  // Not over the pins or search panel either: it covers the list and the
+  // composer, the chevron (z-20) drew on top of it (z-10), and a click
+  // meant for a pin or a result under it scrolled the hidden list instead.
+  const chevronShown = scrolledUp && !composerEmojiOpen && overlay === null;
 
   // ── DM settings panel ───────────────────────────────────────────────────
   // Only relevant for 1:1 DMs in v1. Group DMs (channel.type ===
@@ -1187,51 +1196,7 @@ export function MessageView({
             jumpToNewestRef={jumpToNewestRef}
           />
 
-          <TypingIndicator channelId={channel.id} />
-
-          {/* Timeout banner — proactive: shows above the composer
-              while the current user is timed out in this guild. The
-              send path also catches TIMED_OUT errors and toasts, but
-              this banner spares the user from typing a message just
-              to learn they can't send it. Guild-channel only (DMs
-              have no timeout concept). The "until" timestamp is read
-              from membersByGuild rather than usersById because
-              timeouts are guild-scoped — the same user can be timed
-              out in one guild and free in another. */}
-          {(() => {
-            if (!channel.guildId || !user) return null;
-            const memberList = membersByGuild[channel.guildId];
-            const selfMember = memberList?.find((m) => m.userId === user.id);
-            const iso = selfMember?.communicationDisabledUntil;
-            if (!iso) return null;
-            const until = new Date(iso);
-            if (Number.isNaN(until.getTime()) || until.getTime() <= Date.now()) return null;
-            const sameDay = until.toDateString() === new Date().toDateString();
-            const friendly = sameDay
-              ? until.toLocaleTimeString(undefined, {
-                  hour: 'numeric',
-                  minute: '2-digit',
-                })
-              : until.toLocaleString(undefined, {
-                  weekday: 'short',
-                  month: 'short',
-                  day: 'numeric',
-                  hour: 'numeric',
-                  minute: '2-digit',
-                });
-            return (
-              <div
-                role="status"
-                aria-live="polite"
-                className="mx-3 mb-2 px-3 py-2 rounded-md bg-amber-950/40 border border-amber-900/60 text-amber-200 text-xs flex items-center gap-2"
-              >
-                <span className="font-medium">Timed out</span>
-                <span className="text-amber-300/80">
-                  You can send messages again at {friendly}
-                </span>
-              </div>
-            );
-          })()}
+          <TypingIndicator channelId={channel.id} chevronShown={chevronShown} />
 
           {threadArchived ? (
             // Archived thread — composer is hidden and replaced with a
@@ -1266,6 +1231,105 @@ export function MessageView({
             </div>
           ) : (
             <>
+            {/* Composer wrapper — exists ONLY to anchor the jump-to-newest
+                chevron. `bottom-full` + `mb-[2px]` puts the button exactly
+                2px above the top of this wrapper: the composer's top border,
+                or the banner above it when there is one (timed out, a locked
+                E2EE DM) — so it never sits on a banner's "Enter password",
+                just as iOS's sits above whatever its list's bottom inset
+                holds. In the message-list area, never inside the text box,
+                never over the send button. The newest message's "Sent" /
+                "Delivered" / "Read" line in the same column is no worry: the
+                chevron shows only 200px up (PIN_THRESHOLD_PX). Nor is the
+                emoji picker or the pins / search panel, which it steps
+                aside for (chevronShown).
+                The right offset lines the tap target up with the send
+                button's centre. At the app's 15px rem the composer pads
+                `px-4` (15px), the input row has a 1px border and pads `px-2`
+                (7.5px), and the send button is `w-8` (30px), so its centre
+                sits 15+1+7.5+15 = 38.5px from the right edge; the `w-11`
+                box (41.25px) centres at 18+20.625 = 38.6px.
+                Rendered conditionally rather than faded out: at the bottom
+                it must be gone from the tree, not an invisible square
+                sitting on top of the composer eating taps. */}
+            <div className="relative">
+              {chevronShown && (
+                <button
+                  type="button"
+                  onClick={() => jumpToNewestRef.current?.()}
+                  className="group absolute bottom-full right-[18px] mb-[2px] w-11 h-11 flex items-end justify-center z-20"
+                  title="Jump to newest messages"
+                  aria-label="Jump to newest messages"
+                >
+                  {/* `w-9` disc (33.75px at the 15px rem; iOS draws 36pt) /
+                      15px glyph / opaque bg-2 / 1px line border /
+                      black-35% shadow at y+2 blur 6 — the one cross-platform
+                      spec, taken from iOS. The fill is opaque (not `/90` with
+                      a backdrop-blur) because nothing but message rows sits
+                      behind it, and the blur was buying a compositing layer
+                      for an effect no one could see.
+
+                      `items-end` (not `items-center`) is load-bearing: the
+                      `w-11` box (41.25px) is the tap target, and centring the
+                      disc inside it leaves 3.75px of dead padding UNDER the
+                      disc. Added to the 2px margin that made the visible gap
+                      5.75px — three times the spec — while the code still
+                      read as "2".
+                      Bottom-aligning makes the DISC flush with the box, so the
+                      2px margin is the gap you actually see. iOS grows its tap
+                      target up-and-left for the same reason
+                      (MessageViews.swift, .bottomTrailing) and Android moved
+                      its 2dp outside .size(). Measured, not eyeballed. */}
+                  <span className="w-9 h-9 flex items-center justify-center rounded-full border border-line bg-bg-2 shadow-[0_2px_6px_rgba(0,0,0,0.35)] text-ink-2 group-hover:text-ink-1 group-hover:bg-bg-3 transition-colors">
+                    <ChevronDown size={15} />
+                  </span>
+                </button>
+              )}
+            {/* Timeout banner — proactive: shows above the composer
+                while the current user is timed out in this guild. The
+                send path also catches TIMED_OUT errors and toasts, but
+                this banner spares the user from typing a message just
+                to learn they can't send it. Guild-channel only (DMs
+                have no timeout concept). The "until" timestamp is read
+                from membersByGuild rather than usersById because
+                timeouts are guild-scoped — the same user can be timed
+                out in one guild and free in another. Not over an archived
+                thread: nothing can be posted there by anyone. */}
+            {(() => {
+              if (!channel.guildId || !user) return null;
+              const memberList = membersByGuild[channel.guildId];
+              const selfMember = memberList?.find((m) => m.userId === user.id);
+              const iso = selfMember?.communicationDisabledUntil;
+              if (!iso) return null;
+              const until = new Date(iso);
+              if (Number.isNaN(until.getTime()) || until.getTime() <= Date.now()) return null;
+              const sameDay = until.toDateString() === new Date().toDateString();
+              const friendly = sameDay
+                ? until.toLocaleTimeString(undefined, {
+                    hour: 'numeric',
+                    minute: '2-digit',
+                  })
+                : until.toLocaleString(undefined, {
+                    weekday: 'short',
+                    month: 'short',
+                    day: 'numeric',
+                    hour: 'numeric',
+                    minute: '2-digit',
+                  });
+              return (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mx-3 mb-2 px-3 py-2 rounded-md bg-amber-950/40 border border-amber-900/60 text-amber-200 text-xs flex items-center gap-2"
+                >
+                  <span className="font-medium">Timed out</span>
+                  <span className="text-amber-300/80">
+                    You can send messages again at {friendly}
+                  </span>
+                </div>
+              );
+            })()}
+
             {/* Locked-E2EE banner. When a DM is encrypted but this device
                 has no key, every message shows a lock tombstone and sending
                 is blocked — without a visible way to unlock, a newcomer reads
@@ -1311,57 +1375,9 @@ export function MessageView({
                   </button>
                 </div>
               )}
-            {/* Composer wrapper — exists ONLY to anchor the jump-to-newest
-                chevron. `bottom-full` + `mb-[3.1rem]` stands the button just
-                above where the newest message's "Sent" / "Delivered" /
-                "Read" line sits at the bottom of the list, so it can't hide
-                it (iOS jumpButtonLift, Android jumpLift): the 1.25rem typing
-                strip, the list's 0.5rem bottom padding, the row's 0.25rem,
-                then that 0.975rem line and its 0.125rem top margin. Measured
-                in the browser at the 15px rem: the line spans 29.75–44.4px
-                above this wrapper, the disc 46.5–80.25. (At 2px the disc sat
-                over the lower half of the line.) Scrolling up only carries
-                the line down, away from the disc. The right offset
-                lines the 44px tap target up with the send
-                button's centre — the composer pads `px-4` (16) and the input
-                row `px-2` (8), and the send button is `w-8`, so its centre
-                sits 16+8+16 = 40px from the right edge; 40 − 22 = 18.
-                Rendered conditionally rather than faded out: at the bottom
-                it must be gone from the tree, not an invisible 44px square
-                sitting on top of the composer eating taps. */}
-            <div className="relative">
-              {scrolledUp && (
-                <button
-                  type="button"
-                  onClick={() => jumpToNewestRef.current?.()}
-                  className="group absolute bottom-full right-[18px] mb-[3.1rem] w-11 h-11 flex items-end justify-center z-20"
-                  title="Jump to newest messages"
-                  aria-label="Jump to newest messages"
-                >
-                  {/* 36px disc / 15px glyph / opaque bg-2 / 1px line border /
-                      black-35% shadow at y+2 blur 6 — the one cross-platform
-                      spec, taken from iOS. The fill is opaque (not `/90` with
-                      a backdrop-blur) because nothing but message rows sits
-                      behind it, and the blur was buying a compositing layer
-                      for an effect no one could see.
-
-                      `items-end` (not `items-center`) is load-bearing: the
-                      44px box is the >=44px tap target, and centring the 36px
-                      disc inside it leaves 4px of dead padding UNDER the disc,
-                      added to the margin (back when the margin was 2px, that
-                      made the visible gap 6px while the code read "2").
-                      Bottom-aligning makes the DISC flush with the box, so the
-                      margin is the gap you actually see. iOS grows its tap
-                      target up-and-left for the same reason
-                      (MessageViews.swift, .bottomTrailing) and Android keeps
-                      its lift outside .size(). Measured, not eyeballed. */}
-                  <span className="w-9 h-9 flex items-center justify-center rounded-full border border-line bg-bg-2 shadow-[0_2px_6px_rgba(0,0,0,0.35)] text-ink-2 group-hover:text-ink-1 group-hover:bg-bg-3 transition-colors">
-                    <ChevronDown size={15} />
-                  </span>
-                </button>
-              )}
             <Composer
               channel={channel}
+              onEmojiPickerOpenChange={setComposerEmojiOpen}
               placeholder={composerPlaceholder}
               canMentionEveryone={canMentionEveryone}
               replyTo={replyTo}
@@ -1733,11 +1749,15 @@ function Scroller({
   const isDMKind = channel.type === 'dm' || channel.type === 'group_dm';
 
   // DM read-receipt anchor. Exactly ONE receipt renders in a 1:1 DM —
-  // under the newest own message — showing "Read h:mm" / "Delivered" /
-  // "Sent". The moment a newer message is sent, any older "Read" status
-  // disappears with it (iOS parity: MessageViews.swift dmReceipt anchors
-  // only on `latest`). A previous version also anchored a second "Read"
-  // on the last-read own message, which showed two receipts at once.
+  // under the newest own CONFIRMED message — showing "Read h:mm" /
+  // "Delivered" / "Sent". The moment a newer message is sent, any older
+  // "Read" status disappears with it (iOS parity: MessageViews.swift dmReceipt
+  // anchors only on `latest`). A previous version also anchored a second
+  // "Read" on the last-read own message, which showed two receipts at once.
+  // Not a send still in flight (it isn't sent yet; the row's fade says so)
+  // and not a failed one: that read "Sent" right above "Failed to send", and
+  // took the receipt off the last message that WAS sent. iOS
+  // (canAnchorReceipt) and Android anchor on confirmed messages only too.
   const dmReceiptAnchor = useMemo(() => {
     if (!isDM1to1 || !selfId || !messages) return null;
     let latest: string | null = null;
@@ -1746,11 +1766,30 @@ function Scroller({
       // (a 'default' row carrying a streak_warning marker) — neither should be
       // the read-receipt anchor.
       if (m.authorId !== selfId || m.type.startsWith('system_')) continue;
-      if (m.metadata?.kind === 'streak_warning' || isDisappearingNotice(m) || isPetNotice(m)) continue;
+      if (m.pending || m.failed) continue;
+      // Notice rows (MessageItem draws a legacy poke as a centred notice with
+      // no receipt line; iOS isNoticeRow).
+      if (m.metadata?.kind === 'streak_warning' || m.metadata?.kind === 'poke') continue;
+      if (isDisappearingNotice(m) || isPetNotice(m)) continue;
       latest = m.id;
     }
     return latest;
   }, [messages, selfId, isDM1to1]);
+
+  // The receipt's message ENDS the list, with the receipt as its last line
+  // (it is a confirmed message, so no Retry footer or upload line follows).
+  // Then the list drops its bottom padding under it, and the row its own
+  // (MessageItem receiptEndsList), so "Sent" / "Delivered" / "Read" sits just
+  // above the typing strip: 11.25px lower, 9.4px under a continuation row.
+  // iOS parity (receiptDrop: the newest own message sits 9pt lower). As a
+  // send confirms, its receipt line appears (~14.9px) as the paddings drop
+  // (11.25px), so the row settles by ~3.6px. The jump chevron needs nothing
+  // for it — it shows only 200px up (PIN_THRESHOLD_PX), long after the
+  // receipt has gone.
+  const receiptEndsList = useMemo(() => {
+    const last = messages && messages.length > 0 ? messages[messages.length - 1]! : null;
+    return !!last && last.id === dmReceiptAnchor;
+  }, [messages, dmReceiptAnchor]);
 
   // Index of the first message group past the frozen unread boundary.
   // The red "New messages" divider renders above this group, and guild
@@ -2048,9 +2087,9 @@ function Scroller({
       <div
         ref={ref}
         onScroll={handleScroll}
-        className={`absolute inset-0 overflow-y-auto scrollbar-thin px-4 pb-2 ${
-          bottomReady ? '' : 'opacity-0'
-        }`}
+        className={`absolute inset-0 overflow-y-auto scrollbar-thin px-4 ${
+          receiptEndsList ? '' : 'pb-2'
+        } ${bottomReady ? '' : 'opacity-0'}`}
       >
         <Virtualizer ref={vref} scrollRef={ref} shift={shiftPrepend}>
           {[
@@ -2104,6 +2143,7 @@ function Scroller({
                           !isPetNotice(m) &&
                           m.id === dmReceiptAnchor
                         }
+                        receiptEndsList={receiptEndsList && m.id === dmReceiptAnchor}
                       />
                     </ErrorBoundary>
                   ))}
@@ -2345,6 +2385,7 @@ function Composer({
   onCancelReply,
   onSend,
   onScheduleSend,
+  onEmojiPickerOpenChange,
 }: {
   channel: Channel;
   placeholder?: string;
@@ -2382,6 +2423,12 @@ function Composer({
    * supported in v1 of scheduling, so this signature is text-only.
    */
   onScheduleSend?: (content: string, scheduledForIso: string) => Promise<void>;
+  /** Told when the emoji picker opens and closes (false on unmount). The
+      view hides the jump chevron meanwhile: the picker opens over the
+      chevron's corner, and its z-30 is trapped in the input row's stacking
+      context (backdrop-blur), under the chevron's z-20 — the chevron sat on
+      its bottom-right emoji and took the click. */
+  onEmojiPickerOpenChange?: (open: boolean) => void;
 }) {
   // Initialise from any saved draft for this channel. We pass the
   // channel id as the lazy-init seed so React only reads the draft
@@ -2397,6 +2444,13 @@ function Composer({
   // contents around. Closing happens via outside-click / Escape (the
   // EmojiPicker component handles those itself) or after a selection.
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  // The smiley that toggles it, so a click on it can close it (EmojiPicker's
+  // anchorRef).
+  const emojiButtonRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    onEmojiPickerOpenChange?.(emojiPickerOpen);
+  }, [emojiPickerOpen, onEmojiPickerOpenChange]);
+  useEffect(() => () => onEmojiPickerOpenChange?.(false), [onEmojiPickerOpenChange]);
   // Poll attachment state — null until the user opens the poll
   // composer modal and creates one. Once attached, the composer
   // shows a chip with the question + "Remove" button. Sending the
@@ -3156,6 +3210,7 @@ function Composer({
         )}
 
         <button
+          ref={emojiButtonRef}
           type="button"
           onClick={() => setEmojiPickerOpen((v) => !v)}
           className="w-7 h-7 flex items-center justify-center rounded text-ink-2 hover:text-ink-1 hover:bg-bg-3 shrink-0"
@@ -3201,6 +3256,7 @@ function Composer({
           <div className="absolute bottom-full right-0 mb-2 z-30">
             <EmojiPicker
               guildId={channel.guildId ?? null}
+              anchorRef={emojiButtonRef}
               onSelect={(code) => {
                 insertAtCursor(code);
                 setEmojiPickerOpen(false);
@@ -3272,7 +3328,7 @@ function FilePreviewItem({ file, onRemove }: { file: File; onRemove: () => void 
 
 // ── TypingIndicator ────────────────────────────────────────────────────────
 
-function TypingIndicator({ channelId }: { channelId: string }) {
+function TypingIndicator({ channelId, chevronShown }: { channelId: string; chevronShown?: boolean }) {
   // Granular subscription (was `useAppState()`): only the user cache drives
   // the typing names; presence/message/voice dispatches no longer re-render.
   const usersById = useAppStateSelector((v) => v.state.usersById);
@@ -3294,8 +3350,11 @@ function TypingIndicator({ channelId }: { channelId: string }) {
   // One line, cut short with "…": the strip is a fixed h-5, so a long name
   // that wrapped to two lines spilled out of it, across the composer's top
   // border (the clipping iOS had too, see MessageViews typingPill).
+  // While the jump chevron shows, it hangs over the strip's right end (its
+  // 44px-class box reaches 59.25px in from the right), so the line stops
+  // short of it — iOS typingPillTrailingRoom.
   return (
-    <div className="h-5 px-4 text-xs text-ink-2 italic flex items-center gap-1.5">
+    <div className={`h-5 pl-4 ${chevronShown ? 'pr-[60px]' : 'pr-4'} text-xs text-ink-2 italic flex items-center gap-1.5`}>
       <Dots />
       <span className="min-w-0 truncate">{text}</span>
     </div>

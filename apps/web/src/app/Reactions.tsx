@@ -18,7 +18,7 @@
  * is fine for the click-feedback budget.
  */
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { Message } from '@zekktris/client';
 import { ApiError } from '@zekktris/client';
 import { useAppStateSelector } from '../state/AppState';
@@ -36,6 +36,9 @@ export function Reactions({ message, guildId }: { message: Message; guildId?: st
   const rest = useAppStateSelector((v) => v.rest);
   const toasts = useToasts();
   const [pickerOpen, setPickerOpen] = useState(false);
+  // The "+" that toggles the picker, so a click on it can close it
+  // (EmojiPicker's anchorRef).
+  const addButtonRef = useRef<HTMLButtonElement | null>(null);
 
   // guildId is passed by the parent (MessageItem already knows the channel's
   // guild) so we can show custom emoji in the picker AND render `:name:`
@@ -89,6 +92,7 @@ export function Reactions({ message, guildId }: { message: Message; guildId?: st
         </button>
       ))}
       <button
+        ref={addButtonRef}
         onClick={() => setPickerOpen((v) => !v)}
         className="w-7 h-6 flex items-center justify-center rounded-md bg-bg-2 border border-line hover:bg-bg-3 text-ink-3 hover:text-ink-1"
         title="Add reaction"
@@ -101,6 +105,7 @@ export function Reactions({ message, guildId }: { message: Message; guildId?: st
         <div className="absolute bottom-full left-0 mb-2 z-20">
           <EmojiPicker
             guildId={guildId}
+            anchorRef={addButtonRef}
             onSelect={pick}
             onClose={() => setPickerOpen(false)}
           />

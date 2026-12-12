@@ -68,6 +68,12 @@ interface Props {
       only). When false / unset, no receipt UI is rendered at all —
       the row is identical to a non-DM render. */
   showDmReceipt?: boolean;
+  /** This row ENDS the list, with the receipt as its last line (see
+      MessageView's Scroller): the row drops its bottom padding, as the
+      list drops its own under it, so "Sent" / "Delivered" / "Read" sits
+      just above the typing strip instead of 11px higher (iOS
+      receiptDrop). */
+  receiptEndsList?: boolean;
 }
 
 // ── Channel mentions ──────────────────────────────────────────────────────
@@ -123,7 +129,7 @@ export function replyPreviewText(m: Message, filterProfanity = false): string {
   return 'Message';
 }
 
-function MessageItemBase({ message, continuation, selfId, onReply, channel, showDmReceipt }: Props) {
+function MessageItemBase({ message, continuation, selfId, onReply, channel, showDmReceipt, receiptEndsList }: Props) {
   // Granular selectors instead of `useAppState()`. The previous code
   // pulled the full context value, which meant any state change
   // anywhere re-rendered every visible MessageItem — a 50-message
@@ -922,7 +928,10 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
       // attachments, whose progress rings, bars and status line say it's
       // on its way — faded, they read as disabled.
       className={`group relative flex flex-wrap ${
-        continuation ? 'py-0.5' : 'py-1'
+        continuation ? 'pt-0.5' : 'pt-1'
+      } ${
+        // No bottom padding under a receipt that ends the list (see the prop).
+        receiptEndsList && showDmReceipt && !existingThread ? '' : continuation ? 'pb-0.5' : 'pb-1'
       } hover:bg-bg-2/40 -mx-4 px-4 ${message.pinned ? 'bg-amber-500/[0.04]' : ''} ${
         message.pending && message.attachments.length === 0 ? 'opacity-70' : ''
       } ${message.failed ? 'bg-red-500/5' : ''}`}
@@ -1499,7 +1508,8 @@ function formatTimestamp(iso: string): string {
  * prop EXCEPT `channel`, which gets a field-wise comparison:
  *   - `message` is a value from the reducer, which uses structural
  *     sharing — unchanged messages keep the same reference.
- *   - `continuation`, `selfId`, `showDmReceipt` are primitives.
+ *   - `continuation`, `selfId`, `showDmReceipt`, `receiptEndsList` are
+ *     primitives.
  *   - `onReply` is wrapped in useCallback by MessageView.
  *   - `channel` CANNOT be compared by identity: the reducer replaces the
  *     open channel's object on every message it receives (the forward-only
@@ -1593,6 +1603,7 @@ function messageItemPropsEqual(prev: Props, next: Props): boolean {
     prev.selfId === next.selfId &&
     prev.onReply === next.onReply &&
     prev.showDmReceipt === next.showDmReceipt &&
+    prev.receiptEndsList === next.receiptEndsList &&
     channelPropsEqual(prev.channel, next.channel)
   );
 }
@@ -1725,7 +1736,7 @@ function ReactionPickerPortal({
         left: coords.left,
       }}
     >
-      <EmojiPicker guildId={guildId} onSelect={onSelect} onClose={onClose} />
+      <EmojiPicker guildId={guildId} anchorRef={anchorRef} onSelect={onSelect} onClose={onClose} />
     </div>,
     document.body,
   );
