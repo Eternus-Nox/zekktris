@@ -1835,20 +1835,32 @@ private fun MessageList(
                 )
             }
         }
+        // How far the jump controls below sit above the list's bottom edge
+        // (the composer's top): clear of the newest message's receipt ("Sent"
+        // / "Delivered" / "Read …"), so they can't hide it. At the bottom of
+        // the list that line starts 11dp up (the list's 10dp content padding
+        // + the row's 1dp) and is a 10sp line — 12.8sp tall with the leading
+        // trimmed (Type.kt) — with 2dp of padding above it: ~26dp at the
+        // default font size, more at a larger one, hence the sp term. 15dp +
+        // 13sp leaves ~2dp of air above it at any font size. Scrolling up only
+        // carries the receipt DOWN, away from the controls, so clearing it
+        // here clears it at every scroll position. (It was 2dp, which put the
+        // disc over the receipt.) iOS jumpButtonLift (30pt); web mb-[3.1rem].
+        val jumpLift = 15.dp + with(LocalDensity.current) { 13.sp.toDp() }
         // Jump to present: in a gapped window (AppState.gappedWindows) the
         // button stays, even at the window's bottom — that bottom isn't the
         // conversation's — as a capsule that brings the latest page in
         // (AppStore.loadLatestWindow; its arrival lands the list at the bottom
         // through presentWindowToken). It counts the live messages held back
         // past the gap, in the pill the DM rows count mentions with. Same
-        // trailing inset, 2dp gap, fill, border and shadow as the disc below,
+        // trailing inset, lift, fill, border and shadow as the disc below,
         // whose right edge it shares; its 44dp-tall tap target grows UP and
         // LEFT from there (iOS jumpToLatestButton's gapped capsule).
         val gappedId = channelId?.takeIf { gapped }
         if (gappedId != null) {
             val presentLoading = gappedId in state.loadingLatestChannelIds
             val held = state.heldBelowGap[gappedId] ?: 0
-            Box(Modifier.align(Alignment.BottomEnd).padding(end = 15.dp, bottom = 2.dp)) {
+            Box(Modifier.align(Alignment.BottomEnd).padding(end = 15.dp, bottom = jumpLift)) {
                 Box(
                     Modifier
                         .heightIn(min = 44.dp)
@@ -1910,9 +1922,9 @@ private fun MessageList(
                 Modifier
                     .align(Alignment.BottomEnd)
                     // Padding OUTSIDE .size(), so the 44dp tap target itself
-                    // stops 2dp short of the list's bottom edge — which is the
-                    // composer's top edge. That 2dp is the gap; the ripple
-                    // cannot reach the composer either.
+                    // stops jumpLift short of the list's bottom edge — which
+                    // is the composer's top edge — and the ripple cannot reach
+                    // the newest message's receipt or the composer.
                     //
                     // The disc is bottom-end aligned inside the 44dp target, so
                     // the target grows UP and LEFT and the DISC is what sits on
@@ -1922,7 +1934,7 @@ private fun MessageList(
                     // padding) + 46/2 = 33dp in from the screen edge, and the
                     // disc's centre is 15 + 36/2 = 33dp. Both numbers move if
                     // the disc size changes — recompute, don't nudge.
-                    .padding(end = 15.dp, bottom = 2.dp)
+                    .padding(end = 15.dp, bottom = jumpLift)
                     .size(44.dp)
                     .clip(CircleShape)
                     .clickable { jumpScope.launch { listState.animateScrollToItem(messages.lastIndex) } },

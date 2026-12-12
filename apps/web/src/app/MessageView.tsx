@@ -638,10 +638,11 @@ export function MessageView({
 
   // ── Jump-to-newest chevron ──────────────────────────────────────────────
   // "The user has scrolled away from the newest message." Owned HERE rather
-  // than inside Scroller because the chevron is anchored 2px above the
-  // composer — Scroller's *sibling*. Nothing inside the scroll area can hit
-  // that mark: a permanent 20px typing strip plus the timeout / locked-E2EE
-  // banners sit between the two, and their combined height varies.
+  // than inside Scroller because the chevron is anchored to the composer —
+  // Scroller's *sibling* — at a fixed lift above it. Nothing inside the
+  // scroll area can hit that mark: a permanent 20px typing strip plus the
+  // timeout / locked-E2EE banners sit between the two, and their combined
+  // height varies.
   // Scroller publishes this from the SAME PIN_THRESHOLD_PX measurement that
   // gates auto-follow and the "New messages" pill, so the two affordances
   // can never disagree about where "the bottom" is.
@@ -1311,10 +1312,17 @@ export function MessageView({
                 </div>
               )}
             {/* Composer wrapper — exists ONLY to anchor the jump-to-newest
-                chevron. `bottom-full` + `mb-[2px]` puts the button exactly
-                2px above the composer's top border: in the message-list
-                area, never inside the text box, never over the send button.
-                The right offset lines the 44px tap target up with the send
+                chevron. `bottom-full` + `mb-[3.1rem]` stands the button just
+                above where the newest message's "Sent" / "Delivered" /
+                "Read" line sits at the bottom of the list, so it can't hide
+                it (iOS jumpButtonLift, Android jumpLift): the 1.25rem typing
+                strip, the list's 0.5rem bottom padding, the row's 0.25rem,
+                then that 0.975rem line and its 0.125rem top margin. Measured
+                in the browser at the 15px rem: the line spans 29.75–44.4px
+                above this wrapper, the disc 46.5–80.25. (At 2px the disc sat
+                over the lower half of the line.) Scrolling up only carries
+                the line down, away from the disc. The right offset
+                lines the 44px tap target up with the send
                 button's centre — the composer pads `px-4` (16) and the input
                 row `px-2` (8), and the send button is `w-8`, so its centre
                 sits 16+8+16 = 40px from the right edge; 40 − 22 = 18.
@@ -1326,7 +1334,7 @@ export function MessageView({
                 <button
                   type="button"
                   onClick={() => jumpToNewestRef.current?.()}
-                  className="group absolute bottom-full right-[18px] mb-[2px] w-11 h-11 flex items-end justify-center z-20"
+                  className="group absolute bottom-full right-[18px] mb-[3.1rem] w-11 h-11 flex items-end justify-center z-20"
                   title="Jump to newest messages"
                   aria-label="Jump to newest messages"
                 >
@@ -1339,14 +1347,14 @@ export function MessageView({
 
                       `items-end` (not `items-center`) is load-bearing: the
                       44px box is the >=44px tap target, and centring the 36px
-                      disc inside it leaves 4px of dead padding UNDER the disc.
-                      Added to the 2px margin that made the visible gap 6px —
-                      three times the spec — while the code still read as "2".
+                      disc inside it leaves 4px of dead padding UNDER the disc,
+                      added to the margin (back when the margin was 2px, that
+                      made the visible gap 6px while the code read "2").
                       Bottom-aligning makes the DISC flush with the box, so the
-                      2px margin is the gap you actually see. iOS grows its tap
+                      margin is the gap you actually see. iOS grows its tap
                       target up-and-left for the same reason
-                      (MessageViews.swift, .bottomTrailing) and Android moved
-                      its 2dp outside .size(). Measured, not eyeballed. */}
+                      (MessageViews.swift, .bottomTrailing) and Android keeps
+                      its lift outside .size(). Measured, not eyeballed. */}
                   <span className="w-9 h-9 flex items-center justify-center rounded-full border border-line bg-bg-2 shadow-[0_2px_6px_rgba(0,0,0,0.35)] text-ink-2 group-hover:text-ink-1 group-hover:bg-bg-3 transition-colors">
                     <ChevronDown size={15} />
                   </span>

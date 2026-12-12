@@ -312,6 +312,19 @@ struct MessageListView: View {
     /// reaches the TRUE end of the content (see nearBottomSlop).
     private static let bottomSentinelHeight: CGFloat = 13
 
+    /// How far the jump control's disc (jumpToLatestButton) sits above the
+    /// composer's top hairline: just clear of the newest message's receipt
+    /// ("Sent" / "Delivered" / "Read …"), so the button can't hide it. At
+    /// the bottom of a conversation the newest row ends 15pt above the
+    /// hairline (bottomSentinelHeight + the list's 2pt row spacing). The
+    /// receipt's lettering measured 17–24.7pt up in the simulator, and its
+    /// line, with the 1pt of padding above it, ends ~29pt up. Scrolling up
+    /// only carries the receipt DOWN, away from the disc, so clearing it at
+    /// the bottom clears it at every scroll position. (It was 2, which put
+    /// the disc over the receipt whenever both were on screen.) Web and
+    /// Android mirror this.
+    private static let jumpButtonLift: CGFloat = 30
+
     /// How long a jump-button tap holds the list to the bottom (re-issued
     /// scrolls, the content-resize hold, older pages that land meanwhile
     /// dropped). Ends early as soon as the reader drags the list.
@@ -781,7 +794,8 @@ struct MessageListView: View {
                         // the bottom the button must be ABSENT from the
                         // hierarchy, not invisible: a faded-out/transitioning
                         // view can linger as a hit-test region, and this one
-                        // hovers 2pt above the send button.
+                        // hovers over the newest messages, in the send
+                        // button's column.
                         //
                         // A gapped window (one around an older message) keeps
                         // it even at its bottom, as "Jump to present": that
@@ -854,8 +868,9 @@ struct MessageListView: View {
         // `spacing: 0` is load-bearing, not tidying. Without it SwiftUI
         // inserts its DEFAULT 8pt between the ScrollView and the inset, so
         // the list's bottom edge stops 8pt short of the composer's top
-        // hairline — dead band nobody drew, and it silently turned the
-        // jump-to-newest button's 2pt gap into a measured 10pt.
+        // hairline — dead band nobody drew, and it silently put the
+        // jump-to-newest button 8pt higher than its lift says (once, a
+        // measured 10pt where the code read 2).
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !isLocked { composer }
         }
@@ -1552,8 +1567,9 @@ struct MessageListView: View {
     /// `Theme.line` border the composer box uses, inside a 44pt tap target.
     /// The target grows UP and LEFT only (`alignment: .bottomTrailing`), so
     /// the disc — not the padding — is what sits on the trailing inset and
-    /// 2pt above the composer's top hairline. That is what keeps the
-    /// touchable area off the send button, which the disc is centred over.
+    /// `jumpButtonLift` (30pt) above the composer's top hairline: clear of
+    /// the newest message's "Sent" / "Delivered" / "Read" line, and well
+    /// clear of the send button, which the disc is centred over.
     /// In a gapped window the disc widens into a "Jump to present" capsule
     /// with the same height, fill, border, shadow and trailing edge.
     private func jumpToLatestButton(_ proxy: ScrollViewProxy) -> some View {
@@ -1642,12 +1658,12 @@ struct MessageListView: View {
         // which lands the disc 5.5pt right of the send button and reads as a
         // misalignment rather than a decision.
         .padding(.trailing, 21.5)
-        // The 2pt gap. Measured from the ScrollView's bottom edge, which IS
-        // the composer's top hairline — the composer is a bottom safeAreaInset
-        // on the page, so it shortens the list rather than covering it. True
-        // only because that inset is declared `spacing: 0`; with SwiftUI's
-        // default spacing this reads 10pt on device.
-        .padding(.bottom, 2)
+        // The lift (see jumpButtonLift). Measured from the ScrollView's bottom
+        // edge, which IS the composer's top hairline — the composer is a
+        // bottom safeAreaInset on the page, so it shortens the list rather
+        // than covering it. True only because that inset is declared
+        // `spacing: 0`; with SwiftUI's default spacing it sits 8pt higher.
+        .padding(.bottom, Self.jumpButtonLift)
     }
 
     /// One message's slot in the list: its optional date and "New messages"
@@ -2441,25 +2457,14 @@ struct MessageListView: View {
                     .clipShape(Capsule())
                     .overlay(Capsule().strokeBorder(Theme.lineSoft, lineWidth: 1))
                     .padding(.leading, 16)
-                    .padding(.trailing, typingPillTrailingRoom)
+                    // Full width: the jump control, the one thing at the
+                    // trailing edge, sits jumpButtonLift (30pt) up — well
+                    // above the pill's 12–13pt rise — so it needs no room.
+                    .padding(.trailing, 16)
             }
         }
         .allowsHitTesting(false)
         .alignmentGuide(.top) { d in d.height - dip }
-    }
-
-    /// Room the typing pill leaves on its right. Rising into the list's
-    /// bottom band, it shares that band with the jump control, which hovers
-    /// 2pt above the hairline at the trailing edge (jumpToLatestButton) — and
-    /// the composer draws above the list, so a long "… are typing…" line
-    /// would paint over it. While that control shows, the line truncates
-    /// short of it instead: the disc reaches 57.5pt in from the trailing edge,
-    /// a gapped window's "Jump to present" capsule ~177pt (with its spinner).
-    /// Same conditions as the control itself (see where it is placed).
-    private var typingPillTrailingRoom: CGFloat {
-        if store.openWindowIsGapped { return 184 }
-        if !isNearBottom { return 64 }
-        return 16
     }
 
     /// How far the typing pill hangs below the composer's top hairline. Half
