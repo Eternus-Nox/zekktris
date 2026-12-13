@@ -127,6 +127,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -148,6 +149,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.lazy.LazyListState
@@ -204,20 +206,42 @@ private const val AVATAR_LANE = 52 // avatar area width so grouped lines align
 private const val NEWER_LOOKAHEAD_ROWS = 10
 
 /**
- * How much lower our own newest message sits when it ends the list (see
- * MessageList's receiptEndsList): the list's 10dp bottom padding shrinks by
- * this under it, so its "Sent" / "Delivered" / "Read …" line sits 5dp above
- * the list's bottom edge (the row's 1dp + the 4dp left) instead of 11dp —
- * its lettering about where iOS puts it (receiptDrop: 8pt above the
- * composer's hairline). The jump button needs no gate for it: it shows only
- * once the newest two rows are off screen.
+ * MessageList's bottom padding. With the newest row's own 1dp it leaves a
+ * 15dp band under the newest message, which "X is typing…" rises into
+ * ([TypingPill]: about 13dp of its 17dp, Space Grotesk at 11sp) and so stays
+ * 2dp clear of that message's text — iOS keeps the same 15pt
+ * (bottomSentinelHeight, 13, plus its 2pt row spacing). 10dp until the
+ * typing line moved out of the layout; under our own newest message the
+ * band is still 5dp (see [RECEIPT_DROP]).
  */
-private val RECEIPT_DROP = 6.dp
+private val LIST_END_PADDING = 14.dp
+
+/**
+ * How much lower our own newest message sits when it ends the list (see
+ * MessageList's receiptEndsList): the list's bottom padding
+ * ([LIST_END_PADDING]) shrinks by this under it, so its "Sent" / "Delivered"
+ * / "Read …" line sits 5dp above the list's bottom edge (the row's 1dp + the
+ * 4dp left) instead of 15dp — its lettering about where iOS puts it
+ * (receiptDrop: 8pt above the composer's hairline). The typing pill shares
+ * that band and stops short of the receipt (MessageList's typingRoom). The
+ * jump button needs no gate for it: it shows only once the newest two rows
+ * are off screen.
+ */
+private val RECEIPT_DROP = 10.dp
+
+/**
+ * How far the typing pill hangs below the top edge of what follows the list
+ * (iOS typingPillDip): everything that can come first there starts at least
+ * 3dp lower (in the composer, past its 1dp hairline: the input row's field at
+ * 9dp, the reply card and the suggestion lists at 9dp, the attachment chips
+ * at 7dp; a locked DM's banner card at 8dp), so a gap stays open under it.
+ */
+private val TYPING_PILL_DIP = 4.dp
 
 /**
  * How close to the end of the list counts as "at the end" for MessageList's
  * end-follow: a reader within this of it when something below moves the end
- * away (the typing line, the keyboard, the newest row growing) is carried
+ * away (the keyboard, the reply bar, the newest row growing) is carried
  * back down to it. Small, like iOS nearBottomSlop (18pt): a reader who has
  * scrolled up to read is left where they are.
  */
@@ -383,6 +407,11 @@ fun ChatScreen(store: AppStore, state: AppState) {
     val closeThresholdPx = with(LocalDensity.current) { 96.dp.toPx() }
     var dragX by remember(channelId) { mutableFloatStateOf(0f) }
     val dragOffset by animateFloatAsState(dragX, label = "chatSwipe")
+    // What the typing pill leaves free at its trailing end, or null while it
+    // stays hidden: MessageList works it out (it knows when the jump control
+    // and our receipt or "Sending…" are in the band the pill rises into),
+    // and the pill reads it as it is placed (see TypingPill).
+    var typingRoom by remember(channelId) { mutableStateOf<Dp?>(16.dp) }
 
     Column(
         Modifier
@@ -445,44 +474,53 @@ fun ChatScreen(store: AppStore, state: AppState) {
                 onImageTap = { m, list, i -> viewerOf = m; lightbox = list to i },
                 onVideoTap = { m, url -> viewerOf = m; videoUrl = url },
                 onEncImageTap = { m, atts, i -> viewerOf = m; encLightbox = atts to i },
+                onTypingRoom = { typingRoom = it },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
             if (channelId != null) {
-                // Locked E2EE DM: explicit unlock affordance in the conversation
-                // (iOS replaces the list with an UnlockPanel; web shows a banner
-                // with an "Enter password" button).
-                val lockedHere = channel?.isE2EE == true && !state.e2eeUnlocked.contains(channelId)
-                if (lockedHere) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(p.accent.copy(alpha = 0.10f))
-                            .clickable { showDmSettings = true }
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Filled.Lock, null, tint = p.accent, modifier = Modifier.size(14.dp))
-                        Text(
-                            "This conversation is encrypted.",
-                            color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 13.sp,
-                            modifier = Modifier.padding(start = 8.dp).weight(1f),
+                // "X is typing…" is drawn over the top edge of what follows the
+                // list (TypingPill), after it, so it is above both: it takes no
+                // room, and starting or stopping typing moves nothing.
+                Box(Modifier.fillMaxWidth()) {
+                    Column(Modifier.fillMaxWidth()) {
+                        // Locked E2EE DM: explicit unlock affordance in the conversation
+                        // (iOS replaces the list with an UnlockPanel; web shows a banner
+                        // with an "Enter password" button).
+                        val lockedHere = channel?.isE2EE == true && !state.e2eeUnlocked.contains(channelId)
+                        if (lockedHere) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    // 8dp down: the typing pill hangs 4dp below the list's edge.
+                                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(p.accent.copy(alpha = 0.10f))
+                                    .clickable { showDmSettings = true }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Filled.Lock, null, tint = p.accent, modifier = Modifier.size(14.dp))
+                                Text(
+                                    "This conversation is encrypted.",
+                                    color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 13.sp,
+                                    modifier = Modifier.padding(start = 8.dp).weight(1f),
+                                )
+                                Text("Enter password", color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            }
+                        }
+                        Composer(
+                            store = store,
+                            state = state,
+                            channelId = channelId,
+                            replyTo = replyTo,
+                            editing = editing,
+                            onCancelReply = { replyTo = null },
+                            onCancelEdit = { editing = null },
+                            onSent = { replyTo = null; editing = null },
                         )
-                        Text("Enter password", color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                     }
+                    TypingPill(state, channelId, messages, room = { typingRoom }, modifier = Modifier.align(Alignment.TopStart))
                 }
-                TypingLine(state, channelId, messages)
-                Composer(
-                    store = store,
-                    state = state,
-                    channelId = channelId,
-                    replyTo = replyTo,
-                    editing = editing,
-                    onCancelReply = { replyTo = null },
-                    onCancelEdit = { editing = null },
-                    onSent = { replyTo = null; editing = null },
-                )
             }
         }
     }
@@ -1453,6 +1491,9 @@ private fun MessageList(
     onImageTap: (Message, List<String>, Int) -> Unit,
     onVideoTap: (Message, String) -> Unit,
     onEncImageTap: (Message, List<Attachment>, Int) -> Unit,
+    // What the typing pill over the composer's top edge leaves free at its
+    // trailing end, or null to hide it (see typingRoom below).
+    onTypingRoom: (Dp?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val p = ZkTheme.palette
@@ -1508,6 +1549,27 @@ private fun MessageList(
     }
     // The list as last composed, for the follow below to read after its scroll.
     val latestMessages by rememberUpdatedState(messages)
+    // Bring the newest row in and land at the conversation's TRUE end: that
+    // row's bottom, the list's bottom padding below it, at the list's bottom
+    // edge — as iOS scrolls to its bottom sentinel (anchor .bottom).
+    // scrollToItem / animateScrollToItem put a row's TOP at the top, which
+    // for a row taller than the list (a long message, a tall photo) left its
+    // end below the fold: our receipt, a failed send's "Retry · Delete" line,
+    // the newest lines themselves — and no jump arrow to say so, since the
+    // newest rows counted as on screen. A shorter row ends there anyway (the
+    // scroll stops at the end), and then there is nothing more to do. After
+    // scrollToItem the list is already laid out where it landed (it forces a
+    // remeasure), so the rest goes in before the next frame: no flash of the
+    // row's top.
+    suspend fun landAtEnd(index: Int, animate: Boolean) {
+        if (animate) listState.animateScrollToItem(index) else listState.scrollToItem(index)
+        val info = listState.layoutInfo
+        val last = info.visibleItemsInfo.lastOrNull() ?: return
+        if (last.index != info.totalItemsCount - 1) return
+        val gap = last.offset + last.size + info.afterContentPadding - info.viewportEndOffset
+        if (gap <= 0) return
+        if (animate) listState.animateScrollBy(gap.toFloat()) else listState.scrollBy(gap.toFloat())
+    }
     // Derived from layoutInfo (not firstVisibleItemIndex) so the scrollback
     // spinner occupying index 0 can't skew it. This is the ONE near-bottom
     // notion in this screen: it gates the auto-follow below AND the visibility
@@ -1526,7 +1588,7 @@ private fun MessageList(
         val confirmed = messages.lastOrNull { !it.id.startsWith("pending-") }
         if (positionedFor != channelId) {
             if (!isDmChannel && unreadIdx >= 0) listState.scrollToItem(unreadIdx)
-            else listState.scrollToItem(messages.lastIndex)
+            else landAtEnd(messages.lastIndex, animate = false)
             positionedFor = channelId
             lastSeenId = last.id
             lastSeenConfirmedId = confirmed?.id
@@ -1558,9 +1620,11 @@ private fun MessageList(
         // them down into the next page, and the next.
         val follow = if (gapped) mine && tail?.id?.startsWith("pending-") == true else mine || atBottom
         if (appended && follow && !landingJump) {
+            // Our own send's follow runs to the end: followingOwnSend stays
+            // set through landAtEnd's second scroll as well.
             if (mine) followingOwnSend = true
             try {
-                listState.animateScrollToItem(messages.lastIndex)
+                landAtEnd(messages.lastIndex, animate = true)
             } finally {
                 if (mine) followingOwnSend = false
             }
@@ -1580,11 +1644,11 @@ private fun MessageList(
     // Compose keeps a LazyColumn's TOP where it was when its room or its
     // last row changes, so whatever moved the end of the list away from the
     // bottom edge without the reader scrolling slid the newest row and its
-    // receipt under the composer: "X is typing…" (TypingLine sits between
-    // this list and the composer), the keyboard, the reply bar, a growing
+    // receipt under the composer: the keyboard, the reply bar, a growing
     // composer, or the newest row itself growing in place (a reaction, an
-    // embed, an edit, a send that failed and gained its Retry line). With the
-    // receipt lowered (RECEIPT_DROP), the typing line alone hid it. A reader
+    // embed, an edit, a send that failed and gained its Retry line). ("X is
+    // typing…" no longer does: it is drawn over the composer's top edge, see
+    // TypingPill.) A reader
     // who was at the end (within END_SLOP) just before is carried back down
     // to it (iOS visibleAreaShrank / contentHeightChanged); one up in history
     // is left where they are. New rows are the follow's above: a change of
@@ -1806,21 +1870,20 @@ private fun MessageList(
                 it.metadata?.kind == null && it.type == "default"
         }?.id
     } else null
-    // Our own message ENDS the list — sent, so it carries the receipt, or
-    // still sending ("Sending…", then the receipt): the list's bottom padding
-    // shrinks by RECEIPT_DROP under it, so the receipt sits closer to the
-    // composer (iOS receiptDrop). Dropping while it sends too keeps the
-    // message from hopping further down as it confirms; the typing line here
-    // is in the layout, not over the list, so it can't cover "Sending…" (iOS
-    // keeps an upload's band for that reason). Not under a failed send, whose
-    // Retry/Delete line needs the room.
+    // Our own message ENDS the list — sent, so it carries the receipt, or a
+    // text send still going ("Sending…", then the receipt): the list's bottom
+    // padding shrinks by RECEIPT_DROP under it, so the receipt sits closer to
+    // the composer (iOS receiptDrop / ownMessageEndsList). Dropping while it
+    // sends too keeps the message from hopping further down as it confirms.
+    // Not under a failed send, whose Retry/Delete line needs the room, nor
+    // under an upload still going: its progress line ("Uploading 42% · …")
+    // stays up out of the band the typing pill rises into, as on iOS.
     val newest = messages.lastOrNull()
-    val receiptEndsList = newest != null && (
-        newest.id == receiptAnchorId ||
-            (isDm1to1 && !gapped && newest.authorId == me && newest.id.startsWith("pending-") &&
-                !state.failedSendIds.contains(newest.id) &&
-                newest.metadata?.kind == null && newest.type == "default")
-        )
+    val sendingEndsList = newest != null && isDm1to1 && !gapped && newest.authorId == me &&
+        newest.id.startsWith("pending-") && newest.attachments.isEmpty() &&
+        !state.failedSendIds.contains(newest.id) &&
+        newest.metadata?.kind == null && newest.type == "default"
+    val receiptEndsList = newest != null && (newest.id == receiptAnchorId || sendingEndsList)
     // Our newest send has just failed with that row on screen: its
     // "Failed to send · Retry · Delete" line must be in view. The end-follow
     // above brings it up for a reader at the end; this also does from a tall
@@ -1858,6 +1921,23 @@ private fun MessageList(
         val gap = last.offset + last.size + info.afterContentPadding - info.viewportEndOffset
         if (gap > 0) listState.animateScrollBy(gap.toFloat())
     }
+    // Room the typing pill leaves at its trailing end (iOS
+    // typingPillTrailingRoom). It rises into this list's bottom band, which
+    // it shares at the trailing edge with the jump control and with our own
+    // newest message's receipt, and is drawn above them: the line ends in
+    // "…" short of them instead. "Jump to present" reaches about 170dp in
+    // from the edge, the arrow's disc 51dp, a receipt ("Read 12:00 PM") about
+    // 85dp. Hidden (null) while our text send ends the list: its "Sending…"
+    // sits low in the band, at the leading edge, and the pill would cover
+    // most of it until the send lands.
+    val typingRoom: Dp? = when {
+        sendingEndsList -> null
+        gapped -> 184.dp
+        receiptEndsList -> 100.dp
+        !atBottom -> 64.dp
+        else -> 16.dp
+    }
+    SideEffect { onTypingRoom(typingRoom) }
     // The list plus a floating "jump to newest" affordance, stacked.
     Box(modifier.background(p.bg1)) {
         LazyColumn(
@@ -1865,7 +1945,7 @@ private fun MessageList(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 top = 10.dp,
-                bottom = if (receiptEndsList) 10.dp - RECEIPT_DROP else 10.dp,
+                bottom = if (receiptEndsList) LIST_END_PADDING - RECEIPT_DROP else LIST_END_PADDING,
             ),
         ) {
             // Top spinner row while an older page is loading.
@@ -2089,7 +2169,7 @@ private fun MessageList(
                     .padding(end = 15.dp, bottom = 2.dp)
                     .size(44.dp)
                     .clip(CircleShape)
-                    .clickable { jumpScope.launch { listState.animateScrollToItem(messages.lastIndex) } },
+                    .clickable { jumpScope.launch { landAtEnd(messages.lastIndex, animate = true) } },
                 contentAlignment = Alignment.BottomEnd,
             ) {
                 Box(
@@ -3311,9 +3391,32 @@ private fun UploadCancelButton(onCancel: () -> Unit, onMedia: Boolean, modifier:
     }
 }
 
-/** "X is typing…" above the composer, resolved from the open channel's typing map. */
+/**
+ * "X is typing…" over the top edge of what follows the message list (the
+ * composer, or the locked-DM banner above it) — iOS typingPill; its words are
+ * iOS typingText's: one name, "A and B", then a flat "Several people". In
+ * the layout, between the list and the composer, every burst of typing
+ * shrank the list by a line and grew it back a few seconds later, so the
+ * newest messages jumped each time; drawn over that edge it takes no room,
+ * and starting or stopping moves nothing.
+ *
+ * It straddles the edge: only its bottom [TYPING_PILL_DIP] hangs below it,
+ * clear of whatever comes first in the composer, and the rest (about 13dp)
+ * rises into the band the list keeps empty under its newest message
+ * ([LIST_END_PADDING]). One line, ending in "…" short of [room]: the jump
+ * control and our own newest message's receipt share that band at its
+ * trailing end, and MessageList works out how much of it they take (null:
+ * stay hidden). Read as the pill is placed, so a change moves it without
+ * recomposing anything. No touch handling: a label over whatever is beneath.
+ */
 @Composable
-private fun TypingLine(state: AppState, channelId: String, messages: List<Message>) {
+private fun TypingPill(
+    state: AppState,
+    channelId: String,
+    messages: List<Message>,
+    room: () -> Dp?,
+    modifier: Modifier = Modifier,
+) {
     val now = System.currentTimeMillis()
     val typingIds = state.typingByChannel[channelId]?.filterValues { it > now }?.keys.orEmpty()
     if (typingIds.isEmpty()) return
@@ -3323,22 +3426,40 @@ private fun TypingLine(state: AppState, channelId: String, messages: List<Messag
             ?: state.selectedGuildId?.let { g -> state.membersByGuild[g]?.firstOrNull { it.userId == uid }?.user?.bestName }
             ?: messages.lastOrNull { (it.authorId ?: it.author?.id) == uid }?.author?.bestName
             ?: "Someone"
-    // iOS typingText (MessageViews.swift:1404-1410): one name, "A and B", then
-    // a flat "Several people" collapse — rendered 11pt italic ink3 (:1183-1191).
     val ordered = typingIds.toList()
     val label = when (ordered.size) {
         1 -> "${nameOf(ordered[0])} is typing…"
         2 -> "${nameOf(ordered[0])} and ${nameOf(ordered[1])} are typing…"
         else -> "Several people are typing…"
     }
-    Text(
-        text = label,
-        color = ZkInk.ink3,
-        fontFamily = ZkSans,
-        fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
-        fontSize = 11.sp,
-        modifier = Modifier.padding(start = 16.dp, bottom = 2.dp),
-    )
+    val p = ZkTheme.palette
+    Box(
+        modifier
+            .layout { measurable, constraints ->
+                val trailing = room()
+                // Takes no room either way: the pill is placed, not laid out.
+                if (trailing == null || !constraints.hasBoundedWidth) return@layout layout(0, 0) {}
+                val lead = 16.dp.roundToPx()
+                val pill = measurable.measure(
+                    Constraints(maxWidth = (constraints.maxWidth - lead - trailing.roundToPx()).coerceAtLeast(0)),
+                )
+                layout(0, 0) { pill.placeRelative(lead, TYPING_PILL_DIP.roundToPx() - pill.height) }
+            }
+            .clip(CircleShape)
+            .background(p.bg1)
+            .border(1.dp, p.lineSoft, CircleShape)
+            .padding(horizontal = 8.dp, vertical = 1.5.dp),
+    ) {
+        Text(
+            text = label,
+            color = ZkInk.ink3,
+            fontFamily = ZkSans,
+            fontStyle = FontStyle.Italic,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 /** A picked/captured attachment waiting in the composer. [preview] is set only
@@ -3659,10 +3780,12 @@ private fun Composer(
         // Hairline separating the composer from the stream (iOS
         // MessageViews.swift:1329 — a lineSoft rule along the composer's top).
         Box(Modifier.fillMaxWidth().height(1.dp).background(p.lineSoft))
-        // Slash-command suggestions (float above the input row).
+        // Slash-command suggestions (float above the input row). 8dp clear
+        // of the hairline, like the input row: the typing pill hangs 4dp
+        // below it (TYPING_PILL_DIP).
         if (slashSuggestions.isNotEmpty()) {
             Column(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
+                Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp)
                     .clip(RoundedCornerShape(10.dp)).background(p.bg2),
             ) {
                 slashSuggestions.forEach { cmd ->
@@ -3677,10 +3800,11 @@ private fun Composer(
                 }
             }
         }
-        // @-mention suggestions (float above the input row).
+        // @-mention suggestions (float above the input row; 8dp clear of the
+        // hairline, as above).
         if (mentionSuggestions.isNotEmpty()) {
             Column(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
+                Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp)
                     .clip(RoundedCornerShape(10.dp)).background(p.bg2),
             ) {
                 mentionSuggestions.forEach { c ->
@@ -3710,12 +3834,14 @@ private fun Composer(
         }
         // Reply / edit banner — iOS MessageViews.swift:1157-1180: a bordered
         // bg3 card at radius 6, with "Replying to" in ink3 and the name in
-        // semibold ink2.
+        // semibold ink2. 8dp below the hairline, inside the composer's top
+        // padding as on iOS: flush against it, the typing pill's dip covered
+        // the card's top edge.
         if (replyTo != null || editing != null) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp)
+                    .padding(start = 12.dp, end = 12.dp, top = 8.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(p.bg3)
                     .border(1.dp, p.line, RoundedCornerShape(6.dp))
