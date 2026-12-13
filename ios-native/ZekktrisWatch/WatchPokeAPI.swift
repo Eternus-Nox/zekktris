@@ -107,6 +107,63 @@ enum WatchPokeAPI {
                           body: ["content": payload, "notARead": true])
     }
 
+    /// How the server answered a send from the wrist composer.
+    enum ComposedSendAnswer {
+        case sent
+        /// The first try with this nonce was stored, then deleted (by the
+        /// sender elsewhere, a moderator) or it disappeared: the server
+        /// answers every repeat of the nonce with 409 'deleted'.
+        case sentThenDeleted
+        /// No answer, a refusal, a server error: Retry may help.
+        case failed
+    }
+
+    /// sendMessage for the wrist composer, with a nonce: one per send, which
+    /// its Retry repeats. A server with migration 0139 answers a repeat of
+    /// the nonce with the message it already stored instead of posting it
+    /// again, or, when that message has since been deleted or disappeared,
+    /// with 409 'deleted' — told apart here, so Retry isn't offered for a
+    /// message that was delivered and can only be answered that way again.
+    /// The Siri and App Intent paths keep sendMessage (they send once, with
+    /// no nonce).
+    static func sendComposed(
+        baseURL: String, authorizations: [String], channelId: String, content: String, e2ee: Bool, e2eeKey: Data?,
+        nonce: String
+    ) async -> ComposedSendAnswer {
+        var payload = content
+        if e2ee {
+            // E2EE DM: encrypt or REFUSE, as sendMessage does.
+            guard let key = e2eeKey, let enc = WatchE2EE.encrypt(content, key: key) else { return .failed }
+            payload = enc
+        }
+        guard let url = URL(string: "\(baseURL)/channels/\(channelId)/messages") else { return .failed }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8 // don't hang the wrist on a wedged network
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.httpBody = try? JSONSerialization.data(
+            withJSONObject: ["content": payload, "notARead": true, "nonce": nonce] as [String: Any])
+        guard let answer = await WatchWidgetBridge.perform(req, authorizations: authorizations) else {
+            watchAPILog.error("POST never completed (no credential, or no network)")
+            return .failed
+        }
+        let status = answer.response.statusCode
+        if (200..<300).contains(status) { return .sent }
+        watchAPILog.error("POST answered \(status, privacy: .public)")
+        if status == 409, refusalReason(answer.data) == "deleted" { return .sentThenDeleted }
+        return .failed
+    }
+
+    /// `error.details.reason` of an error answer, as the phone reads it
+    /// (APIClient.extractReason).
+    private static func refusalReason(_ data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let error = obj["error"] as? [String: Any],
+              let details = error["details"] as? [String: Any] else { return nil }
+        return details["reason"] as? String
+    }
+
     /// Fetch the most recent messages in a DM so they can be READ on the wrist.
     /// When `e2eeKey` is set, encrypted content is decrypted for display (an
     /// undecryptable row shows a lock placeholder). Returns nil on any failure

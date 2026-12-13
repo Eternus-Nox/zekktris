@@ -272,6 +272,16 @@ struct Message: Codable, Identifiable, Hashable {
     var content: String?
     var editedAt: String?
     var nonce: String?
+    /// The try that stored it (the `attemptId` it was sent with), on its
+    /// MESSAGE_CREATE — which every member gets, so it can be on anyone's
+    /// message; it only means something for our own (the cancel check in
+    /// AppStore's MESSAGE_CREATE handler looks at the author first). Tells a
+    /// cancelled try's message from one an earlier try of the same send
+    /// delivered.
+    var attemptId: String?
+    /// Our own sends only: the server's answer was the message an earlier try
+    /// of this send stored (a repeated nonce), not one this request stored.
+    var repeated: Bool?
     var reactions: [ReactionAggregate]?
     var attachments: [Attachment]?
     var poll: Poll?

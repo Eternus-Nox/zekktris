@@ -354,6 +354,20 @@ final class AppStore: ObservableObject {
     @Published private(set) var pendingPokes: [String: PendingPoke] = [:]
     /// The server keeps pending pokes (READY features.poke_state).
     @Published private(set) var pokeStateEnabled = false
+    /// READY features.send_attempts: a repeated nonce is answered with the
+    /// message the first try stored, and each try's attemptId comes back on
+    /// the echo of a message it stored. Only then does the composer repeat a
+    /// failed attachment send's nonce (ComposerResend): a cancelled try is
+    /// then known by its attemptId. An older server stores every try anew
+    /// and echoes no attemptId — there a cancel matches its echo by nonce,
+    /// so each try needs one of its own. Seeded at start from what this
+    /// server's last READY said (sendAttemptsKey), so a send before this
+    /// connection's READY — a share finished from the app on a cold launch —
+    /// still repeats its nonce; each READY corrects it.
+    private(set) var sendAttemptsEnabled = false
+    /// Where READY's send_attempts is kept between launches: per server, as
+    /// features are the server's (Config.serverOrigin).
+    private static var sendAttemptsKey: String { "zk.sendAttempts." + Config.serverOrigin }
     /// Bumped by every change to pendingPokes that isn't a DM-list fetch,
     /// with the DM it touched in pokeChangedAt, so a list fetched before
     /// that change can't undo it (PendingPokes.hydrated).
@@ -1353,6 +1367,7 @@ final class AppStore: ObservableObject {
     func start(token: String, user: SelfUser?) {
         currentUserId = user?.id
         currentUser = user
+        sendAttemptsEnabled = UserDefaults.standard.bool(forKey: Self.sendAttemptsKey)
         // Opened-attachment copies left by a previous run (killed while Quick
         // Look was showing one), and decrypted videos and voice notes left by
         // a crash or kill in an encrypted chat; nothing can be showing one yet.
@@ -1764,6 +1779,12 @@ final class AppStore: ObservableObject {
         let text: String?
         /// Filenames inside the App Group's SharedInbox directory.
         let files: [String]
+        /// The share sheet's nonce for a send of this share that may have
+        /// reached the server, and the conversation it went to: a failed
+        /// upload, re-staged, or "Save for Zekktris" after a failure. The
+        /// composer repeats it (ComposerResend). Kept apart from `channelId`,
+        /// which goes nil when that conversation couldn't be opened.
+        let resend: (nonce: String, channelId: String)?
         let receivedAt = Date()
 
         /// How long a share the app has taken waits for its conversation —
@@ -1855,10 +1876,15 @@ final class AppStore: ObservableObject {
 
         // A newer share replaces one still waiting for its conversation.
         discardPendingShare()
+        let channelId = raw["channelId"] as? String
+        let sentNonce = ShareHandoff.validNonce(raw["nonce"] as? String)
         let staged = StagedShare(
-            channelId: raw["channelId"] as? String,
+            channelId: channelId,
             text: raw["text"] as? String,
-            files: files
+            files: files,
+            resend: sentNonce.flatMap { nonce in
+                channelId.flatMap { $0.isEmpty ? nil : (nonce: nonce, channelId: $0) }
+            }
         )
         // If the user picked a suggested conversation in the share sheet, go
         // straight there. Suggestions are DMs (ShareSuggestions) but also guild
@@ -2092,6 +2118,7 @@ final class AppStore: ObservableObject {
         // server that keeps none.
         pendingPokes = [:]
         pokeStateEnabled = false
+        sendAttemptsEnabled = false
         // (pokeChangeSeq only ever grows: a DM-list fetch still in flight
         // compares against the count it started at.)
         pokeChangedAt = [:]
@@ -3598,8 +3625,11 @@ final class AppStore: ObservableObject {
         defer { reconcileInFlight = false; lastReconcileAt = Date() }
         // Cursor on the newest SERVER-confirmed message (a numeric snowflake);
         // skip optimistic placeholders, whose ids are send nonces the server
-        // can't page from. Nothing loaded yet → a normal load instead.
-        guard let afterId = messages.last(where: { $0.id.allSatisfy(\.isNumber) })?.id else {
+        // can't page from. The greatest id, not the last row: a row out of
+        // order must never move the cursor back. Nothing loaded yet → a
+        // normal load instead.
+        guard let afterId = messages.lazy.map(\.id).filter({ $0.allSatisfy(\.isNumber) })
+            .max(by: { snowflakeGreater($1, than: $0) }) else {
             let shown = Set(messages.map { $0.id })
             await loadMessages(channel)
             ackCaughtUpRows(channel, shownBefore: shown)
@@ -5019,7 +5049,9 @@ final class AppStore: ObservableObject {
         return channels.first(where: { $0.id == channel.id }) ?? channel
     }
 
-    func send(_ raw: String, in channel: Channel) async {
+    /// `nonce`: a repeat of a send that may already be on the server — a
+    /// share the share sheet couldn't finish (ComposerResend) — else a new one.
+    func send(_ raw: String, in channel: Channel, nonce resendNonce: String? = nil) async {
         let content = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         // Target the channel the composer is displaying — NOT selectedChannel,
         // which can be transiently niled by a foreground loadGuilds reselect
@@ -5028,7 +5060,7 @@ final class AppStore: ObservableObject {
         // already cleared → message vanished with no bubble.
         guard !content.isEmpty else { return }
         noteInteraction()
-        let nonce = UUID().uuidString
+        let nonce = resendNonce ?? UUID().uuidString
         leaveGappedWindow(toSendIn: channel)
 
         // For E2EE DMs, encrypt before sending; remember the plaintext so the
@@ -5081,7 +5113,7 @@ final class AppStore: ObservableObject {
             // DIFFERENT channel) correctly skips; the gateway echo + loadMessages
             // will surface it on return.
             if selectedChannel == nil || channel.id == selectedChannel?.id {
-                decrypted[message.id] = content
+                seedSentText(message, wire: wire, plaintext: content)
                 upsert(message)
             }
             // Re-sort this DM to the top of the recency-sorted list IMMEDIATELY
@@ -5129,7 +5161,7 @@ final class AppStore: ObservableObject {
         do {
             let message = try await api.sendMessage(channelId: channel.id, content: wire, nonce: messageId, replyToId: placeholder.replyToId)
             if channel.id == selectedChannel?.id {
-                decrypted[message.id] = plaintext
+                seedSentText(message, wire: wire, plaintext: plaintext)
                 upsert(message)
             }
             // A retried send that finally lands should also bump the DM to the
@@ -5139,6 +5171,18 @@ final class AppStore: ObservableObject {
             markSendFailed(messageId)
             errorText = (error as? APIError)?.message ?? error.localizedDescription
         }
+    }
+
+    /// Show the server's answer to a send as the text this device sent, so an
+    /// encrypted DM doesn't decrypt what it just encrypted. Only when the
+    /// answer carries this request's own `wire` content: a repeat of a send
+    /// that already landed is answered with the stored message (server
+    /// migration 0139), which in an encrypted DM holds the first attempt's
+    /// ciphertext and may have been edited since. Otherwise nothing is
+    /// seeded, and upsert's decryptOne decrypts what the server returned.
+    private func seedSentText(_ message: Message, wire: String, plaintext: String) {
+        guard message.content == wire else { return }
+        decrypted[message.id] = plaintext
     }
 
     /// Remove a failed optimistic message from the list.
@@ -5389,15 +5433,21 @@ final class AppStore: ObservableObject {
     /// in send(_:in:)). The send then returned false with no error, so the
     /// composer quietly put the picks back and nothing was uploaded — while
     /// text in the same chat still sent.
+    ///
+    /// `nonce`: the composer's choice (ComposerResend) — a new one, or the
+    /// nonce of a send this repeats (`isResend`), whose message may already
+    /// be on the server. Either way this try gets an attemptId of its own.
     @discardableResult
     func sendAttachments(
         _ attachments: [(data: Data, filename: String, contentType: String)],
         previews: [UIImage?] = [],
         caption: String,
-        in channel: Channel
+        in channel: Channel,
+        nonce chosenNonce: String? = nil,
+        isResend: Bool = false
     ) async -> Bool {
         guard !attachments.isEmpty else { return false }
-        let nonce = UUID().uuidString
+        let nonce = chosenNonce ?? UUID().uuidString
         leaveGappedWindow(toSendIn: channel)
         // The reply showing when Send was tapped. Text can be sent while this
         // upload runs, and that send takes (and clears) `replyingTo` or the
@@ -5430,7 +5480,9 @@ final class AppStore: ObservableObject {
                        filename: att.filename, contentType: att.contentType, size: att.data.count)
         }
         if channel.isDM { placeholder.expireAfterSeconds = dmTimer(channel.id) }
-        let job = UploadJob(id: nonce, channelId: channel.id, placeholder: placeholder, previews: jobPreviews)
+        let job = UploadJob(
+            id: nonce, channelId: channel.id, placeholder: placeholder, previews: jobPreviews,
+            attemptId: UUID().uuidString, isResend: isResend && chosenNonce != nil)
         uploadJobs[nonce] = job
         uploadJobIds.append(nonce)
         // Same landing rule as the confirmed message below.
@@ -5468,10 +5520,29 @@ final class AppStore: ObservableObject {
     /// part, and it changes only when a send starts or ends.
     private var uploadJobs: [String: UploadJob] = [:]
     @Published private(set) var uploadJobIds: [String] = []
-    /// Nonces of sends the user cancelled. The × can race the last bytes, and
-    /// the server doesn't de-duplicate by nonce, so such a message can still
-    /// be posted: its echo is deleted instead of shown (MESSAGE_CREATE).
+    /// Tries of sends the user cancelled, by attemptId. The × can race the
+    /// last bytes, so such a try can still post its message: the echo that
+    /// carries its attemptId is deleted instead of shown (MESSAGE_CREATE).
+    private var cancelledUploadAttempts: Set<String> = []
+    /// The nonces of those that were a send's first try. A server from before
+    /// the attemptId doesn't echo it: such an echo is known by its nonce,
+    /// which no earlier try used. Never a resend's: its nonce is shared with
+    /// the earlier try, whose message — delivered before this try began —
+    /// may echo late (replayed on a resume), and isn't the cancel's to take.
     private var cancelledUploadNonces: Set<String> = []
+    /// Nonces an attachment send must not be repeated with (mayResend). Never
+    /// emptied: one short string per cancel or "sent, then deleted".
+    private var unresendableNonces: Set<String> = []
+
+    /// Whether the picks of an attachment send that didn't go through may be
+    /// sent again with its nonce (ComposerResend). Not once the user
+    /// cancelled it: a cancelled send that lands anyway is deleted on
+    /// arrival (cancelledUploadAttempts and cancelledUploadNonces, which
+    /// forget it then — hence a set of its own). Nor once the server
+    /// answered that the message was sent and then deleted: the same nonce
+    /// only gets that answer again, and Send would never work — a new one
+    /// posts it anew.
+    func mayResend(_ nonce: String) -> Bool { !unresendableNonces.contains(nonce) }
 
     /// The in-flight send behind an optimistic bubble (its message id is the
     /// send's nonce), if that bubble is an attachment upload.
@@ -5481,7 +5552,9 @@ final class AppStore: ObservableObject {
     /// after a failure. Refused once every byte is up (UploadJob.cancel).
     func cancelUpload(_ nonce: String) {
         guard let job = uploadJobs[nonce], job.cancel() else { return }
-        cancelledUploadNonces.insert(nonce)
+        cancelledUploadAttempts.insert(job.attemptId)
+        if !job.isResend { cancelledUploadNonces.insert(nonce) }
+        unresendableNonces.insert(nonce)
     }
 
     /// A cancelled send reached the server anyway: delete it, so cancelled
@@ -5495,7 +5568,8 @@ final class AppStore: ObservableObject {
     /// whose message is among `rows` already (its echo reached the cache
     /// while the request was still waiting on its answer).
     private func uploadPlaceholders(in channelId: String, besides rows: [Message]) -> [Message] {
-        let landed = Set(rows.compactMap(\.nonce))
+        // Only our own rows can be one of these uploads, landed.
+        let landed = Set(rows.filter { isOwnPlaceholderEcho($0) }.compactMap(\.nonce))
         return uploadJobs.values
             .filter { $0.channelId == channelId && !landed.contains($0.id) }
             .map { $0.placeholder }
@@ -5615,24 +5689,43 @@ final class AppStore: ObservableObject {
             }
             job.setFileSizes(files.map { Int64($0.data.count) })
             job.setPhase(.uploading)
-            let message = try await api.sendMessageMultipart(
+            var message = try await api.sendMessageMultipart(
                 channelId: channel.id, content: wireCaption, nonce: nonce, files: files, replyToId: sentReplyId,
+                attemptId: job.attemptId,
                 onProgress: { @Sendable progress in
                     Task { @MainActor in job.apply(progress) }
                 }
             )
-            // The × raced the last bytes and the server answered anyway:
-            // cancelled means not sent. (The nonce stays in
-            // cancelledUploadNonces, so the gateway echo is dropped too.)
+            // The server's word on this answer, not part of the message.
+            let storedEarlier = message.repeated == true
+            message.repeated = nil
+            // The × raced the last bytes and the server answered anyway.
             if job.cancelRequested {
-                discardCancelledSend(channelId: channel.id, messageId: message.id)
-                return false
+                // Its echo came first and was dropped and deleted by this
+                // try's attemptId (MESSAGE_CREATE): this try stored it.
+                guard cancelledUploadAttempts.contains(job.attemptId) else { return false }
+                // A message this try stored: cancelled means not sent. (Its
+                // echo is dropped too: by this try's attemptId, or, from a
+                // server without send_attempts, by its nonce — there every
+                // try has a nonce of its own.)
+                guard storedEarlier else {
+                    discardCancelledSend(channelId: channel.id, messageId: message.id)
+                    return false
+                }
+                // The answer to a repeated nonce: the message an earlier try
+                // stored, delivered (and maybe read) before this one began.
+                // Not this cancel's to take back: it was sent, and shows so.
+                // (Or this try's own, stored by a request the transport
+                // replayed, with its echo still to come: then it went through
+                // before the × did, and this is the same answer.)
+                cancelledUploadAttempts.remove(job.attemptId)
+                cancelledUploadNonces.remove(nonce)
             }
             // Same landing rule as send(_:in:): still viewing this channel, or
             // selection momentarily unknown (nil) while its chat is on screen.
             if selectedChannel == nil || channel.id == selectedChannel?.id {
                 upsert(message)
-                if live.isE2EE, !caption.isEmpty { decrypted[message.id] = caption }
+                if live.isE2EE, !caption.isEmpty { seedSentText(message, wire: wireCaption, plaintext: caption) }
                 // Only the reply this send carried: not one picked meanwhile.
                 if replyingTo?.id == sentReplyId { replyingTo = nil }
             }
@@ -5641,6 +5734,12 @@ final class AppStore: ObservableObject {
             // A cancel lands here too (URLError.cancelled): the user's own
             // doing, not an error to show.
             if job.cancelRequested || Task.isCancelled { return false }
+            // This nonce's message was stored and has since been deleted (or
+            // has disappeared): Send with it again would only hear that
+            // again (mayResend).
+            if let refusal = error as? APIError, refusal.status == 409, refusal.reason == "deleted" {
+                unresendableNonces.insert(nonce)
+            }
             errorText = (error as? APIError)?.message ?? error.localizedDescription
             return false
         }
@@ -8119,6 +8218,8 @@ final class AppStore: ObservableObject {
             // entries come from live pokes and clear on open, as before.
             let pokeStateOn = features?["poke_state"] as? Bool == true
             if pokeStateEnabled != pokeStateOn { pokeStateEnabled = pokeStateOn }
+            sendAttemptsEnabled = features?["send_attempts"] as? Bool == true
+            UserDefaults.standard.set(sendAttemptsEnabled, forKey: Self.sendAttemptsKey)
             if didInitialReady {
                 // A READY after the first one means we reconnected following a
                 // drop. Re-sync state, since dispatch events were missed while
@@ -8168,7 +8269,7 @@ final class AppStore: ObservableObject {
         case "MESSAGE_CREATE":
             let message: Message
             do {
-                message = try JSONDecoder().decode(Message.self, from: data)
+                message = try ownSendIdsOnly(JSONDecoder().decode(Message.self, from: data))
             } catch {
                 // A decode failure must be LOUD in development (it
                 // silently swallowed webhook/system messages before) and
@@ -8196,11 +8297,16 @@ final class AppStore: ObservableObject {
                 return
             }
             // An attachment send the user cancelled whose last bytes beat the
-            // ×: the server posted it anyway (it doesn't de-duplicate by
-            // nonce). Cancelled means not sent — delete it rather than show it.
-            if let nonce = message.nonce, cancelledUploadNonces.contains(nonce),
-               (message.authorId ?? message.author?.id) == currentUserId {
-                cancelledUploadNonces.remove(nonce)
+            // ×: the server posted it anyway. Cancelled means not sent —
+            // delete it rather than show it. Known by the try's attemptId
+            // (or, from a server that doesn't echo one, a first try's nonce);
+            // never by a resend's nonce alone, which an earlier try's
+            // delivered message carries too (cancelledUploadNonces).
+            if (message.authorId ?? message.author?.id) == currentUserId,
+               message.attemptId.map({ cancelledUploadAttempts.contains($0) }) == true
+                || message.nonce.map({ cancelledUploadNonces.contains($0) }) == true {
+                if let attemptId = message.attemptId { cancelledUploadAttempts.remove(attemptId) }
+                if let nonce = message.nonce { cancelledUploadNonces.remove(nonce) }
                 discardCancelledSend(channelId: message.channelId, messageId: message.id)
                 return
             }
@@ -8879,8 +8985,29 @@ final class AppStore: ObservableObject {
     /// it is OUR send reconciling, not something new past the gap.
     private func holdsRow(for message: Message) -> Bool {
         if messagesById[message.id] != nil { return true }
-        guard let nonce = message.nonce else { return false }
+        guard let nonce = message.nonce, isOwnPlaceholderEcho(message) else { return false }
         return messages.contains { $0.id == nonce && $0.sendState != nil }
+    }
+
+    /// A message as it comes in: the nonce and attemptId mean something only
+    /// on our own (every member gets them, and anyone can send any nonce), so
+    /// anyone else's loses them, and no row of theirs — the open conversation,
+    /// the cache, uploadPlaceholders — can be taken for one of our sends.
+    private func ownSendIdsOnly(_ message: Message) -> Message {
+        guard let me = currentUserId, (message.authorId ?? message.author?.id) != me else { return message }
+        var theirs = message
+        theirs.nonce = nil
+        theirs.attemptId = nil
+        return theirs
+    }
+
+    /// A message that may stand for one of our placeholders: ours. Every
+    /// member of the channel gets a send's nonce, and anyone can send any
+    /// nonce, so someone else's message never replaces our row. (Before we
+    /// know who we are, our placeholders carry no author either: as before.)
+    private func isOwnPlaceholderEcho(_ message: Message) -> Bool {
+        guard let me = currentUserId else { return true }
+        return (message.authorId ?? message.author?.id) == me
     }
 
     private func upsert(_ message: Message) {
@@ -8895,7 +9022,7 @@ final class AppStore: ObservableObject {
         }
         // If this confirmed message echoes the nonce of an optimistic
         // placeholder, replace the placeholder in place (its id == the nonce).
-        if let nonce = message.nonce,
+        if let nonce = message.nonce, isOwnPlaceholderEcho(message),
            let phIdx = messages.firstIndex(where: { $0.id == nonce && $0.sendState != nil }) {
             var confirmed = message
             // A racing REST reconcile may ALREADY have appended this same server
@@ -8907,19 +9034,32 @@ final class AppStore: ObservableObject {
             // poll makes this race routine, so evict the twin — but carry over any
             // per-self state it accumulated first (a reaction can land inside the
             // window), since `message` is the creation-time DTO and has none.
-            if let dupIdx = messages.indices.first(where: {
-                $0 != phIdx && messages[$0].id == message.id
-            }) {
+            //
+            // Where it goes is ConfirmedLanding's call: usually the
+            // placeholder's slot, but a repeated nonce (a resend:
+            // ComposerResend) can be answered with a message stored long
+            // before, above everything that came after it — in the
+            // placeholder's slot, at the bottom, it would read as the newest
+            // and carry the receipt. Placed among confirmed rows only: other
+            // sends still on their way keep their slots.
+            switch ConfirmedLanding.of(
+                id: message.id, createdAt: message.createdAt, placeholderAt: phIdx,
+                in: messages.map { (id: $0.id, createdAt: $0.createdAt) }, hasMoreOlder: hasMoreMessages
+            ) {
+            case .twin(let dupIdx):
                 confirmed = preservingSelfState(confirmed, from: messages[dupIdx])
-                messages.remove(at: dupIdx)
-            }
-            // `remove(at:)` may have shifted the placeholder, so re-find it rather
-            // than trusting the stale `phIdx`.
-            if let idx = messages.firstIndex(where: { $0.id == nonce && $0.sendState != nil }) {
-                messages[idx] = confirmed
-            } else {
-                messages.append(confirmed)
-                messages.sort { $0.createdAt < $1.createdAt }
+                messages[dupIdx] = confirmed
+                messages.remove(at: phIdx)
+            case .placeholder(let twinIdx):
+                if let twinIdx { confirmed = preservingSelfState(confirmed, from: messages[twinIdx]) }
+                messages[phIdx] = confirmed
+                if let twinIdx { messages.remove(at: twinIdx) }
+            case .move(let to):
+                messages.remove(at: phIdx)
+                messages.insert(confirmed, at: to)
+            case .drop:
+                messages.remove(at: phIdx)
+                return
             }
             decryptOne(confirmed)
             return

@@ -28,6 +28,13 @@ final class UploadJob: ObservableObject, Identifiable {
     /// `zk-upload://<nonce>/<i>` attachment urls stand for. nil for videos
     /// and documents, which show a bar row instead.
     let previews: [UIImage?]
+    /// This try of the send: fresh each time, even when `id` (the nonce)
+    /// repeats an earlier try's. The server echoes it on the MESSAGE_CREATE
+    /// of a message this try stored (AppStore.cancelUpload).
+    let attemptId: String
+    /// The nonce repeats an earlier try's (ComposerResend), whose message may
+    /// be on the server already.
+    let isResend: Bool
 
     @Published private(set) var phase: UploadPhase = .preparing(nil)
     @Published private(set) var sent: Int64 = 0
@@ -45,11 +52,14 @@ final class UploadJob: ObservableObject, Identifiable {
     /// The request attempt the readings belong to (see UploadProgress).
     private var attempt = 0
 
-    init(id: String, channelId: String, placeholder: Message, previews: [UIImage?]) {
+    init(id: String, channelId: String, placeholder: Message, previews: [UIImage?],
+         attemptId: String, isResend: Bool) {
         self.id = id
         self.channelId = channelId
         self.placeholder = placeholder
         self.previews = previews
+        self.attemptId = attemptId
+        self.isResend = isResend
         self.perFile = Array(repeating: 0, count: previews.count)
     }
 

@@ -160,6 +160,10 @@ struct MessageListView: View {
     @State private var showFileImporter = false
     @State private var showCamera = false
     @State private var pendingAttachments: [PendingAttachment] = []
+    /// A send that may already be on the server, which Send repeats with its
+    /// nonce while the composer holds it unchanged: a share the share sheet
+    /// couldn't finish, or the picks a failed attachment send put back.
+    @State private var resend: ComposerResend?
     @State private var showPollSheet = false
     @State private var showStickers = false
     @State private var showSchedule = false
@@ -2359,8 +2363,16 @@ struct MessageListView: View {
                             .frame(width: 56, height: 56)
                         }
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
+                    // The × sits 6pt up and 6pt right of its chip, and the
+                    // scroll view clips whatever pokes outside the row: with
+                    // 2pt above, the top of every badge was cut flat. 8 on
+                    // top and on the trailing end gives it room (the end
+                    // matters once the row scrolls); leading stays 4 so the
+                    // chips line up with the text box.
+                    .padding(.leading, 4)
+                    .padding(.trailing, 8)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
                 }
             }
 
@@ -2515,6 +2527,9 @@ struct MessageListView: View {
                 }
                 return
             }
+            // Here, after the Return key's send: a newline on the end isn't
+            // an edit, and that send is what repeats the nonce.
+            dropStaleResend()
             guard !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             if Date().timeIntervalSince(lastTypingSent) > 3 {
                 lastTypingSent = Date()
@@ -2523,7 +2538,9 @@ struct MessageListView: View {
         }
         .onChange(of: store.replyingTo) { _, newValue in
             if newValue != nil { composerFocused = true }
+            dropStaleResend()
         }
+        .onChange(of: pendingAttachments.map(\.id)) { _, _ in dropStaleResend() }
         .sheet(isPresented: $showPollSheet) {
             CreatePollSheet()
         }
@@ -2686,6 +2703,21 @@ struct MessageListView: View {
         return "Someone"
     }
 
+    /// A resend (ComposerResend) holds only while the composer holds exactly
+    /// that send. Once it doesn't — a character typed or deleted, a pick
+    /// added or removed, a reply chosen, the text scheduled or cleared — it is
+    /// a different message for good, even if put back as it was: a later
+    /// Send of the same words is a send of its own, not a repeat of the
+    /// first one.
+    private func dropStaleResend() {
+        guard let pending = resend else { return }
+        if pending.nonce(
+            channelId: channel.id, text: draft, attachmentIds: pendingAttachments.map(\.id),
+            replyToId: store.replyingTo?.id) == nil {
+            resend = nil
+        }
+    }
+
     private func send() {
         // Sending dismisses the keyboard (mirrors iMessage/Discord).
         composerFocused = false
@@ -2704,6 +2736,18 @@ struct MessageListView: View {
             // upload restores the picks instead of silently losing them.
             let saved = pendingAttachments
             let caption = draft
+            let replyId = store.replyingTo?.id
+            // The same picks, caption and reply as a send that may already be
+            // on the server: its nonce again (ComposerResend). Else a new one.
+            // Only on a server with send_attempts (AppStore.sendAttemptsEnabled):
+            // an older one stores each try anew anyway, and a cancel there
+            // can only tell its own try's message by a nonce of its own.
+            let repeatNonce = store.sendAttemptsEnabled
+                ? resend?.nonce(
+                    channelId: channel.id, text: caption, attachmentIds: saved.map(\.id), replyToId: replyId)
+                : nil
+            let nonce = repeatNonce ?? UUID().uuidString
+            resend = nil
             draft = ""
             pendingAttachments = []
             pickerItems = []
@@ -2716,20 +2760,38 @@ struct MessageListView: View {
                     // draws under its progress rings.
                     previews: saved.map(\.preview),
                     caption: caption,
-                    in: channel
+                    in: channel,
+                    nonce: nonce,
+                    isResend: repeatNonce != nil
                 )
                 if !ok {
                     await MainActor.run {
                         pendingAttachments = saved
                         if draft.isEmpty { draft = caption }
+                        // It may have landed even so (an error after the
+                        // server stored it, a connection lost after the
+                        // bytes went up): Send again, unchanged, is a retry
+                        // with this nonce, answered with the stored message
+                        // if there is one. Not after a cancel, or "sent,
+                        // then deleted" (mayResend).
+                        resend = store.mayResend(nonce)
+                            ? ComposerResend(
+                                nonce: nonce, channelId: channel.id, text: caption,
+                                attachmentIds: saved.map(\.id), replyToId: replyId)
+                            : nil
                     }
                 }
             }
         } else {
             let content = applySlashTransform(draft).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !content.isEmpty else { return }
+            // A share the sheet couldn't finish, unchanged: its nonce. (A
+            // failed text send keeps its own on the bubble's Retry.)
+            let nonce = resend?.nonce(
+                channelId: channel.id, text: draft, attachmentIds: [], replyToId: store.replyingTo?.id)
+            resend = nil
             draft = ""
-            Task { await store.send(content, in: channel) }
+            Task { await store.send(content, in: channel, nonce: nonce) }
         }
     }
 
@@ -2951,6 +3013,8 @@ struct MessageListView: View {
         guard share.channelId == nil || share.channelId == channel.id,
               store.isShowingMessages(of: channel) else { return }
         store.pendingShare = nil
+        // Into an empty composer, the composer then holds just the share.
+        let wasEmpty = draft.isEmpty && pendingAttachments.isEmpty && store.replyingTo == nil
         if let text = share.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
             draft = draft.isEmpty ? text : draft + "\n" + text
         }
@@ -2964,6 +3028,18 @@ struct MessageListView: View {
                 data: file.data, filename: file.filename,
                 mime: type?.preferredMIMEType ?? "application/octet-stream",
                 isVideo: isVideo, preview: preview))
+        }
+        // The share sheet sent this share and it may have landed (a failed
+        // upload, re-staged; "Save for Zekktris" after a failure): Send,
+        // with nothing changed, repeats that send's nonce, so a copy already
+        // on the server is answered rather than posted again. Only in the
+        // conversation it was sent to, and only if it is all the composer
+        // holds — added to a draft, it is a different message.
+        if wasEmpty, let sent = share.resend, sent.channelId == channel.id,
+           !draft.isEmpty || !pendingAttachments.isEmpty {
+            resend = ComposerResend(
+                nonce: sent.nonce, channelId: channel.id, text: draft,
+                attachmentIds: pendingAttachments.map(\.id), replyToId: nil)
         }
     }
 

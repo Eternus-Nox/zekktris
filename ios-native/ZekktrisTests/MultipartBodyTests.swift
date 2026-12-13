@@ -92,6 +92,7 @@ final class MultipartBodyTests: XCTestCase {
         XCTAssertNil(json["attachments"])
         XCTAssertNil(json["notARead"])
         XCTAssertNil(json["voiceMessage"])
+        XCTAssertNil(json["attemptId"])
     }
 
     /// Positional: null for a file with nothing to say, sparse keys otherwise.
@@ -123,6 +124,15 @@ final class MultipartBodyTests: XCTestCase {
         let json = try object(MultipartMessageBody.payloadJSON(
             content: "x", nonce: "n", replyToId: nil, attachments: [], notARead: true))
         XCTAssertEqual(json["notARead"] as? Bool, true)
+    }
+
+    /// Each try of a send says which it is (AppStore.cancelUpload), beside
+    /// the nonce it may share with an earlier try.
+    func testAttemptIdOnlyWhenGiven() throws {
+        let json = try object(MultipartMessageBody.payloadJSON(
+            content: "x", nonce: "n", replyToId: nil, attachments: [], attemptId: "try-2"))
+        XCTAssertEqual(json["attemptId"] as? String, "try-2")
+        XCTAssertEqual(json["nonce"] as? String, "n")
     }
 
     /// UploadFile.meta is what APIClient sends for each file.

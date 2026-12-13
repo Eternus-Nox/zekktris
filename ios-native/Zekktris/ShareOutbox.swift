@@ -71,19 +71,55 @@ enum ShareHandoff {
 
     // MARK: Staging
 
-    /// Stage a share for the app. Only property-list values may go into
-    /// UserDefaults, so absent fields are left out rather than stored as nil.
-    /// False when the App Group isn't available (not provisioned) — the app
-    /// could never see the payload — or there was nothing to stage. A share
-    /// staged before and not yet picked up is replaced, and its files go.
+    /// Stage a share for the app. False when the App Group isn't available
+    /// (not provisioned) — the app could never see the payload — or there was
+    /// nothing to stage. A share staged before and not yet picked up is
+    /// replaced, and its files go.
+    ///
+    /// `nonce` is the one the share sheet sent this share with, when it did
+    /// and the send may have reached the server (see `stagedPayload`).
     @discardableResult
-    static func stage(channelId: String?, text: String?, files: [String]) -> Bool {
-        guard inboxURL != nil, let d = defaults else { return false }
-        guard text?.isEmpty == false || !files.isEmpty else { return false }
-        let previous = stagedFiles().filter { !files.contains($0) }
-        var payload: [String: Any] = ["files": files, "at": Date().timeIntervalSince1970]
+    static func stage(channelId: String?, text: String?, files: [String], nonce: String? = nil) -> Bool {
+        stage(stagedPayload(channelId: channelId, text: text, files: files, nonce: nonce))
+    }
+
+    /// What `stage` writes under `stagedKey`; nil when there is nothing to
+    /// stage. Only property-list values may go into UserDefaults, so absent
+    /// fields are left out rather than stored as nil.
+    ///
+    /// "nonce": the share sheet's send of this share that may have reached
+    /// the server even though it failed (a 5xx, a connection that dropped
+    /// after the body went out). The app sends the share with it while the
+    /// composer holds it unchanged (ComposerResend), and the server answers a
+    /// repeat of a nonce with the message it stored (migration 0139): a share
+    /// that did land arrives once, not twice.
+    static func stagedPayload(
+        channelId: String?, text: String?, files: [String], nonce: String?, at date: Date = Date()
+    ) -> [String: Any]? {
+        guard text?.isEmpty == false || !files.isEmpty else { return nil }
+        var payload: [String: Any] = ["files": files, "at": date.timeIntervalSince1970]
         if let channelId, !channelId.isEmpty { payload["channelId"] = channelId }
         if let text, !text.isEmpty { payload["text"] = text }
+        if let nonce = validNonce(nonce) { payload["nonce"] = nonce }
+        return payload
+    }
+
+    /// A nonce as the server keeps one (messages.client_nonce, and the
+    /// route's /^[\x20-\x7e]+$/ with its 64-character cap): 1–64 printable
+    /// ASCII characters. Anything else is left out, and the app sends with a
+    /// fresh one.
+    static func validNonce(_ nonce: String?) -> String? {
+        guard let nonce, (1...64).contains(nonce.utf8.count),
+              nonce.utf8.allSatisfy({ (0x20...0x7E).contains($0) }) else { return nil }
+        return nonce
+    }
+
+    /// Stage a payload built by `stagedPayload` (nil: nothing to stage).
+    @discardableResult
+    static func stage(_ payload: [String: Any]?) -> Bool {
+        guard inboxURL != nil, let d = defaults, let payload else { return false }
+        let files = (payload["files"] as? [String]) ?? []
+        let previous = stagedFiles().filter { !files.contains($0) }
         d.set(payload, forKey: stagedKey)
         // Only once this share is in place: those files belonged to the one
         // it replaced. Never the whole inbox — a share the app already took
@@ -147,6 +183,11 @@ struct ShareOutboxRecord: Codable, Equatable {
     /// The share's working folder in ShareOutbox/ (prepared copies).
     let workDir: String
     let createdAt: Date
+    /// The nonce in the body. A failed upload may still have stored the
+    /// message, so the re-stage carries it to the app, whose Send repeats it
+    /// (ShareHandoff.stagedPayload). nil in a record an older share sheet
+    /// wrote: Codable reads a missing optional as nil.
+    let nonce: String?
 
     static func url(forSession sessionId: String) -> URL? {
         guard ShareHandoff.isPlainName(sessionId) else { return nil }
@@ -178,10 +219,16 @@ struct ShareOutboxRecord: Codable, Equatable {
     }
 
     /// Put the share back where the app picks it up, aimed at the same
-    /// conversation, for the user to send from there.
+    /// conversation, for the user to send from there — with the upload's
+    /// nonce, so that if the upload did land, that send is answered with it.
     @discardableResult
     func restage() -> Bool {
-        ShareHandoff.stage(channelId: channelId, text: text, files: keptFiles)
+        ShareHandoff.stage(stagedPayload())
+    }
+
+    /// What `restage` stages.
+    func stagedPayload(at date: Date = Date()) -> [String: Any]? {
+        ShareHandoff.stagedPayload(channelId: channelId, text: text, files: keptFiles, nonce: nonce, at: date)
     }
 
     /// The upload failed with the sheet already closed: put the share back
@@ -307,13 +354,36 @@ enum ShareRules {
 
     /// Whether a send the server answered with `status` (not 2xx, not 401)
     /// may go again as it is. Only a 4xx: the server turned it away before
-    /// storing anything (403, 404, 413, 429…) — and not 408, which a proxy can
-    /// send after the request reached the server. A 5xx (an error after the
+    /// storing anything (403, 404, 413, 429…), or, for a 409, stored it
+    /// already, so going again only gets the same answer or the stored
+    /// message. ("Sent, then deleted" is settled before this is asked:
+    /// wasSentThenDeleted.) Not 408, which a proxy can send
+    /// after the request reached the server. A 5xx (an error after the
     /// insert, an API restart, Cloudflare's 524 for an upload the origin took
-    /// over 100 s to answer) may have stored the message, and the server
-    /// doesn't de-duplicate, so trying again could post it twice.
+    /// over 100 s to answer) may have stored the message, and a server before
+    /// migration 0139 would store the retry as a second one. (A current one
+    /// answers a retry with the same nonce with the stored message, or, if it
+    /// failed after storing but before sending, has withdrawn that message, so
+    /// the retry is the only copy.) Such a send isn't repeated from the
+    /// sheet: it goes to the app with its nonce (ShareOutboxRecord.restage,
+    /// "Save for Zekktris"), and Send there repeats that nonce while the
+    /// share is unchanged — the user can check the conversation first.
     static func isSafeToRetry(httpStatus status: Int) -> Bool {
         (400..<500).contains(status) && status != 408
+    }
+
+    /// The server's answer that the message under this send's nonce was
+    /// stored, and then deleted or disappeared: 409, `details.reason`
+    /// "deleted". It was delivered, so the share is done — not a failure to
+    /// hand to the app or to retry: the same nonce only hears this again,
+    /// and a new one would post it a second time. (The Watch counts it as
+    /// sent too.)
+    static func wasSentThenDeleted(httpStatus status: Int, body: Data) -> Bool {
+        guard status == 409,
+              let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let error = root["error"] as? [String: Any],
+              let details = error["details"] as? [String: Any] else { return false }
+        return details["reason"] as? String == "deleted"
     }
 
     /// Whether the sheet can send this share itself, checked before Send.

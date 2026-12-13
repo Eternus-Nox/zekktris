@@ -189,8 +189,10 @@ final class ShareRulesTests: XCTestCase {
         XCTAssertNil(ShareRules.target(conversationId: nil, personHandles: ["mailto:sam@example.com"], in: list))
     }
 
-    /// "Try again" only where nothing can have been stored: a 5xx may have
-    /// posted the message, and a second send would post it twice.
+    /// "Try again" only after a 4xx: the server turned the send away, or (a
+    /// 409) holds it already under this nonce, so going again can't post it
+    /// twice. A 5xx may have posted the message, and a server from before
+    /// migration 0139 would post the retry as a second one.
     func testRetryOnlyAfterARefusal() {
         for status in [400, 403, 404, 409, 413, 422, 429] {
             XCTAssertTrue(ShareRules.isSafeToRetry(httpStatus: status), "\(status)")
@@ -198,6 +200,18 @@ final class ShareRulesTests: XCTestCase {
         for status in [408, 500, 502, 503, 504, 520, 522, 524, 200, 302] {
             XCTAssertFalse(ShareRules.isSafeToRetry(httpStatus: status), "\(status)")
         }
+    }
+
+    /// "Sent, then deleted" (409, reason "deleted") was delivered: the share
+    /// is done, never handed back or retried. Any other 409 isn't that.
+    func testSentThenDeletedIsKnownByItsReason() {
+        let deleted = Data(#"{"error":{"code":"CONFLICT","message":"This message was sent, then deleted","details":{"reason":"deleted"}}}"#.utf8)
+        XCTAssertTrue(ShareRules.wasSentThenDeleted(httpStatus: 409, body: deleted))
+        XCTAssertFalse(ShareRules.wasSentThenDeleted(httpStatus: 500, body: deleted))
+        let alreadySent = Data(#"{"error":{"code":"CONFLICT","message":"x","details":{"reason":"already_sent"}}}"#.utf8)
+        XCTAssertFalse(ShareRules.wasSentThenDeleted(httpStatus: 409, body: alreadySent))
+        XCTAssertFalse(ShareRules.wasSentThenDeleted(httpStatus: 409, body: Data(#"{"error":{"message":"x"}}"#.utf8)))
+        XCTAssertFalse(ShareRules.wasSentThenDeleted(httpStatus: 409, body: Data("not json".utf8)))
     }
 
     // MARK: Staging
@@ -221,13 +235,84 @@ final class ShareRulesTests: XCTestCase {
     }
 
     func testOutboxRecordRoundTrips() throws {
+        for nonce in ["6F9619FF-8B86-D011-B42D-00C04FC964FF", nil] {
+            let record = ShareOutboxRecord(
+                sessionId: ShareHandoff.sessionPrefix + "abc", channelId: "10", channelName: "Sam",
+                keptFiles: ["a", "b"], text: nil, bodyFile: "abc.body", workDir: "work-abc",
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000), nonce: nonce)
+            let decoded = try JSONDecoder().decode(ShareOutboxRecord.self, from: JSONEncoder().encode(record))
+            XCTAssertEqual(decoded, record)
+            XCTAssertEqual(decoded.nonce, nonce)
+            XCTAssertTrue(record.sessionId.hasPrefix("com.zekktris.native.share."))
+        }
+    }
+
+    /// A record an older share sheet wrote has no nonce: it still reads, and
+    /// its re-stage simply has none (the app sends with a fresh one).
+    func testOutboxRecordFromAnOlderSheetStillDecodes() throws {
+        let original = ShareOutboxRecord(
+            sessionId: ShareHandoff.sessionPrefix + "old", channelId: "10", channelName: "Sam",
+            keptFiles: ["a"], text: "hi", bodyFile: "old.body", workDir: "work-old",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000), nonce: "N")
+        var json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        json["nonce"] = nil
+        let decoded = try JSONDecoder().decode(
+            ShareOutboxRecord.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(decoded.nonce)
+        XCTAssertEqual(decoded.sessionId, original.sessionId)
+        XCTAssertEqual(decoded.keptFiles, ["a"])
+        XCTAssertEqual(decoded.text, "hi")
+        XCTAssertNil(decoded.stagedPayload()?["nonce"])
+    }
+
+    /// A failed upload goes back to the app with its nonce, so the app's Send
+    /// repeats it: if the upload did land, the server answers with that
+    /// message instead of storing a second.
+    func testRestageKeepsTheNonce() throws {
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
         let record = ShareOutboxRecord(
             sessionId: ShareHandoff.sessionPrefix + "abc", channelId: "10", channelName: "Sam",
-            keptFiles: ["a", "b"], text: nil, bodyFile: "abc.body", workDir: "work-abc",
-            createdAt: Date(timeIntervalSince1970: 1_700_000_000))
-        let decoded = try JSONDecoder().decode(ShareOutboxRecord.self, from: JSONEncoder().encode(record))
-        XCTAssertEqual(decoded, record)
-        XCTAssertTrue(record.sessionId.hasPrefix("com.zekktris.native.share."))
+            keptFiles: ["a", "b"], text: "look", bodyFile: "abc.body", workDir: "work-abc",
+            createdAt: at, nonce: "6F9619FF-8B86-D011-B42D-00C04FC964FF")
+        let payload = try XCTUnwrap(record.stagedPayload(at: at))
+        XCTAssertEqual(payload["nonce"] as? String, "6F9619FF-8B86-D011-B42D-00C04FC964FF")
+        XCTAssertEqual(payload["channelId"] as? String, "10")
+        XCTAssertEqual(payload["text"] as? String, "look")
+        XCTAssertEqual(payload["files"] as? [String], ["a", "b"])
+        XCTAssertEqual(payload["at"] as? TimeInterval, at.timeIntervalSince1970)
+        // What the app reads back (consumeStagedShare).
+        XCTAssertEqual(ShareHandoff.validNonce(payload["nonce"] as? String), record.nonce)
+        // Property-list values only, or UserDefaults refuses the whole thing.
+        XCTAssertTrue(PropertyListSerialization.propertyList(payload, isValidFor: .binary))
+    }
+
+    func testStagedPayload() {
+        XCTAssertNil(ShareHandoff.stagedPayload(channelId: "10", text: nil, files: [], nonce: "N"),
+                     "nothing to stage")
+        XCTAssertNil(ShareHandoff.stagedPayload(channelId: "10", text: "", files: [], nonce: nil))
+        let saved = ShareHandoff.stagedPayload(channelId: nil, text: "hi", files: [], nonce: nil)
+        XCTAssertEqual(saved?["text"] as? String, "hi")
+        XCTAssertNil(saved?["channelId"])
+        XCTAssertNil(saved?["nonce"])
+        let withNonce = ShareHandoff.stagedPayload(channelId: "", text: nil, files: ["a"], nonce: "N-1")
+        XCTAssertNil(withNonce?["channelId"], "an empty id is no conversation")
+        XCTAssertEqual(withNonce?["nonce"] as? String, "N-1")
+    }
+
+    /// The server keeps 1–64 printable ASCII characters; anything else isn't
+    /// staged (or read back), and the app's send gets a fresh nonce.
+    func testValidNonce() {
+        XCTAssertEqual(ShareHandoff.validNonce("6F9619FF-8B86-D011-B42D-00C04FC964FF"),
+                       "6F9619FF-8B86-D011-B42D-00C04FC964FF")
+        XCTAssertEqual(ShareHandoff.validNonce("a b"), "a b")
+        XCTAssertEqual(ShareHandoff.validNonce(String(repeating: "x", count: 64)), String(repeating: "x", count: 64))
+        XCTAssertNil(ShareHandoff.validNonce(nil))
+        XCTAssertNil(ShareHandoff.validNonce(""))
+        XCTAssertNil(ShareHandoff.validNonce(String(repeating: "x", count: 65)))
+        XCTAssertNil(ShareHandoff.validNonce("tab\there"))
+        XCTAssertNil(ShareHandoff.validNonce("é"))
+        XCTAssertNil(ShareHandoff.validNonce("line\n"))
     }
 
     // MARK: Tokens

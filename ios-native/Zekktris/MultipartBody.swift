@@ -63,12 +63,15 @@ struct MultipartMessageBody {
     /// `notARead` is for a send made with the conversation never on screen
     /// (the share sheet): it must not start the countdown of a disappearing
     /// message nobody has seen. Left out when false, as it always was.
+    /// `attemptId`: this try of the send, fresh each time even when the nonce
+    /// repeats (AppStore.cancelUpload). Left out when nil.
     static func payloadJSON(
         content: String, nonce: String, replyToId: String?,
         voiceMessage: [String: Any]? = nil, attachments: [AttachmentMeta],
-        notARead: Bool = false
+        notARead: Bool = false, attemptId: String? = nil
     ) throws -> Data {
         var payload: [String: Any] = ["content": content, "nonce": nonce]
+        if let attemptId { payload["attemptId"] = attemptId }
         if let rid = replyToId { payload["replyToId"] = rid } else { payload["replyToId"] = NSNull() }
         if let vm = voiceMessage { payload["voiceMessage"] = vm }
         let attMeta: [Any] = attachments.map { m in

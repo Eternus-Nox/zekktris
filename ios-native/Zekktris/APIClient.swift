@@ -1482,6 +1482,7 @@ final class APIClient {
     func sendMessageMultipart(
         channelId: String, content: String, nonce: String, files: [UploadFile],
         replyToId: String? = nil, voiceMessage: [String: Any]? = nil,
+        attemptId: String? = nil,
         onProgress: (@Sendable (UploadProgress) -> Void)? = nil
     ) async throws -> Message {
         let path = "/channels/\(channelId)/messages"
@@ -1493,7 +1494,7 @@ final class APIClient {
         // .payloadJSON, which the share extension's sends use too).
         let payloadJSON = try MultipartMessageBody.payloadJSON(
             content: content, nonce: nonce, replyToId: replyToId,
-            voiceMessage: voiceMessage, attachments: files.map(\.meta))
+            voiceMessage: voiceMessage, attachments: files.map(\.meta), attemptId: attemptId)
 
         // payload_json, then files[i] (each E2EE image followed by its
         // thumbs[i]) — byte-identical to the body this used to build inline.

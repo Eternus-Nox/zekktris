@@ -223,7 +223,7 @@ object Pokes {
      * nonce on its echo; a scheduled message firing carries none and doesn't
      * answer it (the server leaves it pending), and neither do the pet and
      * disappearing-timer notices. A send from one of our devices that sends
-     * no nonce (Siri, the watch) still clears it, through POKE_STATE.
+     * no nonce (Siri, Shortcuts) still clears it, through POKE_STATE.
      */
     fun answeredBy(m: Message, meId: String?, isOneToOneDm: Boolean): Boolean {
         if (!isOneToOneDm || meId == null) return false

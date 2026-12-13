@@ -1,15 +1,18 @@
 -- Idempotent message sends: the client's nonce, stored and unique per sender
 -- per channel, so a send that is POSTed twice is stored once.
 --
--- Every app puts a fresh random nonce on each send (a UUID on iOS, Android and
--- the share sheet; `local-<ms>-<random>` on web and desktop, `fwd-<ms>-<random>`
--- for a web forward). A send that goes out again by itself (the iPhone app's
--- replay, an HTTP stack's re-send, the share sheet's retry) repeats it, and so
--- does Retry on a failed text message in every app and on any failed send on
--- web and desktop. Not yet covered: sends from the Apple Watch carry none, and
--- a send made again by hand gets a new nonce: photos, files or a voice note
--- sent again from the iPhone or Android composer after a failure, and a share
--- that failed in the share sheet, sent again from the app.
+-- Every app puts a fresh random nonce on each send (a UUID on iOS, Android,
+-- the Apple Watch's composer and the share sheet; `local-<ms>-<random>` on web
+-- and desktop, `fwd-<ms>-<random>` for a web forward). A send that goes out
+-- again by itself (the iPhone app's replay, an HTTP stack's re-send, the share
+-- sheet's retry) repeats it, and so does sending it again by hand: Retry on a
+-- failed text message in every app (the watch's composer included) and on any
+-- failed send on web and desktop, Send again on photos or files put back in
+-- the iPhone composer after a failed send, and Send on a share that failed in
+-- the share sheet, finished from the app. Not yet covered: Siri and Shortcuts
+-- sends from the watch carry none, and a voice note sent again from the
+-- iPhone, or photos, files or a voice note sent again from the Android
+-- composer, get a new nonce.
 -- Until now the server only echoed the nonce back. A
 -- send whose request reached the server but whose answer didn't make it back
 -- (a Wi-Fi to cellular handoff, a dropped tunnel connection, an app suspended

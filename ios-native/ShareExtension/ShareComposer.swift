@@ -51,9 +51,14 @@ struct ShareItem: Identifiable, Equatable, Sendable {
 ///    the intent token when the server granted it uploads ('dm-upload'), else
 ///    the access-token copy while it is fresh, else staged.
 ///
-/// Nothing leaves the device until Send is tapped, and Send works once: the
-/// server doesn't de-duplicate sends, so a body that may have arrived is
-/// never sent again by itself. Cancel (or swiping the sheet away) before the
+/// Nothing leaves the device until Send is tapped, and Send works once: a
+/// body that may have arrived is never sent again by itself, because a
+/// server before migration 0139 doesn't recognise a repeat of a send and
+/// would post it twice. Handed to the app instead (a failed upload is
+/// re-staged; "Save for Zekktris" after a failure), the share keeps its
+/// nonce (`sendNonce`), and the app's Send repeats it while the share is
+/// unchanged: a current server answers that with the message it stored, if
+/// the first send landed. Cancel (or swiping the sheet away) before the
 /// upload is handed over stops the send at its next step and deletes what it
 /// made — nothing cancelled is ever uploaded. Nothing is donated from here
 /// either (the app owns the sign-out and supervision rules for donations).
@@ -110,6 +115,18 @@ final class ShareComposer: ObservableObject {
     /// After a failure: whether sending the same body again is safe (nothing
     /// went out, or the server refused it).
     @Published private(set) var canRetry = false
+    /// This share's nonce, one for every attempt: the text POST, the upload's
+    /// body and "Try again" all carry it, and so does a hand-over to the app
+    /// (a re-staged failure, "Save for Zekktris"), where Send repeats it
+    /// while the share is unchanged. The server answers a repeat of a nonce
+    /// with the message it stored (migration 0139), so a send that failed
+    /// after it landed arrives once. The caption and the recipient can change
+    /// after Send only when the send came back to composing before anything
+    /// carrying the nonce reached the server (the conversation re-check, a
+    /// file the sheet can't send), or after the server refused it: nothing is
+    /// stored under the nonce then, so the next Send reusing it posts afresh.
+    /// A share is text or files, never both by turns.
+    let sendNonce = UUID().uuidString
 
     let palette: ThemePalette
     /// Recent 1:1 DMs from the App Group, for the picker until the server's
@@ -418,7 +435,7 @@ final class ShareComposer: ObservableObject {
         req.timeoutInterval = 30
         let body: [String: Any] = [
             "content": wire,
-            "nonce": UUID().uuidString,
+            "nonce": sendNonce,
             // Sent with the conversation never on screen, so not a read: it
             // must not start the countdown of a disappearing message nobody
             // has seen.
@@ -435,6 +452,10 @@ final class ShareComposer: ObservableObject {
         let status = answer.response.statusCode
         if (200..<300).contains(status) {
             shareLog.info("text share sent")
+            succeed()
+        } else if ShareRules.wasSentThenDeleted(httpStatus: status, body: answer.data) {
+            // Delivered, then deleted before the answer came: it was sent.
+            shareLog.notice("text share answered: sent, then deleted")
             succeed()
         } else if status == 401 {
             fail(ShareBlock.signedOut.message, retry: false)
@@ -556,7 +577,7 @@ final class ShareComposer: ObservableObject {
         let boundary = "ZkBoundary-\(UUID().uuidString)"
         let plan = ShareBodyPlan(
             files: prepared, key: target.isE2EE ? key : nil, caption: wireCaption,
-            nonce: UUID().uuidString, boundary: boundary, bodyURL: bodyURL)
+            nonce: sendNonce, boundary: boundary, bodyURL: bodyURL)
         if target.isE2EE { phase = .encrypting(1, prepared.count) }
         let task = Task.detached(priority: .userInitiated) {
             try? ShareBodyPlan.write(plan, onFile: { @Sendable i, n in
@@ -587,7 +608,7 @@ final class ShareComposer: ObservableObject {
         let record = ShareOutboxRecord(
             sessionId: sessionId, channelId: target.id, channelName: target.name,
             keptFiles: items.map(\.id), text: text.isEmpty ? nil : text,
-            bodyFile: bodyName, workDir: workName, createdAt: Date())
+            bodyFile: bodyName, workDir: workName, createdAt: Date(), nonce: sendNonce)
         do {
             try record.save()
         } catch {
@@ -658,14 +679,24 @@ final class ShareComposer: ObservableObject {
                 fail("Couldn't reach Zekktris. Check your connection and try again.", retry: true)
             } else {
                 // Bytes went out: the message may be there. Not sent again
-                // by itself — the server doesn't de-duplicate.
+                // by itself — a server before migration 0139 would post it
+                // twice. "Save for Zekktris" hands it to the app with its
+                // nonce, and a current server answers Send there with the
+                // stored message if this one did land.
                 fail("The connection dropped while sending, so it may not have arrived. Check the conversation in Zekktris before sending it again.", retry: false)
             }
             return
         }
         let code = status ?? 0
-        if (200..<300).contains(code) {
-            shareLog.info("file share sent")
+        // Sent — or delivered, then deleted before the answer came, which
+        // is no failure to retry or to hand to the app.
+        let sentThenDeleted = ShareRules.wasSentThenDeleted(httpStatus: code, body: data)
+        if (200..<300).contains(code) || sentThenDeleted {
+            if sentThenDeleted {
+                shareLog.notice("file share answered: sent, then deleted")
+            } else {
+                shareLog.info("file share sent")
+            }
             record?.clear(keepingOriginals: false)
             record = nil
             succeed()
@@ -697,8 +728,10 @@ final class ShareComposer: ObservableObject {
         if code == 401 || intentRefused {
             fail(ShareBlock.uploadNeedsApp.message, retry: false)
         } else if ShareRules.isSafeToRetry(httpStatus: code) {
-            // Refused outright (403, 404, 413, 429…): nothing was stored, so
-            // trying again is safe.
+            // A 4xx (ShareRules.isSafeToRetry): turned away before anything
+            // was stored (403, 404, 413, 429…), or a 409 for a copy stored
+            // already under this nonce — going again with it only gets the
+            // same answer or that copy, so trying again is safe.
             fail(message ?? "Couldn't send (\(code)).", retry: true)
         } else {
             // A 5xx may have stored it (ShareRules.isSafeToRetry): never sent
@@ -766,10 +799,14 @@ final class ShareComposer: ObservableObject {
 
     /// "Save for Zekktris": stage it for the app, aimed at the conversation
     /// when there is one (a server channel's id too — the app can open it).
+    /// With `sendNonce`: after a send that may have arrived, Send in the app
+    /// is a repeat of it (unsent, the nonce is simply unused).
     func saveForApp() {
         let target = conversation?.id ?? intentConversationId
         let text = caption.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ShareHandoff.stage(channelId: target, text: text.isEmpty ? nil : text, files: items.map(\.id)) else {
+        guard ShareHandoff.stage(
+            channelId: target, text: text.isEmpty ? nil : text, files: items.map(\.id), nonce: sendNonce
+        ) else {
             fail("Couldn't hand this to Zekktris. Open Zekktris and share from there.", retry: false)
             return
         }

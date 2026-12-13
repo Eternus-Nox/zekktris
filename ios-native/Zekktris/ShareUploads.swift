@@ -27,12 +27,17 @@ extension Notification.Name {
 ///    the record and the kept originals go (ShareOutboxRecord.clear).
 ///  • Failure (a network error, or any non-2xx — a credential refused, a
 ///    blocked DM, too large): nothing is retried from here, because the
-///    server doesn't de-duplicate sends and the request may have got through.
-///    The originals are staged for the app again, aimed at the same
-///    conversation, and a notification says so; tapping it opens Zekktris,
-///    which puts the share in that composer (consumeStagedShare). With the
-///    app already in use it goes back at once into the conversation on
-///    screen, if it is that one (.zkShareRestaged).
+///    request may have got through and a server before migration 0139
+///    would post it again. The originals are staged for the app again,
+///    aimed at the same conversation, and a notification says so; tapping
+///    it opens Zekktris, which puts the share in that composer
+///    (consumeStagedShare). With the app already in use it goes back at
+///    once into the conversation on screen, if it is that one
+///    (.zkShareRestaged). The re-stage carries the upload's nonce, and Send
+///    there repeats it while the share is unchanged (ComposerResend): if the
+///    upload got through after all, the server answers with the message it
+///    stored (migration 0139), so the share arrives once. Changed first, it
+///    is a new message with a new nonce.
 ///
 /// Main-actor bound: its sessions deliver to the main queue, and the system's
 /// completion handler has to be called on the main thread anyway.
@@ -64,6 +69,13 @@ final class ShareUploads: NSObject {
             return
         }
         if succeeded {
+            record.clear(keepingOriginals: false)
+            return
+        }
+        // Delivered, then deleted (or disappeared) before the answer came:
+        // done, not something to send again (ShareRules.wasSentThenDeleted).
+        if let status, let body, ShareRules.wasSentThenDeleted(httpStatus: status, body: body) {
+            shareUploadLog.notice("share upload answered: sent, then deleted")
             record.clear(keepingOriginals: false)
             return
         }

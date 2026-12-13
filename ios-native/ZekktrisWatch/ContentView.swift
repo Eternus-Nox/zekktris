@@ -202,6 +202,8 @@ struct MessageComposer: View {
     @State private var sending = false
     @State private var sent = false
     @State private var failed = false
+    /// The nonce of the text last sent, kept for its Retry (see send()).
+    @State private var lastSend: (text: String, nonce: String)?
 
     var body: some View {
         // Scrollable so a long dictated message can be read in full (it grows
@@ -236,12 +238,20 @@ struct MessageComposer: View {
         guard !sending, !body.isEmpty else { return }
         sending = true
         failed = false
+        let nonce = lastSend.flatMap { $0.text == body ? $0.nonce : nil } ?? UUID().uuidString
+        lastSend = (body, nonce)
         WKInterfaceDevice.current().play(.click)
         Task {
             // Pull a live token from the phone first so a stale/rotated one
-            // doesn't silently drop the send. One attempt only — a message POST
-            // isn't idempotent, so we never auto-retry (would risk a duplicate);
-            // the red "Retry" button lets the user decide.
+            // doesn't silently drop the send. One attempt only, no auto-retry:
+            // the red "Retry" button lets the user decide. Retry sends the same
+            // text with the same nonce, so if the first try did arrive (its
+            // answer lost), a server with migration 0139 answers with that
+            // message instead of posting it twice. Older servers would post it
+            // again. Changed text is a new send with a new nonce. If that
+            // message has since been deleted, or has disappeared, the answer
+            // says so: it was delivered, so it counts as sent, and the nonce
+            // is dropped — the same words again are a send of their own.
             guard let creds = await sync.credentials() else {
                 await MainActor.run {
                     sending = false
@@ -250,14 +260,15 @@ struct MessageComposer: View {
                 }
                 return
             }
-            let ok = await WatchPokeAPI.sendMessage(
+            let answer = await WatchPokeAPI.sendComposed(
                 baseURL: creds.base, authorizations: creds.authorizations, channelId: target.id, content: body,
-                e2ee: target.e2ee, e2eeKey: target.e2eeKey
+                e2ee: target.e2ee, e2eeKey: target.e2eeKey, nonce: nonce
             )
             await MainActor.run {
                 sending = false
-                if ok {
+                if answer != .failed {
                     sent = true
+                    lastSend = nil
                     text = ""
                     WKInterfaceDevice.current().play(.success)
                 } else {
