@@ -22,8 +22,7 @@
  * failed (the bubble shows Retry) or cancelled (the bubble goes).
  *
  * Cancel is offered until Processing. Past that the server may already have
- * the message, and it doesn't de-duplicate by nonce — a cancel then would
- * only hide a message that sends anyway.
+ * the message — a cancel then would only hide a message that sends anyway.
  */
 
 import { useCallback, useSyncExternalStore } from 'react';

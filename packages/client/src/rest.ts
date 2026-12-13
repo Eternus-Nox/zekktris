@@ -2587,8 +2587,17 @@ export class RestClient {
       voiceMessage?: { durationSeconds: number; waveform: string };
       /** Client echo token — returned in the MESSAGE_CREATE gateway
           event so the sender can reconcile its optimistic placeholder
-          without a duplicate flash. */
+          without a duplicate flash. Fresh for each send and repeated on
+          its retries: it is also the send's idempotency key, so a repeat
+          whose first try landed (its answer lost) gets the message that
+          try stored instead of posting it twice. */
       nonce?: string;
+      /** This try of the send: fresh for each try, even one that repeats the
+          nonce. A server with READY features.send_attempts echoes it on the
+          MESSAGE_CREATE of a message this try stored (never on a repeat's
+          answer), so a cancelled try's own message can be told from one an
+          earlier try delivered. A plain token: letters, digits, - and _. */
+      attemptId?: string;
       /** Per-file client metadata, POSITIONAL to `files` (entry k describes
           files[k], may be null). Carries plaintext image dims so E2EE (.zke)
           images — which the server can't measure — reserve the slot on the
@@ -2622,6 +2631,7 @@ export class RestClient {
           ...(input.forwardFromMessageId ? { forwardFromMessageId: input.forwardFromMessageId } : {}),
           ...(input.stickerId ? { stickerId: input.stickerId } : {}),
           ...(input.nonce ? { nonce: input.nonce } : {}),
+          ...(input.attemptId ? { attemptId: input.attemptId } : {}),
           ...(input.notARead ? { notARead: true } : {}),
         },
         undefined,
@@ -2640,6 +2650,7 @@ export class RestClient {
         ...(input.stickerId ? { stickerId: input.stickerId } : {}),
         ...(input.voiceMessage ? { voiceMessage: input.voiceMessage } : {}),
         ...(input.nonce ? { nonce: input.nonce } : {}),
+        ...(input.attemptId ? { attemptId: input.attemptId } : {}),
         ...(input.notARead ? { notARead: true } : {}),
         ...(input.attachmentsMeta ? { attachments: input.attachmentsMeta } : {}),
       }),

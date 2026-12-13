@@ -533,9 +533,13 @@ object Disappearing {
     // ── Row order ─────────────────────────────────────────────────────────
 
     /** Whether [row] is one [msg] stands for: the row with its id, or the
-     *  optimistic row whose nonce it carries (its echo). */
+     *  optimistic row whose nonce it carries (its echo) — by the same author:
+     *  every member gets a send's nonce, and anyone can send any nonce. */
     fun isRowOf(row: Message, msg: Message): Boolean =
-        row.id == msg.id || (msg.nonce != null && row.nonce == msg.nonce && !isServerId(row.id))
+        row.id == msg.id || (
+            msg.nonce != null && row.nonce == msg.nonce && !isServerId(row.id) &&
+                (row.authorId ?: row.author?.id) == (msg.authorId ?: msg.author?.id)
+            )
 
     /** The first row [msg] stands for in [rows] ([isRowOf]); -1 when none. */
     fun rowIndex(rows: List<Message>, msg: Message): Int = rows.indexOfFirst { isRowOf(it, msg) }

@@ -7,7 +7,9 @@ import {
   timestamp,
   primaryKey,
   index,
+  uniqueIndex,
   jsonb,
+  varchar,
   type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
 import { relations, sql } from 'drizzle-orm';
@@ -175,6 +177,15 @@ export const messages = pgTable(
      * client-side render switch can read this directly.
      */
     metadata: jsonb('metadata').$type<MessageMetadataJson | null>().default(null),
+    /**
+     * The sender's nonce, which makes a repeated send idempotent: unique per
+     * (channel, author) through messagesClientNonceIdx, so the POST route
+     * answers a send that arrives twice with the message the first one stored.
+     * Set only for people sending through POST /channels/:id/messages; NULL
+     * for bots, webhooks, system messages, scheduled sends and rows from
+     * before migration 0139. Not part of the message DTO.
+     */
+    clientNonce: varchar('client_nonce', { length: 64 }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => ({
@@ -222,6 +233,13 @@ export const messages = pgTable(
     timerPendingIdx: index('messages_timer_pending_idx')
       .on(t.channelId, t.id)
       .where(sql`expire_after_seconds IS NOT NULL AND expires_at IS NULL AND deleted_at IS NULL`),
+    /** (channel_id, author_id, client_nonce) UNIQUE: one stored message per
+     *  send, however many times its request arrives. Partial — only rows
+     *  that carry a nonce. The insert's ON CONFLICT target names it, so the
+     *  predicate must stay identical to the migration's. Matches 0139. */
+    clientNonceIdx: uniqueIndex('messages_client_nonce_idx')
+      .on(t.channelId, t.authorId, t.clientNonce)
+      .where(sql`client_nonce IS NOT NULL`),
   }),
 );
 

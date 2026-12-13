@@ -445,16 +445,21 @@ class DisappearingTest {
         assertEquals(listOf("100", "200", "300"), ids(next))
         assertEquals("edited", next[1].content)
         // Found by id, or by the nonce of the optimistic row it echoes.
-        val sending = Message(id = "pending-a", channelId = "c1", createdAt = "", nonce = "a")
+        val sending = Message(id = "pending-a", channelId = "c1", createdAt = "", authorId = "me", nonce = "a")
+        val echo = msg("300", authorId = "me").copy(nonce = "a")
         assertEquals(1, Disappearing.rowIndex(rows, msg("200")))
-        assertEquals(1, Disappearing.rowIndex(listOf(msg("100"), sending), msg("300").copy(nonce = "a")))
+        assertEquals(1, Disappearing.rowIndex(listOf(msg("100"), sending), echo))
         assertEquals(-1, Disappearing.rowIndex(rows, msg("400")))
         // A row without a nonce never matches one by its absent nonce.
         assertEquals(-1, Disappearing.rowIndex(listOf(msg("100")), msg("400")))
         // Only an optimistic row is matched by nonce, never a confirmed one.
         assertFalse(Disappearing.isRowOf(msg("200").copy(nonce = "a"), msg("300").copy(nonce = "a")))
-        assertTrue(Disappearing.isRowOf(sending, msg("300").copy(nonce = "a")))
+        assertTrue(Disappearing.isRowOf(sending, echo))
         assertTrue(Disappearing.isRowOf(msg("300"), msg("300").copy(nonce = "a")))
+        // Every member gets the nonce, and anyone can send any: someone
+        // else's message carrying ours never stands for our row.
+        assertFalse(Disappearing.isRowOf(sending, msg("300", authorId = "other").copy(nonce = "a")))
+        assertEquals(-1, Disappearing.rowIndex(listOf(msg("100"), sending), msg("300", authorId = "other").copy(nonce = "a")))
     }
 
     @Test fun anEchoAfterACatchUpCopyRetiresTheSendInFlight() {

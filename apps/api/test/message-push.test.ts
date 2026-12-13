@@ -11,7 +11,7 @@ import {
   type MessagePushAttachment,
   type MessagePushInput,
 } from '../src/services/messagePush';
-import { buildApnsPayload } from '../src/services/apns';
+import { apnsCollapseId, apnsRequestHeaders, buildApnsPayload } from '../src/services/apns';
 import { buildFcmMessage, isPermanentFcmFailure } from '../src/services/fcm';
 import { webPushBody, type PushPayload } from '../src/services/push';
 import { APNS_MAX_PAYLOAD_BYTES, FCM_MAX_DATA_BYTES } from '../src/services/pushBudget';
@@ -141,6 +141,8 @@ describe('buildMessagePush — plaintext DMs', () => {
       url: '/channels/@me/7',
       tag: '7',
       kind: 'message',
+      // Only the message id, which data already carries: nothing new shows.
+      collapseId: 'msg-99',
       badge: 2,
       data: { channelId: '7', messageId: '99', isE2EE: false },
     });
@@ -193,6 +195,8 @@ describe('buildMessagePush — encrypted DMs', () => {
       url: '/channels/@me/7',
       tag: '7',
       kind: 'message',
+      // Only the message id, which data already carries: nothing new shows.
+      collapseId: 'msg-99',
       badge: 2,
       data: { channelId: '7', messageId: '99', isE2EE: true },
     });
@@ -275,6 +279,69 @@ describe('buildMessagePush — guild channels', () => {
   it('text that only looks like ciphertext reads generic, not "zkE2EE/…"', () => {
     const p = buildMessagePush(guild({ content: CIPHER }))(DEFAULT);
     expect(p).toMatchObject({ title: 'New message', body: 'Open app to see message.', data: { isE2EE: false } });
+  });
+});
+
+describe('one notification per message (iOS apns-collapse-id)', () => {
+  // A second delivery of the same message must replace the first on the
+  // iPhone, never stack beside it: every branch carries the message's id.
+  const branches: Array<[string, PushPayload]> = [
+    ['plaintext DM', buildMessagePush(dm({ content: 'hi' }))(DEFAULT)],
+    ['DM with previews off', buildMessagePush(dm({ content: 'hi' }))(PREVIEWS_OFF)],
+    ['encrypted DM, hidden by default', buildMessagePush(dm({ content: CIPHER }))(DEFAULT)],
+    ['encrypted DM, previews on', buildMessagePush(dm({ content: CIPHER }))(PREVIEWS_ON)],
+    ['group DM', buildMessagePush(dm({ isGroupDM: true, channelName: 'Trip', content: 'hi' }))(DEFAULT)],
+    ['guild channel', buildMessagePush(guild({ content: 'gm' }))(DEFAULT)],
+  ];
+  it.each(branches)('%s: collapse id = the message id, sent as the header', (_name, p) => {
+    expect(p.collapseId).toBe('msg-99');
+    expect(apnsCollapseId(p)).toBe('msg-99');
+  });
+
+  it('is the same for every recipient of a message and differs between messages', () => {
+    const pushFor = buildMessagePush(dm({ content: 'hi', isGroupDM: true }));
+    expect(pushFor(PREVIEWS_ON).collapseId).toBe(pushFor(PREVIEWS_OFF).collapseId);
+    const other = buildMessagePush(dm({ content: 'hi', messageId: 100n }))(DEFAULT);
+    expect(other.collapseId).toBe('msg-100');
+  });
+
+  it('rides in the header only, never in the APNs JSON body', () => {
+    const p = buildMessagePush(dm({ content: 'hi' }))(DEFAULT);
+    expect(buildApnsPayload(p)).not.toContain('collapse');
+  });
+
+  it('is left off when absent or over Apple\'s 64-byte cap (Apple would refuse the push)', () => {
+    expect(apnsCollapseId({ title: 't', body: 'b' })).toBeUndefined();
+    expect(apnsCollapseId({ title: 't', body: 'b', collapseId: '' })).toBeUndefined();
+    expect(apnsCollapseId({ title: 't', body: 'b', collapseId: 'x'.repeat(64) })).toBe('x'.repeat(64));
+    expect(apnsCollapseId({ title: 't', body: 'b', collapseId: 'x'.repeat(65) })).toBeUndefined();
+    // Bytes, not characters: 22 four-byte characters are 88 bytes.
+    expect(apnsCollapseId({ title: 't', body: 'b', collapseId: '𝐀'.repeat(22) })).toBeUndefined();
+    // A real message id is far inside the cap.
+    expect(apnsCollapseId({ title: 't', body: 'b', collapseId: 'msg-9223372036854775807' })).toBe(
+      'msg-9223372036854775807',
+    );
+  });
+});
+
+describe('the APNs request carries the collapse id as a header', () => {
+  it('sets apns-collapse-id only when there is one', () => {
+    const withId = apnsRequestHeaders('abc123', 'jwt', { topic: 'com.example.app', collapseId: 'msg-42' });
+    expect(withId['apns-collapse-id']).toBe('msg-42');
+    expect(withId[':path']).toBe('/3/device/abc123');
+    expect(withId.authorization).toBe('bearer jwt');
+    expect(withId['apns-push-type']).toBe('alert');
+
+    const without = apnsRequestHeaders('abc123', 'jwt', { topic: 'com.example.app' });
+    expect(without).not.toHaveProperty('apns-collapse-id');
+    expect(apnsRequestHeaders('abc123', 'jwt', { topic: 'x', collapseId: '' })).not.toHaveProperty('apns-collapse-id');
+  });
+
+  it('a VoIP push keeps its own type and expiry, and no collapse id unless given', () => {
+    const voip = apnsRequestHeaders('abc123', 'jwt', { topic: 'com.example.app.voip', pushType: 'voip', expiration: 0 });
+    expect(voip['apns-push-type']).toBe('voip');
+    expect(voip['apns-expiration']).toBe('0');
+    expect(voip).not.toHaveProperty('apns-collapse-id');
   });
 });
 

@@ -54,15 +54,24 @@ export type SendMessageRequest = Parameters<RestClient['sendMessage']>[1];
  * arrived as a plain file ("voice-….webm.zke") and a retried encrypted photo
  * lost its thumbnail and dims. The nonce is the placeholder's id: the server
  * echoes it on MESSAGE_CREATE so this client can swap the placeholder for the
- * real row. It does NOT de-duplicate by it — a try whose answer was lost and
- * then retried can post twice.
+ * real row, and stores it, so a try whose answer was lost and is then retried
+ * is answered with the message it already posted instead of posting twice.
+ * `attemptId` names this try (newAttemptId), fresh even when the nonce
+ * repeats: a server with features.send_attempts echoes it on the message
+ * this try stored.
  */
-export function buildSendRequest(input: SendInput, upload: PreparedUpload, nonce: string): SendMessageRequest {
+export function buildSendRequest(
+  input: SendInput,
+  upload: PreparedUpload,
+  nonce: string,
+  attemptId?: string,
+): SendMessageRequest {
   return {
     content: input.content,
     replyToId: input.replyToId,
     files: upload.files,
     nonce,
+    ...(attemptId ? { attemptId } : {}),
     ...(input.poll ? { poll: input.poll } : {}),
     ...(input.forwardFromMessageId ? { forwardFromMessageId: input.forwardFromMessageId } : {}),
     ...(input.stickerId ? { stickerId: input.stickerId } : {}),
@@ -70,6 +79,32 @@ export function buildSendRequest(input: SendInput, upload: PreparedUpload, nonce
     ...(upload.attachmentsMeta ? { attachmentsMeta: upload.attachmentsMeta } : {}),
     ...(upload.thumbs ? { thumbs: upload.thumbs } : {}),
   };
+}
+
+/**
+ * Whether a send that failed this way may still have stored its message: no
+ * answer came (the connection dropped, a proxy's 408), the server failed
+ * after taking it (5xx), a success whose body couldn't be read (a 2xx that
+ * isn't its JSON), or it couldn't confirm the send ("already_sent"). Not a
+ * refusal (any other 4xx, the server's or a proxy's page alike: nothing
+ * stored), not "deleted" (stored, then deleted: nothing stays sent), not a
+ * failure before the request went out.
+ */
+export function mayHaveStored(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.code === 'NETWORK') return true;
+  if (err.status >= 500 || err.status === 408) return true;
+  if (err.code === 'CONFLICT') {
+    return (err.details as { reason?: string } | undefined)?.reason === 'already_sent';
+  }
+  if (err.code === 'BAD_RESPONSE') return err.status >= 200 && err.status < 300;
+  return false;
+}
+
+/** A fresh id for one try of a send (buildSendRequest): letters, digits and
+    `-` only, as the server requires (it ignores anything else). */
+export function newAttemptId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /**
@@ -149,6 +184,16 @@ export function sendFailureToast(
     }
     case 'PENDING_ACKNOWLEDGMENT':
       return { message: 'Read and accept the server rules to participate', kind: 'info' };
+    case 'CONFLICT': {
+      // "This message was sent, then deleted": a Retry of a send that landed
+      // and whose message is gone since. Say why; the bubble stays failed
+      // (every Retry gets the same answer) and Discard clears it. The other
+      // 409 (reason "already_sent": the send couldn't be confirmed) is left
+      // to the bubble: a Retry gets the stored message, or stores it afresh.
+      const reason = (err.details as { reason?: string } | undefined)?.reason;
+      if (reason === 'already_sent') return null;
+      return { message: err.message, kind: 'error' };
+    }
     case 'BAD_REQUEST':
       // The server says what it refused ("Voice message attachment must be
       // an audio file", "File too large"): these used to fail silently.

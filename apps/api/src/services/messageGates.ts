@@ -99,8 +99,10 @@ export async function enforceGuildContentModeration(args: {
   content: string;
   webhookId?: bigint;
   skipRepeatMessage?: boolean;
+  /** The send's nonce, for automod's repeat_message (see checkMessage). */
+  clientNonce?: string | null;
 }): Promise<void> {
-  const { guildId, channelId, userId, content, webhookId, skipRepeatMessage } = args;
+  const { guildId, channelId, userId, content, webhookId, skipRepeatMessage, clientNonce } = args;
   const security = await import('./security');
   await security.checkBannedWords({ userId, guildId, channelId, content });
 
@@ -114,6 +116,7 @@ export async function enforceGuildContentModeration(args: {
     memberRoleIds: roleIds,
     webhookId,
     skipRepeatMessage,
+    clientNonce,
   });
   if (!violation) return;
 
@@ -198,8 +201,13 @@ export async function enforceGuildSendGates(args: {
    *  already bounds the rate), thread creation and bot command invokes
    *  (neither posts a message of the caller's). */
   enforceSlowmode: boolean | 'forum_post';
+  /** The idempotency nonce of a live send (POST /channels/:id/messages), so
+   *  a repeat of a send whose first copy just landed isn't counted against
+   *  itself by automod's repeat_message, which would block it (and maybe
+   *  time the sender out) for what is one message. */
+  clientNonce?: string | null;
 }): Promise<void> {
-  const { channel, channelPerms, userId, content, extraText } = args;
+  const { channel, channelPerms, userId, content, extraText, clientNonce } = args;
   const guildId = channel.guildId;
   if (guildId === null) return;
   // Archived threads are read-only. To send to an archived thread, a
@@ -230,7 +238,7 @@ export async function enforceGuildSendGates(args: {
   // automod. Guild plaintext only — E2EE/DMs are exempt by design.
   const security = await import('./security');
   await security.checkSpam({ userId, guildId, channelId: channel.id });
-  await enforceGuildContentModeration({ guildId, channelId: channel.id, userId, content });
+  await enforceGuildContentModeration({ guildId, channelId: channel.id, userId, content, clientNonce });
   if (extraText) {
     await enforceGuildContentModeration({
       guildId,

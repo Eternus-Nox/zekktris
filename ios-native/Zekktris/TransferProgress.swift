@@ -7,9 +7,8 @@ import Foundation
 // TransferViews.swift.
 
 /// Where an attachment send is. Cancel is offered in every phase but the
-/// last: once the whole body is up the server is already storing it, and it
-/// doesn't de-duplicate sends by nonce, so a "cancel" there could only race
-/// the message into the chat anyway.
+/// last: once the whole body is up the server is already storing it, so a
+/// "cancel" there could only race the message into the chat anyway.
 enum UploadPhase: Equatable, Sendable {
     /// Shrinking photos / exporting video to 720p, with the export's fraction
     /// when a video reports one.

@@ -124,6 +124,8 @@ import { badgeIcon } from '../lib/achievementGlyphs';
 import {
   afterOrTimeout,
   buildSendRequest,
+  mayHaveStored,
+  newAttemptId,
   SEND_CHAIN_MAX_WAIT_MS,
   sendFailureToast,
   uploadParts,
@@ -650,7 +652,7 @@ type Action =
   | { type: 'POKE_LEGACY_CLEAR'; channelId: string }
   | { type: 'READ_STATES_SET'; readStates: ReadState[] }
   | { type: 'READ_STATE_UPSERT'; readState: ReadState }
-  | { type: 'MENTION_INCREMENT'; channelId: string }
+  | { type: 'MENTION_INCREMENT'; channelId: string; messageId: string }
   | { type: 'VOICE_STATES_SET'; voiceStates: VoiceState[] }
   | { type: 'VOICE_STATE_UPSERT'; voiceState: VoiceState }
   | {
@@ -1501,9 +1503,15 @@ function reducer(state: State, action: Action): State {
       // replace IN PLACE — otherwise the echo (real id) and the
       // placeholder (local id) would both render until the REST 201
       // lands, which is the brief duplicate "ghost" the user sees.
+      // Only a `local-` row by the echo's own author: the nonce reaches
+      // every member and anyone can send any nonce, so one naming a real
+      // message (or someone else's placeholder) must never replace it.
       const nonce = action.message.nonce;
-      if (nonce) {
-        const phIdx = existing.findIndex((m) => m.id === nonce);
+      const author = action.message.authorId;
+      if (nonce && author) {
+        const phIdx = existing.findIndex(
+          (m) => m.id === nonce && m.id.startsWith('local-') && m.authorId === author,
+        );
         if (phIdx !== -1) {
           // Guard against the real id also being present already.
           const dupIdx = existing.findIndex((m) => m.id === action.message.id);
@@ -2320,6 +2328,20 @@ function reducer(state: State, action: Action): State {
       // row exists yet, create one with lastMessageId=null and count=1
       // (matches the server's INSERT path in services/messages.ts).
       const existing = state.readStateByChannel[action.channelId];
+      // Not for a message at or below the read marker: it's read already (an
+      // ack, or a later message of ours, beat its echo). The server doesn't
+      // count a mention at or below a reader's marker either (createMessage's
+      // direct-mention upsert, readStates.bumpMentions for an @everyone), and
+      // an ack that moves the marker resets the count.
+      const marker = existing?.lastMessageId;
+      if (
+        marker &&
+        /^\d+$/.test(marker) &&
+        /^\d+$/.test(action.messageId) &&
+        BigInt(marker) >= BigInt(action.messageId)
+      ) {
+        return state;
+      }
       const next: ReadState = existing
         ? { ...existing, mentionCount: existing.mentionCount + 1 }
         : { channelId: action.channelId, lastMessageId: null, mentionCount: 1 };
@@ -2981,6 +3003,12 @@ interface PendingSend {
   upload: PreparedUpload | null;
   /** The placeholder's blob: previews, revoked when the send is over. */
   blobUrls: string[];
+  /** Tries started (attemptSend): the first is 1, each Retry one more. */
+  tries: number;
+  /** A try failed in a way that leaves its message possibly stored (no
+      answer, a 5xx, "already_sent": mayHaveStored), so a cancelled Retry
+      can't say nothing was sent. */
+  mayHaveLanded: boolean;
 }
 
 /** How long a cancelled send's echo is watched for (cancelledNoncesRef). */
@@ -4107,10 +4135,18 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       lands first, as on iOS. Each waits at most SEND_CHAIN_MAX_WAIT_MS for
       the one before it, so one hung request can't stall the rest. */
   const sendChainRef = useRef<Map<string, Promise<void>>>(new Map());
-  /** Sends the user cancelled. The × can race the last bytes of the body,
-      and the server doesn't de-duplicate by nonce, so such a message can
-      still be posted: its MESSAGE_CREATE echo is deleted rather than shown
-      (cancelled means not sent). Entries expire after a few minutes. */
+  /** Tries the user cancelled, by attemptId (servers with READY
+      features.send_attempts echo it). The × can race the last bytes of the
+      body, so such a try can still post its message: the MESSAGE_CREATE
+      echo carrying its attemptId is deleted rather than shown (cancelled
+      means not sent). Entries expire after a few minutes. */
+  const cancelledAttemptsRef = useRef<Set<string>>(new Set());
+  /** The same, by nonce: a cancelled FIRST try's (the nonce is its own), or
+      any cancelled try's on a server without send_attempts — which stores
+      every try anew and echoes no attemptId. Never a Retry's on a server
+      with it: that nonce is shared with the first try, whose message may
+      have been delivered (its echo can come late, replayed on a resume) and
+      isn't the cancel's to take back. */
   const cancelledNoncesRef = useRef<Set<string>>(new Set());
 
   /** A send is over (landed, or cancelled / discarded): free its previews
@@ -4134,6 +4170,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (!send) return;
       const { channelId, input } = send;
       const files = input.files ?? [];
+      send.tries += 1;
+      const firstTry = send.tries === 1;
+      // This try's own id, beside the nonce every try shares.
+      const attemptId = newAttemptId();
       // Only attachment sends report progress (a text send is one small
       // request) and only they can be cancelled.
       const tracked = files.length > 0;
@@ -4154,7 +4194,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
         const r = await rest.sendMessage(
           channelId,
-          buildSendRequest(input, upload, localId),
+          buildSendRequest(input, upload, localId, attemptId),
           tracked
             ? {
                 onUploadProgress: (loaded, total) => setUploadBytes(localId, loaded, total),
@@ -4175,15 +4215,33 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         forgetSend(localId);
       } catch (err) {
         if ((err instanceof ApiError && err.code === 'ABORTED') || signal?.aborted) {
-          // Cancelled from the bubble: it goes, and nothing is sent. Should
-          // the request have reached the server anyway, its echo is deleted.
-          cancelledNoncesRef.current.add(localId);
-          setTimeout(() => cancelledNoncesRef.current.delete(localId), CANCELLED_NONCE_TTL_MS);
+          // Cancelled from the bubble: it goes, and this try sends nothing.
+          // Should its request have reached the server anyway, its echo is
+          // deleted: known by this try's attemptId, or by the nonce when no
+          // other try shares it (cancelledNoncesRef).
+          const attempts = gateway?.getFeatures().send_attempts === true;
+          if (attempts) {
+            cancelledAttemptsRef.current.add(attemptId);
+            setTimeout(() => cancelledAttemptsRef.current.delete(attemptId), CANCELLED_NONCE_TTL_MS);
+          }
+          if (firstTry || !attempts) {
+            cancelledNoncesRef.current.add(localId);
+            setTimeout(() => cancelledNoncesRef.current.delete(localId), CANCELLED_NONCE_TTL_MS);
+          }
           dispatch({ type: 'MESSAGE_REMOVE', channelId, messageId: localId });
           forgetSend(localId);
-          toasts.push("Upload cancelled — the message wasn't sent.", 'info');
+          toasts.push(
+            // A cancelled Retry after a try that may have got through (its
+            // answer lost): that message stays sent. (Without send_attempts
+            // the shared nonce takes back whichever arrives after this.)
+            attempts && send.mayHaveLanded
+              ? 'Upload cancelled. If an earlier try got through, that one stays sent.'
+              : "Upload cancelled — the message wasn't sent.",
+            'info',
+          );
           return;
         }
+        if (mayHaveStored(err)) send.mayHaveLanded = true;
         dispatch({ type: 'MESSAGE_MARK_FAILED', channelId, localId });
         if (err instanceof AttachmentEncryptionError) {
           // Never fall back to plaintext under E2EE — fail the bubble.
@@ -4200,7 +4258,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         if (tracked) endUpload(localId);
       }
     },
-    [rest, toasts, forgetSend],
+    [rest, gateway, toasts, forgetSend],
   );
 
   /** Run a try: at once for an attachment send, in order behind the
@@ -4317,7 +4375,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         createdAt: new Date().toISOString(),
         pending: true,
       };
-      pendingSendsRef.current.set(localId, { channelId, input, upload: null, blobUrls });
+      pendingSendsRef.current.set(localId, {
+        channelId,
+        input,
+        upload: null,
+        blobUrls,
+        tries: 0,
+        mayHaveLanded: false,
+      });
       dispatch({ type: 'MESSAGE_APPEND', channelId, message: placeholder });
 
       // The request goes on behind the bubble; the caller (the composer)
@@ -4351,9 +4416,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // dims, a poll or sticker — through the same try as the first send
       // (it used to re-send only the text, the reply and the files, so a
       // retried voice note arrived as a plain file). Same nonce, so the
-      // echo still swaps the placeholder. The server does NOT de-duplicate
-      // by nonce: a first try that landed with its answer lost and is then
-      // retried posts twice.
+      // echo still swaps the placeholder, and a first try that landed with
+      // its answer lost is answered with the message it stored instead of
+      // posting twice (a server before migration 0139 posts it twice).
       await scheduleSend(localId);
     },
     [scheduleSend],
@@ -4451,6 +4516,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       }
       pendingSendsRef.current.clear();
       sendChainRef.current.clear();
+      cancelledAttemptsRef.current.clear();
       cancelledNoncesRef.current.clear();
     }
   }, [token]);
@@ -4468,14 +4534,29 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     unsubs.push(
       gateway.on<Message>(GatewayEvent.MESSAGE_CREATE, (m) => {
         // Our own send that we cancelled, posted anyway (the × raced the
-        // last bytes, and the server doesn't de-duplicate by nonce): delete
-        // it instead of showing it — cancelled means not sent.
-        if (m.nonce && cancelledNoncesRef.current.has(m.nonce)) {
-          cancelledNoncesRef.current.delete(m.nonce);
+        // last bytes): delete it instead of showing it — cancelled means not
+        // sent. Known by the try's attemptId, or a nonce no other try shares
+        // (cancelledNoncesRef). Every member gets the nonce and attemptId,
+        // so only our own message counts.
+        if (
+          m.authorId === selfId &&
+          ((m.attemptId && cancelledAttemptsRef.current.has(m.attemptId)) ||
+            (m.nonce && cancelledNoncesRef.current.has(m.nonce)))
+        ) {
+          if (m.attemptId) cancelledAttemptsRef.current.delete(m.attemptId);
+          if (m.nonce) cancelledNoncesRef.current.delete(m.nonce);
           void rest.deleteMessage(m.channelId, m.id).catch(() => undefined);
           return;
         }
-        dispatch({ type: 'MESSAGE_APPEND', channelId: m.channelId, message: m });
+        // The nonce and attemptId mean something only on our own messages
+        // (they reach every member): anyone else's go in without them, so
+        // nothing can match them against our rows.
+        const own = !!selfId && m.authorId === selfId;
+        dispatch({
+          type: 'MESSAGE_APPEND',
+          channelId: m.channelId,
+          message: own || (m.nonce == null && m.attemptId == null) ? m : { ...m, nonce: null, attemptId: null },
+        });
 
         // ── Notification surfacing rules ────────────────────────────
         // Three signals can fire here:
@@ -4536,11 +4617,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
         // Mention badge. Mirrors the server's read_states.mention_count
         // increment so the UI badge updates without waiting for a page
-        // reload to re-fetch read-states. The reducer's monotonic
-        // guard prevents double-counting; we rely on at-most-once
-        // delivery of MESSAGE_CREATE per channel-recipient.
+        // reload to re-fetch read-states. The reducer skips a message the
+        // read marker already covers (an ack beat this echo); otherwise we
+        // rely on at-most-once delivery of MESSAGE_CREATE per
+        // channel-recipient.
         if (isMention) {
-          dispatch({ type: 'MENTION_INCREMENT', channelId: m.channelId });
+          dispatch({ type: 'MENTION_INCREMENT', channelId: m.channelId, messageId: m.id });
         }
 
         // Find the channel's guild id for mute resolution. DMs have

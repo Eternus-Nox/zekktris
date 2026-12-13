@@ -167,6 +167,12 @@ function describeMedia(input: MessagePushInput): Media {
   };
 }
 
+/** The iOS collapse id of a message's push: the same for every recipient and
+ *  every delivery of that message, unique to it. */
+export function messageCollapseId(messageId: bigint): string {
+  return `msg-${messageId.toString()}`;
+}
+
 function truncate(text: string, max: number): string {
   return text.length > max ? text.slice(0, max - 1) + '…' : text;
 }
@@ -204,6 +210,10 @@ export function buildMessagePush(input: MessagePushInput): (r: MessagePushRecipi
     !input.nsfw && media.encryptedImagePath ? `${input.publicUrl}${media.encryptedImagePath}` : undefined;
   const imageCount = media.photoCount > 0 ? media.photoCount : undefined;
 
+  // One notification per message on iOS (apns-collapse-id): a second delivery
+  // of the same message replaces the first instead of stacking beside it.
+  const collapseId = messageCollapseId(input.messageId);
+
   // Routing data every content-bearing push carries, so a tap can jump to the
   // exact message and, in a guild, prefill a reply to the author.
   const routeData = {
@@ -225,6 +235,7 @@ export function buildMessagePush(input: MessagePushInput): (r: MessagePushRecipi
       url,
       tag: cid,
       kind: 'message',
+      collapseId,
       badge: r.badge,
       // Always, not just for images: the extension also applies the
       // communication styling (sender's face + Siri announcement).
@@ -249,7 +260,7 @@ export function buildMessagePush(input: MessagePushInput): (r: MessagePushRecipi
     ...(senderAvatar ? { senderAvatar } : {}),
     ...(input.isGroupDM ? { groupName: input.channelName ?? 'Group' } : {}),
   };
-  const common = { url, tag: cid, kind: 'message' as const };
+  const common = { url, tag: cid, kind: 'message' as const, collapseId };
   // The caption's ciphertext rides along for on-device decryption only when
   // it fits beside the encrypted thumbnail's address.
   const e2eeFits =

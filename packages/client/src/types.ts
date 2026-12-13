@@ -662,13 +662,28 @@ export interface Message {
    */
   failed?: boolean;
   /**
-   * Echo token. Present ONLY on the MESSAGE_CREATE gateway event sent
-   * back to the message's author (the server doesn't persist it). The
-   * client matches it against the optimistic placeholder's local id to
-   * replace the placeholder in place — preventing the duplicate "ghost"
-   * bubble when the gateway echo beats the REST response.
+   * The sender's send token, on the send's 201 and on its MESSAGE_CREATE —
+   * which goes to every member of the channel, so act on it only for a
+   * message whose author is you. The sender's client matches it against the
+   * optimistic placeholder's local id to replace the placeholder in place
+   * (no duplicate "ghost" bubble when the gateway echo beats the REST
+   * response). For a person (not a bot) it is also the send's idempotency
+   * key, stored since migration 0139 (messages.client_nonce): a repeat is
+   * answered with the message the first try stored. Absent from the lists.
    */
   nonce?: string | null;
+  /**
+   * The try that stored it (the `attemptId` the send carried), on its
+   * MESSAGE_CREATE only, from servers with READY features.send_attempts.
+   * Like the nonce, every member gets it; it means something only to the
+   * author's client (a cancelled try's own message).
+   */
+  attemptId?: string | null;
+  /**
+   * On a send's 201 only: the answer is the message an earlier try of the
+   * same send (same nonce) stored, not one this request stored.
+   */
+  repeated?: boolean;
 }
 
 /** MESSAGE_EXPIRY payload (snake_case, see packages/shared events.ts): a

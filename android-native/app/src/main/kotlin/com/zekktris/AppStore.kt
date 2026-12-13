@@ -346,9 +346,9 @@ class AppStore(
      *  Memory only, and dropped with the row. */
     private val uploadPreviewBytes = java.util.concurrent.ConcurrentHashMap<String, List<ByteArray?>>()
 
-    /** Nonces of sends the user cancelled. The × can race the last bytes and
-     *  the server doesn't de-duplicate by nonce, so such a message can still be
-     *  posted: its echo is deleted instead of shown (MESSAGE_CREATE). */
+    /** Nonces of sends the user cancelled. The × can race the last bytes, so
+     *  such a message can still be posted: its echo is deleted instead of
+     *  shown (MESSAGE_CREATE). */
     private val cancelledUploadNonces: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     // ---- disappearing messages: state ----------------------------------------
@@ -5296,6 +5296,15 @@ class AppStore(
 
     // ---- gateway dispatch ---------------------------------------------------
 
+    /** A message as it comes in: its nonce means something only on our own
+     *  (every member gets it, and anyone can send any nonce), so anyone
+     *  else's loses it, and no row of theirs can be taken for one of our
+     *  sends ([Disappearing.isRowOf], the open chat's timed-row cleanup). */
+    private fun ownNonceOnly(m: Message): Message {
+        val me = _state.value.me?.id ?: return m
+        return if (m.nonce != null && (m.authorId ?: m.author?.id) != me) m.copy(nonce = null) else m
+    }
+
     private fun onDispatch(d: Gateway.Dispatch) {
         when (d.type) {
             "READY" -> onReady(d.data)
@@ -5311,11 +5320,17 @@ class AppStore(
                     }
                 }
             }
-            "MESSAGE_CREATE", "MESSAGE_UPDATE" -> decodeMessage(d.data)?.let { m ->
+            "MESSAGE_CREATE", "MESSAGE_UPDATE" -> decodeMessage(d.data)?.let(::ownNonceOnly)?.let { m ->
                 // The echo of an attachment send the user cancelled, which beat
                 // the cancel to the server: cancelled means not sent, so it is
-                // deleted rather than shown (its MESSAGE_DELETE follows).
-                if (d.type == "MESSAGE_CREATE" && m.nonce != null && cancelledUploadNonces.remove(m.nonce)) {
+                // deleted rather than shown (its MESSAGE_DELETE follows). Every
+                // member gets the nonce, so only our own message counts. (Each
+                // try has a nonce of its own here: an attachment send is never
+                // retried with the same one.)
+                if (d.type == "MESSAGE_CREATE" && m.nonce != null &&
+                    (m.authorId ?: m.author?.id) == _state.value.me?.id &&
+                    cancelledUploadNonces.remove(m.nonce)
+                ) {
                     scope.launch { runCatching { api.deleteMessage(m.channelId, m.id) } }
                     return@let
                 }

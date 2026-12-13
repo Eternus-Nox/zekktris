@@ -15,14 +15,16 @@
  * in the route layer; this service trusts its caller.
  */
 
-import { and, asc, desc, eq, exists, gt, gte, inArray, isNull, lt, lte, ne, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, exists, gt, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
+import { log } from '../log';
 import { nextSnowflake } from '../snowflake';
 import { parseMentions, resolveMentions, writeMessageMentions } from './mentions';
 import { listViewableGuildChannelIdsByGuild } from './permissions';
 import { deleteStorageItem } from './uploads';
 import type { Database, MessageEmbedJson } from '@zekktris/db';
+import type { CreatedPoll, PreparedPoll } from './polls';
 
 export type DbHandle = Omit<Database, '$client'>;
 
@@ -93,6 +95,12 @@ export async function listRecentContentByAuthor(
   guildId: bigint,
   windowSeconds: number,
   limit = 100,
+  /** The send being checked, by its channel and nonce: the message stored in
+   *  that channel with that nonce is the same send's first copy (its repeat
+   *  is being checked), not an earlier message, so it isn't counted. Only
+   *  there: a nonce is unique per channel, so a copy in another channel that
+   *  happens to carry the same nonce is a separate message and still counts. */
+  exclude: { channelId: bigint; clientNonce: string } | null = null,
 ): Promise<string[]> {
   if (windowSeconds <= 0) return [];
   const cutoff = new Date(Date.now() - windowSeconds * 1000);
@@ -109,6 +117,11 @@ export async function listRecentContentByAuthor(
         eq(schema.channels.guildId, guildId),
         gt(schema.messages.createdAt, cutoff),
         isNull(schema.messages.deletedAt),
+        // NULL-safe: a row with no nonce stays counted (a plain `=` would
+        // make the NOT unknown for it, and WHERE would drop the row).
+        exclude === null
+          ? undefined
+          : sql`NOT (${schema.messages.channelId} = ${exclude.channelId} AND ${schema.messages.clientNonce} IS NOT DISTINCT FROM ${exclude.clientNonce})`,
       ),
     )
     .orderBy(desc(schema.messages.id))
@@ -166,6 +179,13 @@ export async function enforceForumPostSlowmode(
 // ── Create ─────────────────────────────────────────────────────────────────
 
 export interface CreateMessageInput {
+  /**
+   * The new message's id, when the caller mints it (nextSnowflake) so it can
+   * tell its own message from another request's afterwards: the send route,
+   * when the commit may have gone through but its acknowledgement was lost.
+   * Omitted, one is minted here.
+   */
+  id?: bigint;
   channelId: bigint;
   /** Null permitted only for system messages; user messages always have an author. */
   authorId: bigint;
@@ -201,12 +221,12 @@ export interface CreateMessageInput {
       layer validates the sticker belongs to the destination's guild. */
   stickerId?: bigint | null;
   /**
-   * Set when the caller is going to attach a poll to this message in
-   * the same transaction (poll insert happens after, in the route).
-   * The empty-content/no-attachments rejection is suppressed because
-   * a poll-only message is a valid construct.
+   * The poll to attach (checked by polls.preparePoll), inserted in the same
+   * transaction as the message: a poll send is stored whole or not at all.
+   * A poll-only message (no text) is valid, so the empty-message check lets
+   * it through.
    */
-  hasAttachedPoll?: boolean;
+  poll?: PreparedPoll | null;
   /**
    * Webhook attribution. When set, the message renders with the override
    * name + avatar instead of the author's user record. authorId still
@@ -238,6 +258,180 @@ export interface CreateMessageInput {
    * `authorMarkerHeld` says when that happened.
    */
   notARead?: boolean;
+  /**
+   * The sender's nonce, when this send is to be idempotent (people sending
+   * through POST /channels/:id/messages; never bots). Stored on the row and
+   * unique per (channel, author): when a message with this nonce already
+   * exists — the same send arriving twice — nothing is written and
+   * createMessage throws {@link DuplicateSendError}; the caller answers with
+   * the stored message ({@link findMessageByClientNonce}).
+   */
+  clientNonce?: string | null;
+}
+
+/**
+ * The message being created already exists: a send carrying the same nonce
+ * was stored first (see CreateMessageInput.clientNonce). The transaction has
+ * rolled back, so nothing of this attempt was written.
+ */
+export class DuplicateSendError extends Error {
+  constructor() {
+    super('A message with this nonce was already sent');
+    this.name = 'DuplicateSendError';
+  }
+}
+
+/** The message an earlier send with this nonce stored, deleted or not. */
+export async function findMessageByClientNonce(
+  channelId: bigint,
+  authorId: bigint,
+  clientNonce: string,
+): Promise<schema.Message | null> {
+  const [row] = await db
+    .select()
+    .from(schema.messages)
+    .where(
+      and(
+        eq(schema.messages.channelId, channelId),
+        eq(schema.messages.authorId, authorId),
+        eq(schema.messages.clientNonce, clientNonce),
+      ),
+    )
+    .limit(1);
+  return row ?? null;
+}
+
+/**
+ * Withdraw a message that was stored but never sent to anyone: its send
+ * failed after the transaction committed, before the broadcast
+ * (routes/messages.ts). Soft-deletes it and forgets its nonce in one
+ * statement, then moves the channel's watermark back as deleteMessage does.
+ * The sender was told the send failed, so their Retry (same nonce) is stored
+ * and sent as the only copy: the withdrawn one isn't listed, isn't counted by
+ * slowmode or automod's repeat rule, and isn't the answer to a repeat (which
+ * a deleted message with the nonce still on it would turn into a 409).
+ * The mention badges it raised come down again too: createMessage counted it
+ * for every user it @mentions, and nobody was ever sent it — left up, the
+ * count stays raised for a message that isn't there, and the Retry counts it
+ * a second time. Only a count nothing has touched since: its updated_at is
+ * still the time createMessage's transaction stamped on it, the message's
+ * created_at. Any later write (an ack, which resets the count, another
+ * mention) leaves the count alone: then it may stay one too high, but
+ * never loses someone else's mention.
+ * Returns the channel id once the message is withdrawn (the caller then sends
+ * MESSAGE_DELETE), or null when there was nothing left to withdraw. A failed
+ * watermark move or badge update doesn't undo that: the message stays
+ * withdrawn and the channel id is returned all the same, so devices that
+ * fetched it meanwhile still drop it. (All in one transaction would put the
+ * message back, nonce and all, and the Retry would be answered with a
+ * message nobody was sent.)
+ */
+export async function retireUnsentMessage(messageId: bigint): Promise<bigint | null> {
+  const [row] = await db
+    .update(schema.messages)
+    .set({ clientNonce: null, deletedAt: new Date() })
+    .where(and(eq(schema.messages.id, messageId), isNull(schema.messages.deletedAt)))
+    .returning({ channelId: schema.messages.channelId, authorId: schema.messages.authorId });
+  if (!row) return null;
+  try {
+    await rollbackChannelWatermark(row.channelId, messageId);
+  } catch (err) {
+    // The channel's unread watermark stays on the withdrawn message until
+    // the next message moves it on.
+    log.warn('withdrawn message: moving the channel watermark back failed', {
+      channelId: row.channelId.toString(),
+      messageId: messageId.toString(),
+      err,
+    });
+  }
+  try {
+    await db
+      .update(schema.readStates)
+      .set({
+        mentionCount: sql`GREATEST(${schema.readStates.mentionCount} - 1, 0)`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(schema.readStates.channelId, row.channelId),
+          inArray(
+            schema.readStates.userId,
+            db
+              .select({ userId: schema.messageUserMentions.userId })
+              .from(schema.messageUserMentions)
+              .where(eq(schema.messageUserMentions.messageId, messageId)),
+          ),
+          // createMessage doesn't count the author's mention of themselves.
+          row.authorId === null ? undefined : ne(schema.readStates.userId, row.authorId),
+          gt(schema.readStates.mentionCount, 0),
+          // Untouched since this message's transaction counted it. Compared
+          // in SQL: both are now() of that transaction, to the microsecond,
+          // which a JS Date would round away.
+          sql`${schema.readStates.updatedAt} = (SELECT m.created_at FROM messages m WHERE m.id = ${messageId})`,
+        ),
+      );
+  } catch (err) {
+    // Those badges stay one too high until their owners read the channel.
+    log.warn('withdrawn message: lowering its mention counts failed', {
+      channelId: row.channelId.toString(),
+      messageId: messageId.toString(),
+      err,
+    });
+  }
+  return row.channelId;
+}
+
+/**
+ * What createMessage returns, for a message whose transaction committed
+ * though createMessage failed: the commit's acknowledgement was lost (a
+ * dropped database connection), and the route finishes the send from the
+ * stored row. Its mentions and poll as they were written (the poll's options
+ * only: no votes yet); whether the
+ * author's read marker was held, decided again as the transaction decided it
+ * (a DM send that isn't a read, with someone else's message below it still
+ * waiting for its disappearing clock).
+ */
+export async function reloadCreatedMessage(
+  message: schema.Message,
+  input: { notARead?: boolean; guildId: bigint | null },
+): Promise<CreatedMessage> {
+  const [userMentions, roleMentions, [poll]] = await Promise.all([
+    db
+      .select({ userId: schema.messageUserMentions.userId })
+      .from(schema.messageUserMentions)
+      .where(eq(schema.messageUserMentions.messageId, message.id)),
+    db
+      .select({ roleId: schema.messageRoleMentions.roleId })
+      .from(schema.messageRoleMentions)
+      .where(eq(schema.messageRoleMentions.messageId, message.id)),
+    db.select().from(schema.polls).where(eq(schema.polls.messageId, message.id)).limit(1),
+  ]);
+  const options = poll
+    ? await db
+        .select()
+        .from(schema.pollOptions)
+        .where(eq(schema.pollOptions.pollId, poll.id))
+        .orderBy(asc(schema.pollOptions.position))
+    : [];
+  // Best effort: it only decides whether the author's devices are sent their
+  // held marker back (routes/messages.ts).
+  const authorMarkerHeld =
+    message.authorId !== null &&
+    !!input.notARead &&
+    input.guildId === null &&
+    (await timedMessageWaitingFor(db, {
+      userId: message.authorId,
+      channelId: message.channelId,
+      belowId: message.id,
+    }).catch(() => false));
+  return {
+    message,
+    mentionedUserIds: userMentions.map((r) => r.userId),
+    mentionedRoleIds: roleMentions.map((r) => r.roleId),
+    mentionsEveryone: message.mentionsEveryone,
+    authorMarkerHeld,
+    poll: poll ? { poll, options } : null,
+  };
 }
 
 export interface NewAttachmentInput {
@@ -287,6 +481,8 @@ export interface CreatedMessage extends MessageWithMentions {
    * back after it (dms.notifyHeldReadMarker).
    */
   authorMarkerHeld: boolean;
+  /** The poll inserted with the message (CreateMessageInput.poll), or null. */
+  poll: CreatedPoll | null;
 }
 
 /**
@@ -347,7 +543,7 @@ export async function createMessage(input: CreateMessageInput): Promise<CreatedM
   if (
     (!input.content || input.content.trim() === '') &&
     !input.attachments?.length &&
-    !input.hasAttachedPoll &&
+    !input.poll &&
     !input.forwardedFromMessageId &&
     !input.stickerId &&
     !input.embeds?.length
@@ -364,9 +560,10 @@ export async function createMessage(input: CreateMessageInput): Promise<CreatedM
   }
   const resolved = await resolveMentions(parsed, input.guildId, input.channelId);
 
-  const messageId = nextSnowflake();
+  const messageId = input.id ?? nextSnowflake();
 
   let authorMarkerHeld = false;
+  let createdPoll: CreatedPoll | null = null;
   const message = await db.transaction(async (tx) => {
     // Slowmode (atomic): serialize concurrent sends from this (channel,user)
     // with a transaction-scoped advisory lock, then re-check the window
@@ -414,7 +611,7 @@ export async function createMessage(input: CreateMessageInput): Promise<CreatedM
       }
     }
 
-    const [inserted] = await tx
+    const insert = tx
       .insert(schema.messages)
       .values({
         id: messageId,
@@ -449,9 +646,29 @@ export async function createMessage(input: CreateMessageInput): Promise<CreatedM
            WHERE s.channel_id = ${input.channelId}
              AND c.type IN ('dm', 'group_dm')
         )`,
-      })
-      .returning();
-    if (!inserted) throw errors.internal('Message insert returned no row');
+        clientNonce: input.clientNonce ?? null,
+      });
+    // The same send arriving twice: the second insert conflicts on the nonce
+    // index (waiting for the first transaction if it is still open) and
+    // inserts nothing. Only a send that carries a nonce names the index as
+    // its arbiter, so nothing else (webhooks, scheduled fires, forum posts,
+    // bots) depends on it being there and valid. The WHERE must match the
+    // index's predicate for Postgres to infer it.
+    const [inserted] = input.clientNonce
+      ? await insert
+          .onConflictDoNothing({
+            target: [schema.messages.channelId, schema.messages.authorId, schema.messages.clientNonce],
+            where: sql`client_nonce IS NOT NULL`,
+          })
+          .returning()
+      : await insert.returning();
+    if (!inserted) {
+      // Thrown before anything else in this transaction is written (the
+      // attachments, poll, mentions, channel bump and read states all follow), so
+      // the rollback leaves the first send exactly as it was.
+      if (input.clientNonce) throw new DuplicateSendError();
+      throw errors.internal('Message insert returned no row');
+    }
 
     if (input.attachments && input.attachments.length > 0) {
       await tx.insert(schema.attachments).values(
@@ -473,13 +690,23 @@ export async function createMessage(input: CreateMessageInput): Promise<CreatedM
       );
     }
 
+    if (input.poll) {
+      // Lazy import keeps the polls↔messages module edge one-directional.
+      const { insertPoll } = await import('./polls');
+      createdPoll = await insertPoll(tx as DbHandle, messageId, input.poll);
+    }
+
     await writeMessageMentions(messageId, resolved, tx as DbHandle);
 
     // Bump the channel's last_message_id so the unread/last-msg display can
-    // be computed by a single channel read instead of a sub-select.
+    // be computed by a single channel read instead of a sub-select. GREATEST:
+    // ids are minted before the transaction, so a later message can commit
+    // first (one with mentions to resolve takes longer); this one landing
+    // after it must not move the watermark back below it, or the channel
+    // reads as read with that newer message unread.
     await tx
       .update(schema.channels)
-      .set({ lastMessageId: messageId })
+      .set({ lastMessageId: sql`GREATEST(COALESCE(${schema.channels.lastMessageId}, 0), ${messageId})` })
       .where(eq(schema.channels.id, input.channelId));
 
     // Advance the AUTHOR's own read marker to this message. Unread is
@@ -553,8 +780,17 @@ export async function createMessage(input: CreateMessageInput): Promise<CreatedM
           target: [schema.readStates.userId, schema.readStates.channelId],
           set: {
             mentionCount: sql`${schema.readStates.mentionCount} + 1`,
-            updatedAt: new Date(),
+            // now(): this transaction's time, which is also the message's
+            // created_at (and the inserted row's updated_at default). A
+            // withdrawal (retireUnsentMessage) recognises by it a count this
+            // message raised that nothing has touched since.
+            updatedAt: sql`now()`,
           },
+          // Not for one whose read marker is at or past this message already:
+          // a later message of theirs (or an ack of one) committed first, so
+          // this one is read. As readStates.bumpMentions for an @everyone,
+          // and as the web's badge does when the echo comes in.
+          setWhere: or(isNull(schema.readStates.lastMessageId), lt(schema.readStates.lastMessageId, messageId)),
         });
     }
 
@@ -567,6 +803,7 @@ export async function createMessage(input: CreateMessageInput): Promise<CreatedM
     mentionedRoleIds: resolved.roleIds,
     mentionsEveryone: parsed.everyone,
     authorMarkerHeld,
+    poll: createdPoll,
   };
 }
 
@@ -1053,8 +1290,21 @@ export async function deleteMessage(messageId: bigint): Promise<void> {
  * now empty). Without this, the unread comparison (`channel.lastMessageId >
  * readState.lastMessageId`) references an id nobody can load — the newest
  * ackable message is older — so the unread dot sticks FOREVER (until someone
- * posts again). Conditional UPDATE: a no-op unless the deleted message WAS the
- * watermark, so the common mid-history delete costs one indexed check.
+ * posts again). Nothing changes unless the deleted message WAS the watermark.
+ *
+ * The channel row is locked first and the newest message worked out in a
+ * statement of its own. A send whose id was minted before the deleted
+ * message's can still be committing: its GREATEST leaves the watermark on the
+ * deleted message, but holds the row until it commits. One conditional
+ * UPDATE would wait for it, find the watermark still on the deleted message,
+ * and write a newest message worked out before that send committed: the
+ * watermark would sit below a live message until the next one. Locked first,
+ * the second statement sees every send that held the row before us, and a
+ * send that reaches the row after us puts its GREATEST on top of ours.
+ * FOR NO KEY UPDATE is the lock that watermark UPDATE takes, so it waits for
+ * exactly those sends. FOR UPDATE would also wait for the key-share lock every
+ * send's message insert holds on the channel row (its foreign key), and on a
+ * busy channel those could keep it waiting.
  *
  * Zekk Pet notices ('system_pet') never set the watermark when posted, so
  * they never become it here either: a notice newer than the deleted message
@@ -1062,15 +1312,23 @@ export async function deleteMessage(messageId: bigint): Promise<void> {
  * the watermark is NULL, as in a DM where only notices were ever posted.
  */
 async function rollbackChannelWatermark(channelId: bigint, deletedId: bigint): Promise<void> {
-  await db.execute(sql`
-    UPDATE channels
-       SET last_message_id = (
-         SELECT max(id) FROM messages
-          WHERE channel_id = ${channelId} AND deleted_at IS NULL
-            AND type <> 'system_pet'
-       )
-     WHERE id = ${channelId} AND last_message_id = ${deletedId}
-  `);
+  await db.transaction(async (tx) => {
+    const [channel] = await tx
+      .select({ lastMessageId: schema.channels.lastMessageId })
+      .from(schema.channels)
+      .where(eq(schema.channels.id, channelId))
+      .for('no key update');
+    if (channel?.lastMessageId !== deletedId) return;
+    await tx.execute(sql`
+      UPDATE channels
+         SET last_message_id = (
+           SELECT max(id) FROM messages
+            WHERE channel_id = ${channelId} AND deleted_at IS NULL
+              AND type <> 'system_pet'
+         )
+       WHERE id = ${channelId} AND last_message_id = ${deletedId}
+    `);
+  });
 }
 
 /**
@@ -1083,7 +1341,10 @@ async function rollbackChannelWatermark(channelId: bigint, deletedId: bigint): P
  * Pet notices never become the watermark (see rollbackChannelWatermark): a
  * DM's last real message expiring after an 'asleep' notice must not make the
  * DM unread. One statement per batch; pass `exec` to run it inside a
- * transaction.
+ * transaction. It doesn't lock first as rollbackChannelWatermark does: these
+ * messages are past their deadline or being purged, so a send minted before
+ * one of them is very unlikely to still be committing. If one is, the
+ * watermark can sit below that send until the next message.
  */
 export async function rollbackChannelWatermarks(
   channelIds: bigint[],

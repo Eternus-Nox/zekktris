@@ -202,8 +202,13 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     const dev = await connect(u, { active: true });
     const ready = dev.ready()!.d!;
     // zekk_pet_color is no longer advertised (pets follow each viewer's own
-    // theme again); poke_state is.
-    expect(ready.features).toEqual({ presence_activity: true, zekk_pet: true, poke_state: true });
+    // theme again); poke_state and send_attempts are.
+    expect(ready.features).toEqual({
+      presence_activity: true,
+      zekk_pet: true,
+      poke_state: true,
+      send_attempts: true,
+    });
     expect(ready.user).toMatchObject({
       chosenStatus: 'online',
       // Older native builds read the self user's `status` as their pick.

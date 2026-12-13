@@ -684,6 +684,9 @@ async function handleIdentify(conn: Connection, payload: IdentifyPayload | undef
       // Zekk Pet UI (pet routes, DM_PET_UPDATE, 'system_pet') only with
       // zekk_pet, and keep pokes pending until answered (the DM list's
       // `pendingPoke`, POKE_STATE, …/pokes/dismiss) only with poke_state.
+      // send_attempts: a send's nonce is its idempotency key and each try's
+      // attemptId comes back on the MESSAGE_CREATE of a message it stored
+      // (routes/messages.ts), so apps may repeat a cancellable send's nonce.
       //
       // zekk_pet_color is deliberately NOT advertised any more: pets follow
       // each viewer's own theme again (everyone sees the pet in their own
@@ -693,7 +696,7 @@ async function handleIdentify(conn: Connection, payload: IdentifyPayload | undef
       // on POST …/pet/invite are still accepted and sent — because it is
       // harmless without the flag (apps that lack it ignore them) and keeps
       // a rollback, or an app still on an older build, simple.
-      features: { presence_activity: true, zekk_pet: true, poke_state: true },
+      features: { presence_activity: true, zekk_pet: true, poke_state: true, send_attempts: true },
     }),
   );
 

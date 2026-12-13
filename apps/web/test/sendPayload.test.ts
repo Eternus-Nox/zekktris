@@ -3,6 +3,8 @@ import { ApiError, RestClient } from '@zekktris/client';
 import {
   afterOrTimeout,
   buildSendRequest,
+  mayHaveStored,
+  newAttemptId,
   SEND_CHAIN_MAX_WAIT_MS,
   sendFailureToast,
   uploadParts,
@@ -81,6 +83,34 @@ describe('a send and its Retry carry the whole input', () => {
     expect(fd.get('thumbs[0]')).toBeInstanceOf(File);
     expect(fd.get('thumbs[1]')).toBeNull();
   });
+
+  it("names each try (attemptId) beside the nonce every try shares, in both bodies", async () => {
+    const bodies: unknown[] = [];
+    const client = new RestClient({
+      baseUrl: 'https://example.test/api',
+      getToken: () => 't',
+      fetch: (async (_url: string, init?: RequestInit) => {
+        bodies.push(init?.body);
+        return new Response(JSON.stringify({ message: { id: '1' } }), { status: 201 });
+      }) as typeof fetch,
+    });
+    // Text: the JSON body.
+    await client.sendMessage('42', buildSendRequest({ content: 'hi' }, { files: [] }, 'local-6', 'try-a'));
+    expect(JSON.parse(bodies[0] as string)).toMatchObject({ nonce: 'local-6', attemptId: 'try-a' });
+    // Files: payload_json.
+    await client.sendMessage('42', buildSendRequest({ content: '' }, { files: [file('a.png', 5)] }, 'local-6', 'try-b'));
+    const payload = JSON.parse((bodies[1] as FormData).get('payload_json') as string);
+    expect(payload).toMatchObject({ nonce: 'local-6', attemptId: 'try-b' });
+    // Without one, the key is left out (what every send looked like before).
+    expect(buildSendRequest({ content: 'x' }, { files: [] }, 'local-7')).not.toHaveProperty('attemptId');
+  });
+
+  it('makes attempt ids the server accepts, a new one each time', () => {
+    const a = newAttemptId();
+    const b = newAttemptId();
+    expect(a).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+    expect(a).not.toBe(b);
+  });
 });
 
 describe('the upload body for the progress rings', () => {
@@ -127,6 +157,24 @@ describe('a failed send says why when the server did', () => {
       message: 'Read and accept the server rules to participate',
       kind: 'info',
     });
+  });
+
+  it('says why a Retry of a send that landed, then was deleted, is refused', () => {
+    expect(
+      sendFailureToast(new ApiError(409, 'CONFLICT', 'This message was sent, then deleted', { reason: 'deleted' })),
+    ).toEqual({ message: 'This message was sent, then deleted', kind: 'error' });
+    // already_sent (the send couldn't be confirmed) is settled by Retry: left
+    // to the bubble, no toast.
+    expect(
+      sendFailureToast(
+        new ApiError(
+          409,
+          'CONFLICT',
+          "Couldn't tell if this message was sent. Check the conversation before sending it again.",
+          { reason: 'already_sent' },
+        ),
+      ),
+    ).toBeNull();
   });
 
   it('says when it was too large, even from a proxy page with no JSON', () => {
@@ -187,5 +235,30 @@ describe('a text send waits for the one before it, but not forever', () => {
   it('bounds the wait in seconds, not minutes', () => {
     expect(SEND_CHAIN_MAX_WAIT_MS).toBeGreaterThanOrEqual(5_000);
     expect(SEND_CHAIN_MAX_WAIT_MS).toBeLessThanOrEqual(30_000);
+  });
+});
+
+describe('a failed try that may still have stored its message', () => {
+  it('is one with no answer, a server failure, or an unconfirmed send', () => {
+    expect(mayHaveStored(new ApiError(0, 'NETWORK', 'x'))).toBe(true);
+    expect(mayHaveStored(new ApiError(502, 'BAD_RESPONSE', 'x'))).toBe(true);
+    expect(mayHaveStored(new ApiError(500, 'INTERNAL', 'x'))).toBe(true);
+    expect(mayHaveStored(new ApiError(408, 'BAD_RESPONSE', 'x'))).toBe(true);
+    expect(mayHaveStored(new ApiError(409, 'CONFLICT', 'x', { reason: 'already_sent' }))).toBe(true);
+    // A success whose body couldn't be read: it was stored.
+    expect(mayHaveStored(new ApiError(201, 'BAD_RESPONSE', 'x'))).toBe(true);
+  });
+
+  it('is not a refusal, a cancel, "sent, then deleted" or a failure before sending', () => {
+    expect(mayHaveStored(new ApiError(409, 'CONFLICT', 'x', { reason: 'deleted' }))).toBe(false);
+    expect(mayHaveStored(new ApiError(413, 'PAYLOAD_TOO_LARGE', 'x'))).toBe(false);
+    expect(mayHaveStored(new ApiError(429, 'RATE_LIMITED', 'x'))).toBe(false);
+    expect(mayHaveStored(new ApiError(403, 'AUTOMOD_BLOCKED', 'x'))).toBe(false);
+    // A proxy's own page (Cloudflare's 413, 429 or WAF 403 carry no JSON): the
+    // request never reached the server.
+    expect(mayHaveStored(new ApiError(413, 'BAD_RESPONSE', 'x'))).toBe(false);
+    expect(mayHaveStored(new ApiError(429, 'BAD_RESPONSE', 'x'))).toBe(false);
+    expect(mayHaveStored(new ApiError(0, 'ABORTED', 'x'))).toBe(false);
+    expect(mayHaveStored(new Error('attachment-encryption-failed'))).toBe(false);
   });
 });

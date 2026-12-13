@@ -114,8 +114,8 @@ final class TransferProgressTests: XCTestCase {
 
     // MARK: Phases
 
-    /// Once the whole body is up the server is already storing it and doesn't
-    /// de-duplicate by nonce: a cancel then could only race it into the chat.
+    /// Once the whole body is up the server is already storing it: a cancel
+    /// then could only race it into the chat.
     func testCancelIsRefusedOnceTheBodyIsUp() {
         XCTAssertTrue(UploadPhase.preparing(nil).canCancel)
         XCTAssertTrue(UploadPhase.preparing(0.5).canCancel)

@@ -23,7 +23,7 @@
  * so the storage path is end-to-end ready for the increment to land later.
  */
 
-import { and, eq, inArray, isNull, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, isNotNull, lt, or, sql } from 'drizzle-orm';
 import type { Database } from '@zekktris/db';
 import { db, schema } from '../db';
 import { errors } from '../errors';
@@ -67,8 +67,13 @@ export async function seedGuildReadOnJoin(
  * messages.createMessage). Upsert because a recipient may have no read_state
  * row yet (INSERT with mentionCount=1 + NULL marker = "all unread"). The caller
  * is responsible for excluding the author and scoping to the channel audience.
+ *
+ * Not for one whose read marker is at or past `messageId` already: a mention
+ * below the marker is read, and an ack that came first (the message reached
+ * them before this ran) would otherwise leave it on the badge, which only a
+ * later message's ack clears.
  */
-export async function bumpMentions(channelId: bigint, userIds: bigint[]): Promise<void> {
+export async function bumpMentions(channelId: bigint, userIds: bigint[], messageId: bigint): Promise<void> {
   if (userIds.length === 0) return;
   await db
     .insert(schema.readStates)
@@ -86,6 +91,7 @@ export async function bumpMentions(channelId: bigint, userIds: bigint[]): Promis
         mentionCount: sql`${schema.readStates.mentionCount} + 1`,
         updatedAt: new Date(),
       },
+      setWhere: or(isNull(schema.readStates.lastMessageId), lt(schema.readStates.lastMessageId, messageId)),
     });
 }
 
@@ -298,6 +304,29 @@ export async function clearMentionsAtTail(
  *  object with a `rows` array, postgres-js the array directly. */
 function rowsOf<T>(res: unknown): T[] {
   return Array.isArray(res) ? (res as T[]) : ((res as { rows?: T[] }).rows ?? []);
+}
+
+/**
+ * Which of `userIds` have their read marker in `channelId` exactly at
+ * `messageId`: in practice, they acked that very message, which an app does
+ * once it has shown it. (A marker PAST it says less: their own reply, sent
+ * as a read, moves it there too.) Used to spare them a notification for a
+ * message they have already seen (routes/messages.ts, a send finished from
+ * its stored row).
+ */
+export async function readersAt(channelId: bigint, userIds: bigint[], messageId: bigint): Promise<Set<string>> {
+  if (userIds.length === 0) return new Set();
+  const rows = await db
+    .select({ userId: schema.readStates.userId })
+    .from(schema.readStates)
+    .where(
+      and(
+        eq(schema.readStates.channelId, channelId),
+        inArray(schema.readStates.userId, userIds),
+        eq(schema.readStates.lastMessageId, messageId),
+      ),
+    );
+  return new Set(rows.map((r) => r.userId.toString()));
 }
 
 /** All read states for a user. Used by READY hydration. */

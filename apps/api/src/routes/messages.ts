@@ -177,12 +177,24 @@ const sendMessageSchema = z.object({
       exactly one audio file in the attachments and no text content
       (the audio is the body). */
   voiceMessage: voiceMessageInputSchema.optional(),
-  /** Client-generated echo token. Echoed back ONLY in the MESSAGE_CREATE
-      gateway event (not persisted) so the sender can match the gateway
-      echo to its optimistic placeholder and replace it in place —
-      eliminating the brief duplicate "ghost" bubble when the echo beats
-      the REST 201 response. */
+  /** Client-generated token, fresh for each send and repeated when the same
+      send goes out again. Echoed back on the sender's MESSAGE_CREATE gateway
+      event and the 201 so the sender can match either to its optimistic
+      placeholder and replace it in place (no duplicate "ghost" bubble when
+      the echo beats the response). For a person (not a bot) it is also the
+      send's idempotency key: stored on the message (messages.client_nonce),
+      so a repeat with the same nonce in the same channel is answered with
+      the message the first one stored instead of creating another (marked
+      `repeated: true` in the 201). */
   nonce: z.string().max(64).optional(),
+  /** Client-generated, fresh for each try of a send, even a try that repeats
+      the send's nonce. Never stored: echoed only on the MESSAGE_CREATE of a
+      message this request stored, so the sender's app can tell a message
+      this try stored from one an earlier try of the same send stored (and
+      delivered) — cancelling a try then never takes back an earlier one's.
+      A plain token (letters, digits, - and _; at most 64), or it is
+      ignored: never a reason to refuse the send. */
+  attemptId: z.string().max(64).optional().catch(undefined),
   /** The send isn't the sender reading the conversation: it was composed
       without the DM on screen (a Siri / Watch / Shortcuts send, or a
       forward from web's Forward modal, which doesn't open the
@@ -695,6 +707,107 @@ messagesRouter.post(
       throw errors.forbidden('An intent token cannot forward messages');
     }
 
+    // ── Idempotent sends ─────────────────────────────────────────────────
+    //
+    // The same send can arrive twice. Its first request was stored, but the
+    // answer never reached the sender (a Wi-Fi to cellular handoff, a dropped
+    // tunnel connection, an app suspended mid-request), so the send went out
+    // again with the same nonce: the iPhone app replays a request that fails
+    // with "network connection lost", Android's and the browser's HTTP stacks
+    // can re-send on their own, the share sheet's background upload retries,
+    // and Retry re-sends a send that only looked failed. Each repeat used to
+    // be stored as a new message, so the recipient saw it twice and was
+    // notified twice. Answer a repeat with the message the first one stored,
+    // and do nothing else: no broadcast, no push, no read-marker or timer
+    // work. Checked before the gates below, which would refuse a repeat of a
+    // send that landed (slowmode, the DM throttle) and turn it into a "failed"
+    // bubble; nothing has been saved yet (a multipart body's files are only
+    // parsed). A repeat that overlaps a first attempt still in flight passes
+    // this check, and createMessage's unique index catches it below. A repeat
+    // only ever gets back the caller's own message, in a channel they can
+    // still see (loadChannelContext above), by a nonce they hold. Not for
+    // bots: a third-party bot may reuse a nonce, and for one the nonce stays
+    // the echo token it always was. Nor for a nonce that isn't printable
+    // ASCII (every app's is a UUID, `local-<ms>-<random>` or `fwd-…`):
+    // Postgres can't take a NUL in a text parameter, and such a nonce stays
+    // echo-only too.
+    const clientNonce =
+      payload.nonce && c.get('authKind') !== 'bot' && /^[\x20-\x7e]+$/.test(payload.nonce)
+        ? payload.nonce
+        : null;
+    const attemptId = payload.attemptId && /^[A-Za-z0-9_-]+$/.test(payload.attemptId) ? payload.attemptId : null;
+    // Answers a repeat with the message its first attempt stored. Null when
+    // that message was withdrawn while the answer was being built (its send
+    // failed after storing it, before anyone was sent it: see withdrawUnsent
+    // below), which frees the nonce: the caller then goes on as if nothing
+    // had been stored.
+    const answerWithStoredSend = async (stored: schema.Message): Promise<Response | null> => {
+      if (!clientNonce) return null;
+      // The send landed, but its message has since been deleted (from another
+      // of the sender's devices, by a moderator) or has disappeared: gone for
+      // its author too, so it is neither handed back as sent nor stored
+      // again. The sender's app shows the bubble as failed; Delete clears it.
+      if (stored.deletedAt || (stored.expiresAt && stored.expiresAt.getTime() <= Date.now())) {
+        throw errors.conflict('This message was sent, then deleted', { reason: 'deleted' });
+      }
+      // By now the recipient may have received or read it. In a 1:1 DM those
+      // times are theirs to share: blanked when they have read receipts off,
+      // as the message list blanks them.
+      const row =
+        ctx.channel.type === 'dm' && !(await ownExpiryVisibleInDm(ctx, userId))
+          ? { ...stored, deliveredAt: null, viewedAt: null }
+          : stored;
+      const [dto] = await messages.hydrateMessages([row], userId);
+      // The first attempt may still be running, and if building what goes
+      // out fails there, it withdraws the message. Read the row again now
+      // that the answer is built: handed back as sent, a withdrawn message
+      // would stay on the sender's screen as sent though nobody got it (the
+      // MESSAGE_DELETE the withdrawal sends can reach the sender first, and
+      // finds nothing to delete while the bubble is still the placeholder).
+      const current = await messages.findMessageByClientNonce(channelId, userId, clientNonce);
+      if (current?.id !== stored.id) return null;
+      if (current.deletedAt) {
+        throw errors.conflict('This message was sent, then deleted', { reason: 'deleted' });
+      }
+      log.info('repeated send answered with the stored message', {
+        channelId: channelId.toString(),
+        messageId: stored.id.toString(),
+      });
+      // `repeated`: an earlier try of this send stored it, not this request.
+      // The iPhone app keeps such an answer when the try was cancelled: it
+      // was delivered before this try began, not this try's to take back.
+      return c.json(
+        { message: { ...(dto as Record<string, unknown>), nonce: clientNonce, repeated: true } },
+        201,
+      );
+    };
+    if (clientNonce) {
+      const stored = await messages.findMessageByClientNonce(channelId, userId, clientNonce);
+      // Null when that message was withdrawn meanwhile: this send goes on, to
+      // be stored and sent as the only copy (should another attempt have
+      // stored it again by then, the insert below finds that one instead,
+      // and it is the answer).
+      const answer = stored ? await answerWithStoredSend(stored) : null;
+      if (answer) return answer;
+    }
+    // A repeat that overlaps its first attempt can pass the check above and
+    // then be refused by a gate that counts the sender's recent sends
+    // (slowmode, the spam throttle, the DM throttle), because that attempt
+    // landed in between. Answer such a refusal with the stored message when
+    // there is one; otherwise it stands — even when that message was
+    // withdrawn while the answer was built, though the refusal (a slowmode
+    // wait, say) may then have been counted from it.
+    const refuseUnlessStored = async (err: unknown): Promise<Response> => {
+      if (clientNonce) {
+        const stored = await messages
+          .findMessageByClientNonce(channelId, userId, clientNonce)
+          .catch(() => null);
+        const answer = stored ? await answerWithStoredSend(stored) : null;
+        if (answer) return answer;
+      }
+      throw err;
+    };
+
     // ── Permission gating (guild channels only) ──────────────────────────
     if (!ctx.isDM && ctx.channelPerms !== null) {
       // Forums are post containers — they hold public_thread children
@@ -711,24 +824,29 @@ messagesRouter.post(
       // shared helper so the scheduled-message worker applies the exact same
       // gates at fire time. A poll's question and answers are shown like the
       // body, so they face the same banned-words + automod check.
-      await enforceGuildSendGates({
-        channel: ctx.channel,
-        channelPerms: ctx.channelPerms,
-        userId,
-        content: payload.content,
-        extraText: payload.poll
-          ? [payload.poll.question, ...payload.poll.options].join('\n')
-          : undefined,
-        hasFiles: files.length > 0,
-        enforceSlowmode: true,
-      });
+      try {
+        await enforceGuildSendGates({
+          channel: ctx.channel,
+          channelPerms: ctx.channelPerms,
+          userId,
+          content: payload.content,
+          extraText: payload.poll
+            ? [payload.poll.question, ...payload.poll.options].join('\n')
+            : undefined,
+          hasFiles: files.length > 0,
+          enforceSlowmode: true,
+          clientNonce,
+        });
+      } catch (err) {
+        return refuseUnlessStored(err);
+      }
     }
 
     // DM send throttle — guild sends go through security.checkSpam above; DMs
     // had no spam gate. Per author+channel, fail-open. Covers 1:1 + group DMs.
     if (ctx.isDM) {
       const rl = await dmSendLimiter.consume(`${userId}:${channelId}`);
-      if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
+      if (!rl.ok) return refuseUnlessStored(errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000)));
     }
 
     // Block check on 1:1 DM sends. Without this, blocking the other
@@ -932,6 +1050,18 @@ messagesRouter.post(
       }
     }
 
+    // A poll is checked here, with the rest of the request, and stored with
+    // its message in one transaction (createMessage), so a poll the server
+    // refuses refuses the send, and a failure can't store the message alone.
+    const preparedPoll = payload.poll
+      ? polls.preparePoll({
+          question: payload.poll.question,
+          options: payload.poll.options,
+          multipleChoice: payload.poll.multipleChoice ?? false,
+          durationHours: payload.poll.durationHours,
+        })
+      : null;
+
     // ── Save uploaded files to disk first; on any later failure we don't
     //    leak orphan files (a janitor cron is acceptable for v1; the message
     //    transaction failing is rare and recoverable). ────────────────────
@@ -978,15 +1108,37 @@ messagesRouter.post(
     // marker, starting every waiting clock) by leaving the flag out.
     const isRead = c.get('authScope') === 'intents' ? false : !payload.notARead;
 
-    let result;
+    // Minted here, not in createMessage, so that after a failure the catch
+    // below can tell this attempt's own message from another one's.
+    const newMessageId = nextSnowflake();
+    // Withdraw this send's message: stored, but nobody has been sent it, and
+    // the sender is being told the send failed (the two callers below). Their
+    // Retry is then stored and sent as the only copy, not refused by slowmode
+    // or automod because of this one, not answered with a message nobody was
+    // sent, and not listed beside it. MESSAGE_DELETE clears it from any device
+    // that fetched it meanwhile. Best effort: if the database is still failing
+    // it stays, as does a message whose process crashed before it went out.
+    const withdrawUnsent = async (id: bigint): Promise<void> => {
+      const retired = await messages.retireUnsentMessage(id).catch(() => null);
+      if (retired !== null) {
+        dispatch.messageDelete({ messageId: id, channelId, guildId: ctx.channel.guildId ?? null });
+      }
+    };
+
+    let result: messages.CreatedMessage;
+    // Set when the send is finished from the row its lost-acknowledgement
+    // commit stored (below): it may have been listed, and read, meanwhile.
+    let finishedFromStored = false;
     try {
       result = await messages.createMessage({
+        id: newMessageId,
         channelId,
         authorId: userId,
         content: payload.content,
         replyToId: payload.replyToId ? BigInt(payload.replyToId) : null,
         guildId: ctx.channel.guildId ?? null,
         notARead: !isRead,
+        clientNonce,
         // Atomic slowmode re-check inside the create tx (0 = bypass). Only
         // guild channels (channelPerms != null) where the caller isn't a mod;
         // DMs have no slowmode. The enforceSlowmode pre-check above stays for
@@ -997,7 +1149,7 @@ messagesRouter.post(
             ? ctx.channel.rateLimitPerUser
             : 0,
         allowEveryoneMention: allowEveryone,
-        hasAttachedPoll: !!payload.poll,
+        poll: preparedPoll,
         forwardedFromMessageId,
         forwardSnapshot,
         stickerId,
@@ -1048,12 +1200,105 @@ messagesRouter.post(
         }),
       });
     } catch (err) {
-      // Roll back the on-disk files (main + thumbnail) if the tx failed.
-      for (const s of saved) {
-        await uploads.deleteAttachmentFile(s.attachmentId);
-        if (s.thumbnail) await uploads.deleteAttachmentFile(s.thumbnail.attachmentId);
+      // The stored message, if there is one, is the answer, as above: a
+      // repeat whose first attempt was still in flight when the check above
+      // ran (the insert waited for that attempt to commit, then stored
+      // nothing: DuplicateSendError; or, in a slowmode channel, the
+      // in-transaction re-check saw that attempt's message and refused). A
+      // failed lookup leaves this attempt's own error to report.
+      const stored = clientNonce
+        ? await messages.findMessageByClientNonce(channelId, userId, clientNonce).catch(() => null)
+        : null;
+      // Delete the files this attempt saved (main + thumbnail) only when the
+      // error proves its transaction rolled back: createMessage throws its
+      // AppErrors and DuplicateSendError before or inside the transaction,
+      // never after the commit. Any other error (a dropped connection above
+      // all) can follow a commit that went through, its acknowledgement lost,
+      // and then the files belong to the stored message: keep them. The
+      // upload sweep reclaims files nothing references; a deleted file would
+      // be a broken attachment.
+      if (err instanceof AppError || err instanceof messages.DuplicateSendError) {
+        for (const s of saved) {
+          await uploads.deleteAttachmentFile(s.attachmentId);
+          if (s.thumbnail) await uploads.deleteAttachmentFile(s.thumbnail.attachmentId);
+        }
       }
-      throw err;
+      if (stored?.id === newMessageId) {
+        // This attempt's own message: its commit went through, but the
+        // acknowledgement was lost (a dropped database connection). Finish
+        // the send with it, from the stored row, as if the answer had come:
+        // it goes out to the recipients and is this request's answer. A
+        // repeat of this send that overlapped (the app's replay, a Retry) may
+        // already have been answered with it as sent, so taking it back
+        // would pull a message its sender was told was sent. Its files are
+        // kept (above).
+        //
+        // Committed, it could be listed — and read, deleted or disappear —
+        // while the acknowledgement was lost. Gone by now (deleted by its
+        // sender elsewhere or a moderator, or its disappearing clock run out,
+        // the sweep not yet past it): it was sent, then deleted, and is
+        // answered as a repeat of it would be — 409 'deleted', its nonce kept,
+        // so a Retry hears the same and nothing goes out again.
+        if (stored.deletedAt || (stored.expiresAt && stored.expiresAt.getTime() <= Date.now())) {
+          // The commit still moved the sender's read marker to it (a send is
+          // a read): start the clocks that covers, as the finished send does
+          // below — no app acks a marker that is already current. Nothing
+          // was echoed, so a held marker needs no word to the devices.
+          if (isRead) {
+            await dms.startDisappearingTimersAndNotify({
+              channelId,
+              channelType: ctx.channel.type,
+              readerId: userId,
+              upToMessageId: newMessageId,
+            });
+          }
+          throw errors.conflict('This message was sent, then deleted', { reason: 'deleted' });
+        }
+        // Read back, it can carry the recipient's delivered / read times. In
+        // a 1:1 DM those are theirs to share: blanked when they have read
+        // receipts off, as answerWithStoredSend does (and when that can't be
+        // told).
+        const row =
+          ctx.channel.type === 'dm' && !(await ownExpiryVisibleInDm(ctx, userId).catch(() => false))
+            ? { ...stored, deliveredAt: null, viewedAt: null }
+            : stored;
+        // Only if it can't be read back (the database still failing) does
+        // the failure stand: it is withdrawn, as when building what goes out
+        // fails below, so a Retry is stored and sent as the only copy.
+        const reloaded = await messages
+          .reloadCreatedMessage(row, {
+            notARead: !isRead,
+            guildId: ctx.channel.guildId ?? null,
+          })
+          .catch(() => null);
+        if (!reloaded) {
+          await withdrawUnsent(newMessageId);
+          throw err;
+        }
+        log.warn('send finished from its stored message: the commit was not acknowledged', {
+          channelId: channelId.toString(),
+          messageId: newMessageId.toString(),
+          err,
+        });
+        finishedFromStored = true;
+        result = reloaded;
+      } else {
+        const answer = stored ? await answerWithStoredSend(stored) : null;
+        if (answer) return answer;
+        if (err instanceof messages.DuplicateSendError) {
+          // The first copy was stored, but the lookup above failed, or found
+          // it withdrawn (its send failed after storing it, which frees the
+          // nonce). A Retry settles it either way: it is answered with the
+          // stored message, or stored afresh. The words are shown as they are
+          // by the iPhone and Android apps and by web's Forward, so they say
+          // only what is known; web's composer leaves it to the failed bubble.
+          throw errors.conflict(
+            "Couldn't tell if this message was sent. Check the conversation before sending it again.",
+            { reason: 'already_sent' },
+          );
+        }
+        throw err;
+      }
     }
 
     // Bump thread activity if this message landed in a thread. Resets
@@ -1072,91 +1317,91 @@ messagesRouter.post(
       });
     }
 
-    // Attach poll if one was supplied. We do this after the message
-    // create rather than inside the same transaction to keep the
-    // critical path simple — if poll insert fails the message is
-    // already broadcast, but the user-visible result is just "no
-    // poll" which the user can resend. A future cleanup pass might
-    // tx-wrap both, but today the convenience is worth the tiny
-    // chance of a no-poll-message slipping through on a DB hiccup.
-    let pollDTO: PollDTO | null = null;
-    if (payload.poll) {
-      try {
-        const created = await polls.createPoll({
-          messageId: result.message.id,
-          question: payload.poll.question,
-          options: payload.poll.options,
-          multipleChoice: payload.poll.multipleChoice ?? false,
-          durationHours: payload.poll.durationHours,
+    // The message is stored, poll and all, but nobody has been sent it yet.
+    // If building what goes out fails here (a database hiccup), the sender is
+    // told the send failed, so withdraw the message to match (withdrawUnsent:
+    // soft-deleted, its nonce forgotten, the channel's watermark and its
+    // mention badges moved back). A repeat of this send that overlaps it
+    // reads the message again once its own answer is built, and if it was
+    // withdrawn by then, goes on as if nothing had been stored
+    // (answerWithStoredSend): one that hadn't reached the insert is stored
+    // and sent as the only copy; one caught at the insert gets the 409 its
+    // Retry settles; one a gate refused (slowmode, a throttle) keeps that
+    // refusal, though it may have been counted from this message. A repeat
+    // whose second read came before the withdrawal — any time from this
+    // commit until then, this failing step included — has already handed it
+    // back as sent, though nobody got it. The MESSAGE_DELETE usually takes
+    // it off its sender's screen; one that reaches the device before that
+    // answer finds only the placeholder and is dropped, and it shows as
+    // sent until the conversation is loaded again.
+    let author: User | null;
+    let messageDTO: ReturnType<typeof toMessage>;
+    try {
+      const pollDTO: PollDTO | null = result.poll
+        ? toPoll({
+            poll: result.poll.poll,
+            options: result.poll.options.map((o) => ({ ...o, voteCount: 0 })),
+            totalVoters: 0,
+            myVotes: [],
+          })
+        : null;
+
+      // Build DTO with author + attachments (we just inserted them — re-load).
+      author = await loadUser(userId);
+      const attachmentRows = await messages.loadAttachments([result.message.id]);
+
+      // Resolve attached sticker for the DTO. The single-create path
+      // doesn't need a batched loader — we already have the sticker
+      // id from validation above. Skip if it's null.
+      // Reuse the row validated above (non-null iff stickerId is set) — no
+      // second fetch of the same immutable sticker.
+      let stickerDTO: StickerDTO | null = null;
+      if (stickerRow) stickerDTO = toSticker(stickerRow);
+
+      // Load the forward source if this message is a forward. Same lookup
+      // shape as the list-messages path uses; we batch with a single id
+      // here since this is a single send.
+      let forwardSourceDTO: ForwardSourceDTO | null = null;
+      if (forwardedFromMessageId) {
+        const sources = await messages.loadForwardSources([forwardedFromMessageId]);
+        const sm = sources.messages.get(forwardedFromMessageId) ?? null;
+        forwardSourceDTO = toForwardSource({
+          sourceMessageId: forwardedFromMessageId,
+          sourceMessage: sm,
+          sourceAuthor: sm?.authorId ? sources.authors.get(sm.authorId) ?? null : null,
+          sourceChannel: sm ? sources.channels.get(sm.channelId) ?? null : null,
+          sourceAttachments: sources.attachments.get(forwardedFromMessageId) ?? [],
+          // The frozen copy on THIS forward's own row. Present for every forward
+          // from 0123 onward (the migration backfilled the existing ones), so
+          // the live source below is consulted only for attribution and the
+          // deleted flag — never for content the reader may not be entitled to.
+          snapshot: {
+            content: result.message.forwardedContent,
+            authorName: result.message.forwardedAuthorName,
+            authorAvatar: result.message.forwardedAuthorAvatar,
+            channelName: result.message.forwardedChannelName,
+            createdAt: result.message.forwardedCreatedAt,
+            attachments: result.message.forwardedAttachments,
+          },
         });
-        pollDTO = toPoll({
-          poll: created.poll,
-          options: created.options.map((o) => ({ ...o, voteCount: 0 })),
-          totalVoters: 0,
-          myVotes: [],
-        });
-      } catch (e) {
-        // Poll create failed — surface the error rather than silently
-        // shipping a poll-less message. The route handler will roll
-        // back nothing further; the message itself is already saved
-        // and broadcast above. Caller sees the error and can retry
-        // creating a fresh poll-bearing message.
-        throw e;
       }
-    }
 
-    // Build DTO with author + attachments (we just inserted them — re-load).
-    const author = await loadUser(userId);
-    const attachmentRows = await messages.loadAttachments([result.message.id]);
-
-    // Resolve attached sticker for the DTO. The single-create path
-    // doesn't need a batched loader — we already have the sticker
-    // id from validation above. Skip if it's null.
-    // Reuse the row validated above (non-null iff stickerId is set) — no
-    // second fetch of the same immutable sticker.
-    let stickerDTO: StickerDTO | null = null;
-    if (stickerRow) stickerDTO = toSticker(stickerRow);
-
-    // Load the forward source if this message is a forward. Same lookup
-    // shape as the list-messages path uses; we batch with a single id
-    // here since this is a single send.
-    let forwardSourceDTO: ForwardSourceDTO | null = null;
-    if (forwardedFromMessageId) {
-      const sources = await messages.loadForwardSources([forwardedFromMessageId]);
-      const sm = sources.messages.get(forwardedFromMessageId) ?? null;
-      forwardSourceDTO = toForwardSource({
-        sourceMessageId: forwardedFromMessageId,
-        sourceMessage: sm,
-        sourceAuthor: sm?.authorId ? sources.authors.get(sm.authorId) ?? null : null,
-        sourceChannel: sm ? sources.channels.get(sm.channelId) ?? null : null,
-        sourceAttachments: sources.attachments.get(forwardedFromMessageId) ?? [],
-        // The frozen copy on THIS forward's own row. Present for every forward
-        // from 0123 onward (the migration backfilled the existing ones), so
-        // the live source below is consulted only for attribution and the
-        // deleted flag — never for content the reader may not be entitled to.
-        snapshot: {
-          content: result.message.forwardedContent,
-          authorName: result.message.forwardedAuthorName,
-          authorAvatar: result.message.forwardedAuthorAvatar,
-          channelName: result.message.forwardedChannelName,
-          createdAt: result.message.forwardedCreatedAt,
-          attachments: result.message.forwardedAttachments,
-        },
+      messageDTO = toMessage({
+        message: result.message,
+        author,
+        attachments: attachmentRows.get(result.message.id) ?? [],
+        reactions: [],
+        mentionedUserIds: result.mentionedUserIds,
+        mentionedRoleIds: result.mentionedRoleIds,
+        poll: pollDTO,
+        sticker: stickerDTO,
+        forwardedFrom: forwardSourceDTO,
+        selfId: userId,
       });
+    } catch (err) {
+      await withdrawUnsent(result.message.id);
+      throw err;
     }
-
-    const messageDTO = toMessage({
-      message: result.message,
-      author,
-      attachments: attachmentRows.get(result.message.id) ?? [],
-      reactions: [],
-      mentionedUserIds: result.mentionedUserIds,
-      mentionedRoleIds: result.mentionedRoleIds,
-      poll: pollDTO,
-      sticker: stickerDTO,
-      forwardedFrom: forwardSourceDTO,
-      selfId: userId,
-    });
 
     // Before fanning out a DM message, (re)subscribe every recipient's LIVE
     // gateway connections to this channel. A connection's dmChannelIds set can
@@ -1186,11 +1431,15 @@ messagesRouter.post(
       }
     }
 
-    // Fan out over the gateway. The sender's nonce rides along ONLY on
-    // this broadcast so their client can replace its optimistic
-    // placeholder in place; other recipients just ignore it.
+    // Fan out over the gateway. The sender's nonce rides along on this
+    // broadcast (and the 201 below) so their client can replace its
+    // optimistic placeholder in place. It goes to every member; only the
+    // author's apps act on it. So does the try's attemptId (see the schema):
+    // this request stored this message.
     dispatch.messageCreate({
-      messageDTO: payload.nonce ? { ...messageDTO, nonce: payload.nonce } : messageDTO,
+      messageDTO: payload.nonce
+        ? { ...messageDTO, nonce: payload.nonce, ...(attemptId ? { attemptId } : {}) }
+        : messageDTO,
       channelId,
       guildId: ctx.channel.guildId ?? null,
     });
@@ -1364,8 +1613,11 @@ messagesRouter.post(
           if (result.mentionsEveryone) {
             for (const id of viewers) mentioned.add(id.toString());
             // @everyone bumps the mention badge for every viewer (direct
-            // @mentions are badged inline in createMessage).
-            await readStates.bumpMentions(channelId, viewers);
+            // @mentions are badged inline in createMessage) — each one who
+            // hasn't read up to it yet: a viewer can have it, and ack it,
+            // before this runs (the echo is out; a send finished from its
+            // stored row could be listed before that).
+            await readStates.bumpMentions(channelId, viewers, result.message.id);
           } else {
             for (const id of result.mentionedUserIds) mentioned.add(id.toString());
           }
@@ -1394,6 +1646,15 @@ messagesRouter.post(
           allowed.set(id.toString(), id);
         }
 
+        // Finished from its stored row: it could be listed, and read, while
+        // the commit's acknowledgement was lost. No notification for whoever
+        // has acked it since: a read marker AT it (an app acks what it has
+        // shown). Not one past it, which a reader's own reply also sets,
+        // without their having seen it.
+        if (finishedFromStored && allowed.size > 0) {
+          const seen = await readStates.readersAt(channelId, [...allowed.values()], result.message.id);
+          for (const id of seen) allowed.delete(id);
+        }
         const allowedTargets = [...allowed.values()];
         if (allowedTargets.length === 0) return;
 

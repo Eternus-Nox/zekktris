@@ -1,15 +1,16 @@
 /**
  * Polls service
  * -------------
- * Polls attach 1:1 to a message. The message is created normally (with
- * empty content allowed when a poll is present), then a `polls` row +
- * `poll_options` rows are inserted in the same transaction. Vote
+ * Polls attach 1:1 to a message. preparePoll checks the poll before the
+ * message is created; services/messages.createMessage then inserts the
+ * message (empty content allowed when a poll is present) and, through
+ * insertPoll, the `polls` row + `poll_options` rows in one transaction. Vote
  * mutations go through dedicated routes; the gateway broadcasts a
  * MESSAGE_UPDATE on every vote so connected clients see live tallies.
  *
  * Lifecycle:
- *   - createPoll: caller needs SEND_MESSAGES on the channel (same gate
- *     as posting any message).
+ *   - preparePoll / insertPoll: caller needs SEND_MESSAGES on the channel
+ *     (same gate as posting any message).
  *   - vote / removeVote: any guild member with VIEW_CHANNEL +
  *     SEND_MESSAGES — voting is a "writing" action so we keep it
  *     parallel to message-send permissions. Refused if the poll has
@@ -24,6 +25,7 @@
  */
 
 import { and, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
+import type { Database } from '@zekktris/db';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
@@ -39,8 +41,6 @@ const MIN_DURATION_HOURS = 1;
 // ── Public API ─────────────────────────────────────────────────────────────
 
 export interface CreatePollInput {
-  /** The just-inserted message id this poll attaches to. */
-  messageId: bigint;
   question: string;
   /** 2–10 option labels. */
   options: string[];
@@ -56,7 +56,19 @@ export interface CreatedPoll {
   options: schema.PollOption[];
 }
 
-export async function createPoll(input: CreatePollInput): Promise<CreatedPoll> {
+/** A poll checked and normalised, ready to insert with its message. */
+export interface PreparedPoll {
+  question: string;
+  options: string[];
+  multipleChoice: boolean;
+  expiresAt: Date;
+}
+
+/**
+ * Check and normalise a poll before its message is created, so a poll the
+ * server refuses refuses the whole send (a 400 with nothing stored). Pure.
+ */
+export function preparePoll(input: CreatePollInput): PreparedPoll {
   const question = input.question.trim();
   if (question.length === 0 || question.length > MAX_QUESTION_LEN) {
     throw errors.badRequest(`Poll question must be 1-${MAX_QUESTION_LEN} chars`);
@@ -74,39 +86,50 @@ export async function createPoll(input: CreatePollInput): Promise<CreatedPoll> {
     throw errors.badRequest('Poll options must be unique');
   }
   const hours = Math.max(MIN_DURATION_HOURS, Math.min(MAX_DURATION_HOURS, input.durationHours));
-  const expiresAt = new Date(Date.now() + hours * 3600_000);
+  return {
+    question,
+    options: cleanOptions,
+    multipleChoice: input.multipleChoice ?? false,
+    expiresAt: new Date(Date.now() + hours * 3600_000),
+  };
+}
 
+/**
+ * Insert a prepared poll for `messageId`, inside the transaction that creates
+ * the message (services/messages.createMessage): a poll send is stored whole
+ * or not at all, so a failure can't leave a poll-less message behind.
+ */
+export async function insertPoll(
+  tx: Omit<Database, '$client'>,
+  messageId: bigint,
+  poll: PreparedPoll,
+): Promise<CreatedPoll> {
   const pollId = nextSnowflake();
+  const [pollRow] = await tx
+    .insert(schema.polls)
+    .values({
+      id: pollId,
+      messageId,
+      question: poll.question,
+      multipleChoice: poll.multipleChoice,
+      expiresAt: poll.expiresAt,
+    })
+    .returning();
+  if (!pollRow) throw errors.internal('Poll insert returned no row');
 
-  const result = await db.transaction(async (tx) => {
-    const [pollRow] = await tx
-      .insert(schema.polls)
-      .values({
-        id: pollId,
-        messageId: input.messageId,
-        question,
-        multipleChoice: input.multipleChoice ?? false,
-        expiresAt,
-      })
-      .returning();
-    if (!pollRow) throw errors.internal('Poll insert returned no row');
+  const optionRows = await tx
+    .insert(schema.pollOptions)
+    .values(
+      poll.options.map((text, i) => ({
+        id: nextSnowflake(),
+        pollId,
+        text,
+        position: i,
+      })),
+    )
+    .returning();
 
-    const optionRows = await tx
-      .insert(schema.pollOptions)
-      .values(
-        cleanOptions.map((text, i) => ({
-          id: nextSnowflake(),
-          pollId,
-          text,
-          position: i,
-        })),
-      )
-      .returning();
-
-    return { poll: pollRow, options: optionRows };
-  });
-
-  return result;
+  return { poll: pollRow, options: optionRows };
 }
 
 // ── Read ───────────────────────────────────────────────────────────────────

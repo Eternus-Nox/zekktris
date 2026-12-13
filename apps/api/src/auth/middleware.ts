@@ -63,6 +63,7 @@ export const requireAuth: MiddlewareHandler = async (c, next) => {
     const bot = await bots.resolveBotByToken(token);
     if (!bot) throw errors.unauthenticated();
     c.set('userId', bot.id);
+    c.set('authKind', 'bot');
     await next();
     return;
   }

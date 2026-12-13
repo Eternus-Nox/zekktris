@@ -419,4 +419,13 @@ export interface ReadyFeatures {
    *  sending a message in the DM. Without the flag, keep the old in-memory
    *  behaviour (a pill from the live POKE, cleared on open). */
   poke_state?: true;
+  /** A person's send nonce is an idempotency key (a repeat is answered with
+   *  the message the first try stored, marked `repeated: true`), and a send
+   *  may carry `attemptId`, fresh for each try, which comes back on the
+   *  MESSAGE_CREATE of a message that try stored. Only with this flag may an
+   *  app repeat a nonce for a send that can be cancelled and tell a cancelled
+   *  try's message by its attemptId alone: an older server stores every try
+   *  anew and echoes no attemptId, so a cancel must match the echo by nonce,
+   *  and each try needs a nonce of its own. */
+  send_attempts?: true;
 }

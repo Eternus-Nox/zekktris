@@ -158,12 +158,55 @@ interface ApnsResult {
   reason?: string;
 }
 
+/** Apple's cap on `apns-collapse-id`. */
+const APNS_COLLAPSE_ID_MAX_BYTES = 64;
+
+/**
+ * The `apns-collapse-id` to send for a payload: its `collapseId` when it fits
+ * Apple's 64-byte cap, else none (Apple would refuse the whole push over a
+ * longer one). Exported for tests; pure.
+ */
+export function apnsCollapseId(payload: PushPayload): string | undefined {
+  const id = payload.collapseId;
+  if (!id || utf8Bytes(id) > APNS_COLLAPSE_ID_MAX_BYTES) return undefined;
+  return id;
+}
+
+/**
+ * The HTTP/2 request headers for one push to one device token. Exported for
+ * tests; pure.
+ */
+export function apnsRequestHeaders(
+  deviceToken: string,
+  jwt: string,
+  opts?: { topic?: string; pushType?: 'alert' | 'voip'; expiration?: number; collapseId?: string },
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    ':method': 'POST',
+    ':path': `/3/device/${deviceToken}`,
+    authorization: `bearer ${jwt}`,
+    'apns-topic': opts?.topic ?? (env.APNS_BUNDLE_ID as string),
+    'apns-push-type': opts?.pushType ?? 'alert',
+    'apns-priority': '10',
+    'content-type': 'application/json',
+  };
+  if (opts?.expiration !== undefined) {
+    headers['apns-expiration'] = String(opts.expiration);
+  }
+  // Same id = one entry on the device: a second delivery of the same message
+  // replaces the first (it may still alert) instead of stacking beside it.
+  if (opts?.collapseId) {
+    headers['apns-collapse-id'] = opts.collapseId;
+  }
+  return headers;
+}
+
 /** Send one notification to one device token over the shared session. */
 function sendOne(
   deviceToken: string,
   payloadJson: string,
   jwt: string,
-  opts?: { topic?: string; pushType?: 'alert' | 'voip'; expiration?: number },
+  opts?: { topic?: string; pushType?: 'alert' | 'voip'; expiration?: number; collapseId?: string },
 ): Promise<ApnsResult> {
   return new Promise((resolve) => {
     let s: http2.ClientHttp2Session;
@@ -173,19 +216,7 @@ function sendOne(
       resolve({ ok: false, status: 0 });
       return;
     }
-    const headers: Record<string, string> = {
-      ':method': 'POST',
-      ':path': `/3/device/${deviceToken}`,
-      authorization: `bearer ${jwt}`,
-      'apns-topic': opts?.topic ?? (env.APNS_BUNDLE_ID as string),
-      'apns-push-type': opts?.pushType ?? 'alert',
-      'apns-priority': '10',
-      'content-type': 'application/json',
-    };
-    if (opts?.expiration !== undefined) {
-      headers['apns-expiration'] = String(opts.expiration);
-    }
-    const req = s.request(headers);
+    const req = s.request(apnsRequestHeaders(deviceToken, jwt, opts));
     let status = 0;
     let body = '';
     req.setEncoding('utf8');
@@ -464,11 +495,12 @@ export async function sendToUserApns(userId: bigint, payload: PushPayload): Prom
     return 0;
   }
   const body = buildApnsPayload(payload);
+  const collapseId = apnsCollapseId(payload);
   let delivered = 0;
 
   await Promise.all(
     tokens.map(async (row) => {
-      const res = await sendOne(row.token, body, jwt);
+      const res = await sendOne(row.token, body, jwt, { collapseId });
       if (applyApnsResult(row.token, res)) delivered++;
     }),
   );
@@ -561,17 +593,18 @@ export async function sendToUsersApns(
     return 0;
   }
 
-  // Build each user's APNs body once; its tokens reuse it.
-  const bodyByUser = new Map<string, string>();
+  // Build each user's APNs body (and collapse id) once; its tokens reuse it.
+  const requestByUser = new Map<string, { body: string; collapseId: string | undefined }>();
   let delivered = 0;
   const tasks = rows.map((row) => async () => {
     const key = row.userId.toString();
-    let body = bodyByUser.get(key);
-    if (body === undefined) {
-      body = buildApnsPayload(payloadFor(row.userId));
-      bodyByUser.set(key, body);
+    let request = requestByUser.get(key);
+    if (request === undefined) {
+      const payload = payloadFor(row.userId);
+      request = { body: buildApnsPayload(payload), collapseId: apnsCollapseId(payload) };
+      requestByUser.set(key, request);
     }
-    const res = await sendOne(row.token, body, jwt);
+    const res = await sendOne(row.token, request.body, jwt, { collapseId: request.collapseId });
     if (applyApnsResult(row.token, res)) delivered++;
   });
   await runBounded(tasks, PUSH_FANOUT_CONCURRENCY);

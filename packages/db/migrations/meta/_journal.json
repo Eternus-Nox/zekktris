@@ -967,6 +967,13 @@
       "when": 1785809930000,
       "tag": "0138_poke_pending",
       "breakpoints": true
+    },
+    {
+      "idx": 138,
+      "version": "7",
+      "when": 1785896330000,
+      "tag": "0139_message_client_nonce",
+      "breakpoints": true
     }
   ]
 }

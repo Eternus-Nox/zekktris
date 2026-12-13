@@ -152,6 +152,8 @@ describe.runIf(dbReady)('message push payloads through the send route (integrati
       url: `/channels/@me/${dm}`,
       tag: dm.toString(),
       kind: 'message',
+      // One notification per message on iOS; only the id, already in data.
+      collapseId: `msg-${r.json.message.id}`,
       badge: expect.any(Number),
       data: { channelId: dm.toString(), messageId: r.json.message.id, isE2EE: true },
     });

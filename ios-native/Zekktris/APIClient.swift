@@ -9,6 +9,9 @@ struct APIError: LocalizedError {
     /// password was correct but a TOTP/recovery code is needed. Lets the
     /// login UI reveal a code field instead of showing the raw JSON body.
     var requires2FA: Bool = false
+    /// The error body's `details.reason`, where the server gives one — a
+    /// send's 409: "deleted" (sent, then deleted) or "already_sent".
+    var reason: String? = nil
     var errorDescription: String? { message }
 }
 
@@ -261,11 +264,16 @@ final class APIClient {
             (data, resp) = try await session.data(for: req)
         } catch let err as URLError where !isRetry && Self.isStaleConnection(err.code) {
             // A stale pooled socket after a long background raises
-            // .networkConnectionLost / .cannotConnectToHost — the request never
-            // reached the server, so replaying it once on a fresh connection is
-            // safe (and the send endpoint is nonce-deduplicated server-side
-            // regardless). This makes the very first post-resume request succeed
-            // instead of surfacing a spurious failure.
+            // .networkConnectionLost / .cannotConnectToHost; replaying the
+            // request once on a fresh connection makes the very first
+            // post-resume request succeed instead of surfacing a spurious
+            // failure. The same errors also come when the link drops AFTER the
+            // server got the request (its answer was lost on the way back), so
+            // the replay can reach the server twice. A message send is safe
+            // from that: the server (migration 0139 on) answers a repeat of a
+            // send, same nonce in the same channel, with the message the first
+            // one stored. Before it, this replay posted the message twice: the
+            // recipient saw it twice and got two notifications.
             return try await send(method, path, bodyData: bodyData, authorized: authorized, isRetry: true, onSuccess: onSuccess)
         }
         guard let http = resp as? HTTPURLResponse else {
@@ -284,7 +292,8 @@ final class APIClient {
                 message: needs2FA
                     ? "Enter your two-factor code."
                     : (Self.extractError(data) ?? "Request failed (\(http.statusCode))"),
-                requires2FA: needs2FA
+                requires2FA: needs2FA,
+                reason: Self.extractReason(data)
             )
         }
         // A caller that reads the answer's headers (messages: its Date).
@@ -296,9 +305,12 @@ final class APIClient {
         }
     }
 
-    /// Connection-level failures worth ONE transparent replay: these mean the
-    /// request never reached the server (a dead pooled socket / unreachable
-    /// host), so retrying can't double-execute anything. Deliberately excludes
+    /// Connection-level failures worth ONE transparent replay: a dead pooled
+    /// socket or an unreachable host. `.cannotConnectToHost` means the request
+    /// never left; `.networkConnectionLost` can also mean it reached the
+    /// server and only the answer was lost, so the replay may run it twice
+    /// (see `send`: a message send is answered with what the first stored, by
+    /// a server from migration 0139 on). Deliberately excludes
     /// `.timedOut` (a real 20s timeout — already waited long enough) and
     /// `.notConnectedToInternet` (no radio — a retry won't help).
     private static func isStaleConnection(_ code: URLError.Code) -> Bool {
@@ -424,6 +436,14 @@ final class APIClient {
         }
         let raw = String(data: data, encoding: .utf8)
         return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// `{"error": {"details": {"reason": …}}}` (APIError.reason).
+    private static func extractReason(_ data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let e = obj["error"] as? [String: Any],
+              let details = e["details"] as? [String: Any] else { return nil }
+        return details["reason"] as? String
     }
 
     // ── Auth ──────────────────────────────────────────────────────────────
@@ -831,10 +851,12 @@ final class APIClient {
             // Only while NOT ONE body byte has been sent. The same
             // `.networkConnectionLost` is what a link that drops mid-upload (a
             // cellular handoff during a long video) or after the server has
-            // read the body raises, and the server does NOT deduplicate message
-            // sends by nonce: replaying then could post the message, with every
-            // attachment, twice. Once bytes are out the error goes to the
-            // caller instead, and the composer puts the picks back for a retry.
+            // read the body raises, and a server before migration 0139 doesn't
+            // deduplicate message sends by nonce (a current one answers a
+            // repeat with the message it stored): replaying then could post
+            // the message, with every attachment, twice. Once bytes are out
+            // the error goes to the caller instead, and the composer puts the
+            // picks back for a retry.
             return try await performUpload(req, path: path, isRetry: true, attempt: attempt + 1, onProgress: onProgress)
         } catch let err as URLError where err.code == .timedOut {
             // The system wording ("The request timed out.") says nothing about
@@ -1497,7 +1519,9 @@ final class APIClient {
         // stale-socket replay and the 401 refresh-and-replay — see performUpload.
         let (data, http) = try await performUpload(req, path: path, onProgress: report)
         guard (200..<300).contains(http.statusCode) else {
-            throw APIError(status: http.statusCode, message: Self.extractError(data) ?? "Upload failed (\(http.statusCode))")
+            throw APIError(
+                status: http.statusCode, message: Self.extractError(data) ?? "Upload failed (\(http.statusCode))",
+                reason: Self.extractReason(data))
         }
         let wrap: MessageWrap = try decoder.decode(MessageWrap.self, from: data)
         return wrap.message

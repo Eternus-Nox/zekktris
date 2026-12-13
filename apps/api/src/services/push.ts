@@ -206,6 +206,15 @@ export interface PushPayload {
       a Poke back action). An app that never registered the category shows
       no actions — nothing breaks. Not sent to FCM (Android keys off `data`). */
   category?: 'poke';
+  /** iOS only: the APNs `apns-collapse-id` header (at most 64 bytes; a
+      longer one isn't sent). Notifications with the same collapse id show
+      as ONE entry on the device, a later one replacing the earlier (it can
+      still alert, with a banner and sound, as it replaces it). Message
+      pushes set it to the message's id, so a second delivery of the same
+      message doesn't stack a second entry: Apple delivering a stored push
+      twice, or two of the user's tokens reaching the same app. Ignored by
+      Web Push (whose service worker replaces by `tag`) and FCM. */
+  collapseId?: string;
 }
 
 type WebPushSub = typeof schema.pushSubscriptions.$inferSelect;

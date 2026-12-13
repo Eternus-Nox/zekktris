@@ -229,6 +229,10 @@ export async function checkMessage(args: {
    *  against the author's stored messages and would match text that merely
    *  restates one of them. */
   skipRepeatMessage?: boolean;
+  /** The nonce of the send being checked. repeat_message doesn't count the
+   *  message stored with it in this channel: that is this same send's first
+   *  copy, and this check is its repeat (see listRecentContentByAuthor). */
+  clientNonce?: string | null;
 }): Promise<schema.AutomodRule | null> {
   // Index-only scan on the partial index. Zero-rule guilds pay only
   // the index probe + nothing-to-iterate cost.
@@ -323,6 +327,8 @@ export async function checkMessage(args: {
           args.userId,
           args.guildId,
           rule.windowSeconds,
+          undefined,
+          args.clientNonce ? { channelId: args.channelId, clientNonce: args.clientNonce } : null,
         );
         let priorMatches = 0;
         for (const r of recent) {

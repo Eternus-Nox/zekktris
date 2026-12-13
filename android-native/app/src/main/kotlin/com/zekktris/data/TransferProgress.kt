@@ -59,7 +59,7 @@ object TransferProgress {
 
         /** Cancel is offered until the whole body is sent. After that the
          *  server may already be storing the message, and it can't tell a
-         *  cancelled send from a finished one (it doesn't dedupe by nonce). */
+         *  cancelled send from a finished one. */
         val canCancel: Boolean get() = phase != Phase.Processing
     }
 

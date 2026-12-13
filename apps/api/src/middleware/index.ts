@@ -28,6 +28,11 @@ declare module 'hono' {
      *  (`Authorization: Intent …`): the request may only do what Siri, the
      *  widgets and the watch do. See requireAuth. */
     authScope?: 'intents';
+    /** Set by the auth middleware when the caller is a bot (`Authorization:
+     *  Bot …`). Bots are treated like any user for permissions and limits;
+     *  this only marks behaviour kept as it was for them (a message send's
+     *  nonce is an echo token for a bot, never an idempotency key). */
+    authKind?: 'bot';
     /** Set by requireNodeUser (node mode) when a backbone token is verified. */
     nodeUser?: { userId: bigint; guildId: bigint; roleIds: bigint[] };
     /** Set by requireStaff: true = full admin, false = moderator. */

@@ -16,7 +16,7 @@
  * channel will surface as a 403 toast.
  */
 
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { ApiError, type Channel, type Message } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
@@ -96,19 +96,33 @@ export function ForwardModal({ message, onClose }: Props) {
     return { dms, byGuild };
   }, [destinations]);
 
+  // One nonce per forward (destination + comment), kept across Send clicks:
+  // a Send after a lost answer repeats it, and the server answers with the
+  // forward it stored instead of posting it twice. Changing either makes it a
+  // new forward. Not `local-…`, which names the composer's placeholders.
+  const nonceRef = useRef<{ key: string; nonce: string } | null>(null);
+  function forwardNonce(key: string): string {
+    if (nonceRef.current?.key !== key) {
+      nonceRef.current = { key, nonce: `fwd-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` };
+    }
+    return nonceRef.current.nonce;
+  }
+
   async function send() {
     if (!destId || sending) return;
     setSending(true);
     try {
+      const content = comment.trim();
       // Native forward — the server resolves the source message id and
       // renders a proper forwarded-message embed. The modal closes without
       // opening the destination, so the send is no read of it: a timed
       // message waiting there must not start its countdown, and the
       // destination stays unread until it is actually opened.
       await rest.sendMessage(destId, {
-        content: comment.trim(),
+        content,
         forwardFromMessageId: message.id,
         notARead: true,
+        nonce: forwardNonce(`${destId}\n${content}`),
       });
       toasts.push('Forwarded', 'success');
       onClose();
