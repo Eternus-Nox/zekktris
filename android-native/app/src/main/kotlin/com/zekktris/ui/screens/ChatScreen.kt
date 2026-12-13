@@ -1549,6 +1549,11 @@ private fun MessageList(
     }
     // The list as last composed, for the follow below to read after its scroll.
     val latestMessages by rememberUpdatedState(messages)
+    // The list's item index for message [messageIndex]: the older-page
+    // spinner, while it shows, is item 0. Read live (not from this
+    // composition) for callers that resume after an await.
+    fun itemIndexOf(messageIndex: Int): Int =
+        messageIndex + if (channelId != null && store.state.value.loadingOlderChannelIds.contains(channelId)) 1 else 0
     // Bring the newest row in and land at the conversation's TRUE end: that
     // row's bottom, the list's bottom padding below it, at the list's bottom
     // edge — as iOS scrolls to its bottom sentinel (anchor .bottom).
@@ -1561,9 +1566,23 @@ private fun MessageList(
     // scrollToItem the list is already laid out where it landed (it forces a
     // remeasure), so the rest goes in before the next frame: no flash of the
     // row's top.
-    suspend fun landAtEnd(index: Int, animate: Boolean) {
-        if (animate) listState.animateScrollToItem(index) else listState.scrollToItem(index)
-        val info = listState.layoutInfo
+    // The target is the list's LAST ITEM, not the last message's index:
+    // while an older page loads, its spinner is item 0 and every row sits one
+    // further down, so the newest message's index named the row above it and
+    // the jump stopped a row short (with a tall newest row, its end below the
+    // fold). The spinner can also come or go, or a row arrive, during the
+    // scroll: the first scroll lays the list out as it is now (an index past
+    // the end lands on the last item), and if its last item still isn't on
+    // screen, a second scroll goes on to it.
+    suspend fun landAtEnd(animate: Boolean) {
+        val first = itemIndexOf(latestMessages.lastIndex).coerceAtLeast(0)
+        if (animate) listState.animateScrollToItem(first) else listState.scrollToItem(first)
+        var info = listState.layoutInfo
+        val end = info.totalItemsCount - 1
+        if (end >= 0 && info.visibleItemsInfo.none { it.index == end }) {
+            if (animate) listState.animateScrollToItem(end) else listState.scrollToItem(end)
+            info = listState.layoutInfo
+        }
         val last = info.visibleItemsInfo.lastOrNull() ?: return
         if (last.index != info.totalItemsCount - 1) return
         val gap = last.offset + last.size + info.afterContentPadding - info.viewportEndOffset
@@ -1587,8 +1606,8 @@ private fun MessageList(
         val last = messages.last()
         val confirmed = messages.lastOrNull { !it.id.startsWith("pending-") }
         if (positionedFor != channelId) {
-            if (!isDmChannel && unreadIdx >= 0) listState.scrollToItem(unreadIdx)
-            else landAtEnd(messages.lastIndex, animate = false)
+            if (!isDmChannel && unreadIdx >= 0) listState.scrollToItem(itemIndexOf(unreadIdx))
+            else landAtEnd(animate = false)
             positionedFor = channelId
             lastSeenId = last.id
             lastSeenConfirmedId = confirmed?.id
@@ -1624,7 +1643,7 @@ private fun MessageList(
             // set through landAtEnd's second scroll as well.
             if (mine) followingOwnSend = true
             try {
-                landAtEnd(messages.lastIndex, animate = true)
+                landAtEnd(animate = true)
             } finally {
                 if (mine) followingOwnSend = false
             }
@@ -1724,10 +1743,6 @@ private fun MessageList(
     var highlightedId by remember(channelId) { mutableStateOf<String?>(null) }
     // A reply jump's fetch is in flight: a second tap waits for it.
     var replyJumpInFlight by remember(channelId) { mutableStateOf(false) }
-    // The list's item index for message [messageIndex]: the older-page
-    // spinner, while it shows, is item 0.
-    fun itemIndexOf(messageIndex: Int): Int =
-        messageIndex + if (channelId != null && store.state.value.loadingOlderChannelIds.contains(channelId)) 1 else 0
     fun toast(text: String) = android.widget.Toast.makeText(ctx, text, android.widget.Toast.LENGTH_SHORT).show()
     val onJumpTo: (String) -> Unit = onJump@{ targetId ->
         val cid = channelId ?: return@onJump
@@ -1842,7 +1857,8 @@ private fun MessageList(
             androidx.compose.runtime.snapshotFlow { listState.layoutInfo.totalItemsCount }
                 .first { it > item }
         }
-        listState.scrollToItem(item)
+        // At the end of the newest row, as every other landing at the bottom.
+        landAtEnd(animate = false)
     }
     if (messages.isEmpty()) {
         Box(modifier.background(p.bg1), contentAlignment = Alignment.Center) {
@@ -2169,7 +2185,7 @@ private fun MessageList(
                     .padding(end = 15.dp, bottom = 2.dp)
                     .size(44.dp)
                     .clip(CircleShape)
-                    .clickable { jumpScope.launch { landAtEnd(messages.lastIndex, animate = true) } },
+                    .clickable { jumpScope.launch { landAtEnd(animate = true) } },
                 contentAlignment = Alignment.BottomEnd,
             ) {
                 Box(

@@ -4160,9 +4160,17 @@ struct MessageRow: View, Equatable {
         Button { store.setReply(message) } label: {
             Label("Reply", systemImage: "arrowshape.turn.up.left")
         }
-        Button { Task { await store.togglePin(message) } } label: {
-            Label(message.pinned == true ? "Unpin" : "Pin",
-                  systemImage: message.pinned == true ? "pin.slash" : "pin")
+        // Never in a DM or group DM: the server refuses every pin there
+        // ("Cannot pin messages in a DM"), and the header has no Pins button
+        // to show one. Nor on a send still in flight or failed: the server
+        // doesn't know that message. In a server channel the server decides
+        // (Manage Messages, with channel overrides, which the app can't see
+        // for every member), as before.
+        if !channel.isDM && message.sendState == nil {
+            Button { Task { await store.togglePin(message) } } label: {
+                Label(message.pinned == true ? "Unpin" : "Pin",
+                      systemImage: message.pinned == true ? "pin.slash" : "pin")
+            }
         }
         Button { showForward = true } label: {
             Label("Forward", systemImage: "arrowshape.turn.up.right")
@@ -7475,6 +7483,7 @@ struct PinPanelView: View {
                     .font(.system(size: 14))
                     .foregroundColor(Theme.ink3)
             }
+            .accessibilityLabel("Unpin")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
