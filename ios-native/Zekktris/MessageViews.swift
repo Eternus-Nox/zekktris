@@ -204,8 +204,10 @@ struct MessageListView: View {
     /// user scrolls up into history it closes, so an incoming message can't
     /// yank them (the unread divider already handles catch-up). The user's OWN
     /// sends always scroll. Written from measured geometry, through
-    /// `setNearBottom`: NearBottomGeometry on iOS 18+ (opens and closes it),
-    /// the content-container reading (`nearBottomFallback`) on iOS 17. A jump
+    /// `setNearBottom`: NearBottomGeometry on iOS 18+ (opens and closes it;
+    /// closing waits for the list to settle unless the reader moved it, see
+    /// scrollLeftBottom), the content-container reading
+    /// (`nearBottomFallback`) on iOS 17. A jump
     /// closes it by hand (restoreAnchor, landInitial's divider landing); on
     /// iOS 18+ the content reading may only REOPEN it, and only when the
     /// UIScrollView's own distance agrees (reopenGateIfAtBottom).
@@ -327,11 +329,10 @@ struct MessageListView: View {
     /// under it entirely: the two are never on screen together. At 8, the
     /// disc appeared over the line's top half.
     ///
-    /// That cue is exact where the content container's reading drives the
-    /// gate (iOS 17) or reopens it (reopenGateIfAtBottom). On iOS 18+ the
-    /// scroll geometry closes it, and on iOS 26.5 that reading runs ~92pt
-    /// short (see NearBottomGeometry): there the button appears ~110pt up —
-    /// late, but never over the line.
+    /// That cue is exact on every version: the content container's reading
+    /// drives the gate on iOS 17, and on iOS 18+ NearBottomGeometry measures
+    /// the backing UIScrollView's own distance. (Until build 12 it took the
+    /// scroll geometry's numbers, which on iOS 26.5 put the cue ~110pt up.)
     private static let nearBottomSlop: CGFloat = 18
 
     /// How far from the bottom the shrink re-pin's check (visibleAreaShrank)
@@ -615,18 +616,23 @@ struct MessageListView: View {
                     }
                     // PRIMARY driver of the near-bottom gate on iOS 18+.
                     //
-                    // onScrollGeometryChange reports the live offset while the
-                    // scroll is moving, with the content insets to hand (see
-                    // NearBottomGeometry for why both measures are taken). On
-                    // iOS 17 it is a no-op and the content-container reading
-                    // above drives the gate instead. It also sees the visible
+                    // onScrollGeometryChange runs on every change of the scroll
+                    // geometry, the live offset included while the scroll is
+                    // moving, and each time it measures how far the backing
+                    // UIScrollView is from its bottom (see NearBottomGeometry for
+                    // why not by the geometry's own numbers). On iOS 17 it is a
+                    // no-op and the content-container reading above drives the
+                    // gate instead. It also sees the visible
                     // area SHRINK while the reader is at the bottom — the
                     // keyboard, the composer growing a line, the reply bar,
                     // attachment chips, the recorder, the pet banner — with
                     // the reading from just before it, and re-pins.
                     .modifier(NearBottomGeometry(
                         slop: Self.nearBottomSlop,
-                        onChange: { near in setNearBottom(near, source: "scroll") },
+                        uikitDistance: { scrollClock.distanceFromBottom() },
+                        onChange: { near in
+                            if near { setNearBottom(true, source: "scroll") } else { scrollLeftBottom() }
+                        },
                         onShrinkAtBottom: { delta in visibleAreaShrank(by: delta, proxy) }))
                     // iOS 18+: whether a fling is decelerating (older pages wait
                     // for it to settle) or the reader has taken hold of the list
@@ -1510,7 +1516,10 @@ struct MessageListView: View {
         guard near != isNearBottom else { return }
         isNearBottom = near
         renderProbe.nearSource = source
-        renderProbe.log("near-bottom \(near) (\(source))")
+        // With the backing scroll view's distance from the bottom at the flip:
+        // where the jump button appears and goes, in points.
+        let at = scrollClock.distanceFromBottom().map { " at \(Int($0.rounded()))pt" } ?? ""
+        renderProbe.log("near-bottom \(near) (\(source))\(at)")
         if near {
             // Caught up: whatever arrived below while scrolled up is in view.
             newBelowCount = 0
@@ -1522,6 +1531,48 @@ struct MessageListView: View {
         } else {
             // For iOS 17's shrink re-pin (see viewportResized).
             scrollClock.nearBottomLostAt = Date()
+        }
+    }
+
+    /// The scroll geometry's reading went from "at the bottom" to not (iOS
+    /// 18+, NearBottomGeometry).
+    ///
+    /// The reader took the list up — a finger on it, or their fling: that is
+    /// the jump button's cue (nearBottomSlop), so the gate closes at once.
+    /// Otherwise the BOTTOM moved, not the reader: a message arrived, or the
+    /// newest row grew (a reaction, an embed, a photo sizing), and the follow
+    /// or re-pin that takes the list back down is already on its way — an
+    /// animated follow starts on the same turn, a re-pin lands by the next
+    /// frame. Closed then, the gate reopened a frame later, the jump button
+    /// on screen for that frame over the composer (a plain `if`, no fade) on
+    /// every incoming message; measured on iOS 26.5, a one-line row arriving
+    /// read 20pt, then 15pt as the follow began. (Until build 12 the gate took
+    /// the scroll geometry's numbers, ~92pt generous, and no step that small
+    /// closed it.) So it stays open, and is closed once the list has settled
+    /// if the list is still away from the bottom: a row that grew in place
+    /// with nothing to re-pin it.
+    private func scrollLeftBottom() {
+        if scrollClock.readerScrolling() {
+            setNearBottom(false, source: "scroll")
+            return
+        }
+        confirmLeftBottomWhenSettled()
+    }
+
+    /// The check scrollLeftBottom leaves: one at a time, after the animated
+    /// scroll in flight (and put off again while another one runs).
+    private func confirmLeftBottomWhenSettled() {
+        guard isNearBottom, !scrollClock.bottomCheckScheduled else { return }
+        scrollClock.bottomCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + scrollClock.animationRemaining + 0.15) {
+            scrollClock.bottomCheckScheduled = false
+            guard isNearBottom else { return }
+            if scrollClock.isAnimatingScroll {
+                confirmLeftBottomWhenSettled()
+                return
+            }
+            guard (scrollClock.distanceFromBottom() ?? .infinity) > Self.nearBottomSlop else { return }
+            setNearBottom(false, source: "scroll, settled")
         }
     }
 
@@ -1626,9 +1677,10 @@ struct MessageListView: View {
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         let stackMode = forceLazyList ? "lazy-only" : "eager \(Self.eagerRowCount)"
         let events = fullLog ? p.events : Array(p.events.suffix(8))
-        // The near-bottom gate's two scroll-geometry measures (NearBottomGeometry
-        // takes the smaller), the backing UIScrollView's own, and the content
-        // container's reading (reopenGateIfAtBottom).
+        // The scroll geometry's two measures (NearBottomGeometry's fallback takes
+        // the smaller), the backing UIScrollView's own (the gate's on iOS 18+),
+        // and the content container's reading (iOS 17's gate, and
+        // reopenGateIfAtBottom).
         let uikitDistance = scrollClock.distanceFromBottom().map { String(Int($0.rounded())) } ?? "–"
         let contentAtBottom = scrollClock.contentAtBottom.map { $0 ? "true" : "false" } ?? "–"
         return """
@@ -1636,7 +1688,7 @@ struct MessageListView: View {
         ch …\(channel.id.suffix(4)) \(channel.isDM ? "dm" : "guild") e2ee:\(channel.isE2EE) locked:\(isLocked)
         msgs:\(rows.count) eager:\(rows.count - split) lazy:\(split) more:\(store.hasMoreMessages) loading:\(store.loadingMessages) older:\(store.loadingOlder) pending:\(store.pendingScrollAnchorId != nil)
         landed:\(landedChannelId == channel.id) landing:\(landingText) initScroll:\(didInitialScroll) settle:\(stickToBottomOnGrow)
-        near:\(isNearBottom) by:\(p.nearSource) measured:\(measured) top:\(nearTop) pin:\(scrollClock.pinActive()) decel:\(scrollClock.isDecelerating)
+        near:\(isNearBottom) by:\(p.nearSource) measured:\(measured) top:\(nearTop) pin:\(scrollClock.pinActive()) decel:\(scrollClock.isDecelerating) reader:\(scrollClock.readerScrolling())
         gap:\(store.openWindowIsGapped) held:\(store.openWindowNewerCount) newer:\(store.loadingNewer) below:\(newBelowCount)
         rows live:\(p.liveRows) appeared:\(p.appearedRows) visible:\(visible.count) [\(visibleRange)]
         content:\(Int(p.contentHeight)) vp:\(Int(p.viewportHeight))
@@ -9300,6 +9352,9 @@ final class ScrollClock {
     private var pinUntil = Date.distantPast
     /// A re-pin is already queued for the end of the running animation.
     var repinScheduled = false
+    /// A check that the list really has left the bottom is pending (see
+    /// MessageListView.scrollLeftBottom).
+    var bottomCheckScheduled = false
     /// A gapped window's newer page is being fetched or put in (see
     /// MessageListView.pageNewerIn): its rows aren't arrivals.
     var pagingNewer = false
@@ -9332,6 +9387,7 @@ final class ScrollClock {
     func resetForOpen() {
         pinUntil = .distantPast
         repinScheduled = false
+        bottomCheckScheduled = false
         pagingNewer = false
         isDecelerating = false
         nearBottomLostAt = .distantPast
@@ -9343,6 +9399,15 @@ final class ScrollClock {
 
     func cancelPin() {
         pinUntil = .distantPast
+    }
+
+    /// Whether the READER is moving the list right now: a finger on it, or
+    /// their fling still running (the backing UIScrollView's own isTracking /
+    /// isDragging / isDecelerating). False without the scroll view.
+    @MainActor
+    func readerScrolling() -> Bool {
+        guard let sv = finder?.scrollView else { return false }
+        return sv.isTracking || sv.isDragging || sv.isDecelerating
     }
 
     /// Whether a pin still holds the list to the bottom. The reader taking
@@ -9375,8 +9440,9 @@ final class ScrollClock {
         return Metrics(offset: sv.contentOffset.y, contentHeight: sv.contentSize.height)
     }
 
-    /// How far the backing UIScrollView sits above its bottom right now (the
-    /// bounds-based measure NearBottomGeometry also takes); nil without one.
+    /// How far the backing UIScrollView sits above its bottom right now; nil
+    /// without one. The near-bottom gate's measure on iOS 18+
+    /// (NearBottomGeometry), the shrink check's, and reopenGateIfAtBottom's.
     @MainActor
     func distanceFromBottom() -> CGFloat? {
         guard let sv = finder?.scrollView else { return nil }
@@ -9711,9 +9777,10 @@ private struct DiagnosticsGeometry: ViewModifier {
     }
 }
 
-/// Reports whether a scroll view is at (or within `slop` of) its bottom, from
-/// the LIVE scroll geometry rather than a measurement published from inside
-/// the scrolling content.
+/// Reports whether a scroll view is at (or within `slop` of) its bottom, on
+/// each change of its LIVE scroll geometry (by the backing UIScrollView's own
+/// distance; see the transform) rather than from a measurement published
+/// from inside the scrolling content.
 ///
 /// Split out as a ViewModifier purely so the availability check can wrap a
 /// single modifier: `onScrollGeometryChange` is iOS 18+, and on iOS 17 this is
@@ -9728,6 +9795,10 @@ private struct DiagnosticsGeometry: ViewModifier {
 /// resize, not on every scrolled frame.
 private struct NearBottomGeometry: ViewModifier {
     let slop: CGFloat
+    /// The backing UIScrollView's own distance from its bottom
+    /// (ScrollClock.distanceFromBottom); nil until ScrollViewNudger has found
+    /// the scroll view.
+    let uikitDistance: () -> CGFloat?
     let onChange: (Bool) -> Void
     /// The visible area shrank by the given points while at the bottom.
     /// Returns whether the list re-pinned to the bottom.
@@ -9736,36 +9807,41 @@ private struct NearBottomGeometry: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content.onScrollGeometryChange(for: BottomReading.self) { geo in
-                // Distance from the bottom of the scrollable range, computed TWO
-                // ways, taking whichever says we are closer.
+                // How far the reader is from the bottom of the scrollable
+                // range, by the backing UIScrollView's own measure (content
+                // height plus its adjusted bottom inset, less the bottom of its
+                // bounds). The scroll geometry calls this on every change of
+                // offset, content size, insets or container — when that
+                // distance can change — but its own numbers can't be trusted
+                // for the distance itself:
                 //
-                // Not belt-and-braces for its own sake. The slop
-                // (nearBottomSlop, 18pt) is a fraction of the composer's bottom
-                // inset (~92pt), so getting the inset term wrong in either
-                // direction misses by far more than the tolerance — and one of
-                // those directions leaves the button stuck on screen at the
-                // bottom of the conversation, which is the single worst outcome
-                // and the bug being fixed. `min` biases to hiding it: appearing
-                // an instant late while scrolling up is a blemish, refusing to
-                // disappear is broken.
+                // the slop (nearBottomSlop, 18pt) is a fraction of the
+                // composer's bottom inset (~92pt), so taking the inset wrong
+                // misses by far more than the tolerance, and which of its
+                // fields include that inset is not what the documentation
+                // implies. Measured on iOS 26.5 (the diagnostics overlay's "to
+                // bottom" line), at the true bottom: the bounds-based measure
+                // (content + insets.bottom − offset − container) reads +92, the
+                // visibleRect one (content − visibleRect.maxY) −92 — each off
+                // by the whole inset, in opposite directions, so the smaller of
+                // the two (the gate until build 12) said "at the bottom" until
+                // the reader was ~110pt up: the jump button appeared that late,
+                // and the gate reopened as late on the way back down. iOS 18
+                // wasn't measured. UIScrollView's contentOffset /
+                // adjustedContentInset / bounds mean the same on every version,
+                // and read 0 there, 500 at 500pt up.
                 //
-                //  • bounds-based: at rest at the bottom, the scroll's maxY has
-                //    reached the content plus its bottom inset.
-                //  • visibleRect-based: visibleRect is already inset-adjusted,
-                //    so its maxY meets contentSize exactly at the bottom.
-                //
-                // Measured on iOS 26.5 (the diagnostics overlay's "to bottom"
-                // line), neither holds: at the true bottom byInsets reads +92
-                // and byVisible −92 (visibleRect includes the area under the
-                // composer), so `min` says "at the bottom" until the reader is
-                // ~92pt + slop up, and the button appears that late. The
-                // UIScrollView's own distance and the content container's
-                // reading are exact there (reopenGateIfAtBottom uses them).
-                // Re-deriving this needs iOS 18 readings too, so it waits.
-                let byInsets = (geo.contentSize.height + geo.contentInsets.bottom)
-                    - (geo.contentOffset.y + geo.containerSize.height)
-                let byVisible = geo.contentSize.height - geo.visibleRect.maxY
-                return BottomReading(atBottom: min(byInsets, byVisible) <= slop,
+                // Without the scroll view (not found yet: only around the
+                // first frames of an open, which lands at the bottom and seeds
+                // the gate open), the smaller of the two geometry measures:
+                // late to show the button, never stuck showing it.
+                let distance = uikitDistance() ?? {
+                    let byInsets = (geo.contentSize.height + geo.contentInsets.bottom)
+                        - (geo.contentOffset.y + geo.containerSize.height)
+                    let byVisible = geo.contentSize.height - geo.visibleRect.maxY
+                    return min(byInsets, byVisible)
+                }()
+                return BottomReading(atBottom: distance <= slop,
                                      visibleHeight: (geo.visibleRect.height * 2).rounded() / 2)
             } action: { old, new in
                 // At the bottom, and the composer (or keyboard, reply bar,
