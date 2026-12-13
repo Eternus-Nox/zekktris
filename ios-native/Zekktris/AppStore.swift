@@ -1162,6 +1162,13 @@ final class AppStore: ObservableObject {
     /// the spinner mid-upload).
     @Published private var activeUploads = 0
     var uploading: Bool { activeUploads > 0 }
+    /// Sends of ours without a placeholder row (a sticker, voice note or
+    /// poll) still on their way. The list takes a row of ours appended
+    /// meanwhile for one of them: fetched by the open-channel poll before
+    /// the send's own answer, it carries no nonce (a list fetch never does),
+    /// and that answer then lands on it in place — it would never be taken
+    /// for the sender's own send. Not published: read when rows change.
+    private(set) var sendsWithoutPlaceholder = 0
     @Published var searching = false
     @Published var searchResults: [Message] = []
     // Cross-DM search (spans every DM conversation) — separate from the
@@ -1176,6 +1183,15 @@ final class AppStore: ObservableObject {
     // ── E2EE (DMs) ──────────────────────────────────────────────────────────
     /// Decrypted plaintext by message id (only populated for encrypted ones).
     @Published var decrypted: [String: String] = [:]
+    /// The messages that loaded rows reply to, kept when a trim dropped them
+    /// from `messages` (trimOpenHistory), so a kept reply's quote still shows
+    /// who and what it answers — a reply sent from far up in history would
+    /// otherwise lose its quote as it lands. Only for repliedMessage, never
+    /// rows. Their plaintext stays in `decrypted`, and goes with it: a switch
+    /// of conversation or sign-out empties both, a relock (relockE2EE)
+    /// clears it, a delete or expiry takes the message out, and a window
+    /// fetched from the server (installWindow) replaces them all.
+    @Published private(set) var replyOriginals: [String: Message] = [:]
     /// Bumped whenever a channel key is added/removed so views re-render.
     @Published private(set) var e2eeUnlockVersion = 0
     /// Last unlock/enable error, surfaced by the unlock UI.
@@ -2170,6 +2186,7 @@ final class AppStore: ObservableObject {
         selectedGuild = nil
         selectedChannel = nil
         decrypted = [:]
+        replyOriginals = [:]
         e2eeKeyCache = [:]
         // Keyed by raw key bytes: they must not outlive the session either.
         verifierMemo = [:]
@@ -2357,6 +2374,7 @@ final class AppStore: ObservableObject {
         replyingTo = nil
         pins = []
         decrypted = [:]
+        replyOriginals = [:]
         unreadBoundaryId = nil
     }
     private func resetStack() { stack = []; threadList = []; showMembers = false; pendingJumpMessageId = nil; pendingReplyMessageId = nil }
@@ -2491,6 +2509,7 @@ final class AppStore: ObservableObject {
         // memory" intent and growing unbounded. decryptVisible() repopulates
         // for the new channel right after loadMessages.
         decrypted = [:]
+        replyOriginals = [:]
         // If a locally cached key no longer matches this DM's verifier (it was
         // re-keyed, or belonged to a different password), drop it so we prompt
         // for the password rather than silently failing to decrypt. BEFORE the
@@ -3310,10 +3329,15 @@ final class AppStore: ObservableObject {
     /// from the prefetch buffer when it holds it, else fetched now — put in
     /// front, mirroring the web's infinite scroll. Records a scroll anchor so
     /// the list can hold the user's position after the prepend, then buffers
-    /// the page after it.
-    func loadOlderMessages() async {
+    /// the page after it. Returns whether rows went in, or nil when it didn't
+    /// ask (another page on its way, a window loading, nothing more to page)
+    /// — the list can't count on seeing `loadingOlder` change for one that
+    /// didn't: a buffered page that is already fetched is taken without a
+    /// suspension, so loadingOlder goes true and back in one main-actor turn.
+    @discardableResult
+    func loadOlderMessages() async -> Bool? {
         guard let channel = selectedChannel, !loadingOlder, !loadingMessages,
-              hasMoreMessages, let oldest = messages.first else { return }
+              hasMoreMessages, let oldest = messages.first else { return nil }
         loadingOlder = true
         defer { loadingOlder = false }
         let older: [Message]
@@ -3324,7 +3348,7 @@ final class AppStore: ObservableObject {
                 older = try await api.messages(channelId: channel.id, limit: Self.historyPageSize, before: oldest.id)
             } catch {
                 errorText = (error as? APIError)?.message ?? error.localizedDescription
-                return
+                return false
             }
         }
         // The rows this page goes in front of must still be the ones loaded.
@@ -3332,12 +3356,12 @@ final class AppStore: ObservableObject {
         // they start somewhere else: put in front of them, the page would
         // leave a hole between the two that no paging reaches (Android's
         // Disappearing.prependOlderPage).
-        guard channel.id == selectedChannel?.id, messages.first?.id == oldest.id else { return }
-        if older.isEmpty { hasMoreMessages = false; return }
+        guard channel.id == selectedChannel?.id, messages.first?.id == oldest.id else { return false }
+        if older.isEmpty { hasMoreMessages = false; return false }
         let sorted = older.sorted { $0.createdAt < $1.createdAt }
         let existing = Set(messages.map { $0.id })
         let fresh = withoutExpired(sorted.filter { !existing.contains($0.id) })
-        if fresh.isEmpty { hasMoreMessages = false; return }
+        if fresh.isEmpty { hasMoreMessages = false; return false }
         pendingScrollAnchorId = oldest.id
         messages.insert(contentsOf: fresh, at: 0)
         hasMoreMessages = older.count >= Self.historyPageSize
@@ -3345,6 +3369,59 @@ final class AppStore: ObservableObject {
         if hasMoreMessages, let next = messages.first, next.id.allSatisfy(\.isNumber) {
             startOlderPrefetch(channelId: channel.id, beforeId: next.id)
         }
+        return true
+    }
+
+    /// Drop the open conversation's rows before `id`, keeping it and every
+    /// row after it: the history paged in above the newest rows — once the
+    /// reader is back at the bottom, or is taken there from far up in it
+    /// (MessageListView.trimPagedHistory), or from above a reader moving back
+    /// down to them (MessageListView.trimAbove). Scrolling up pages it back
+    /// in, and the page before the new top is fetched now, so the first
+    /// insert doesn't wait a round trip. Returns whether rows were dropped.
+    ///
+    /// Only in `channelId` (a list's delayed check can outlive a switch to
+    /// another conversation), and never past a send of ours that isn't
+    /// confirmed, the row kept first included: a failed one waiting for Retry
+    /// would go with them, for good, and paging goes back from the first
+    /// row's id, which for such a send is its nonce. A dropped row that a
+    /// kept one replies to, or that a reply being written answers, stays for
+    /// its quote (replyOriginals). The
+    /// plaintext of the others goes: derived again from their ciphertext if
+    /// they page back in, and none of it outlives a relock (relockE2EE clears
+    /// only what the loaded rows and replyOriginals hold). Their link
+    /// previews stay, keyed by id like any closed conversation's — a relock
+    /// keeps only the loaded rows' anyway.
+    @discardableResult
+    func trimOpenHistory(keepingFrom id: String, in channelId: String) -> Bool {
+        guard let channel = selectedChannel, channel.id == channelId,
+              !loadingOlder, !loadingMessages,
+              !openWindowIsGapped, pendingScrollAnchorId == nil,
+              let start = messages.firstIndex(where: { $0.id == id }), start > 0,
+              !messages[...start].contains(where: { $0.sendState != nil }) else { return false }
+        let dropped = messages[..<start]
+        let kept = messages[start...]
+        let keptIds = Set(kept.map(\.id))
+        // With the message a reply being written answers (the composer's
+        // reply bar): its quote shows the moment it is sent.
+        var quoted = Set(kept.compactMap(\.replyToId))
+        if let answering = replyingTo?.id { quoted.insert(answering) }
+        quoted.subtract(keptIds)
+        var originals = replyOriginals.filter { quoted.contains($0.key) }
+        for m in dropped where quoted.contains(m.id) { originals[m.id] = m }
+        let gone = Set(dropped.map(\.id)).union(replyOriginals.keys)
+            .subtracting(originals.keys).subtracting(keptIds)
+        messages.removeFirst(start)
+        if originals != replyOriginals { replyOriginals = originals }
+        if decrypted.keys.contains(where: { gone.contains($0) }) {
+            decrypted = decrypted.filter { !gone.contains($0.key) }
+        }
+        hasMoreMessages = true
+        invalidateOlderPrefetch()
+        if let oldest = messages.first, oldest.id.allSatisfy(\.isNumber) {
+            startOlderPrefetch(channelId: channel.id, beforeId: oldest.id)
+        }
+        return true
     }
 
     /// Page NEWER history into a gapped window (see openWindowIsGapped): the
@@ -3487,7 +3564,21 @@ final class AppStore: ObservableObject {
             merged.append(contentsOf: withoutExpired(live))
             merged.sort { $0.createdAt < $1.createdAt }
         }
+        let replaced = messages
         messages = merged
+        // Server truth for the window: an original a trim kept for a quote
+        // (replyOriginals) may have been deleted or edited while the socket
+        // was down, so they go, as on a fresh open — a reply whose original
+        // isn't loaded says "Replying to a message". So does the plaintext of
+        // every row that left, so a relock still clears all of this chat's
+        // (relockE2EE clears what the loaded rows and replyOriginals hold);
+        // decryptVisible derives again what comes back.
+        let kept = Set(merged.map(\.id))
+        let gone = Set(replaced.map(\.id)).union(replyOriginals.keys).subtracting(kept)
+        if !replyOriginals.isEmpty { replyOriginals = [:] }
+        if decrypted.keys.contains(where: { gone.contains($0) }) {
+            decrypted = decrypted.filter { !gone.contains($0.key) }
+        }
         return merged
     }
 
@@ -3576,6 +3667,12 @@ final class AppStore: ObservableObject {
             // `around` a deleted or expired message still returns its
             // neighbours, just not the message itself.
             guard fetched.contains(where: { $0.id == id }), !isExpiredLocally(id) else {
+                // An original a trim kept for its quote no longer shows what
+                // is gone. (Its plaintext stays while its row is loaded.)
+                if replyOriginals[id] != nil {
+                    replyOriginals[id] = nil
+                    if messagesById[id] == nil { decrypted[id] = nil }
+                }
                 errorText = "Original message isn't available"
                 return
             }
@@ -5187,7 +5284,10 @@ final class AppStore: ObservableObject {
 
     /// Remove a failed optimistic message from the list.
     func discardFailed(_ messageId: String) {
+        let count = messages.count
         messages.removeAll { $0.id == messageId && $0.sendState != nil }
+        // Its plaintext copy, keyed by its id (the send's nonce).
+        if messages.count < count { decrypted[messageId] = nil }
     }
 
     private func markSendFailed(_ id: String) {
@@ -5234,6 +5334,8 @@ final class AppStore: ObservableObject {
         if channel.isE2EE { errorText = "Stickers aren't available in encrypted channels."; return }
         let nonce = UUID().uuidString
         leaveGappedWindow(toSendIn: channel)
+        sendsWithoutPlaceholder += 1
+        defer { sendsWithoutPlaceholder -= 1 }
         do {
             let message = try await api.sendMessage(channelId: channel.id, content: "", nonce: nonce, stickerId: sticker.id)
             if channel.id == selectedChannel?.id { upsert(message); replyingTo = nil }
@@ -5868,6 +5970,7 @@ final class AppStore: ObservableObject {
         // Decoded E2EE thumbnail bitmaps are plaintext pixels too — drop them on
         // relock/sign-out so they never outlive the key.
         EncryptedThumbCache.clear()
+        EncryptedImageSizes.clear()
         // Link-preview embeds resolved from decrypted E2EE plaintext are also
         // derived plaintext — drop them (and the in-flight set) too.
         e2eeEmbeds = [:]
@@ -5893,7 +5996,8 @@ final class AppStore: ObservableObject {
         // Read once, as in sendAttachments: text can be sent during the upload.
         let sentReplyId = replyingTo?.id
         activeUploads += 1
-        defer { activeUploads -= 1 }
+        sendsWithoutPlaceholder += 1
+        defer { activeUploads -= 1; sendsWithoutPlaceholder -= 1 }
         do {
             var sendData = data
             var sendName = "voice-message.m4a"
@@ -6040,6 +6144,7 @@ final class AppStore: ObservableObject {
     private func removeMessage(id: String) {
         messages.removeAll { $0.id == id }
         decrypted[id] = nil
+        if replyOriginals[id] != nil { replyOriginals[id] = nil }
     }
 
     /// Remove rows from a closed conversation's cache (no-op when it holds
@@ -6137,6 +6242,9 @@ final class AppStore: ObservableObject {
                 if let cid = selectedChannel?.id { rollBackLastMessage(cid, before: before, after: messages) }
             }
             for cid in Array(messageCache.keys) { dropFromCache(cid, ids: gone) }
+            if replyOriginals.keys.contains(where: { gone.contains($0) }) {
+                replyOriginals = replyOriginals.filter { !gone.contains($0.key) }
+            }
             if decrypted.keys.contains(where: { gone.contains($0) }) {
                 decrypted = decrypted.filter { !gone.contains($0.key) }
             }
@@ -6241,6 +6349,8 @@ final class AppStore: ObservableObject {
         guard let channel = selectedChannel else { return }
         let nonce = UUID().uuidString
         leaveGappedWindow(toSendIn: channel)
+        sendsWithoutPlaceholder += 1
+        defer { sendsWithoutPlaceholder -= 1 }
         do {
             let message = try await api.sendPoll(
                 channelId: channel.id, question: question, options: options,
@@ -8129,10 +8239,11 @@ final class AppStore: ObservableObject {
     func cancelReply() { replyingTo = nil }
 
     /// Resolve a replied-to message from the loaded message list (for
-    /// rendering the small quoted preview). Nil if it isn't loaded.
+    /// rendering the small quoted preview), or the originals a trim kept for
+    /// their quotes (replyOriginals). Nil if it isn't loaded.
     func repliedMessage(for message: Message) -> Message? {
         guard let rid = message.replyToId else { return nil }
-        return messagesById[rid]
+        return messagesById[rid] ?? replyOriginals[rid]
     }
 
     // MARK: Pins
@@ -8428,6 +8539,17 @@ final class AppStore: ObservableObject {
                 } else {
                     // It may be in the buffered older page, now stale.
                     invalidateOlderPrefetch()
+                    // An original kept for a quote whose text changed: the
+                    // quote falls back as on a fresh open rather than show
+                    // the old text.
+                    if let kept = replyOriginals[m.id], kept.text != m.text {
+                        replyOriginals[m.id] = nil
+                        decrypted[m.id] = nil
+                    }
+                    // Its link previews, kept by a trim, may be for the old
+                    // text: resolved again if it pages back in.
+                    if e2eeEmbeds[m.id] != nil { e2eeEmbeds[m.id] = nil }
+                    e2eeEmbedResolving.remove(m.id)
                 }
             }
         case "DM_STREAK_UPDATE":
@@ -9024,6 +9146,10 @@ final class AppStore: ObservableObject {
         // placeholder, replace the placeholder in place (its id == the nonce).
         if let nonce = message.nonce, isOwnPlaceholderEcho(message),
            let phIdx = messages.firstIndex(where: { $0.id == nonce && $0.sendState != nil }) {
+            // The placeholder's plaintext copy, keyed by the nonce, which no
+            // row has once it is replaced: left, nothing would ever clear it —
+            // a relock clears only the loaded rows' ids.
+            decrypted[nonce] = nil
             var confirmed = message
             // A racing REST reconcile may ALREADY have appended this same server
             // message: the GET-list DTO carries no `nonce` (only the POST reply
@@ -9303,6 +9429,11 @@ final class AppStore: ObservableObject {
         for m in messages where m.channelId == channelId {
             decrypted.removeValue(forKey: m.id)
         }
+        // And the originals kept for quotes (decryptVisible decrypts them
+        // again on unlock).
+        for (id, m) in replyOriginals where m.channelId == channelId {
+            decrypted.removeValue(forKey: id)
+        }
         // Keep the open chat's link previews when another DM is relocked: they
         // are resolved only when a message is first decrypted, and its
         // `decrypted` entries survive, so they would not come back until reopen.
@@ -9402,9 +9533,12 @@ final class AppStore: ObservableObject {
         let ch = liveCopy(of: selected)
         guard let key = e2eeKey(for: ch) else { return }
         let channelId = ch.id
-        // Snapshot the not-yet-decrypted messages. (id, ciphertext) pairs are
-        // value types, safe to hand to a detached task.
-        let inputs: [(String, String)] = messages
+        // Snapshot the not-yet-decrypted messages, with the originals kept
+        // for quotes (replyOriginals: after a relock, unlocking shows their
+        // quotes again). (id, ciphertext) pairs are value types, safe to hand
+        // to a detached task.
+        let quoted = replyOriginals.values.filter { $0.channelId == channelId }
+        let inputs: [(String, String)] = (messages + quoted)
             .filter { E2EE.isDecryptable($0.text) && decrypted[$0.id] == nil }
             .map { ($0.id, $0.text) }
         guard !inputs.isEmpty else { return }
@@ -9448,16 +9582,22 @@ final class AppStore: ObservableObject {
     /// when the batch adds nothing new: a cached open and the server reload
     /// both decrypt the same page, and an empty second publish used to
     /// re-render every row for nothing.
+    ///
+    /// Only for rows still loaded, or kept for a quote: a large batch comes
+    /// back from off-main, and a row trimmed meanwhile (trimOpenHistory)
+    /// must not get plaintext that a relock wouldn't clear. A quote's
+    /// original gets no link previews — a quote shows none.
     private func publishDecrypted(_ results: [(String, String)]) {
         var next = decrypted
         var added: [(String, String)] = []
-        for (id, pt) in results where next[id] == nil {
+        for (id, pt) in results where next[id] == nil
+            && (messagesById[id] != nil || replyOriginals[id] != nil) {
             next[id] = pt
             added.append((id, pt))
         }
         guard !added.isEmpty else { return }
         decrypted = next
-        for (id, pt) in added { resolveE2EEEmbeds(id, pt) }
+        for (id, pt) in added where messagesById[id] != nil { resolveE2EEEmbeds(id, pt) }
     }
 
     private func decryptOne(_ message: Message) {

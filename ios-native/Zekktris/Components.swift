@@ -67,6 +67,28 @@ enum EncryptedThumbCache {
     static func clear() { cache.removeAllObjects() }
 }
 
+/// The size each E2EE photo was drawn at, by attachment id, for photos sent
+/// without plaintext dimensions (older encrypted uploads). Until one decrypts
+/// its row is the small "Decrypting…" chip, and the lazy message stack builds
+/// a row's view afresh each time the row comes back, so every fresh view of
+/// such a photo changed its row's height twice — and the stack's estimate of
+/// the rows above the screen swung with it, by thousands of points in a DM
+/// full of them (see EncryptedAttachmentView.reservedSize). Once one has been
+/// drawn, its slot is reserved from here like a photo whose dimensions came
+/// with it. Cleared with the decoded thumbnails on relock / sign-out: a
+/// decrypted picture's shape is derived plaintext too, if a slight one.
+@MainActor
+enum EncryptedImageSizes {
+    private static var sizes: [String: CGSize] = [:]
+    static func size(_ attId: String) -> CGSize? { sizes[attId] }
+    static func remember(_ size: CGSize, _ attId: String) {
+        guard size.width > 0, size.height > 0 else { return }
+        if sizes[attId] == nil, sizes.count >= 20_000 { sizes.removeAll() }
+        sizes[attId] = size
+    }
+    static func clear() { sizes.removeAll() }
+}
+
 struct RetryingImage: View {
     let url: URL
     @State private var image: UIImage?

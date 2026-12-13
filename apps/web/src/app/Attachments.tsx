@@ -342,7 +342,13 @@ function EncryptedImageGallery({
           const url = urls[i];
           const realName = a.filename.replace(/\.zke$/, '');
           // Reserve the exact slot up front (when dims are known) so decrypt
-          // doesn't shove the rest of the conversation.
+          // doesn't shove the rest of the conversation. The placeholder takes
+          // the image's own max-w-sm / max-h-80 caps along with the slot: they
+          // are rem (360x300 at the 15px root) where encSlotStyle caps at
+          // 384x320, so without them a portrait or square photo's row came out
+          // 20px taller as the placeholder than as the picture, and changed
+          // height every time the row was rebuilt (the virtual list remounts
+          // rows as they scroll back in).
           const slot = encSlotStyle(a);
           if (isBlobExpired(a)) {
             // The kept thumbnail decrypts exactly as before (own row, own
@@ -367,7 +373,7 @@ function EncryptedImageGallery({
             return a.thumbnailUrl ? (
               <span
                 key={a.id}
-                className={`relative rounded-md border border-line bg-bg-2 flex items-center justify-center text-ink-3 ${slot ? '' : 'w-40 h-40'}`}
+                className={`relative rounded-md border border-line bg-bg-2 flex items-center justify-center text-ink-3 ${slot ? 'max-w-sm max-h-80' : 'w-40 h-40'}`}
                 style={slot}
                 title={EXPIRED_TITLE}
               >
@@ -382,7 +388,7 @@ function EncryptedImageGallery({
             return (
               <span
                 key={a.id}
-                className={`rounded-md border border-line bg-bg-2 flex items-center justify-center text-ink-3 ${slot ? '' : 'w-40 h-40'}`}
+                className={`rounded-md border border-line bg-bg-2 flex items-center justify-center text-ink-3 ${slot ? 'max-w-sm max-h-80' : 'w-40 h-40'}`}
                 style={slot}
                 title="Encrypted image"
               >
