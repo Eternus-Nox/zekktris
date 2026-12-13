@@ -377,15 +377,19 @@ targets:
       # watch app.
       - target: ZekktrisWatchWidgets
         embed: true
-      # SiriKit Messaging extension for the wrist. Kept, but on current
-      # watchOS Siri does not route to it — the App Intents extension below
-      # is what actually handles "message Sam on Zekktris" on the watch.
+      # SiriKit Messaging extension for the wrist: the PROVEN path. "Send a
+      # Zekktris message to <name>" sent from the wrist through it (TestFlight
+      # 60), and 1f28b991 removing it left the wrist with no working path
+      # until 88b701c2 put it back. SiriKit messaging is not deprecated on
+      # watchOS. Never remove it or its AppIntentVocabulary.plist.
       - target: ZekktrisWatchIntents
         embed: true
-      # Siri on the wrist, the path that works: an App Intents EXTENSION.
-      # watchOS will not launch the watch app in the background to perform an
-      # App Intent for Siri, so the send has to run in an extension process
-      # (see ZekktrisWatchAppIntentsExtension.swift).
+      # Siri on the wrist, the second path: an App Intents EXTENSION, for the
+      # App Shortcut word orders ("…to <name> on Zekktris"). Not yet seen to
+      # send on the wrist (see WatchSendMessageAppIntent). watchOS will not
+      # launch the watch app in the background to perform an App Intent for
+      # Siri, so the send has to run in an extension process (see
+      # ZekktrisWatchAppIntentsExtension.swift).
       - target: ZekktrisWatchAppIntents
         embed: true
         # Into the watch app's OWN Extensions folder (Copy Files → Wrapper /
@@ -536,6 +540,9 @@ targets:
     sources:
       - path: ZekktrisWatchIntents
       - path: Zekktris/SiriMatching.swift
+      # What each DM can be called (nickname included), shared with the App
+      # Intents extension so both paths match a name the same way.
+      - path: ZekktrisWatch/WatchSiriNames.swift
       - path: ZekktrisWatch/WatchWidgetBridge.swift
       - path: ZekktrisWatch/WatchPokeAPI.swift
       # The trail the watch app's Siri status screen shows.
@@ -634,6 +641,7 @@ targets:
     sources:
       - path: ZekktrisWatchAppIntents
       - path: Zekktris/SiriMatching.swift
+      - path: ZekktrisWatch/WatchSiriNames.swift
       - path: ZekktrisWatch/WatchWidgetBridge.swift
       - path: ZekktrisWatch/WatchPokeAPI.swift
       # The trail the watch app's Siri status screen shows.
@@ -727,6 +735,10 @@ targets:
       # phone builds.
       - path: Zekktris/ThemePalette.swift
       - path: Zekktris/WatchSync.swift
+      # What Siri on the watch may call each DM (nicknames, first names, the
+      # uniqueness tiers). Foundation only; compiled into both watch Siri
+      # extensions too.
+      - path: ZekktrisWatch/WatchSiriNames.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zekktris.native.tests

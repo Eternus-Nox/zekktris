@@ -12,6 +12,11 @@ struct WatchWidgetDM: Codable, Identifiable, Hashable {
     /// Names Siri matches against, alongside `name`.
     var username: String? = nil
     var contactName: String? = nil
+    /// The private nickname the user gave this person in Zekktris. Nil from
+    /// an older phone build (and in App Group data an older build wrote).
+    /// No default, so every place that builds one has to pass it on: a hop
+    /// that dropped it would leave Siri unable to match the nickname.
+    let nickname: String?
 }
 
 /// One entry of the phone's Siri directory (context key "siriDirectory"):
@@ -28,6 +33,7 @@ struct WatchDirectoryEntry: Codable, Hashable {
     var username: String? = nil
     var contactName: String? = nil
     var e2ee: Bool? = nil
+    var nickname: String? = nil
 }
 
 /// Bridges the watch app and its widget extension (separate processes) over the
@@ -149,6 +155,7 @@ enum WatchWidgetBridge {
                 id: entry.channelId, name: entry.name, streak: 0, e2ee: entry.e2ee,
                 username: entry.username?.isEmpty == false ? entry.username : nil,
                 contactName: entry.contactName?.isEmpty == false ? entry.contactName : nil,
+                nickname: entry.nickname?.isEmpty == false ? entry.nickname : nil,
             ))
         }
         return out

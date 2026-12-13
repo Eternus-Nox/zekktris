@@ -26,8 +26,8 @@ enum SiriBreadcrumbs {
     struct Crumb: Codable, Hashable {
         let at: Date
         let source: String
-        /// The step: "suggested", "matching", "perform", "resolve", "confirm",
-        /// "handle".
+        /// The step: "suggested", "matching", "perform", "resolve", "content",
+        /// "confirm", "handle".
         let event: String
         /// Counts, lengths or an outcome code ("sent", "no-credentials", …).
         let detail: String
@@ -54,8 +54,10 @@ enum SiriBreadcrumbs {
 
     /// The App Intents extension told Siri to rebuild its index of the names
     /// that can be said inside a phrase (updateAppShortcutParameters). Only
-    /// that extension can, and only while Siri runs it — so "never" here means
-    /// a name inside "Message <name> on Zekktris" can't be matched yet.
+    /// that extension can, and it does only after a send through it went
+    /// through (WatchSendMessageAppIntent.perform) — so "never" here means a
+    /// name inside "Message <name> on Zekktris" can't be matched yet. "Send a
+    /// Zekktris message to <name>" (SiriKit) doesn't depend on it.
     static func markIndexRefreshed() {
         defaults?.set(Date().timeIntervalSince1970, forKey: indexKey)
     }

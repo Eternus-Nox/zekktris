@@ -397,6 +397,25 @@ final class AppStore: ObservableObject {
 
     /// Direct-message channels for the current user.
     @Published var dms: [Channel] = []
+    /// When the DM lists may go to the watch (WatchListGate): not before
+    /// `dms` has loaded in this session, when an empty `dms` means "not loaded
+    /// yet" rather than "no DMs" and an empty list would wipe the watch's
+    /// copies and keys; and as EMPTY from a sign-out until the next account's
+    /// DMs load. Its sign-out flag is saved, so a relaunch in between still
+    /// says "empty".
+    private var watchLists = WatchListGate(cleared: UserDefaults.standard.bool(forKey: AppStore.watchListsClearedKey)) {
+        didSet {
+            guard watchLists.cleared != oldValue.cleared else { return }
+            UserDefaults.standard.set(watchLists.cleared, forKey: Self.watchListsClearedKey)
+        }
+    }
+    private static let watchListsClearedKey = "zk.watchListsCleared"
+    /// Whether `dms` has been fetched since this session began.
+    var dmsLoadedOnce: Bool { watchLists.loaded }
+    /// Bumped by every sign-out (stop). A fetch that started before it ends
+    /// with a different value, and its answer belongs to the session that
+    /// ended: it must not be shown, or reach the watch.
+    private var sessionEpoch: Int { watchLists.epoch }
     @Published var relationships: [Relationship] = []
     /// Personal DM nicknames: [targetUserId: nickname]. Viewer-private labels
     /// shown in place of a user's name in direct messages only. Hydrated at
@@ -1511,6 +1530,11 @@ final class AppStore: ObservableObject {
         Task { await loadDMs() }
         Task { await loadReadStates() } // also refreshes the app-icon badge
         Task { await loadGuilds() }
+        // DM nicknames: the server sends no event when one is set or cleared
+        // on another device, and Siri on the watch now matches them, so a
+        // stale one would decide who a wrist message goes to. Re-syncs the
+        // watch only when something changed.
+        Task { await loadDmNicknames() }
         // Admin may have retuned the monetization matrix while backgrounded.
         Task { await loadMonetizationConfig() }
         // Recover messages that arrived in the OPEN conversation while we were
@@ -2143,8 +2167,18 @@ final class AppStore: ObservableObject {
         pokesUnseenAtOpen = [:]
         pokeBanner = nil
         dms = []
+        watchLists.signOut()
+        // A DM fetch still in flight belongs to the session that ended: the
+        // next one's loads must not join it (loadDMs), and its end must not
+        // touch their spinner.
+        dmsLoadTask = nil
+        loadingDMs = false
         relationships = []
         dmNicknames = [:]
+        dmNicknamesLoaded = false
+        // (nicknameEditSeq only ever grows: a fetch in flight compares
+        // against the count it started at.)
+        nicknameEditedAt = [:]
         typing = [:]
         searchResults = []
         dmSearchResults = []
@@ -2177,6 +2211,8 @@ final class AppStore: ObservableObject {
         voiceStatesByUser = [:]
         voiceTokenMissing = false
         incomingCall = nil
+        // Hangups waiting for the DM list belong to this account's calls.
+        pendingCallerCancels = []
         stageChannelId = nil
         stageParticipants = []
         myStageSpeaker = false
@@ -2694,7 +2730,8 @@ final class AppStore: ObservableObject {
         let task = Task { await self.performLoadDMs() }
         dmsLoadTask = task
         await task.value
-        dmsLoadTask = nil
+        // Not a newer session's fetch: a sign-out empties the slot (stop).
+        if dmsLoadTask == task { dmsLoadTask = nil }
     }
 
     /// Apply any buffered PRESENCE_UPDATE events to `presence` in a single
@@ -2743,8 +2780,10 @@ final class AppStore: ObservableObject {
     }
 
     private func performLoadDMs() async {
+        // A sign-out while this is in flight: its answer is the old session's.
+        let epochAtStart = sessionEpoch
         loadingDMs = true
-        defer { loadingDMs = false }
+        defer { if sessionEpoch == epochAtStart { loadingDMs = false } }
         // An E2EE change applied while this fetch is in flight (CHANNEL_UPDATE,
         // enable/disable) is newer than the response; see noteE2EEChange.
         let e2eeSeqAtStart = e2eeChangeSeq
@@ -2759,6 +2798,9 @@ final class AppStore: ObservableObject {
         let pokeSeqAtStart = pokeChangeSeq
         do {
             var fetched = try await api.listDMs()
+            // Not the old account's list into the next one's screens, or onto
+            // the watch.
+            guard sessionEpoch == epochAtStart else { return }
             for i in fetched.indices {
                 guard let at = e2eeChangedAt[fetched[i].id], at >= e2eeSeqAtStart,
                       let held = dms.first(where: { $0.id == fetched[i].id }) else { continue }
@@ -2786,6 +2828,7 @@ final class AppStore: ObservableObject {
             dms = fetched.sorted {
                 snowflakeGreater($0.lastMessageId ?? $0.id, than: $1.lastMessageId ?? $1.id)
             }
+            watchLists.loadFinished(startedIn: epochAtStart)
             hydratePendingPokes(from: fetched, changedAfter: pokeSeqAtStart)
             // Every legacy encrypted DM we already hold the key for, not just
             // the open one (a cold start can select a DM before this loads).
@@ -2808,11 +2851,19 @@ final class AppStore: ObservableObject {
             // landed mid-fetch still wins.
             seedPresence(dms.flatMap { $0.recipients ?? [] }, before: presenceBefore)
         } catch {
+            guard sessionEpoch == epochAtStart else { return }
             errorText = (error as? APIError)?.message ?? error.localizedDescription
         }
         // The watch poke app's target list comes from the DM list — refresh it
         // whenever the DMs (re)load.
         syncWatch()
+        // The lists just sent carry the nicknames ("wifey"), which load apart
+        // from them (start, foreground, READY). If no nickname fetch has
+        // succeeded in this session, they went without, and the watch
+        // replaced the ones it had: Siri on the wrist couldn't find "wifey"
+        // until the next foreground. Fetch them again; an answer that changes
+        // anything re-sends the lists with them.
+        if !dmNicknamesLoaded { Task { await loadDmNicknames() } }
     }
 
     /// The recent 1:1 DM peers the watch can poke / message, newest first.
@@ -2829,13 +2880,16 @@ final class AppStore: ObservableObject {
                 // refuse a plaintext send rather than leak. The streak lets the
                 // wrist show what level you're at.
                 let keyB64 = dm.isE2EE ? e2eeKey(for: dm)?.base64EncodedString() : nil
-                // The names the watch's Siri extension matches against — the
-                // same three the phone uses.
+                // The names the watch's Siri extensions match against: the
+                // three the phone's extensions use, plus the private nickname,
+                // which the phone's Siri learns from its donations and the
+                // watch's can only learn from here.
                 let peer = dm.dmAvatarUser
                 var linkedName: String?
                 if let peerId = peer?.id { linkedName = ContactLinks.contactName(forUserId: peerId) }
                 return (id: dm.id, name: dm.dmTitle, streak: dm.streak ?? 0, e2ee: dm.isE2EE,
-                        e2eeKeyBase64: keyB64, username: peer?.username, contactName: linkedName)
+                        e2eeKeyBase64: keyB64, username: peer?.username, contactName: linkedName,
+                        nickname: dmNickname(peer?.id))
             }
     }
 
@@ -2852,19 +2906,22 @@ final class AppStore: ObservableObject {
                     username: peer.username ?? "",
                     contactName: ContactLinks.contactName(forUserId: peer.id),
                     e2ee: dm.isE2EE,
+                    nickname: dmNickname(peer.id),
                 )
             }
     }
 
     /// What the watch is sent, push and pull alike. The intent token is read
     /// back from the App Group, where ensureIntentToken keeps the one copy.
+    /// The DM lists once they have loaded, [] from a sign-out until then
+    /// (see WatchListGate.list).
     func watchSnapshot() -> WatchSnapshot {
         WatchSnapshot(
             token: api.token,
             intentToken: WidgetBridge.intentToken(),
             intentTokenExpiresAt: WidgetBridge.intentTokenExpiresAt(),
-            targets: watchTargets(),
-            directory: watchDirectory(),
+            targets: watchLists.list(watchTargets),
+            directory: watchLists.list(watchDirectory),
             themeId: themeId,
         )
     }
@@ -6467,8 +6524,49 @@ final class AppStore: ObservableObject {
 
     // MARK: Personal DM nicknames
 
+    /// Whether `dmNicknames` holds this session's answer from the server.
+    /// Until it does, an empty map means "not loaded yet", not "none".
+    private var dmNicknamesLoaded = false
+    /// Counts local nickname edits; `nicknameEditedAt` holds the count of
+    /// each user's latest. A fetch keeps the edits made while it was in
+    /// flight: the server may have answered before their saves landed.
+    private var nicknameEditSeq = 0
+    private var nicknameEditedAt: [String: Int] = [:]
+    /// People whose nickname is being saved. One save per person at a time
+    /// (the editor disables Save and Remove meanwhile): a second save's
+    /// fallback would be the first one's value, which may never land.
+    @Published private(set) var nicknameSavesInFlight: Set<String> = []
+
+    private func noteNicknameEdit(_ userId: String) {
+        nicknameEditSeq += 1
+        nicknameEditedAt[userId] = nicknameEditSeq
+    }
+
     func loadDmNicknames() async {
-        if let map = try? await api.getDmNicknames() { dmNicknames = map }
+        let epochAtStart = sessionEpoch
+        let editSeqAtStart = nicknameEditSeq
+        var map: [String: String]
+        do {
+            map = try await api.getDmNicknames()
+        } catch let error as APIError where error.status == 404 {
+            // A server from before nicknames: there are none to wait for.
+            if sessionEpoch == epochAtStart { dmNicknamesLoaded = true }
+            return
+        } catch {
+            return
+        }
+        guard sessionEpoch == epochAtStart else { return }
+        for (userId, at) in nicknameEditedAt where at > editSeqAtStart {
+            map[userId] = dmNicknames[userId]
+        }
+        dmNicknamesLoaded = true
+        guard map != dmNicknames else { return }
+        dmNicknames = map
+        // Siri on the watch matches nicknames too ("Send a Zekktris message
+        // to wifey"), and they load apart from the DM list. Not before the DM
+        // list has loaded: until then the watch is sent no lists to carry
+        // them, and the DM load's own sync sends them.
+        if dmsLoadedOnce { WatchSync.shared.sync(watchSnapshot()) }
     }
 
     /// The viewer's personal nickname for a user (non-empty), or nil.
@@ -6489,20 +6587,56 @@ final class AppStore: ObservableObject {
     /// Set (non-empty) or clear (nil/empty) the personal DM nickname for a user.
     /// Optimistic; reverts on failure. Returns nil on success or an error string.
     func setDmNickname(userId: String, to nickname: String?) async -> String? {
+        guard !nicknameSavesInFlight.contains(userId) else {
+            return "Still saving your last change. Try again in a moment."
+        }
+        nicknameSavesInFlight.insert(userId)
+        defer { nicknameSavesInFlight.remove(userId) }
         let trimmed = nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let saved: String? = trimmed.isEmpty ? nil : trimmed
         let prev = dmNicknames[userId]
-        if trimmed.isEmpty { dmNicknames[userId] = nil } else { dmNicknames[userId] = trimmed }
+        let epochAtStart = sessionEpoch
+        let markBefore = nicknameEditedAt[userId]
+        noteNicknameEdit(userId)
+        // This edit's mark: still there when no newer edit of this nickname
+        // has been made since.
+        let mark = nicknameEditSeq
+        dmNicknames[userId] = saved
         do {
-            if trimmed.isEmpty {
-                try await api.clearDmNickname(userId: userId)
+            if let saved {
+                try await api.setDmNickname(userId: userId, nickname: saved)
             } else {
-                try await api.setDmNickname(userId: userId, nickname: trimmed)
+                try await api.clearDmNickname(userId: userId)
             }
-            return nil
         } catch {
-            dmNicknames[userId] = prev  // revert
+            // Not into the next account's nicknames after a sign-out, nor over
+            // a newer edit.
+            if sessionEpoch == epochAtStart, nicknameEditedAt[userId] == mark {
+                dmNicknames[userId] = prev  // revert
+                // The edit no longer outranks a fetch's answer, whenever the
+                // fetch started: the server's nickname beats `prev`, which is
+                // nil when this ran before the first fetch landed.
+                nicknameEditedAt[userId] = markBefore
+                // A sync while the save was in flight may have carried it.
+                if dmsLoadedOnce { WatchSync.shared.sync(watchSnapshot()) }
+                // And a fetch that landed DURING the save kept this edit over
+                // the server's answer: ask again.
+                Task { await loadDmNicknames() }
+            }
             return (error as? APIError)?.message ?? error.localizedDescription
         }
+        guard sessionEpoch == epochAtStart else { return nil }
+        if nicknameEditedAt[userId] == mark {
+            // A fetch that started while this save was in flight may have been
+            // answered before it landed, and put the old nickname back. Put
+            // this one back, and mark it again, so a fetch still in flight
+            // keeps it too.
+            noteNicknameEdit(userId)
+            if dmNicknames[userId] != saved { dmNicknames[userId] = saved }
+        }
+        // The watch's Siri matches nicknames (see loadDmNicknames).
+        if dmsLoadedOnce { WatchSync.shared.sync(watchSnapshot()) }
+        return nil
     }
 
     func startDM(with user: PublicUser) async -> Channel? {
@@ -8346,6 +8480,9 @@ final class AppStore: ObservableObject {
                 Task { await loadGuilds() }
                 Task { await loadDMs() }
                 Task { await loadReadStates() }
+                // Nicknames changed elsewhere while the socket was down (see
+                // foregroundReconnect); the web client reloads them here too.
+                Task { await loadDmNicknames() }
                 // Re-pull the (server-filtered) channel list and re-validate the
                 // open channel: a channel may have been made PRIVATE while we
                 // were disconnected (offline clients aren't sent the per-user

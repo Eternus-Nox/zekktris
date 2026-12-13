@@ -6746,6 +6746,10 @@ struct ProfileCardView: View {
                             }
                         }
                     }
+                    // One save at a time: until the last one has answered,
+                    // even after Cancel and reopening.
+                    .disabled(store.nicknameSavesInFlight.contains(user.id))
+                    .opacity(store.nicknameSavesInFlight.contains(user.id) ? 0.5 : 1)
                     Spacer()
                 }
                 .padding(18)

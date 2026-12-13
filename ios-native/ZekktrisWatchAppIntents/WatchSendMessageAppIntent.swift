@@ -7,19 +7,23 @@ import os
 /// watch app's Siri status screen).
 private let appIntentLog = Logger(subsystem: "com.zekktris.native.watchkitapp.appintents", category: "siri")
 
-/// Sending a DM from the wrist by voice, as an APP INTENT.
+/// Sending a DM from the wrist by voice, as an APP INTENT — the SECOND path.
 ///
-/// WHY THIS EXISTS ALONGSIDE ZekktrisWatchIntents. The SiriKit route
-/// (`INSendMessageIntent`, an Intents extension) is what the iPhone uses and it
-/// works there. On the watch the same setup gets "You'll need an app for me to
-/// help with that" — Siri never reaches the extension. Apple deprecated SiriKit
-/// at WWDC 2026 and the new Siri routes through App Intents only, so rather
-/// than keep chasing the old path on a platform that has already moved, the
-/// watch gets an App Intent with a spoken shortcut phrase. That is the same
-/// mechanism as the Poke complication, which does run on this watch without
-/// opening the app — so it is the one path proven to work here.
+/// THE PROVEN PATH IS SiriKit (ZekktrisWatchIntents, INSendMessageIntent):
+/// "Send a Zekktris message to <name>" sent from the wrist on the Sep 25 2026
+/// build (TestFlight 60), with Siri asking "What do you want to say to
+/// <name>?". Never remove that extension or the AppIntentVocabulary.plist:
+/// 1f28b991 did, on the belief that watch Siri no longer routes to SiriKit,
+/// and nothing sent from the wrist until it was reverted (88b701c2). SiriKit
+/// messaging is not deprecated on watchOS, and it is the only documented way
+/// for Siri to send a message through a third-party app there.
 ///
-/// The SiriKit extension is kept for the iPhone, where it still works today.
+/// This App Intent is what other word orders ("…to <name> on Zekktris") would
+/// need, through its App Shortcut phrases. It has never been seen to send on
+/// the wrist: a phrase with a name in it needs Siri's index of names (see
+/// perform), and whether watch Siri reads App Shortcuts declared only in an
+/// extension is undocumented. It asks "What do you want to say?" (no name),
+/// which tells the two paths apart on the wrist.
 ///
 /// Lives in the ZekktrisWatchAppIntents EXTENSION, not the watch app: from the
 /// app, Siri could match and fill this intent but never run it (see
@@ -47,23 +51,13 @@ struct WatchSendMessageAppIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        // Names spoken INSIDE a phrase are matched against an index Siri holds,
-        // refreshed only when told. The provider lives in this extension, so
-        // the watch app can't ask for that — this is the only place it
-        // happens, so whoever the phone has relayed since the last refresh is
-        // sayable by name from the next time on (the newest of them; see
-        // suggestedEntities). A phrase without a name never depends on it:
-        // Siri asks who, and the answer goes through entities(matching:)
-        // below. On every way out, a failed one included: "I couldn't find
-        // that conversation" is exactly when the index is likely stale.
-        defer {
-            ZekktrisWatchShortcuts.updateAppShortcutParameters()
-            SiriBreadcrumbs.markIndexRefreshed()
-        }
         func outcome(_ code: String) {
             appIntentLog.info("perform: \(code, privacy: .public)")
             SiriBreadcrumbs.record(.appIntent, "perform", code)
         }
+        // First, so the trail shows Siri got this far even if a step below
+        // hangs or the process is ended.
+        outcome("start")
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             outcome("empty")
@@ -101,27 +95,55 @@ struct WatchSendMessageAppIntent: AppIntent {
                 ? "Open that chat in Zekktris on your iPhone, then try again."
                 : "That chat is encrypted. Send it from Zekktris on your iPhone.")
         }
-        // An older DM is read back, by its full name, before anything goes.
-        // It was picked from a couple of hundred names rather than the dozen
-        // messaged lately — by a bare first name or a one-word account name,
-        // or by a "who?" answer fuzzy-matched against all of them — and this
-        // path has no other confirmation, so a wrong pick would go out
-        // silently. "No" ends the intent without sending.
-        if !relayed {
-            let fullName = dm.contactName ?? dm.name
+        // A name Siri kept from an older index that today's names no longer
+        // include: a nickname the user has since moved to someone else, a
+        // first name that is now someone else's. Siri's index is rebuilt only
+        // after a send through this path, so it can lag; each id carries a
+        // hash of its name (WatchSiriNames.entryId), so such an entity no
+        // longer matches any current one, though it still names a DM.
+        let groups = WatchSiriPeerQuery.groups()
+        let current = WatchSiriNames.isCurrent(recipient.id, in: groups)
+        // An older DM, or a name that isn't current, is read back by its full
+        // name before anything goes. An older DM was picked from a couple of
+        // hundred names rather than the dozen messaged lately — by a bare
+        // first name or a one-word account name, or by a "who?" answer
+        // fuzzy-matched against all of them — and this path has no other
+        // confirmation, so a wrong pick would go out silently. "No" ends the
+        // intent without sending.
+        let fullName = dm.contactName ?? dm.name
+        if WatchSiriNames.needsConfirmation(entityId: recipient.id, relayed: relayed, groups: groups) {
             // Logged before the question: a "No" ends perform by throwing.
-            SiriBreadcrumbs.record(.appIntent, "perform", "confirming")
+            SiriBreadcrumbs.record(.appIntent, "perform", current ? "confirming" : "confirming-stale-name")
             try await requestConfirmation(
                 result: .result(dialog: "Send it to \(fullName)?"),
                 confirmationActionName: .send,
             )
         }
-        let ok = await WatchPokeAPI.sendMessage(
+        let answer = await WatchPokeAPI.sendMessageAnswer(
             baseURL: base, authorizations: authorizations, channelId: dm.id,
             content: text, e2ee: encrypted, e2eeKey: key,
         )
-        outcome(ok ? (encrypted ? "sent-encrypted" : "sent") : "send-failed")
-        return .result(dialog: ok ? "Sent to \(recipient.name)." : "That didn't send.")
+        let ok = answer == .sent
+        outcome(ok ? (encrypted ? "sent-encrypted" : "sent") : answer.code)
+        if ok {
+            // Names spoken INSIDE a phrase ("…to wifey on Zekktris") are
+            // matched against an index Siri holds, refreshed only when told —
+            // and the provider lives in this extension, so this is the only
+            // place it can be told. ONLY after a send that went through: once
+            // the index has names, the phrase "Send a Zekktris message to
+            // <name>" can match here instead of reaching SiriKit, the wrist's
+            // proven path. A send that went all the way through this path is
+            // the proof that taking it over is safe on this watch. Before
+            // that, a failed run (no credentials, a refusal, a "No") left an
+            // index behind and could have moved the proven wording onto a path
+            // that had just failed. A phrase without a name never depends on
+            // the index: Siri asks who, and the answer goes through
+            // entities(matching:) below.
+            ZekktrisWatchShortcuts.updateAppShortcutParameters()
+            SiriBreadcrumbs.markIndexRefreshed()
+        }
+        // The name that was said, unless it no longer names this person.
+        return .result(dialog: ok ? "Sent to \(current ? recipient.name : fullName)." : "That didn't send.")
     }
 }
 
@@ -138,25 +160,19 @@ struct WatchSendMessageAppIntent: AppIntent {
 /// name Siri has never been told about cannot be recognised there, which is the
 /// whole reason contact linking exists on the phone.
 ///
-/// A linked DM is published TWICE (see WatchSiriPeerQuery.groups): once under
-/// the card name, once under the Zekktris name, so either one is understood. A
-/// unique first name is published as well. The aliases carry a suffixed id and
-/// `channelId` strips it back off.
+/// A DM can be published under several names (see WatchSiriNames.groups): the
+/// card name, the Zekktris name when a linked card's differs, and — only when
+/// unambiguous — a first name and the user's nickname for them. Each name's id
+/// is the channel id, the kind of name and a hash of the name
+/// (WatchSiriNames.entryId); `channelId` strips the rest back off.
 struct WatchSiriPeer: AppEntity, Identifiable {
-    /// Entity id: the DM channel id, or "<channel id>|zk" for the alias.
+    /// Entity id: the DM channel id, the kind of name and a hash of it.
     let id: String
     /// What Siri says and matches — the linked card name, or the display name.
     let name: String
 
-    static let aliasSuffix = "|zk"
-    static let firstNameSuffix = "|fn"
     /// The DM this refers to, whichever of the names was spoken.
-    var channelId: String {
-        for suffix in [Self.aliasSuffix, Self.firstNameSuffix] where id.hasSuffix(suffix) {
-            return String(id.dropLast(suffix.count))
-        }
-        return id
-    }
+    var channelId: String { WatchSiriNames.channelId(of: id) }
 
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "Person")
     var displayRepresentation: DisplayRepresentation { DisplayRepresentation(title: "\(name)") }
@@ -165,9 +181,12 @@ struct WatchSiriPeer: AppEntity, Identifiable {
 
 /// `EntityStringQuery`, not a plain `EntityQuery`: the string form is what Siri
 /// calls with a spoken name, and it is where the loose matching lives. Exact
-/// display names would mean saying the account name exactly; SiriMatching is
-/// the same ranking the iPhone extension uses (linked contact name, display
-/// name, username; a length-aware fuzzy floor so "Mom" can't land on "Tom").
+/// display names would mean saying the account name exactly. SiriMatching is
+/// the ranking the iPhone extensions use too (a length-aware fuzzy floor so
+/// "Mom" can't land on "Tom"), over the names WatchSiriNames.matchNames
+/// gives: linked contact name, nickname, display name, username. The
+/// nickname is the watch's own addition — the iPhone's extensions rank the
+/// other three, and the phone's Siri learns nicknames from its donations.
 struct WatchSiriPeerQuery: EntityStringQuery {
     func entities(for identifiers: [String]) async throws -> [WatchSiriPeer] {
         Self.all().filter { identifiers.contains($0.id) }
@@ -178,9 +197,7 @@ struct WatchSiriPeerQuery: EntityStringQuery {
     /// message?" comes here. `entities(for:)` covers them all as well.
     func entities(matching string: String) async throws -> [WatchSiriPeer] {
         let dms = WatchWidgetBridge.siriDMs()
-        let candidates = dms.map {
-            SiriCandidate(id: $0.id, names: [$0.contactName, $0.name, $0.username].compactMap { $0 })
-        }
+        let candidates = dms.map { SiriCandidate(id: $0.id, names: WatchSiriNames.matchNames(Self.source($0))) }
         let ranked = SiriMatching.rank(heard: string, in: candidates)
         let byChannel = Dictionary(grouping: Self.all(), by: \.channelId)
         // The card-named entry first, which is the one `all()` puts first.
@@ -203,102 +220,36 @@ struct WatchSiriPeerQuery: EntityStringQuery {
     /// recipient counts once for every suggested entity — 9 of them do (see
     /// ZekktrisWatchShortcuts), so 9 x 70 = 630 plus the 3 without a name:
     /// well short of the limit however long the directory gets. The poke
-    /// targets always fit (12, at most 3 names each). Change this with the
+    /// targets always fit (12, at most 4 names each). Change this with the
     /// phrase list.
     static let suggestionLimit = 70
 
     /// Every DM under every name it goes by, for `entities(for:)` and
     /// `entities(matching:)`.
-    static func all() -> [WatchSiriPeer] { groups().flatMap { $0.peers } }
+    static func all() -> [WatchSiriPeer] { groups().flatMap { $0.entries.map(peer) } }
 
-    /// What Siri's index is given: the poke targets, then the newest of the
-    /// directory, as many as fit `suggestionLimit`, each with all of its names
-    /// or not at all. A directory DM never takes a name that is already
-    /// given out, so "Sam" stays with the Sam Rivera messaged every day and an
-    /// old chat with an account called just "Sam" can't take it over. That
-    /// chat is still reachable by its other names, or by answering "who?".
+    /// What Siri's index is given (WatchSiriNames.suggested).
     static func suggested() -> [WatchSiriPeer] {
-        var out: [WatchSiriPeer] = []
-        var given = Set<String>()
-        for group in groups() {
-            let peers = group.recent
-                ? group.peers
-                : group.peers.filter { !given.contains($0.name.lowercased()) }
-            guard out.count + peers.count <= suggestionLimit else { break }
-            out += peers
-            given.formUnion(peers.map { $0.name.lowercased() })
-        }
-        return out
+        WatchSiriNames.suggested(groups(), limit: suggestionLimit).map(peer)
     }
 
-    /// One group per DM, in `siriDMs()` order (the poke targets, then the rest
-    /// of the directory, newest first): the card name or the display name,
-    /// then the Zekktris name when a linked card's differs — so both "message
-    /// Sam Rivera on Zekktris" and "message SRivera1337 on Zekktris" are
-    /// understood — then a first name. `recent` marks a poke target.
-    static func groups() -> [(peers: [WatchSiriPeer], recent: Bool)] {
+    /// One group per DM, in `siriDMs()` order: the poke targets, then the
+    /// rest of the directory, newest first (WatchSiriNames.groups).
+    static func groups() -> [WatchSiriNames.Group] {
         let targets = WatchWidgetBridge.dms()
         let dms = WatchWidgetBridge.siriDMs(targets: targets)
-        let recentIds = Set(targets.map(\.id))
-        let named = dms.map(names(of:))
-        // FIRST NAMES, because Siri on Apple Watch matches a phrase EXACTLY.
-        // The iPhone forgives "message Sam" for a published "Sam
-        // Rivera"; the watch does not, and an unmatched phrase falls through to
-        // "You'll need an app for me to help with that". So a linked card's
-        // first name is published too (or the display name's, when it is a
-        // real two-word name) — but only when it is unambiguous, because an
-        // ambiguous first name would send to whichever one Siri picked.
-        //
-        // In two tiers. A poke target's has to be unique among the targets
-        // and clash with none of their names, as before there was a directory:
-        // that is someone messaged lately, and an old chat with a Sam in it
-        // must not take "Sam" away from Sam Rivera. A directory DM's has to be
-        // unique among EVERY DM and clash with no name at all — counted over
-        // the whole list, not what `suggestionLimit` keeps, so a DM cut from
-        // the index can't make it look unambiguous.
-        let recentCounts = tally(targets.compactMap(firstName(of:)))
-        let allCounts = tally(dms.compactMap(firstName(of:)))
-        let recentTaken = Set(targets.flatMap(names(of:)).map { $0.name.lowercased() })
-        let allTaken = Set(named.joined().map { $0.name.lowercased() })
-        return zip(dms, named).map { dm, peers -> (peers: [WatchSiriPeer], recent: Bool) in
-            let recent = recentIds.contains(dm.id)
-            guard let first = firstName(of: dm) else { return (peers: peers, recent: recent) }
-            let key = first.lowercased()
-            let unambiguous = recent
-                ? recentCounts[key] == 1 && !recentTaken.contains(key)
-                : allCounts[key] == 1 && !allTaken.contains(key)
-            guard unambiguous else { return (peers: peers, recent: recent) }
-            let alias = WatchSiriPeer(id: dm.id + WatchSiriPeer.firstNameSuffix, name: first)
-            return (peers: peers + [alias], recent: recent)
-        }
+        return WatchSiriNames.groups(targets: targets.map(source), all: dms.map(source))
     }
 
-    /// The card name (or the display name), plus the Zekktris name when a
-    /// linked card's differs.
-    private static func names(of dm: WatchWidgetDM) -> [WatchSiriPeer] {
-        guard let card = dm.contactName, !card.isEmpty,
-              card.caseInsensitiveCompare(dm.name) != .orderedSame else {
-            return [WatchSiriPeer(id: dm.id, name: dm.name)]
-        }
-        return [
-            WatchSiriPeer(id: dm.id, name: card),
-            WatchSiriPeer(id: dm.id + WatchSiriPeer.aliasSuffix, name: dm.name),
-        ]
+    static func source(_ dm: WatchWidgetDM) -> WatchSiriNames.Source {
+        WatchSiriNames.Source(
+            id: dm.id, name: dm.name, contactName: dm.contactName,
+            nickname: dm.nickname, username: dm.username,
+        )
     }
 
-    /// The first word of the name a DM is published under, when it is a real
-    /// first name rather than the whole name.
-    private static func firstName(of dm: WatchWidgetDM) -> String? {
-        let full = (dm.contactName?.isEmpty == false ? dm.contactName : nil) ?? dm.name
-        guard let first = full.split(separator: " ").first.map(String.init),
-              first.count >= 2,
-              first.caseInsensitiveCompare(full) != .orderedSame else { return nil }
-        return first
-    }
-
-    /// How many times each name occurs, case-insensitively.
-    private static func tally(_ words: [String]) -> [String: Int] {
-        Dictionary(grouping: words, by: { $0.lowercased() }).mapValues(\.count)
+    private static func peer(_ entry: WatchSiriNames.Entry) -> WatchSiriPeer {
+        WatchSiriPeer(id: entry.id, name: entry.name)
     }
 }
 
@@ -310,10 +261,11 @@ struct WatchSiriPeerQuery: EntityStringQuery {
 /// the framework's rule, and it is also what makes "with Zekktris" the thing
 /// that routes a plain "send a message" to us instead of to Messages.
 ///
-/// The wrist matches these EXACTLY, so a word order that isn't listed gets
-/// "You'll need an app for me to help with that". That is what "Send a message
-/// on Zekktris to Sam" got, so the orders people actually say are listed too.
-/// Keep this list the same as the iPhone's (ZekktrisShortcuts).
+/// The wrist matches these EXACTLY, so a word order that isn't listed can't
+/// match. None of the phrases with a name has been seen to match on the wrist
+/// yet (see WatchSendMessageAppIntent); "Send a Zekktris message to <name>"
+/// reaches SiriKit there. Keep this list the same as the iPhone's
+/// (ZekktrisShortcuts).
 struct ZekktrisWatchShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(

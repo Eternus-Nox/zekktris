@@ -17,7 +17,10 @@ struct SiriCandidate: Equatable {
     /// The conversation (DM channel) id.
     let id: String
     /// Every name this person goes by, most-said first: the linked Contacts
-    /// card's name, the display name Zekktris shows, then the @username.
+    /// card's name, the display name Zekktris shows, then the @username. The
+    /// watch adds the user's private nickname for them after the card name
+    /// (WatchSiriNames.matchNames); the iPhone doesn't, as its Siri learns
+    /// nicknames from donations. The order doesn't change the ranking.
     let names: [String]
 }
 

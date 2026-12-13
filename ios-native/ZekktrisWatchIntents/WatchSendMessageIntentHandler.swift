@@ -51,6 +51,8 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
         with completion: @escaping (INStringResolutionResult) -> Void
     ) {
         let text = (intent.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // How long it is, never what it says.
+        SiriBreadcrumbs.record(.siriKit, "content", text.isEmpty ? "asking" : "\(text.count) chars")
         completion(text.isEmpty ? .needsValue() : .success(with: text))
     }
 
@@ -115,13 +117,17 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
         }
         // Value types only across the task boundary.
         let channelId = dm.id
+        // Before the request: a send that hangs, or a process Siri ends
+        // mid-send, still shows how far it got.
+        SiriBreadcrumbs.record(.siriKit, "handle", "sending")
         Task {
-            let sent = await WatchPokeAPI.sendMessage(
+            let answer = await WatchPokeAPI.sendMessageAnswer(
                 baseURL: baseURL, authorizations: authorizations, channelId: channelId,
                 content: text, e2ee: isE2EE, e2eeKey: key,
             )
-            if !sent { watchSiriLog.error("send failed") }
-            SiriBreadcrumbs.record(.siriKit, "handle", sent ? (isE2EE ? "sent-encrypted" : "sent") : "send-failed")
+            let sent = answer == .sent
+            if !sent { watchSiriLog.error("send failed: \(answer.code, privacy: .public)") }
+            SiriBreadcrumbs.record(.siriKit, "handle", sent ? (isE2EE ? "sent-encrypted" : "sent") : answer.code)
             completion(INSendMessageIntentResponse(code: sent ? .success : .failure, userActivity: nil))
         }
     }
@@ -129,9 +135,14 @@ final class WatchSendMessageIntentHandler: NSObject, INSendMessageIntentHandling
 
 /// Who Siri means, on the watch — a thin adapter over SiriMatching.
 enum WatchSiri {
+    /// Every name a DM goes by, the nickname included (WatchSiriNames,
+    /// shared with the App Intent so both paths agree).
     static func candidates(_ dms: [WatchWidgetDM]) -> [SiriCandidate] {
         dms.map {
-            SiriCandidate(id: $0.id, names: [$0.contactName, $0.name, $0.username].compactMap { $0 })
+            SiriCandidate(id: $0.id, names: WatchSiriNames.matchNames(WatchSiriNames.Source(
+                id: $0.id, name: $0.name, contactName: $0.contactName,
+                nickname: $0.nickname, username: $0.username,
+            )))
         }
     }
 

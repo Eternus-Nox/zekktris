@@ -38,20 +38,22 @@ struct SiriStatusView: View {
                 row("Name index", indexRefreshedAt.map(Self.relative) ?? "never refreshed")
                 if indexRefreshedAt == nil {
                     // Only the App Intents extension can refresh the names Siri
-                    // matches inside a phrase, and only when Siri runs it.
-                    hint("Say “Send a message with Zekktris” once, then answer who — after that, “Message <name> on Zekktris” can find them.")
+                    // matches inside a phrase, and only after it has sent.
+                    hint("“Send a Zekktris message to <name>” works without this. For “…to <name> on Zekktris”: say “Send a message with Zekktris”, answer who and what, and once Siri says “Sent to <name>” the names are indexed.")
                 }
             }
             Section("From your iPhone") {
                 row("Friends", "\(WatchWidgetBridge.dms().count)")
                 row("Siri directory", "\(WatchWidgetBridge.directory().count)")
+                // How many, never which: a nickname is a name.
+                row("Nicknames", "\(WatchWidgetBridge.siriDMs().filter { $0.nickname != nil }.count)")
                 row("Intent token", intentTokenText)
                 row("Access token", WatchWidgetBridge.token() == nil ? "none" : "present")
                 row("Server", serverHost)
             }
             Section("Recent Siri activity") {
                 if crumbs.isEmpty {
-                    hint("Nothing yet. If Siri says it can't find the app, nothing here moves — that's Siri not hearing “Zekktris”, not a send failing.")
+                    hint("Nothing yet. If Siri says “You'll need an app”, nothing here moves: Siri didn't match a phrase to Zekktris, so neither path ran. “Send a Zekktris message to <name>” is the wording that reaches Zekktris on the watch.")
                 } else {
                     ForEach(Array(crumbs.prefix(12).enumerated()), id: \.offset) { _, crumb in
                         VStack(alignment: .leading, spacing: 2) {

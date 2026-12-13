@@ -24,6 +24,9 @@ struct PokeTarget: Identifiable, Codable, Hashable {
     /// what Siri matches a spoken name against. Nil from an older phone build.
     var username: String? = nil
     var contactName: String? = nil
+    /// The private nickname the user gave this person in Zekktris ("wifey"),
+    /// which Siri matches too. Nil from an older phone build.
+    var nickname: String? = nil
 
     /// Decoded 32-byte key, or nil if absent/bad.
     var e2eeKey: Data? {
@@ -153,6 +156,7 @@ final class WatchSyncStore: NSObject, ObservableObject {
                 WatchWidgetDM(
                     id: $0.id, name: $0.name, streak: $0.streak,
                     e2ee: $0.e2ee, username: $0.username, contactName: $0.contactName,
+                    nickname: $0.nickname,
                 )
             })
             // The Siri extension is its own process and can't read this app's
@@ -166,17 +170,17 @@ final class WatchSyncStore: NSObject, ObservableObject {
             )
         }
         WidgetCenter.shared.reloadAllTimelines()
-        // The Siri phrases and the person list they match against live in the
-        // ZekktrisWatchAppIntents extension, which reads this same App Group.
-        // That is enough for a phrase without a name (Siri asks who, and the
-        // answer is looked up in what was published here) and for the send.
-        // It is NOT enough for a name spoken inside the phrase: that is
-        // matched against an index Siri keeps, which only the extension can
-        // refresh (the provider type is the extension's, so this app has no
-        // way to), and the extension does so each time the intent runs.
-        // Someone who first arrives here becomes sayable by name once Siri
-        // has next run the send on the watch (whether or not it sent), not
-        // before.
+        // Both Siri extensions read what is published here: the SiriKit one
+        // ("Send a Zekktris message to <name>", the wrist's proven path) and
+        // the App Intents one, for a phrase without a name (Siri asks who,
+        // and the answer is looked up here) and for the send. A name spoken
+        // INSIDE an App Shortcut phrase ("…to <name> on Zekktris") is matched
+        // against an index Siri keeps instead, which only the App Intents
+        // extension can refresh (the provider type is the extension's, so
+        // this app has no way to), and only after it has SENT a message
+        // (WatchSendMessageAppIntent.perform). Someone who first arrives here
+        // becomes sayable that way after the next send Siri completes through
+        // that path, not before.
     }
 
     /// Handle a `zekktris://friend/<id>` (or `/dm/<id>`) deep link from a

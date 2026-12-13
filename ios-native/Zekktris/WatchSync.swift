@@ -21,12 +21,17 @@ private struct WatchPokeTarget: Codable {
     /// Optional, so an older watch build simply ignores them.
     var username: String?
     var contactName: String?
+    /// The private nickname the user gave this person in Zekktris ("wifey").
+    /// The phone's own Siri learns it from its donations (ShareSuggestions,
+    /// QuickReply); Siri on the WATCH has only what is sent here. Optional and
+    /// left out when there is none, so an older watch build ignores it.
+    let nickname: String?
 }
 
 /// One DM target as the phone hands it to the sync.
 typealias WatchTargetTuple = (
     id: String, name: String, streak: Int, e2ee: Bool, e2eeKeyBase64: String?,
-    username: String?, contactName: String?
+    username: String?, contactName: String?, nickname: String?
 )
 
 /// One entry of the watch's Siri directory (context key "siriDirectory"):
@@ -40,6 +45,9 @@ struct WatchDirectoryEntry: Codable {
     let username: String
     var contactName: String?
     let e2ee: Bool
+    /// The private nickname, as on WatchPokeTarget. No default, so a builder
+    /// that forgets it doesn't compile.
+    let nickname: String?
 }
 
 /// Everything the phone hands the watch. Built by the app (AppStore
@@ -53,8 +61,17 @@ struct WatchSnapshot {
     /// the server predates them.
     var intentToken: String?
     var intentTokenExpiresAt: String?
-    var targets: [WatchTargetTuple]
-    var directory: [WatchDirectoryEntry]
+    /// The DM lists. nil leaves the keys out of the context, and the watch
+    /// keeps the lists (and the E2EE keys) it already has: what the app sends
+    /// before its DM list has loaded in this launch, when an empty list would
+    /// only mean "not loaded yet". The watch treats an empty list as "no DMs"
+    /// and deletes its copies, keys included, which left Siri on the wrist
+    /// unable to find anyone after any sync that ran before the DMs arrived
+    /// (a theme restore, a token refresh, a "refresh" pull answered by a
+    /// phone app the pull itself had just launched). After a sign-out they
+    /// are [], explicitly, in every context (see WatchListGate).
+    var targets: [WatchTargetTuple]?
+    var directory: [WatchDirectoryEntry]?
     /// The phone's Appearance theme id ("forest-oled"), which the watch app
     /// and its notifications are drawn in. nil sends no theme at all, and the
     /// watch keeps the one it has (ThemeSync): the theme is the device's, not
@@ -65,6 +82,60 @@ struct WatchSnapshot {
     /// left alone, see `themeId`).
     static var signedOut: WatchSnapshot {
         WatchSnapshot(token: nil, intentToken: nil, intentTokenExpiresAt: nil, targets: [], directory: [])
+    }
+}
+
+/// When the phone's DM lists may go to the watch: AppStore's state for
+/// `WatchSnapshot.targets` and `.directory`, apart from it so the tests can
+/// drive it through sign-outs and fetches that outlive them.
+struct WatchListGate: Equatable {
+    /// The DM list has loaded in this session.
+    private(set) var loaded = false
+    /// A sign-out happened, and no DM list has loaded since. The owner saves
+    /// it across launches (AppStore.watchLists): a phone app killed in
+    /// between must still say "empty" when it next runs.
+    private(set) var cleared: Bool
+    /// Bumped by every sign-out. A fetch notes it when it starts; if it has
+    /// changed by the time the answer arrives, the answer is the old
+    /// session's (`isCurrent`).
+    private(set) var epoch = 0
+
+    init(cleared: Bool = false) {
+        self.cleared = cleared
+    }
+
+    mutating func signOut() {
+        loaded = false
+        cleared = true
+        epoch += 1
+    }
+
+    /// Whether a fetch that started in `epoch` still belongs to this session.
+    func isCurrent(_ startedIn: Int) -> Bool { startedIn == epoch }
+
+    /// A DM list arrived that was fetched in `startedIn`. False, and nothing
+    /// changes, when a sign-out came in between.
+    @discardableResult
+    mutating func loadFinished(startedIn: Int) -> Bool {
+        guard isCurrent(startedIn) else { return false }
+        loaded = true
+        cleared = false
+        return true
+    }
+
+    /// What to send for one DM list (see WatchSnapshot.targets):
+    /// - the list, once this session has loaded the DMs;
+    /// - [] after a sign-out, until the next account's DMs have loaded. The
+    ///   watch keeps only the NEWEST context it was sent, so every context
+    ///   from then on must say "empty" too: one that said nothing (a failed
+    ///   DM load's sync, a "refresh" pull answered after the sign-out, the
+    ///   next account's first syncs) would replace the sign-out's, and the
+    ///   old account's names and E2EE keys would stay on the watch;
+    /// - otherwise nothing (nil): not loaded yet, so the watch keeps its own.
+    /// `build` runs only when the list is sent.
+    func list<T>(_ build: () -> [T]) -> [T]? {
+        if loaded { return build() }
+        return cleared ? [] : nil
     }
 }
 
@@ -134,18 +205,21 @@ final class WatchSync: NSObject {
             "intentToken": snapshot.intentToken ?? "",
             "intentTokenExpiresAt": snapshot.intentTokenExpiresAt ?? "",
         ]
-        if let data = try? JSONEncoder().encode(
-            snapshot.targets.map {
+        // Absent rather than empty when the lists aren't known (see
+        // WatchSnapshot.targets).
+        if let targets = snapshot.targets, let data = try? JSONEncoder().encode(
+            targets.map {
                 WatchPokeTarget(
                     id: $0.id, name: $0.name, streak: $0.streak, e2ee: $0.e2ee,
                     e2eeKeyBase64: $0.e2eeKeyBase64,
                     username: $0.username, contactName: $0.contactName,
+                    nickname: $0.nickname,
                 )
             }
         ) {
             ctx["targets"] = data
         }
-        if let data = encodeDirectory(snapshot.directory) {
+        if let directory = snapshot.directory, let data = encodeDirectory(directory) {
             ctx["siriDirectory"] = data
         }
         // Only when there is one: an absent key keeps the watch's theme, and

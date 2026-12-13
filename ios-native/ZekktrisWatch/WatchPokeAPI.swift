@@ -96,15 +96,50 @@ enum WatchPokeAPI {
     static func sendMessage(
         baseURL: String, authorizations: [String], channelId: String, content: String, e2ee: Bool, e2eeKey: Data?
     ) async -> Bool {
+        await sendMessageAnswer(
+            baseURL: baseURL, authorizations: authorizations, channelId: channelId,
+            content: content, e2ee: e2ee, e2eeKey: e2eeKey,
+        ) == .sent
+    }
+
+    /// How a Siri send went, for the Siri status screen's trail: told apart
+    /// so a failure reads "send-failed 401" rather than just "send-failed".
+    enum SendAnswer: Equatable {
+        case sent
+        /// The server answered with this status (not 2xx).
+        case refused(Int)
+        /// No answer at all: no credential, a bad URL, no network, a timeout.
+        case noAnswer
+        /// An encrypted DM with no usable key: nothing was sent.
+        case notEncrypted
+
+        /// A short outcome code (a status number, never a name or the text).
+        var code: String {
+            switch self {
+            case .sent: return "sent"
+            case .refused(let status): return "send-failed \(status)"
+            case .noAnswer: return "send-failed no answer"
+            case .notEncrypted: return "encrypt-failed"
+            }
+        }
+    }
+
+    /// sendMessage, with how it went (see SendAnswer).
+    static func sendMessageAnswer(
+        baseURL: String, authorizations: [String], channelId: String, content: String, e2ee: Bool, e2eeKey: Data?
+    ) async -> SendAnswer {
         var payload = content
         if e2ee {
             // E2EE DM: encrypt or REFUSE. Never POST plaintext to an encrypted
             // channel — if the phone hasn't relayed a usable key, fail the send.
-            guard let key = e2eeKey, let enc = WatchE2EE.encrypt(content, key: key) else { return false }
+            guard let key = e2eeKey, let enc = WatchE2EE.encrypt(content, key: key) else { return .notEncrypted }
             payload = enc
         }
-        return await post(baseURL: baseURL, authorizations: authorizations, path: "/channels/\(channelId)/messages",
-                          body: ["content": payload, "notARead": true])
+        guard let status = await postStatus(
+            baseURL: baseURL, authorizations: authorizations, path: "/channels/\(channelId)/messages",
+            body: ["content": payload, "notARead": true],
+        ) else { return .noAnswer }
+        return (200..<300).contains(status) ? .sent : .refused(status)
     }
 
     /// How the server answered a send from the wrist composer.
@@ -209,7 +244,17 @@ enum WatchPokeAPI {
     }
 
     private static func post(baseURL: String, authorizations: [String], path: String, body: [String: Any]) async -> Bool {
-        guard let url = URL(string: "\(baseURL)\(path)") else { return false }
+        guard let status = await postStatus(baseURL: baseURL, authorizations: authorizations, path: path, body: body)
+        else { return false }
+        return (200..<300).contains(status)
+    }
+
+    /// The POST's HTTP status, or nil when it never got one (a bad URL, no
+    /// credential, no network).
+    private static func postStatus(
+        baseURL: String, authorizations: [String], path: String, body: [String: Any]
+    ) async -> Int? {
+        guard let url = URL(string: "\(baseURL)\(path)") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 8 // don't hang the wrist on a wedged network
@@ -218,12 +263,11 @@ enum WatchPokeAPI {
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let http = await WatchWidgetBridge.perform(req, authorizations: authorizations)?.response else {
             watchAPILog.error("POST never completed (no credential, or no network)")
-            return false
+            return nil
         }
-        guard (200..<300).contains(http.statusCode) else {
+        if !(200..<300).contains(http.statusCode) {
             watchAPILog.error("POST answered \(http.statusCode, privacy: .public)")
-            return false
         }
-        return true
+        return http.statusCode
     }
 }
