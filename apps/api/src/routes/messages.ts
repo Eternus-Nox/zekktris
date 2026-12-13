@@ -432,12 +432,15 @@ messagesRouter.post(
             // nothing on a lock screen or watch. On iOS, mutable-content lets
             // the Notification Service Extension add the emoji as a big image
             // (pokeEmoji rides in data); installed builds of it blank the
-            // body, newer ones keep the words. tag replaces a prior poke from
-            // the same DM rather than stacking.
+            // body, newer ones keep the words. A new poke from the same DM
+            // replaces the last one rather than stacking: `tag` does that on
+            // web and Android, `collapseId` on iPhone (where `tag` is the
+            // thread the app clears pokes by).
             title: pokerName,
             body: `${variant.emoji} ${variant.verb}`,
             url: `/channels/@me/${channelId.toString()}`,
             tag: `poke-${channelId.toString()}`,
+            collapseId: `poke-${channelId.toString()}`,
             mutableContent: true,
             // APNs aps.category: apps that register a 'poke' category offer a
             // Poke back action on the notification; others show none.
@@ -2654,8 +2657,11 @@ messagesRouter.put(
               body: `reacted ${emojiStr} to your message`,
               url,
               // Replace a prior reaction ping for the same message rather than
-              // stacking a new banner per reactor.
+              // stacking a new banner per reactor: `tag` does that on web,
+              // `collapseId` on iPhone (where `tag` only groups). Android shows
+              // one notification per conversation, which this replaces.
               tag: `reaction-${messageId.toString()}`,
+              collapseId: `reaction-${messageId.toString()}`,
               data: {
                 kind: 'reaction',
                 channelId: channelId.toString(),

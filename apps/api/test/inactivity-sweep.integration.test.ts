@@ -19,7 +19,12 @@ if (!dbReady) {
 // file's users past it, so parallel test files never lose a user to it.
 const TTL_DAYS = 20 * 365;
 const ANCIENT = new Date(Date.now() - (TTL_DAYS + 30) * 24 * 3600 * 1000);
-const BLOCKER_TABLE = `zk_test_sweep_blocker_${process.pid}`;
+// The blocker table lives in a schema of its own. first-admin copies every
+// table in `public` in one statement, holding each as it goes: finding this
+// one there, it could hold it while waiting for users, as the drop below holds
+// users while waiting for it.
+const BLOCKER_SCHEMA = `zk_test_sweep_${process.pid}`;
+const BLOCKER_TABLE = `${BLOCKER_SCHEMA}.blocker`;
 
 async function backdate(userId: bigint): Promise<void> {
   await db.update(schema.users).set({ createdAt: ANCIENT }).where(eq(schema.users.id, userId));
@@ -31,9 +36,22 @@ async function exists(userId: bigint): Promise<boolean> {
 
 describe.runIf(dbReady)('inactivity sweep', () => {
   afterAll(async () => {
-    await db.execute(sql.raw(`DROP TABLE IF EXISTS ${BLOCKER_TABLE}`));
-    await cleanupAll();
-    await closeDb();
+    try {
+      // Dropping the blocker locks it, then locks users to remove its foreign
+      // key's triggers there. A parallel file's DELETE FROM users locks users,
+      // then (checking that foreign key) the blocker: the opposite order, so
+      // the two could deadlock. Take users first, as that DELETE does.
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`LOCK TABLE users IN ACCESS EXCLUSIVE MODE`);
+        await tx.execute(sql.raw(`DROP SCHEMA IF EXISTS ${BLOCKER_SCHEMA} CASCADE`));
+      });
+    } finally {
+      try {
+        await cleanupAll();
+      } finally {
+        await closeDb();
+      }
+    }
   });
 
   async function reactionRoleBy(createdBy: bigint) {
@@ -57,8 +75,9 @@ describe.runIf(dbReady)('inactivity sweep', () => {
 
     // A row the sweep can't delete: referenced by a NO ACTION foreign key.
     // It lands in the same chunk as the others and must not take them down.
+    await db.execute(sql.raw(`CREATE SCHEMA IF NOT EXISTS ${BLOCKER_SCHEMA}`));
     await db.execute(
-      sql.raw(`CREATE TABLE ${BLOCKER_TABLE} (user_id bigint REFERENCES users(id))`),
+      sql.raw(`CREATE TABLE ${BLOCKER_TABLE} (user_id bigint REFERENCES public.users(id))`),
     );
     await db.execute(sql.raw(`INSERT INTO ${BLOCKER_TABLE} VALUES (${stuck})`));
 

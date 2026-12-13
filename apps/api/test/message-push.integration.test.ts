@@ -26,6 +26,7 @@ import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
 import { enableE2ee } from '../src/services/dms';
 import type { PushPayload } from '../src/services/push';
+import * as push from '../src/services/push';
 import { createUser, createDmChannel, addRelationship, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
 
@@ -233,5 +234,35 @@ describe.runIf(dbReady)('message push payloads through the send route (integrati
     await enableE2ee(dm, SALT, VERIFIER);
     expect((await sendForm(friend, dm, form({ content: 'homework done?' }))).status).toBe(201);
     expect(await pushFor(child)).toMatchObject({ body: 'homework done?', data: { isE2EE: false } });
+  });
+  it("a second reaction to the same message replaces the first one's notification", async () => {
+    const author = await createUser();
+    const reactor = await createUser();
+    await addRelationship(author, reactor, 'friend');
+    await addRelationship(reactor, author, 'friend');
+    const dm = await createDmChannel([author, reactor]);
+    const sent = await sendForm(author, dm, form({ content: 'react to me' }));
+    expect(sent.status).toBe(201);
+    const messageId = (sent.json as { message: { id: string } }).message.id;
+
+    const { session } = await createSession({ userId: reactor, userAgent: 'test', ipAddress: null });
+    const bearer = await signAccessToken({ userId: reactor, sessionId: session.id });
+    const res = await app.request(
+      `/channels/${dm}/messages/${messageId}/reactions/${encodeURIComponent('👍')}/@me`,
+      { method: 'PUT', headers: { authorization: `Bearer ${bearer}` } },
+    );
+    expect(res.status).toBeLessThan(300);
+
+    const sendToUser = vi.mocked(push.sendToUser);
+    await vi.waitFor(() => {
+      expect(sendToUser.mock.calls.some(([u]) => u === author)).toBe(true);
+    });
+    const [, payload] = sendToUser.mock.calls.find(([u]) => u === author)!;
+    // tag replaces it on web and Android, the collapse id on iPhone.
+    expect(payload).toMatchObject({
+      tag: `reaction-${messageId}`,
+      collapseId: `reaction-${messageId}`,
+      data: { kind: 'reaction', messageId },
+    });
   });
 });

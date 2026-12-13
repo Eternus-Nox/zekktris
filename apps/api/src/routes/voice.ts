@@ -268,9 +268,12 @@ voiceRouter.post(
           title: callerName,
           body: '📞 Calling…',
           kind: 'call',
-          // Tag keyed by channel id so a hangup-and-redial replaces
-          // the existing ring instead of stacking a second one.
+          // Keyed by channel id so a hangup-and-redial replaces the
+          // existing ring instead of stacking a second one: `tag` does
+          // that on web and Android, `collapseId` on iPhone (where `tag`
+          // only groups notifications into a thread).
           tag: `call-${channelId.toString()}`,
+          collapseId: `call-${channelId.toString()}`,
           // Phone-ring vibration: three short bursts.
           vibrate: [300, 150, 300, 150, 300, 150, 300],
           // Don't auto-dismiss the ring. The user needs time to

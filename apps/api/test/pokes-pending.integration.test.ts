@@ -34,7 +34,7 @@ import { closeDMForUser } from '../src/services/dms';
 import { blockUser, removeFriendOrRequest, unblockUser } from '../src/services/relationships';
 import { fireScheduled } from '../src/services/scheduledMessages';
 import { pendingForUser, POKE_PENDING_HOURS } from '../src/services/pokes';
-import { buildApnsPayload } from '../src/services/apns';
+import { apnsCollapseId, buildApnsPayload } from '../src/services/apns';
 import { buildFcmMessage } from '../src/services/fcm';
 import type { PushPayload } from '../src/services/push';
 import { createUser, createDmChannel, addRelationship, cleanupAll } from './seed';
@@ -262,6 +262,8 @@ describe.runIf(dbReady)('pending pokes (integration)', () => {
       body: '❤️ sent you a heart',
       url: `/channels/@me/${dm}`,
       tag: `poke-${dm}`,
+      // iPhone replaces the previous poke's notification by this.
+      collapseId: `poke-${dm}`,
       mutableContent: true,
       category: 'poke',
       data: { pokeEmoji: '❤️', pokeType: 'heart', channelId: dm.toString() },
@@ -270,6 +272,7 @@ describe.runIf(dbReady)('pending pokes (integration)', () => {
     expect(payload.kind).toBeUndefined();
     expect(pushed.some((p) => p.userId === a)).toBe(false);
 
+    expect(apnsCollapseId(payload)).toBe(`poke-${dm}`);
     const apns = JSON.parse(buildApnsPayload(payload));
     expect(apns.aps.category).toBe('poke');
     expect(apns.aps.alert).toEqual({ title: 'Ari', body: '❤️ sent you a heart' });

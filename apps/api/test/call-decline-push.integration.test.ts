@@ -14,8 +14,10 @@ import { createUser, createDmChannel, addRelationship, cleanupAll } from './seed
 import { probeDb, closeDb } from './db-available';
 
 // Capture the ring push instead of sending it.
-const pushed: Array<{ userId: bigint; payload: { kind?: string; data?: Record<string, unknown> } }> =
-  [];
+const pushed: Array<{
+  userId: bigint;
+  payload: { kind?: string; tag?: string; collapseId?: string; data?: Record<string, unknown> };
+}> = [];
 vi.mock('../src/services/push', async (orig) => ({
   ...(await orig<typeof import('../src/services/push')>()),
   sendToUser: vi.fn(async (userId: bigint, payload: never) => {
@@ -116,6 +118,9 @@ describe.runIf(dbReady)('POST /call-decline (push notification Decline, no beare
       expect(pushed.some((p) => p.userId === callee && p.payload.kind === 'call')).toBe(true);
     });
     const ring = pushed.find((p) => p.userId === callee && p.payload.kind === 'call')!;
+    // A redial replaces this ring on every platform: tag (web, Android) and
+    // collapse id (iPhone).
+    expect(ring.payload).toMatchObject({ tag: `call-${dm}`, collapseId: `call-${dm}` });
     const token = ring.payload.data?.declineToken;
     expect(typeof token).toBe('string');
     expect(verifyCallDeclineToken(token as string)).toEqual({

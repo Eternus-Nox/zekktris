@@ -75,4 +75,18 @@ describe.runIf(dbReady)('achievementsForUser (integration)', () => {
     expect(publicShelf.length).toBeGreaterThan(0);
     expect(publicShelf.every((a) => a.earned)).toBe(true);
   });
+
+  it("a new account's upcoming year is One Year Strong even when the database clock runs ahead", async () => {
+    const u = await createUser();
+    // created_at comes from the database's clock; a few seconds ahead of this
+    // process's must not make the account -1 years old (`veteran_0`).
+    await db
+      .update(schema.users)
+      .set({ createdAt: new Date(Date.now() + 5_000) })
+      .where(eq(schema.users.id, u));
+
+    const veteran = (await achievementsForUser(u)).filter((a) => a.id.startsWith('veteran_'));
+    expect(veteran.map((a) => a.id)).toEqual(['veteran_1']);
+    expect(veteran[0]).toMatchObject({ earned: false, value: 0, goal: 1, name: 'One Year Strong' });
+  });
 });

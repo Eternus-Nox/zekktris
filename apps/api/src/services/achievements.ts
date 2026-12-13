@@ -229,8 +229,12 @@ export async function achievementsForUser(userId: bigint): Promise<Achievement[]
     .where(eq(schema.users.id, userId))
     .limit(1);
   if (userRow) {
-    const years = Math.floor(
-      (Date.now() - userRow.createdAt.getTime()) / (365.25 * 24 * 3600 * 1000),
+    // created_at is stamped by the database's clock and Date.now() is this
+    // process's: with the database a few ms ahead, a brand-new account would
+    // be -1 years old and its upcoming badge `veteran_0`. Never below 0.
+    const years = Math.max(
+      0,
+      Math.floor((Date.now() - userRow.createdAt.getTime()) / (365.25 * 24 * 3600 * 1000)),
     );
     for (let y = 1; y <= years; y++) {
       out.push({
