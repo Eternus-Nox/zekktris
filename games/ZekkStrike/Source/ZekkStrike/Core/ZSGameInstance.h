@@ -5,6 +5,7 @@
 #include "Engine/EngineBaseTypes.h"
 #include "GameFramework/SaveGame.h"
 #include "Core/ZSTypes.h"
+#include "Online/ZSMigration.h"
 #include "ZSGameInstance.generated.h"
 
 UCLASS()
@@ -65,6 +66,24 @@ public:
 
 	/** Shown once by the menu (e.g. "The host left the match"). */
 	FString PendingMenuMessage;
+
+	// ---- Host migration ---------------------------------------------------------------
+	/** Latest copy of the online match we are in (clients refresh it every second). */
+	UPROPERTY()
+	FZSMigrationSnapshot Migration;
+
+	/** Set when the host vanished mid-match; the menu picks it up and runs the migration. */
+	bool bMigrationPending = false;
+
+	/**
+	 * The host is gone: if we have a recent snapshot of the match, go to the menu and
+	 * move the match to the next-best player's PC. Otherwise just return to the menu.
+	 * bTravel = false when the engine is already sending us to the menu.
+	 */
+	void BeginHostMigration(const FString& Reason, bool bTravel = true);
+
+	/** A snapshot is usable for this long after the last refresh. */
+	static constexpr double MigrationSnapshotMaxAge = 20.0;
 
 private:
 	void HandleNetworkFailure(UWorld* World, UNetDriver* NetDriver, ENetworkFailure::Type FailureType, const FString& ErrorString);

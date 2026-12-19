@@ -196,7 +196,8 @@ namespace ZSAudio
 		case EZSWeaponClass::LMG:      Key = Shot_LMG; break;
 		case EZSWeaponClass::Sniper:
 		case EZSWeaponClass::Marksman: Key = Shot_Sniper; break;
-		case EZSWeaponClass::Shotgun:  Key = Shot_Shotgun; break;
+		case EZSWeaponClass::Shotgun:
+		case EZSWeaponClass::Launcher: Key = Shot_Shotgun; break;
 		case EZSWeaponClass::Pistol:   Key = Shot_Pistol; break;
 		default: break;
 		}

@@ -8,6 +8,7 @@
 #include "UI/ZSHUD.h"
 #include "Core/ZSGameInstance.h"
 #include "Weapons/ZSWeaponData.h"
+#include "Game/ZSKillstreaks.h"
 #include "Kismet/GameplayStatics.h"
 #include "Engine/World.h"
 #include "TimerManager.h"
@@ -55,19 +56,51 @@ void AZSGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	SpawnRng.Initialize(MapSeed * 13 + 7);
 	UE_LOG(LogZekk, Log, TEXT("Match: %s seed=%d size=%s lobby=%d bots=%s"), *ZS::ModeName(ModeType), MapSeed,
 		*ZS::MapSizeName(MapSize), LobbySize, *ZS::DifficultyName(BotDifficulty));
+
+	// Taking over a match whose host left: pick up where it was.
+	UZSGameInstance* GI = GetGameInstance<UZSGameInstance>();
+	if (GI && UGameplayStatics::HasOption(Options, TEXT("migrate")) && GI->Migration.bValid)
+	{
+		bRestoring = true;
+		Restore = GI->Migration;
+		GI->Migration.bValid = false;
+		for (const FZSMigrationPlayer& Record : Restore.Players)
+		{
+			(Record.bBot ? PendingBots : PendingHumans).Add(Record);
+		}
+		UE_LOG(LogZekk, Log, TEXT("Host migration: restoring match %s (%d players, %d bots)"), *Restore.MigrationId, PendingHumans.Num(), PendingBots.Num());
+	}
+	ApplyConfigToGameState();
 }
 
 void AZSGameMode::InitGameState()
 {
 	Super::InitGameState();
+	ApplyConfigToGameState();
+}
+
+void AZSGameMode::ApplyConfigToGameState()
+{
 	if (AZSGameState* GS = GetZSGameState())
 	{
 		GS->Mode = ModeType;
 		GS->NumTeams = NumTeams;
 		GS->TeamScores.Init(0, FMath::Max(NumTeams, 0));
+		GS->TeamUAVEnd.Init(0.f, FMath::Max(NumTeams, 0));
 		GS->ScoreLimit = ScoreLimit;
 		GS->TimeRemaining = TimeLimit;
 		GS->WinningTeam = -2;
+		GS->LobbySize = LobbySize;
+		GS->BotDifficulty = BotDifficulty;
+		if (GS->MigrationId.IsEmpty())
+		{
+			GS->MigrationId = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+		}
+		if (bRestoring)
+		{
+			GS->bHostMigrating = true;
+			GS->MigrationExpected = PendingHumans.Num();
+		}
 	}
 }
 
@@ -108,8 +141,142 @@ void AZSGameMode::StartPlay()
 	Map->ServerGenerate(MapParams);
 
 	SetupObjectives();
+	if (bRestoring)
+	{
+		RestoreFromMigration();
+	}
 	Super::StartPlay();
 	BalanceBots();
+}
+
+// ---------------------------------------------------------------------------------- host migration
+
+void AZSGameMode::RestoreFromMigration()
+{
+	AZSGameState* GS = GetZSGameState();
+	if (!GS)
+	{
+		return;
+	}
+	if (Restore.TeamScores.Num() == GS->TeamScores.Num())
+	{
+		GS->TeamScores = Restore.TeamScores;
+	}
+	if (TimeLimit > 0 && Restore.TimeRemaining > 0)
+	{
+		GS->TimeRemaining = FMath::Min(Restore.TimeRemaining, TimeLimit);
+	}
+	RestoreModeState(Restore);
+	MigrationDeadline = GetWorld()->GetTimeSeconds() + MigrationWaitTime;
+}
+
+bool AZSGameMode::ClaimMigrationRecord(AZSPlayerState* PS)
+{
+	if (!bRestoring || !PS)
+	{
+		return false;
+	}
+	// Match on the online id first, then on the name (ids can be missing on LAN).
+	const FString Key = PS->GetMigrationKey();
+	int32 Found = PendingHumans.IndexOfByPredicate([&Key](const FZSMigrationPlayer& R) { return R.Key == Key; });
+	if (Found == INDEX_NONE)
+	{
+		const FString Name = PS->GetPlayerName();
+		Found = PendingHumans.IndexOfByPredicate([&Name](const FZSMigrationPlayer& R) { return R.Name == Name; });
+	}
+	if (Found == INDEX_NONE)
+	{
+		return false;
+	}
+	PS->ApplyMigrationRecord(PendingHumans[Found]);
+	PendingHumans.RemoveAt(Found);
+	if (AZSGameState* GS = GetZSGameState())
+	{
+		++GS->MigrationArrived;
+	}
+	return true;
+}
+
+bool AZSGameMode::IsWaitingForMigration() const
+{
+	const AZSGameState* GS = GetZSGameState();
+	return GS && GS->bHostMigrating;
+}
+
+void AZSGameMode::TickMigration()
+{
+	AZSGameState* GS = GetZSGameState();
+	if (!GS || !GS->bHostMigrating)
+	{
+		return;
+	}
+	const float Now = GetWorld()->GetTimeSeconds();
+	if (GS->MigrationResumeTime <= 0.f)
+	{
+		if (PendingHumans.Num() == 0 || Now >= MigrationDeadline)
+		{
+			GS->MigrationResumeTime = GS->GetServerWorldTimeSeconds() + MigrationCountdown;
+		}
+		return;
+	}
+	if (GS->GetServerWorldTimeSeconds() < GS->MigrationResumeTime)
+	{
+		return;
+	}
+	// Go: whoever did not make it back is replaced by a bot.
+	GS->bHostMigrating = false;
+	GS->MigrationResumeTime = 0.f;
+	PendingHumans.Empty();
+	PendingBots.Empty();
+	bRestoring = false;
+	BalanceBots();
+	Announce(EZSAnnounce::Message, ZS_NO_TEAM, TEXT("Host migration complete - match resumed"));
+	OnMigrationResumed();
+}
+
+void AZSGameMode::UpdateSuccessors()
+{
+	AZSGameState* GS = GetZSGameState();
+	if (!GS)
+	{
+		return;
+	}
+	// Rank the remote players by their connection to us: the lowest ping is the most
+	// likely to give everyone a good game if they have to host.
+	TArray<TPair<float, FString>> Ranked;
+	for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
+	{
+		const APlayerController* PC = It->Get();
+		const AZSPlayerState* PS = PC ? PC->GetPlayerState<AZSPlayerState>() : nullptr;
+		if (!PS || PC->IsLocalController() || PS->IsOnlyASpectator())
+		{
+			continue;
+		}
+		Ranked.Emplace(PS->GetPingInMilliseconds(), PS->GetMigrationKey());
+	}
+	Ranked.Sort([](const TPair<float, FString>& A, const TPair<float, FString>& B)
+	{
+		return A.Key < B.Key - 5.f || (FMath::Abs(A.Key - B.Key) <= 5.f && A.Value < B.Value);
+	});
+	TArray<FString> Order;
+	for (const TPair<float, FString>& Entry : Ranked)
+	{
+		Order.Add(Entry.Value);
+	}
+	if (Order != GS->Successors)
+	{
+		GS->Successors = Order;
+	}
+}
+
+void AZSGameMode::NotifyHostLeaving()
+{
+	AZSGameState* GS = GetZSGameState();
+	if (GS && !GS->IsMatchOver() && GetNetMode() == NM_ListenServer && GS->Successors.Num() > 0)
+	{
+		UE_LOG(LogZekk, Log, TEXT("Host leaving: handing the match to %s"), *GS->Successors[0]);
+		GS->MulticastHostLeaving();
+	}
 }
 
 void AZSGameMode::HandleMatchHasStarted()
@@ -222,7 +389,11 @@ void AZSGameMode::PostLogin(APlayerController* NewPlayer)
 {
 	if (AZSPlayerState* PS = NewPlayer ? NewPlayer->GetPlayerState<AZSPlayerState>() : nullptr)
 	{
-		PS->Team = PickTeamForHuman(NewPlayer);
+		// Back from a host migration: same team and scores as before.
+		if (!ClaimMigrationRecord(PS))
+		{
+			PS->Team = PickTeamForHuman(NewPlayer);
+		}
 		// Make room by retiring a bot, preferably from the team being joined.
 		if (CountHumans() + Bots.Num() > LobbySize && Bots.Num() > 0)
 		{
@@ -242,6 +413,7 @@ void AZSGameMode::PostLogin(APlayerController* NewPlayer)
 			if (AZSGameState* GS = GetZSGameState())
 			{
 				GS->HostName = PS->GetPlayerName();
+				GS->HostKey = PS->GetMigrationKey();
 			}
 		}
 	}
@@ -277,6 +449,12 @@ AZSBotController* AZSGameMode::AddBot(int32 Team)
 		PS->Team = Team;
 		PS->SetPlayerName(FString(BotNames[BotNameIndex % UE_ARRAY_COUNT(BotNames)]) + (BotNameIndex >= static_cast<int32>(UE_ARRAY_COUNT(BotNames)) ? TEXT("2") : TEXT("")));
 		++BotNameIndex;
+		// Host migration: the old match's bots come back as they were.
+		if (PendingBots.Num() > 0)
+		{
+			PS->ApplyMigrationRecord(PendingBots[0]);
+			PendingBots.RemoveAt(0);
+		}
 	}
 	FRandomStream LoadoutRng(SpawnRng.RandRange(1, 1 << 30));
 	Bot->InitBot(BotDifficulty, ZSWeaponDB::RandomLoadout(LoadoutRng));
@@ -310,7 +488,9 @@ void AZSGameMode::BalanceBots()
 	{
 		return;
 	}
-	const int32 Wanted = FMath::Max(0, LobbySize - CountHumans());
+	// While a migrated match waits for its players, keep their slots free.
+	const int32 Reserved = (GS && GS->bHostMigrating) ? PendingHumans.Num() : 0;
+	const int32 Wanted = FMath::Max(0, LobbySize - CountHumans() - Reserved);
 	while (Bots.Num() > Wanted)
 	{
 		RemoveBot(Bots.Last());
@@ -358,18 +538,35 @@ void AZSGameMode::SetPlayerDefaults(APawn* PlayerPawn)
 	{
 		return;
 	}
-	if (const AZSPlayerController* PC = Cast<AZSPlayerController>(PlayerPawn->GetController()))
+	ApplySpawnLoadout(PlayerPawn->GetController(), Character);
+}
+
+void AZSGameMode::ApplySpawnLoadout(AController* Controller, AZSCharacter* Character)
+{
+	if (!Character)
 	{
-		Character->EquipLoadout(PC->GetLoadoutForSpawn());
+		return;
 	}
-	else if (const AZSBotController* Bot = Cast<AZSBotController>(PlayerPawn->GetController()))
+	const FZSLoadout Loadout = GetSpawnLoadout(Controller);
+	// Perks first: some of them change what the loadout gives (Tactician).
+	if (AZSPlayerState* PS = Controller ? Controller->GetPlayerState<AZSPlayerState>() : nullptr)
 	{
-		Character->EquipLoadout(Bot->GetLoadout());
+		PS->PerkMask = Loadout.GetPerkMask();
 	}
-	else
+	Character->EquipLoadout(Loadout, UsesSingleWeapon());
+}
+
+FZSLoadout AZSGameMode::GetSpawnLoadout(AController* Controller) const
+{
+	if (const AZSPlayerController* PC = Cast<AZSPlayerController>(Controller))
 	{
-		Character->EquipLoadout(ZSWeaponDB::DefaultLoadout(0));
+		return PC->GetLoadoutForSpawn();
 	}
+	if (const AZSBotController* Bot = Cast<AZSBotController>(Controller))
+	{
+		return Bot->GetLoadout();
+	}
+	return ZSWeaponDB::DefaultLoadout(0);
 }
 
 FTransform AZSGameMode::PickSpawn(AController* Controller)
@@ -619,6 +816,14 @@ void AZSGameMode::OnCharacterKilled(AZSCharacter* Victim, AController* Killer, c
 		{
 			++GS->TeamScores[KPS->Team];
 		}
+		if (KPS->HasPerk(EZSPerk::Scavenger))
+		{
+			if (AZSCharacter* KillerCharacter = Cast<AZSCharacter>(Killer->GetPawn()))
+			{
+				KillerCharacter->Scavenge();
+			}
+		}
+		GrantKillstreaks(Killer, KPS);
 	}
 
 	for (AController* Assister : Assisters)
@@ -658,6 +863,7 @@ void AZSGameMode::OnCharacterKilled(AZSCharacter* Victim, AController* Killer, c
 		GS->MulticastKillFeed(Entry);
 	}
 
+	LastKillWeaponName = WeaponName;
 	OnPlayerDied(Victim, VictimController, Killer);
 
 	const float Delay = GetRespawnDelay(VictimController);
@@ -702,13 +908,18 @@ void AZSGameMode::Tick(float DeltaSeconds)
 		RestartPlayer(C);
 	}
 
-	TickObjectives(DeltaSeconds);
+	TickMigration();
+	if (!GS->bHostMigrating)
+	{
+		TickObjectives(DeltaSeconds);
+	}
 
 	ClockAccumulator += DeltaSeconds;
 	while (ClockAccumulator >= 1.f && !GS->IsMatchOver())
 	{
 		ClockAccumulator -= 1.f;
-		if (TimeLimit > 0 && GS->TimeRemaining > 0)
+		UpdateSuccessors();
+		if (TimeLimit > 0 && GS->TimeRemaining > 0 && !GS->bHostMigrating)
 		{
 			--GS->TimeRemaining;
 			if (GS->TimeRemaining == 0)
@@ -731,6 +942,10 @@ void AZSGameMode::Tick(float DeltaSeconds)
 				if (Local->IsLocalController() && Local->PlayerState)
 				{
 					GS->HostName = Local->PlayerState->GetPlayerName();
+					if (const AZSPlayerState* LocalPS = Cast<AZSPlayerState>(Local->PlayerState))
+					{
+						GS->HostKey = LocalPS->GetMigrationKey();
+					}
 				}
 			}
 		}
@@ -850,6 +1065,122 @@ void AZSGameMode::TravelToNextMap()
 	}
 	UE_LOG(LogZekk, Log, TEXT("Rotating to a new map: %s"), *URL);
 	GetWorld()->ServerTravel(URL, true);
+}
+
+// ---------------------------------------------------------------------------------- killstreaks
+
+void AZSGameMode::GrantKillstreaks(AController* Killer, AZSPlayerState* KPS)
+{
+	if (!AllowsKillstreaks() || !Killer || !KPS)
+	{
+		return;
+	}
+	const int32 Discount = KPS->HasPerk(EZSPerk::Hardline) ? 1 : 0;
+	for (EZSKillstreak Streak : { EZSKillstreak::UAV, EZSKillstreak::Mortar, EZSKillstreak::Drone })
+	{
+		if (KPS->Streak != ZS::KillstreakCost(Streak) - Discount)
+		{
+			continue;
+		}
+		KPS->Killstreaks.Add(Streak);
+		if (AZSPlayerController* PC = Cast<AZSPlayerController>(Killer))
+		{
+			PC->ClientKillstreakEarned(Streak);
+		}
+		else if (Killer->IsA<AZSBotController>())
+		{
+			// Bots call theirs in straight away (next tick, outside the kill bookkeeping).
+			TWeakObjectPtr<AController> WeakBot = Killer;
+			GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this, WeakBot]()
+			{
+				if (AController* Bot = WeakBot.Get())
+				{
+					ActivateKillstreak(Bot);
+				}
+			}));
+		}
+	}
+}
+
+void AZSGameMode::ActivateKillstreak(AController* Controller)
+{
+	AZSPlayerState* PS = Controller ? Controller->GetPlayerState<AZSPlayerState>() : nullptr;
+	AZSGameState* GS = GetZSGameState();
+	if (!PS || !GS || PS->Killstreaks.Num() == 0 || GS->IsGameplayFrozen() || !Map)
+	{
+		return;
+	}
+	const EZSKillstreak Streak = PS->Killstreaks.Pop();
+	const float Now = GS->GetServerWorldTimeSeconds();
+	const FString Who = PS->GetPlayerName();
+
+	// Enemy positions, used to aim the mortar and the drone.
+	TArray<FVector> EnemySpots;
+	for (AController* C : GetAllControllers())
+	{
+		const AZSCharacter* Character = Cast<AZSCharacter>(C->GetPawn());
+		if (Character && Character->IsAlive() && C != Controller && GS->AreEnemies(PS, C->PlayerState))
+		{
+			EnemySpots.Add(Character->GetActorLocation());
+		}
+	}
+
+	switch (Streak)
+	{
+	case EZSKillstreak::UAV:
+	{
+		const float Duration = 30.f;
+		if (GS->IsTeamMode() && GS->TeamUAVEnd.IsValidIndex(PS->Team))
+		{
+			GS->TeamUAVEnd[PS->Team] = FMath::Max(GS->TeamUAVEnd[PS->Team], Now) + Duration;
+		}
+		else
+		{
+			PS->UAVEndTime = FMath::Max(PS->UAVEndTime, Now) + Duration;
+		}
+		Announce(EZSAnnounce::Message, PS->Team, FString::Printf(TEXT("%s called in a UAV"), *Who));
+		break;
+	}
+	case EZSKillstreak::Mortar:
+	{
+		// Five shells: on enemies where possible, otherwise around the middle of the map.
+		TArray<FVector> Targets;
+		FRandomStream Rng(FMath::Rand());
+		for (int32 Index = 0; Index < 5; ++Index)
+		{
+			FVector Spot = EnemySpots.Num() > 0 ? EnemySpots[Index % EnemySpots.Num()] : Map->RandomOpenPoint(Rng, Map->GetHalfExtent() * 0.5f);
+			Spot += FVector(Rng.FRandRange(-250.f, 250.f), Rng.FRandRange(-250.f, 250.f), 0.f);
+			Targets.Add(Map->GetGroundPoint(FVector2D(Spot.X, Spot.Y)));
+		}
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		if (AZSMortarStrike* Strike = GetWorld()->SpawnActor<AZSMortarStrike>(AZSMortarStrike::StaticClass(), FTransform::Identity, Params))
+		{
+			Strike->Init(Controller, Targets, Now + 2.5f, 0.45f);
+		}
+		Announce(EZSAnnounce::Message, PS->Team, FString::Printf(TEXT("%s called in a Mortar Strike!"), *Who));
+		break;
+	}
+	case EZSKillstreak::Drone:
+	{
+		FVector Center = FVector::ZeroVector;
+		for (const FVector& Spot : EnemySpots)
+		{
+			Center += Spot / FMath::Max(1, EnemySpots.Num());
+		}
+		const FVector Start = Map->GetGroundPoint(FVector2D(Center.X, Center.Y)) + FVector(0.f, 0.f, AZSAttackDrone::Altitude + 800.f);
+		const FTransform Transform(Start);
+		if (AZSAttackDrone* Drone = GetWorld()->SpawnActorDeferred<AZSAttackDrone>(AZSAttackDrone::StaticClass(), Transform, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn))
+		{
+			Drone->Init(Controller, PS->Team, FVector(Center.X, Center.Y, 0.f));
+			Drone->FinishSpawning(Transform);
+		}
+		Announce(EZSAnnounce::Message, PS->Team, FString::Printf(TEXT("%s launched an Attack Drone!"), *Who));
+		break;
+	}
+	default:
+		break;
+	}
 }
 
 FZSBotGoal AZSGameMode::GetBotGoal(AZSBotController* Bot) const

@@ -2,8 +2,11 @@
 #include "Game/ZSGameState.h"
 #include "Player/ZSCharacter.h"
 #include "Player/ZSPlayerState.h"
+#include "Player/ZSPlayerController.h"
 #include "AI/ZSBotController.h"
 #include "World/ZSObjectives.h"
+#include "Weapons/ZSWeaponData.h"
+#include "TimerManager.h"
 #include "Engine/World.h"
 
 // ---------------------------------------------------------------------------- FFA / TDM / Duos
@@ -267,4 +270,227 @@ FZSBotGoal AZSGameMode_CTF::GetBotGoal(AZSBotController* Bot) const
 	Goal.Location = Enemy->GetFlagLocation();
 	Goal.AcceptRadius = 80.f;
 	return Goal;
+}
+
+// ---------------------------------------------------------------------------- Kill Confirmed
+
+AZSGameMode_KC::AZSGameMode_KC()
+{
+	ModeType = EZSMode::KillConfirmed;
+	NumTeams = 2;
+	ScoreLimit = 50;
+	TimeLimit = 600;
+}
+
+void AZSGameMode_KC::OnPlayerDied(AZSCharacter* Victim, AController* VictimController, AController* Killer)
+{
+	const int32 VictimTeam = Victim ? Victim->GetTeam() : ZS_NO_TEAM;
+	const int32 KillerTeam = GetTeamOf(Killer);
+	if (!Victim || !Killer || Killer == VictimController || KillerTeam == VictimTeam || KillerTeam == ZS_NO_TEAM)
+	{
+		return; // suicides and accidents drop nothing
+	}
+	FHitResult Hit;
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(ZSDogTagDrop), false, Victim);
+	FVector Where = Victim->GetActorLocation();
+	if (GetWorld()->LineTraceSingleByChannel(Hit, Where, Where - FVector(0.f, 0.f, 5000.f), ECC_Visibility, Query))
+	{
+		Where = Hit.ImpactPoint;
+	}
+	const FTransform Transform(Where);
+	if (AZSDogTag* Tag = GetWorld()->SpawnActorDeferred<AZSDogTag>(AZSDogTag::StaticClass(), Transform, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn))
+	{
+		Tag->Init(VictimTeam, KillerTeam, Killer);
+		Tag->FinishSpawning(Transform);
+		DogTags.Add(Tag);
+	}
+}
+
+void AZSGameMode_KC::TickObjectives(float DeltaSeconds)
+{
+	AZSGameState* GS = GetZSGameState();
+	DogTags.RemoveAll([](const TObjectPtr<AZSDogTag>& Tag) { return !IsValid(Tag) || Tag->IsCollected(); });
+	if (!GS)
+	{
+		return;
+	}
+	for (AZSDogTag* Tag : TArray<TObjectPtr<AZSDogTag>>(DogTags))
+	{
+		for (AController* C : GetAllControllers())
+		{
+			const AZSCharacter* Character = Cast<AZSCharacter>(C->GetPawn());
+			if (!Character || !Character->IsAlive())
+			{
+				continue;
+			}
+			const FVector Delta = Character->GetActorLocation() - Tag->GetActorLocation();
+			if (Delta.Size2D() > AZSDogTag::PickupRadius || FMath::Abs(Delta.Z) > 180.f)
+			{
+				continue;
+			}
+			const int32 Team = Character->GetTeam();
+			if (Team == Tag->GetKillerTeam())
+			{
+				if (GS->TeamScores.IsValidIndex(Team))
+				{
+					++GS->TeamScores[Team];
+				}
+				AwardScore(C, C == Tag->GetKiller() ? 100 : 75, TEXT("Kill Confirmed"));
+			}
+			else if (Team == Tag->GetVictimTeam())
+			{
+				AwardScore(C, 75, TEXT("Kill Denied"));
+			}
+			else
+			{
+				continue;
+			}
+			if (AZSPlayerState* PS = C->GetPlayerState<AZSPlayerState>())
+			{
+				++PS->Objectives;
+			}
+			Tag->Collect();
+			break;
+		}
+	}
+	CheckScoreLimit();
+}
+
+FZSBotGoal AZSGameMode_KC::GetBotGoal(AZSBotController* Bot) const
+{
+	FZSBotGoal Goal;
+	const AZSCharacter* Me = Bot ? Cast<AZSCharacter>(Bot->GetPawn()) : nullptr;
+	if (!Me)
+	{
+		return Goal;
+	}
+	// Go for the nearest tag that matters to us, if it is not too far.
+	float Best = 3500.f;
+	for (const AZSDogTag* Tag : DogTags)
+	{
+		if (!IsValid(Tag) || Tag->IsCollected() || (Tag->GetKillerTeam() != Me->GetTeam() && Tag->GetVictimTeam() != Me->GetTeam()))
+		{
+			continue;
+		}
+		const float Dist = FVector::Dist(Tag->GetActorLocation(), Me->GetActorLocation());
+		if (Dist < Best)
+		{
+			Best = Dist;
+			Goal.bValid = true;
+			Goal.Location = Tag->GetActorLocation();
+			Goal.AcceptRadius = 60.f;
+		}
+	}
+	return Goal;
+}
+
+// ---------------------------------------------------------------------------- Gun Game
+
+AZSGameMode_GunGame::AZSGameMode_GunGame()
+{
+	ModeType = EZSMode::GunGame;
+	NumTeams = 0;
+	ScoreLimit = ZSWeaponDB::GunGameLadder().Num();
+	TimeLimit = 600;
+}
+
+FZSLoadout AZSGameMode_GunGame::GetSpawnLoadout(AController* Controller) const
+{
+	// Keep the player's perks, swap the gun for the one their level gives.
+	FZSLoadout Loadout = Super::GetSpawnLoadout(Controller);
+	const AZSPlayerState* PS = Controller ? Controller->GetPlayerState<AZSPlayerState>() : nullptr;
+	const int32 Level = PS ? PS->GunLevel : 0;
+	Loadout.Primary = ZSWeaponDB::GunGameBuild(Level);
+	return Loadout;
+}
+
+void AZSGameMode_GunGame::Regear(AController* Controller)
+{
+	AZSCharacter* Character = Controller ? Cast<AZSCharacter>(Controller->GetPawn()) : nullptr;
+	if (Character && Character->IsAlive())
+	{
+		ApplySpawnLoadout(Controller, Character);
+	}
+}
+
+void AZSGameMode_GunGame::OnPlayerDied(AZSCharacter* Victim, AController* VictimController, AController* Killer)
+{
+	AZSPlayerState* VPS = VictimController ? VictimController->GetPlayerState<AZSPlayerState>() : nullptr;
+	AZSPlayerState* KPS = Killer ? Killer->GetPlayerState<AZSPlayerState>() : nullptr;
+	const int32 LadderSize = ZSWeaponDB::GunGameLadder().Num();
+	const bool bSuicide = !Killer || Killer == VictimController;
+	const bool bMelee = !bSuicide && LastKillWeaponName == TEXT("Melee");
+
+	if (bSuicide || bMelee)
+	{
+		// Suicide or humiliation: back one gun.
+		if (VPS && VPS->GunLevel > 0)
+		{
+			--VPS->GunLevel;
+			if (AZSPlayerController* PC = Cast<AZSPlayerController>(VictimController))
+			{
+				PC->ClientScorePopup(bMelee ? TEXT("Humiliated - demoted") : TEXT("Demoted"), 0);
+			}
+		}
+		if (bMelee && KPS)
+		{
+			Announce(EZSAnnounce::Message, ZS_NO_TEAM, FString::Printf(TEXT("%s humiliated %s!"), *KPS->GetPlayerName(), VPS ? *VPS->GetPlayerName() : TEXT("someone")));
+		}
+	}
+	if (!bSuicide && KPS)
+	{
+		KPS->GunLevel = FMath::Min(KPS->GunLevel + 1, LadderSize);
+		if (KPS->GunLevel == LadderSize - 1)
+		{
+			Announce(EZSAnnounce::Message, ZS_NO_TEAM, FString::Printf(TEXT("%s is on the final gun!"), *KPS->GetPlayerName()));
+		}
+		if (KPS->GunLevel < LadderSize)
+		{
+			// Next tick: the killer's current gun may still be mid-shot.
+			TWeakObjectPtr<AController> WeakKiller = Killer;
+			GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this, WeakKiller]()
+			{
+				Regear(WeakKiller.Get());
+			}));
+		}
+	}
+}
+
+void AZSGameMode_GunGame::CheckScoreLimit()
+{
+	AZSGameState* GS = GetZSGameState();
+	if (!GS || GS->IsMatchOver())
+	{
+		return;
+	}
+	const int32 LadderSize = ZSWeaponDB::GunGameLadder().Num();
+	for (APlayerState* PS : GS->PlayerArray)
+	{
+		const AZSPlayerState* ZPS = Cast<AZSPlayerState>(PS);
+		if (ZPS && ZPS->GunLevel >= LadderSize)
+		{
+			EndMatchWithWinner(ZS_NO_TEAM, PS);
+			return;
+		}
+	}
+}
+
+void AZSGameMode_GunGame::OnTimeUp()
+{
+	AZSGameState* GS = GetZSGameState();
+	if (!GS)
+	{
+		return;
+	}
+	// Highest gun wins; kills break ties.
+	AZSPlayerState* Best = nullptr;
+	for (APlayerState* PS : GS->PlayerArray)
+	{
+		AZSPlayerState* ZPS = Cast<AZSPlayerState>(PS);
+		if (ZPS && (!Best || ZPS->GunLevel > Best->GunLevel || (ZPS->GunLevel == Best->GunLevel && ZPS->Kills > Best->Kills)))
+		{
+			Best = ZPS;
+		}
+	}
+	EndMatchWithWinner(ZS_NO_TEAM, Best);
 }

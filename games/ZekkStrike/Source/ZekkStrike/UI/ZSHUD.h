@@ -50,6 +50,7 @@ protected:
 	void DrawDeathScreen(AZSGameState* GS);
 	void DrawPauseMenu();
 	void DrawMatchOver(AZSGameState* GS);
+	void DrawHostMigration(AZSGameState* GS);
 
 	int32 MyTeam() const;
 	FLinearColor RelColor(int32 Team) const;

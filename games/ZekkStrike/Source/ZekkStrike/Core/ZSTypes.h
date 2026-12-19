@@ -9,7 +9,9 @@
 static constexpr int32 ZS_NUM_SLOTS = 6;
 static constexpr int32 ZS_MAX_ATTACHMENTS = 5;
 static constexpr int32 ZS_NO_TEAM = -1;
-static constexpr int32 ZS_NUM_MODES = 5;
+static constexpr int32 ZS_NUM_MODES = 7;
+static constexpr int32 ZS_NUM_PERK_TIERS = 3;
+static constexpr int32 ZS_PERKS_PER_TIER = 3;
 static constexpr int32 ZS_NUM_CLASSES = 3;
 
 UENUM(BlueprintType)
@@ -19,7 +21,9 @@ enum class EZSMode : uint8
 	TDM,
 	Duos,
 	CTF,
-	SND
+	SND,
+	KillConfirmed,
+	GunGame
 };
 
 UENUM(BlueprintType)
@@ -39,7 +43,8 @@ enum class EZSWeaponClass : uint8
 	Marksman,
 	Sniper,
 	Shotgun,
-	Pistol
+	Pistol,
+	Launcher
 };
 
 UENUM(BlueprintType)
@@ -86,6 +91,34 @@ enum class EZSAnnounce : uint8
 	SidesSwitched,
 	MatchStart,
 	HostMigrated
+};
+
+/** Perks: one from each tier per class. Value = tier * ZS_PERKS_PER_TIER + choice. */
+UENUM(BlueprintType)
+enum class EZSPerk : uint8
+{
+	// Tier 1
+	Lightweight,
+	Scavenger,
+	FlakJacket,
+	// Tier 2
+	Quickhands,
+	Hardline,
+	Ghost,
+	// Tier 3
+	SteadyAim,
+	Tactician,
+	Recon
+};
+
+/** Rewards for kills in a row without dying. */
+UENUM(BlueprintType)
+enum class EZSKillstreak : uint8
+{
+	None,
+	UAV,
+	Mortar,
+	Drone
 };
 
 /** One gun as the player built it in the Gunsmith. */
@@ -142,6 +175,25 @@ struct FZSLoadout
 
 	UPROPERTY(SaveGame)
 	FZSWeaponBuild Secondary;
+
+	/** Choice (0..2) in each perk tier. */
+	UPROPERTY(SaveGame)
+	uint8 Perk1 = 0;
+
+	UPROPERTY(SaveGame)
+	uint8 Perk2 = 0;
+
+	UPROPERTY(SaveGame)
+	uint8 Perk3 = 0;
+
+	uint8 GetPerkChoice(int32 Tier) const { return Tier == 0 ? Perk1 : (Tier == 1 ? Perk2 : Perk3); }
+	void SetPerkChoice(int32 Tier, uint8 Choice)
+	{
+		Choice = static_cast<uint8>(FMath::Clamp<int32>(Choice, 0, ZS_PERKS_PER_TIER - 1));
+		(Tier == 0 ? Perk1 : (Tier == 1 ? Perk2 : Perk3)) = Choice;
+	}
+	/** Bit per EZSPerk. */
+	uint16 GetPerkMask() const;
 };
 
 USTRUCT(BlueprintType)
@@ -239,6 +291,18 @@ namespace ZS
 	FString MapSizeName(EZSMapSize Size);
 	float MapSizeUU(EZSMapSize Size);
 	FString DifficultyName(int32 Difficulty);
+
+	EZSPerk PerkAt(int32 Tier, int32 Choice);
+	FString PerkName(EZSPerk Perk);
+	FString PerkBlurb(EZSPerk Perk);
+	inline bool MaskHasPerk(uint16 Mask, EZSPerk Perk) { return (Mask & (1u << static_cast<uint32>(Perk))) != 0; }
+
+	FString KillstreakName(EZSKillstreak Streak);
+	/** Kills in a row needed (before Hardline). */
+	int32 KillstreakCost(EZSKillstreak Streak);
+
+	/** Actors with this tag deal explosive damage (Flak Jacket halves it). */
+	FName ExplosiveTag();
 
 	/** Smooth 0..1 step, handy for animation blends. */
 	inline float Smooth(float X) { X = FMath::Clamp(X, 0.f, 1.f); return X * X * (3.f - 2.f * X); }

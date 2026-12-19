@@ -1,4 +1,6 @@
 #include "Player/ZSPlayerController.h"
+#include "TimerManager.h"
+#include "Game/ZSGameMode.h"
 #include "Player/ZSCharacter.h"
 #include "Player/ZSPlayerState.h"
 #include "Core/ZSInput.h"
@@ -120,6 +122,10 @@ void AZSPlayerController::ServerSetLoadouts_Implementation(const TArray<FZSLoado
 		Clean.Primary = ZSWeaponDB::Sanitize(Clean.Primary, false);
 		Clean.Secondary = ZSWeaponDB::Sanitize(Clean.Secondary, true);
 		Clean.Name = Clean.Name.Left(24);
+		for (int32 Tier = 0; Tier < ZS_NUM_PERK_TIERS; ++Tier)
+		{
+			Clean.SetPerkChoice(Tier, Clean.GetPerkChoice(Tier));
+		}
 		ServerLoadouts.Add(Clean);
 	}
 	ServerSelectedClass = FMath::Clamp(SelectedClass, 0, FMath::Max(0, ServerLoadouts.Num() - 1));
@@ -128,7 +134,10 @@ void AZSPlayerController::ServerSetLoadouts_Implementation(const TArray<FZSLoado
 	AZSCharacter* Character = Cast<AZSCharacter>(GetPawn());
 	if (Character && Character->IsAlive() && GetWorld()->GetTimeSeconds() - Character->GetSpawnTime() < 3.f)
 	{
-		Character->EquipLoadout(GetLoadoutForSpawn());
+		if (AZSGameMode* GM = GetWorld()->GetAuthGameMode<AZSGameMode>())
+		{
+			GM->ApplySpawnLoadout(this, Character);
+		}
 	}
 }
 
@@ -139,7 +148,10 @@ void AZSPlayerController::ServerSelectClass_Implementation(int32 ClassIndex)
 	AZSCharacter* Character = Cast<AZSCharacter>(GetPawn());
 	if (Character && Character->IsAlive() && GetWorld()->GetTimeSeconds() - Character->GetSpawnTime() < 6.f)
 	{
-		Character->EquipLoadout(GetLoadoutForSpawn());
+		if (AZSGameMode* GM = GetWorld()->GetAuthGameMode<AZSGameMode>())
+		{
+			GM->ApplySpawnLoadout(this, Character);
+		}
 	}
 }
 
@@ -200,6 +212,20 @@ void AZSPlayerController::ClientScorePopup_Implementation(const FString& Text, i
 	{
 		ScorePopups.RemoveAt(0);
 	}
+}
+
+void AZSPlayerController::ClientKillstreakEarned_Implementation(EZSKillstreak Streak)
+{
+	if (AZSGameState* GS = GetWorld()->GetGameState<AZSGameState>())
+	{
+		FZSAnnouncement A;
+		A.Type = EZSAnnounce::Message;
+		A.Team = ZS_NO_TEAM;
+		A.Text = FString::Printf(TEXT("%s ready  -  press 4 to call it in"), *ZS::KillstreakName(Streak));
+		A.LocalTime = GetWorld()->GetTimeSeconds();
+		GS->Announcements.Add(A);
+	}
+	ZSAudio::PlayAnnouncerTone(this, true);
 }
 
 float AZSPlayerController::GetRespawnSecondsLeft() const
@@ -333,6 +359,29 @@ void AZSPlayerController::OnMenuBack()
 
 void AZSPlayerController::ReturnToMenu()
 {
+	if (bLeaving)
+	{
+		return;
+	}
+	bLeaving = true;
+	// Hosting: hand the match to the next-best player before we go, so it carries on
+	// on their PC. A short delay lets the message reach everyone.
+	if (GetNetMode() == NM_ListenServer)
+	{
+		if (AZSGameMode* GM = GetWorld()->GetAuthGameMode<AZSGameMode>())
+		{
+			GM->NotifyHostLeaving();
+			FTimerHandle Handle;
+			GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [this]()
+			{
+				if (UZSGameInstance* GI = GetGameInstance<UZSGameInstance>())
+				{
+					GI->ReturnToMenu();
+				}
+			}), 0.5f, false);
+			return;
+		}
+	}
 	if (UZSGameInstance* GI = GetGameInstance<UZSGameInstance>())
 	{
 		GI->ReturnToMenu();

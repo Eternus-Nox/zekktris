@@ -66,6 +66,9 @@ public:
 	UFUNCTION(Client, Unreliable)
 	void ClientScorePopup(const FString& Text, int32 Points);
 
+	UFUNCTION(Client, Reliable)
+	void ClientKillstreakEarned(EZSKillstreak Streak);
+
 	void ReturnToMenu();
 
 	// HUD state (local) -----------------------------------------------------
@@ -103,4 +106,8 @@ protected:
 	TObjectPtr<UZSInputSet> InputSet;
 
 	int32 SpectateIndex = 0;
+
+private:
+	/** Quitting is in progress (the host waits a moment to hand the match over). */
+	bool bLeaving = false;
 };

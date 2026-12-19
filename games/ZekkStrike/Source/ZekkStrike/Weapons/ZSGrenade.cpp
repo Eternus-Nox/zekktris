@@ -14,6 +14,7 @@ AZSGrenade::AZSGrenade()
 	PrimaryActorTick.bCanEverTick = true;
 	bReplicates = true;
 	SetReplicatingMovement(true);
+	Tags.Add(ZS::ExplosiveTag());
 
 	Collision = CreateDefaultSubobject<USphereComponent>(TEXT("Collision"));
 	Collision->InitSphereRadius(7.f);

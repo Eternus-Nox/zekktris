@@ -498,6 +498,18 @@ void AZSBotController::UpdateCombat(float Now)
 		Body->RequestGrenade();
 	}
 
+	// Launchers are for range: too close and we'd blow ourselves up.
+	if (Stats.bProjectile && Dist < 700.f)
+	{
+		SetTrigger(false);
+		if (Now >= NextSwitch && Body->GetWeapon(1 - Body->GetCurrentWeaponIndex()))
+		{
+			NextSwitch = Now + 3.f;
+			Body->RequestSwitchWeapon(-1);
+		}
+		return;
+	}
+
 	// ADS at range (shotguns and close fights stay hip-fire).
 	SetAim(Dist > 900.f && Weapon->GetDef().Class != EZSWeaponClass::Shotgun);
 

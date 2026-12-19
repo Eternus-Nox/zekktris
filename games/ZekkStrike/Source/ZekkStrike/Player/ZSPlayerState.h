@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/PlayerState.h"
 #include "Core/ZSTypes.h"
+#include "Online/ZSMigration.h"
 #include "ZSPlayerState.generated.h"
 
 UCLASS()
@@ -40,7 +41,30 @@ public:
 	UPROPERTY(Replicated)
 	bool bAliveThisRound = false;
 
+	/** Perks of the class this player spawned with (bit per EZSPerk). */
+	UPROPERTY(Replicated)
+	uint16 PerkMask = 0;
+
+	/** Earned killstreaks waiting to be called in (last = next to use). */
+	UPROPERTY(Replicated)
+	TArray<EZSKillstreak> Killstreaks;
+
+	/** Free-for-all UAV: server world time it runs out. */
+	UPROPERTY(Replicated)
+	float UAVEndTime = 0.f;
+
+	/** Gun Game: rung of the weapon ladder. */
+	UPROPERTY(Replicated)
+	int32 GunLevel = 0;
+
+	bool HasPerk(EZSPerk Perk) const { return ZS::MaskHasPerk(PerkMask, Perk); }
+
 	int32 GetScoreInt() const { return FMath::RoundToInt(GetScore()); }
 	void AddScore(int32 Points) { SetScore(GetScore() + Points); }
 	void ResetStats();
+
+	/** Identifies this player across a host migration (online id, else name). */
+	FString GetMigrationKey() const;
+	FZSMigrationPlayer ToMigrationRecord() const;
+	void ApplyMigrationRecord(const FZSMigrationPlayer& Record);
 };

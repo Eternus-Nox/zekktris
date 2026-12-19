@@ -51,6 +51,7 @@ void UZSInputSet::Build()
 	Weapon2 = MakeAction(TEXT("IA_Weapon2"), false);
 	Melee = MakeAction(TEXT("IA_Melee"), false);
 	Grenade = MakeAction(TEXT("IA_Grenade"), false);
+	Killstreak = MakeAction(TEXT("IA_Killstreak"), false);
 	Interact = MakeAction(TEXT("IA_Interact"), false);
 	Scoreboard = MakeAction(TEXT("IA_Scoreboard"), false);
 	Pause = MakeAction(TEXT("IA_Pause"), false);
@@ -98,6 +99,8 @@ void UZSInputSet::Build()
 	Map(G, Melee, EKeys::Gamepad_RightThumbstick);
 	Map(G, Grenade, EKeys::G);
 	Map(G, Grenade, EKeys::Gamepad_RightShoulder);
+	Map(G, Killstreak, EKeys::Four);
+	Map(G, Killstreak, EKeys::Gamepad_DPad_Right);
 	Map(G, Interact, EKeys::F);
 	Map(G, Interact, EKeys::E);
 	Map(G, Interact, EKeys::Gamepad_DPad_Down);

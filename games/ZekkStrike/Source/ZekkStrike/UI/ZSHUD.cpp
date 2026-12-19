@@ -210,6 +210,10 @@ void AZSHUD::DrawHUD()
 		DrawAnnouncements(GS);
 	}
 	DrawPopups();
+	if (GS && GS->bHostMigrating)
+	{
+		DrawHostMigration(GS);
+	}
 	if (GS && PC->bScoreboardHeld)
 	{
 		DrawScoreboard(GS, false);
@@ -218,6 +222,27 @@ void AZSHUD::DrawHUD()
 	{
 		DrawPauseMenu();
 	}
+}
+
+void AZSHUD::DrawHostMigration(AZSGameState* GS)
+{
+	const float S = UIScale;
+	const float CX = Canvas->ClipX * 0.5f;
+	const float Y = Canvas->ClipY * 0.28f;
+	Rect(CX - 380.f * S, Y - 20.f * S, 760.f * S, 130.f * S, FLinearColor(0.f, 0.f, 0.f, 0.55f));
+	Text(TEXT("HOST MIGRATION"), CX, Y, FLinearColor(1.f, 0.75f, 0.2f), 1.4f, true);
+	FString Line;
+	if (GS->MigrationResumeTime > 0.f)
+	{
+		const int32 Secs = FMath::Max(1, FMath::CeilToInt(GS->MigrationResumeTime - GS->GetServerWorldTimeSeconds()));
+		Line = FString::Printf(TEXT("Resuming in %d"), Secs);
+	}
+	else
+	{
+		Line = FString::Printf(TEXT("Waiting for players to reconnect  (%d / %d)"), GS->MigrationArrived, GS->MigrationExpected);
+	}
+	Text(Line, CX, Y + 46.f * S, FLinearColor::White, 1.f, true);
+	Text(FString::Printf(TEXT("%s is now hosting"), *GS->HostName), CX, Y + 80.f * S, FLinearColor(1.f, 1.f, 1.f, 0.7f), 0.75f, true);
 }
 
 // ---------------------------------------------------------------------------- crosshair & feedback
@@ -394,6 +419,16 @@ void AZSHUD::DrawVitals(AZSCharacter* Character)
 		Rect(X, Bottom - 96.f * S(), 18.f * S(), 22.f * S(), FLinearColor(0.35f, 0.55f, 0.25f, 0.95f));
 		Rect(X + 5.f * S(), Bottom - 102.f * S(), 8.f * S(), 6.f * S(), FLinearColor(0.7f, 0.7f, 0.7f, 0.95f));
 	}
+	// Killstreak ready
+	if (const AZSPlayerState* Mine = PC->GetPlayerState<AZSPlayerState>())
+	{
+		if (Mine->Killstreaks.Num() > 0)
+		{
+			const FString Ready = FString::Printf(TEXT("[4]  %s"), *ZS::KillstreakName(Mine->Killstreaks.Last()).ToUpper());
+			const float Pulse = 0.65f + 0.35f * FMath::Sin(Now * 5.f);
+			Text(Ready, Right, Bottom - 140.f * S(), WithAlpha(Gold, Pulse), 0.9f, false, nullptr, true);
+		}
+	}
 	// Reload progress under the crosshair
 	if (Character->IsReloading())
 	{
@@ -447,6 +482,8 @@ void AZSHUD::DrawRadar(AZSCharacter* Character, AZSGameState* GS)
 	};
 
 	const AZSPlayerState* Mine = PC->GetPlayerState<AZSPlayerState>();
+	const bool bUAV = GS->HasUAV(Mine);
+	const float ServerNow = GS->GetServerWorldTimeSeconds();
 	for (TActorIterator<AZSCharacter> It(GetWorld()); It; ++It)
 	{
 		AZSCharacter* Other = *It;
@@ -455,14 +492,28 @@ void AZSHUD::DrawRadar(AZSCharacter* Character, AZSGameState* GS)
 			continue;
 		}
 		const bool bEnemy = !Mine || GS->AreEnemies(Mine, Other->GetPlayerState());
+		const AZSPlayerState* OtherPS = Other->GetZSPlayerState();
+		const bool bGhost = OtherPS && OtherPS->HasPerk(EZSPerk::Ghost);
 		if (!bEnemy)
 		{
 			Dot(Other->GetActorLocation(), RelColor(Other->GetTeam()), 4.f);
 		}
-		else if (GS->GetServerWorldTimeSeconds() - Other->GetLastLoudShotTime() < 2.f)
+		else if (!bGhost && (bUAV || ServerNow - Other->GetLastLoudShotTime() < 2.f))
 		{
-			// Unsuppressed fire shows enemies on the radar, CoD style.
+			// A UAV, or unsuppressed fire, shows enemies on the radar, CoD style.
 			Dot(Other->GetActorLocation(), Hostile, 4.5f);
+		}
+		else if (ServerNow < Other->GetSpottedUntil())
+		{
+			// Recon: hit by someone on my team.
+			Dot(Other->GetActorLocation(), Gold, 4.5f);
+		}
+	}
+	for (TActorIterator<AZSDogTag> It(GetWorld()); It; ++It)
+	{
+		if (!It->IsCollected())
+		{
+			Dot(It->GetActorLocation(), RelColor(It->GetVictimTeam()), 3.f);
 		}
 	}
 	for (TActorIterator<AZSFlag> It(GetWorld()); It; ++It)
@@ -496,6 +547,10 @@ void AZSHUD::DrawRadar(AZSCharacter* Character, AZSGameState* GS)
 	Line(Tip.X, Tip.Y, R.X, R.Y, Gold, 2.5f);
 	Line(L.X, L.Y, R.X, R.Y, Gold, 2.5f);
 	Text(Map->GetMapName(), X0, Y0 + Size + 8.f * S(), WithAlpha(White, 0.85f), 0.7f);
+	if (bUAV)
+	{
+		Text(TEXT("UAV ONLINE"), X0 + Size, Y0 + Size + 8.f * S(), Friendly, 0.7f, false, nullptr, true);
+	}
 }
 
 // ---------------------------------------------------------------------------- score bar, feed, announcements
@@ -554,18 +609,29 @@ void AZSHUD::DrawScoreBar(AZSGameState* GS)
 		}
 		else
 		{
-			MyScore = Mine ? Mine->Kills : 0;
+			const bool bGunGame = GS->Mode == EZSMode::GunGame;
+			MyScore = Mine ? (bGunGame ? Mine->GunLevel : Mine->Kills) : 0;
 			for (APlayerState* PS : GS->PlayerArray)
 			{
 				if (const AZSPlayerState* ZPS = Cast<AZSPlayerState>(PS))
 				{
-					LeaderScore = FMath::Max(LeaderScore, ZPS->Kills);
+					LeaderScore = FMath::Max(LeaderScore, bGunGame ? ZPS->GunLevel : ZPS->Kills);
 				}
 			}
 		}
 		Text(FString::Printf(TEXT("%d"), MyScore), CX - 110.f * S(), Y + 10.f * S(), Team >= 0 ? ZS::TeamColor(Team) : Friendly, 1.6f, true, GEngine->GetLargeFont());
 		Text(FString::Printf(TEXT("%d"), LeaderScore), CX + 110.f * S(), Y + 10.f * S(), Gold, 1.6f, true, GEngine->GetLargeFont());
 		Text(FString::Printf(TEXT("YOU  -  FIRST TO %d  -  LEADER"), GS->ScoreLimit), CX, Y + 76.f * S(), WithAlpha(White, 0.6f), 0.65f, true);
+		if (GS->Mode == EZSMode::GunGame && Mine)
+		{
+			const TArray<FName>& Ladder = ZSWeaponDB::GunGameLadder();
+			const int32 Next = Mine->GunLevel + 1;
+			const FZSWeaponDef* NextDef = Ladder.IsValidIndex(Next) ? ZSWeaponDB::FindWeapon(Ladder[Next]) : nullptr;
+			const FString Line = NextDef
+				? FString::Printf(TEXT("GUN %d / %d   -   NEXT: %s"), Mine->GunLevel + 1, Ladder.Num(), *NextDef->Name.ToUpper())
+				: FString::Printf(TEXT("GUN %d / %d   -   FINAL GUN"), FMath::Min(Mine->GunLevel + 1, Ladder.Num()), Ladder.Num());
+			Text(Line, CX, Y + 98.f * S(), Gold, 0.7f, true);
+		}
 	}
 	// Host + ping (the host is whoever had the best ping when the lobby formed).
 	if (!GS->HostName.IsEmpty() && Mine)

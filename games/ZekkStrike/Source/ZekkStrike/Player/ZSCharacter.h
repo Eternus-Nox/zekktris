@@ -49,7 +49,10 @@ public:
 	virtual bool CanJumpInternal_Implementation() const override;
 
 	// ---- Loadout (server) ------------------------------------------------
-	void EquipLoadout(const FZSLoadout& Loadout);
+	/** bSingleWeapon: only the primary build, which may be any weapon (Gun Game). */
+	void EquipLoadout(const FZSLoadout& Loadout, bool bSingleWeapon = false);
+	/** Scavenger: a magazine back for every gun and a grenade. */
+	void Scavenge();
 
 	// ---- Actions: called by player input and by bots on the controlling machine ----
 	void SetTriggerHeld(bool bHeld);
@@ -62,6 +65,8 @@ public:
 	void RequestJump();
 	void RequestMelee();
 	void RequestGrenade();
+	/** Calls in the newest earned killstreak. */
+	void RequestKillstreak();
 	void SetInteractHeld(bool bHeld);
 	void AddLook(float YawDegrees, float PitchDegrees);
 
@@ -97,6 +102,9 @@ public:
 	FLinearColor GetOutfitColor() const { return OutfitColor; }
 	float GetLastDamageTime() const { return LastDamageTime; }
 	AController* GetLastAttacker() const { return LastAttacker.Get(); }
+	bool HasPerk(EZSPerk Perk) const;
+	/** Recon: marked on the enemy radar until this server time. */
+	float GetSpottedUntil() const { return SpottedUntil; }
 
 	// ---- Server-side game hooks ------------------------------------------
 	/** Returns true if this hit killed the character. */
@@ -181,6 +189,9 @@ protected:
 	UPROPERTY(Replicated)
 	float LastLoudShotTime = -100.f;
 
+	UPROPERTY(Replicated)
+	float SpottedUntil = 0.f;
+
 	UFUNCTION() void OnRep_Weapons();
 	UFUNCTION() void OnRep_CurrentWeapon();
 	UFUNCTION() void OnRep_IsDead();
@@ -216,6 +227,9 @@ protected:
 	UFUNCTION(Server, Reliable)
 	void ServerSetInteract(bool bHeld);
 
+	UFUNCTION(Server, Reliable)
+	void ServerActivateKillstreak();
+
 	UFUNCTION(Client, Reliable)
 	void ClientSyncAmmo(int32 WeaponIndex, int32 InMag, int32 Reserve);
 
@@ -240,6 +254,7 @@ private:
 	void OnWeapon2Pressed() { if (CanUseInput()) RequestSwitchWeapon(1); }
 	void OnMeleePressed() { if (CanUseInput()) RequestMelee(); }
 	void OnGrenadePressed() { if (CanUseInput()) RequestGrenade(); }
+	void OnKillstreakPressed() { if (CanUseInput()) RequestKillstreak(); }
 	void OnInteractPressed() { if (CanUseInput()) SetInteractHeld(true); }
 	void OnInteractReleased() { SetInteractHeld(false); }
 	bool CanUseInput() const;

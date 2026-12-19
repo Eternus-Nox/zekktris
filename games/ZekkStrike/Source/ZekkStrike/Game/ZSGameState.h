@@ -33,6 +33,7 @@ class AZSGameState : public AGameState
 
 public:
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+	virtual void BeginPlay() override;
 
 	UPROPERTY(Replicated)
 	EZSMode Mode = EZSMode::TDM;
@@ -59,6 +60,47 @@ public:
 
 	UPROPERTY(Replicated)
 	FString HostName;
+
+	/** Per team: server world time its UAV runs out. */
+	UPROPERTY(Replicated)
+	TArray<float> TeamUAVEnd;
+
+	UPROPERTY(Replicated)
+	int32 LobbySize = 12;
+
+	UPROPERTY(Replicated)
+	int32 BotDifficulty = 1;
+
+	// Host migration -----------------------------------------------------
+	/** Id of this match, so the players can find each other again on a new host. */
+	UPROPERTY(Replicated)
+	FString MigrationId;
+
+	/** Migration key of the player hosting right now. */
+	UPROPERTY(Replicated)
+	FString HostKey;
+
+	/** Who takes over if the host goes away, best connection first. */
+	UPROPERTY(Replicated)
+	TArray<FString> Successors;
+
+	/** True on a new host while play is paused for everyone to reconnect. */
+	UPROPERTY(Replicated)
+	bool bHostMigrating = false;
+
+	UPROPERTY(Replicated)
+	int32 MigrationExpected = 0;
+
+	UPROPERTY(Replicated)
+	int32 MigrationArrived = 0;
+
+	/** Server world time when play resumes (0 while still waiting). */
+	UPROPERTY(Replicated)
+	float MigrationResumeTime = 0.f;
+
+	/** The host is quitting on purpose: start migrating right away instead of timing out. */
+	UFUNCTION(NetMulticast, Reliable)
+	void MulticastHostLeaving();
 
 	// Search & Destroy ---------------------------------------------------
 	UPROPERTY(Replicated)
@@ -94,4 +136,12 @@ public:
 	TArray<AZSPlayerState*> GetTeamPlayers(int32 Team) const;
 	TArray<AZSPlayerState*> GetSortedPlayers() const;
 	bool AreEnemies(const APlayerState* A, const APlayerState* B) const;
+	/** Does this viewer have a UAV up (their team's, or their own in free-for-all)? */
+	bool HasUAV(const APlayerState* Viewer) const;
+
+private:
+	/** Clients: copy the match into the game instance, ready for a host migration. */
+	void CaptureMigrationSnapshot();
+
+	FTimerHandle SnapshotTimer;
 };

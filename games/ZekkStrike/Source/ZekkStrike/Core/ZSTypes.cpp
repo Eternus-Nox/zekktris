@@ -13,6 +13,16 @@ int32 FZSWeaponBuild::NumAttachments() const
 	return Count;
 }
 
+uint16 FZSLoadout::GetPerkMask() const
+{
+	uint16 Mask = 0;
+	for (int32 Tier = 0; Tier < ZS_NUM_PERK_TIERS; ++Tier)
+	{
+		Mask |= static_cast<uint16>(1u << static_cast<uint32>(ZS::PerkAt(Tier, GetPerkChoice(Tier))));
+	}
+	return Mask;
+}
+
 namespace ZS
 {
 	FLinearColor TeamColor(int32 Team)
@@ -60,6 +70,8 @@ namespace ZS
 		case EZSMode::Duos: return TEXT("Duos");
 		case EZSMode::CTF:  return TEXT("Capture the Flag");
 		case EZSMode::SND:  return TEXT("Search & Destroy");
+		case EZSMode::KillConfirmed: return TEXT("Kill Confirmed");
+		case EZSMode::GunGame: return TEXT("Gun Game");
 		}
 		return TEXT("Unknown");
 	}
@@ -73,6 +85,8 @@ namespace ZS
 		case EZSMode::Duos: return TEXT("duos");
 		case EZSMode::CTF:  return TEXT("ctf");
 		case EZSMode::SND:  return TEXT("snd");
+		case EZSMode::KillConfirmed: return TEXT("kc");
+		case EZSMode::GunGame: return TEXT("gun");
 		}
 		return TEXT("tdm");
 	}
@@ -86,6 +100,8 @@ namespace ZS
 		case EZSMode::Duos: return TEXT("Squads of two. First duo to 30 eliminations wins.");
 		case EZSMode::CTF:  return TEXT("Grab the enemy flag and bring it home. First to 3 captures.");
 		case EZSMode::SND:  return TEXT("One life per round. Plant or defuse the bomb. First to 4 rounds.");
+		case EZSMode::KillConfirmed: return TEXT("Kills only count when you grab the dog tag. Deny theirs. First to 50.");
+		case EZSMode::GunGame: return TEXT("Every kill gives you the next gun. First through the whole ladder wins.");
 		}
 		return FString();
 	}
@@ -99,13 +115,15 @@ namespace ZS
 		case EZSMode::Duos: return 10;
 		case EZSMode::CTF:  return 12;
 		case EZSMode::SND:  return 10;
+		case EZSMode::KillConfirmed: return 12;
+		case EZSMode::GunGame: return 10;
 		}
 		return 12;
 	}
 
 	bool IsTeamMode(EZSMode Mode)
 	{
-		return Mode != EZSMode::FFA;
+		return Mode != EZSMode::FFA && Mode != EZSMode::GunGame;
 	}
 
 	FString MapSizeName(EZSMapSize Size)
@@ -139,5 +157,75 @@ namespace ZS
 		case 2: return TEXT("Veteran");
 		}
 		return TEXT("Regular");
+	}
+
+	EZSPerk PerkAt(int32 Tier, int32 Choice)
+	{
+		const int32 Value = FMath::Clamp(Tier, 0, ZS_NUM_PERK_TIERS - 1) * ZS_PERKS_PER_TIER + FMath::Clamp(Choice, 0, ZS_PERKS_PER_TIER - 1);
+		return static_cast<EZSPerk>(Value);
+	}
+
+	FString PerkName(EZSPerk Perk)
+	{
+		switch (Perk)
+		{
+		case EZSPerk::Lightweight: return TEXT("Lightweight");
+		case EZSPerk::Scavenger:   return TEXT("Scavenger");
+		case EZSPerk::FlakJacket:  return TEXT("Flak Jacket");
+		case EZSPerk::Quickhands:  return TEXT("Quickhands");
+		case EZSPerk::Hardline:    return TEXT("Hardline");
+		case EZSPerk::Ghost:       return TEXT("Ghost");
+		case EZSPerk::SteadyAim:   return TEXT("Steady Aim");
+		case EZSPerk::Tactician:   return TEXT("Tactician");
+		case EZSPerk::Recon:       return TEXT("Recon");
+		}
+		return FString();
+	}
+
+	FString PerkBlurb(EZSPerk Perk)
+	{
+		switch (Perk)
+		{
+		case EZSPerk::Lightweight: return TEXT("Move 7% faster.");
+		case EZSPerk::Scavenger:   return TEXT("Kills refill a magazine for each gun and a grenade.");
+		case EZSPerk::FlakJacket:  return TEXT("Take half damage from explosives.");
+		case EZSPerk::Quickhands:  return TEXT("Reload and swap weapons 25% faster.");
+		case EZSPerk::Hardline:    return TEXT("Killstreaks need one less kill.");
+		case EZSPerk::Ghost:       return TEXT("Invisible to enemy UAVs and radar pings.");
+		case EZSPerk::SteadyAim:   return TEXT("30% tighter hip-fire spread.");
+		case EZSPerk::Tactician:   return TEXT("Spawn with an extra grenade.");
+		case EZSPerk::Recon:       return TEXT("Enemies you hit show on your team's radar.");
+		}
+		return FString();
+	}
+
+	FString KillstreakName(EZSKillstreak Streak)
+	{
+		switch (Streak)
+		{
+		case EZSKillstreak::UAV:    return TEXT("UAV");
+		case EZSKillstreak::Mortar: return TEXT("Mortar Strike");
+		case EZSKillstreak::Drone:  return TEXT("Attack Drone");
+		default: break;
+		}
+		return FString();
+	}
+
+	int32 KillstreakCost(EZSKillstreak Streak)
+	{
+		switch (Streak)
+		{
+		case EZSKillstreak::UAV:    return 3;
+		case EZSKillstreak::Mortar: return 5;
+		case EZSKillstreak::Drone:  return 7;
+		default: break;
+		}
+		return 1000;
+	}
+
+	FName ExplosiveTag()
+	{
+		static const FName Tag(TEXT("ZSExplosive"));
+		return Tag;
 	}
 }

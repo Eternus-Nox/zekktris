@@ -39,6 +39,7 @@ public:
 	UPROPERTY() TObjectPtr<UInputAction> Weapon2;
 	UPROPERTY() TObjectPtr<UInputAction> Melee;
 	UPROPERTY() TObjectPtr<UInputAction> Grenade;
+	UPROPERTY() TObjectPtr<UInputAction> Killstreak;
 	UPROPERTY() TObjectPtr<UInputAction> Interact;
 	UPROPERTY() TObjectPtr<UInputAction> Scoreboard;
 	UPROPERTY() TObjectPtr<UInputAction> Pause;

@@ -359,3 +359,76 @@ void AZSBomb::Tick(float DeltaSeconds)
 		Light->SetIntensity(0.f);
 	}
 }
+
+// ============================================================================ dog tag
+
+AZSDogTag::AZSDogTag()
+{
+	PrimaryActorTick.bCanEverTick = true;
+	bReplicates = true;
+	bAlwaysRelevant = true;
+	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+	Spinner = CreateDefaultSubobject<USceneComponent>(TEXT("Spinner"));
+	Spinner->SetupAttachment(RootComponent);
+	Spinner->SetRelativeLocation(FVector(0.f, 0.f, 55.f));
+}
+
+void AZSDogTag::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(AZSDogTag, VictimTeam);
+	DOREPLIFETIME(AZSDogTag, KillerTeam);
+	DOREPLIFETIME(AZSDogTag, bCollected);
+}
+
+void AZSDogTag::Init(int32 InVictimTeam, int32 InKillerTeam, AController* InKiller)
+{
+	VictimTeam = InVictimTeam;
+	KillerTeam = InKillerTeam;
+	Killer = InKiller;
+}
+
+void AZSDogTag::BeginPlay()
+{
+	Super::BeginPlay();
+	SpawnTime = GetWorld()->GetTimeSeconds();
+	SetLifeSpan(Lifetime);
+	if (UZSArt* Art = UZSArt::Get(this))
+	{
+		const FLinearColor Color = ZS::TeamColor(VictimTeam);
+		// Two chunky tags on a ball chain, plus a soft ring on the ground.
+		Art->MakePart(this, Spinner, EZSShape::Cube, FVector(0.f, -6.f, 0.f), FVector(3.f, 22.f, 32.f), FRotator(0.f, 0.f, 8.f), Color);
+		Art->MakePart(this, Spinner, EZSShape::Cube, FVector(2.f, 6.f, -3.f), FVector(3.f, 22.f, 32.f), FRotator(0.f, 0.f, -8.f), FLinearColor(0.85f, 0.85f, 0.9f));
+		Art->MakePart(this, Spinner, EZSShape::Cylinder, FVector(0.f, 0.f, 20.f), FVector(16.f, 16.f, 2.f), FRotator(90.f, 0.f, 0.f), FLinearColor(0.6f, 0.6f, 0.65f));
+		Art->MakePart(this, RootComponent, EZSShape::Cylinder, FVector(0.f, 0.f, 2.f), FVector(110.f, 110.f, 2.f), FRotator::ZeroRotator, Color * 0.6f);
+	}
+}
+
+void AZSDogTag::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	const float T = GetWorld()->GetTimeSeconds() - SpawnTime;
+	Spinner->SetRelativeLocation(FVector(0.f, 0.f, 55.f + FMath::Sin(T * 3.f) * 8.f));
+	Spinner->AddLocalRotation(FRotator(0.f, 150.f * DeltaSeconds, 0.f));
+}
+
+void AZSDogTag::Collect()
+{
+	if (bCollected)
+	{
+		return;
+	}
+	bCollected = true;
+	OnRep_Collected();
+	SetLifeSpan(0.5f);
+}
+
+void AZSDogTag::OnRep_Collected()
+{
+	if (!bCollected)
+	{
+		return;
+	}
+	SetActorHiddenInGame(true);
+	ZSFX::Eliminated(GetWorld(), GetActorLocation() + FVector(0.f, 0.f, 55.f), ZS::TeamColor(VictimTeam));
+}

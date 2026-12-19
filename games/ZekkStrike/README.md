@@ -2,8 +2,8 @@
 
 A multiplayer first-person shooter for **Unreal Engine 5** that mixes a bright, chunky
 Fortnite-style look with Call of Duty-style gunplay. Every map is large and
-procedurally generated from a seed. It ships with five modes: Free For All, Team
-Deathmatch, Duos, Capture the Flag and Search & Destroy.
+procedurally generated from a seed. It ships with seven modes: Free For All, Team
+Deathmatch, Duos, Capture the Flag, Search & Destroy, Kill Confirmed and Gun Game.
 
 The whole project is **C++ and config only**. There are no `.uasset` files: meshes are
 built from engine primitives and procedural geometry, and sounds are synthesised.
@@ -47,6 +47,7 @@ Engine notes: the code uses `SetNetUpdateFrequency` (added in 5.5). On 5.4, repl
 | Swap weapon | Q / mouse wheel / 1 / 2 | Y |
 | Melee | V | R3 |
 | Frag grenade | G | RB |
+| Call in killstreak | 4 | D-pad right |
 | Plant / defuse (S&D) | F / E (hold) | D-pad down (hold) |
 | Scoreboard | Tab | View |
 | Pause (resume / change class / quit) | Esc / P | Menu |
@@ -66,14 +67,27 @@ the extra action (new random seed, remove an attachment, random name).
   with sustained fire and grows while moving or in the air.
 - Sprint-to-fire delay, slides, a quick melee (backstabs one-shot),
   bouncing frag grenades, and health regen.
-- Fire modes: full auto, semi auto and 3-round burst.
-- Weapons: assault rifles, SMGs, an LMG, a marksman rifle, a bolt-action sniper, a pump
-  shotgun, pistols and a revolver.
+- Fire modes: full auto, semi auto, and 2- or 3-round burst.
+- Launchers fire real explosive rounds (a straight-flying rocket and an arcing grenade
+  launcher) instead of hitscan bullets. They can hurt you too.
+
+#### Weapons (30)
+
+| Class | Weapons |
+|---|---|
+| Assault rifles | VX-7, Kestrel, Trident (3-burst), Mako, Grizzly, Paladin (2-burst) |
+| SMGs | Hornet, Ratchet, Wasp, Buzzsaw (60-round drum), Lynx (burst) |
+| LMGs | Bulwark, Rhino, Sawtooth |
+| Marksman rifles | Ranger DMR, Arbiter, Frontier (lever action) |
+| Sniper rifles | Longshot (bolt), Vulture (semi-auto), Quickdraw (light bolt) |
+| Shotguns | Breacher (pump), Thumper (full auto), Double Cross (double barrel) |
+| Handguns (secondary) | Pit Viper, Stinger, Thunderclap, Rattler (burst), Ace .50 |
+| Launchers (secondary) | Sledge RPG, Popper GL |
 - Server-authoritative: the shooter's machine predicts the shot instantly, then the host
   re-traces it and applies damage.
 
 ### Gunsmith (customisable guns)
-- Three create-a-class slots, each with a primary and a secondary.
+- Three create-a-class slots, each with a primary, a secondary and three perks.
 - Six attachment slots: Muzzle, Barrel, Optic, Underbarrel, Magazine and Stock. Like the
   modern CoD Gunsmith, **at most 5** can be equipped at once.
 - Every attachment changes stats (damage range, recoil, ADS speed, mobility, mag size,
@@ -81,6 +95,26 @@ the extra action (new random seed, remove an attachment, random name).
 - 12 camos. The weapon turns on a turntable in the menu as you build it.
 - Class changes mid-match go through the pause menu. They apply instantly if you just
   spawned, otherwise on your next life.
+
+### Perks
+Pick one from each tier per class, in the class editor.
+
+| Tier 1 | Tier 2 | Tier 3 |
+|---|---|---|
+| **Lightweight**: move 7% faster | **Quickhands**: reload and swap 25% faster | **Steady Aim**: 30% tighter hip fire |
+| **Scavenger**: kills refill a mag for each gun and a grenade | **Hardline**: killstreaks cost one less kill | **Tactician**: an extra grenade |
+| **Flak Jacket**: half damage from explosives | **Ghost**: hidden from enemy UAVs and radar pings | **Recon**: enemies you hit show on your team's radar |
+
+### Killstreaks
+Earned by kills in a row without dying. Press **4** to call one in. Bots use theirs straight away.
+
+| Kills | Killstreak | What it does |
+|---|---|---|
+| 3 | UAV | Every enemy shows on your team's radar for 30 s (except Ghost users) |
+| 5 | Mortar Strike | Five shells land on enemy positions. Red circles warn everyone 2.5 s before impact. |
+| 7 | Attack Drone | A team-coloured drone circles over the enemy for 35 s and shoots anyone in the open |
+
+Killstreaks are switched off in Gun Game.
 
 ### Large, randomly generated maps
 Every match rolls a new seed. The same seed always gives the same map, so you can share
@@ -115,6 +149,8 @@ Only the seed is sent over the network. Every machine builds the identical map l
 | Duos | Teams of two, first duo to 30. A second human player is paired with the first. |
 | Capture the Flag | Take the enemy flag to your own stand while your flag is home. Dropped flags return when touched by a teammate, or after 25 s. First to 3 captures. |
 | Search & Destroy | One life per round. Attackers plant at A or B (5 s); defenders stop them or defuse (7 s). The bomb fuse is 45 s, rounds are 2:30, first team to 4 rounds wins, and sides swap at halftime. |
+| Kill Confirmed | Two teams. Every kill drops a dog tag: your team grabs it to score the kill, the victim's team grabs it to deny it. Tags vanish after 30 s. First to 50. |
+| Gun Game | Free for all. Everyone starts with the same gun, and each kill moves you to the next of 18 guns. A melee kill or a suicide sends you back one. First to get a kill with the final gun wins. |
 
 Bots fill empty slots at Easy, Normal or Hard. They:
 - strafe and ADS
@@ -154,9 +190,30 @@ ping to everyone else. That is the hook for a party/lobby system later.
 - **Internet**: enable the `OnlineSubsystemSteam` plugin in `ZekkStrike.uproject` and uncomment the
   Steam block at the bottom of `Config/DefaultEngine.ini`. App ID 480 is Valve's test app.
   Steam must be running.
-- **Host migration** is not built into Unreal. If the host quits, clients go back to the
-  menu with a message. Proper CoD-style host migration is the natural next step: snapshot
-  the scores, re-elect a host with `ElectHost`, and reconnect everyone.
+### Host migration
+The match runs on the host's PC. If the host leaves, the match **moves to another player's
+PC** and carries on, like Call of Duty:
+
+1. While playing, the host ranks the other players by ping, best first. That list is
+   replicated to everyone.
+2. Every client keeps a fresh copy of the match once a second: mode, seed, map size,
+   scores, clock, S&D round and sides, and every player's team and stats (bots included).
+3. When the host goes away, clients notice: straight away if the host quit from the menu,
+   or after about 8 s if the connection just dropped.
+4. **Successor #1 becomes the new host.** Their PC rebuilds the same map from the seed,
+   restores the scores and clock, and advertises the match under its migration id.
+   Everyone else searches for that id and rejoins.
+5. If #1 never shows up, #2 takes over after a few seconds, and so on.
+6. On the new host, play is paused with a **HOST MIGRATION** banner until everyone is
+   back (up to 20 s), then resumes after a 3 s countdown. Players come back with their
+   own team, score, kills and deaths. Anyone who didn't make it is replaced by a bot.
+
+Limits:
+- An interrupted Search & Destroy round is replayed.
+- CTF flags and Kill Confirmed tags go back to their starting state.
+- If the host leaves during the end-of-match screen, everyone just returns to the menu.
+
+The code is in `UZSSessionSubsystem::BeginMigration` and `AZSGameMode::RestoreFromMigration`.
 
 ---
 
@@ -165,13 +222,13 @@ ping to everyone else. That is the hook for a party/lobby system later.
 | Folder | What lives there |
 |---|---|
 | `Core/` | Shared types, input actions (built in code), the primitive art kit, save data / game instance |
-| `Weapons/` | Weapon database (stats, models, attachments, camos), weapon actor (first + third person), grenades |
+| `Weapons/` | Weapon database (stats, models, attachments, camos, Gun Game ladder), weapon actor (first + third person), grenades, launcher rounds |
 | `Player/` | Character (movement, gunplay, damage, procedural animation), movement component, controllers, player state |
-| `Game/` | Base game mode (teams, spawns, scoring, bots, rotation), the five modes, game state, menu mode and stage |
-| `World/` | Map generator, low-poly mesh builder, CTF flags, S&D bomb and sites |
+| `Game/` | Base game mode (teams, spawns, scoring, killstreaks, bots, rotation, migration restore), the seven modes, killstreak actors, game state, menu mode and stage |
+| `World/` | Map generator, low-poly mesh builder, CTF flags, S&D bomb and sites, Kill Confirmed dog tags |
 | `AI/` | Bot controller |
 | `UI/` | In-game HUD and menu HUD (Canvas based, so no widget assets) |
-| `Online/` | Session matchmaking (best-ping host selection) |
+| `Online/` | Session matchmaking (best-ping host selection) and host migration |
 | `FX/` | Tracers, impacts, explosions and synthesised audio |
 
 ### Using Lyra / Project Titan assets later

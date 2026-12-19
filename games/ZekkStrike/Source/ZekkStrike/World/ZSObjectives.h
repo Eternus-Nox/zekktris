@@ -176,3 +176,53 @@ protected:
 	float NextBeep = 0.f;
 	bool bExplosionShown = false;
 };
+
+/**
+ * Kill Confirmed dog tag, dropped where a player died. The killer's team grabs it to
+ * score the kill; the victim's team grabs it to deny it. Coloured like the victim.
+ */
+UCLASS()
+class AZSDogTag : public AActor
+{
+	GENERATED_BODY()
+
+public:
+	AZSDogTag();
+
+	virtual void BeginPlay() override;
+	virtual void Tick(float DeltaSeconds) override;
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	/** Server, right after spawning. */
+	void Init(int32 InVictimTeam, int32 InKillerTeam, AController* InKiller);
+	/** Server: picked up; plays the pickup effect everywhere and goes away. */
+	void Collect();
+
+	int32 GetVictimTeam() const { return VictimTeam; }
+	int32 GetKillerTeam() const { return KillerTeam; }
+	AController* GetKiller() const { return Killer.Get(); }
+	bool IsCollected() const { return bCollected; }
+	float GetSpawnTime() const { return SpawnTime; }
+
+	static constexpr float PickupRadius = 130.f;
+	static constexpr float Lifetime = 30.f;
+
+protected:
+	UFUNCTION()
+	void OnRep_Collected();
+
+	UPROPERTY(Replicated)
+	int32 VictimTeam = -1;
+
+	UPROPERTY(Replicated)
+	int32 KillerTeam = -1;
+
+	UPROPERTY(ReplicatedUsing = OnRep_Collected)
+	bool bCollected = false;
+
+	UPROPERTY()
+	TObjectPtr<USceneComponent> Spinner;
+
+	TWeakObjectPtr<AController> Killer;
+	float SpawnTime = 0.f;
+};

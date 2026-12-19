@@ -4,6 +4,7 @@
 #include "Player/ZSPlayerState.h"
 #include "Weapons/ZSWeapon.h"
 #include "Weapons/ZSGrenade.h"
+#include "Weapons/ZSExplosives.h"
 #include "Game/ZSGameMode.h"
 #include "Game/ZSGameState.h"
 #include "Core/ZSArt.h"
@@ -127,6 +128,7 @@ void AZSCharacter::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLife
 	DOREPLIFETIME(AZSCharacter, InteractProgress);
 	DOREPLIFETIME(AZSCharacter, InteractType);
 	DOREPLIFETIME(AZSCharacter, LastLoudShotTime);
+	DOREPLIFETIME(AZSCharacter, SpottedUntil);
 }
 
 void AZSCharacter::BeginPlay()
@@ -236,7 +238,8 @@ float AZSCharacter::GetSpreadDegrees() const
 	}
 	const FZSWeaponStats& S = Weapon->GetStats();
 	const float Ads = ZS::Smooth(AdsAlpha);
-	const float Base = FMath::Lerp(S.HipSpread, S.AdsSpread, Ads);
+	const float Hip = S.HipSpread * (HasPerk(EZSPerk::SteadyAim) ? 0.7f : 1.f);
+	const float Base = FMath::Lerp(Hip, S.AdsSpread, Ads);
 	const float MoveFactor = FMath::Clamp(GetVelocity().Size2D() / 470.f, 0.f, 1.f);
 	const float Move = MoveFactor * S.MoveSpread * (1.f - Ads * 0.85f);
 	const float Air = GetCharacterMovement()->IsFalling() ? 3.f * (1.f - Ads * 0.6f) : 0.f;
@@ -263,7 +266,14 @@ bool AZSCharacter::IsMovementLocked() const
 float AZSCharacter::GetWeaponMoveMultiplier() const
 {
 	const AZSWeapon* Weapon = GetCurrentWeapon();
-	return Weapon ? Weapon->GetStats().MoveSpeed : 1.f;
+	const float Perk = HasPerk(EZSPerk::Lightweight) ? 1.07f : 1.f;
+	return (Weapon ? Weapon->GetStats().MoveSpeed : 1.f) * Perk;
+}
+
+bool AZSCharacter::HasPerk(EZSPerk Perk) const
+{
+	const AZSPlayerState* PS = GetZSPlayerState();
+	return PS && PS->HasPerk(Perk);
 }
 
 bool AZSCharacter::IsHeadHitbox(const UPrimitiveComponent* Component) const
@@ -306,6 +316,7 @@ void AZSCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCompone
 	Input->BindAction(Set->Weapon2, ETriggerEvent::Started, this, &AZSCharacter::OnWeapon2Pressed);
 	Input->BindAction(Set->Melee, ETriggerEvent::Started, this, &AZSCharacter::OnMeleePressed);
 	Input->BindAction(Set->Grenade, ETriggerEvent::Started, this, &AZSCharacter::OnGrenadePressed);
+	Input->BindAction(Set->Killstreak, ETriggerEvent::Started, this, &AZSCharacter::OnKillstreakPressed);
 	Input->BindAction(Set->Interact, ETriggerEvent::Started, this, &AZSCharacter::OnInteractPressed);
 	Input->BindAction(Set->Interact, ETriggerEvent::Completed, this, &AZSCharacter::OnInteractReleased);
 }
@@ -558,7 +569,7 @@ void AZSCharacter::BeginReload()
 	}
 	bReloading = true;
 	BurstShotsLeft = 0;
-	ReloadDuration = Weapon->GetStats().ReloadTime;
+	ReloadDuration = Weapon->GetStats().ReloadTime * (HasPerk(EZSPerk::Quickhands) ? 0.75f : 1.f);
 	ReloadEndTime = GetWorld()->GetTimeSeconds() + ReloadDuration;
 }
 
@@ -619,7 +630,7 @@ void AZSCharacter::DoSwitchWeapon(int32 Index)
 	Bloom = 0.f;
 	if (const AZSWeapon* Weapon = GetCurrentWeapon())
 	{
-		EquipDuration = Weapon->GetStats().EquipTime;
+		EquipDuration = Weapon->GetStats().EquipTime * (HasPerk(EZSPerk::Quickhands) ? 0.75f : 1.f);
 	}
 	EquipEndTime = GetWorld()->GetTimeSeconds() + EquipDuration;
 	UpdateWeaponVisibility();
@@ -748,6 +759,50 @@ void AZSCharacter::ServerThrowGrenade_Implementation(FVector_NetQuantize Origin,
 	{
 		Grenade->Launch(Dir * 1500.f + GetVelocity() * 0.5f);
 	}
+}
+
+void AZSCharacter::RequestKillstreak()
+{
+	if (bIsDead)
+	{
+		return;
+	}
+	if (HasAuthority())
+	{
+		ServerActivateKillstreak_Implementation();
+	}
+	else
+	{
+		ServerActivateKillstreak();
+	}
+}
+
+void AZSCharacter::ServerActivateKillstreak_Implementation()
+{
+	if (bIsDead || !Controller)
+	{
+		return;
+	}
+	if (AZSGameMode* GM = GetWorld()->GetAuthGameMode<AZSGameMode>())
+	{
+		GM->ActivateKillstreak(Controller);
+	}
+}
+
+void AZSCharacter::Scavenge()
+{
+	if (!HasAuthority() || bIsDead)
+	{
+		return;
+	}
+	for (AZSWeapon* Weapon : Weapons)
+	{
+		if (Weapon)
+		{
+			Weapon->AmmoReserve += Weapon->GetStats().MagSize;
+		}
+	}
+	Grenades = FMath::Max<uint8>(Grenades, 1);
 }
 
 void AZSCharacter::SetInteractHeld(bool bHeld)
@@ -924,7 +979,12 @@ void AZSCharacter::FireShot()
 	}
 	Bloom = FMath::Min(S.MaxBloom, Bloom + S.SpreadPerShot);
 
-	if (IsPlayerControlled())
+	if (IsPlayerControlled() && S.bProjectile)
+	{
+		Weapon->PlayMuzzleFlash(true);
+		ZSAudio::PlayShot(this, Weapon->GetMuzzleLocation(true), Weapon->GetDef().Class, false, true);
+	}
+	else if (IsPlayerControlled())
 	{
 		// Instant local feedback; the server confirms hits.
 		FCollisionQueryParams Params(SCENE_QUERY_STAT(ZSLocalShot), false, this);
@@ -997,6 +1057,22 @@ void AZSCharacter::ProcessShot(const FVector& InOrigin, const TArray<FVector>& D
 		{
 			Origin = Eye;
 		}
+	}
+
+	if (S.bProjectile)
+	{
+		// Launchers: the round is a real actor that flies and explodes on impact.
+		const FVector Dir = Directions[0].GetSafeNormal();
+		const FTransform SpawnTransform(Dir.Rotation(), Origin + Dir * 70.f);
+		if (AZSRocket* Rocket = GetWorld()->SpawnActorDeferred<AZSRocket>(AZSRocket::StaticClass(), SpawnTransform, this, this, ESpawnActorCollisionHandlingMethod::AlwaysSpawn))
+		{
+			Rocket->Launch(Dir, S.ProjectileSpeed, S.ProjectileGravity, S.BlastRadius, S.Damage, Weapon->GetDisplayName());
+			Rocket->FinishSpawning(SpawnTransform);
+		}
+		const AZSGameState* LaunchGS = GetWorld()->GetGameState<AZSGameState>();
+		LastLoudShotTime = LaunchGS ? LaunchGS->GetServerWorldTimeSeconds() : GetWorld()->GetTimeSeconds();
+		MulticastShotFX(TArray<FVector_NetQuantize>(), 0);
+		return;
 	}
 
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(ZSServerShot), false, this);
@@ -1156,6 +1232,18 @@ bool AZSCharacter::ApplyDamageFrom(float Amount, AController* InstigatorControll
 			return false;
 		}
 	}
+	if (Causer && Causer->ActorHasTag(ZS::ExplosiveTag()) && HasPerk(EZSPerk::FlakJacket))
+	{
+		Amount *= 0.5f;
+	}
+	if (const AZSPlayerState* AttackerPS = InstigatorController ? InstigatorController->GetPlayerState<AZSPlayerState>() : nullptr)
+	{
+		if (AttackerPS->HasPerk(EZSPerk::Recon) && InstigatorController != Controller)
+		{
+			const AZSGameState* GS = GetWorld()->GetGameState<AZSGameState>();
+			SpottedUntil = (GS ? GS->GetServerWorldTimeSeconds() : GetWorld()->GetTimeSeconds()) + 4.f;
+		}
+	}
 	const float Now = GetWorld()->GetTimeSeconds();
 	Health = FMath::Max(0.f, Health - Amount);
 	LastDamageTime = Now;
@@ -1243,7 +1331,7 @@ void AZSCharacter::OnRep_IsDead()
 
 // ============================================================================ loadout & visuals
 
-void AZSCharacter::EquipLoadout(const FZSLoadout& Loadout)
+void AZSCharacter::EquipLoadout(const FZSLoadout& Loadout, bool bSingleWeapon)
 {
 	if (!HasAuthority())
 	{
@@ -1257,10 +1345,18 @@ void AZSCharacter::EquipLoadout(const FZSLoadout& Loadout)
 		}
 	}
 	Weapons.Reset();
-	const FZSWeaponBuild Builds[2] = {
-		ZSWeaponDB::Sanitize(Loadout.Primary, false),
-		ZSWeaponDB::Sanitize(Loadout.Secondary, true)
-	};
+	TArray<FZSWeaponBuild> Builds;
+	if (bSingleWeapon)
+	{
+		// Gun Game: just the one gun, whichever kind it is.
+		const FZSWeaponDef* Def = ZSWeaponDB::FindWeapon(Loadout.Primary.WeaponId);
+		Builds.Add(ZSWeaponDB::Sanitize(Loadout.Primary, Def && Def->bSecondary));
+	}
+	else
+	{
+		Builds.Add(ZSWeaponDB::Sanitize(Loadout.Primary, false));
+		Builds.Add(ZSWeaponDB::Sanitize(Loadout.Secondary, true));
+	}
 	for (const FZSWeaponBuild& Build : Builds)
 	{
 		FActorSpawnParameters Params;
@@ -1277,7 +1373,8 @@ void AZSCharacter::EquipLoadout(const FZSLoadout& Loadout)
 		Weapons.Add(Weapon);
 	}
 	CurrentWeaponIndex = 0;
-	Grenades = 2;
+	bReloading = false;
+	Grenades = HasPerk(EZSPerk::Tactician) ? 3 : 2;
 	if (const AZSWeapon* Primary = GetCurrentWeapon())
 	{
 		EquipDuration = Primary->GetStats().EquipTime;

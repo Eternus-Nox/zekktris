@@ -11,6 +11,7 @@ namespace
 	constexpr uint32 MaskSniper = 1u << 4;
 	constexpr uint32 MaskShotgun = 1u << 5;
 	constexpr uint32 MaskPistol = 1u << 6;
+	constexpr uint32 MaskLauncher = 1u << 7;
 	constexpr uint32 MaskPrimary = MaskAR | MaskSMG | MaskLMG | MaskDMR | MaskSniper | MaskShotgun;
 	constexpr uint32 MaskAll = MaskPrimary | MaskPistol;
 
@@ -282,6 +283,41 @@ namespace
 		return M;
 	}
 
+	/** Shoulder-fired tube launcher. */
+	FZSWeaponModel BuildLauncherModel()
+	{
+		FZSWeaponModel M;
+		TArray<FZSPart>& Parts = M.Parts;
+		const float TubeZ = 6.f;
+		const float TubeDia = 11.f;
+		const float TubeTop = TubeZ + TubeDia * 0.5f;
+		Parts.Add(CylX(FVector(5.f, 0.f, TubeZ), 80.f, TubeDia, EZSRole::Camo));                     // tube
+		Parts.Add(CylX(FVector(44.f, 0.f, TubeZ), 4.f, TubeDia + 2.f, EZSRole::Accent));             // front ring
+		Parts.Add(CylX(FVector(-36.f, 0.f, TubeZ), 6.f, TubeDia + 3.f, EZSRole::Metal));             // rear flare
+		Parts.Add(CylX(FVector(-20.f, 0.f, TubeZ), 3.f, TubeDia + 1.f, EZSRole::Accent));            // rear band
+		Parts.Add(Box(FVector(-2.f, 0.f, -4.f), FVector(4.f, 3.4f, 10.f), EZSRole::Polymer, FRotator(-12.f, 0.f, 0.f))); // grip
+		Parts.Add(Box(FVector(14.f, 0.f, -3.f), FVector(4.f, 3.f, 8.f), EZSRole::Polymer));          // fore grip
+		Parts.Add(Box(FVector(2.f, 0.f, 0.f), FVector(7.f, 0.8f, 0.8f), EZSRole::Metal));            // trigger guard
+		Parts.Add(Box(FVector(4.f, 0.f, TubeZ - TubeDia * 0.5f - 0.6f), FVector(22.f, 4.f, 1.4f), EZSRole::Metal)); // mount
+		// Sights on top of the tube.
+		const float SightLine = TubeTop + 3.f;
+		M.IronSightZ = SightLine;
+		Parts.Add(Box(FVector(22.f, 0.f, (TubeTop + SightLine) * 0.5f), FVector(1.f, 0.6f, SightLine - TubeTop), EZSRole::Metal, FRotator::ZeroRotator, EZSPartTag::Iron));
+		Parts.Add(Box(FVector(-8.f, 0.9f, TubeTop + 1.8f), FVector(1.5f, 0.9f, 3.6f), EZSRole::Metal, FRotator::ZeroRotator, EZSPartTag::Iron));
+		Parts.Add(Box(FVector(-8.f, -0.9f, TubeTop + 1.8f), FVector(1.5f, 0.9f, 3.6f), EZSRole::Metal, FRotator::ZeroRotator, EZSPartTag::Iron));
+
+		M.Sockets[(int32)EZSSlot::Muzzle] = FVector(46.f, 0.f, TubeZ);
+		M.Sockets[(int32)EZSSlot::Barrel] = FVector(46.f, 0.f, TubeZ);
+		M.Sockets[(int32)EZSSlot::Optic] = FVector(2.f, 0.f, TubeTop);
+		M.Sockets[(int32)EZSSlot::Underbarrel] = FVector(16.f, 0.f, TubeZ - TubeDia * 0.5f);
+		M.Sockets[(int32)EZSSlot::Magazine] = FVector(-30.f, 0.f, TubeZ);
+		M.Sockets[(int32)EZSSlot::Stock] = FVector(-36.f, 0.f, TubeZ);
+		M.RightHand = FVector(-3.f, 0.f, -5.f);
+		M.LeftHand = FVector(14.f, 0.f, -6.f);
+		M.HipOffset = FVector(36.f, 15.f, -19.f);
+		return M;
+	}
+
 	// ---------------------------------------------------------------- weapons
 
 	FZSWeaponDef MakeWeapon(const TCHAR* Id, const TCHAR* Name, const TCHAR* Blurb, EZSWeaponClass Class, bool bSecondary)
@@ -400,6 +436,164 @@ namespace
 			Out.Add(W);
 		}
 
+		{ // Fast, light assault rifle
+			FZSWeaponDef W = MakeWeapon(TEXT("mako"), TEXT("Mako"), TEXT("Quick-firing, low-kick rifle. Lasers at mid range, falls off further out."), EZSWeaponClass::AssaultRifle, false);
+			FZSWeaponStats& S = W.Stats;
+			S.Damage = 25; S.MinDamage = 17; S.RangeStart = 2200; S.RangeEnd = 4500; S.RPM = 820; S.MagSize = 35; S.ReserveMags = 4;
+			S.ReloadTime = 2.f; S.AdsTime = 0.24f; S.Zoom = 1.25f; S.HipSpread = 4.2f; S.AdsSpread = 0.1f; S.RecoilV = 0.42f; S.RecoilH = 0.2f;
+			S.MoveSpeed = 0.97f; S.SprintToFire = 0.2f;
+			FModelParams P; P.RecLen = 25; P.RecH = 7.5f; P.GuardLen = 20; P.GuardH = 5.5f; P.BarrelLen = 10; P.StockStyle = 2; P.MagLen = 17; P.MagAngle = 16;
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Heavy battle rifle
+			FZSWeaponDef W = MakeWeapon(TEXT("grizzly"), TEXT("Grizzly"), TEXT("Big-calibre battle rifle. Three hits anywhere, but it bucks like a mule."), EZSWeaponClass::AssaultRifle, false);
+			FZSWeaponStats& S = W.Stats;
+			S.Damage = 40; S.MinDamage = 30; S.RangeStart = 3200; S.RangeEnd = 6500; S.RPM = 520; S.MagSize = 20; S.ReserveMags = 4;
+			S.ReloadTime = 2.5f; S.AdsTime = 0.31f; S.Zoom = 1.3f; S.HipSpread = 5.5f; S.AdsSpread = 0.1f; S.RecoilV = 0.95f; S.RecoilH = 0.3f;
+			S.MoveSpeed = 0.92f; S.SprintToFire = 0.27f; S.EquipTime = 0.55f;
+			FModelParams P; P.RecLen = 31; P.RecH = 9; P.RecW = 5; P.GuardLen = 18; P.GuardH = 7; P.BarrelLen = 18; P.BarrelDia = 2.8f; P.StockStyle = 3; P.StockLen = 24; P.MagStyle = 3; P.MagLen = 12; P.MagDepth = 8;
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Two-round burst rifle
+			FZSWeaponDef W = MakeWeapon(TEXT("paladin"), TEXT("Paladin"), TEXT("Two-round burst. Land two bursts and it is over, at almost any range."), EZSWeaponClass::AssaultRifle, false);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Burst; S.BurstCount = 2; S.BurstDelay = 0.16f;
+			S.Damage = 36; S.MinDamage = 27; S.RangeStart = 3800; S.RangeEnd = 7000; S.RPM = 1000; S.MagSize = 26; S.ReserveMags = 4;
+			S.ReloadTime = 2.2f; S.AdsTime = 0.26f; S.Zoom = 1.3f; S.HipSpread = 4.5f; S.AdsSpread = 0.07f; S.RecoilV = 0.5f; S.RecoilH = 0.12f;
+			S.MoveSpeed = 0.95f;
+			FModelParams P; P.RecLen = 27; P.RecH = 8; P.GuardLen = 21; P.GuardH = 6; P.BarrelLen = 13; P.StockStyle = 1; P.StockLen = 20; P.MagStyle = 3; P.MagLen = 15;
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Bullet hose SMG
+			FZSWeaponDef W = MakeWeapon(TEXT("wasp"), TEXT("Wasp"), TEXT("Absurd fire rate, tiny range. Win every corner, lose every hallway."), EZSWeaponClass::SMG, false);
+			FZSWeaponStats& S = W.Stats;
+			S.Damage = 19; S.MinDamage = 11; S.RangeStart = 700; S.RangeEnd = 1800; S.RPM = 1100; S.MagSize = 40; S.ReserveMags = 4;
+			S.ReloadTime = 1.9f; S.AdsTime = 0.17f; S.Zoom = 1.12f; S.HipSpread = 2.6f; S.AdsSpread = 0.25f; S.RecoilV = 0.38f; S.RecoilH = 0.42f;
+			S.MoveSpeed = 1.06f; S.SprintToFire = 0.12f; S.EquipTime = 0.33f;
+			FModelParams P; P.RecLen = 18; P.RecH = 7; P.GuardLen = 7; P.GuardH = 5; P.BarrelLen = 5; P.StockStyle = 0; P.MagStyle = 3; P.MagLen = 20; P.MagDepth = 4;
+			P.Hip = FVector(31.f, 12.f, -14.f);
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Drum SMG
+			FZSWeaponDef W = MakeWeapon(TEXT("buzzsaw"), TEXT("Buzzsaw"), TEXT("Sixty-round drum. Keep the trigger down and keep moving."), EZSWeaponClass::SMG, false);
+			FZSWeaponStats& S = W.Stats;
+			S.Damage = 23; S.MinDamage = 15; S.RangeStart = 1000; S.RangeEnd = 2600; S.RPM = 760; S.MagSize = 60; S.ReserveMags = 3;
+			S.ReloadTime = 3.f; S.AdsTime = 0.23f; S.Zoom = 1.15f; S.HipSpread = 3.4f; S.AdsSpread = 0.18f; S.RecoilV = 0.42f; S.RecoilH = 0.28f;
+			S.MoveSpeed = 1.01f; S.SprintToFire = 0.17f; S.EquipTime = 0.42f;
+			FModelParams P; P.RecLen = 22; P.RecH = 8; P.GuardLen = 12; P.GuardH = 6; P.BarrelLen = 7; P.StockStyle = 3; P.StockLen = 18; P.MagStyle = 2;
+			P.Hip = FVector(33.f, 13.f, -15.f);
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Burst SMG
+			FZSWeaponDef W = MakeWeapon(TEXT("lynx"), TEXT("Lynx"), TEXT("Three-round burst SMG. Fastest kill up close if every burst lands."), EZSWeaponClass::SMG, false);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Burst; S.BurstCount = 3; S.BurstDelay = 0.14f;
+			S.Damage = 27; S.MinDamage = 17; S.RangeStart = 1300; S.RangeEnd = 3000; S.RPM = 1150; S.MagSize = 30; S.ReserveMags = 4;
+			S.ReloadTime = 1.9f; S.AdsTime = 0.19f; S.Zoom = 1.18f; S.HipSpread = 3.f; S.AdsSpread = 0.12f; S.RecoilV = 0.4f; S.RecoilH = 0.18f;
+			S.MoveSpeed = 1.04f; S.SprintToFire = 0.14f; S.EquipTime = 0.36f;
+			FModelParams P; P.RecLen = 21; P.RecH = 8.5f; P.GuardLen = 10; P.GuardH = 6; P.BarrelLen = 6; P.StockStyle = 2; P.StockLen = 17; P.MagStyle = 3; P.MagLen = 16; P.MagDepth = 4.5f;
+			P.Hip = FVector(32.f, 12.f, -14.f);
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Heavy LMG
+			FZSWeaponDef W = MakeWeapon(TEXT("rhino"), TEXT("Rhino"), TEXT("Slow, brutal machine gun. Three hits, any range, through anything."), EZSWeaponClass::LMG, false);
+			FZSWeaponStats& S = W.Stats;
+			S.Damage = 40; S.MinDamage = 33; S.RangeStart = 3500; S.RangeEnd = 7000; S.RPM = 540; S.MagSize = 60; S.ReserveMags = 3;
+			S.ReloadTime = 5.4f; S.AdsTime = 0.46f; S.Zoom = 1.3f; S.HipSpread = 6.5f; S.AdsSpread = 0.12f; S.RecoilV = 0.7f; S.RecoilH = 0.32f;
+			S.MoveSpeed = 0.84f; S.SprintToFire = 0.38f; S.EquipTime = 0.75f;
+			FModelParams P; P.RecLen = 34; P.RecH = 11; P.RecW = 6; P.GuardLen = 18; P.GuardH = 8; P.GuardW = 6.5f; P.BarrelLen = 20; P.BarrelDia = 3.4f; P.MagStyle = 2; P.bBipod = true; P.StockStyle = 1; P.StockH = 10;
+			P.Hip = FVector(36.f, 14.f, -17.f);
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Fast LMG
+			FZSWeaponDef W = MakeWeapon(TEXT("sawtooth"), TEXT("Sawtooth"), TEXT("A hundred and twenty rounds at a frightening rate. Wrestle it and it wins fights."), EZSWeaponClass::LMG, false);
+			FZSWeaponStats& S = W.Stats;
+			S.Damage = 26; S.MinDamage = 20; S.RangeStart = 2600; S.RangeEnd = 5200; S.RPM = 860; S.MagSize = 120; S.ReserveMags = 2;
+			S.ReloadTime = 5.8f; S.AdsTime = 0.44f; S.Zoom = 1.25f; S.HipSpread = 6.f; S.AdsSpread = 0.15f; S.RecoilV = 0.55f; S.RecoilH = 0.45f;
+			S.MoveSpeed = 0.86f; S.SprintToFire = 0.36f; S.EquipTime = 0.7f;
+			FModelParams P; P.RecLen = 32; P.RecH = 10; P.RecW = 5.5f; P.GuardLen = 22; P.GuardH = 6; P.GuardW = 6; P.BarrelLen = 16; P.BarrelDia = 2.8f; P.MagStyle = 2; P.StockStyle = 2; P.StockLen = 20;
+			P.Hip = FVector(36.f, 14.f, -17.f);
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Fast marksman rifle
+			FZSWeaponDef W = MakeWeapon(TEXT("arbiter"), TEXT("Arbiter"), TEXT("Quick semi-auto marksman rifle. Three to the body, tap as fast as you dare."), EZSWeaponClass::Marksman, false);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Semi;
+			S.Damage = 42; S.MinDamage = 36; S.HeadMult = 1.6f; S.RangeStart = 4500; S.RangeEnd = 9000; S.RPM = 450; S.MagSize = 20; S.ReserveMags = 4;
+			S.ReloadTime = 2.3f; S.AdsTime = 0.28f; S.Zoom = 1.5f; S.HipSpread = 5.f; S.AdsSpread = 0.03f; S.RecoilV = 1.1f; S.RecoilH = 0.25f;
+			S.MoveSpeed = 0.94f; S.SprintToFire = 0.26f; S.SpreadPerShot = 0.5f;
+			FModelParams P; P.RecLen = 29; P.RecH = 8; P.GuardLen = 24; P.GuardH = 5.5f; P.BarrelLen = 16; P.StockStyle = 1; P.StockLen = 22; P.MagStyle = 3; P.MagLen = 12;
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Lever action
+			FZSWeaponDef W = MakeWeapon(TEXT("frontier"), TEXT("Frontier"), TEXT("Lever-action. Headshots kill in one, body shots in two."), EZSWeaponClass::Marksman, false);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Semi;
+			S.Damage = 75; S.MinDamage = 58; S.HeadMult = 1.8f; S.RangeStart = 4000; S.RangeEnd = 8000; S.RPM = 105; S.MagSize = 8; S.ReserveMags = 4;
+			S.ReloadTime = 3.f; S.AdsTime = 0.28f; S.Zoom = 1.45f; S.HipSpread = 4.5f; S.AdsSpread = 0.02f; S.RecoilV = 2.2f; S.RecoilH = 0.4f;
+			S.MoveSpeed = 0.96f; S.SprintToFire = 0.22f; S.SpreadPerShot = 1.2f;
+			FModelParams P; P.RecLen = 24; P.RecH = 7; P.GuardLen = 18; P.GuardH = 4.5f; P.BarrelLen = 24; P.BarrelDia = 2.2f; P.StockStyle = 3; P.StockLen = 24; P.MagStyle = 1; P.bBolt = true;
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Semi-auto sniper
+			FZSWeaponDef W = MakeWeapon(TEXT("vulture"), TEXT("Vulture"), TEXT("Semi-auto sniper. Two to the body, or one to the head, with fast follow-ups."), EZSWeaponClass::Sniper, false);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Semi;
+			S.Damage = 85; S.MinDamage = 70; S.HeadMult = 2.f; S.RangeStart = 6000; S.RangeEnd = 12000; S.RPM = 150; S.MagSize = 8; S.ReserveMags = 4;
+			S.ReloadTime = 3.f; S.AdsTime = 0.42f; S.Zoom = 1.4f; S.HipSpread = 8.f; S.AdsSpread = 0.f; S.RecoilV = 2.6f; S.RecoilH = 0.5f;
+			S.MoveSpeed = 0.89f; S.SprintToFire = 0.35f; S.EquipTime = 0.65f; S.SpreadPerShot = 1.6f;
+			FModelParams P; P.RecLen = 32; P.RecH = 8.5f; P.GuardLen = 24; P.GuardH = 6; P.BarrelLen = 22; P.BarrelDia = 2.6f; P.StockStyle = 1; P.StockLen = 26; P.StockH = 9; P.MagStyle = 3; P.MagLen = 10;
+			P.Hip = FVector(36.f, 14.f, -16.f);
+			W.Model = BuildModel(P);
+			W.DefaultAttachments = { FName(TEXT("scope8x")) };
+			Out.Add(W);
+		}
+		{ // Light bolt action
+			FZSWeaponDef W = MakeWeapon(TEXT("quickdraw"), TEXT("Quickdraw"), TEXT("Light bolt-action for aggressive snipers. Fast to aim, one shot above the waist."), EZSWeaponClass::Sniper, false);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Semi;
+			S.Damage = 100; S.MinDamage = 85; S.HeadMult = 1.6f; S.RangeStart = 5000; S.RangeEnd = 10000; S.RPM = 60; S.MagSize = 4; S.ReserveMags = 6;
+			S.ReloadTime = 2.6f; S.AdsTime = 0.33f; S.Zoom = 1.4f; S.HipSpread = 7.f; S.AdsSpread = 0.f; S.RecoilV = 3.f; S.RecoilH = 0.5f;
+			S.MoveSpeed = 0.93f; S.SprintToFire = 0.28f; S.EquipTime = 0.55f; S.SpreadPerShot = 2.f;
+			FModelParams P; P.RecLen = 26; P.RecH = 7; P.GuardLen = 20; P.GuardH = 5; P.BarrelLen = 20; P.BarrelDia = 2.2f; P.StockStyle = 2; P.StockLen = 22; P.MagStyle = 3; P.MagLen = 6; P.bBolt = true;
+			W.Model = BuildModel(P);
+			W.DefaultAttachments = { FName(TEXT("scope3x")) };
+			Out.Add(W);
+		}
+		{ // Auto shotgun
+			FZSWeaponDef W = MakeWeapon(TEXT("thumper"), TEXT("Thumper"), TEXT("Fully automatic shotgun with a ten-shell box. Room clearer."), EZSWeaponClass::Shotgun, false);
+			FZSWeaponStats& S = W.Stats;
+			S.Pellets = 8; S.PelletSpread = 6.f;
+			S.Damage = 14; S.MinDamage = 4; S.HeadMult = 1.2f; S.RangeStart = 400; S.RangeEnd = 1300; S.RPM = 260; S.MagSize = 10; S.ReserveMags = 3;
+			S.ReloadTime = 2.8f; S.AdsTime = 0.27f; S.Zoom = 1.1f; S.HipSpread = 2.8f; S.AdsSpread = 0.f; S.RecoilV = 1.6f; S.RecoilH = 0.6f;
+			S.MoveSpeed = 0.96f; S.SprintToFire = 0.22f; S.MaxRange = 5000.f;
+			FModelParams P; P.RecLen = 24; P.RecH = 8.5f; P.GuardLen = 12; P.GuardH = 6; P.BarrelLen = 16; P.BarrelDia = 3.2f; P.MagStyle = 3; P.MagLen = 12; P.MagDepth = 9; P.StockStyle = 1; P.StockLen = 20;
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Double barrel
+			FZSWeaponDef W = MakeWeapon(TEXT("doublecross"), TEXT("Double Cross"), TEXT("Two barrels, two chances. Both together will drop anyone in reach."), EZSWeaponClass::Shotgun, false);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Semi;
+			S.Pellets = 8; S.PelletSpread = 6.5f;
+			S.Damage = 28; S.MinDamage = 6; S.HeadMult = 1.25f; S.RangeStart = 450; S.RangeEnd = 1500; S.RPM = 400; S.MagSize = 2; S.ReserveMags = 10;
+			S.ReloadTime = 2.4f; S.AdsTime = 0.24f; S.Zoom = 1.1f; S.HipSpread = 2.6f; S.AdsSpread = 0.f; S.RecoilV = 3.f; S.RecoilH = 0.7f;
+			S.MoveSpeed = 0.98f; S.SprintToFire = 0.18f; S.MaxRange = 6000.f;
+			FModelParams P; P.RecLen = 18; P.RecH = 7; P.GuardLen = 14; P.GuardH = 4; P.BarrelLen = 26; P.BarrelDia = 3.4f; P.MagStyle = 1; P.StockStyle = 3; P.StockLen = 24;
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+
 		// Secondaries
 		{
 			FZSWeaponDef W = MakeWeapon(TEXT("viper"), TEXT("Pit Viper"), TEXT("Dependable semi-auto sidearm."), EZSWeaponClass::Pistol, true);
@@ -430,6 +624,52 @@ namespace
 			S.ReloadTime = 2.5f; S.AdsTime = 0.18f; S.Zoom = 1.2f; S.HipSpread = 3.f; S.AdsSpread = 0.05f; S.RecoilV = 2.2f; S.RecoilH = 0.5f;
 			S.MoveSpeed = 1.04f; S.SprintToFire = 0.12f; S.EquipTime = 0.35f; S.SpreadPerShot = 1.f;
 			FModelParams P; P.bPistol = true; P.bRevolver = true; P.BarrelLen = 12; P.Hip = FVector(30.f, 11.f, -13.f);
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{
+			FZSWeaponDef W = MakeWeapon(TEXT("rattler"), TEXT("Rattler"), TEXT("Three-round burst pistol. A primary in disguise up close."), EZSWeaponClass::Pistol, true);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Burst; S.BurstCount = 3; S.BurstDelay = 0.2f;
+			S.Damage = 26; S.MinDamage = 16; S.RangeStart = 1000; S.RangeEnd = 2400; S.RPM = 1000; S.MagSize = 18; S.ReserveMags = 4;
+			S.ReloadTime = 1.5f; S.AdsTime = 0.15f; S.Zoom = 1.12f; S.HipSpread = 2.8f; S.AdsSpread = 0.15f; S.RecoilV = 0.6f; S.RecoilH = 0.3f;
+			S.MoveSpeed = 1.06f; S.SprintToFire = 0.1f; S.EquipTime = 0.3f;
+			FModelParams P; P.bPistol = true; P.RecLen = 22; P.Hip = FVector(30.f, 11.f, -13.f);
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{
+			FZSWeaponDef W = MakeWeapon(TEXT("ace"), TEXT("Ace .50"), TEXT("Heavy semi-auto pistol. Seven big rounds, two to the head."), EZSWeaponClass::Pistol, true);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Semi;
+			S.Damage = 50; S.MinDamage = 34; S.HeadMult = 1.5f; S.RangeStart = 1600; S.RangeEnd = 3200; S.RPM = 240; S.MagSize = 7; S.ReserveMags = 5;
+			S.ReloadTime = 1.8f; S.AdsTime = 0.18f; S.Zoom = 1.18f; S.HipSpread = 3.f; S.AdsSpread = 0.06f; S.RecoilV = 1.7f; S.RecoilH = 0.45f;
+			S.MoveSpeed = 1.04f; S.SprintToFire = 0.12f; S.EquipTime = 0.34f; S.SpreadPerShot = 0.9f;
+			FModelParams P; P.bPistol = true; P.RecLen = 26; P.Hip = FVector(30.f, 11.f, -13.f);
+			W.Model = BuildModel(P);
+			Out.Add(W);
+		}
+		{ // Rocket launcher
+			FZSWeaponDef W = MakeWeapon(TEXT("sledge"), TEXT("Sledge RPG"), TEXT("Straight-flying rocket. A direct hit kills, the blast does the rest. Mind your own feet."), EZSWeaponClass::Launcher, true);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Semi;
+			S.bProjectile = true; S.ProjectileSpeed = 4200.f; S.ProjectileGravity = 0.f; S.BlastRadius = 480.f;
+			S.Damage = 170; S.MinDamage = 170; S.RangeStart = 20000; S.RangeEnd = 20000; S.RPM = 40; S.MagSize = 1; S.ReserveMags = 2;
+			S.ReloadTime = 3.f; S.AdsTime = 0.45f; S.Zoom = 1.2f; S.HipSpread = 3.f; S.AdsSpread = 0.f; S.RecoilV = 3.f; S.RecoilH = 0.5f;
+			S.MoveSpeed = 0.9f; S.SprintToFire = 0.4f; S.EquipTime = 0.8f;
+			W.Model = BuildLauncherModel();
+			Out.Add(W);
+		}
+		{ // Grenade launcher
+			FZSWeaponDef W = MakeWeapon(TEXT("popper"), TEXT("Popper GL"), TEXT("Lobs explosive rounds in an arc. Great for flushing campers out of windows."), EZSWeaponClass::Launcher, true);
+			FZSWeaponStats& S = W.Stats;
+			S.FireMode = EZSFireMode::Semi;
+			S.bProjectile = true; S.ProjectileSpeed = 2600.f; S.ProjectileGravity = 0.8f; S.BlastRadius = 380.f;
+			S.Damage = 130; S.MinDamage = 130; S.RangeStart = 20000; S.RangeEnd = 20000; S.RPM = 70; S.MagSize = 1; S.ReserveMags = 4;
+			S.ReloadTime = 1.8f; S.AdsTime = 0.3f; S.Zoom = 1.15f; S.HipSpread = 2.f; S.AdsSpread = 0.f; S.RecoilV = 2.f; S.RecoilH = 0.4f;
+			S.MoveSpeed = 0.95f; S.SprintToFire = 0.25f; S.EquipTime = 0.55f;
+			FModelParams P; P.RecLen = 18; P.RecH = 8; P.GuardLen = 12; P.GuardH = 5; P.BarrelLen = 10; P.BarrelDia = 5.5f; P.MagStyle = 1; P.StockStyle = 2; P.StockLen = 18;
+			P.Hip = FVector(33.f, 13.f, -15.f);
 			W.Model = BuildModel(P);
 			Out.Add(W);
 		}
@@ -512,7 +752,7 @@ namespace
 
 		// Optic ------------------------------------------------------------
 		{
-			FZSAttachmentDef A = MakeAttachment(TEXT("reddot"), TEXT("Pip Reflex"), EZSSlot::Optic, MaskAll & ~MaskSniper);
+			FZSAttachmentDef A = MakeAttachment(TEXT("reddot"), TEXT("Pip Reflex"), EZSSlot::Optic, (MaskAll & ~MaskSniper) | MaskLauncher);
 			A.SightZ = 3.2f; A.Zoom = 1.3f; A.EyeRelief = 22.f;
 			A.Parts.Add(Box(FVector(0.f, 0.f, 0.6f), FVector(5.f, 3.f, 1.2f), EZSRole::Metal));
 			A.Parts.Add(Box(FVector(1.2f, 1.7f, 3.f), FVector(1.2f, 0.5f, 4.2f), EZSRole::Polymer));
@@ -875,6 +1115,36 @@ namespace ZSWeaponDB
 		return L;
 	}
 
+	const TArray<FName>& GunGameLadder()
+	{
+		static const TArray<FName> Ladder = {
+			TEXT("mako"), TEXT("vx7"), TEXT("grizzly"), TEXT("trident"), TEXT("wasp"), TEXT("hornet"),
+			TEXT("lynx"), TEXT("buzzsaw"), TEXT("sawtooth"), TEXT("thumper"), TEXT("doublecross"), TEXT("arbiter"),
+			TEXT("frontier"), TEXT("vulture"), TEXT("popper"), TEXT("sledge"), TEXT("ace"), TEXT("thunderclap") };
+		return Ladder;
+	}
+
+	FZSWeaponBuild GunGameBuild(int32 Level)
+	{
+		const TArray<FName>& Ladder = GunGameLadder();
+		const FName Id = Ladder[FMath::Clamp(Level, 0, Ladder.Num() - 1)];
+		FZSWeaponBuild Build;
+		Build.WeaponId = Id;
+		Build.Attachments.SetNum(ZS_NUM_SLOTS);
+		Build.Camo = static_cast<uint8>(Level % Camos().Num());
+		if (const FZSWeaponDef* Def = FindWeapon(Id))
+		{
+			for (const FName& AttachmentId : Def->DefaultAttachments)
+			{
+				if (const FZSAttachmentDef* A = FindAttachment(AttachmentId))
+				{
+					Build.SetAttachment(A->Slot, A->Id);
+				}
+			}
+		}
+		return Build;
+	}
+
 	FZSLoadout RandomLoadout(FRandomStream& Rng)
 	{
 		FZSLoadout L;
@@ -909,6 +1179,10 @@ namespace ZSWeaponDB
 			}
 			(bSecondary ? L.Secondary : L.Primary) = Sanitize(Build, bSecondary);
 		}
+		for (int32 Tier = 0; Tier < ZS_NUM_PERK_TIERS; ++Tier)
+		{
+			L.SetPerkChoice(Tier, static_cast<uint8>(Rng.RandRange(0, ZS_PERKS_PER_TIER - 1)));
+		}
 		return L;
 	}
 
@@ -923,6 +1197,7 @@ namespace ZSWeaponDB
 		case EZSWeaponClass::Sniper:       return TEXT("Sniper Rifle");
 		case EZSWeaponClass::Shotgun:      return TEXT("Shotgun");
 		case EZSWeaponClass::Pistol:       return TEXT("Handgun");
+		case EZSWeaponClass::Launcher:     return TEXT("Launcher");
 		}
 		return FString();
 	}

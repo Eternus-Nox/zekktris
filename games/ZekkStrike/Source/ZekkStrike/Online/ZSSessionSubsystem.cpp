@@ -7,16 +7,22 @@
 #include "Kismet/GameplayStatics.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
+#include "TimerManager.h"
 
 namespace
 {
 	const FName KeyMode(TEXT("ZSMODE"));
 	const FName KeyVersion(TEXT("ZSVER"));
 	const FName KeySize(TEXT("ZSSIZE"));
+	const FName KeyMigrate(TEXT("ZSMIGRATE"));
 }
 
 void UZSSessionSubsystem::Deinitialize()
 {
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		GI->GetTimerManager().ClearTimer(MigrationTimer);
+	}
 	ClearDelegates();
 	Super::Deinitialize();
 }
@@ -57,6 +63,10 @@ void UZSSessionSubsystem::Fail(const FString& Reason)
 	ClearDelegates();
 	State = EState::Failed;
 	Status = Reason;
+	if (bMigrating)
+	{
+		EndMigration();
+	}
 }
 
 // --------------------------------------------------------------------------------- quickplay
@@ -183,6 +193,14 @@ void UZSSessionSubsystem::OnJoinComplete(FName SessionName, EOnJoinSessionComple
 	FString Address;
 	if (Result != EOnJoinSessionCompleteResult::Success || !Sessions->GetResolvedConnectString(SessionName, Address))
 	{
+		if (bMigrating)
+		{
+			UE_LOG(LogZekk, Warning, TEXT("Host migration: join failed (%d), retrying"), static_cast<int32>(Result));
+			Sessions->DestroySession(NAME_GameSession);
+			State = EState::Searching;
+			RetryMigrationSoon();
+			return;
+		}
 		// Lobby filled up or vanished: host instead.
 		UE_LOG(LogZekk, Warning, TEXT("Online: join failed (%d), hosting instead"), static_cast<int32>(Result));
 		Sessions->DestroySession(NAME_GameSession);
@@ -191,6 +209,11 @@ void UZSSessionSubsystem::OnJoinComplete(FName SessionName, EOnJoinSessionComple
 	}
 	State = EState::InSession;
 	Status = TEXT("Connecting to host");
+	if (bMigrating)
+	{
+		UE_LOG(LogZekk, Log, TEXT("Host migration: rejoining the match at %s"), *Address);
+		EndMigration();
+	}
 	if (APlayerController* PC = GetGameInstance()->GetFirstLocalPlayerController())
 	{
 		PC->ClientTravel(Address, TRAVEL_Absolute);
@@ -218,7 +241,7 @@ void UZSSessionSubsystem::HostSession(const FZSMatchSettings& Settings)
 	}
 
 	State = EState::Creating;
-	Status = TEXT("No close lobby found - hosting a new one");
+	Status = bMigrating ? TEXT("Host migration: you are the new host") : TEXT("No close lobby found - hosting a new one");
 
 	FOnlineSessionSettings SessionSettings;
 	SessionSettings.bIsLANMatch = IsLan();
@@ -234,6 +257,10 @@ void UZSSessionSubsystem::HostSession(const FZSMatchSettings& Settings)
 	SessionSettings.Set(KeyVersion, SessionVersion, EOnlineDataAdvertisementType::ViaOnlineServiceAndPing);
 	SessionSettings.Set(KeySize, static_cast<int32>(Settings.MapSize), EOnlineDataAdvertisementType::ViaOnlineServiceAndPing);
 	SessionSettings.Set(SETTING_MAPNAME, FString(TEXT("Generated")), EOnlineDataAdvertisementType::ViaOnlineServiceAndPing);
+	if (bMigrating)
+	{
+		SessionSettings.Set(KeyMigrate, MigrationSnap.MigrationId, EOnlineDataAdvertisementType::ViaOnlineServiceAndPing);
+	}
 
 	CreateHandle = Sessions->AddOnCreateSessionCompleteDelegate_Handle(FOnCreateSessionCompleteDelegate::CreateUObject(this, &UZSSessionSubsystem::OnCreateComplete));
 	if (!Sessions->CreateSession(0, NAME_GameSession, SessionSettings))
@@ -266,7 +293,15 @@ void UZSSessionSubsystem::OnCreateComplete(FName SessionName, bool bWasSuccessfu
 	State = EState::InSession;
 	Status = TEXT("Hosting");
 	const int32 Seed = Pending.Seed != 0 ? Pending.Seed : FMath::RandRange(1, 999999);
-	UGameplayStatics::OpenLevel(GetGameInstance(), FName(UZSGameInstance::MatchMap), true, UZSGameInstance::BuildMatchOptions(Pending, Seed) + TEXT("?listen"));
+	FString Options = UZSGameInstance::BuildMatchOptions(Pending, Seed) + TEXT("?listen");
+	if (bMigrating)
+	{
+		// The game mode reads the snapshot from the game instance and carries the match on.
+		UE_LOG(LogZekk, Log, TEXT("Host migration: hosting match %s"), *MigrationSnap.MigrationId);
+		Options += TEXT("?migrate=1");
+		EndMigration();
+	}
+	UGameplayStatics::OpenLevel(GetGameInstance(), FName(UZSGameInstance::MatchMap), true, Options);
 }
 
 void UZSSessionSubsystem::OnDestroyComplete(FName SessionName, bool bWasSuccessful)
@@ -285,6 +320,10 @@ void UZSSessionSubsystem::OnDestroyComplete(FName SessionName, bool bWasSuccessf
 		bHostAfterDestroy = false;
 		HostSession(Pending);
 	}
+	else if (bMigrating)
+	{
+		MigrationStep();
+	}
 	else
 	{
 		StartSearch();
@@ -295,6 +334,10 @@ void UZSSessionSubsystem::OnDestroyComplete(FName SessionName, bool bWasSuccessf
 
 void UZSSessionSubsystem::CancelSearch()
 {
+	if (bMigrating)
+	{
+		EndMigration();
+	}
 	IOnlineSessionPtr Sessions = GetSessions();
 	if (State == EState::Searching && Sessions.IsValid())
 	{
@@ -318,6 +361,162 @@ void UZSSessionSubsystem::LeaveSession()
 	if (Sessions.IsValid() && Sessions->GetNamedSession(NAME_GameSession))
 	{
 		Sessions->DestroySession(NAME_GameSession);
+	}
+}
+
+// --------------------------------------------------------------------------------- host migration
+
+void UZSSessionSubsystem::BeginMigration(const FZSMigrationSnapshot& Snapshot)
+{
+	if (!GetSessions().IsValid())
+	{
+		Fail(TEXT("Host migration failed: online services unavailable"));
+		return;
+	}
+	ClearDelegates();
+	bMigrating = true;
+	MigrationSnap = Snapshot;
+	Pending = Snapshot.Settings;
+	Pending.Seed = Snapshot.Seed;
+	Pending.bOnline = true;
+	MigrationStart = FPlatformTime::Seconds();
+
+	// Everyone agrees on the order because it came from the old host. #0 hosts at once;
+	// the rest look for #0 and only step up if it never appears.
+	const int32 Index = Snapshot.GetSuccessorIndex();
+	MigrationHostAt = MigrationStart + (Index == 0 ? 0.0 : MigrationFirstWait + MigrationStepWait * Index);
+	UE_LOG(LogZekk, Log, TEXT("Host migration: we are successor #%d of %d"), Index, Snapshot.Successors.Num());
+
+	IOnlineSessionPtr Sessions = GetSessions();
+	if (Sessions->GetNamedSession(NAME_GameSession))
+	{
+		// Still registered in the old host's session: leave it first.
+		State = EState::Destroying;
+		Status = TEXT("Host migration: leaving the old lobby");
+		DestroyHandle = Sessions->AddOnDestroySessionCompleteDelegate_Handle(FOnDestroySessionCompleteDelegate::CreateUObject(this, &UZSSessionSubsystem::OnDestroyComplete));
+		if (Sessions->DestroySession(NAME_GameSession))
+		{
+			return;
+		}
+		// Already on its way out (or refused): carry on without waiting for it.
+		Sessions->ClearOnDestroySessionCompleteDelegate_Handle(DestroyHandle);
+	}
+	MigrationStep();
+}
+
+void UZSSessionSubsystem::MigrationStep()
+{
+	if (!bMigrating)
+	{
+		return;
+	}
+	const double Now = FPlatformTime::Seconds();
+	if (Now - MigrationStart > MigrationGiveUp)
+	{
+		Fail(TEXT("Host migration failed - nobody could take over"));
+		return;
+	}
+	if (Now >= MigrationHostAt)
+	{
+		HostSession(Pending);
+		return;
+	}
+	StartMigrationSearch();
+}
+
+void UZSSessionSubsystem::StartMigrationSearch()
+{
+	IOnlineSessionPtr Sessions = GetSessions();
+	if (!Sessions.IsValid())
+	{
+		Fail(TEXT("Host migration failed: online services unavailable"));
+		return;
+	}
+	State = EState::Searching;
+	const int32 Index = MigrationSnap.GetSuccessorIndex();
+	const int32 Wait = FMath::Max(0, FMath::CeilToInt(MigrationHostAt - FPlatformTime::Seconds()));
+	Status = FString::Printf(TEXT("Host migration: finding the new host (you take over in %ds if nobody does)"), Wait);
+	if (Index >= MigrationSnap.Successors.Num())
+	{
+		Status = TEXT("Host migration: finding the new host");
+	}
+
+	Search = MakeShared<FOnlineSessionSearch>();
+	Search->MaxSearchResults = 100;
+	Search->bIsLanQuery = IsLan();
+#if defined(SEARCH_LOBBIES)
+	Search->QuerySettings.Set(SEARCH_LOBBIES, true, EOnlineComparisonOp::Equals);
+#elif defined(SEARCH_PRESENCE)
+	Search->QuerySettings.Set(SEARCH_PRESENCE, true, EOnlineComparisonOp::Equals);
+#endif
+	Search->QuerySettings.Set(KeyMigrate, MigrationSnap.MigrationId, EOnlineComparisonOp::Equals);
+
+	FindHandle = Sessions->AddOnFindSessionsCompleteDelegate_Handle(FOnFindSessionsCompleteDelegate::CreateUObject(this, &UZSSessionSubsystem::OnMigrationFindComplete));
+	if (!Sessions->FindSessions(0, Search.ToSharedRef()))
+	{
+		Sessions->ClearOnFindSessionsCompleteDelegate_Handle(FindHandle);
+		RetryMigrationSoon();
+	}
+}
+
+void UZSSessionSubsystem::OnMigrationFindComplete(bool bWasSuccessful)
+{
+	IOnlineSessionPtr Sessions = GetSessions();
+	if (Sessions.IsValid())
+	{
+		Sessions->ClearOnFindSessionsCompleteDelegate_Handle(FindHandle);
+	}
+	if (!bMigrating || State != EState::Searching || !Sessions.IsValid())
+	{
+		return;
+	}
+	const FOnlineSessionSearchResult* Found = nullptr;
+	if (bWasSuccessful && Search.IsValid())
+	{
+		for (const FOnlineSessionSearchResult& Result : Search->SearchResults)
+		{
+			FString Id;
+			Result.Session.SessionSettings.Get(KeyMigrate, Id);
+			if (Id == MigrationSnap.MigrationId && Result.Session.NumOpenPublicConnections > 0)
+			{
+				Found = &Result;
+				break;
+			}
+		}
+	}
+	if (!Found)
+	{
+		RetryMigrationSoon();
+		return;
+	}
+	State = EState::Joining;
+	Status = FString::Printf(TEXT("Host migration: rejoining on %s's PC"), *Found->Session.OwningUserName);
+	JoinHandle = Sessions->AddOnJoinSessionCompleteDelegate_Handle(FOnJoinSessionCompleteDelegate::CreateUObject(this, &UZSSessionSubsystem::OnJoinComplete));
+	if (!Sessions->JoinSession(0, NAME_GameSession, *Found))
+	{
+		Sessions->ClearOnJoinSessionCompleteDelegate_Handle(JoinHandle);
+		RetryMigrationSoon();
+	}
+}
+
+void UZSSessionSubsystem::RetryMigrationSoon()
+{
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		GI->GetTimerManager().SetTimer(MigrationTimer, FTimerDelegate::CreateUObject(this, &UZSSessionSubsystem::MigrationStep), 1.5f, false);
+	}
+}
+
+void UZSSessionSubsystem::EndMigration()
+{
+	bMigrating = false;
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		GI->GetTimerManager().ClearTimer(MigrationTimer);
+	}
+	if (UZSGameInstance* ZGI = Cast<UZSGameInstance>(GetGameInstance()))
+	{
+		ZGI->bMigrationPending = false;
 	}
 }
 

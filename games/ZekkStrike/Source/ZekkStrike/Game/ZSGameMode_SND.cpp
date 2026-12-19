@@ -39,8 +39,30 @@ void AZSGameMode_SND::SetupObjectives()
 void AZSGameMode_SND::HandleMatchHasStarted()
 {
 	Super::HandleMatchHasStarted();
-	// Next tick, so the bots added in StartPlay are part of round one.
-	GetWorldTimerManager().SetTimerForNextTick(this, &AZSGameMode_SND::StartRound);
+	// Next tick, so the bots added in StartPlay are part of round one. A migrated match
+	// starts its round once everyone has reconnected (OnMigrationResumed).
+	if (!IsWaitingForMigration())
+	{
+		GetWorldTimerManager().SetTimerForNextTick(this, &AZSGameMode_SND::StartRound);
+	}
+}
+
+void AZSGameMode_SND::RestoreModeState(const FZSMigrationSnapshot& Snapshot)
+{
+	AZSGameState* GS = GetZSGameState();
+	if (!GS)
+	{
+		return;
+	}
+	// The round that was interrupted is played again; a finished round stays finished.
+	GS->AttackingTeam = FMath::Clamp(Snapshot.AttackingTeam, 0, 1);
+	GS->Round = Snapshot.bRoundOver ? Snapshot.Round : FMath::Max(0, Snapshot.Round - 1);
+	bSidesSwapped = GS->AttackingTeam != 0;
+}
+
+void AZSGameMode_SND::OnMigrationResumed()
+{
+	StartRound();
 }
 
 void AZSGameMode_SND::PostLogin(APlayerController* NewPlayer)
@@ -87,8 +109,9 @@ void AZSGameMode_SND::StartRound()
 		return;
 	}
 	const int32 Played = GS->GetTeamScore(0) + GS->GetTeamScore(1);
-	if (GS->Round > 0 && Played == SwapAfterRound)
+	if (!bSidesSwapped && Played >= SwapAfterRound)
 	{
+		bSidesSwapped = true;
 		GS->AttackingTeam = 1 - GS->AttackingTeam;
 		Announce(EZSAnnounce::SidesSwitched, ZS_NO_TEAM, TEXT("Halftime - switching sides"));
 	}

@@ -71,6 +71,12 @@ struct FZSWeaponStats
 	float SprintToFire = 0.2f;
 	float EquipTime = 0.45f;
 
+	// Launchers: fire an explosive round instead of a hitscan bullet
+	bool bProjectile = false;
+	float ProjectileSpeed = 4500.f;
+	float ProjectileGravity = 0.f;
+	float BlastRadius = 450.f;
+
 	// Derived from the build
 	bool bSuppressed = false;
 	bool bScope = false;
@@ -169,6 +175,10 @@ namespace ZSWeaponDB
 	FZSDisplayStats DisplayStats(const FZSWeaponStats& Stats);
 
 	FZSLoadout DefaultLoadout(int32 Index);
+
+	/** Gun Game: the weapons in order, and the build handed out for a level. */
+	const TArray<FName>& GunGameLadder();
+	FZSWeaponBuild GunGameBuild(int32 Level);
 	FZSLoadout RandomLoadout(FRandomStream& Rng);
 
 	FString ClassName(EZSWeaponClass Class);

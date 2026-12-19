@@ -3,6 +3,8 @@
 #include "Online/ZSSessionSubsystem.h"
 #include "Kismet/GameplayStatics.h"
 #include "Engine/Engine.h"
+#include "Engine/World.h"
+#include "ZekkStrike.h"
 
 void UZSGameInstance::Init()
 {
@@ -17,9 +19,21 @@ void UZSGameInstance::Init()
 
 void UZSGameInstance::HandleNetworkFailure(UWorld* World, UNetDriver* NetDriver, ENetworkFailure::Type FailureType, const FString& ErrorString)
 {
-	// Listen-server games end when the host leaves (Unreal has no built-in host migration);
-	// the engine drops us back to the default map, which is the menu.
-	PendingMenuMessage = FailureType == ENetworkFailure::ConnectionLost || FailureType == ENetworkFailure::ConnectionTimeout
+	const bool bWasClient = World && World->GetNetMode() == NM_Client;
+	const bool bLostHost = FailureType == ENetworkFailure::ConnectionLost || FailureType == ENetworkFailure::ConnectionTimeout
+		|| FailureType == ENetworkFailure::FailureReceived;
+	if (bWasClient && bLostHost && !bMigrationPending)
+	{
+		// The engine is already sending us back to the default map (the menu); the menu
+		// then runs the migration.
+		BeginHostMigration(TEXT("Lost connection to the host"), false);
+		return;
+	}
+	if (bMigrationPending)
+	{
+		return;
+	}
+	PendingMenuMessage = bLostHost
 		? TEXT("Lost connection to the host")
 		: FString::Printf(TEXT("Network error: %s"), *ErrorString);
 	if (UZSSessionSubsystem* Sessions = GetSubsystem<UZSSessionSubsystem>())
@@ -28,8 +42,35 @@ void UZSGameInstance::HandleNetworkFailure(UWorld* World, UNetDriver* NetDriver,
 	}
 }
 
+void UZSGameInstance::BeginHostMigration(const FString& Reason, bool bTravel)
+{
+	const bool bFresh = Migration.bValid && FPlatformTime::Seconds() - Migration.CaptureTime < MigrationSnapshotMaxAge;
+	if (bFresh)
+	{
+		UE_LOG(LogZekk, Log, TEXT("Host migration: %s (match %s, successor #%d)"), *Reason, *Migration.MigrationId, Migration.GetSuccessorIndex());
+		bMigrationPending = true;
+		PendingMenuMessage = Reason + TEXT(" - migrating host");
+	}
+	else
+	{
+		PendingMenuMessage = Reason;
+	}
+	if (UZSSessionSubsystem* Sessions = GetSubsystem<UZSSessionSubsystem>())
+	{
+		Sessions->LeaveSession();
+	}
+	if (bTravel)
+	{
+		UGameplayStatics::OpenLevel(this, FName(MatchMap), true, TEXT("game=menu"));
+	}
+}
+
 void UZSGameInstance::HandleTravelFailure(UWorld* World, ETravelFailure::Type FailureType, const FString& ErrorString)
 {
+	if (bMigrationPending)
+	{
+		return; // the migration retries on its own
+	}
 	PendingMenuMessage = FString::Printf(TEXT("Could not join: %s"), *ErrorString);
 	if (UZSSessionSubsystem* Sessions = GetSubsystem<UZSSessionSubsystem>())
 	{
@@ -111,6 +152,8 @@ void UZSGameInstance::StartOnlineMatch()
 
 void UZSGameInstance::ReturnToMenu()
 {
+	bMigrationPending = false;
+	Migration.bValid = false;
 	if (UZSSessionSubsystem* Sessions = GetSubsystem<UZSSessionSubsystem>())
 	{
 		Sessions->LeaveSession();

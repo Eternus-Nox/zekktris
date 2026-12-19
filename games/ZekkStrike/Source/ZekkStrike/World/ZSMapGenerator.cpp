@@ -218,7 +218,7 @@ void AZSMapGenerator::Plan()
 	Pois.Reset();
 	Roads.Reset();
 
-	const bool bBases = Params.Mode == EZSMode::TDM || Params.Mode == EZSMode::CTF || Params.Mode == EZSMode::SND;
+	const bool bBases = Params.Mode == EZSMode::TDM || Params.Mode == EZSMode::KillConfirmed || Params.Mode == EZSMode::CTF || Params.Mode == EZSMode::SND;
 	if (bBases)
 	{
 		const float D = HalfExtent * 0.72f;

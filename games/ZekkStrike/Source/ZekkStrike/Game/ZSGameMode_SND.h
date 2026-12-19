@@ -42,6 +42,8 @@ protected:
 	virtual int32 GetSpawnEnd(AController* Controller) const override;
 	virtual bool ScoresTeamKills() const override { return false; }
 	virtual void OnTimeUp() override {}
+	virtual void RestoreModeState(const FZSMigrationSnapshot& Snapshot) override;
+	virtual void OnMigrationResumed() override;
 
 	void StartRound();
 	void EndRound(int32 WinningTeam, const FString& Reason);
@@ -61,4 +63,5 @@ protected:
 	float InteractStart = 0.f;
 	TWeakObjectPtr<AController> Planter;
 	int32 BotTargetSite = 0;
+	bool bSidesSwapped = false;
 };

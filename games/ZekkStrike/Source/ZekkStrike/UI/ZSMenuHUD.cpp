@@ -182,6 +182,13 @@ void AZSMenuHUD::DrawSearching(float X, float Y)
 	const float Now = GetWorld()->GetTimeSeconds();
 	const int32 Dots = static_cast<int32>(Now * 2.f) % 4;
 	Text((Sessions ? Sessions->GetStatusText() : FString(TEXT("Searching"))) + FString::ChrN(Dots, TEXT('.')), X, Y, White, 1.f);
+	if (Sessions && Sessions->IsMigrating())
+	{
+		Text(TEXT("HOST MIGRATION"), X, Y - 44.f * S, FLinearColor(1.f, 0.75f, 0.2f), 0.9f);
+		Text(TEXT("The host left. The player with the best connection takes over hosting"), X, Y + 50.f * S, Dim, 0.7f);
+		Text(TEXT("on their PC - same map, scores and clock. Everyone else rejoins them."), X, Y + 76.f * S, Dim, 0.7f);
+		return;
+	}
 	Text(TEXT("Lobbies are ranked by ping: you join the host with the best connection,"), X, Y + 50.f * S, Dim, 0.7f);
 	Text(TEXT("or become the host yourself if nobody close is playing."), X, Y + 76.f * S, Dim, 0.7f);
 }

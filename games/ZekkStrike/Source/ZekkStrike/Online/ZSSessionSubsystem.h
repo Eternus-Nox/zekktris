@@ -2,8 +2,10 @@
 
 #include "CoreMinimal.h"
 #include "Subsystems/GameInstanceSubsystem.h"
+#include "Engine/EngineTypes.h"
 #include "Interfaces/OnlineSessionInterface.h"
 #include "Core/ZSTypes.h"
+#include "Online/ZSMigration.h"
 #include "ZSSessionSubsystem.generated.h"
 
 class FOnlineSessionSearch;
@@ -16,6 +18,12 @@ class FOnlineSessionSearch;
  * with the best connection. If no lobby is close enough (or none exists), this player
  * becomes the host and others will find them. Net effect: players always end up on the
  * host with the lowest ping available.
+ *
+ * Host migration: when the host leaves mid-match, the match moves to another player's PC.
+ * The host keeps a ranked successor list (best connection first) replicated to everyone;
+ * successor #0 re-hosts the same map, mode, scores and clock straight away, everyone else
+ * looks for the session tagged with the match's migration id and rejoins it. If #0 never
+ * shows up, #1 takes over after a short wait, and so on.
  *
  * Works with OnlineSubsystemNull (LAN) out of the box and with Steam once enabled.
  */
@@ -32,6 +40,10 @@ public:
 	void CancelSearch();
 	void LeaveSession();
 
+	/** Move the match in the snapshot to its next host: become it, or find and join it. */
+	void BeginMigration(const FZSMigrationSnapshot& Snapshot);
+	bool IsMigrating() const { return bMigrating; }
+
 	bool IsBusy() const;
 	bool HasFailed() const { return State == EState::Failed; }
 	FString GetStatusText() const { return Status; }
@@ -46,6 +58,11 @@ public:
 	/** Lobbies slower than this are skipped in favour of hosting our own. */
 	static constexpr int32 MaxJoinPingMs = 150;
 	static constexpr int32 SessionVersion = 1;
+
+	/** Successor #N waits this long (plus N times the step) before hosting itself. */
+	static constexpr double MigrationFirstWait = 5.0;
+	static constexpr double MigrationStepWait = 7.0;
+	static constexpr double MigrationGiveUp = 75.0;
 
 private:
 	enum class EState : uint8
@@ -70,11 +87,23 @@ private:
 	void OnJoinComplete(FName SessionName, EOnJoinSessionCompleteResult::Type Result);
 	void OnCreateComplete(FName SessionName, bool bWasSuccessful);
 
+	void MigrationStep();
+	void StartMigrationSearch();
+	void OnMigrationFindComplete(bool bWasSuccessful);
+	void RetryMigrationSoon();
+	void EndMigration();
+
 	EState State = EState::Idle;
 	FString Status;
 	FZSMatchSettings Pending;
 	bool bHostAfterDestroy = false;
 	TSharedPtr<FOnlineSessionSearch> Search;
+
+	bool bMigrating = false;
+	FZSMigrationSnapshot MigrationSnap;
+	double MigrationStart = 0.0;
+	double MigrationHostAt = 0.0;
+	FTimerHandle MigrationTimer;
 
 	FDelegateHandle DestroyHandle;
 	FDelegateHandle FindHandle;

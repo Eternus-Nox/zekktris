@@ -74,6 +74,19 @@ void AZSMenuPlayerController::BeginPlay()
 			ShowToast(GI->PendingMenuMessage);
 			GI->PendingMenuMessage.Reset();
 		}
+		// The host of our match went away: carry the match on with someone else hosting.
+		if (GI->bMigrationPending)
+		{
+			if (UZSSessionSubsystem* Sessions = GI->GetSubsystem<UZSSessionSubsystem>())
+			{
+				GoTo(EZSMenuScreen::Searching);
+				Sessions->BeginMigration(GI->Migration);
+			}
+			else
+			{
+				GI->bMigrationPending = false;
+			}
+		}
 	}
 }
 
@@ -313,6 +326,11 @@ TArray<FZSMenuRow> AZSMenuPlayerController::BuildRows() const
 		Action(TEXT("GUNSMITH: PRIMARY"), FString::Printf(TEXT("%d / %d attachments"), L.Primary.NumAttachments(), ZS_MAX_ATTACHMENTS));
 		Value(TEXT("Secondary"), Sd ? *Sd->Name : TEXT("?"), Sd ? Sd->Blurb : FString());
 		Action(TEXT("GUNSMITH: SECONDARY"), FString::Printf(TEXT("%d / %d attachments"), L.Secondary.NumAttachments(), ZS_MAX_ATTACHMENTS));
+		for (int32 Tier = 0; Tier < ZS_NUM_PERK_TIERS; ++Tier)
+		{
+			const EZSPerk Perk = ZS::PerkAt(Tier, L.GetPerkChoice(Tier));
+			Value(FString::Printf(TEXT("Perk %d"), Tier + 1), ZS::PerkName(Perk), ZS::PerkBlurb(Perk));
+		}
 		Action(EditClass == GI->SelectedClass ? TEXT("ACTIVE CLASS") : TEXT("EQUIP THIS CLASS"));
 		Action(TEXT("BACK"));
 		break;
@@ -481,6 +499,11 @@ void AZSMenuPlayerController::Adjust(int32 Delta)
 				Build = ZSWeaponDB::Sanitize(NewBuild, bSecondary);
 			}
 		}
+		else if (Cursor >= 5 && Cursor < 5 + ZS_NUM_PERK_TIERS)
+		{
+			const int32 Tier = Cursor - 5;
+			L.SetPerkChoice(Tier, static_cast<uint8>(Wrap(L.GetPerkChoice(Tier) + Delta, ZS_PERKS_PER_TIER)));
+		}
 		RefreshPreview();
 		break;
 	}
@@ -640,12 +663,12 @@ void AZSMenuPlayerController::OnConfirm()
 		{
 		case 2: bEditSecondary = false; GoTo(EZSMenuScreen::Gunsmith); break;
 		case 4: bEditSecondary = true; GoTo(EZSMenuScreen::Gunsmith); break;
-		case 5:
+		case 5 + ZS_NUM_PERK_TIERS:
 			GI->SelectedClass = EditClass;
 			GI->Save();
 			ShowToast(TEXT("Class equipped"));
 			break;
-		case 6: GI->Save(); GoTo(EZSMenuScreen::Classes, EditClass); break;
+		case 6 + ZS_NUM_PERK_TIERS: GI->Save(); GoTo(EZSMenuScreen::Classes, EditClass); break;
 		default: Adjust(1); break;
 		}
 		break;
