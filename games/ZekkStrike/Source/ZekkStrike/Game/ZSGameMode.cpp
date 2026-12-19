@@ -100,6 +100,8 @@ void AZSGameMode::ApplyConfigToGameState()
 		{
 			GS->bHostMigrating = true;
 			GS->MigrationExpected = PendingHumans.Num();
+			GS->bPartyStart = Restore.bPartyLaunch;
+			GS->bPrivateMatch = Restore.bPrivate;
 		}
 	}
 }
@@ -156,6 +158,12 @@ void AZSGameMode::RestoreFromMigration()
 	AZSGameState* GS = GetZSGameState();
 	if (!GS)
 	{
+		return;
+	}
+	if (Restore.bPartyLaunch)
+	{
+		// A fresh match: nothing to restore but the party's teams (applied as they join).
+		MigrationDeadline = GetWorld()->GetTimeSeconds() + PartyWaitTime;
 		return;
 	}
 	if (Restore.TeamScores.Num() == GS->TeamScores.Num())
@@ -230,7 +238,7 @@ void AZSGameMode::TickMigration()
 	PendingBots.Empty();
 	bRestoring = false;
 	BalanceBots();
-	Announce(EZSAnnounce::Message, ZS_NO_TEAM, TEXT("Host migration complete - match resumed"));
+	Announce(EZSAnnounce::Message, ZS_NO_TEAM, GS->bPartyStart ? TEXT("Party ready - good luck!") : TEXT("Host migration complete - match resumed"));
 	OnMigrationResumed();
 }
 
@@ -361,6 +369,34 @@ int32 AZSGameMode::PickTeamForHuman(APlayerController* Joining) const
 			++Humans[Team];
 		}
 	}
+	// Came with a party: join our friends if there is room on their team.
+	const AZSPlayerState* JoiningPS = Joining ? Joining->GetPlayerState<AZSPlayerState>() : nullptr;
+	if (JoiningPS && !JoiningPS->PartyId.IsEmpty())
+	{
+		TArray<int32> Mates;
+		Mates.Init(0, NumTeams);
+		for (AController* C : GetAllControllers())
+		{
+			const AZSPlayerState* Other = C && C != Joining ? C->GetPlayerState<AZSPlayerState>() : nullptr;
+			if (Other && Other->PartyId == JoiningPS->PartyId && Mates.IsValidIndex(Other->Team))
+			{
+				++Mates[Other->Team];
+			}
+		}
+		const int32 Capacity = TeamSize > 0 ? TeamSize : FMath::Max(1, LobbySize / NumTeams);
+		int32 PartyTeam = INDEX_NONE;
+		for (int32 Team = 0; Team < NumTeams; ++Team)
+		{
+			if (Mates[Team] > 0 && Humans[Team] < Capacity && (PartyTeam == INDEX_NONE || Mates[Team] > Mates[PartyTeam]))
+			{
+				PartyTeam = Team;
+			}
+		}
+		if (PartyTeam != INDEX_NONE)
+		{
+			return PartyTeam;
+		}
+	}
 	// Duos: pair a lone human with the next human who joins.
 	if (TeamSize == 2)
 	{
@@ -383,6 +419,16 @@ int32 AZSGameMode::PickTeamForHuman(APlayerController* Joining) const
 		}
 	}
 	return Best;
+}
+
+FString AZSGameMode::InitNewPlayer(APlayerController* NewPlayerController, const FUniqueNetIdRepl& UniqueId, const FString& Options, const FString& Portal)
+{
+	const FString Error = Super::InitNewPlayer(NewPlayerController, UniqueId, Options, Portal);
+	if (AZSPlayerState* PS = NewPlayerController ? NewPlayerController->GetPlayerState<AZSPlayerState>() : nullptr)
+	{
+		PS->PartyId = UGameplayStatics::ParseOption(Options, TEXT("party")).Left(16);
+	}
+	return Error;
 }
 
 void AZSGameMode::PostLogin(APlayerController* NewPlayer)

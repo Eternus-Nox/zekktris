@@ -33,6 +33,8 @@ void AZSGameState::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLife
 	DOREPLIFETIME(AZSGameState, MigrationExpected);
 	DOREPLIFETIME(AZSGameState, MigrationArrived);
 	DOREPLIFETIME(AZSGameState, MigrationResumeTime);
+	DOREPLIFETIME(AZSGameState, bPartyStart);
+	DOREPLIFETIME(AZSGameState, bPrivateMatch);
 }
 
 void AZSGameState::BeginPlay()
@@ -68,6 +70,8 @@ void AZSGameState::CaptureMigrationSnapshot()
 	Snap.Seed = Map->GetParams().Seed;
 	Snap.TimeRemaining = TimeRemaining;
 	Snap.TeamScores = TeamScores;
+	Snap.bPartyLaunch = false;
+	Snap.bPrivate = bPrivateMatch;
 	Snap.Round = Round;
 	Snap.AttackingTeam = AttackingTeam;
 	Snap.bRoundOver = RoundPhase == EZSRoundPhase::RoundOver;

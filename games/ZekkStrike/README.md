@@ -182,14 +182,61 @@ others connect to them. Hosting is decided by connection quality:
    players will find you.
 
 So players always land on the best-connected host available
-(`Source/ZekkStrike/Online/ZSSessionSubsystem.cpp`). For a party that is already
-together, `UZSSessionSubsystem::ElectHost` picks the member with the lowest worst-case
-ping to everyone else. That is the hook for a party/lobby system later.
+(`Source/ZekkStrike/Online/ZSSessionSubsystem.cpp`). Parties use the same rule with
+measured pings between every member (see **Parties** below).
 
 - **LAN** works out of the box (OnlineSubsystemNull). Start Quickplay on two PCs on the same network.
 - **Internet**: enable the `OnlineSubsystemSteam` plugin in `ZekkStrike.uproject` and uncomment the
   Steam block at the bottom of `Config/DefaultEngine.ini`. App ID 480 is Valve's test app.
   Steam must be running.
+
+### Parties
+Main menu > **PARTY**. Squad up before a match, then everyone plays on the same team:
+
+- **CREATE PARTY** opens a small party lobby on your PC. You are the leader. The party
+  gets a 5-letter code, e.g. `K7QXM`.
+- Friends pick **PARTY** and join you from the list. That's LAN parties with
+  OnlineSubsystemNull, or Steam lobbies once Steam is on. On Steam, **INVITE FRIENDS**
+  opens the overlay, and accepting an invite joins the party from anywhere, even mid-match.
+  Up to 8 members.
+- The leader picks mode, map size, player count, bot skill and **Private / Public**.
+  - **Private**: just the party plus bots, hidden from quickplay.
+  - **Public**: quickplay players can join and take the bots' places.
+- Members can edit their classes in the lobby and **READY UP**. The leader presses
+  **START MATCH**.
+
+**Who hosts: the best connection to the whole party.** When the leader presses start:
+
+1. Every member pings every other member. It's a small UDP echo on ports **7787-7796**
+   (`Online/ZSPingProbe.cpp`). The leader already knows its own ping to each member.
+2. That builds a full ping matrix. `UZSSessionSubsystem::RankHosts` orders the members by
+   the lowest worst-case ping to everyone else, using the average as a tie-break.
+3. A member nobody could reach is never picked. They probably can't accept game
+   connections either, because of a strict NAT or no port forward. If no member-to-member
+   pings get through, the leader hosts: everyone is already connected to them.
+4. Everyone leaves the lobby. The elected host opens the match and the rest of the party
+   joins them. This uses the host-migration machinery, so if the first choice fails to
+   come up, the next-best member hosts instead.
+5. Teams are decided up front. The whole party goes on one side if it fits, otherwise it
+   is split evenly. Duos are paired. Play starts once the whole party has loaded in, with
+   a **WAITING FOR YOUR PARTY** banner (up to 40 s).
+
+When joining someone else's match, the party is passed along (`?party=<code>`) and the host
+puts you on your friends' team when there's room. That also holds after each map rotation.
+After the match, the leader's lobby re-opens with the same code and members rejoin it
+automatically. **REJOIN PARTY** is there if the leader wasn't back yet.
+
+Limits:
+- Public party matches are hosted by the party. Parties don't merge into other people's
+  lobbies yet; solo quickplay players join them instead.
+- Internet pings between members need UDP 7787 reachable, the same as hosting needs 7777.
+  On Steam networking the addresses aren't IPs, so the probe can't run and the leader hosts.
+- If the leader leaves, the party lobby closes.
+
+The code is in `Online/ZSParty.cpp` (the lobby game mode and the election),
+`Online/ZSPingProbe.cpp`, `UZSSessionSubsystem::CreateParty / FindParties / JoinParty`,
+and the Party screens in `Player/ZSMenuPlayerController.cpp`.
+
 ### Host migration
 The match runs on the host's PC. If the host leaves, the match **moves to another player's
 PC** and carries on, like Call of Duty:
@@ -228,7 +275,7 @@ The code is in `UZSSessionSubsystem::BeginMigration` and `AZSGameMode::RestoreFr
 | `World/` | Map generator, low-poly mesh builder, CTF flags, S&D bomb and sites, Kill Confirmed dog tags |
 | `AI/` | Bot controller |
 | `UI/` | In-game HUD and menu HUD (Canvas based, so no widget assets) |
-| `Online/` | Session matchmaking (best-ping host selection) and host migration |
+| `Online/` | Session matchmaking (best-ping host selection), host migration, parties (lobby, ping probes, host election) |
 | `FX/` | Tracers, impacts, explosions and synthesised audio |
 
 ### Using Lyra / Project Titan assets later

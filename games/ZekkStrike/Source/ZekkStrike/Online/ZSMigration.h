@@ -95,6 +95,17 @@ struct FZSMigrationSnapshot
 	UPROPERTY()
 	TArray<FZSMigrationPlayer> Players;
 
+	/**
+	 * Not a migration but a party starting a fresh match: same machinery (elected host
+	 * goes first, the rest find it by id), but nothing to restore except the teams.
+	 */
+	UPROPERTY()
+	bool bPartyLaunch = false;
+
+	/** Private match: hidden from quickplay, only the party plays (plus bots). */
+	UPROPERTY()
+	bool bPrivate = false;
+
 	/** FPlatformTime::Seconds() when captured; stale snapshots are not used. */
 	double CaptureTime = 0.0;
 

@@ -1,6 +1,7 @@
 #include "Core/ZSGameInstance.h"
 #include "Weapons/ZSWeaponData.h"
 #include "Online/ZSSessionSubsystem.h"
+#include "Online/ZSParty.h"
 #include "Kismet/GameplayStatics.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -22,6 +23,19 @@ void UZSGameInstance::HandleNetworkFailure(UWorld* World, UNetDriver* NetDriver,
 	const bool bWasClient = World && World->GetNetMode() == NM_Client;
 	const bool bLostHost = FailureType == ENetworkFailure::ConnectionLost || FailureType == ENetworkFailure::ConnectionTimeout
 		|| FailureType == ENetworkFailure::FailureReceived;
+	if (bWasClient && bLostHost && !bMigrationPending && World->GetGameState<AZSPartyState>())
+	{
+		// The party leader closed the lobby (or lost connection): the party is over.
+		PendingMenuMessage = TEXT("The party was closed by its leader");
+		PartyCode.Reset();
+		bPartyLeader = false;
+		bReformParty = false;
+		if (UZSSessionSubsystem* Sessions = GetSubsystem<UZSSessionSubsystem>())
+		{
+			Sessions->LeaveSession();
+		}
+		return;
+	}
 	if (bWasClient && bLostHost && !bMigrationPending)
 	{
 		// The engine is already sending us back to the default map (the menu); the menu
@@ -148,6 +162,43 @@ void UZSGameInstance::StartOnlineMatch()
 	{
 		Sessions->QuickPlay(Match);
 	}
+}
+
+void UZSGameInstance::CreateParty()
+{
+	Save();
+	// Re-forming after a match keeps the same code, so members can find us again.
+	const FString Code = bPartyLeader ? PartyCode : FString();
+	bPartyLeader = true;
+	if (UZSSessionSubsystem* Sessions = GetSubsystem<UZSSessionSubsystem>())
+	{
+		Sessions->CreateParty(Code);
+	}
+}
+
+void UZSGameInstance::LeaveParty()
+{
+	Save();
+	PartyCode.Reset();
+	bPartyLeader = false;
+	bReformParty = false;
+	ReturnToMenu();
+}
+
+void UZSGameInstance::LaunchFromParty(const FZSMigrationSnapshot& Snapshot)
+{
+	Save();
+	Migration = Snapshot;
+	Migration.CaptureTime = FPlatformTime::Seconds();
+	bMigrationPending = true;
+	bReformParty = true;
+	PendingMenuMessage = TEXT("Starting your party's match");
+	if (UZSSessionSubsystem* Sessions = GetSubsystem<UZSSessionSubsystem>())
+	{
+		Sessions->LeaveSession();
+	}
+	// The menu picks up bMigrationPending and hosts / finds the match.
+	UGameplayStatics::OpenLevel(this, FName(MatchMap), true, TEXT("game=menu"));
 }
 
 void UZSGameInstance::ReturnToMenu()

@@ -20,6 +20,7 @@ private:
 	void Rect(float X, float Y, float W, float H, const FLinearColor& Color);
 	void DrawStats(float X, float Y, float W);
 	void DrawSearching(float X, float Y);
+	void DrawParty(float X, float Y);
 
 	float UIScale = 1.f;
 };

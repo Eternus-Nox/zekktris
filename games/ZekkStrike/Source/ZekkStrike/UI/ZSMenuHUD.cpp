@@ -2,6 +2,7 @@
 #include "Player/ZSMenuPlayerController.h"
 #include "Core/ZSGameInstance.h"
 #include "Online/ZSSessionSubsystem.h"
+#include "Online/ZSParty.h"
 #include "Weapons/ZSWeaponData.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
@@ -108,6 +109,19 @@ void AZSMenuHUD::DrawHUD()
 	{
 		DrawSearching(X, Y + 80.f * S);
 	}
+	if (PC->Screen == EZSMenuScreen::Party)
+	{
+		DrawParty(PanelW + 60.f * S, 110.f * S);
+	}
+	if (PC->Screen == EZSMenuScreen::PartyBrowse)
+	{
+		const UZSSessionSubsystem* Sessions = GetGameInstance() ? GetGameInstance()->GetSubsystem<UZSSessionSubsystem>() : nullptr;
+		if (Sessions && !Sessions->GetStatusText().IsEmpty())
+		{
+			const int32 Dots = Sessions->IsBusy() ? static_cast<int32>(Now * 2.f) % 4 : 0;
+			Text(Sessions->GetStatusText() + FString::ChrN(Dots, TEXT('.')), X, Y + 70.f * S, Dim, 0.8f);
+		}
+	}
 	if (PC->Screen == EZSMenuScreen::Main)
 	{
 		const UZSGameInstance* GI = GetGameInstance<UZSGameInstance>();
@@ -182,6 +196,13 @@ void AZSMenuHUD::DrawSearching(float X, float Y)
 	const float Now = GetWorld()->GetTimeSeconds();
 	const int32 Dots = static_cast<int32>(Now * 2.f) % 4;
 	Text((Sessions ? Sessions->GetStatusText() : FString(TEXT("Searching"))) + FString::ChrN(Dots, TEXT('.')), X, Y, White, 1.f);
+	if (Sessions && Sessions->IsPartyLaunch())
+	{
+		Text(TEXT("PARTY MATCH"), X, Y - 44.f * S, FLinearColor(1.f, 0.75f, 0.2f), 0.9f);
+		Text(TEXT("The party member with the best connection to everyone hosts;"), X, Y + 50.f * S, Dim, 0.7f);
+		Text(TEXT("the rest of the party joins them on the same team."), X, Y + 76.f * S, Dim, 0.7f);
+		return;
+	}
 	if (Sessions && Sessions->IsMigrating())
 	{
 		Text(TEXT("HOST MIGRATION"), X, Y - 44.f * S, FLinearColor(1.f, 0.75f, 0.2f), 0.9f);
@@ -189,6 +210,79 @@ void AZSMenuHUD::DrawSearching(float X, float Y)
 		Text(TEXT("on their PC - same map, scores and clock. Everyone else rejoins them."), X, Y + 76.f * S, Dim, 0.7f);
 		return;
 	}
+	if (Sessions && Sessions->IsPartyTask())
+	{
+		Text(TEXT("Party lobbies are hosted on the party leader's PC."), X, Y + 50.f * S, Dim, 0.7f);
+		return;
+	}
 	Text(TEXT("Lobbies are ranked by ping: you join the host with the best connection,"), X, Y + 50.f * S, Dim, 0.7f);
 	Text(TEXT("or become the host yourself if nobody close is playing."), X, Y + 76.f * S, Dim, 0.7f);
+}
+
+void AZSMenuHUD::DrawParty(float X, float Y)
+{
+	const AZSMenuPlayerController* PC = Cast<AZSMenuPlayerController>(GetOwningPlayerController());
+	const AZSPartyState* GS = PC ? PC->GetPartyState() : nullptr;
+	if (!GS)
+	{
+		return;
+	}
+	const float S = UIScale;
+	const float W = 620.f * S;
+	const TArray<AZSPartyPlayerState*> Members = GS->GetMembers();
+	const float H = (250.f + 46.f * AZSPartyGameMode::MaxPartySize) * S;
+	Rect(X - 24.f * S, Y - 20.f * S, W, H, FLinearColor(0.02f, 0.04f, 0.12f, 0.6f));
+
+	Text(FString::Printf(TEXT("PARTY CODE  %s"), *GS->PartyCode), X, Y, Accent, 1.2f);
+	Text(FString::Printf(TEXT("%d / %d"), Members.Num(), AZSPartyGameMode::MaxPartySize), X + W - 150.f * S, Y + 6.f * S, Dim, 0.9f);
+	Y += 56.f * S;
+
+	// What the leader picked (members cannot change it).
+	const FZSMatchSettings& M = GS->Settings;
+	Text(FString::Printf(TEXT("%s  -  %s map  -  %d players  -  %s bots"), *ZS::ModeName(M.Mode), *ZS::MapSizeName(M.MapSize),
+		FMath::Max(M.LobbySize, Members.Num()), *ZS::DifficultyName(M.BotDifficulty)), X, Y, White, 0.8f);
+	Y += 32.f * S;
+	Text(GS->bPrivateMatch ? TEXT("Private match: your party + bots") : TEXT("Public match: open slots go to quickplay players"), X, Y, Dim, 0.7f);
+	Y += 50.f * S;
+
+	for (const AZSPartyPlayerState* Member : Members)
+	{
+		const bool bMe = Member == PC->GetPartyMember();
+		Rect(X - 8.f * S, Y - 4.f * S, W - 32.f * S, 40.f * S, bMe ? FLinearColor(1.f, 0.7f, 0.1f, 0.18f) : FLinearColor(1.f, 1.f, 1.f, 0.05f));
+		Text(Member->GetPlayerName(), X, Y, White, 0.9f);
+		FString Tag;
+		FLinearColor TagColor = Good;
+		if (Member->bLeader)
+		{
+			Tag = TEXT("LEADER");
+			TagColor = Accent;
+		}
+		else if (Member->bReady)
+		{
+			Tag = TEXT("READY");
+		}
+		else
+		{
+			Tag = TEXT("NOT READY");
+			TagColor = Bad;
+		}
+		Text(Tag, X + 300.f * S, Y + 2.f * S, TagColor, 0.75f);
+		const FString Ping = Member->bLeader ? TEXT("lobby host") : FString::Printf(TEXT("%d ms"), FMath::RoundToInt(Member->GetPingInMilliseconds()));
+		Text(Ping, X + 450.f * S, Y + 2.f * S, Dim, 0.75f);
+		Y += 46.f * S;
+	}
+	for (int32 Empty = Members.Num(); Empty < AZSPartyGameMode::MaxPartySize; ++Empty)
+	{
+		Text(TEXT("- open -"), X, Y, FLinearColor(1.f, 1.f, 1.f, 0.25f), 0.8f);
+		Y += 46.f * S;
+	}
+
+	Y += 10.f * S;
+	if (!GS->StatusText.IsEmpty())
+	{
+		const float Now = GetWorld()->GetTimeSeconds();
+		const int32 Dots = GS->Phase != EZSPartyPhase::Lobby ? static_cast<int32>(Now * 2.f) % 4 : 0;
+		Text(GS->StatusText + FString::ChrN(Dots, TEXT('.')), X, Y, GS->Phase == EZSPartyPhase::Lobby ? Dim : Accent, 0.8f);
+	}
+	Text(TEXT("The match is hosted by whoever has the best connection to the whole party."), X, Y + 36.f * S, Dim, 0.65f);
 }

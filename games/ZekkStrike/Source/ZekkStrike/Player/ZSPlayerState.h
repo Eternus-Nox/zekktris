@@ -57,6 +57,9 @@ public:
 	UPROPERTY(Replicated)
 	int32 GunLevel = 0;
 
+	/** Server only: the party this player came with ("" = solo), from the ?party= login option. */
+	FString PartyId;
+
 	bool HasPerk(EZSPerk Perk) const { return ZS::MaskHasPerk(PerkMask, Perk); }
 
 	int32 GetScoreInt() const { return FMath::RoundToInt(GetScore()); }

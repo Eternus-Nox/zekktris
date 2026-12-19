@@ -85,6 +85,22 @@ public:
 	/** A snapshot is usable for this long after the last refresh. */
 	static constexpr double MigrationSnapshotMaxAge = 20.0;
 
+	// ---- Party ------------------------------------------------------------------------
+	/** The party we belong to ("" = none). Kept through matches so the party re-forms after. */
+	FString PartyCode;
+	bool bPartyLeader = false;
+	/** Leader's choice: private party match, or public with strangers filling the gaps. */
+	bool bPartyPrivate = true;
+	/** Back in the menu after a party match: re-open (leader) or rejoin (member) the lobby. */
+	bool bReformParty = false;
+
+	/** Open a party lobby on this PC with us as leader. */
+	void CreateParty();
+	/** Leave (or, as leader, close) the party and go back to the solo menu. */
+	void LeaveParty();
+	/** The party lobby picked a host: leave the lobby and start/join the match through the migration path. */
+	void LaunchFromParty(const FZSMigrationSnapshot& Snapshot);
+
 private:
 	void HandleNetworkFailure(UWorld* World, UNetDriver* NetDriver, ENetworkFailure::Type FailureType, const FString& ErrorString);
 	void HandleTravelFailure(UWorld* World, ETravelFailure::Type FailureType, const FString& ErrorString);

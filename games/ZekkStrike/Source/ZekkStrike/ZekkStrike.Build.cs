@@ -20,7 +20,10 @@ public class ZekkStrike : ModuleRules
 			"NetCore",
 			"ProceduralMeshComponent",
 			"OnlineSubsystem",
-			"OnlineSubsystemUtils"
+			"OnlineSubsystemUtils",
+			// UDP ping probes between party members (Online/ZSPingProbe)
+			"Sockets",
+			"Networking"
 		});
 	}
 }

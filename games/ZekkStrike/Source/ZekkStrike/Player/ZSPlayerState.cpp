@@ -24,6 +24,7 @@ void AZSPlayerState::CopyProperties(APlayerState* PlayerState)
 	if (AZSPlayerState* Other = Cast<AZSPlayerState>(PlayerState))
 	{
 		Other->Team = Team;
+		Other->PartyId = PartyId;
 	}
 }
 

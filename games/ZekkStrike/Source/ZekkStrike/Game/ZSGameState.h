@@ -98,6 +98,14 @@ public:
 	UPROPERTY(Replicated)
 	float MigrationResumeTime = 0.f;
 
+	/** The pause at the start is a party gathering on its elected host, not a migration. */
+	UPROPERTY(Replicated)
+	bool bPartyStart = false;
+
+	/** A private party match: carried over if the host migrates, hidden from quickplay. */
+	UPROPERTY(Replicated)
+	bool bPrivateMatch = false;
+
 	/** The host is quitting on purpose: start migrating right away instead of timing out. */
 	UFUNCTION(NetMulticast, Reliable)
 	void MulticastHostLeaving();

@@ -42,6 +42,7 @@ public:
 	virtual void InitGameState() override;
 	virtual void StartPlay() override;
 	virtual void PostLogin(APlayerController* NewPlayer) override;
+	virtual FString InitNewPlayer(APlayerController* NewPlayerController, const FUniqueNetIdRepl& UniqueId, const FString& Options, const FString& Portal = TEXT("")) override;
 	virtual void Logout(AController* Exiting) override;
 	virtual void Tick(float DeltaSeconds) override;
 	virtual bool ReadyToStartMatch_Implementation() override { return true; }
@@ -83,6 +84,8 @@ public:
 	bool IsWaitingForMigration() const;
 	/** Longest pause for players to reconnect to a migrated host. */
 	static constexpr float MigrationWaitTime = 20.f;
+	/** A party starting a match waits longer: everyone is loading a fresh map. */
+	static constexpr float PartyWaitTime = 40.f;
 	static constexpr float MigrationCountdown = 3.f;
 
 protected:

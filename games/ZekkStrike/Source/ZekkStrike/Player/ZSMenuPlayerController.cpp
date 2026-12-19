@@ -3,6 +3,8 @@
 #include "Core/ZSGameInstance.h"
 #include "Game/ZSMenuGameMode.h"
 #include "Online/ZSSessionSubsystem.h"
+#include "Online/ZSParty.h"
+#include "Online/ZSPingProbe.h"
 #include "Weapons/ZSWeaponData.h"
 #include "FX/ZSAudio.h"
 #include "EnhancedInputComponent.h"
@@ -87,7 +89,228 @@ void AZSMenuPlayerController::BeginPlay()
 				GI->bMigrationPending = false;
 			}
 		}
+		// Back from a party match: re-open the lobby (leader) or find it again (member).
+		else if (GI->bReformParty && !GI->PartyCode.IsEmpty() && GetNetMode() == NM_Standalone)
+		{
+			if (UZSSessionSubsystem* Sessions = GI->GetSubsystem<UZSSessionSubsystem>())
+			{
+				if (GI->bPartyLeader)
+				{
+					ShowSearching(EZSMenuScreen::Main, 1);
+					GI->CreateParty();
+				}
+				else
+				{
+					ShowSearching(EZSMenuScreen::PartyBrowse, 0);
+					Sessions->JoinPartyByCode(GI->PartyCode);
+				}
+			}
+		}
 	}
+}
+
+void AZSMenuPlayerController::ShowSearching(EZSMenuScreen BackTo, int32 BackCursor)
+{
+	SearchBackScreen = BackTo;
+	SearchBackCursor = BackCursor;
+	GoTo(EZSMenuScreen::Searching);
+}
+
+// ------------------------------------------------------------------------------- party
+
+AZSPartyState* AZSMenuPlayerController::GetPartyState() const
+{
+	return GetWorld() ? GetWorld()->GetGameState<AZSPartyState>() : nullptr;
+}
+
+AZSPartyPlayerState* AZSMenuPlayerController::GetPartyMember() const
+{
+	return GetPlayerState<AZSPartyPlayerState>();
+}
+
+bool AZSMenuPlayerController::IsPartyLeader() const
+{
+	const AZSPartyPlayerState* Me = GetPartyMember();
+	return Me && Me->bLeader;
+}
+
+void AZSMenuPlayerController::PushPartySettings()
+{
+	if (const UZSGameInstance* GI = GetGI())
+	{
+		ServerPartySettings(GI->Match, GI->bPartyPrivate);
+	}
+}
+
+void AZSMenuPlayerController::TickParty()
+{
+	UZSGameInstance* GI = GetGI();
+	AZSPartyState* GS = GetPartyState();
+	if (!GI || !GS)
+	{
+		if (Screen == EZSMenuScreen::Party)
+		{
+			GoTo(EZSMenuScreen::Main);
+		}
+		return;
+	}
+	if (!GS->PartyCode.IsEmpty())
+	{
+		GI->PartyCode = GS->PartyCode;
+	}
+	if (Screen == EZSMenuScreen::Main || Screen == EZSMenuScreen::Play || Screen == EZSMenuScreen::PartyBrowse || Screen == EZSMenuScreen::Searching)
+	{
+		GoTo(EZSMenuScreen::Party);
+	}
+	AZSPartyPlayerState* Me = GetPartyMember();
+	if (!Me)
+	{
+		return;
+	}
+	if (!Me->bLeader)
+	{
+		GI->bPartyLeader = false;
+	}
+	UZSPingProbe* Probe = GI->GetSubsystem<UZSPingProbe>();
+	if (!bPartyHelloSent)
+	{
+		bPartyHelloSent = true;
+		const int32 ProbePort = Probe ? Probe->Start() : 0;
+		ServerPartyHello(GI->User.PlayerName, ProbePort);
+	}
+
+	// The leader pressed start: measure our ping to everyone who can be probed.
+	if (GS->Phase == EZSPartyPhase::Probing && GS->ProbeRound != LastProbeRound)
+	{
+		LastProbeRound = GS->ProbeRound;
+		ProbeKeys.Reset();
+		ProbeAddresses.Reset();
+		for (const AZSPartyPlayerState* Member : GS->GetMembers())
+		{
+			if (Member != Me && !Member->bLeader && !Member->ProbeAddress.IsEmpty())
+			{
+				ProbeKeys.Add(Member->MemberKey);
+				ProbeAddresses.Add(Member->ProbeAddress);
+			}
+		}
+		if (Probe)
+		{
+			Probe->ProbeTargets(ProbeAddresses);
+		}
+		ProbeReportAt = FPlatformTime::Seconds() + UZSPingProbe::ProbesPerTarget * UZSPingProbe::ProbeInterval + 0.8;
+	}
+	if (ProbeReportAt > 0.0 && FPlatformTime::Seconds() >= ProbeReportAt)
+	{
+		ProbeReportAt = 0.0;
+		TArray<float> Ms;
+		for (const FString& Address : ProbeAddresses)
+		{
+			Ms.Add(Probe ? Probe->GetResult(Address) : -1.f);
+		}
+		ServerPartyPings(LastProbeRound, ProbeKeys, Ms);
+	}
+}
+
+void AZSMenuPlayerController::ServerPartyHello_Implementation(const FString& Name, int32 ProbePort)
+{
+	if (AZSPartyGameMode* GM = GetWorld()->GetAuthGameMode<AZSPartyGameMode>())
+	{
+		GM->MemberHello(this, Name, ProbePort);
+	}
+}
+
+void AZSMenuPlayerController::ServerPartyReady_Implementation(bool bReady)
+{
+	if (AZSPartyGameMode* GM = GetWorld()->GetAuthGameMode<AZSPartyGameMode>())
+	{
+		GM->SetReady(this, bReady);
+	}
+}
+
+void AZSMenuPlayerController::ServerPartySettings_Implementation(const FZSMatchSettings& Settings, bool bPrivate)
+{
+	if (AZSPartyGameMode* GM = GetWorld()->GetAuthGameMode<AZSPartyGameMode>())
+	{
+		GM->SetSettings(this, Settings, bPrivate);
+	}
+}
+
+void AZSMenuPlayerController::ServerPartyStart_Implementation()
+{
+	if (AZSPartyGameMode* GM = GetWorld()->GetAuthGameMode<AZSPartyGameMode>())
+	{
+		GM->RequestStart(this);
+	}
+}
+
+void AZSMenuPlayerController::ServerPartyPings_Implementation(int32 Round, const TArray<FString>& Keys, const TArray<float>& Ms)
+{
+	if (AZSPartyGameMode* GM = GetWorld()->GetAuthGameMode<AZSPartyGameMode>())
+	{
+		GM->ReportPings(this, Round, Keys, Ms);
+	}
+}
+
+void AZSMenuPlayerController::ClientPartyLaunch_Implementation(const FZSMigrationSnapshot& Snapshot)
+{
+	UZSGameInstance* GI = GetGI();
+	if (!GI)
+	{
+		return;
+	}
+	if (const AZSPartyState* GS = GetPartyState())
+	{
+		GI->PartyCode = GS->PartyCode;
+	}
+	GI->bPartyLeader = false;
+	GI->LaunchFromParty(Snapshot);
+}
+
+void AZSMenuPlayerController::ConfirmPartyBrowse()
+{
+	UZSGameInstance* GI = GetGI();
+	UZSSessionSubsystem* Sessions = GI ? GI->GetSubsystem<UZSSessionSubsystem>() : nullptr;
+	if (!Sessions)
+	{
+		return;
+	}
+	const bool bRejoin = !GI->PartyCode.IsEmpty() && !GI->bPartyLeader;
+	const TArray<FZSPartyListing> Listings = Sessions->GetPartyListings();
+	int32 Row = Cursor;
+	if (Row-- == 0)
+	{
+		ShowSearching(EZSMenuScreen::PartyBrowse, 0);
+		GI->CreateParty();
+		return;
+	}
+	if (bRejoin && Row-- == 0)
+	{
+		ShowSearching(EZSMenuScreen::PartyBrowse, 1);
+		Sessions->JoinPartyByCode(GI->PartyCode);
+		return;
+	}
+	if (Row-- == 0)
+	{
+		if (!Sessions->IsBusy())
+		{
+			Sessions->FindParties();
+		}
+		return;
+	}
+	if (Listings.IsValidIndex(Row))
+	{
+		if (Sessions->IsBusy())
+		{
+			ShowToast(TEXT("Still searching..."));
+			return;
+		}
+		GI->PartyCode = Listings[Row].Code;
+		GI->bPartyLeader = false;
+		ShowSearching(EZSMenuScreen::PartyBrowse, Cursor);
+		Sessions->JoinParty(Listings[Row]);
+		return;
+	}
+	GoTo(EZSMenuScreen::Main, 1);
 }
 
 void AZSMenuPlayerController::SetupInputComponent()
@@ -113,13 +336,20 @@ void AZSMenuPlayerController::SetupInputComponent()
 void AZSMenuPlayerController::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (!IsLocalController())
+	{
+		return;
+	}
+	TickParty();
+	const int32 RowCount = BuildRows().Num();
+	Cursor = FMath::Clamp(Cursor, 0, FMath::Max(0, RowCount - 1));
 	if (Screen == EZSMenuScreen::Searching)
 	{
 		const UZSSessionSubsystem* Sessions = GetGameInstance() ? GetGameInstance()->GetSubsystem<UZSSessionSubsystem>() : nullptr;
 		if (Sessions && !Sessions->IsBusy() && Sessions->HasFailed())
 		{
 			ShowToast(Sessions->GetStatusText());
-			GoTo(EZSMenuScreen::Play, 6);
+			GoTo(SearchBackScreen, SearchBackCursor);
 		}
 	}
 }
@@ -217,6 +447,12 @@ FString AZSMenuPlayerController::GetTitle() const
 	}
 	case EZSMenuScreen::Gunsmith: return TEXT("GUNSMITH");
 	case EZSMenuScreen::Settings: return TEXT("SETTINGS");
+	case EZSMenuScreen::Party:
+	{
+		const AZSPartyState* GS = GetPartyState();
+		return GS ? FString::Printf(TEXT("PARTY  %s"), *GS->PartyCode) : TEXT("PARTY");
+	}
+	case EZSMenuScreen::PartyBrowse: return TEXT("PARTY");
 	}
 	return FString();
 }
@@ -231,6 +467,8 @@ FString AZSMenuPlayerController::GetFooter() const
 		return TEXT("[W/S] select   [A/D] change   [R] new random seed   [Enter] confirm   [Esc] back");
 	case EZSMenuScreen::Settings:
 		return TEXT("[W/S] select   [A/D] change   [R] random name   [Esc] save & back");
+	case EZSMenuScreen::Party:
+		return IsPartyLeader() ? TEXT("[W/S] select   [A/D] change   [Enter] confirm") : TEXT("[W/S] select   [Enter] confirm");
 	default:
 		return TEXT("[W/S] select   [Enter] confirm   [Esc] back");
 	}
@@ -276,6 +514,8 @@ TArray<FZSMenuRow> AZSMenuPlayerController::BuildRows() const
 	{
 	case EZSMenuScreen::Main:
 		Action(TEXT("PLAY"), TEXT("Jump into a match on a freshly generated map."));
+		Action(TEXT("PARTY"), GI->PartyCode.IsEmpty() ? TEXT("Squad up with friends: play on the same team, best connection hosts.")
+			: FString::Printf(TEXT("Your party: %s"), *GI->PartyCode));
 		Action(TEXT("CREATE A CLASS"), TEXT("Build your loadouts and customise every gun in the Gunsmith."));
 		Action(TEXT("SETTINGS"), TEXT("Sensitivity, field of view, name and volume."));
 		Action(TEXT("QUIT"));
@@ -297,6 +537,64 @@ TArray<FZSMenuRow> AZSMenuPlayerController::BuildRows() const
 	case EZSMenuScreen::Searching:
 		Action(TEXT("CANCEL"));
 		break;
+	case EZSMenuScreen::PartyBrowse:
+	{
+		const UZSSessionSubsystem* Sessions = GI->GetSubsystem<UZSSessionSubsystem>();
+		Action(TEXT("CREATE PARTY"), TEXT("Open a party lobby on your PC. Friends join you, you pick the mode."));
+		if (!GI->PartyCode.IsEmpty() && !GI->bPartyLeader)
+		{
+			Action(FString::Printf(TEXT("REJOIN PARTY %s"), *GI->PartyCode), TEXT("Your party leader re-opens the lobby when they leave their match."));
+		}
+		Action(Sessions && Sessions->IsBusy() ? TEXT("SEARCHING...") : TEXT("REFRESH"), TEXT("Look for parties on your network / friends list."));
+		if (Sessions)
+		{
+			for (const FZSPartyListing& Listing : Sessions->GetPartyListings())
+			{
+				FZSMenuRow Row;
+				Row.Label = FString::Printf(TEXT("JOIN %s"), *Listing.Leader.Left(16));
+				Row.Value = FString::Printf(TEXT("%d/%d  %d ms"), Listing.Members, Listing.MaxMembers, Listing.Ping);
+				Row.bAction = true;
+				Row.Hint = FString::Printf(TEXT("Party %s"), *Listing.Code);
+				Rows.Add(Row);
+			}
+		}
+		Action(TEXT("BACK"));
+		break;
+	}
+	case EZSMenuScreen::Party:
+	{
+		const AZSPartyState* GS = GetPartyState();
+		const AZSPartyPlayerState* Me = GetPartyMember();
+		if (!GS || !Me)
+		{
+			Action(TEXT("LEAVE PARTY"));
+			break;
+		}
+		const bool bLobby = GS->Phase == EZSPartyPhase::Lobby;
+		if (Me->bLeader)
+		{
+			const FZSMatchSettings& M = GI->Match;
+			const int32 Count = GS->GetMembers().Num();
+			Value(TEXT("Mode"), ZS::ModeName(M.Mode), ZS::ModeBlurb(M.Mode));
+			Value(TEXT("Map Size"), ZS::MapSizeName(M.MapSize));
+			Value(TEXT("Players"), FString::FromInt(FMath::Max(M.LobbySize, Count)), TEXT("Empty slots are filled with bots (or strangers in a public match)."));
+			Value(TEXT("Bot Skill"), ZS::DifficultyName(M.BotDifficulty));
+			Value(TEXT("Match"), GI->bPartyPrivate ? TEXT("Private") : TEXT("Public"),
+				GI->bPartyPrivate ? TEXT("Just your party and bots.") : TEXT("Quickplay players can join and take the bots' places."));
+			const TArray<FString> NotReady = GS->GetNotReady();
+			Action(bLobby ? TEXT("START MATCH") : TEXT("STARTING..."),
+				NotReady.Num() > 0 ? FString::Printf(TEXT("Waiting for %s to ready up."), *FString::Join(NotReady, TEXT(", ")))
+				: TEXT("Everyone's ready. The member with the best connection to the whole party hosts."));
+		}
+		else
+		{
+			Action(Me->bReady ? TEXT("READY  (cancel)") : TEXT("READY UP"), TEXT("The leader starts the match once everyone is ready."));
+		}
+		Action(TEXT("INVITE FRIENDS"), FString::Printf(TEXT("Steam overlay invite. On LAN friends find you under PARTY (code %s)."), *GS->PartyCode));
+		Action(TEXT("CREATE A CLASS"));
+		Action(Me->bLeader ? TEXT("DISBAND PARTY") : TEXT("LEAVE PARTY"));
+		break;
+	}
 	case EZSMenuScreen::Classes:
 		for (int32 Index = 0; Index < GI->Loadouts.Num(); ++Index)
 		{
@@ -439,26 +737,32 @@ void AZSMenuPlayerController::Adjust(int32 Delta)
 	switch (Screen)
 	{
 	case EZSMenuScreen::Play:
+		if (Cursor <= 4)
+		{
+			AdjustMatchSetting(Cursor, Delta);
+		}
+		else if (Cursor == 5)
+		{
+			GI->Match.bOnline = !GI->Match.bOnline;
+		}
+		break;
+	case EZSMenuScreen::Party:
 	{
-		FZSMatchSettings& M = GI->Match;
-		switch (Cursor)
+		const AZSPartyState* GS = GetPartyState();
+		if (!IsPartyLeader() || !GS || GS->Phase != EZSPartyPhase::Lobby || Cursor > 4)
 		{
-		case 0:
-			M.Mode = static_cast<EZSMode>(Wrap(static_cast<int32>(M.Mode) + Delta, ZS_NUM_MODES));
-			M.LobbySize = ZS::DefaultLobbySize(M.Mode);
-			break;
-		case 1: M.MapSize = static_cast<EZSMapSize>(Wrap(static_cast<int32>(M.MapSize) + Delta, 3)); break;
-		case 2: M.Seed = FMath::Clamp(M.Seed + Delta, 0, 999999); break;
-		case 3:
-		{
-			const int32 Step = M.Mode == EZSMode::Duos ? 2 : 1;
-			M.LobbySize = FMath::Clamp(M.LobbySize + Delta * Step, M.Mode == EZSMode::Duos ? 4 : 2, 24);
 			break;
 		}
-		case 4: M.BotDifficulty = Wrap(M.BotDifficulty + Delta, 3); break;
-		case 5: M.bOnline = !M.bOnline; break;
-		default: break;
+		static const int32 PartyRowToSetting[] = { 0, 1, 3, 4 };
+		if (Cursor < 4)
+		{
+			AdjustMatchSetting(PartyRowToSetting[Cursor], Delta);
 		}
+		else
+		{
+			GI->bPartyPrivate = !GI->bPartyPrivate;
+		}
+		PushPartySettings();
 		break;
 	}
 	case EZSMenuScreen::ClassEdit:
@@ -572,6 +876,33 @@ void AZSMenuPlayerController::Adjust(int32 Delta)
 	}
 }
 
+void AZSMenuPlayerController::AdjustMatchSetting(int32 Which, int32 Delta)
+{
+	UZSGameInstance* GI = GetGI();
+	if (!GI)
+	{
+		return;
+	}
+	FZSMatchSettings& M = GI->Match;
+	switch (Which)
+	{
+	case 0:
+		M.Mode = static_cast<EZSMode>(Wrap(static_cast<int32>(M.Mode) + Delta, ZS_NUM_MODES));
+		M.LobbySize = ZS::DefaultLobbySize(M.Mode);
+		break;
+	case 1: M.MapSize = static_cast<EZSMapSize>(Wrap(static_cast<int32>(M.MapSize) + Delta, 3)); break;
+	case 2: M.Seed = FMath::Clamp(M.Seed + Delta, 0, 999999); break;
+	case 3:
+	{
+		const int32 Step = M.Mode == EZSMode::Duos ? 2 : 1;
+		M.LobbySize = FMath::Clamp(M.LobbySize + Delta * Step, M.Mode == EZSMode::Duos ? 4 : 2, 24);
+		break;
+	}
+	case 4: M.BotDifficulty = Wrap(M.BotDifficulty + Delta, 3); break;
+	default: break;
+	}
+}
+
 void AZSMenuPlayerController::OnAlt()
 {
 	UZSGameInstance* GI = GetGI();
@@ -612,8 +943,18 @@ void AZSMenuPlayerController::OnConfirm()
 		switch (Cursor)
 		{
 		case 0: GoTo(EZSMenuScreen::Play); break;
-		case 1: GoTo(EZSMenuScreen::Classes, GI->SelectedClass); break;
-		case 2: GoTo(EZSMenuScreen::Settings); break;
+		case 1:
+			GoTo(EZSMenuScreen::PartyBrowse);
+			if (UZSSessionSubsystem* Sessions = GI->GetSubsystem<UZSSessionSubsystem>())
+			{
+				if (!Sessions->IsBusy())
+				{
+					Sessions->FindParties();
+				}
+			}
+			break;
+		case 2: GoTo(EZSMenuScreen::Classes, GI->SelectedClass); break;
+		case 3: GoTo(EZSMenuScreen::Settings); break;
 		default: UKismetSystemLibrary::QuitGame(this, this, EQuitPreference::Quit, false); break;
 		}
 		break;
@@ -622,7 +963,7 @@ void AZSMenuPlayerController::OnConfirm()
 		{
 			if (GI->Match.bOnline)
 			{
-				GoTo(EZSMenuScreen::Searching);
+				ShowSearching(EZSMenuScreen::Play, 6);
 				GI->StartOnlineMatch();
 			}
 			else
@@ -645,8 +986,67 @@ void AZSMenuPlayerController::OnConfirm()
 		{
 			Sessions->CancelSearch();
 		}
-		GoTo(EZSMenuScreen::Play, 6);
+		GoTo(SearchBackScreen, SearchBackCursor);
 		break;
+	case EZSMenuScreen::PartyBrowse:
+		ConfirmPartyBrowse();
+		break;
+	case EZSMenuScreen::Party:
+	{
+		const AZSPartyState* GS = GetPartyState();
+		const AZSPartyPlayerState* Me = GetPartyMember();
+		if (!GS || !Me)
+		{
+			GI->LeaveParty();
+			break;
+		}
+		// Leader rows: 0-4 settings, 5 start, 6 invite, 7 classes, 8 disband.
+		// Member rows: 0 ready, 1 invite, 2 classes, 3 leave.
+		const int32 Row = Me->bLeader ? Cursor - 5 : Cursor;
+		if (Me->bLeader && Cursor < 5)
+		{
+			Adjust(1);
+		}
+		else if (Row == 0)
+		{
+			if (GS->Phase != EZSPartyPhase::Lobby)
+			{
+				break;
+			}
+			if (Me->bLeader)
+			{
+				const TArray<FString> NotReady = GS->GetNotReady();
+				if (NotReady.Num() > 0)
+				{
+					ShowToast(FString::Printf(TEXT("Waiting for %s"), *FString::Join(NotReady, TEXT(", "))));
+				}
+				GI->Save();
+				PushPartySettings();
+				ServerPartyStart();
+			}
+			else
+			{
+				ServerPartyReady(!Me->bReady);
+			}
+		}
+		else if (Row == 1)
+		{
+			UZSSessionSubsystem* Sessions = GI->GetSubsystem<UZSSessionSubsystem>();
+			if (!Sessions || !Sessions->ShowInviteUI())
+			{
+				ShowToast(FString::Printf(TEXT("No invite overlay on LAN - friends pick PARTY and join code %s"), *GS->PartyCode));
+			}
+		}
+		else if (Row == 2)
+		{
+			GoTo(EZSMenuScreen::Classes, GI->SelectedClass);
+		}
+		else if (Row == 3)
+		{
+			GI->LeaveParty();
+		}
+		break;
+	}
 	case EZSMenuScreen::Classes:
 		if (Cursor < GI->Loadouts.Num())
 		{
@@ -655,7 +1055,7 @@ void AZSMenuPlayerController::OnConfirm()
 		}
 		else
 		{
-			GoTo(EZSMenuScreen::Main, 1);
+			GoTo(GetPartyState() ? EZSMenuScreen::Party : EZSMenuScreen::Main, GetPartyState() ? 0 : 2);
 		}
 		break;
 	case EZSMenuScreen::ClassEdit:
@@ -710,10 +1110,14 @@ void AZSMenuPlayerController::OnBack()
 		{
 			Sessions->CancelSearch();
 		}
-		GoTo(EZSMenuScreen::Play, 6);
+		GoTo(SearchBackScreen, SearchBackCursor);
+		break;
+	case EZSMenuScreen::PartyBrowse:
+		GoTo(EZSMenuScreen::Main, 1);
 		break;
 	case EZSMenuScreen::Classes:
-		GoTo(EZSMenuScreen::Main, 1);
+		if (GI) GI->Save();
+		GoTo(GetPartyState() ? EZSMenuScreen::Party : EZSMenuScreen::Main, GetPartyState() ? 0 : 2);
 		break;
 	case EZSMenuScreen::ClassEdit:
 		if (GI) GI->Save();
@@ -725,7 +1129,7 @@ void AZSMenuPlayerController::OnBack()
 		break;
 	case EZSMenuScreen::Settings:
 		if (GI) GI->Save();
-		GoTo(EZSMenuScreen::Main, 2);
+		GoTo(EZSMenuScreen::Main, 3);
 		break;
 	default:
 		break;

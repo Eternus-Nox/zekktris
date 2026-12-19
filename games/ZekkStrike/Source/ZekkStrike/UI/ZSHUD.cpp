@@ -230,7 +230,7 @@ void AZSHUD::DrawHostMigration(AZSGameState* GS)
 	const float CX = Canvas->ClipX * 0.5f;
 	const float Y = Canvas->ClipY * 0.28f;
 	Rect(CX - 380.f * S, Y - 20.f * S, 760.f * S, 130.f * S, FLinearColor(0.f, 0.f, 0.f, 0.55f));
-	Text(TEXT("HOST MIGRATION"), CX, Y, FLinearColor(1.f, 0.75f, 0.2f), 1.4f, true);
+	Text(GS->bPartyStart ? TEXT("WAITING FOR YOUR PARTY") : TEXT("HOST MIGRATION"), CX, Y, FLinearColor(1.f, 0.75f, 0.2f), 1.4f, true);
 	FString Line;
 	if (GS->MigrationResumeTime > 0.f)
 	{
@@ -239,10 +239,12 @@ void AZSHUD::DrawHostMigration(AZSGameState* GS)
 	}
 	else
 	{
-		Line = FString::Printf(TEXT("Waiting for players to reconnect  (%d / %d)"), GS->MigrationArrived, GS->MigrationExpected);
+		Line = FString::Printf(GS->bPartyStart ? TEXT("Waiting for the party to load in  (%d / %d)") : TEXT("Waiting for players to reconnect  (%d / %d)"),
+			GS->MigrationArrived, GS->MigrationExpected);
 	}
 	Text(Line, CX, Y + 46.f * S, FLinearColor::White, 1.f, true);
-	Text(FString::Printf(TEXT("%s is now hosting"), *GS->HostName), CX, Y + 80.f * S, FLinearColor(1.f, 1.f, 1.f, 0.7f), 0.75f, true);
+	Text(FString::Printf(GS->bPartyStart ? TEXT("%s has the best connection and is hosting") : TEXT("%s is now hosting"), *GS->HostName),
+		CX, Y + 80.f * S, FLinearColor(1.f, 1.f, 1.f, 0.7f), 0.75f, true);
 }
 
 // ---------------------------------------------------------------------------- crosshair & feedback
