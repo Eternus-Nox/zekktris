@@ -245,7 +245,12 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
     if (!target || jumpingRef.current) return;
     jumpingRef.current = true;
     try {
-      const { found } = await loadMessagesAround(message.channelId, target, { keepWindowIfMissing: true });
+      const { found, superseded } = await loadMessagesAround(message.channelId, target, {
+        keepWindowIfMissing: true,
+      });
+      // They asked for another window while this one was on its way (sent a
+      // message from a gapped window, the down arrow): theirs wins, no jump.
+      if (superseded) return;
       if (!found) {
         toasts.push("The original message isn't available.", 'info');
         return;

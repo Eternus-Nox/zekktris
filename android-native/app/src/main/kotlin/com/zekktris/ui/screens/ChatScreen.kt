@@ -6,6 +6,13 @@ import kotlin.math.roundToInt
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.animation.core.animateFloatAsState
@@ -141,10 +148,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.animation.core.tween
@@ -256,6 +266,15 @@ private val END_SLOP = 24.dp
  * row's index and offset tell a scroll from a change in room or in the rows
  * below, which leaves that row where it was.
  */
+/** How far the end of the list's last row sits below the viewport's end
+ *  (0 or less: at the end), or Int.MAX_VALUE when the last row isn't laid
+ *  out: the gap behind MessageList's end reading (atBottom). */
+private fun endGapPx(info: androidx.compose.foundation.lazy.LazyListLayoutInfo): Int {
+    val last = info.visibleItemsInfo.lastOrNull()
+    return if (last == null || last.index != info.totalItemsCount - 1) Int.MAX_VALUE
+    else last.offset + last.size + info.afterContentPadding - info.viewportEndOffset
+}
+
 private data class EndReading(
     val gap: Int,
     val lastKey: Any?,
@@ -1529,10 +1548,44 @@ private fun MessageList(
     // a window swap that happens to grow the list would race the jump's own
     // scroll and pull the reader to the window's end.
     var landingJump by remember(channelId) { mutableStateOf(false) }
+    // Older paging waits after a jump until the reader takes hold of the list
+    // (iOS ScrollClock.pagingHeldForJump). A reply's original is often near
+    // the top of the loaded rows, where the near-top paging below fires at
+    // once; a page that goes in while the jump's scroll is under way moves
+    // every row index past it, and the scroll — which goes by index — lands
+    // a whole page above the original: seen for a moment, then gone. Once
+    // the list moves by anything but our own scrolls — a finger, a mouse
+    // wheel, TalkBack's scroll actions, a keyboard — paging is the reader's
+    // again (a page that goes in under a reader holds their row: the list
+    // keeps its first row by key, and every row of it is a message — the
+    // older-page spinner is drawn over the list, not in it).
+    var olderHeldForJump by remember(channelId) { mutableStateOf(false) }
+    // A jump's own scrolls under way (animateCenterOn / animateToItemByKey):
+    // the list moving then is ours, not the reader's (olderHeldForJump).
+    // Counted, not a flag: a scroll of ours that takes the list from another
+    // of ours cancels that one, whose letting go cleared a flag while the new
+    // one still moved the list — read as the reader's.
+    var jumpScrolls by remember(channelId) { mutableIntStateOf(0) }
     // Our own send's follow is on its way (the animateScrollToItem below): a
     // send that fails at once fails during it, and the failure scroll further
     // down waits for this, and only this, to finish.
     var followingOwnSend by remember(channelId) { mutableStateOf(false) }
+    // Our own scrolls to the end under way (landAtEnd, the failed send's
+    // scroll below), counted as jumpScrolls are: the list moves while still
+    // short of the end, which isn't the reader leaving it (atBottom).
+    var endScrolls by remember(channelId) { mutableIntStateOf(0) }
+    // A follow to the end that the follow effect's own restart cut short (the
+    // list changed size again under its scroll) is owed to the next run, which
+    // lands it whatever it finds: its rows needn't have grown (a row expired),
+    // nor its tail be new or ours (a second message). The cut-short scroll's
+    // last frame, short of the end, is read only after that scroll let go
+    // (endScrolls): but for this, it was taken for the reader leaving the end
+    // (atBottom). Unowed, a reader at the end was left part-way, the new rows
+    // below the fold, and nothing followed after. Cleared once the follow
+    // lands, or once the reader takes the list.
+    var followOwed by remember(channelId) { mutableStateOf(false) }
+    // The owed follow was our own send's (followingOwnSend for its run).
+    var followOwedMine by remember(channelId) { mutableStateOf(false) }
     // The rows are a window around an older message that stops short of the
     // newest (AppState.gappedWindows): its bottom isn't the conversation's.
     // The follow below stands aside for all but our own send — a newer page
@@ -1549,11 +1602,26 @@ private fun MessageList(
     }
     // The list as last composed, for the follow below to read after its scroll.
     val latestMessages by rememberUpdatedState(messages)
-    // The list's item index for message [messageIndex]: the older-page
-    // spinner, while it shows, is item 0. Read live (not from this
-    // composition) for callers that resume after an await.
-    fun itemIndexOf(messageIndex: Int): Int =
-        messageIndex + if (channelId != null && store.state.value.loadingOlderChannelIds.contains(channelId)) 1 else 0
+    // The list's item index for message [messageIndex]: the same. The list's
+    // items are the messages, one each, and nothing else — no header or
+    // footer item (day and unread dividers are drawn in their row's item,
+    // the older-page spinner over the list): an item added there moves every
+    // index here.
+    fun itemIndexOf(messageIndex: Int): Int = messageIndex
+    // Message [id]'s list item index in conversation [cid]'s rows as they are
+    // NOW, or -1 — for a jump's scroll, which a page going in above moves.
+    fun liveItemIndexOf(cid: String, id: String): Int {
+        val at = (store.state.value.messagesByChannel[cid] ?: emptyList()).indexOfFirst { it.id == id }
+        return if (at < 0) -1 else itemIndexOf(at)
+    }
+    // Message [id]'s item index in the rows the list has laid out (the last
+    // composition's), or -1: where a one-step scrollToItem lands. The store
+    // can be a page ahead of them — one landed and not composed yet — and an
+    // index read there lands that page away from the row.
+    fun composedItemIndexOf(id: String): Int {
+        val at = latestMessages.indexOfFirst { it.id == id }
+        return if (at < 0) -1 else itemIndexOf(at)
+    }
     // Bring the newest row in and land at the conversation's TRUE end: that
     // row's bottom, the list's bottom padding below it, at the list's bottom
     // edge — as iOS scrolls to its bottom sentinel (anchor .bottom).
@@ -1566,48 +1634,62 @@ private fun MessageList(
     // scrollToItem the list is already laid out where it landed (it forces a
     // remeasure), so the rest goes in before the next frame: no flash of the
     // row's top.
-    // The target is the list's LAST ITEM, not the last message's index:
-    // while an older page loads, its spinner is item 0 and every row sits one
-    // further down, so the newest message's index named the row above it and
-    // the jump stopped a row short (with a tall newest row, its end below the
-    // fold). The spinner can also come or go, or a row arrive, during the
-    // scroll: the first scroll lays the list out as it is now (an index past
-    // the end lands on the last item), and if its last item still isn't on
-    // screen, a second scroll goes on to it.
+    // The target is the list's LAST ITEM as it is once the first scroll
+    // ends, not the newest message's index when it set out: a row can
+    // arrive, or go, during the scroll. The first scroll lays the list out
+    // as it is now (an index past the end lands on the last item), and if
+    // its last item still isn't on screen, a second scroll goes on to it.
     suspend fun landAtEnd(animate: Boolean) {
-        val first = itemIndexOf(latestMessages.lastIndex).coerceAtLeast(0)
-        if (animate) listState.animateScrollToItem(first) else listState.scrollToItem(first)
-        var info = listState.layoutInfo
-        val end = info.totalItemsCount - 1
-        if (end >= 0 && info.visibleItemsInfo.none { it.index == end }) {
-            if (animate) listState.animateScrollToItem(end) else listState.scrollToItem(end)
-            info = listState.layoutInfo
-        }
-        val last = info.visibleItemsInfo.lastOrNull() ?: return
-        if (last.index != info.totalItemsCount - 1) return
-        val gap = last.offset + last.size + info.afterContentPadding - info.viewportEndOffset
-        if (gap <= 0) return
-        if (animate) listState.animateScrollBy(gap.toFloat()) else listState.scrollBy(gap.toFloat())
-    }
-    // Derived from layoutInfo (not firstVisibleItemIndex) so the scrollback
-    // spinner occupying index 0 can't skew it. This is the ONE near-bottom
-    // notion in this screen: it gates the auto-follow below AND the visibility
-    // of the jump-to-newest button, so the button can never claim you're
-    // scrolled up while a new message is still following you down.
-    val atBottom by remember {
-        derivedStateOf {
-            val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()
-            last == null || last.index >= info.totalItemsCount - 2
+        endScrolls++
+        try {
+            val first = itemIndexOf(latestMessages.lastIndex).coerceAtLeast(0)
+            if (animate) listState.animateScrollToItem(first) else listState.scrollToItem(first)
+            var info = listState.layoutInfo
+            val end = info.totalItemsCount - 1
+            if (end >= 0 && info.visibleItemsInfo.none { it.index == end }) {
+                if (animate) listState.animateScrollToItem(end) else listState.scrollToItem(end)
+                info = listState.layoutInfo
+            }
+            val last = info.visibleItemsInfo.lastOrNull() ?: return
+            if (last.index != info.totalItemsCount - 1) return
+            val gap = last.offset + last.size + info.afterContentPadding - info.viewportEndOffset
+            if (gap <= 0) return
+            if (animate) listState.animateScrollBy(gap.toFloat()) else listState.scrollBy(gap.toFloat())
+        } finally {
+            endScrolls--
         }
     }
+    // The reader is at the conversation's end: within END_SLOP of it, and not
+    // scrolled away since — kept by the end reading below, set by a landing.
+    // This is the ONE near-bottom notion in this screen: it gates the
+    // auto-follow below AND the visibility of the jump-to-newest button, so
+    // the button can never claim you're scrolled up while a new message is
+    // still following you down. A distance, not a count of rows: "the newest
+    // two rows are on screen" took in a reader a whole row up, or looking
+    // back up a tall photo or long message at the end, and every message to
+    // arrive carried them down to the end ("when I scroll up it pushes me
+    // back down"). Kept, not read off each layout: once a new row is in, the
+    // end is a row below the fold for the very reader the follow is for.
+    var atBottom by remember(channelId) { mutableStateOf(true) }
+    val endSlopPx = with(LocalDensity.current) { END_SLOP.roundToPx() }
     LaunchedEffect(channelId, messages.size) {
+        // A follow the last run owes this one (followOwed): taken here, before
+        // anything can return, so it is never owed twice.
+        val owed = followOwed
+        val owedMine = followOwedMine
+        followOwed = false
+        followOwedMine = false
         if (messages.isEmpty()) return@LaunchedEffect
         val last = messages.last()
         val confirmed = messages.lastOrNull { !it.id.startsWith("pending-") }
         if (positionedFor != channelId) {
-            if (!isDmChannel && unreadIdx >= 0) listState.scrollToItem(itemIndexOf(unreadIdx))
-            else landAtEnd(animate = false)
+            if (!isDmChannel && unreadIdx >= 0) {
+                listState.scrollToItem(itemIndexOf(unreadIdx))
+                atBottom = false
+            } else {
+                landAtEnd(animate = false)
+                atBottom = true
+            }
             positionedFor = channelId
             lastSeenId = last.id
             lastSeenConfirmedId = confirmed?.id
@@ -1638,15 +1720,61 @@ private fun MessageList(
         // (its newest row may well be ours), and following that would carry
         // them down into the next page, and the next.
         val follow = if (gapped) mine && tail?.id?.startsWith("pending-") == true else mine || atBottom
-        if (appended && follow && !landingJump) {
+        // A follow owed by the last run lands whatever this one found: see
+        // followOwed. A landing jump still has the list.
+        // Our own send's, this run's or the one owed: a shrink that restarted
+        // the follow has moved the baseline onto the send already (markSeen),
+        // so this run alone can't tell it was ours.
+        val ownFollow = mine || (owed && owedMine)
+        // Nor does anyone else's message take the list from a jump of ours
+        // under way (jumpScrolls): one that lands in the jump's first frame,
+        // the list not moved yet, still counts the reader at the end, and its
+        // follow would cancel the jump — the original never shown. Our own
+        // send still goes to the end.
+        if ((owed || (appended && follow)) && !landingJump && (ownFollow || jumpScrolls == 0)) {
             // Our own send's follow runs to the end: followingOwnSend stays
             // set through landAtEnd's second scroll as well.
-            if (mine) followingOwnSend = true
+            if (ownFollow) followingOwnSend = true
+            followOwed = true
+            followOwedMine = ownFollow
             try {
                 landAtEnd(animate = true)
+                followOwed = false
+            } catch (e: CancellationException) {
+                // A cancel of this effect itself — a key changed, it runs
+                // again — goes on, and owes that run the follow (followOwed
+                // stays set).
+                if (!currentCoroutineContext().isActive) throw e
+                // The reader's finger took the list during the scroll (Compose
+                // cancels a scroll of ours for theirs): the list is theirs, and
+                // the baseline below must still move. Left on the rows from
+                // before the send, the next change in size — the older page
+                // they scroll up to — took our send for a new tail and threw
+                // them back down to the end.
+                followOwed = false
             } finally {
-                if (mine) followingOwnSend = false
+                if (ownFollow) followingOwnSend = false
             }
+        } else if (owed || appended) {
+            // Rows went in below and nothing followed them (or the owed follow
+            // gave way to a landing jump, or a jump's scroll, which has the
+            // list now): where the reader is, read off the list. The new rows
+            // are laid out below by now, and the end reading only counts the
+            // reader at the end, never off it, unless the first row moves — so
+            // the newest sat below the fold with no arrow, the next message
+            // carrying them past whatever was unread:
+            // - someone's message while a jump scrolls (the last ~0.1s of its
+            //   spring moves under half a pixel, which the list never applies),
+            //   or while a jump waits on its fetch and then never scrolls (its
+            //   original gone, the fetch failing);
+            // - a newer page going in below a reader at a jump window's bottom
+            //   (a gapped window follows nothing but our own send), the gap
+            //   then closing with nothing more to add;
+            // - the cut-short scroll's last frame the end reading skipped while
+            //   the follow was owed.
+            // Where they are at the end this keeps them there; a jump that does
+            // go on reaches the end reading as usual.
+            atBottom = endGapPx(listState.layoutInfo) <= endSlopPx
         }
         // Every run moves the baseline, a shrink too: left at the larger count
         // after a row expired from the top, the next arrival didn't count as
@@ -1685,15 +1813,13 @@ private fun MessageList(
     // CancellationException out of this collector and end it for good). One
     // frame behind: the change is measured and drawn before this runs, so
     // each keyboard frame still shows the end clipped by that frame's step.
-    val endSlopPx = with(LocalDensity.current) { END_SLOP.roundToPx() }
     LaunchedEffect(listState, channelId) {
         var prev: EndReading? = null
         androidx.compose.runtime.snapshotFlow {
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()
             EndReading(
-                gap = if (last == null || last.index != info.totalItemsCount - 1) Int.MAX_VALUE
-                else last.offset + last.size + info.afterContentPadding - info.viewportEndOffset,
+                gap = endGapPx(info),
                 lastKey = last?.key,
                 count = info.totalItemsCount,
                 anchorIndex = listState.firstVisibleItemIndex,
@@ -1707,6 +1833,22 @@ private fun MessageList(
                 now.anchorIndex == was.anchorIndex && now.anchorOffset == was.anchorOffset &&
                 positionedFor == channelId && !landingJump && !listState.isScrollInProgress
             if (follow) listState.dispatchRawDelta(now.gap.toFloat())
+            // Where the reader is (atBottom): at the end, or carried back to it
+            // just now; away from it once the list has scrolled off it — the
+            // first row moved — by them or a jump, not by our own scroll to the
+            // end, nor by one cut short with the follow still owed (whose last
+            // frame is read here only after it let go: followOwed). A change
+            // of room or of the rows below (a new row, the newest growing, the
+            // keyboard) moves the end, not the reader: as it was.
+            if (positionedFor == channelId) {
+                if (follow || now.gap <= endSlopPx) {
+                    atBottom = true
+                } else if (endScrolls == 0 && !followOwed && was != null &&
+                    (now.anchorIndex != was.anchorIndex || now.anchorOffset != was.anchorOffset)
+                ) {
+                    atBottom = false
+                }
+            }
             // After a follow we ARE at the end, whatever this reading said, and
             // the first row has moved by it (dispatchRawDelta lays out at once):
             // the keyboard's next frame can move the end again before we'd see
@@ -1729,8 +1871,26 @@ private fun MessageList(
     // A full page fetched has older history behind it even when expired rows
     // leave fewer than a page loaded (a window that replaced a gapped cache).
     val moreOlder = channelId != null && state.hasMoreOlderByChannel[channelId] == true
-    LaunchedEffect(channelId, nearTop, messages.size, moreOlder) {
-        if (channelId != null && nearTop && (messages.size >= 50 || moreOlder)) store.loadOlderMessages(channelId)
+    LaunchedEffect(channelId, nearTop, messages.size, moreOlder, olderHeldForJump, landingJump) {
+        if (channelId != null && nearTop && !olderHeldForJump && !landingJump &&
+            (messages.size >= 50 || moreOlder)
+        ) store.loadOlderMessages(channelId)
+    }
+    // The list moves, and not by a scroll of ours: older paging, held for a
+    // jump, is the reader's again. Any scroll that runs over frames, not only
+    // a drag: a fling, TalkBack's scroll actions, a keyboard's focus moving
+    // down the rows. A mouse wheel's notch and PageUp / PageDown move the
+    // list in one step, in and out of isScrollInProgress before this reads
+    // it: seen by nothing, they left older history unpaged for the rest of
+    // the visit, so the LazyColumn lets go on those inputs themselves (its
+    // pointerInput and onPreviewKeyEvent below).
+    // Keyed on the channel too: the list state is shared across switches,
+    // and the hold is per channel (a collector launched for the first one
+    // let go of that one's hold, never the next one's).
+    LaunchedEffect(listState, channelId) {
+        androidx.compose.runtime.snapshotFlow {
+            listState.isScrollInProgress && jumpScrolls == 0 && endScrolls == 0
+        }.collect { theirs -> if (theirs) olderHeldForJump = false }
     }
     // Jump-to-message: a tap on a reply's quote shows the message it answers
     // (iOS jumpToMessage). Loaded: centre it and wash it. Not loaded: fetch a
@@ -1749,13 +1909,24 @@ private fun MessageList(
         val idx = messages.indexOfFirst { it.id == targetId }
         if (idx >= 0) {
             highlightedId = targetId
-            jumpScope.launch { listState.animateCenterOn(itemIndexOf(idx)) }
+            olderHeldForJump = true
+            jumpScope.launch {
+                jumpScrolls++
+                try {
+                    listState.animateCenterOn(targetId, { liveItemIndexOf(cid, targetId) }) {
+                        composedItemIndexOf(targetId)
+                    }
+                } finally {
+                    jumpScrolls--
+                }
+            }
             return@onJump
         }
         if (replyJumpInFlight) return@onJump
         replyJumpInFlight = true
         jumpScope.launch {
             landingJump = true
+            var scrolled = false
             try {
                 val result = store.jumpToOriginal(cid, targetId)
                 // The composition scope outlives this conversation (see the
@@ -1766,13 +1937,22 @@ private fun MessageList(
                         val at = (store.state.value.messagesByChannel[cid] ?: emptyList()).indexOfFirst { it.id == targetId }
                         if (at >= 0) {
                             highlightedId = targetId
+                            olderHeldForJump = true
                             val item = itemIndexOf(at)
                             // The swapped-in rows are laid out on the next frame.
                             kotlinx.coroutines.withTimeoutOrNull(1_000) {
                                 androidx.compose.runtime.snapshotFlow { listState.layoutInfo.totalItemsCount }
                                     .first { it > item }
                             }
-                            listState.animateCenterOn(item)
+                            jumpScrolls++
+                            scrolled = true
+                            try {
+                                listState.animateCenterOn(targetId, { liveItemIndexOf(cid, targetId) }) {
+                                    composedItemIndexOf(targetId)
+                                }
+                            } finally {
+                                jumpScrolls--
+                            }
                         }
                     }
                     AppStore.JumpResult.Missing -> toast("Original message isn't available")
@@ -1781,6 +1961,14 @@ private fun MessageList(
             } finally {
                 landingJump = false
                 replyJumpInFlight = false
+                // A jump that never scrolled (its original gone, the fetch
+                // failing) leaves the reader where they are. The end reading
+                // doesn't carry anyone during a landing jump, so the rows that
+                // went below the fold meanwhile (the keyboard opening, say)
+                // left them counted at the end with no down arrow: read it now.
+                if (!scrolled && store.state.value.selectedChannelId == cid) {
+                    atBottom = endGapPx(listState.layoutInfo) <= endSlopPx
+                }
             }
         }
     }
@@ -1799,6 +1987,7 @@ private fun MessageList(
         // scroll have to run on the composition scope, which survives it.
         jumpScope.launch {
             landingJump = true
+            var scrolled = false
             try {
                 var idx = messages.indexOfFirst { it.id == target }
                 if (idx < 0 && store.loadAround(channelId, target)) {
@@ -1811,11 +2000,24 @@ private fun MessageList(
                 if (store.state.value.selectedChannelId != channelId) return@launch
                 if (idx >= 0) {
                     highlightedId = target
+                    olderHeldForJump = true
                     // A mention or notification lands at the top, as on iOS.
-                    listState.animateScrollToItem(itemIndexOf(idx))
+                    jumpScrolls++
+                    scrolled = true
+                    try {
+                        listState.animateToItemByKey(target, { liveItemIndexOf(channelId, target) }) {
+                            composedItemIndexOf(target)
+                        }
+                    } finally {
+                        jumpScrolls--
+                    }
                 }
             } finally {
                 landingJump = false
+                // Never scrolled (the message gone): as in the reply jump above.
+                if (!scrolled && store.state.value.selectedChannelId == channelId) {
+                    atBottom = endGapPx(listState.layoutInfo) <= endSlopPx
+                }
             }
         }
     }
@@ -1935,7 +2137,16 @@ private fun MessageList(
         val last = info.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
         if (last.index != info.totalItemsCount - 1) return@LaunchedEffect
         val gap = last.offset + last.size + info.afterContentPadding - info.viewportEndOffset
-        if (gap > 0) listState.animateScrollBy(gap.toFloat())
+        if (gap <= 0) return@LaunchedEffect
+        // A scroll of ours to the end, counted as landAtEnd's (endScrolls):
+        // short of the end on the way isn't the reader leaving it, and the
+        // list moving isn't the reader taking it (olderHeldForJump).
+        endScrolls++
+        try {
+            listState.animateScrollBy(gap.toFloat())
+        } finally {
+            endScrolls--
+        }
     }
     // Room the typing pill leaves at its trailing end (iOS
     // typingPillTrailingRoom). It rises into this list's bottom band, which
@@ -1954,26 +2165,45 @@ private fun MessageList(
         else -> 16.dp
     }
     SideEffect { onTypingRoom(typingRoom) }
+    // The list's first row is on screen: where the older-page spinner shows.
+    val atFirstRow by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
     // The list plus a floating "jump to newest" affordance, stacked.
     Box(modifier.background(p.bg1)) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                // The reader's own wheel and paging keys (PageUp / PageDown,
+                // Home / End) let go of older paging held for a jump
+                // (olderHeldForJump): a notch, or a PageUp / PageDown, moves
+                // the list in one step, unseen by the isScrollInProgress
+                // collector above. Watched before the list scrolls on them,
+                // never consumed. Keyed on the channel: the hold is per
+                // channel, and a handler keeps the hold it started with.
+                .pointerInput(channelId) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            if (awaitPointerEvent(PointerEventPass.Initial).type == PointerEventType.Scroll) {
+                                olderHeldForJump = false
+                            }
+                        }
+                    }
+                }
+                .onPreviewKeyEvent { e ->
+                    if (e.type == KeyEventType.KeyDown &&
+                        (e.key == Key.PageUp || e.key == Key.PageDown || e.key == Key.MoveHome || e.key == Key.MoveEnd)
+                    ) {
+                        olderHeldForJump = false
+                    }
+                    false
+                },
             contentPadding = PaddingValues(
                 top = 10.dp,
                 bottom = if (receiptEndsList) LIST_END_PADDING - RECEIPT_DROP else LIST_END_PADDING,
             ),
         ) {
-            // Top spinner row while an older page is loading.
-            if (channelId != null && state.loadingOlderChannelIds.contains(channelId)) {
-                item(key = "older-spinner") {
-                    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.Center) {
-                        androidx.compose.material3.CircularProgressIndicator(
-                            color = p.accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
+            // Every item is a message (itemIndexOf): nothing goes above the
+            // first. The older-page spinner is drawn over the list (below).
             // The other person, for the Zekk Pet notices' names.
             val petPeer = state.currentChannel?.let { c -> c.recipients?.firstOrNull { it.id != state.me?.id } ?: c.recipients?.firstOrNull() }
             val petPeerName = petPeerNameFor(store, state, state.currentChannel)
@@ -2093,6 +2323,28 @@ private fun MessageList(
                     highlighted = m.id == highlightedId,
                     onJumpTo = onJumpTo,
                 )
+            }
+        }
+        // An older page is on its way (AppStore.loadOlderMessages): a small
+        // spinner over the top of the list while its first row is on screen,
+        // where a row for it would show. Over the list, never a row of it: as
+        // the first item, the spinner was the row the list kept its place by,
+        // and when the page went in, taking it away, the list stayed at its
+        // index — a whole page above the rows the reader had, or a reply
+        // jump's original near the top: seen for a moment, then gone.
+        if (channelId != null && state.loadingOlderChannelIds.contains(channelId) && atFirstRow) {
+            Box(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+                    .size(30.dp)
+                    .shadow(4.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(p.bg2)
+                    .border(1.dp, p.line, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(color = p.accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
             }
         }
         // Jump to present: in a gapped window (AppState.gappedWindows) the
@@ -3192,14 +3444,40 @@ private fun AttachmentView(att: Attachment) {
 private val JUMP_FLASH = Color(0xFFF59E0B).copy(alpha = 0.25f)
 
 /**
- * Scroll so item [index] sits in the middle of the list — where a reply jump
- * lands, as on iOS. One that isn't laid out yet is brought in first; the rest
- * of the way is worked out from its measured size.
+ * Bring the row keyed [key] to the top of the list. By key, not by the index
+ * it set out for: rows that go in above during the trip (an older page that
+ * was already on its way) move every index past them, so that index is
+ * another row's by the time the scroll ends — a whole page above the one
+ * asked for. [indexOf] reads the row's item index as it is NOW (-1: gone);
+ * [composedIndexOf], in the rows the list has laid out, for the finishing
+ * step.
  */
-private suspend fun LazyListState.animateCenterOn(index: Int) {
-    if (layoutInfo.visibleItemsInfo.none { it.index == index }) animateScrollToItem(index)
+private suspend fun LazyListState.animateToItemByKey(key: Any, indexOf: () -> Int, composedIndexOf: () -> Int) {
+    val start = indexOf().takeIf { it >= 0 } ?: return
+    animateScrollToItem(start)
+    // Rows went in above meanwhile: finish at the row itself. (Near the end
+    // the list can't put it at the top, and this lands where it already is.)
+    // The first VISIBLE row's key: visibleItemsInfo starts with the row in
+    // the top padding, above it, so its first entry never matched and this
+    // ran after every jump. And by the laid-out rows' index: one-step, it
+    // lands on them, and a page in the store and not composed yet would put
+    // it that page past the row, to stay there.
+    val first = layoutInfo.visibleItemsInfo.firstOrNull { it.index == firstVisibleItemIndex }
+    if (first?.key != key) {
+        composedIndexOf().takeIf { it >= 0 }?.let { scrollToItem(it) }
+    }
+}
+
+/**
+ * Scroll so the row keyed [key] sits in the middle of the list — where a
+ * reply jump lands, as on iOS. One that isn't laid out yet is brought in
+ * first (by key: see animateToItemByKey); the rest of the way is worked out
+ * from its measured size.
+ */
+private suspend fun LazyListState.animateCenterOn(key: Any, indexOf: () -> Int, composedIndexOf: () -> Int) {
+    if (layoutInfo.visibleItemsInfo.none { it.key == key }) animateToItemByKey(key, indexOf, composedIndexOf)
     val info = layoutInfo
-    val item = info.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+    val item = info.visibleItemsInfo.firstOrNull { it.key == key } ?: return
     val middle = (info.viewportStartOffset + info.viewportEndOffset) / 2f
     animateScrollBy(item.offset + item.size / 2f - middle)
 }

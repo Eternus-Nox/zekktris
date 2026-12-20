@@ -24,7 +24,8 @@ import { POKE_TYPES, POKE_VARIANTS, type PokeType } from '../lib/poke';
 import { pokeAge } from '../lib/pendingPokes';
 import { e2eeSupported, E2EE_INSECURE_MESSAGE } from '../lib/e2eeSupport';
 import { useAuth } from '../auth/AuthContext';
-import { useAppStateSelector, useDmNickname, voiceStatesForChannel, dmE2eeSuppressed } from '../state/AppState';
+import { useAppStateSelector, useDmNickname, voiceStatesForChannel, dmE2eeSuppressed, MESSAGES_CAP } from '../state/AppState';
+import { LEAVING_END_EVENT, findMessageListRow, isOwnSendGoingIn, rowsChange, unsentIds } from '../lib/messageListScroll';
 import { useTypingPing, useTypingUsers } from '../state/Typing';
 import { useToasts } from '../state/Toasts';
 import { MessageItem, replyPreviewText } from './MessageItem';
@@ -91,15 +92,48 @@ import { ErrorBoundary } from '../lib/ErrorBoundary';
 import { computeMemberGuildPerms, hasBit, threadToggleErrorMessage } from '../lib/permissions';
 import { useProfileCard } from '../lib/useProfileCard';
 
-// Threshold for "auto-follow the bottom on new messages." If the user
-// is within this many pixels of the bottom when a new message arrives,
-// we scroll them down to it. Larger value = more aggressive auto-scroll
-// (small accidental scrolls still get pulled to new messages); smaller =
-// stricter (must be literally at the bottom). 200px is ~one message of
-// slack, which matches the common chat UX: a casual scroll-up doesn't
-// strand you out of the live conversation, but a deliberate scrollback
-// of more than a screen-worth does.
+// How far up the reader is before the chevron (and the "New messages" pill
+// clearing) treat them as scrolled up. Display only: it no longer decides
+// what follows the newest message (see STICK_SLOP_PX). Following everything
+// within 200px pulled a reader who had scrolled up a notch or two back down
+// on every change to the chat — a message, a "Delivered"/"Read" stamp, a
+// reaction, their own send confirming — "when I'm messaging and scroll up,
+// it pushes me back down".
 const PIN_THRESHOLD_PX = 200;
+
+// The list follows the newest message (an append, the newest row growing,
+// the viewport shrinking under it) only while the reader is stuck to the
+// bottom: within this many pixels, and not scrolled away by them since.
+// iOS parity (MessageViews.swift nearBottomSlop, 18pt) with a little room
+// for a trackpad's first small steps.
+const STICK_SLOP_PX = 24;
+
+// How long after a landing at the bottom that went through virtua's
+// scrollToIndex its re-snap loop may still be running (it re-scrolls to the
+// index on every row measured, until 150ms pass without one): the Scroller's
+// retargetLanding.
+const LANDING_LOOP_MS = 2000;
+// virtua (0.49) ends a scrollToIndex's re-snap loop once 150ms pass with no
+// row measured at a new size since the call or the last re-snap
+// (core/scroller.ts createScrollScheduler); this, with slack.
+const VIRTUA_RESNAP_IDLE_MS = 200;
+/**
+ * How far past the last row's end a landing at the bottom aims
+ * (landAtEndViaVirtua): the browser clamps every one of virtua's snaps to
+ * the real end. Far more than any rows that can arrive while a stale index
+ * is still being snapped to.
+ */
+const PAST_END_PX = 1_000_000;
+
+/** Keys that scroll the focused page (see the Scroller's keydown watch). */
+const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' ']);
+
+// An open chat keeps every row it loads (State.onScreenChannels), so the
+// list trims itself — back to the store's cap, from the oldest end — once it
+// holds more than this many and its reader is stuck at the bottom, where
+// rows that far up are nowhere near the screen. A chat left open for hours
+// otherwise grew without end, and every message to arrive cost more.
+const TRIM_AT_BOTTOM_PAST = 2 * MESSAGES_CAP;
 
 export function MessageView({
   channel,
@@ -125,6 +159,8 @@ export function MessageView({
   // BACKGROUND channel doesn't re-render the open conversation.
   const loadMessages = useAppStateSelector((v) => v.loadMessages);
   const loadMessagesAround = useAppStateSelector((v) => v.loadMessagesAround);
+  const isWindowAskCurrent = useAppStateSelector((v) => v.isWindowAskCurrent);
+  const supersedeWindowJump = useAppStateSelector((v) => v.supersedeWindowJump);
   const reconcileChannel = useAppStateSelector((v) => v.reconcileChannel);
   const refreshChannelLatest = useAppStateSelector((v) => v.refreshChannelLatest);
   const ackChannel = useAppStateSelector((v) => v.ackChannel);
@@ -142,8 +178,19 @@ export function MessageView({
   // dot on the poke button.
   const pendingPoke = useAppStateSelector((v) => v.state.pendingPokes[channel.id]);
   const sendMessageOptimistic = useAppStateSelector((v) => v.sendMessageOptimistic);
+  // While this chat is on screen the store keeps every row it has loaded:
+  // trimmed to its newest 200 by each message to arrive, the history a
+  // reader had scrolled up into was deleted under them.
+  const setChannelOnScreen = useAppStateSelector((v) => v.setChannelOnScreen);
+  useEffect(() => {
+    setChannelOnScreen(channel.id, true);
+    return () => setChannelOnScreen(channel.id, false);
+  }, [channel.id, setChannelOnScreen]);
   const messages = useAppStateSelector((v) => v.state.messagesByChannel[channel.id]);
   const loaded = useAppStateSelector((v) => v.state.loadedChannels.has(channel.id));
+  // For callbacks that land after the render that made them (a jump's).
+  const loadedRef = useRef(loaded);
+  loadedRef.current = loaded;
   const readStateByChannel = useAppStateSelector((v) => v.state.readStateByChannel);
   const channelsByGuild = useAppStateSelector((v) => v.state.channelsByGuild);
   const membersByGuild = useAppStateSelector((v) => v.state.membersByGuild);
@@ -189,24 +236,74 @@ export function MessageView({
   // below; reset on channel change in the same effect that resets
   // scrolledForRef.
   const fetchedForJumpRef = useRef<string | null>(null);
+  // The window ask this route's jump took (loadMessagesAround's onAsk). Once
+  // the reader asks for something else — the newest (a send, the down
+  // arrow), another jump — the jump is theirs no more: its target turning up
+  // later, in the present they asked for or a page they read back to, must
+  // not pull them to it (the Scroller's jump, the flash below). A jump with
+  // no ask of its own yet (the commit that brings the route, before the
+  // effect below runs) is live.
+  const jumpAskRef = useRef<{ key: string; channelId: string; ask: number } | null>(null);
+  const jumpLive = useCallback(
+    (key: string) => {
+      const a = jumpAskRef.current;
+      return !a || a.key !== key || isWindowAskCurrent(a.channelId, a.ask);
+    },
+    [isWindowAskCurrent],
+  );
+  // The scroll-and-flash's one-shot guard (its effect is further down).
+  const scrolledForRef = useRef<string | null>(null);
+  // Reset the one-shot guards whenever the user navigates to a new
+  // channel — otherwise switching channels with the same chat open
+  // would skip the scroll if both URLs happen to share the same
+  // messageId fragment (unlikely but cheap to handle). Ahead of the
+  // effects that set them: run after them, it cleared the guards they had
+  // just set on opening the chat, and the jump's window was asked for
+  // again as soon as the chat loaded — over the reader's own message, sent
+  // meanwhile into a chat a link had opened (the send gives the jump up).
+  useEffect(() => {
+    scrolledForRef.current = null;
+    fetchedForJumpRef.current = null;
+  }, [channel.id]);
   useEffect(() => {
     if (jumpToMessageId) {
       if (fetchedForJumpRef.current === jumpKey) return;
       fetchedForJumpRef.current = jumpKey ?? null;
-      void loadMessagesAround(channel.id, jumpToMessageId)
-        .then(({ found }) => {
+      const key = jumpKey ?? jumpToMessageId;
+      const channelId = channel.id;
+      void loadMessagesAround(channelId, jumpToMessageId, {
+        onAsk: (ask) => {
+          jumpAskRef.current = { key, channelId, ask };
+        },
+      }).then(
+        ({ found, superseded }) => {
+          // The reader asked for another window meanwhile (the newest, by
+          // sending or the down arrow): that one is theirs. Into a chat not
+          // loaded yet (a link from a notification), that left nothing to
+          // load it: their own message, sent meanwhile, sat behind the
+          // skeleton. The present, then, in the background (it gives way to
+          // any load of theirs on its way, or asked for meanwhile).
+          if (superseded) {
+            if (!loadedRef.current) {
+              void loadMessages(channelId, { background: true, ifNotLoaded: true }).catch(() => undefined);
+            }
+            return;
+          }
           if (!found) {
             toasts.push("That message isn't available — showing recent messages instead", 'info');
-            return loadMessages(channel.id);
+            void loadMessages(channelId).catch(() => undefined);
           }
-          return undefined;
-        })
-        .catch(() => {
-          // Best-effort recovery: if around itself errors, try a
-          // normal load. If THAT errors too we surface nothing —
-          // user can refresh.
-          void loadMessages(channel.id).catch(() => undefined);
-        });
+        },
+        () => {
+          // Best-effort recovery: the around itself failed, with this jump
+          // still the reader's latest ask (one failing after a later ask comes
+          // back superseded instead), so try a normal load. If THAT errors too
+          // we surface nothing — user can refresh. Only the around's own
+          // failure: the fallback above failing took one more ask here, over
+          // a jump they had made since.
+          void loadMessages(channelId).catch(() => undefined);
+        },
+      );
       return;
     }
     if (!loaded) {
@@ -219,6 +316,67 @@ export function MessageView({
       void reconcileChannel(channel.id).catch(() => undefined);
     }
   }, [channel.id, loaded, loadMessages, loadMessagesAround, reconcileChannel, jumpToMessageId, jumpKey, toasts]);
+
+  // The Scroller's "scrolled away from the newest row" (onScrolledUpChange
+  // below), for the poll: a jump window's gap is paged in only while the
+  // reader is at its bottom, heading for the present (iOS pages newer rows
+  // in on reaching it) — at their pace. Paged in regardless, a jump far
+  // back filled its whole gap, 50 rows a poll, into a list an open chat
+  // never trims, under a reader who may never scroll down to it.
+  const scrolledUpRef = useRef(false);
+  // This chat's rows are a window that stops short of the newest (a reply
+  // jump's), for the Scroller (no follow into its gap filling in) and for
+  // the page in below: asked the moment the reader gets down to the
+  // window's bottom, not at the next poll.
+  const tailGapped = useAppStateSelector((v) => v.state.tailGapped.has(channel.id));
+  const gapPageNowRef = useRef<(() => void) | null>(null);
+  gapPageNowRef.current = tailGapped
+    ? () => void reconcileChannel(channel.id).catch(() => undefined)
+    : null;
+  // The reader asked for the newest message — their own send, the jump to
+  // newest — and hasn't scrolled since (the Scroller sets and clears it).
+  // The list follows whatever goes in meanwhile, a gapped window's gap
+  // included, and the page below isn't asked for: the present is on its way
+  // instead (leaveGappedWindow).
+  const toPresentRef = useRef(false);
+  // A gapped window is left for the present when the reader sends from it or
+  // asks for the newest: its end isn't the conversation's, and a send goes to
+  // the end of the conversation. The newest page takes the window's place
+  // (MESSAGES_SET keeps sends in flight, and one that has just landed) and
+  // the Scroller lands on it. iOS parity (AppStore loadLatestWindow /
+  // leaveGappedWindow). One load at a time.
+  const tailGappedRef = useRef(tailGapped);
+  tailGappedRef.current = tailGapped;
+  // The present load leaveGappedWindow has on its way, and the window ask it
+  // took: one at a time, while that ask is still the latest. Once the reader
+  // asks for another window (a jump), the load on its way answers nothing
+  // (its rows are dropped), and their next send or down arrow starts another:
+  // skipped, their message sat at the end of the gapped window, or the jump
+  // landed over the newest they asked for last.
+  const presentLoadRef = useRef<{ channelId: string; ask: number | null; done: boolean } | null>(null);
+  const leaveGappedWindow = useCallback(() => {
+    const channelId = channel.id;
+    // Not gapped, nothing to load — but a jump still on its way would land
+    // over the newest they asked for: it lands nowhere (a gapped window's
+    // load below supersedes one by itself).
+    if (!tailGappedRef.current) {
+      supersedeWindowJump(channelId);
+      return;
+    }
+    const p = presentLoadRef.current;
+    if (p && !p.done && p.channelId === channelId && (p.ask === null || isWindowAskCurrent(channelId, p.ask))) return;
+    const load: { channelId: string; ask: number | null; done: boolean } = { channelId, ask: null, done: false };
+    presentLoadRef.current = load;
+    void loadMessages(channelId, {
+      onAsk: (ask) => {
+        load.ask = ask;
+      },
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        load.done = true;
+      });
+  }, [channel.id, loadMessages, supersedeWindowJump, isWindowAskCurrent]);
 
   // Browsers (especially laptops) silently kill or stall a backgrounded
   // tab's WebSocket with no close event, so live MESSAGE_CREATE events stop
@@ -242,7 +400,7 @@ export function MessageView({
     // (a no-op zero-row fetch when already current).
     const reconcileIfVisible = () => {
       if (document.visibilityState === 'visible') {
-        void reconcileChannel(channel.id).catch(() => undefined);
+        void reconcileChannel(channel.id, { fillGap: !scrolledUpRef.current }).catch(() => undefined);
       }
     };
     document.addEventListener('visibilitychange', catchUpIfVisible);
@@ -275,18 +433,25 @@ export function MessageView({
   // updates. Without this guard, any new message arriving via gateway
   // would re-trigger the effect (because the deps changed) and yank
   // the viewport back to the original target — annoying behavior if
-  // the user has scrolled away to read context.
-  const scrolledForRef = useRef<string | null>(null);
+  // the user has scrolled away to read context. (Declared, and reset on a
+  // channel switch, above the load's effect.)
   useEffect(() => {
     if (!jumpToMessageId || !jumpKey) return;
     if (scrolledForRef.current === jumpKey) return;
+    // Superseded (jumpLive): never scrolled to or flashed, whenever it turns up.
+    if (!jumpLive(jumpKey)) {
+      scrolledForRef.current = jumpKey;
+      return;
+    }
     if (!messages?.some((m) => m.id === jumpToMessageId)) return;
     const id = jumpToMessageId;
     const key = jumpKey;
     let cancelled = false;
     let flashTimer: ReturnType<typeof setTimeout> | null = null;
     const tryScroll = (): boolean => {
-      const el = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
+      // The list's own row: not a copy of the message in a panel beside it
+      // (lib/messageListScroll).
+      const el = findMessageListRow(id);
       if (!el) return false;
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       // Restart the flash when it's still running from the last jump (a
@@ -311,16 +476,7 @@ export function MessageView({
       cancelled = true;
       if (flashTimer) clearTimeout(flashTimer);
     };
-  }, [jumpToMessageId, jumpKey, messages]);
-
-  // Reset the one-shot guards whenever the user navigates to a new
-  // channel — otherwise switching channels with the same chat open
-  // would skip the scroll if both URLs happen to share the same
-  // messageId fragment (unlikely but cheap to handle).
-  useEffect(() => {
-    scrolledForRef.current = null;
-    fetchedForJumpRef.current = null;
-  }, [channel.id]);
+  }, [jumpToMessageId, jumpKey, messages, jumpLive]);
 
   // Auto-ack: when the channel has loaded messages and is currently open,
   // mark its most recent message as read. This fires on initial open AND
@@ -630,11 +786,20 @@ export function MessageView({
   useEffect(() => {
     if (!jumpToMessageId || isDM || replyJump) return;
     if (replyPrefillForRef.current === jumpToMessageId) return;
+    // A link the reader has given up for another window (a send, the down
+    // arrow, another jump) prefills nothing, then or later: its message
+    // turning up in a page they read back to set the composer replying to a
+    // message they never chose. As for the jump and the flash (jumpLive).
+    if (!jumpLive(jumpKey ?? jumpToMessageId)) {
+      replyPrefillForRef.current = jumpToMessageId;
+      return;
+    }
     const target = messages?.find((m) => m.id === jumpToMessageId);
     if (!target) return;
     replyPrefillForRef.current = jumpToMessageId;
     setReplyTo(target);
-  }, [jumpToMessageId, isDM, messages]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpToMessageId, jumpKey, jumpLive, isDM, messages]);
 
   // ── Jump-to-newest chevron ──────────────────────────────────────────────
   // "The user has scrolled away from the newest message." Owned HERE rather
@@ -649,7 +814,14 @@ export function MessageView({
   // can never disagree about where "the bottom" is.
   const [scrolledUp, setScrolledUp] = useState(false);
   // Stable identity so Scroller's prop doesn't change every render.
-  const onScrolledUpChange = useCallback((v: boolean) => setScrolledUp(v), []);
+  const onScrolledUpChange = useCallback((v: boolean) => {
+    scrolledUpRef.current = v;
+    setScrolledUp(v);
+    // Down at a gapped window's bottom: its next page, now — unless the
+    // reader asked for the newest, which is on its way instead (toPresentRef).
+    // Paged in under their own send, it pushed the message off the screen.
+    if (!v && !toPresentRef.current) gapPageNowRef.current?.();
+  }, []);
   // The composer's emoji picker is open: it opens over the chevron's corner,
   // and the chevron would sit on top of it (see Composer's
   // onEmojiPickerOpenChange), so the chevron steps aside meanwhile.
@@ -1191,7 +1363,11 @@ export function MessageView({
             onReply={onReply}
             jumpToMessageId={jumpToMessageId}
             jumpKey={jumpKey}
+            jumpLive={jumpLive}
             unreadBoundary={unreadBoundary}
+            tailGapped={tailGapped}
+            toPresentRef={toPresentRef}
+            onLeaveGap={leaveGappedWindow}
             onScrolledUpChange={onScrolledUpChange}
             jumpToNewestRef={jumpToNewestRef}
           />
@@ -1497,6 +1673,9 @@ export function MessageView({
                 // an upload carries on behind the bubble; how the send ends
                 // (real DTO replaces the placeholder, or the bubble flips to
                 // `failed` with Retry) shows there, never here.
+                // Their own message goes to the bottom: a jump still on its
+                // way (a reply quote clicked a moment ago) lands nowhere.
+                supersedeWindowJump(channel.id);
                 await sendMessageOptimistic(channel.id, {
                   content: outgoingContent,
                   files,
@@ -1506,6 +1685,10 @@ export function MessageView({
                   ...(voiceMessage ? { voiceMessage } : {}),
                   ...(encryptAttachmentsForDm ? { encryptAttachmentsForDm } : {}),
                 });
+                // Sent from a window short of the present (a reply jump's):
+                // the message goes to the end of the conversation, so the
+                // present comes in for it (iOS leaveGappedWindow).
+                leaveGappedWindow();
                 setReplyTo(null);
                 return true;
               }}
@@ -1651,7 +1834,11 @@ function Scroller({
   onReply,
   jumpToMessageId,
   jumpKey,
+  jumpLive,
   unreadBoundary,
+  tailGapped,
+  toPresentRef,
+  onLeaveGap,
   onScrolledUpChange,
   jumpToNewestRef,
 }: {
@@ -1668,11 +1855,29 @@ function Scroller({
   /** This jump's navigation (the id plus the location key): a new one for
       the same message scrolls again. */
   jumpKey?: string;
+  /** False once the jump was superseded (MessageView's jumpLive): its target
+      turning up later is never jumped to. */
+  jumpLive?: (key: string) => boolean;
   /** Frozen last-read message id captured when the channel was opened
       (null when it had no unreads). Drives the red "New messages"
       divider, and guild channels land their initial scroll ON the
       divider instead of the bottom (iOS parity). */
   unreadBoundary: string | null;
+  /** The rows are a window that stops short of the newest message (a reply
+      jump's, State.tailGapped): rows that go in at its end are its gap
+      filling in, or a live row landing past the gap — not the newest
+      message for a reader at the bottom to follow down. */
+  tailGapped: boolean;
+  /** The reader asked for the newest message (MessageView's): set here by
+      their own send and the jump to newest; cleared by their own scrolling,
+      a jump, or anything else that takes them up the list. While it holds,
+      the list follows everything that goes in — a gapped window's gap
+      filling in included — on the way to the present. */
+  toPresentRef: { current: boolean };
+  /** Leave a gapped window for the present (MessageView's
+      leaveGappedWindow; nothing when the window isn't gapped): the jump to
+      newest's newest isn't the window's end. */
+  onLeaveGap?: () => void;
   /** Publishes "the user is scrolled away from the newest message" to the
       parent, which owns the jump-to-newest chevron (it's anchored to the
       composer, our sibling — see MessageView). Fed by the same
@@ -1692,8 +1897,45 @@ function Scroller({
   const ref = useRef<HTMLDivElement | null>(null);
   // virtua handle — all programmatic scrolling goes through this.
   const vref = useRef<VirtualizerHandle>(null);
-  /** Are we currently pinned to the bottom? Read before each commit. */
+  /** Within PIN_THRESHOLD_PX of the bottom, as of the last measurement.
+      Display only (the chevron and the pill); following is stuckRef's. */
   const wasPinnedRef = useRef(true);
+  /** The reader is at the bottom and hasn't scrolled away themselves: the
+      ONLY thing that lets the list follow the newest message (appends, the
+      newest row growing, the viewport shrinking). Set at a landing, by their
+      own send, and whenever the list is within STICK_SLOP_PX of the end;
+      cleared the moment they scroll away (wheel, touch, keys, scrollbar) or
+      a jump takes them up. Nothing pulls a reader who is reading back — a
+      notch up included — and a follow is our own scrollTop write, not
+      virtua's scrollToIndex, whose re-snap loop ignores the reader (it keeps
+      re-pinning on every row measured until 150ms pass without one). */
+  const stuckRef = useRef(true);
+  /** When the reader last worked the list's scrolling themselves (wheel,
+      touch, keys, the scrollbar). A scroll away from the end within a
+      moment of it is theirs; any other is ours or virtua's (a landing, a
+      measured row) and leaves stuckRef alone. -Infinity until then, never
+      0: performance.now() starts at the page load, so on a fresh load the
+      open's own landing, a few hundred ms in, counted as theirs and left
+      the list unstuck, short of the end. */
+  const userScrollAtRef = useRef(-Infinity);
+  /** The reader holds the scroll: a finger on the list, or the scrollbar
+      grabbed. Their scroll for as long as it lasts, and no follow under it. */
+  const holdingRef = useRef(false);
+  /** A follow was skipped under the hold: letting go catches it up (if the
+      reader is still stuck). Only then — a quick flick up from the bottom
+      that hasn't yet left the slop when the finger lifts must not be stopped
+      by a scrollTop write. */
+  const followOwedRef = useRef(false);
+  /** scrollTop at the last scroll event: a scroll that moves the list UP,
+      off the end, is a reason to unstick whoever made it (handleScroll).
+      -Infinity until the first: nothing before it counts as a move. */
+  const lastScrollTopRef = useRef(-Infinity);
+  /** The rows were a gapped window at the last commit (tailGapped). */
+  const wasGappedRef = useRef(tailGapped);
+  /** The next commit is our own trim of the oldest rows (maybeTrim): virtua
+      takes it as a shift, dropping their sizes from the start and keeping
+      the distance from the end, as it does a prepend. */
+  const trimShiftRef = useRef(false);
   /** Last value handed to onScrolledUpChange. Pin state is recomputed on
       every scroll event and every commit; only the transitions matter to
       the parent, so de-dupe here rather than leaning on React's
@@ -1709,11 +1951,35 @@ function Scroller({
   const unreadLandedRef = useRef(false);
   /** Newest message id seen last render — detects appends. */
   const prevLastIdRef = useRef<string | null>(null);
+  /** The unsent (`local-`) rows at the last commit: a send of the reader's
+      own is one that is new (see isOwnSend). */
+  const prevUnsentIdsRef = useRef<Set<string>>(new Set());
+  /** Row count seen last render — tells a send confirming in place (the
+      server's copy swapped for our placeholder) from rows added. */
+  const prevCountRef = useRef(0);
   /** Oldest message id seen last render — detects prepends. */
   const oldestIdRef = useRef<string | null>(null);
   /** One-shot guard so a single trip into the scrollback band fires at
       most one load-older. Re-armed when the user leaves the band. */
   const triggerArmedRef = useRef(true);
+  /** A window swapped in around an older message (a reply jump's) left the
+      trigger unarmed for its landing: the reader's first scroll of their own
+      arms it (noteUserScroll). The landing usually sits inside the band, and
+      scrolling up from there never leaves it to re-arm. */
+  const armOnUserScrollRef = useRef(false);
+  /** When a landing at the bottom last went through virtua's scrollToIndex,
+      and the index it went to (see retargetLanding). */
+  const landingAtRef = useRef(-Infinity);
+  const landingIndexRef = useRef(-1);
+  /** When the rows last changed size (the ResizeObserver), and when our last
+      landing scrollToIndex was made: virtua's re-snap loop lives until 150ms
+      pass without either (a row measured at a new size, or a new call). */
+  const resizedAtRef = useRef(-Infinity);
+  const resnapCalledAtRef = useRef(-Infinity);
+  /** When the jump effect last sent the list to a message (scrollToIndex):
+      its landing is under way while virtua's re-snap loop may still run
+      (jumpLanding). */
+  const jumpLandingAtRef = useRef(-Infinity);
   /** Drives the jump-to-bottom pill. */
   const [unreadBelow, setUnreadBelow] = useState(false);
   /** Hide the message list until the first post-switch snap-to-bottom
@@ -1810,6 +2076,9 @@ function Scroller({
   // Virtual item layout: index 0 is the top-of-stream indicator; message
   // groups occupy 1..N, so the last item index === messageGroups.length.
   const lastIndex = messageGroups.length;
+  /** lastIndex as of the latest render, for timers that outlive theirs. */
+  const lastIndexRef = useRef(lastIndex);
+  lastIndexRef.current = lastIndex;
 
   /** Publish the "scrolled away from the newest message" signal upward,
       de-duped to transitions. Separate from setPinned() because the
@@ -1830,15 +2099,241 @@ function Scroller({
     reportScrolledUp(!pinned);
   }
 
-  // Capture pin state before each commit. Reading scroll metrics off our
-  // own container is valid with virtua (it sizes the inner element to the
-  // full virtual height).
+  /** Put the list at its very end, now (before paint when called from a
+      layout effect or a ResizeObserver callback). virtua renders whatever
+      the new offset shows and measures it; the observer below re-sticks if
+      that changes the height, for as long as stuckRef holds. */
+  function stickToBottom() {
+    const el = ref.current;
+    if (!el) return;
+    const end = el.scrollHeight - el.clientHeight;
+    if (end - el.scrollTop > 0.5) el.scrollTop = end;
+  }
+
+  /** Follow the newest message if the reader is stuck at the bottom; under
+      their hold, owe it to the release instead. */
+  function followIfStuck() {
+    if (!stuckRef.current) return;
+    if (holdingRef.current) {
+      followOwedRef.current = true;
+      return;
+    }
+    stickToBottom();
+  }
+
+  /** The reader is working the scroll themselves: from here on a scroll
+      away from the end is theirs (handleScroll unsticks), and the open's
+      "land at the bottom on the first message" no longer applies — it would
+      pull them back down from wherever they went (a cached chat re-opened
+      keeps it armed until something arrives). */
+  function noteUserScroll() {
+    userScrollAtRef.current = performance.now();
+    forceSnapToBottomRef.current = false;
+    // Their own scrolling ends a "take me to the newest" of theirs...
+    toPresentRef.current = false;
+    // ...and arms the load of older history a window swap left unarmed.
+    if (armOnUserScrollRef.current) {
+      armOnUserScrollRef.current = false;
+      triggerArmedRef.current = true;
+    }
+  }
+
+  /**
+   * Land at the conversation's very end through virtua, whose loop holds it
+   * there while the rows measure — past the last row's end (PAST_END_PX), so
+   * the browser clamps every snap to the real end. virtua's own "end" is the
+   * last row's end by its size table: estimates for rows not measured yet,
+   * the scroller's bottom padding left out. A landing there stopped short by
+   * tens of pixels, and a snap there from the very end took the list UP,
+   * which handleScroll reads as the reader leaving it: nothing followed after
+   * (seen on the present replacing a gapped window: 35px up, unstuck).
+   */
+  function landAtEndViaVirtua(index: number) {
+    vref.current?.scrollToIndex(index, { align: 'end', offset: PAST_END_PX });
+  }
+
+  /** A landing at the bottom went through virtua's scrollToIndex(index). */
+  function noteLanding(index: number) {
+    landingAtRef.current = performance.now();
+    resnapCalledAtRef.current = landingAtRef.current;
+    landingIndexRef.current = index;
+  }
+
+  /** virtua re-scrolls to a scrollToIndex's index each time a row is
+      measured, until 150ms pass without one. After a landing at the bottom
+      (the open's, the present's), rows added meanwhile put that index above
+      the end, and the loop took a reader stuck at the bottom back up a
+      group — which handleScroll takes for a move away (a photo in the new
+      group loading was enough). The jump to newest's smooth scroll, still on
+      its way, would end there too. A new scrollToIndex cancels the last
+      one's, so a follow in that time retargets it at the new last group.
+      Only while that loop may still be running (a row resized, or the
+      landing made, within its 150ms): one that has ended is left ended, as a new loop would pull a
+      reader who starts scrolling up back down for as long as rows go on
+      measuring. Never a landing elsewhere (a jump, the unread divider):
+      those own the place. */
+  function retargetLanding() {
+    if (holdingRef.current || landingIndexRef.current === lastIndex) return;
+    const now = performance.now();
+    if (now - landingAtRef.current >= LANDING_LOOP_MS) return;
+    if (now - Math.max(resizedAtRef.current, resnapCalledAtRef.current) > VIRTUA_RESNAP_IDLE_MS) return;
+    landingIndexRef.current = lastIndex;
+    resnapCalledAtRef.current = now;
+    landAtEndViaVirtua(lastIndex);
+  }
+
+  /** After a landing that unsticks (a jump, the unread divider): one that
+      could not move the list — its row already in view at the bottom, or
+      rows too few to scroll — fires no scroll event, so nothing said the
+      reader was still at the end, and the next message stayed below the
+      fold behind the pill. Once the landing has had time to settle. */
+  function restickIfAtEnd() {
+    const check = (tries: number) =>
+      window.setTimeout(() => {
+        const el = ref.current;
+        if (!el || stuckRef.current || holdingRef.current) return;
+        // A jump's landing still settling: where the list ends up is still
+        // to come (see jumpLanding).
+        if (jumpLanding() && tries < 8) {
+          check(tries + 1);
+          return;
+        }
+        if (performance.now() - userScrollAtRef.current < 700) {
+          // Input of the reader's a moment ago — often the very tap on the
+          // quote that started the jump: decided once they have been still a
+          // moment, when a scroll of theirs away from the end shows.
+          if (tries < 8) check(tries + 1);
+          return;
+        }
+        if (el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_SLOP_PX) stuckRef.current = true;
+      }, 300);
+    check(0);
+  }
+
+  /** A jump's landing is under way: virtua re-snaps to its row as rows
+      measure, until they stop (VIRTUA_RESNAP_IDLE_MS), for at most
+      LANDING_LOOP_MS. Meanwhile the list can pass by, or start at, the end —
+      a chat's first window not yet measured is barely taller than the list,
+      and a window swapped in under a reader at the bottom of a longer one
+      clamps their place to its end. Read as the reader stuck there, the next
+      row to measure had the follow carry them to the bottom, off the message
+      they jumped to ("I see it for a second, then it vanishes"). The landing
+      over, restickIfAtEnd decides. */
+  function jumpLanding(): boolean {
+    const now = performance.now();
+    const at = jumpLandingAtRef.current;
+    if (now - at >= LANDING_LOOP_MS) return false;
+    // The reader's own scrolling since the jump ends it: where the list is
+    // now is theirs (the tap or click that started the jump came before it).
+    if (userScrollAtRef.current >= at) return false;
+    return now - Math.max(at, resizedAtRef.current) <= VIRTUA_RESNAP_IDLE_MS;
+  }
+
+  const trimChannelMessages = useAppStateSelector((v) => v.trimChannelMessages);
+  /** Stuck at the bottom with more rows than TRIM_AT_BOTTOM_PAST: back to
+      the store's cap, from the oldest end. Not under the reader's hold, nor
+      while an older page loads (the store refuses that too). */
+  function maybeTrim() {
+    if (!stuckRef.current || holdingRef.current || loadingOlder) return;
+    if (!messages || messages.length <= TRIM_AT_BOTTOM_PAST) return;
+    trimShiftRef.current = true;
+    trimChannelMessages(channelId, MESSAGES_CAP);
+    // Should the store have nothing to drop after all, the shift must not
+    // carry over to the next change, an append (virtua would put the new
+    // row's size at the start).
+    requestAnimationFrame(() => {
+      trimShiftRef.current = false;
+    });
+  }
+
+  /** The finger lifted / the scrollbar let go: their scroll's momentum is
+      still theirs (noteUserScroll), and a follow owed under the hold runs. */
+  function releaseHold() {
+    if (!holdingRef.current) return;
+    holdingRef.current = false;
+    noteUserScroll();
+    if (followOwedRef.current) {
+      followOwedRef.current = false;
+      if (stuckRef.current) stickToBottom();
+    }
+  }
+
+  // Re-measure the chevron's pin state after each commit. Reading scroll
+  // metrics off our own container is valid with virtua (it sizes the inner
+  // element to the full virtual height).
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     setPinned(distance < PIN_THRESHOLD_PX);
   });
+
+  // Keep a stuck reader at the end as the list changes size under them: a
+  // new row measured, the newest row growing (a reaction, its receipt, an
+  // embed, a photo decoding), the viewport shrinking (the composer gaining a
+  // line, a bar above it, a phone keyboard). Observes the scroll container
+  // and virtua's inner element, re-attached whenever the container element
+  // itself changes (skeleton → list). The callback runs after layout and
+  // before paint, so the reader never sees the list off the end. Not under
+  // the reader's hold (followIfStuck: letting go catches up).
+  const scrollerKind = !loaded || !messages ? 'skeleton' : messages.length === 0 ? 'empty' : 'list';
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || scrollerKind !== 'list' || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      resizedAtRef.current = performance.now();
+      followIfStuck();
+    });
+    ro.observe(el);
+    const inner = el.firstElementChild;
+    if (inner) ro.observe(inner);
+    return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scrollerKind]);
+
+  // Something else is taking the list to a row (Pins, Search: see
+  // lib/messageListScroll): the reader is leaving the end, as for a jump.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || scrollerKind !== 'list') return;
+    const onLeaving = () => {
+      forceSnapToBottomRef.current = false;
+      stuckRef.current = false;
+      toPresentRef.current = false;
+      restickIfAtEnd();
+    };
+    el.addEventListener(LEAVING_END_EVENT, onLeaving);
+    return () => el.removeEventListener(LEAVING_END_EVENT, onLeaving);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scrollerKind]);
+
+  // The keyboard scrolls the list too (PageUp, the arrows, Home, Space) once
+  // it has the page's focus — the keydown then lands on the body, not on us —
+  // and a grabbed scrollbar can be let go of anywhere. Typing in a field
+  // scrolls nothing here.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!SCROLL_KEYS.has(e.key)) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      noteUserScroll();
+    };
+    // A grabbed scrollbar's mouse only. A finger's hold ends with the touch
+    // (onTouchEnd): the browser cancels a touch's pointer as soon as it
+    // starts to pan, which ended the hold at the start of every drag.
+    const onPointerEnd = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse') releaseHold();
+    };
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('pointerup', onPointerEnd, true);
+    window.addEventListener('pointercancel', onPointerEnd, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('pointerup', onPointerEnd, true);
+      window.removeEventListener('pointercancel', onPointerEnd, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Keep shift on only while a load-older is in flight; reset once the
   // prepend (or a no-op/exhausted load) has settled. Runs after the
@@ -1847,18 +2342,30 @@ function Scroller({
     if (!loadingOlder) setShiftPrepend(false);
   }, [loadingOlder]);
 
-  // Channel switch + prepend/append handling. All programmatic scrolling
-  // goes through virtua's scrollToIndex; prepend stability is handled by
-  // the `shiftPrepend` prop above.
+  // Channel switch + prepend/append handling. Landings go through virtua's
+  // scrollToIndex; following a reader stuck at the bottom is our own
+  // scrollTop write (stickToBottom); prepend stability is handled by the
+  // `shiftPrepend` prop above.
   useLayoutEffect(() => {
     // Channel switch: reset bookkeeping and snap to the newest message.
     if (channelId !== prevChannelRef.current) {
       prevChannelRef.current = channelId;
       oldestIdRef.current = messages?.[0]?.id ?? null;
       prevLastIdRef.current = messages?.[messages.length - 1]?.id ?? null;
+      prevCountRef.current = messages?.length ?? 0;
+      prevUnsentIdsRef.current = unsentIds(messages);
       triggerArmedRef.current = true;
       forceSnapToBottomRef.current = true;
       unreadLandedRef.current = false;
+      // Landing at the bottom: stuck there (the divider landing below
+      // unsticks). Nothing the reader did in the last chat carries over.
+      stuckRef.current = true;
+      toPresentRef.current = false;
+      armOnUserScrollRef.current = false;
+      userScrollAtRef.current = -Infinity;
+      lastScrollTopRef.current = -Infinity;
+      jumpLandingAtRef.current = -Infinity;
+      wasGappedRef.current = tailGapped;
       setShiftPrepend(false);
       setUnreadBelow(false);
       // Hide the chevron across the switch. virtua applies scrollToIndex
@@ -1877,7 +2384,9 @@ function Scroller({
       if (!isDMKind && unreadGroupIndex !== null && messageGroups.length > 0) {
         unreadLandedRef.current = true;
         forceSnapToBottomRef.current = false;
+        stuckRef.current = false;
         vref.current?.scrollToIndex(unreadGroupIndex + 1, { align: 'start' });
+        restickIfAtEnd();
         setBottomReady(true);
         return;
       }
@@ -1890,7 +2399,8 @@ function Scroller({
       // Synchronous pre-paint snap for the cached-messages case: virtua
       // positions at its best estimate for the last index before the
       // browser paints, so the very first (hidden) frame is at bottom.
-      vref.current?.scrollToIndex(messageGroups.length, { align: 'end' });
+      landAtEndViaVirtua(messageGroups.length);
+      noteLanding(messageGroups.length);
       // Then a short chase: images/embeds grow rows after the first
       // commit and virtua keeps adjusting as it measures. We REVEAL only
       // once the list is confirmed pinned at the bottom (checked on the
@@ -1918,8 +2428,13 @@ function Scroller({
           const el = ref.current;
           if (!el) { setBottomReady(true); return; }
           const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-          if (forceSnapToBottomRef.current || distance < 400) {
-            vref.current?.scrollToIndex(messageGroups.length, { align: 'end' });
+          // Not once the reader has scrolled away (stuckRef): the chase is
+          // for rows sizing after the landing, not for pulling them back.
+          // The last group as of now (lastIndexRef), not as of the switch:
+          // a group that arrived since would be scrolled back above.
+          if (stuckRef.current && (forceSnapToBottomRef.current || distance < 400)) {
+            landAtEndViaVirtua(lastIndexRef.current);
+            noteLanding(lastIndexRef.current);
           }
           revealIfPinned();
           chase(rest);
@@ -1929,62 +2444,172 @@ function Scroller({
       return;
     }
 
-    // Prepend detection — oldest id changed to an older snowflake.
-    // local-* optimistic ids aren't numeric; treat those as "not older".
-    const newOldest = messages?.[0]?.id ?? null;
-    const isPrepend =
-      !!newOldest &&
-      !!oldestIdRef.current &&
-      newOldest !== oldestIdRef.current &&
-      isNumericId(newOldest) &&
-      isNumericId(oldestIdRef.current) &&
-      BigInt(newOldest) < BigInt(oldestIdRef.current);
+    // Our own trim (maybeTrim) has gone in: virtua took it as a shift.
+    trimShiftRef.current = false;
+    // The window was gapped going into this commit (see the follow below).
+    const wasGapped = wasGappedRef.current;
+    wasGappedRef.current = tailGapped;
+
+    const prevLast = prevLastIdRef.current;
+    const prevCount = prevCountRef.current;
+    // Prepend detection — oldest id changed to an older snowflake: older
+    // rows above the ones held, or a window around an older message in
+    // their place (lib/messageListScroll rowsChange). local-* optimistic ids
+    // aren't numeric; treat those as "not older".
+    const change = rowsChange(oldestIdRef.current, prevLast, messages ?? []);
+    const isPrepend = change === 'prepend' || change === 'older-window';
     if (isPrepend) {
-      // virtua kept us anchored via shift; just re-arm-gate the trigger.
+      // Nothing loads from the top band right away: under an older page
+      // virtua keeps the place via shift, and the trigger re-arms once the
+      // reader leaves the band; under a window swapped in, its landing (a
+      // jump's) must load nothing.
       triggerArmedRef.current = false;
+      // That landing usually sits inside the band, from where scrolling up
+      // never leaves it to re-arm: older history never loaded, and the
+      // window's top looked like the start of the conversation. The reader's
+      // own first scroll — wheel, touch, keys, the scrollbar — arms it. So
+      // for a window that comes in around rows already held, which reads as
+      // a prepend: a chat's first window around the live rows it gathered
+      // before it was opened (a mention's), too short to leave the band
+      // from. Only the older-page loader's own prepend (shiftPrepend) re-arms
+      // as the reader leaves the band.
+      if (change === 'older-window' || (change === 'prepend' && !shiftPrepend)) {
+        armOnUserScrollRef.current = true;
+      }
     }
-    oldestIdRef.current = newOldest;
+    oldestIdRef.current = messages?.[0]?.id ?? null;
 
     // Append detection — newest id changed (and it isn't a prepend).
     const newLast = messages?.[messages.length - 1]?.id ?? null;
-    const isAppend = !!newLast && newLast !== prevLastIdRef.current && !isPrepend;
+    const isAppend = !!newLast && newLast !== prevLast && !isPrepend;
+    // Our own placeholder confirming: the server's copy takes its place, so
+    // the newest id changes with no new row. Not a send — the send took the
+    // reader down when its placeholder went in, and they may have scrolled
+    // up since (a photo's upload takes seconds): as 'own' the confirmation
+    // pulled them back down. iOS counts an append only when rows are added.
+    // (Rows added in the same commit make it an append as usual.)
+    const confirmed =
+      isAppend &&
+      !!prevLast &&
+      !isNumericId(prevLast) &&
+      !!messages &&
+      messages.length <= prevCount &&
+      !messages.some((m) => m.id === prevLast);
     // A pet notice counts as its actor's: the daily check's 'asleep' /
     // 'ran_away' name user A as author but were caused by no one, and alone
     // they never raise the pill (see appendScrollKind).
     const appendKind =
-      isAppend && messages ? appendScrollKind(messages, prevLastIdRef.current, selfId) : null;
-    const isOwnAppend = appendKind === 'own';
+      isAppend && !confirmed && messages ? appendScrollKind(messages, prevLast, selfId) : null;
+    // A send to watch land is one from THIS client: its optimistic `local-`
+    // row going in (every composer send has one, sendMessageOptimistic). A
+    // row of the reader's that arrives already sent — from their phone, a
+    // scheduled message going out, a forward — is no send of theirs here.
+    // Nor is the page that fills a reply jump's gap (tailGapped), whose
+    // newest row is often the very reply whose quote they clicked: as 'own'
+    // it snapped the list down off the original, which "vanished".
+    // And only one going in now (isOwnSendGoingIn): a bubble already there
+    // that became the last row is none.
+    const isOwnSend = isOwnSendGoingIn(appendKind, newLast, prevUnsentIdsRef.current);
     prevLastIdRef.current = newLast;
+    prevCountRef.current = messages?.length ?? 0;
+    prevUnsentIdsRef.current = unsentIds(messages);
 
     // First append after a switch: land at bottom regardless of stale pin.
+    // (Unarmed by the reader's own scrolling, noteUserScroll.)
     if (forceSnapToBottomRef.current && isAppend) {
       // Guild channel whose messages arrived AFTER the switch: land on the
       // unread divider rather than the bottom (see the switch branch above).
       if (!isDMKind && unreadGroupIndex !== null) {
         unreadLandedRef.current = true;
         forceSnapToBottomRef.current = false;
+        stuckRef.current = false;
+        toPresentRef.current = false;
         vref.current?.scrollToIndex(unreadGroupIndex + 1, { align: 'start' });
+        restickIfAtEnd();
         return;
       }
-      vref.current?.scrollToIndex(lastIndex, { align: 'end' });
+      landAtEndViaVirtua(lastIndex);
+      noteLanding(lastIndex);
       forceSnapToBottomRef.current = false;
+      stuckRef.current = true;
       setUnreadBelow(false);
       return;
     }
-    // Own send: always jump to the bottom to watch it land.
-    if (isOwnAppend) {
-      vref.current?.scrollToIndex(lastIndex, { align: 'end' });
+    // Own send: always to the bottom to watch it land, and stuck there —
+    // on to the present, should this be a gapped window (MessageView leaves
+    // it for the present; toPresentRef has the list follow everything in).
+    if (isOwnSend) {
+      stuckRef.current = true;
+      toPresentRef.current = true;
+      stickToBottom();
+      retargetLanding();
       setUnreadBelow(false);
       return;
     }
-    // Pinned: stay pinned on append (never snap on a prepend).
-    if (wasPinnedRef.current && !isPrepend) {
-      vref.current?.scrollToIndex(lastIndex, { align: 'end' });
+    // Never on a prepend (virtua's shift keeps the reader's place).
+    if (isPrepend) return;
+    // The present took a gapped window's place (the reader's send or the
+    // jump to newest left it — MessageView's leaveGappedWindow — or a load
+    // fell back to the newest page): the reader's place went with the rows,
+    // so the list lands at the bottom. iOS parity (AppStore
+    // presentWindowToken, landAtPresent). A jump's own window is gapped, and
+    // brings its own anchor — as does a jump to one of these rows still to
+    // be made (the jump effect below runs after this one).
+    const jumpTo = jumpToMessageId ? (jumpKey ?? jumpToMessageId) : null;
+    const jumpPending =
+      !!jumpTo &&
+      jumpedForRef.current !== jumpTo &&
+      (jumpLive?.(jumpTo) ?? true) &&
+      !!messages?.some((m) => m.id === jumpToMessageId);
+    if (wasGapped && !tailGapped && change === 'replaced' && !jumpPending) {
+      stuckRef.current = true;
+      if (holdingRef.current) {
+        followOwedRef.current = true;
+      } else {
+        stickToBottom();
+        // Through virtua as well, as the open's landing is: a new
+        // scrollToIndex drops the jump to newest's smooth scroll should it
+        // still be on its way to the old window's last group (now a row
+        // somewhere up this one), and holds the end while the rows measure.
+        landAtEndViaVirtua(lastIndex);
+        noteLanding(lastIndex);
+      }
       setUnreadBelow(false);
-    } else if (isAppend && appendKind !== 'quiet') {
+      return;
+    }
+    // The reader asked for the newest (their own send, the jump to newest)
+    // and hasn't scrolled since: stuck to it, whatever goes in.
+    if (toPresentRef.current) stuckRef.current = true;
+    // A gapped window (a reply jump's) that grew: its gap filling in — a
+    // page of the rows between it and the present, which the poll asks for
+    // once the reader is down at the window's bottom — or a live row landing
+    // past the gap. Neither is the newest message, there for a reader at the
+    // bottom to be carried down to: followed, every page threw them on past
+    // the rows they hadn't read yet, page after page. They go in below the
+    // reader, who reads on into them; no pill for history. (Rows added:
+    // our own send confirming in place is no growth.) Unless the reader
+    // asked for the newest: then the list goes on down with them, and their
+    // own message stays in view at the end instead of being pushed below
+    // the page.
+    if (wasGapped && (messages?.length ?? 0) > prevCount && !toPresentRef.current) {
+      stuckRef.current = false;
+      return;
+    }
+    // Stuck at the bottom: follow — a new row, or the newest row changing
+    // (the observer re-sticks once it has measured). Anyone else is left
+    // exactly where they are, told about new rows by the pill.
+    if (stuckRef.current) {
+      followIfStuck();
+      retargetLanding();
+      setUnreadBelow(false);
+      maybeTrim();
+    } else if (isAppend && appendKind !== null && appendKind !== 'quiet') {
       setUnreadBelow(true);
     }
-  }, [channelId, messages, selfId, lastIndex]);
+    // tailGapped: the gap closing with nothing to add (an empty last page)
+    // must still reach wasGappedRef, or the next message was taken for gap.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channelId, messages, selfId, lastIndex, tailGapped]);
 
   // Jump-to-message: bring the target group into the mounted range so the
   // parent's flash-highlight (which queries the live DOM) can find it.
@@ -1996,11 +2621,32 @@ function Scroller({
     }
     const key = jumpKey ?? jumpToMessageId;
     if (jumpedForRef.current === key) return;
+    // The reader asked for something else since (jumpLive): used up unfired.
+    if (jumpLive && !jumpLive(key)) {
+      jumpedForRef.current = key;
+      return;
+    }
     const gi = messageGroups.findIndex((g) => g.some((m) => m.id === jumpToMessageId));
-    if (gi < 0) return;
+    // Not before the list is there (the chat's skeleton, rows it gathered
+    // live): used up then, the jump never fired once its window landed.
+    if (gi < 0 || !vref.current) return;
     jumpedForRef.current = key;
+    // The jump owns the position now. An open's "snap to the bottom on the
+    // first append" still armed — a cached chat re-opened lands without one
+    // — would otherwise take the next row that arrives, of anyone's, and
+    // pull the reader off the message they jumped to; and so would a follow
+    // from the bottom they jumped from, or one they asked for before it.
+    forceSnapToBottomRef.current = false;
+    stuckRef.current = false;
+    toPresentRef.current = false;
     // +1 for the header item at index 0.
     vref.current?.scrollToIndex(gi + 1, { align: 'center' });
+    jumpLandingAtRef.current = performance.now();
+    // That replaced any landing's re-snap loop with its own, which no
+    // follow may retarget (retargetLanding).
+    landingAtRef.current = -Infinity;
+    restickIfAtEnd();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jumpToMessageId, jumpKey, messageGroups]);
 
   /**
@@ -2015,6 +2661,29 @@ function Scroller({
     const pinned = distance < PIN_THRESHOLD_PX;
     setPinned(pinned);
     if (pinned && unreadBelow) setUnreadBelow(false);
+    // Stuck again at the end, however they got there. Unstuck by their own
+    // scroll away from it, or by any scroll that takes the list UP off the
+    // end: no follow or landing of ours moves it up, and virtua holding its
+    // place as rows above are measured keeps the distance from the end —
+    // what does is something taking the reader up the list for them (a
+    // find-in-page match, focus moving to a row above), or the momentum of
+    // a drag of theirs long after their finger set it going.
+    const top = el.scrollTop;
+    const movedUp = top < lastScrollTopRef.current - 1;
+    lastScrollTopRef.current = top;
+    if (distance <= STICK_SLOP_PX) {
+      if (!jumpLanding()) stuckRef.current = true;
+    } else if (
+      movedUp ||
+      holdingRef.current ||
+      // A scroll within a moment of the reader's own is theirs — unless they
+      // have asked for the newest since (toPresentRef, which their scrolling
+      // clears): the jump to newest's smooth scroll is ours.
+      (!toPresentRef.current && performance.now() - userScrollAtRef.current < 700)
+    ) {
+      stuckRef.current = false;
+      toPresentRef.current = false;
+    }
 
     // Prefetch the next older page ~1.5 viewports BEFORE the top, so the page
     // is usually already in state when the user reaches the top (no visible
@@ -2029,16 +2698,46 @@ function Scroller({
     triggerArmedRef.current = false;
     // Anchor to the end so the incoming prepend doesn't lurch the view.
     setShiftPrepend(true);
-    void loadOlderMessages(channelId).catch(() => {
-      // Re-arm so a manual scroll-up can retry. shift resets via the
-      // loadingOlder effect once the reducer clears the loading flag.
-      triggerArmedRef.current = true;
-    });
+    void loadOlderMessages(channelId).then(
+      (r) => {
+        // Fetched for a window replaced meanwhile, the page went nowhere:
+        // the next scroll up asks again, for the rows there now.
+        if (r.dropped) triggerArmedRef.current = true;
+      },
+      () => {
+        // Re-arm so a manual scroll-up can retry. shift resets via the
+        // loadingOlder effect once the reducer clears the loading flag.
+        triggerArmedRef.current = true;
+      },
+    );
   }
 
   /** Jump-to-bottom (pill, and the composer-anchored chevron). */
   function scrollToBottom() {
+    // Asked for the newest: stuck to it from here, so what arrives during
+    // the smooth scroll, or a landing a row short, still ends at the end.
+    stuckRef.current = true;
+    toPresentRef.current = true;
+    // In a gapped window (a reply jump's) the newest isn't its end: the
+    // present comes in for it (MessageView), and the list lands on it, as
+    // iOS's jump button does. Each tap used to page one gap page in, under
+    // a reader it then left behind.
+    onLeaveGap?.();
+    if (tailGapped) {
+      // The landing is the present's own (the layout effect's "present took
+      // a gapped window's place"). No smooth scroll toward this window's end
+      // meanwhile: its target is a row the present replaces, and virtua
+      // keeps the range it froze for that scroll, and holds back its own
+      // position fixes, until the scroll ends — after the present had
+      // landed. Seen once: the list at the very end, its rows drawn far up
+      // the list, nothing in view until the reader scrolled.
+      setUnreadBelow(false);
+      return;
+    }
     vref.current?.scrollToIndex(messageGroups.length, { align: 'end', smooth: true });
+    // Its target is this last group: one arriving before the smooth scroll
+    // ends would be left below it (retargetLanding).
+    noteLanding(messageGroups.length);
     setUnreadBelow(false);
   }
 
@@ -2086,12 +2785,49 @@ function Scroller({
     <div className="flex-1 min-h-0 relative">
       <div
         ref={ref}
+        // The message list, for lookups of its own rows (Pins, Search, the
+        // jump's flash: lib/messageListScroll findMessageListRow).
+        data-message-list=""
         onScroll={handleScroll}
+        // The reader working the scroll themselves (see stuckRef): a scroll
+        // away from the end from here on is theirs, and nothing follows under
+        // a finger or a grabbed scrollbar.
+        onWheel={noteUserScroll}
+        onTouchStart={(e) => {
+          holdingRef.current = true;
+          followOwedRef.current = false;
+          noteUserScroll();
+          // A touch ends on the element it began on, even once that row has
+          // left the list under the finger (virtua unmounts a row dragged
+          // past its range; a send's row remounts as it confirms) — and from
+          // a detached element the touchend never reaches onTouchEnd below.
+          // The hold then lasted until the next touch: nothing followed, and
+          // no pill told of what arrived. So the element itself is listened
+          // to as well (a second releaseHold does nothing).
+          const target = e.target;
+          const end = () => {
+            target.removeEventListener('touchend', end);
+            target.removeEventListener('touchcancel', end);
+            releaseHold();
+          };
+          target.addEventListener('touchend', end);
+          target.addEventListener('touchcancel', end);
+        }}
+        onTouchEnd={releaseHold}
+        onTouchCancel={releaseHold}
+        onPointerDown={(e) => {
+          // The scroller's own box — its scrollbar — not a row inside it.
+          if (e.pointerType === 'mouse' && e.target === e.currentTarget) {
+            holdingRef.current = true;
+            followOwedRef.current = false;
+            noteUserScroll();
+          }
+        }}
         className={`absolute inset-0 overflow-y-auto scrollbar-thin px-4 ${
           receiptEndsList ? '' : 'pb-2'
         } ${bottomReady ? '' : 'opacity-0'}`}
       >
-        <Virtualizer ref={vref} scrollRef={ref} shift={shiftPrepend}>
+        <Virtualizer ref={vref} scrollRef={ref} shift={shiftPrepend || trimShiftRef.current}>
           {[
             // Item 0: top-of-stream indicator (loading older / beginning).
             <div key="__top">

@@ -35,6 +35,7 @@ import { ModalHeader } from '../lib/ModalHeader';
 import { MessageItem } from './MessageItem';
 import { parseSearchQuery, dateBoundToSnowflake } from '../lib/searchQuery';
 import { useGoneMessages, withoutGone } from '../lib/useGoneMessages';
+import { findMessageListRow, scrollMessageRowIntoView } from '../lib/messageListScroll';
 
 const DEBOUNCE_MS = 300;
 // Stable empty fallbacks so the selectors' `?? EMPTY` keeps a constant
@@ -81,6 +82,7 @@ export function SearchPanel({
     channel.guildId ? (v.state.membersByGuild[channel.guildId] ?? EMPTY_MEMBERS) : EMPTY_MEMBERS,
   );
   const channelMessages = useAppStateSelector((v) => v.state.messagesByChannel[channel.id] ?? EMPTY_MSGS);
+  const supersedeWindowJump = useAppStateSelector((v) => v.supersedeWindowJump);
   const guildChannels = useAppStateSelector((v) =>
     channel.guildId ? (v.state.channelsByGuild[channel.guildId] ?? EMPTY_CHS) : EMPTY_CHS,
   );
@@ -247,17 +249,26 @@ export function SearchPanel({
       }
       return;
     }
-    const el = document.querySelector(`[data-message-id="${m.id}"]`);
-    if (!el) {
-      toasts.push(
-        'Result is older than the loaded scroll-back; can’t jump directly',
-        'info',
-      );
-      return;
+    // The list's own row for the result — looked up inside the list: this
+    // panel renders a copy of every result with the same data-message-id,
+    // and a document-wide lookup found that copy whenever the list's row
+    // wasn't rendered.
+    const el = findMessageListRow(m.id);
+    if (el) {
+      // Shown where it is: a jump still on its way (a reply quote clicked a
+      // moment ago) would land over it.
+      supersedeWindowJump(channel.id);
+      scrollMessageRowIntoView(el);
+      el.classList.add('jump-highlight');
+      setTimeout(() => el.classList.remove('jump-highlight'), 1500);
+    } else {
+      // Not rendered in the list (out of its range, or not loaded): the
+      // jump-to-message route a reply quote takes (MessageView loads the
+      // window around it if need be, scrolls to it and flashes it).
+      navigate(`/channels/${channel.guildId ?? '@me'}/${channel.id}/${m.id}`, {
+        state: { replyJump: true },
+      });
     }
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    el.classList.add('jump-highlight');
-    setTimeout(() => el.classList.remove('jump-highlight'), 1500);
     onClose();
   }
 

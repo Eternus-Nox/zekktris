@@ -12,13 +12,14 @@
  * extra Map<channelId, Message[]> warm even when no one is looking.
  *
  * Click a pin → scroll the main message stream to that message and
- * close the panel. Implemented via `data-message-id` lookup on the
- * Scroller's DOM. If the message isn't currently in the visible
- * scroll-back window (older than the last 200 messages), we open the
- * panel-side rendering and don't try to scroll — a future polish round
- * could load messages around that ID and jump to it.
+ * close the panel. A row the list has rendered is found by its
+ * `data-message-id` inside the list (lib/messageListScroll) and scrolled
+ * into view; any other — out of the list's rendered range, or not loaded
+ * at all — goes by the jump-to-message route, as a reply quote does, which
+ * loads the window around it if need be, scrolls to it and flashes it.
  */
 import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { ApiError, type Channel, type Message } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
@@ -26,6 +27,7 @@ import { useToasts } from '../state/Toasts';
 import { Pin } from '../lib/icons';
 import { ModalHeader } from '../lib/ModalHeader';
 import { MessageItem } from './MessageItem';
+import { findMessageListRow, scrollMessageRowIntoView } from '../lib/messageListScroll';
 
 export function PinPanel({
   channel,
@@ -35,8 +37,9 @@ export function PinPanel({
   onClose: () => void;
 }) {
   const { rest, user } = useAuth();
-  const { state } = useAppState();
+  const { state, supersedeWindowJump } = useAppState();
   const toasts = useToasts();
+  const navigate = useNavigate();
   const [pinned, setPinned] = useState<Message[] | null>(null);
 
   // Re-fetch on mount + whenever the bump timestamp changes (pin/unpin
@@ -65,20 +68,28 @@ export function PinPanel({
   }, [channel.id, bumpAt]);
 
   function jumpTo(messageId: string) {
-    // The main message stream lives outside this panel; we use the
-    // shared `data-message-id` DOM attribute to find the bubble, scroll
-    // it into view, and briefly highlight it. If the message isn't in
-    // the DOM (older than the loaded window), the lookup is a no-op
-    // and we leave the panel open so the user can still see the pin.
-    const el = document.querySelector(`[data-message-id="${messageId}"]`);
-    if (!el) {
-      toasts.push('Pinned message is older than the loaded scroll-back', 'info');
-      return;
+    // The main message stream lives outside this panel. Its own row for the
+    // pin — looked up inside the list: this panel renders a copy of every
+    // pin with the same data-message-id, and a document-wide lookup found
+    // that copy whenever the list's row wasn't rendered — is scrolled into
+    // view and briefly highlighted.
+    const el = findMessageListRow(messageId);
+    if (el) {
+      // Shown where it is: a jump still on its way (a reply quote clicked a
+      // moment ago) would land over it.
+      supersedeWindowJump(channel.id);
+      scrollMessageRowIntoView(el);
+      // Flash highlight: add a class for a few hundred ms, then clear.
+      el.classList.add('jump-highlight');
+      setTimeout(() => el.classList.remove('jump-highlight'), 1500);
+    } else {
+      // Not rendered in the list (out of its range, or not loaded): the
+      // jump-to-message route a reply quote takes (MessageView loads the
+      // window around it if need be, scrolls to it and flashes it).
+      navigate(`/channels/${channel.guildId ?? '@me'}/${channel.id}/${messageId}`, {
+        state: { replyJump: true },
+      });
     }
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    // Flash highlight: add a class for a few hundred ms, then clear.
-    el.classList.add('jump-highlight');
-    setTimeout(() => el.classList.remove('jump-highlight'), 1500);
     onClose();
   }
 

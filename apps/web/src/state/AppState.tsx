@@ -26,6 +26,7 @@ import {
   useMemo,
   useReducer,
   useRef,
+  useState,
   type ReactNode,
 } from 'react';
 // Use the selector-aware context from `use-context-selector` instead
@@ -85,6 +86,7 @@ import {
   setSystemHangupHandler,
 } from '../lib/voice';
 import { playMessagePing } from '../lib/sounds';
+import { createWindowAsks } from '../lib/windowAsks';
 import { showDesktopNotification } from '../lib/desktopNotify';
 import { getNotifyPrefs } from '../lib/notifyPrefs';
 import {
@@ -150,10 +152,22 @@ interface State {
   guildsById: Record<string, Guild>;
   /** channels per guild, ordered by category/position. Loaded lazily. */
   channelsByGuild: Record<string, Channel[]>;
-  /** messages per channel, oldest→newest. Loaded lazily, capped at 200. */
+  /** messages per channel, oldest→newest. Loaded lazily; capped at 200,
+      except while on screen (onScreenChannels). */
   messagesByChannel: Record<string, Message[]>;
   /** Per-channel "we've fetched this at least once" flag. */
   loadedChannels: Set<string>;
+  /**
+   * Chats on screen now (a MessageView holds each while mounted on it). Their
+   * rows are never trimmed to MESSAGES_CAP as messages arrive: the trim drops
+   * the oldest rows, and those are the ones a reader scrolled up is reading
+   * — the history they paged in went at the next message to arrive, and
+   * every row after slid the list on by one under them ("it pushes me back
+   * down to where I can't see previous messages"). The list trims an open
+   * chat itself, while its reader is at the bottom (MESSAGES_TRIM); a closed
+   * one is trimmed again by its first append.
+   */
+  onScreenChannels: Set<string>;
   /**
    * Channels for which we've fetched older messages and got fewer
    * results than requested — the channel head has been reached, so
@@ -178,6 +192,25 @@ interface State {
    * joins THIS row to the tail clears the mark.
    */
   tailFrontier: Record<string, string>;
+  /**
+   * Per channel, how many times its oldest rows were replaced or trimmed
+   * away (MESSAGES_SET, MESSAGES_TRIM, the cap, a closed chat's cache
+   * dropped) — not deleted or expired: rows gone for good leave an older
+   * page fetched before them bordering the next. With windowEpoch (RESET's
+   * count) it stamps the window an older page was asked for
+   * (windowFrontStamp); MESSAGES_PREPEND drops a page whose window is gone.
+   */
+  windowFront: Record<string, number>;
+  windowEpoch: number;
+  /**
+   * Per channel, how many times its window was replaced outright
+   * (MESSAGES_SET, a closed chat's cache dropped) — not trimmed. With
+   * windowEpoch it stamps the window a reconnect's heal was fetched for
+   * (windowSetStamp): a heal keeps whatever is older than its page, so a trim
+   * meanwhile is no reason to drop it (the trimmed rows are just not there to
+   * keep), while a replaced window is no longer the one it was anchored in.
+   */
+  windowSet: Record<string, number>;
   /**
    * Channels currently fetching older messages. Used by the Scroller
    * to suppress re-entrancy (avoid firing two fetches at once when the
@@ -419,9 +452,13 @@ const initialState: State = {
   channelsByGuild: {},
   messagesByChannel: {},
   loadedChannels: new Set(),
+  onScreenChannels: new Set(),
   olderExhausted: new Set(),
   tailGapped: new Set(),
   tailFrontier: {},
+  windowFront: {},
+  windowEpoch: 0,
+  windowSet: {},
   loadingOlder: new Set(),
   usersById: {},
   userStatusById: {},
@@ -485,7 +522,33 @@ type Action =
       /** The page is the channel's newest window (loadMessages), so the loaded
        *  rows reach the server's tail: clears the channel's tailGapped mark. */
       reachesTail?: boolean;
+      /** The page refreshes the newest rows of the window held (the reconnect
+       *  heal, resyncChannelWindow): rows older than the page stay before it,
+       *  and so does the older history's exhausted mark. Replaced outright, a
+       *  heal around the newest row kept 50 rows and threw away the history
+       *  loaded above them, the rows a reader scrolled back to included. */
+      keepOlder?: boolean;
+      /** windowSetStamp when the page was asked for (the heal). Changed since
+       *  (a jump or the present replaced the window meanwhile), the page is
+       *  dropped. Checked here, where the state is never stale: stateRef is
+       *  only written on render, and a window dispatched but not yet rendered
+       *  is invisible there. */
+      front?: string;
+      /** The row the page was asked around (the heal): gone from the list
+       *  since, the page is dropped. Rows at or below it that the page doesn't
+       *  echo were deleted, the anchor itself included: none of them stays on
+       *  as a newer row the page didn't reach. */
+      anchorId?: string;
+      /** A first load in the background (the poll's, a refocus's, a
+       *  superseded jump's): dropped when the chat loaded meanwhile. A jump's
+       *  window landed in the render gap, before stateRef showed the chat
+       *  loaded, was otherwise replaced with the newest page. */
+      ifNotLoaded?: boolean;
     }
+  /** The newest page fetched on a refocus (refreshChannelLatest), oldest
+      first, and whether it came back full (the reducer decides whether it
+      joins the rows held, and puts it in by snowflake order). */
+  | { type: 'MESSAGES_TAIL_PAGE'; channelId: string; messages: Message[]; full: boolean }
   /** A fetch showed the rows from `throughId` on reach the server's newest
       message: an after-cursor page from `throughId` came back short
       (reconcileChannel), or a latest page reached back to `throughId`
@@ -508,6 +571,11 @@ type Action =
       type: 'MESSAGES_PREPEND';
       channelId: string;
       messages: Message[];
+      /** windowFrontStamp when the page was asked for. Changed since, the
+          window was replaced or trimmed while the page was on its way (a
+          jump, the present, a resync) and the page belongs to rows that are
+          gone: it is dropped. */
+      front?: string;
       /** True if the server returned fewer messages than the page size,
           meaning we've reached the head of the channel. Subsequent
           scroll-up fetches are short-circuited via olderExhausted. */
@@ -628,6 +696,11 @@ type Action =
       A closed chat keeps only its unsent (`local-`) rows, which that load
       carries forward. */
   | { type: 'CLOSED_CACHES_DROP'; keep: string | null }
+  /** A MessageView mounted on (or left) a chat: see onScreenChannels. */
+  | { type: 'CHANNEL_ON_SCREEN'; channelId: string; onScreen: boolean }
+  /** The open chat's list, its reader at the bottom: keep the newest `keep`
+      rows (see onScreenChannels). */
+  | { type: 'MESSAGES_TRIM'; channelId: string; keep: number }
   | { type: 'VOICE_STATES_MERGE_GUILD'; guildId: string; voiceStates: VoiceState[] }
   // ── Pending pokes (lib/pendingPokes) ──
   /** READY's features.poke_state. */
@@ -761,10 +834,51 @@ type Action =
   // shared machine, and visibly wrong in the seconds before hydration lands.
   | { type: 'RESET' };
 
-// Cap messages-per-channel to keep memory bounded. For v1 we don't have
-// virtualized scrolling, so 200 is plenty for the visible buffer; older
-// messages can be re-fetched via REST on scroll-up (deferred).
-const MESSAGES_CAP = 200;
+// Cap messages-per-channel to keep memory bounded: a closed chat keeps its
+// newest 200 (older ones are re-fetched on scroll-up when it is opened).
+export const MESSAGES_CAP = 200;
+
+// A reconnect's heal (resyncChannelWindow): the rows the server sends after an
+// `around` anchor it has (limit 50: 25 older, the anchor, 24 newer), and how
+// far it pages on to the present before taking the newest page instead.
+const HEAL_NEWER_HALF = 24;
+const HEAL_CATCHUP_PAGE = 100;
+const HEAL_CATCHUP_PAGES = 4;
+
+/** `list` trimmed from the front to MESSAGES_CAP — unless the chat is on
+    screen (onScreenChannels), where the front is what a reader scrolled up
+    is reading. */
+function capMessages(state: State, channelId: string, list: Message[]): Message[] {
+  if (list.length <= MESSAGES_CAP || state.onScreenChannels.has(channelId)) return list;
+  return list.slice(list.length - MESSAGES_CAP);
+}
+
+/** Which window a channel's oldest rows belong to (State.windowFront): an
+    older page asked for under one stamp borders the list only while the
+    stamp holds. */
+export function windowFrontStamp(state: State, channelId: string): string {
+  return `${state.windowEpoch}:${state.windowFront[channelId] ?? 0}`;
+}
+
+/** Which window a channel holds, replaced outright (State.windowSet). */
+export function windowSetStamp(state: State, channelId: string): string {
+  return `${state.windowEpoch}:${state.windowSet[channelId] ?? 0}`;
+}
+
+function bumpWindowFront(front: Record<string, number>, channelId: string): Record<string, number> {
+  return { ...front, [channelId]: (front[channelId] ?? 0) + 1 };
+}
+
+/** olderExhausted once `channelId`'s list has had its oldest rows dropped
+    (`trimmed`): its head is no longer the conversation's, and scrolling up
+    must page them back in. Left set, the reader could never get back past
+    the trim to the start of the conversation. */
+function exhaustedAfterTrim(state: State, channelId: string, trimmed: boolean): Set<string> {
+  if (!trimmed || !state.olderExhausted.has(channelId)) return state.olderExhausted;
+  const next = new Set(state.olderExhausted);
+  next.delete(channelId);
+  return next;
+}
 
 /**
  * Pull user objects out of an iterable of messages and insert them into
@@ -1016,7 +1130,8 @@ function ingestExpiry(state: State, incoming: Message[]): { state: State; kept: 
 function reducer(state: State, action: Action): State {
   switch (action.type) {
     case 'RESET':
-      return initialState;
+      // An older page on its way from before lands nowhere (windowFrontStamp).
+      return { ...initialState, windowEpoch: state.windowEpoch + 1 };
     case 'GUILDS_SET': {
       const guildsById: Record<string, Guild> = {};
       for (const g of action.guilds) guildsById[g.id] = g;
@@ -1316,6 +1431,17 @@ function reducer(state: State, action: Action): State {
     }
 
     case 'MESSAGES_SET': {
+      // A heal's page for a window replaced since it was asked for, or whose
+      // anchor row is gone, and a background first load for a chat loaded
+      // meanwhile: dropped (see the action's fields).
+      if (action.front !== undefined && windowSetStamp(state, action.channelId) !== action.front) return state;
+      if (
+        action.anchorId !== undefined &&
+        !(state.messagesByChannel[action.channelId] ?? []).some((m) => m.id === action.anchorId)
+      ) {
+        return state;
+      }
+      if (action.ifNotLoaded && state.loadedChannels.has(action.channelId)) return state;
       // Disappearing messages: record the page's deadlines (REST
       // `expiresAt`); rows already past theirs are dropped from the merged
       // list below.
@@ -1323,9 +1449,10 @@ function reducer(state: State, action: Action): State {
       const loaded = new Set(state.loadedChannels);
       loaded.add(action.channelId);
       // Reset older-exhausted on full re-fetch — if the user re-enters
-      // a channel, the head may have moved (this is rare but cheap).
+      // a channel, the head may have moved (this is rare but cheap). Not on a
+      // heal (keepOlder): the history above the page stays as it was.
       const exhausted = new Set(state.olderExhausted);
-      exhausted.delete(action.channelId);
+      if (!action.keepOlder) exhausted.delete(action.channelId);
       // Preserve live rows that arrived via MESSAGE_APPEND while this REST
       // fetch was in flight: a message posted AFTER the fetch's snapshot but
       // BEFORE its response lands isn't in `action.messages`, and a blind
@@ -1335,18 +1462,36 @@ function reducer(state: State, action: Action): State {
       // carried separately below.
       const fetched = action.messages;
       let maxFetched = 0n;
+      let minFetched: bigint | null = null;
       for (const m of fetched) {
         if (/^\d+$/.test(m.id)) {
           const n = BigInt(m.id);
           if (n > maxFetched) maxFetched = n;
+          if (minFetched === null || n < minFetched) minFetched = n;
         }
       }
       const fetchedIds = new Set(fetched.map((m) => m.id));
       const prior = state.messagesByChannel[action.channelId] ?? [];
+      // A heal's page covers the newest rows held; the rows above it are the
+      // reader's loaded history, kept as they are (contiguous with the page:
+      // its older half is the rows just before its anchor). Rows inside the
+      // page's span it doesn't echo were deleted meanwhile, and go.
+      const older =
+        action.keepOlder && minFetched !== null
+          ? prior.filter((m) => /^\d+$/.test(m.id) && !fetchedIds.has(m.id) && BigInt(m.id) < minFetched!)
+          : [];
       const keepSurvivors = action.preserveNewerSurvivors ?? true;
+      // A heal's page reaches its anchor: a row at or below it that the page
+      // doesn't echo was deleted, the anchor included (the server leaves a
+      // deleted anchor out, and with nothing newer the page stops short of
+      // it — kept as a 'newer' row, a message unsent during the outage stayed).
+      let survivorFloor = maxFetched;
+      if (action.anchorId !== undefined && /^\d+$/.test(action.anchorId) && BigInt(action.anchorId) > survivorFloor) {
+        survivorFloor = BigInt(action.anchorId);
+      }
       const survivors = keepSurvivors
         ? prior.filter(
-            (m) => /^\d+$/.test(m.id) && !fetchedIds.has(m.id) && BigInt(m.id) > maxFetched,
+            (m) => /^\d+$/.test(m.id) && !fetchedIds.has(m.id) && BigInt(m.id) > survivorFloor,
           )
         : [];
       // Unsent rows (`local-`) the page doesn't echo ride along after it too,
@@ -1362,8 +1507,9 @@ function reducer(state: State, action: Action): State {
         (m) => m.id.startsWith('local-') && !fetched.some((f) => f.id === m.id || f.nonce === m.id),
       );
       const tail = unsent.length > 0 ? [...survivors, ...unsent] : survivors;
+      const page = older.length > 0 ? [...older, ...fetched] : fetched;
       const merged = dropExpired(
-        tail.length > 0 ? [...fetched, ...tail] : fetched,
+        tail.length > 0 ? [...page, ...tail] : page,
         deadlines,
         serverNow(clockOffsetOf(state)),
       );
@@ -1386,12 +1532,20 @@ function reducer(state: State, action: Action): State {
         tailGapped = new Set(tailGapped);
         tailGapped.delete(action.channelId);
       } else if (tailGapped.has(action.channelId) && maxFetched > 0n) {
-        // A resync (an around page on the newest row) replaced the jump
-        // window with one contiguous slice: its newest row is the frontier
-        // now. Paging from the old window's frontier would pull weeks-old rows
-        // in under the newest ones.
+        // A page on the newest row (a resync) in a jump window: its newest row
+        // is the frontier now when the page reaches the old frontier, the rows
+        // from there up being one contiguous slice. A heal keeps the rows below
+        // its page (keepOlder), the jump window's among them: a page wholly
+        // above the gap leaves the gap where it was, still marked, for the
+        // frontier's pages to fill. Moved up anyway, the rows in between went
+        // missing with nothing to mark them (the next poll found the frontier
+        // at the tail and cleared the mark).
+        // A gap with no frontier (a jump whose window came back empty) has no
+        // place to keep: the page is the one contiguous slice there is.
         const cur = tailFrontier[action.channelId];
-        if (!cur || BigInt(cur) < maxFetched) {
+        const reaches =
+          !action.keepOlder || cur === undefined || (minFetched !== null && minFetched <= BigInt(cur));
+        if (reaches && (!cur || BigInt(cur) < maxFetched)) {
           tailFrontier = { ...tailFrontier, [action.channelId]: maxFetched.toString() };
         }
       }
@@ -1402,9 +1556,87 @@ function reducer(state: State, action: Action): State {
         olderExhausted: exhausted,
         tailGapped,
         tailFrontier,
+        windowFront: bumpWindowFront(state.windowFront, action.channelId),
+        windowSet: bumpWindowFront(state.windowSet, action.channelId),
         expiryDeadlines: deadlines,
       };
       return upsertUsersFromMessages(next, merged);
+    }
+    case 'MESSAGES_TAIL_PAGE': {
+      // The newest page, on a refocus. It joins the rows held when its oldest
+      // row is one of them (the page runs on unbroken from there), reaches
+      // below all of them, or came back short (the channel has no more). A
+      // live row that landed past rows never fetched is no join: counted as
+      // one, the page went in above a hole nothing marked, and the poll pages
+      // on from the newest row, so the messages between were missing for good
+      // (a reconnect's heal keeps the rows above its page rather than wiping
+      // them). A full page that doesn't join, in a chat that isn't a jump
+      // window, replaces the window, as a first load's newest page would. A
+      // jump window's gap is marked (its frontier): the page goes in above
+      // it, and fills it where it reaches back that far.
+      const existing = state.messagesByChannel[action.channelId] ?? [];
+      const held = new Set<string>();
+      let oldestHeld: bigint | null = null;
+      for (const m of existing) {
+        if (/^\d+$/.test(m.id)) {
+          held.add(m.id);
+          const n = BigInt(m.id);
+          if (oldestHeld === null || n < oldestHeld) oldestHeld = n;
+        }
+      }
+      let oldestPage: Message | null = null;
+      for (const m of action.messages) {
+        if (/^\d+$/.test(m.id) && (oldestPage === null || BigInt(m.id) < BigInt(oldestPage.id))) oldestPage = m;
+      }
+      if (oldestPage === null) return state;
+      const joins =
+        !action.full ||
+        oldestHeld === null ||
+        held.has(oldestPage.id) ||
+        BigInt(oldestPage.id) < oldestHeld;
+      if (!joins && !state.tailGapped.has(action.channelId)) {
+        return reducer(state, {
+          type: 'MESSAGES_SET',
+          channelId: action.channelId,
+          messages: action.messages,
+          reachesTail: true,
+        });
+      }
+      // In by snowflake order, as MESSAGES_MERGE puts a gap's pages in:
+      // appended, the rows older than a live row (the gap's, a short jump
+      // window's own neighbours) went in after it, out of order for good.
+      // Only rows newer than the oldest held: nothing goes in above the
+      // reader's history (older rows come with the next older page).
+      const ingest = ingestExpiry(state, action.messages);
+      const base = ingest.state;
+      const fresh = ingest.kept.filter(
+        (m) => /^\d+$/.test(m.id) && !held.has(m.id) && (oldestHeld === null || BigInt(m.id) > oldestHeld),
+      );
+      if (fresh.length === 0) return base;
+      const list = base.messagesByChannel[action.channelId] ?? [];
+      // oldestFirst is stable and keeps non-snowflake (unsent) rows last.
+      // Sorted whole, so a send confirmed in place (MESSAGE_REPLACE_LOCAL)
+      // above rows older than it is put back in order. Its unsent rows go
+      // to the end: the list doesn't take one already there for a send of
+      // the reader's (MessageView isOwnSendGoingIn). Put in among the rows
+      // instead, a bubble that then confirmed in place made every later page
+      // older than it go in above it, out of order for good.
+      const sorted = oldestFirst([...list, ...fresh]);
+      const capped = capMessages(base, action.channelId, sorted);
+      // Zekk Pet notices don't count (see MESSAGE_APPEND).
+      const newestFresh = newestConfirmedId(fresh.filter((m) => !isPetNotice(m)));
+      const next: State = {
+        ...base,
+        messagesByChannel: { ...base.messagesByChannel, [action.channelId]: capped },
+        olderExhausted: exhaustedAfterTrim(base, action.channelId, capped.length < sorted.length),
+        windowFront:
+          capped.length < sorted.length ? bumpWindowFront(base.windowFront, action.channelId) : base.windowFront,
+        dmChannels: newestFresh ? bumpDmRecency(base.dmChannels, action.channelId, newestFresh) : base.dmChannels,
+        channelsByGuild: newestFresh
+          ? bumpGuildRecency(base.channelsByGuild, action.channelId, newestFresh)
+          : base.channelsByGuild,
+      };
+      return upsertUsersFromMessages(next, fresh);
     }
     case 'TAIL_REACHED': {
       if (!state.tailGapped.has(action.channelId)) return state;
@@ -1435,14 +1667,18 @@ function reducer(state: State, action: Action): State {
       const have = new Set(existing.map((m) => m.id));
       const fresh = ingest.kept.filter((m) => /^\d+$/.test(m.id) && !have.has(m.id));
       if (fresh.length === 0) return base;
-      // oldestFirst is stable and keeps non-snowflake (unsent) rows last.
+      // oldestFirst is stable and keeps non-snowflake (unsent) rows last
+      // (see MESSAGES_TAIL_PAGE: sorted whole, never put in among the rows).
       const sorted = oldestFirst([...existing, ...fresh]);
-      const capped = sorted.length > MESSAGES_CAP ? sorted.slice(sorted.length - MESSAGES_CAP) : sorted;
+      const capped = capMessages(base, action.channelId, sorted);
       // Zekk Pet notices don't count (see MESSAGE_APPEND).
       const newestFresh = newestConfirmedId(fresh.filter((m) => !isPetNotice(m)));
       const next: State = {
         ...base,
         messagesByChannel: { ...base.messagesByChannel, [action.channelId]: capped },
+        olderExhausted: exhaustedAfterTrim(base, action.channelId, capped.length < sorted.length),
+        windowFront:
+          capped.length < sorted.length ? bumpWindowFront(base.windowFront, action.channelId) : base.windowFront,
         dmChannels: newestFresh ? bumpDmRecency(base.dmChannels, action.channelId, newestFresh) : base.dmChannels,
         channelsByGuild: newestFresh
           ? bumpGuildRecency(base.channelsByGuild, action.channelId, newestFresh)
@@ -1451,6 +1687,15 @@ function reducer(state: State, action: Action): State {
       return upsertUsersFromMessages(next, fresh);
     }
     case 'MESSAGES_PREPEND': {
+      // Fetched for a window that has since been replaced: prepended here it
+      // would join rows it doesn't border, a hole nothing marks or fills.
+      if (
+        action.front !== undefined &&
+        (windowFrontStamp(state, action.channelId) !== action.front ||
+          !state.messagesByChannel[action.channelId]?.length)
+      ) {
+        return state;
+      }
       // Disappearing messages: record the page's deadlines, skip expired rows.
       const ingest = ingestExpiry(state, action.messages);
       const base = ingest.state;
@@ -1541,11 +1786,14 @@ function reducer(state: State, action: Action): State {
       // (`base`, not `state`: keep a deadline the duplicate brought along.)
       if (existing.some((m) => m.id === action.message.id)) return base;
       const nextList = [...existing, action.message];
-      // Cap from the front so we keep the newest tail.
-      const capped = nextList.length > MESSAGES_CAP ? nextList.slice(nextList.length - MESSAGES_CAP) : nextList;
+      // Cap from the front so we keep the newest tail (not on screen).
+      const capped = capMessages(base, action.channelId, nextList);
       const next: State = {
         ...base,
         messagesByChannel: { ...base.messagesByChannel, [action.channelId]: capped },
+        olderExhausted: exhaustedAfterTrim(base, action.channelId, capped.length < nextList.length),
+        windowFront:
+          capped.length < nextList.length ? bumpWindowFront(base.windowFront, action.channelId) : base.windowFront,
         dmChannels: recency ? bumpDmRecency(base.dmChannels, action.channelId, action.message.id) : base.dmChannels,
         channelsByGuild: recency
           ? bumpGuildRecency(base.channelsByGuild, action.channelId, action.message.id)
@@ -2194,6 +2442,27 @@ function reducer(state: State, action: Action): State {
       if (messagesByChannel === state.messagesByChannel && expiryDeadlines === deadlines) return state;
       return { ...state, messagesByChannel, expiryDeadlines, dmChannels };
     }
+    case 'MESSAGES_TRIM': {
+      // Never while an older page is on its way: it would go in above rows
+      // that no longer reach it, leaving a hole.
+      if (state.loadingOlder.has(action.channelId)) return state;
+      const list = state.messagesByChannel[action.channelId];
+      if (!list || list.length <= action.keep) return state;
+      return {
+        ...state,
+        messagesByChannel: { ...state.messagesByChannel, [action.channelId]: list.slice(list.length - action.keep) },
+        olderExhausted: exhaustedAfterTrim(state, action.channelId, true),
+        windowFront: bumpWindowFront(state.windowFront, action.channelId),
+      };
+    }
+    case 'CHANNEL_ON_SCREEN': {
+      const has = state.onScreenChannels.has(action.channelId);
+      if (has === action.onScreen) return state;
+      const onScreenChannels = new Set(state.onScreenChannels);
+      if (action.onScreen) onScreenChannels.add(action.channelId);
+      else onScreenChannels.delete(action.channelId);
+      return { ...state, onScreenChannels };
+    }
     case 'CLOSED_CACHES_DROP': {
       // A closed chat's list can stop short of the server's tail after the
       // gap; a live row appended to it and then removed would roll the DM's
@@ -2207,6 +2476,8 @@ function reducer(state: State, action: Action): State {
       const without = (set: Set<string>) =>
         [...set].some(drop) ? new Set([...set].filter((cid) => !drop(cid))) : set;
       let messagesByChannel = state.messagesByChannel;
+      let windowFront = state.windowFront;
+      let windowSet = state.windowSet;
       for (const cid in state.messagesByChannel) {
         if (!drop(cid)) continue;
         const list = state.messagesByChannel[cid]!;
@@ -2215,6 +2486,8 @@ function reducer(state: State, action: Action): State {
         if (messagesByChannel === state.messagesByChannel) messagesByChannel = { ...messagesByChannel };
         if (unsent.length > 0) messagesByChannel[cid] = unsent;
         else delete messagesByChannel[cid];
+        windowFront = bumpWindowFront(windowFront, cid);
+        windowSet = bumpWindowFront(windowSet, cid);
       }
       const loadedChannels = without(state.loadedChannels);
       const olderExhausted = without(state.olderExhausted);
@@ -2229,7 +2502,16 @@ function reducer(state: State, action: Action): State {
       ) {
         return state;
       }
-      return { ...state, messagesByChannel, loadedChannels, olderExhausted, loadingOlder, tailGapped };
+      return {
+        ...state,
+        messagesByChannel,
+        loadedChannels,
+        olderExhausted,
+        loadingOlder,
+        tailGapped,
+        windowFront,
+        windowSet,
+      };
     }
 
     // ── Pending pokes. Each helper returns the same map when nothing
@@ -2694,8 +2976,12 @@ interface AppStateValue {
     guildId: string,
     changes: Array<{ id: string; position: number; parentId?: string | null }>,
   ) => void;
-  /** Load (or reload) the recent messages of a channel. */
-  loadMessages: (channelId: string) => Promise<void>;
+  /** Load (or reload) the recent messages of a channel. `onAsk`: the
+   *  window ask it took, told before the fetch (not for a background load). */
+  loadMessages: (
+    channelId: string,
+    opts?: { background?: boolean; onAsk?: (ask: number) => void; ifNotLoaded?: boolean },
+  ) => Promise<void>;
   /**
    * Load a window of messages centered on a specific message id. Used
    * by message-link jumping — a click on a `/channels/G/C/M` link
@@ -2715,11 +3001,33 @@ interface AppStateValue {
   loadMessagesAround: (
     channelId: string,
     messageId: string,
-    opts?: { keepWindowIfMissing?: boolean },
-  ) => Promise<{ found: boolean }>;
+    opts?: {
+      keepWindowIfMissing?: boolean;
+      /** Told the jump's ask number at once (isWindowAskCurrent). */
+      onAsk?: (ask: number) => void;
+    },
+  ) => Promise<{ found: boolean; superseded?: boolean }>;
+  /** Whether a window ask (loadMessagesAround's onAsk) is still the reader's
+      latest for the channel: a jump whose ask a later one replaced must
+      never fire, however its rows turn up later. */
+  isWindowAskCurrent: (channelId: string, ask: number) => boolean;
+  /** The reader asked for something with no window to load (the newest,
+      in a window that reaches it; a row already on screen): a jump still
+      on its way lands nowhere. */
+  supersedeWindowJump: (channelId: string) => void;
   /** Append any messages newer than what we hold for an already-loaded
-      channel (web analog of the native open-channel self-heal). */
-  reconcileChannel: (channelId: string) => Promise<void>;
+      channel (web analog of the native open-channel self-heal).
+      `fillGap: false` leaves a tail-gapped window's gap alone (no page
+      from its frontier) and only follows rows that landed past it: the
+      open view's poll while the reader is away from the window's bottom. */
+  reconcileChannel: (channelId: string, opts?: { fillGap?: boolean }) => Promise<void>;
+  /** A message list is (or is no longer) showing this chat: while it is,
+      its loaded history is never trimmed (see State.onScreenChannels). */
+  setChannelOnScreen: (channelId: string, onScreen: boolean) => void;
+  /** The open chat's list, its reader at the bottom: drop all but the newest
+      `keep` rows (see State.onScreenChannels). No-op while an older page
+      loads. */
+  trimChannelMessages: (channelId: string, keep: number) => void;
   /** Bulletproof latest-window catch-up for the open channel (merges, never
       resets scroll) — the return-from-background floor the after-cursor
       reconcile can miss. */
@@ -2729,7 +3037,7 @@ interface AppStateValue {
    * in state. Returns the number of messages added (0 = no new
    * results, exhausted). Idempotent if a load is already in flight.
    */
-  loadOlderMessages: (channelId: string) => Promise<{ added: number }>;
+  loadOlderMessages: (channelId: string) => Promise<{ added: number; dropped?: boolean }>;
   /** Load a guild's member list. Idempotent. */
   loadMembers: (guildId: string) => Promise<void>;
   /**
@@ -3246,12 +3554,43 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'POLL_LOCAL_REPLACE', channelId, messageId, poll });
   }, []);
 
+  // The reader's asks for a whole window, per channel (lib/windowAsks): the
+  // latest wins whichever answer lands first. Background loads (a poll's or
+  // a refocus's first load, a resync) take no ask: they give way to the
+  // reader's — a deep-linked jump's window, still on its way, replaced by the
+  // newest page a poll asked for after it.
+  const [windowAsks] = useState(createWindowAsks);
+
   const loadMessages = useCallback(
-    async (channelId: string) => {
-      const r = await rest.listMessages(channelId, { limit: 50 });
+    async (
+      channelId: string,
+      opts?: { background?: boolean; onAsk?: (ask: number) => void; ifNotLoaded?: boolean },
+    ) => {
+      // In the background: no ask of its own. It gives way to the reader's
+      // window load — skipped while one is on its way, dropped if they ask
+      // for one while it is.
+      const background = opts?.background === true;
+      if (background && windowAsks.loading(channelId)) return;
+      const ask = background ? windowAsks.current(channelId) : windowAsks.ask(channelId);
+      // The reader's ask, told at once (before the fetch): see leaveGappedWindow.
+      if (!background && ask !== undefined) opts?.onAsk?.(ask);
+      if (!background) windowAsks.started(channelId);
+      let r: Awaited<ReturnType<typeof rest.listMessages>>;
+      try {
+        r = await rest.listMessages(channelId, { limit: 50 });
+      } finally {
+        if (!background) windowAsks.ended(channelId);
+      }
+      if (!windowAsks.isCurrent(channelId, ask)) return;
       // REST returns newest-first; reverse for chronological render.
       const ordered = [...r.messages].reverse();
-      dispatch({ type: 'MESSAGES_SET', channelId, messages: ordered, reachesTail: true });
+      dispatch({
+        type: 'MESSAGES_SET',
+        channelId,
+        messages: ordered,
+        reachesTail: true,
+        ...(opts?.ifNotLoaded ? { ifNotLoaded: true } : {}),
+      });
       // Hydrate the saved-message set for these ids so the bookmark
       // icon renders correctly. Fire-and-forget — purely decorative
       // and fine to land a beat after the message bodies.
@@ -3267,27 +3606,51 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           .catch(() => undefined);
       }
     },
-    [rest],
+    [rest, windowAsks],
   );
 
   const loadMessagesAround = useCallback(
     async (
       channelId: string,
       messageId: string,
-      opts?: { keepWindowIfMissing?: boolean },
-    ): Promise<{ found: boolean }> => {
+      opts?: { keepWindowIfMissing?: boolean; onAsk?: (ask: number) => void },
+    ): Promise<{ found: boolean; superseded?: boolean }> => {
+      // An ask even when the rows are here already: a window asked for
+      // before it (the present, still on its way) must not land over it.
+      const ask = windowAsks.ask(channelId, 'around');
+      opts?.onAsk?.(ask);
       // Cheap reuse: if the message is already in the current list,
       // skip the round trip. The scroll-to handler picks it up from
       // the existing DOM.
+      // Not in a chat not loaded yet: the rows it holds came live (a
+      // mention's, a link's to a message just posted), and are no window.
+      // Taken there, the jump loaded nothing, the chat stayed on its
+      // skeleton, and a background first load later landed the newest page
+      // over the jump.
       const existing = stateRef.current.messagesByChannel[channelId];
-      if (existing?.some((m) => m.id === messageId)) {
+      if (stateRef.current.loadedChannels.has(channelId) && existing?.some((m) => m.id === messageId)) {
         return { found: true };
       }
-      const r = await rest.listMessages(channelId, {
-        around: messageId,
-        limit: 50,
-      });
+      windowAsks.started(channelId);
+      let r: Awaited<ReturnType<typeof rest.listMessages>>;
+      try {
+        r = await rest.listMessages(channelId, {
+          around: messageId,
+          limit: 50,
+        });
+      } catch (e) {
+        // Failed after the reader had asked for another window: that one is
+        // theirs. Thrown, the jump's fallback (a load of the newest) would
+        // take an ask of its own and land over it.
+        if (!windowAsks.isCurrent(channelId, ask)) return { found: false, superseded: true };
+        throw e;
+      } finally {
+        windowAsks.ended(channelId);
+      }
       const found = r.messages.some((m) => m.id === messageId);
+      // The reader asked for another window meanwhile (sent from this one, or
+      // jumped again): theirs is the latest, this one goes nowhere.
+      if (!windowAsks.isCurrent(channelId, ask)) return { found, superseded: true };
       // `around` on a deleted id answers with its neighbours alone: a reply
       // jump then stays where it is (the caller says so) rather than
       // swapping the reader's window for a spot with nothing to land on.
@@ -3306,7 +3669,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       });
       return { found };
     },
-    [rest],
+    [rest, windowAsks],
+  );
+  const isWindowAskCurrent = useCallback(
+    (channelId: string, ask: number) => windowAsks.isCurrent(channelId, ask),
+    [windowAsks],
+  );
+  const supersedeWindowJump = useCallback(
+    (channelId: string) => {
+      windowAsks.supersedeJump(channelId);
+    },
+    [windowAsks],
   );
 
   /**
@@ -3324,12 +3697,32 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
    * a no-gap channel is a cheap no-op fetch. The GET also stamps viewed_at +
    * fires MESSAGE_VIEWED server-side, so opening a DM marks it read promptly.
    */
+  const setChannelOnScreen = useCallback((channelId: string, onScreen: boolean) => {
+    dispatch({ type: 'CHANNEL_ON_SCREEN', channelId, onScreen });
+  }, []);
+  const trimChannelMessages = useCallback((channelId: string, keep: number) => {
+    dispatch({ type: 'MESSAGES_TRIM', channelId, keep });
+  }, []);
+
   const reconcileChannel = useCallback(
-    async (channelId: string) => {
+    async (channelId: string, opts?: { fillGap?: boolean }) => {
+      // Whether to page a tail-gapped window's gap in from its frontier. The
+      // open view's poll passes false while the reader is away from the
+      // window's bottom (a reply jump's original up in it), so the gap fills
+      // at their pace as they read down to it, not 50 rows a poll into a
+      // list nothing trims while it is open. Rows that landed past the gap
+      // are still followed below.
+      const fillGap = opts?.fillGap ?? true;
       const existing = stateRef.current.messagesByChannel[channelId];
-      if (!existing || existing.length === 0) {
-        // Nothing loaded yet → a normal first load is correct.
-        await loadMessages(channelId);
+      // Nothing loaded yet → a normal first load is correct, in the
+      // background: the reader's own (the open's, a jump's) comes first. So
+      // for rows that never came with a load (the chat isn't loaded): a send
+      // made while the open's jump was on its way (it then lands nowhere), or
+      // live rows a closed chat gathered. Paged on from them, the chat stayed
+      // on its skeleton for good, the reader's own message hidden.
+      const notLoaded = !stateRef.current.loadedChannels.has(channelId);
+      if (!existing || existing.length === 0 || notLoaded) {
+        await loadMessages(channelId, { background: true, ifNotLoaded: notLoaded });
         return;
       }
       // Newest message with a real (server snowflake) id, by value — skip
@@ -3337,13 +3730,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // understand.
       const newest = newestConfirmedId(existing);
       if (!newest) {
-        await loadMessages(channelId);
+        await loadMessages(channelId, { background: true });
         return;
       }
       // A tail-gapped chat whose frontier isn't the newest row pages from the
       // frontier: that fills the gap below a live row and lets the mark clear.
       const cursor = reconcileCursor(stateRef.current, channelId, newest);
-      if (cursor.fromFrontier) {
+      if (cursor.fromFrontier && fillGap) {
         const fr = await rest.listMessages(channelId, { after: cursor.after, limit: 50 });
         dispatch({ type: 'MESSAGES_MERGE', channelId, messages: fr.messages, from: cursor.after });
         const reached = tailJoinedAt(cursor.after, fr.messages, 50);
@@ -3367,6 +3760,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         !cursor.fromFrontier &&
         stateRef.current.tailGapped.has(channelId) &&
         stateRef.current.tailFrontier[channelId] === after;
+      // That page IS the gap filling in: held with the frontier's (fillGap).
+      if (atFrontier && !fillGap) return;
       const r = await rest.listMessages(channelId, {
         after,
         limit: 50,
@@ -3419,7 +3814,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     async (channelId: string) => {
       const existing = stateRef.current.messagesByChannel[channelId];
       if (!existing || existing.length === 0) {
-        await loadMessages(channelId);
+        // In the background: the reader's own window load comes first.
+        await loadMessages(channelId, {
+          background: true,
+          ifNotLoaded: !stateRef.current.loadedChannels.has(channelId),
+        });
         return;
       }
       // A jump window's frontier (its newest row contiguous with the window),
@@ -3428,9 +3827,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         ? (stateRef.current.tailFrontier[channelId] ?? null)
         : null;
       const r = await rest.listMessages(channelId, { limit: 50 });
-      for (const m of [...r.messages].reverse()) {
-        dispatch({ type: 'MESSAGE_APPEND', channelId, message: m });
-      }
+      dispatch({
+        type: 'MESSAGES_TAIL_PAGE',
+        channelId,
+        messages: [...r.messages].reverse(),
+        full: r.messages.length >= 50,
+      });
       // The latest page is the tail. It joins the frontier to it when it is
       // the whole channel (short) or reaches back to the frontier; a full page
       // that doesn't leaves a gap, so the mark stays.
@@ -3464,43 +3866,84 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
    * want here (unlike loadMessagesAround's jump to an older window, which
    * opts out): any REAL row newer than the fetched tail that landed during the
    * round trip is unioned back by the reducer, so we don't re-implement that.
-   * Optimistic `local-` placeholders are carried forward explicitly, right
-   * after the page (MESSAGES_SET would keep them too, after the survivors): a
-   * send whose REST 201 hasn't landed would otherwise vanish from the list
-   * mid-flight (and lose the nonce row its echo reconciles against). Re-reads
-   * the live list after the await so a placeholder created during the round
-   * trip is included. No-op when nothing is loaded (a normal first open
-   * handles that) or only optimistic rows exist.
+   * Optimistic `local-` placeholders are carried forward by the reducer too,
+   * after the survivors, from the list as it is when the page lands: taken
+   * from stateRef here (written only on render), a placeholder its send's
+   * 201 had already swapped out came back as a second copy of the message.
+   * No-op when nothing is loaded (a normal first open handles that) or only
+   * optimistic rows exist.
+   *
+   * A window behind the present by more than the page's newer half (the
+   * outage was busy) pages on to the present first, in a chat that isn't a
+   * jump window: the rows that came live sit past the ones the page didn't
+   * reach, a hole nothing marked (the poll pages on from the newest row). Too
+   * far behind, the newest page takes the window's place. A jump window's gap
+   * is marked (its frontier), and is filled from there as the reader reads
+   * down to it.
    */
   const resyncChannelWindow = useCallback(
     async (channelId: string) => {
       const existing = stateRef.current.messagesByChannel[channelId];
       if (!existing || existing.length === 0) return;
-      // Newest real id anchors the window; skip optimistic `local-` rows the
-      // server cursor wouldn't understand.
-      let anchor: string | undefined;
-      for (let i = existing.length - 1; i >= 0; i--) {
-        if (/^\d+$/.test(existing[i]!.id)) {
-          anchor = existing[i]!.id;
-          break;
-        }
-      }
+      // The newest real row, by value, anchors the window; optimistic `local-`
+      // rows the server cursor wouldn't understand are skipped.
+      const anchor = newestConfirmedId(existing);
       if (!anchor) return; // only optimistic rows — nothing server-side to heal
+      // One of the reader's window loads is on its way (a jump, the present):
+      // wait for it. One that lands brings fresh rows of its own (the window
+      // stamp moves) and needs no heal; one that lands nowhere (superseded,
+      // failed, a jump to a deleted message keeping the window) leaves the
+      // window as it was, still to heal. Skipped outright, nothing healed it
+      // until the next reconnect.
+      // The window replaced outright meanwhile (a jump, the present: fresh
+      // rows of their own) is no longer the one this heal is for. A trim is
+      // no reason (the heal keeps whatever older rows are there), and an ask
+      // that replaced nothing (a jump to a row on screen, a send) leaves it:
+      // the heal keeps every row above its page (keepOlder), the one jumped
+      // to included. Checked again in the reducer, on state never stale.
+      const front = windowSetStamp(stateRef.current, channelId);
+      for (let i = 0; i < 80 && windowAsks.loading(channelId); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      if (windowAsks.loading(channelId)) return;
+      if (windowSetStamp(stateRef.current, channelId) !== front) return;
       const r = await rest.listMessages(channelId, {
         around: anchor,
         limit: 50,
       });
       // `around` returns chronological order (oldest-first) — no reverse.
-      // Re-read the LIVE list (a send/echo may have landed during the await)
-      // and carry forward any optimistic placeholders the server window can't
-      // contain, appended after the tail so chronological order holds.
-      const live = stateRef.current.messagesByChannel[channelId] ?? existing;
-      const serverIds = new Set(r.messages.map((m) => m.id));
-      const pending = live.filter((m) => m.id.startsWith('local-') && !serverIds.has(m.id));
-      const merged = pending.length > 0 ? [...r.messages, ...pending] : r.messages;
-      dispatch({ type: 'MESSAGES_SET', channelId, messages: merged });
+      let rows = r.messages;
+      // The newer half came back full (the server sends up to 24 rows after
+      // an anchor it has, 25 after one deleted): the window may be further
+      // behind the present than that. See the doc comment.
+      const anchorN = BigInt(anchor);
+      const newerHalf = rows.filter((m) => /^\d+$/.test(m.id) && BigInt(m.id) > anchorN).length;
+      let behind = newerHalf >= HEAL_NEWER_HALF && !stateRef.current.tailGapped.has(channelId);
+      for (let i = 0; behind && i < HEAL_CATCHUP_PAGES; i++) {
+        const after = newestConfirmedId(rows);
+        if (!after) break;
+        // `after` pages walk forward, oldest first.
+        const more = await rest.listMessages(channelId, { after, limit: HEAL_CATCHUP_PAGE });
+        rows = [...rows, ...more.messages];
+        behind = more.messages.length >= HEAL_CATCHUP_PAGE;
+      }
+      if (windowSetStamp(stateRef.current, channelId) !== front) return;
+      if (!stateRef.current.messagesByChannel[channelId]?.some((m) => m.id === anchor)) return;
+      if (behind) {
+        const latest = await rest.listMessages(channelId, { limit: 50 });
+        dispatch({
+          type: 'MESSAGES_SET',
+          channelId,
+          messages: [...latest.messages].reverse(),
+          reachesTail: true,
+          front,
+          anchorId: anchor,
+        });
+        return;
+      }
+      dispatch({ type: 'MESSAGES_SET', channelId, messages: rows, keepOlder: true, front, anchorId: anchor });
     },
-    [rest],
+    [rest, windowAsks],
   );
 
   /**
@@ -3518,7 +3961,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
    * racing two requests.
    */
   const loadOlderMessages = useCallback(
-    async (channelId: string): Promise<{ added: number }> => {
+    async (channelId: string): Promise<{ added: number; dropped?: boolean }> => {
       // Guard against re-entry. Reading the latest state via a closure
       // is safe here because dispatch + state updates are synchronous
       // within React's batching window.
@@ -3527,6 +3970,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       const existing = stateRef.current.messagesByChannel[channelId];
       if (!existing || existing.length === 0) return { added: 0 };
       const oldestId = existing[0]!.id;
+      const front = windowFrontStamp(stateRef.current, channelId);
 
       dispatch({ type: 'LOADING_OLDER_BEGIN', channelId });
       try {
@@ -3538,11 +3982,20 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // REST returns newest-first relative to the page; reverse so
         // the oldest of the returned set comes first when prepended.
         const ordered = [...r.messages].reverse();
+        // The window was replaced while the page was on its way (the reducer
+        // drops it too): nothing went in, and the caller may ask again.
+        if (
+          windowFrontStamp(stateRef.current, channelId) !== front ||
+          !stateRef.current.messagesByChannel[channelId]?.length
+        ) {
+          return { added: 0, dropped: true };
+        }
         dispatch({
           type: 'MESSAGES_PREPEND',
           channelId,
           messages: ordered,
           reachedHead: r.messages.length < PAGE,
+          front,
         });
         return { added: ordered.length };
       } finally {
@@ -5539,7 +5992,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       applyChannelReorder,
       loadMessages,
       loadMessagesAround,
+      isWindowAskCurrent,
+      supersedeWindowJump,
       reconcileChannel,
+      setChannelOnScreen,
+      trimChannelMessages,
       refreshChannelLatest,
       loadOlderMessages,
       loadMembers,
@@ -5581,7 +6038,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       applyChannelReorder,
       loadMessages,
       loadMessagesAround,
+      isWindowAskCurrent,
+      supersedeWindowJump,
       reconcileChannel,
+      setChannelOnScreen,
+      trimChannelMessages,
       refreshChannelLatest,
       loadOlderMessages,
       loadMembers,

@@ -199,6 +199,12 @@ struct MessageListView: View {
     /// AFTER the initial scroll, pushing the newest content below the fold. The
     /// window is bounded so it can't fight a user who scrolls up later.
     @State private var stickToBottomOnGrow = false
+    /// The settle window, until the reader moves the list
+    /// (ScrollClock.readerMovedList): from then on where the list is is
+    /// theirs. Without this, a reader who flicked up and let go within the
+    /// first 1.5s was put back at the landing by the next row to size or
+    /// message to arrive — "it pushes me back down".
+    private var settlingAfterOpen: Bool { stickToBottomOnGrow && !scrollClock.readerMovedList }
     /// Near-bottom gate for the incoming-message auto-scroll (web parity).
     /// While it is open, incoming messages may pull the list down; once the
     /// user scrolls up into history it closes, so an incoming message can't
@@ -390,6 +396,13 @@ struct MessageListView: View {
     /// scrolls, the content-resize hold, older pages that land meanwhile
     /// dropped). Ends early as soon as the reader drags the list.
     private static let jumpPinDuration: TimeInterval = 1.2
+
+    /// How long a jump holds its row where it landed while the rows around it
+    /// size (ScrollClock.heldJump). An encrypted chat's photos are fetched and
+    /// decrypted after the rows show, and an old one sent without its size
+    /// only takes its height then; this covers a slow connection's few
+    /// seconds. The reader moving the list ends the hold at once.
+    private static let heldJumpDuration: TimeInterval = 5
 
     /// A shrink of the visible area at least this big is the keyboard (or a
     /// tall attachment row), re-pinned with an animation alongside it; a
@@ -744,7 +757,14 @@ struct MessageListView: View {
                         //    rather than treating the swap as an append. (Yields
                         //    to a jump/prepend anchor, which owns the position —
                         //    same guard the height-growth re-pin uses.)
-                        if stickToBottomOnGrow, store.pendingScrollAnchorId == nil {
+                        //    Not for a reader who has scrolled away from it since
+                        //    (settlingAfterOpen): a message arriving in the first
+                        //    1.5s took them back down. One still at the bottom of
+                        //    a BOTTOM landing keeps it; one who left the divider
+                        //    for the bottom is followed (4), not taken back up to
+                        //    the divider.
+                        if settlingAfterOpen || (stickToBottomOnGrow && isNearBottom && landing == .bottom),
+                           store.pendingScrollAnchorId == nil {
                             applyLanding(proxy, reason: "window swap")
                             return
                         }
@@ -755,6 +775,9 @@ struct MessageListView: View {
                         //    and a deletion (count shrink) never scrolls. What
                         //    arrived is counted on the jump button instead.
                         if appended, isNearBottom {
+                            // Off a row a jump left at the bottom: no hold may
+                            // bring the list back up to it.
+                            scrollClock.endJumpHold()
                             scrollClock.noteAnimatedScroll()
                             renderProbe.log("scrollTo bottom (follow append, animated)")
                             withAnimation(.easeOut(duration: 0.2)) {
@@ -1061,6 +1084,16 @@ struct MessageListView: View {
             holdPlaceForPrepend(proxy)
             return
         }
+        // A jump that comes in mid-fling (the reader flicked while the window
+        // around the row was fetched, or tapped a notification into this
+        // chat): stop the fling first. SwiftUI ignores a programmatic scroll
+        // while the list decelerates, so neither restore took, the fling's
+        // next frame let go of the row's hold, and the reader was left
+        // mid-fling, never taken to the row. Before the holds below, so the
+        // stop's own frame, which can still read as the fling's, can't end
+        // this jump's; the restore on the next turn lands once the stop has
+        // taken, as the jump button's scroll does (jumpToLatest).
+        scrollClock.stopDeceleration()
         // Anchored jumps (deep links, reply quotes) land mid-history — close
         // the near-bottom gate so an incoming message can't yank the user off
         // the anchor. If the anchor is in fact near the bottom, the geometry
@@ -1071,6 +1104,15 @@ struct MessageListView: View {
         // showing stays.
         if isNearBottom { jumpSettling = true }
         isNearBottom = false
+        // No older page goes in above the row until the reader scrolls up
+        // to it (ScrollClock.pagingHeldForJump).
+        if !scrollClock.pagingHeldForJump {
+            renderProbe.log("older paging held until the reader scrolls up (jump)")
+        }
+        scrollClock.holdPagingForJump()
+        // This jump's hold, told apart from a later jump's
+        // (pageAgainAfterJumpAtTop).
+        let jump = scrollClock.jumpGeneration
         // The anchor now owns the position: retire this open's
         // landing so the settle window can't drag the user back
         // off the message they jumped to once the anchor clears,
@@ -1089,6 +1131,16 @@ struct MessageListView: View {
         // at the top.
         let centered = store.pendingScrollAnchorCentered
         let point: UnitPoint = centered ? .center : .top
+        // And held there while the rows around it size (ScrollClock.heldJump)
+        // — not for VoiceOver or Switch Control (assistiveScrolling): nothing
+        // sees their scroll away from the row, so each row that sized in the
+        // hold's 5s pulled them back to it. A held row before this one's is
+        // let go: it isn't where this jump put the reader.
+        if assistiveScrolling {
+            scrollClock.endJumpHold()
+        } else {
+            scrollClock.holdJumpTarget(anchor, at: point, for: Self.heldJumpDuration)
+        }
         // A jump target older than the eager part — an "around"
         // window loaded in FRONT of the rows already here (a
         // mention, a notification into older history), or a loaded
@@ -1118,6 +1170,8 @@ struct MessageListView: View {
             DispatchQueue.main.async {
                 reopenGateIfAtBottom("jump settled")
                 jumpSettling = false
+                scrollClock.noteJumpSettled()
+                pageAgainAfterJumpAtTop(jump)
             }
         }
         // Two-phase restore: once synchronously (limits the
@@ -1139,6 +1193,35 @@ struct MessageListView: View {
             } else {
                 consume()
             }
+        }
+    }
+
+    /// VoiceOver or Switch Control is running. Their scrolls set none of
+    /// UIKit's tracking, dragging or decelerating flags (and iOS 17 has no
+    /// scroll phase), so nothing here can tell such a scroll is the reader's.
+    /// Voice Control's scrolls are the same, but it has no public flag that
+    /// says it is running, so it can't be asked about.
+    private var assistiveScrolling: Bool {
+        UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
+    }
+
+    /// A jump that settled at the top of the loaded rows, or within a turn
+    /// (ScrollClock.turnBackUp) of it, with VoiceOver or Switch Control on:
+    /// nothing they can do lets go of the older paging held for it. Every
+    /// scroll up that lets it go but a finger's pull needs the list taken a
+    /// turn above where the jump settled, and nothing goes above the top: the
+    /// spinner stayed there and no page came until they went back to the
+    /// bottom. Once the row has had the hold's time on screen, this jump's
+    /// hold goes (a later jump's stays). A page is asked for only while this
+    /// list is on screen: the check can outlive the chat, and paging asks
+    /// for whichever conversation is open.
+    private func pageAgainAfterJumpAtTop(_ jump: Int) {
+        guard assistiveScrolling, scrollClock.jumpGeneration == jump, scrollClock.pagingHeldForJump,
+              let fromTop = scrollClock.distanceFromTop(), fromTop <= ScrollClock.turnBackUp else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.heldJumpDuration) {
+            guard scrollClock.jumpGeneration == jump, scrollClock.releaseJumpPagingHold() else { return }
+            renderProbe.log("paging goes again (jump settled at the top, assistive)")
+            if scrollClock.distanceFromTop() != nil { maybeLoadOlder() }
         }
     }
 
@@ -1306,8 +1389,36 @@ struct MessageListView: View {
         // what listCameToRest looks at once they let go (iOS 17 has no scroll
         // phase to say when).
         if scrollClock.readerScrolling() { settleWhenReaderStops(proxy) }
+        // A jump's row, held where the jump put it (ScrollClock.heldJump):
+        // rows above it that size after the jump — an encrypted chat's
+        // photos, as they decrypt — push it down, out of sight. Once the
+        // jump's own restore is done (the anchor cleared), and only while
+        // the gate is shut: a row the jump left at the bottom is the gate's
+        // to keep, and the bottom anchor keeps it there.
+        if landing == nil, !isNearBottom, store.pendingScrollAnchorId == nil,
+           scrollClock.heldJump != nil {
+            if scrollClock.readerMovesList() {
+                // Theirs now (offsetChanged ends the hold on their first step;
+                // this is for a resize that comes before it).
+                scrollClock.endJumpHold()
+            } else if !scrollClock.isAnimatingScroll, let held = scrollClock.jumpTargetToReapply() {
+                renderProbe.log("scrollTo …\(held.id.suffix(4)) \(held.point == .center ? "centre" : "top") (jump row held)")
+                // On the next turn: a scrollTo asked for from inside this
+                // geometry callback can be kept back until the reader's next
+                // touch, and would then pull them back to the row as they
+                // scroll away from it (see visibleAreaShrank).
+                DispatchQueue.main.async {
+                    guard scrollClock.heldJump?.id == held.id, !scrollClock.readerMovesList(),
+                          store.pendingScrollAnchorId == nil else { return }
+                    scrollClock.ownOffsetWrite {
+                        withAnimation(.none) { proxy.scrollTo(held.id, anchor: held.point) }
+                    }
+                }
+            }
+            return
+        }
         let holdingBottom = landing == .bottom && (isNearBottom || scrollClock.pinActive())
-        guard stickToBottomOnGrow || holdingBottom,
+        guard settlingAfterOpen || holdingBottom,
               store.pendingScrollAnchorId == nil else { return }
         // The READER is moving the list — a finger on it, or their fling. A
         // re-pin now would take the list out from under them, and the list's
@@ -1356,8 +1467,8 @@ struct MessageListView: View {
         scrollClock.repinScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + scrollClock.animationRemaining + 0.02) {
             scrollClock.repinScheduled = false
-            guard landing == .bottom || stickToBottomOnGrow,
-                  isNearBottom || scrollClock.pinActive() || stickToBottomOnGrow,
+            guard landing == .bottom || settlingAfterOpen,
+                  isNearBottom || scrollClock.pinActive() || settlingAfterOpen,
                   store.pendingScrollAnchorId == nil,
                   !scrollClock.isAnimatingScroll else { return }
             // The reader took hold of the list as the animation ended: theirs
@@ -1405,6 +1516,13 @@ struct MessageListView: View {
             return
         }
         if store.pendingScrollAnchorId == nil { reopenGateIfAtBottom("settled") }
+        // The system scrolled the list up for the reader (an animated scroll
+        // the scroll phase reported): older paging held for a jump is theirs
+        // again.
+        if scrollClock.systemScrollEnded() {
+            renderProbe.log("paging goes again (scrolled up after a jump)")
+            maybeLoadOlder()
+        }
         let seamMoved = boundEagerPart()
         let mark = scrollClock.deferredAtBottom
         scrollClock.deferredAtBottom = nil
@@ -1617,30 +1735,71 @@ struct MessageListView: View {
         guard landedChannelId == channel.id, store.pendingScrollAnchorId == nil else { return false }
         // Engaging with the bottom, like a send: retire a divider landing.
         landing = .bottom
-        if delta >= Self.keyboardSizedShrink {
-            // The keyboard: travel with it rather than jump ahead of it.
-            scrollClock.noteAnimatedScroll(duration: 0.25)
-            renderProbe.log("viewport −\(Int(delta)); re-pin (animated)")
+        // The keyboard: travel with it rather than jump ahead of it.
+        let animated = delta >= Self.keyboardSizedShrink
+        if animated { scrollClock.noteAnimatedScroll(duration: 0.25) }
+        renderProbe.log("viewport −\(Int(delta)); re-pin" + (animated ? " (animated)" : ""))
+        // On the next turn, NOT from in here. This runs inside the scroll
+        // geometry's own callback, after the frame's layout, and SwiftUI
+        // doesn't perform a scrollTo asked for there: it keeps it, and
+        // performs it the next time the scroll view updates — with nothing
+        // else changing, the reader's next touch. Measured in the simulator
+        // (iOS 26.5): the keyboard rose, the list stayed 311pt up with the
+        // newest rows under the keyboard, and the reader's next drag UP began
+        // by snapping the list to the bottom (0pt, no scroll of ours logged) —
+        // "when I'm messaging and scroll up, it pushes me back down". The
+        // keyboard re-pin this replaced (keyboardWillShow) was async too.
+        let mark = scrollClock.scrollMetrics()
+        DispatchQueue.main.async { repinAfterShrink(animated: animated, proxy) }
+        checkShrinkRepin(since: mark, retry: true, proxy)
+        return true
+    }
+
+    /// The shrink re-pin's scroll (visibleAreaShrank): not once the reader
+    /// has taken hold of the list, nor over a jump that came meanwhile.
+    private func repinAfterShrink(animated: Bool, _ proxy: ScrollViewProxy) {
+        guard landing == .bottom, store.pendingScrollAnchorId == nil,
+              !scrollClock.readerScrolling() else { return }
+        if animated {
             withAnimation(.easeOut(duration: 0.25)) {
                 proxy.scrollTo(bottomAnchor, anchor: .bottom)
             }
         } else {
-            renderProbe.log("viewport −\(Int(delta)); re-pin")
             proxy.scrollTo(bottomAnchor, anchor: .bottom)
         }
-        // The gate was kept open across the shrink on the strength of this
-        // re-pin. Should it not have arrived (SwiftUI can drop a programmatic
-        // scroll), the readings since then all said "not at the bottom" —
-        // no change for the gate to react to — and it would stay open while
-        // the reader scrolls away, letting the next message yank them. So
-        // check once the re-pin has had its time, and close it if need be.
+    }
+
+    /// The gate was kept open across the shrink on the strength of its
+    /// re-pin (visibleAreaShrank). Should it not have arrived, the readings
+    /// since then all said "not at the bottom" — no change for the gate to
+    /// react to — and it would stay open while the reader scrolls away,
+    /// letting the next message yank them. So check once the re-pin has had
+    /// its time. Not there, and the list hasn't moved up since the shrink
+    /// (`mark`: the reader hasn't taken it anywhere): once more, the keyboard
+    /// settled by now. A scroll SwiftUI kept back is replaced by this one, so
+    /// it can't go off at the reader's next touch. Still not there: the gate
+    /// closes. The retry starts at the gate's own slop, not the tolerance: a
+    /// small shrink (the composer's second line) whose re-pin was dropped
+    /// leaves the list 19–24pt up, where it would stay, gate open.
+    private func checkShrinkRepin(since mark: ScrollClock.Metrics?, retry: Bool, _ proxy: ScrollViewProxy) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             guard isNearBottom, !scrollClock.isAnimatingScroll,
                   let distance = scrollClock.distanceFromBottom(),
-                  distance > Self.shrinkCheckTolerance else { return }
+                  distance > Self.nearBottomSlop else { return }
+            if retry, landing == .bottom, store.pendingScrollAnchorId == nil,
+               !scrollClock.readerScrolling(),
+               let mark, let travel = scrollClock.readerTravel(since: mark), travel >= -1 {
+                renderProbe.log("re-pin didn't arrive (\(Int(distance.rounded()))pt up); again")
+                scrollClock.noteAnimatedScroll()
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                }
+                checkShrinkRepin(since: mark, retry: false, proxy)
+                return
+            }
+            guard distance > Self.shrinkCheckTolerance else { return }
             setNearBottom(false, source: "shrink check")
         }
-        return true
     }
 
     /// iOS 17's shrink re-pin, from the viewport's measured height (no scroll
@@ -1726,6 +1885,9 @@ struct MessageListView: View {
               !scrollClock.pagingNewer, store.pendingScrollAnchorId == nil,
               landedChannelId == channel.id, didInitialScroll else { return }
         renderProbe.log("load newer (gapped window)")
+        // The reader is at this window's bottom: a jump's row held above it
+        // is behind them (holdPlace(below:) keeps their place now).
+        scrollClock.endJumpHold()
         scrollClock.pagingNewer = true
         Task {
             guard await store.loadNewerMessages() else {
@@ -1823,6 +1985,9 @@ struct MessageListView: View {
     /// hooks next to the list), so a crossing swallowed by a guard is retried
     /// instead of lost.
     private func maybeLoadOlder() {
+        if scrollClock.assistiveScrollUpReleasesJumpHold() {
+            renderProbe.log("paging goes again (scrolled up after a jump, assistive)")
+        }
         // `nearTopRows == count`: the reading must describe THESE rows. On a
         // slow cold open the first page arrives in the same update as
         // loadingMessages turning false, while `nearTop` is still the reading
@@ -1846,8 +2011,25 @@ struct MessageListView: View {
               // History just dropped from above a reader moving down
               // (trimAbove): until they let go.
               !scrollClock.pagingHeldUntilRest,
+              // A jump just landed: until the reader scrolls up (or is back
+              // at the bottom). See ScrollClock.pagingHeldForJump.
+              !scrollClock.pagingHeldForJump,
               let oldest = store.messages.first?.id,
               oldest != scrollClock.stalledAtId else { return }
+        // The reading can be the one an older page's own layout left: taken
+        // before the page's place was held (holdPlaceForPrepend moves the
+        // offset down by the page on the next turn), it still says the top
+        // is near, and the anchor clearing after the hold asks here before
+        // the next reading comes. That took a second page at once on top of
+        // every page that went in above a reader. The scroll view's offset
+        // is current: past the lookahead and a screen more, the reading is
+        // out of date, and the one the hold's move brings is on its way.
+        if scrollClock.viewportHeight > 0, let fromTop = scrollClock.distanceFromTop(),
+           fromTop > max(Self.olderLookaheadMin, Self.olderLookaheadScreens * scrollClock.viewportHeight)
+                + scrollClock.viewportHeight {
+            renderProbe.log("near-top reading out of date (\(Int(fromTop))pt from the top); no page")
+            return
+        }
         // A fling still decelerating with the top more than a screen away
         // (iOS 18+, where the phase is known): have the page fetched, but hold
         // the insert until the list settles, or the top comes within a
@@ -1911,6 +2093,14 @@ struct MessageListView: View {
             boundEagerPart()
             // The bottom of a window around an older message: page on.
             pageNewerIn()
+            // Older paging held for a jump is the bottom's again: a page that
+            // comes now keeps the bottom (holdPlaceForPrepend), as before
+            // the jump. Asked here, as nothing else may: the reading that
+            // could have asked came while it was held.
+            if scrollClock.releaseJumpPagingHold() {
+                renderProbe.log("paging goes again (at the bottom)")
+                maybeLoadOlder()
+            }
         } else {
             // For iOS 17's shrink re-pin (see viewportResized).
             scrollClock.nearBottomLostAt = Date()
@@ -2132,7 +2322,8 @@ struct MessageListView: View {
         iOS \(UIDevice.current.systemVersion) · \(Self.deviceModel) · build \(build) · \(stackMode)
         ch …\(channel.id.suffix(4)) \(channel.isDM ? "dm" : "guild") e2ee:\(channel.isE2EE) locked:\(isLocked)
         msgs:\(rows.count) eager:\(rows.count - split) lazy:\(split) more:\(store.hasMoreMessages) loading:\(store.loadingMessages) older:\(store.loadingOlder) pending:\(store.pendingScrollAnchorId != nil)
-        landed:\(landedChannelId == channel.id) landing:\(landingText) initScroll:\(didInitialScroll) settle:\(stickToBottomOnGrow)
+        landed:\(landedChannelId == channel.id) landing:\(landingText) initScroll:\(didInitialScroll) settle:\(stickToBottomOnGrow)\(stickToBottomOnGrow && scrollClock.readerMovedList ? "(reader moved)" : "")
+        jumpRow:\(scrollClock.heldJumpLabel) olderHeld:\(scrollClock.pagingHeldForJump ? "jump" : scrollClock.pagingHeldUntilRest ? "rest" : "–")
         near:\(isNearBottom) by:\(p.nearSource) measured:\(measured) top:\(nearTop) pin:\(scrollClock.pinActive()) decel:\(scrollClock.isDecelerating) reader:\(scrollClock.readerScrolling())
         gap:\(store.openWindowIsGapped) held:\(store.openWindowNewerCount) newer:\(store.loadingNewer) below:\(newBelowCount)
         rows live:\(p.liveRows) appeared:\(p.appearedRows) visible:\(visible.count) [\(visibleRange)]
@@ -9969,7 +10160,151 @@ final class ScrollClock {
     /// back up is a turn of `turnBackUp` from there — not one frame's
     /// jitter under a finger that rests, or settles as it lifts.
     private var heldDeepest: CGFloat?
-    private static let turnBackUp: CGFloat = 44
+    static let turnBackUp: CGFloat = 44
+    /// A jump (a reply's quote, a mention, a notification) has just put the
+    /// reader on a row, which is often near the top of what is loaded: the
+    /// window fetched around it, or the oldest of the paged history. Older
+    /// paging waits until the reader scrolls up themselves — a finger or a
+    /// keyboard (offsetChanged: Full Keyboard Access's scrolls decelerate, as
+    /// a fling does), or the system for them: taking the list to the top
+    /// (the status bar: offsetChanged's takenToTop), an assistive scroll up
+    /// (assistiveScrollUpReleasesJumpHold), an animated scroll the scroll
+    /// phase reports (systemScrollEnded) — or the list is back at the bottom
+    /// (MessageListView.setNearBottom). For VoiceOver or Switch Control after
+    /// a jump that settled at the top, where no scroll up can go, it goes
+    /// once the row has had its time (MessageListView.pageAgainAfterJumpAtTop).
+    /// Paged in at once, with the reader at rest, a page went in above the
+    /// row they had just been shown, then another on the reading the first
+    /// left, and as SwiftUI settled its estimate of those rows the row slid
+    /// off the screen: "I see it for a brief second, then it vanishes".
+    private(set) var pagingHeldForJump = false {
+        didSet { jumpHoldDeepest = nil }
+    }
+    /// While paging is held for a jump: the furthest down the reader's own
+    /// steps have taken the list since (as heldDeepest).
+    private var jumpHoldDeepest: CGFloat?
+
+    /// Counts the jumps that have held paging (holdPagingForJump), so a
+    /// release timed for one jump can tell its hold is still that jump's
+    /// (MessageListView.pageAgainAfterJumpAtTop). Never reset: a timer from
+    /// before a fresh open must not match a jump after it.
+    private(set) var jumpGeneration = 0
+
+    func holdPagingForJump() {
+        pagingHeldForJump = true
+        jumpSettledAt = nil
+        // A scroll of the system's begun before this jump is no scroll up
+        // from it: measured from where the list was before the jump moved
+        // it, its rest let go of this jump's hold at once (systemScrollEnded).
+        systemScrollFrom = nil
+        jumpGeneration += 1
+    }
+
+    /// Where the list was once a jump had settled (restoreAnchor, a turn
+    /// after its last restore): what an assistive scroll up is measured from
+    /// (assistiveScrollUpReleasesJumpHold).
+    private var jumpSettledAt: CGFloat?
+    func noteJumpSettled() { jumpSettledAt = lastOffsetY }
+
+    /// VoiceOver or Switch Control is running, and the list is now well above
+    /// where a jump settled: they scrolled it up, by a means no UIKit flag
+    /// reports (systemScrollEnded covers it on iOS 18 when the scroll phase
+    /// does; this, asked as the top of the rows comes near, on iOS 17 too).
+    /// Whether this let go of the hold.
+    @MainActor
+    func assistiveScrollUpReleasesJumpHold() -> Bool {
+        guard pagingHeldForJump,
+              UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning,
+              let settled = jumpSettledAt, let y = lastOffsetY,
+              settled - y > Self.turnBackUp else { return false }
+        pagingHeldForJump = false
+        return true
+    }
+
+    /// Whether this call let go of a hold (the caller asks for a page).
+    @discardableResult
+    func releaseJumpPagingHold() -> Bool {
+        guard pagingHeldForJump else { return false }
+        pagingHeldForJump = false
+        return true
+    }
+
+    /// The list began an animated scroll (iOS 18+, ScrollPhaseTracker). Not
+    /// one of ours (noteAnimatedScroll): the system's, for the reader (see
+    /// systemScrollFrom). It moves the list off a jump's row, which is
+    /// theirs from now (heldJump): put back on the next resize, it pulled
+    /// them back to the row they scrolled away from.
+    func systemScrollBegan() {
+        guard !isAnimatingScroll else { return }
+        systemScrollFrom = lastOffsetY
+        if heldJump != nil {
+            heldJump = nil
+            finder?.probe?.log("jump row let go (a scroll of the system's)")
+        }
+    }
+
+    /// The list came to rest. After a scroll of the system's (systemScrollBegan)
+    /// that took it UP, older paging held for a jump is the reader's again, as
+    /// their finger's turn up makes it (offsetChanged): else a VoiceOver
+    /// reader, who never drags, got no older history after a jump until they
+    /// were back at the bottom. Whether this let go (the caller asks for a page).
+    func systemScrollEnded() -> Bool {
+        defer { systemScrollFrom = nil }
+        guard let from = systemScrollFrom, let y = lastOffsetY,
+              pagingHeldForJump, from - y > Self.turnBackUp else { return false }
+        pagingHeldForJump = false
+        return true
+    }
+
+    /// The row a jump (a reply quote, a mention, a notification) has just put
+    /// on screen, kept where it landed while the rows around it size: photos
+    /// above it, in an encrypted chat decrypted only after the rows show,
+    /// pushed it down off the screen once they took their height ("I see it
+    /// for a brief second, then it vanishes"). Re-applied on each resize
+    /// (MessageListView.contentHeightChanged) until the reader moves the list
+    /// (offsetChanged), something else moves it (an arrival followed down, a
+    /// newer page, any landing at the bottom: `landing` set again), or its
+    /// time is up. Never held for VoiceOver or Switch Control, whose scrolls
+    /// away from it nothing here sees (MessageListView.restoreAnchor).
+    struct HeldJump {
+        let id: String
+        let point: UnitPoint
+        let until: Date
+        var reapplied = 0
+    }
+    private(set) var heldJump: HeldJump?
+    /// A backstop for a hold that keeps resizing the list it moves, which
+    /// rows that are all built can't: every photo in a jump's window takes
+    /// its height once.
+    private static let maxJumpReapplies = 40
+
+    func holdJumpTarget(_ id: String, at point: UnitPoint, for duration: TimeInterval) {
+        heldJump = HeldJump(id: id, point: point, until: Date().addingTimeInterval(duration))
+    }
+
+    func endJumpHold() {
+        heldJump = nil
+    }
+
+    /// The held row to put back, if the hold still runs (counted).
+    func jumpTargetToReapply() -> HeldJump? {
+        guard var held = heldJump else { return nil }
+        guard Date() < held.until, held.reapplied < Self.maxJumpReapplies else {
+            heldJump = nil
+            return nil
+        }
+        held.reapplied += 1
+        heldJump = held
+        return held
+    }
+
+    /// The held row for the diagnostics overlay: its id's tail, time left.
+    var heldJumpLabel: String {
+        guard let held = heldJump else { return "–" }
+        let left = held.until.timeIntervalSinceNow
+        return left > 0 ? "…\(held.id.suffix(4)) \(String(format: "%.1f", left))s" : "expired"
+    }
+
     /// The rest at the bottom's drop, held up by something on its way, is
     /// asked again shortly, at most this many more times
     /// (MessageListView.trimAtBottom).
@@ -9983,6 +10318,33 @@ final class ScrollClock {
     private var trimHoldArmedAt = Date.distantPast
     /// The last offset seen (offsetChanged), for the direction of travel.
     private var lastOffsetY: CGFloat?
+    /// The reader has moved the list since it was opened (a step of theirs,
+    /// offsetChanged): the open's settle window no longer puts it back at
+    /// its landing (MessageListView.settlingAfterOpen).
+    private(set) var readerMovedList = false
+    /// Where an animated scroll that isn't one of ours began, while it runs,
+    /// when the scroll phase reports one (ScrollPhaseTracker): the system's,
+    /// for the reader. It sets none of UIKit's tracking, dragging or
+    /// decelerating flags, so to the reader's-step checks in offsetChanged it
+    /// is not the reader's. The status bar's scroll to the top is reported as
+    /// no phase at all (iOS 26), and is caught at the top instead
+    /// (offsetChanged's takenToTop); VoiceOver's and Switch Control's also by
+    /// assistiveScrollUpReleasesJumpHold.
+    private var systemScrollFrom: CGFloat?
+    /// Set while we write the offset ourselves (ownOffsetWrite): a move to
+    /// the top in one of those is never the system's (offsetChanged's
+    /// takenToTop).
+    private(set) var writingOwnOffset = false
+
+    /// Runs `write`, a change of the offset of our own, flagged as ours for
+    /// the KVO it sets off (UIKit reports a contentOffset write at once).
+    @MainActor
+    func ownOffsetWrite(_ write: () -> Void) {
+        let was = writingOwnOffset
+        writingOwnOffset = true
+        defer { writingOwnOffset = was }
+        write()
+    }
     /// The reader has scrolled up among the older rows since they went in
     /// (offsetChanged): only then can their estimate run away under them.
     private var visitedOlderRows = false
@@ -10035,6 +10397,11 @@ final class ScrollClock {
         restCheckScheduled = false
         trimQueuedAt = .distantPast
         pagingHeldUntilRest = false
+        pagingHeldForJump = false
+        heldJump = nil
+        readerMovedList = false
+        systemScrollFrom = nil
+        jumpSettledAt = nil
         trimRetryScheduled = false
         trimRetriesLeft = 0
         trimHold = nil
@@ -10062,6 +10429,15 @@ final class ScrollClock {
     func readerScrolling() -> Bool {
         guard let sv = finder?.scrollView else { return false }
         return sv.isTracking || sv.isDragging || sv.isDecelerating
+    }
+
+    /// Whether the reader is MOVING the list: dragging it, or their fling
+    /// still running. Unlike readerScrolling(), a finger only resting on it
+    /// (a tap on its way, the quote's own tap ending) is no move.
+    @MainActor
+    func readerMovesList() -> Bool {
+        guard let sv = finder?.scrollView else { return false }
+        return sv.isDragging || sv.isDecelerating
     }
 
     /// How far the list has scrolled since `mark` (toward the bottom is
@@ -10112,6 +10488,16 @@ final class ScrollClock {
             - (sv.contentOffset.y + sv.bounds.height)
     }
 
+    /// How far the top of the loaded content sits above the top of the
+    /// viewport right now; nil without the scroll view. The near-top
+    /// reading's own measure, read off the backing UIScrollView
+    /// (MessageListView.maybeLoadOlder).
+    @MainActor
+    func distanceFromTop() -> CGFloat? {
+        guard let sv = finder?.scrollView else { return nil }
+        return sv.contentOffset.y + sv.adjustedContentInset.top
+    }
+
     /// Arm trimHold with the height about to be dropped, and where the
     /// reader was.
     func armTrimHold(dropping: CGFloat, from mark: TrimMark) {
@@ -10143,6 +10529,11 @@ final class ScrollClock {
         let readerStep = previous.map { abs(y - $0) < viewportHeight / 2 } ?? false
             && (sv.isTracking || sv.isDragging || sv.isDecelerating)
             && Date().timeIntervalSince(lastBigResizeAt) > 0.2
+        // Moved by the reader: dragged or flung. A finger only resting on the
+        // list (isTracking alone) moves nothing; what moves the offset under
+        // it — a landing re-applied, the bottom held across a resize — ended
+        // the open's settle window for a reader who never moved it.
+        if readerStep, sv.isDragging || sv.isDecelerating { readerMovedList = true }
         // Paging held since history was dropped from above this reader: their
         // finger taking the list back up lets it go at once — the top is close
         // above them, and they are headed for it — dragged or flicked (a
@@ -10168,6 +10559,51 @@ final class ScrollClock {
                     finder?.onPagingReleased?()
                 }
             }
+        }
+        // Taken all the way to the top of the rows, well above where a jump
+        // settled, and not by the reader's own steps: the system scrolled it
+        // there for them — the status bar's scroll to the top (no scroll
+        // phase reports it, so systemScrollEnded never sees it: measured on
+        // iOS 26: the offset goes to the top in one step, only the drawing
+        // animates), or VoiceOver's or Voice Control's. Not a write of our own
+        // (writingOwnOffset): the place held as rows drop, setOffset, the
+        // held row put back. A jump that itself landed at the top settled
+        // there, so this never ends its hold.
+        let takenToTop = !readerStep && !isAnimatingScroll && !writingOwnOffset
+            && y + sv.adjustedContentInset.top <= 0.5
+            && (jumpSettledAt.map { $0 - y > Self.turnBackUp } ?? false)
+        // Held since a jump: the reader taking the list UP lets it go — a
+        // turn of `turnBackUp` from the furthest down their own steps have
+        // taken it, so a finger's jitter as a drag down begins doesn't, and
+        // only while dragged or flung, as above: the offset moved under a
+        // finger that only rests on the list is no turn of theirs. A reader
+        // who only scrolls down wants no page; the hold ends for them at the
+        // bottom. Taken to the top for them, it goes too: the top is where
+        // older history is asked for.
+        if pagingHeldForJump {
+            if !(readerStep && (sv.isDragging || sv.isDecelerating)) {
+                jumpHoldDeepest = nil
+                if takenToTop {
+                    pagingHeldForJump = false
+                    finder?.probe?.log("paging goes again (taken to the top after a jump)")
+                    finder?.onPagingReleased?()
+                }
+            } else {
+                let deepest = max(jumpHoldDeepest ?? y, y)
+                jumpHoldDeepest = deepest
+                if deepest - y > Self.turnBackUp {
+                    pagingHeldForJump = false
+                    finder?.probe?.log("paging goes again (scrolled up after a jump)")
+                    finder?.onPagingReleased?()
+                }
+            }
+        }
+        // The reader moving the list takes it from a jump's held row: no
+        // re-apply may move it from under them (heldJump). So does the
+        // system taking it to the top for them.
+        if let held = heldJump, sv.isDragging || sv.isDecelerating || takenToTop {
+            heldJump = nil
+            if Date() < held.until { finder?.probe?.log("jump row let go (the reader scrolled)") }
         }
         guard let eager = eagerTail else { return }
         let height = sv.contentSize.height
@@ -10222,7 +10658,7 @@ final class ScrollClock {
         let lowest = -inset.top
         let highest = max(lowest, new + inset.bottom - sv.bounds.height)
         let target = min(max(new - inset.top - fromEnd, lowest), highest)
-        sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: target)
+        ownOffsetWrite { sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: target) }
         lastOffsetY = target
         finder?.probe?.log("place held: \(Int(y))→\(Int(target)) (-\(Int(old - new))pt)")
     }
@@ -10244,7 +10680,7 @@ final class ScrollClock {
         guard let sv = finder?.scrollView else { return }
         let top = -sv.adjustedContentInset.top
         let bottom = max(top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: min(max(y, top), bottom))
+        ownOffsetWrite { sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: min(max(y, top), bottom)) }
     }
 
     /// Stop a fling where it is (UIKit's documented way: set the offset to the
@@ -10765,6 +11201,9 @@ private struct ScrollPhaseTracker: ViewModifier {
             content.onScrollPhaseChange { old, new in
                 clock.isDecelerating = new == .decelerating
                 if new == .interacting { clock.cancelPin() }
+                // Animated, and not by us: the system scrolling for the reader
+                // (ScrollClock.systemScrollBegan).
+                if new == .animating, old != .animating { clock.systemScrollBegan() }
                 if old == .decelerating, new != .decelerating { onSettled() }
                 if new == .idle, old != .idle { onRest() }
             }
