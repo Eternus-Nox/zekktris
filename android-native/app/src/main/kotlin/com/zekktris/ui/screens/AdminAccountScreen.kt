@@ -437,7 +437,7 @@ fun AdminAccountScreen(store: AppStore, state: AppState, userId: String, onBack:
         }
         AccountDialog.Mute -> ChoiceDialog(
             title = "Mute @${user.username}",
-            note = "They can still sign in and read, but can't send messages or DMs, react, or talk in voice.",
+            note = "They can still sign in and read, but can't send messages or DMs, react, or talk in voice. Their bots and webhooks stop posting too, including ones a server relies on.",
             choices = listOf("1h" to "1 hour", "1d" to "1 day", "1w" to "1 week", "perm" to "Permanent"),
             onDismiss = close,
         ) { d ->

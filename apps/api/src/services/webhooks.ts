@@ -338,6 +338,9 @@ function richEmbedLinks(embeds: schema.MessageEmbedJson[] | null | undefined): s
     .filter((url): url is string => !!url);
 }
 
+/** Webhooks whose refusal for a mute has been logged. */
+const saidMuted = new Set<bigint>();
+
 export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema.Message> {
   // Pin the lookup on BOTH id and token. We read both in a single query
   // so a leaked id without the token can't be confirmed (the row simply
@@ -415,8 +418,22 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
     throw errors.unauthenticated('Invalid webhook id or token');
   }
   // Muted by staff: a webhook of their own would be a way to post all the same.
-  const { assertNotInstanceMuted } = await import('./instanceMutes');
-  await assertNotInstanceMuted(wh.createdBy);
+  const { getInstanceMute } = await import('./instanceMutes');
+  const mute = await getInstanceMute(wh.createdBy);
+  if (mute) {
+    // It may be one a whole server relies on, whose people can't see why it
+    // has gone quiet. Said once, and again after a restart.
+    if (!saidMuted.has(wh.id)) {
+      if (saidMuted.size >= 1_000) saidMuted.clear();
+      saidMuted.add(wh.id);
+      log.warn('webhook refused: whoever made it is muted', {
+        webhookId: wh.id.toString(),
+        guildId: wh.guildId.toString(),
+        userId: wh.createdBy.toString(),
+      });
+    }
+    throw errors.instanceMuted(mute.until);
+  }
 
   // Guild content moderation: the same banned-words + automod gate as every
   // other send, over the content AND any rich-embed text (a webhook could

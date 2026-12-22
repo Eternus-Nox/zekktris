@@ -305,6 +305,8 @@ export async function enforceScheduledFireGates(args: {
     throw new Error('Account unavailable');
   }
   await assertNotInstanceMuted(authorId);
+  // Deleting a channel only marks it, and the permissions below don't look.
+  if (channel.deletedAt !== null) throw new Error('Channel no longer exists');
   // computeMemberChannelPermissions fails closed (0n) for non-members and
   // non-recipients, so one check covers kicked members and DMs alike.
   const perms = await computeMemberChannelPermissions(channel.id, authorId, channel);

@@ -995,6 +995,30 @@ export async function evictFromAllVoice(
 }
 
 /**
+ * Take someone who may not speak any more, or is about to be gone, out of
+ * voice, and their bots along with them: those speak for whoever runs them.
+ * Everyone who can see the channels is told.
+ */
+export async function silencePersonAndBots(userId: bigint): Promise<void> {
+  const dispatch = await import('../gateway/dispatch');
+  const { leftVoiceStateDTO } = await import('../lib/dto');
+  const bots = await db
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .where(eq(schema.users.botOwnerId, userId));
+  for (const id of [userId, ...bots.map((b) => b.id)]) {
+    const prior = await evictFromAllVoice(id);
+    if (!prior) continue;
+    const { guildId, channelId } = prior;
+    dispatch.voiceStateUpdate({
+      guildId,
+      channelId,
+      voiceState: leftVoiceStateDTO({ userId: id, guildId, channelId }),
+    });
+  }
+}
+
+/**
  * Evict every user currently in any voice channel within a guild.
  * Used by the guild-delete paths so participants don't keep
  * streaming in a guild that no longer exists. Caller is responsible

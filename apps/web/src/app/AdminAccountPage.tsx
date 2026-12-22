@@ -528,7 +528,7 @@ export function AdminAccountPage({
                 </button>
               ))}
               <span className="basis-full text-[0.65rem] text-ink-3">
-                They can still sign in and read, but can’t send messages or DMs, react, or talk in voice. Muting drops them out of any call.
+                They can still sign in and read, but can’t send messages or DMs, react, or talk in voice. Muting drops them out of any call. Their bots and webhooks stop posting too, including ones a server relies on.
               </span>
             </div>
           )}

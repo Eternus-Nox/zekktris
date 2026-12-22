@@ -2964,12 +2964,18 @@ usersRouter.delete(
       }
     }
 
+    // Out of voice before the purge takes their voice row, and once more
+    // after it: until then the token of a bot that wants back in still works.
+    const { silencePersonAndBots } = await import('../services/voice');
+    await silencePersonAndBots(userId);
+
     // Purge rather than erase. Their server messages, files, reactions and
     // every piece of account data go; their DM conversations stay, still
     // showing the old username, because a one-to-one conversation is also the
     // other person's history. The row survives only as a tombstone — see
     // services/purge.ts.
     await purgeAccount(userId);
+    await silencePersonAndBots(userId);
 
     // Audit trail. The user row is gone so user_id can't reference it — the
     // who lives in the detail text, matching the admin delete path.

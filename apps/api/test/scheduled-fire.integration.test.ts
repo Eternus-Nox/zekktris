@@ -147,6 +147,14 @@ describe.runIf(dbReady)('scheduled message fire-time gates', () => {
 
   // A row queued before the create route refused these, into a forum or a
   // link channel, must not be inserted there at fire time.
+  it('refuses a channel that was deleted in the meantime', async () => {
+    const u = await createUser();
+    const { ch } = await guildWith(u);
+    await db.update(schema.channels).set({ deletedAt: new Date() }).where(eq(schema.channels.id, ch));
+    await expect(fire(u, ch, 'hello')).rejects.toThrow('no longer exists');
+    expect(await messagesIn(ch)).toHaveLength(0);
+  });
+
   it('refuses a forum or link channel, like the live send', async () => {
     const u = await createUser();
     const { g } = await guildWith(u);

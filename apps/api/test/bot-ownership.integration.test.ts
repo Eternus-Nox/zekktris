@@ -6,7 +6,7 @@ vi.mock('../src/lib/publicPost', () => ({
 }));
 
 import { Hono } from 'hono';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { Permissions as P } from '@zekktris/shared/permissions';
 import { db, schema } from '../src/db';
 import { usersRouter } from '../src/routes/users';
@@ -18,6 +18,7 @@ import {
   createBot,
   deliverMessageEventToBots,
   invokeBotCommand,
+  listCommandsForGuild,
   resolveBotByToken,
 } from '../src/services/bots';
 import { getInstanceMute } from '../src/services/instanceMutes';
@@ -69,18 +70,22 @@ describe.runIf(dbReady)('bots belong to people', () => {
     expect(made.status).toBe(200);
     const { bot, token } = (await made.json()) as { bot: { id: string }; token: string };
     const asBot = `Bot ${token}`;
+    // One it made before: it owns that one, so nothing else stands in the way.
+    const its = await createBot({ ownerId: BigInt(bot.id), username: `its_${owner}`, displayName: 'Its' });
+    const of = `/users/@me/bots/${its.bot.id}`;
     // The token itself works.
     expect((await call('GET', '/users/@me', asBot)).status).toBe(200);
     for (const [method, path, body] of [
       ['POST', '/users/@me/bots', { username: `sub_${owner}`, displayName: 'Sub' }],
       ['GET', '/users/@me/bots', undefined],
-      ['POST', `/users/@me/bots/${bot.id}/token`, {}],
-      ['PATCH', `/users/@me/bots/${bot.id}`, { displayName: 'New' }],
-      ['PUT', `/users/@me/bots/${bot.id}/event-config`, { url: 'https://bot.example/events' }],
-      ['POST', `/users/@me/bots/${bot.id}/commands`, { name: 'ping', description: 'p' }],
-      ['GET', `/users/@me/bots/${bot.id}/commands`, undefined],
-      ['DELETE', `/users/@me/bots/${bot.id}/commands/1`, undefined],
-      ['DELETE', `/users/@me/bots/${bot.id}`, undefined],
+      ['POST', `${of}/token`, {}],
+      ['PATCH', of, { displayName: 'New' }],
+      ['PUT', `${of}/event-config`, { url: 'https://bot.example/events' }],
+      ['POST', `${of}/commands`, { name: 'ping', description: 'p' }],
+      ['GET', `${of}/commands`, undefined],
+      ['DELETE', `${of}/commands/1`, undefined],
+      ['DELETE', of, undefined],
+      ['DELETE', '/users/@me', { password: 'it has none' }],
     ] as const) {
       expect([path, (await call(method, path, asBot, body)).status]).toEqual([path, 403]);
     }
@@ -88,7 +93,7 @@ describe.runIf(dbReady)('bots belong to people', () => {
       .select({ id: schema.users.id })
       .from(schema.users)
       .where(eq(schema.users.botOwnerId, BigInt(bot.id)));
-    expect(rows).toHaveLength(0);
+    expect(rows).toEqual([{ id: its.bot.id }]);
     expect((await call('GET', '/users/@me/bots', person)).status).toBe(200);
   });
 
@@ -122,6 +127,7 @@ describe.runIf(dbReady)('bots belong to people', () => {
       const outcome = (p: Promise<unknown>) => p.then(() => 'works', () => 'refused');
       return {
         callbacks: [...h.posts],
+        listed: (await listCommandsForGuild(g)).map((c) => c.name),
         command: await outcome(invokeBotCommand({ invokerId: host, guildId: g, channelId, name: 'ping', argText: '' })),
         scheduled: await outcome(
           enforceScheduledFireGates({ channel, authorId: bot.id, author: author!, content: 'later' }),
@@ -131,12 +137,14 @@ describe.runIf(dbReady)('bots belong to people', () => {
     };
     expect(await attempts()).toEqual({
       callbacks: [`https://bot.example/${bot.id}`],
+      listed: ['ping'],
       command: 'works',
       scheduled: 'works',
       webhook: 'works',
     });
     await db.update(schema.users).set({ bannedAt: new Date() }).where(eq(schema.users.id, person));
-    expect(await attempts()).toEqual({ callbacks: [], command: 'refused', scheduled: 'refused', webhook: 'refused' });
+    const nothing = { callbacks: [], listed: [], command: 'refused', scheduled: 'refused', webhook: 'refused' };
+    expect(await attempts()).toEqual(nothing);
     // A timed ban that ran out is none.
     await db
       .update(schema.users)
@@ -146,7 +154,6 @@ describe.runIf(dbReady)('bots belong to people', () => {
 
     // Nor does the bot get or post anything once it is banned itself, or the
     // person's account is being deleted.
-    const nothing = { callbacks: [], command: 'refused', scheduled: 'refused', webhook: 'refused' };
     await db.update(schema.users).set({ bannedAt: new Date() }).where(eq(schema.users.id, bot.id));
     expect(await attempts()).toEqual(nothing);
     await db.update(schema.users).set({ bannedAt: null }).where(eq(schema.users.id, bot.id));
@@ -158,6 +165,7 @@ describe.runIf(dbReady)('bots belong to people', () => {
     await db.update(schema.users).set({ mutedAt: new Date() }).where(eq(schema.users.id, person));
     expect(await attempts()).toEqual({
       callbacks: [`https://bot.example/${bot.id}`],
+      listed: ['ping'],
       command: 'works',
       scheduled: 'refused',
       webhook: 'refused',
@@ -170,26 +178,67 @@ describe.runIf(dbReady)('bots belong to people', () => {
     expect((await attempts()).webhook).toBe('works');
   });
 
-  it('a person banned by staff is taken out of voice with their bots', async () => {
-    const [person, staff] = [await createUser(), await createUser()];
+  it('a person staff ban, mute or delete is taken out of voice with their bots', async () => {
+    const staff = await createUser();
     await db.update(schema.users).set({ isAdmin: true }).where(eq(schema.users.id, staff));
+    const { session } = await createSession({ userId: staff, userAgent: 'test', ipAddress: null });
+    const token = `Bearer ${await signAccessToken({ userId: staff, sessionId: session.id })}`;
     const g = await createGuild(staff);
     const channelId = await createChannel(g, { type: 'guild_voice' });
-    const { bot } = await createBot({ ownerId: person, username: `talks_${person}`, displayName: 'Talks' });
     const other = await createUser();
-    for (const userId of [person, bot.id, other]) {
+    const join = async (userId: bigint) => {
       await addMember(g, userId);
       await db.insert(schema.voiceStates).values({ userId, channelId, guildId: g, sessionId: 'test' });
+    };
+    await join(other);
+    for (const [method, path, body] of [
+      ['POST', '/ban', {}],
+      ['POST', '/mute', { duration: '1h' }],
+      ['DELETE', '', undefined],
+    ] as const) {
+      const person = await createUser();
+      const { bot } = await createBot({ ownerId: person, username: `talks_${person}`, displayName: 'Talks' });
+      await join(person);
+      await join(bot.id);
+      const res = await call(method, `/api/v1/admin/users/${person}${path}`, token, body);
+      expect([path, res.status]).toEqual([path, 200]);
+      const still = await db
+        .select({ userId: schema.voiceStates.userId })
+        .from(schema.voiceStates)
+        .where(eq(schema.voiceStates.channelId, channelId));
+      expect([path, still]).toEqual([path, [{ userId: other }]]);
     }
+  });
+
+  // A ban and a mute count at once. An account being deleted is one until the
+  // very end, and so its bot may join again after it was taken out.
+  it('the bot of a deleted account doesn’t get back into the call on the way', async () => {
+    const [person, staff] = [await createUser(), await createUser()];
+    await db.update(schema.users).set({ isAdmin: true }).where(eq(schema.users.id, staff));
     const { session } = await createSession({ userId: staff, userAgent: 'test', ipAddress: null });
-    const token = await signAccessToken({ userId: staff, sessionId: session.id });
-    const res = await call('POST', `/api/v1/admin/users/${person}/ban`, `Bearer ${token}`, {});
+    const g = await createGuild(staff);
+    const channelId = await createChannel(g, { type: 'guild_voice' });
+    const { bot } = await createBot({ ownerId: person, username: `back_${person}`, displayName: 'Back' });
+    let joined = 0;
+    let deleting = true;
+    const joining = (async () => {
+      while (deleting) {
+        const rows = await db.execute(sql`
+          INSERT INTO voice_states (user_id, channel_id, guild_id, session_id)
+          SELECT ${bot.id.toString()}::bigint, ${channelId.toString()}::bigint, ${g.toString()}::bigint, 'test'
+          WHERE EXISTS (SELECT 1 FROM users WHERE id = ${person.toString()}::bigint AND deleted_at IS NULL)
+          ON CONFLICT DO NOTHING RETURNING user_id`);
+        joined += rows.length;
+      }
+    })();
+    await vi.waitFor(() => expect(joined).toBe(1));
+    const token = `Bearer ${await signAccessToken({ userId: staff, sessionId: session.id })}`;
+    const res = await call('DELETE', `/api/v1/admin/users/${person}`, token);
+    deleting = false;
+    await joining;
     expect(res.status).toBe(200);
-    const still = await db
-      .select({ userId: schema.voiceStates.userId })
-      .from(schema.voiceStates)
-      .where(eq(schema.voiceStates.channelId, channelId));
-    expect(still).toEqual([{ userId: other }]);
+    expect(joined).toBeGreaterThan(1);
+    expect(await db.select().from(schema.voiceStates).where(eq(schema.voiceStates.userId, bot.id))).toEqual([]);
   });
 
   it("a bot's bot made before that can no longer sign in", async () => {

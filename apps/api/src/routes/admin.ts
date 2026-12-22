@@ -43,7 +43,7 @@ import { requireAuth, requireStaff, requireUserId, staffIsAdmin } from '../auth/
 import { revokeAllUserSessions } from '../auth/sessions';
 import * as voice from '../services/voice';
 import * as dispatch from '../gateway/dispatch';
-import { leftVoiceStateDTO, toAttachment } from '../lib/dto';
+import { toAttachment } from '../lib/dto';
 import { registry } from '../gateway/registry';
 import { MAINTENANCE_ACTIONS } from '../services/backupSnapshots';
 import {
@@ -664,20 +664,7 @@ adminRouter.post(
   // best-effort inside the helper so a SFU outage doesn't prevent
   // the ban from landing.
   // Their bots go along: with the owner banned they can't act any more.
-  const bots = await db
-    .select({ id: schema.users.id })
-    .from(schema.users)
-    .where(eq(schema.users.botOwnerId, targetId));
-  for (const userId of [targetId, ...bots.map((b) => b.id)]) {
-    const priorVoice = await voice.evictFromAllVoice(userId);
-    if (!priorVoice) continue;
-    const { guildId, channelId } = priorVoice;
-    dispatch.voiceStateUpdate({
-      guildId,
-      channelId,
-      voiceState: leftVoiceStateDTO({ userId, guildId, channelId }),
-    });
-  }
+  await voice.silencePersonAndBots(targetId);
 
   // Delete every push subscription this user has. The FK from
   // push_subscriptions to users cascades only on hard delete; since
@@ -792,9 +779,14 @@ adminRouter.delete('/users/:id', validate('param', userIdParam), async (c) => {
     }
   }
 
+  // Before the purge takes their voice row, and once more after it: until
+  // then the token of a bot that wants back in still works.
+  await voice.silencePersonAndBots(targetId);
+
   // Same semantics as the self-serve path: server content and account data go,
   // DM history stays under the old name, the row becomes a tombstone.
   await purgeAccount(targetId);
+  await voice.silencePersonAndBots(targetId);
 
   // The tombstone still carries the id, so unlike before, the event can point
   // at it — a moderator reading this later can follow it to the DM history
@@ -1217,18 +1209,7 @@ adminRouter.post(
       .set({ mutedAt: new Date(), mutedUntil, updatedAt: new Date() })
       .where(eq(schema.users.id, targetId));
 
-    const priorVoice = await voice.evictFromAllVoice(targetId);
-    if (priorVoice) {
-      dispatch.voiceStateUpdate({
-        guildId: priorVoice.guildId,
-        channelId: priorVoice.channelId,
-        voiceState: leftVoiceStateDTO({
-          userId: targetId,
-          guildId: priorVoice.guildId,
-          channelId: priorVoice.channelId,
-        }),
-      });
-    }
+    await voice.silencePersonAndBots(targetId);
     const label = { '1h': '1 hour', '1d': '1 day', '1w': '1 week', perm: 'permanently' }[duration];
     await auditStaff(c, 'staff_mute', `Muted ${label}`, { userId: targetId });
     return c.json({ ok: true, mutedUntil: mutedUntil?.toISOString() ?? null });

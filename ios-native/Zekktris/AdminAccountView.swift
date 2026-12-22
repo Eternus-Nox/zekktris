@@ -137,7 +137,7 @@ struct AdminAccountView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("They can still sign in and read, but can't send messages or DMs, react, or talk in voice.")
+            Text("They can still sign in and read, but can't send messages or DMs, react, or talk in voice. Their bots and webhooks stop posting too, including ones a server relies on.")
         }
         .confirmationDialog("Ban @\(u.username)", isPresented: $pickBan, titleVisibility: .visible) {
             ForEach([("1m", "1 month"), ("3m", "3 months"), ("6m", "6 months")], id: \.0) { d in

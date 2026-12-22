@@ -554,6 +554,8 @@ export async function listCommandsForGuild(guildId: bigint): Promise<
     })
     .from(schema.botCommands)
     .innerJoin(schema.users, eqOp(schema.botCommands.botId, schema.users.id))
+    // Running one of a bot that may not act is refused (invokeBotCommand).
+    .innerJoin(botOwner, botInOrder())
     .innerJoin(
       schema.guildMembers,
       andOp(
