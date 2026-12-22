@@ -243,6 +243,15 @@ export interface PresenceScope {
   userIds: bigint[];
 }
 
+/** 'invisible' is private: everyone else sees plain 'offline'. The user's own
+ *  clients know the difference from their chosenStatus. */
+function toOthers(status: EffectiveStatus): Exclude<EffectiveStatus, 'invisible'> {
+  return status === 'invisible' ? 'offline' : status;
+}
+
+/** The user's own devices are always told (see broadcast). */
+const ONLY_SELF: PresenceAudience = { guildIds: [], dmChannelIds: [], friendIds: [] };
+
 export interface PresenceEngineOptions {
   source: PresenceSource;
   /** Null = single replica: the source is the whole truth. */
@@ -253,6 +262,9 @@ export interface PresenceEngineOptions {
   bootGraceMs?: number;
   /** Default RESUME_WINDOW_MS — see PresenceEngine.recheckAfterServerLossMs. */
   recheckAfterServerLossMs?: number;
+  /** False when the external gateway holds everyone's connections: then this
+   *  process's own view is no evidence of anyone being away. Default true. */
+  holdsConnections?: boolean;
 }
 
 export class PresenceEngine {
@@ -260,6 +272,7 @@ export class PresenceEngine {
   private readonly redis: Redis | null;
   private readonly instanceId: string;
   private readonly staleMs: number;
+  private readonly holdsConnections: boolean;
   /** Per-user tail of the recompute chain (in-process serialization). */
   private readonly chains = new Map<bigint, Promise<unknown>>();
   /**
@@ -308,6 +321,7 @@ export class PresenceEngine {
     this.redis = opts.redis;
     this.instanceId = opts.instanceId;
     this.staleMs = opts.staleMs ?? PRESENCE_STALE_MS;
+    this.holdsConnections = opts.holdsConnections ?? true;
     this.bootGraceMs = opts.bootGraceMs ?? RESUME_WINDOW_MS;
     this.recheckAfterServerLossMs = opts.recheckAfterServerLossMs ?? RESUME_WINDOW_MS;
   }
@@ -419,6 +433,13 @@ export class PresenceEngine {
           .where(eq(schema.users.id, userId))
           .limit(1);
         if (!row) return null;
+        // Redis is away, and our own view is empty because the external
+        // gateway holds the connections: that says nothing about whether the
+        // user is there. The gateway corrects the row when it sees the new
+        // pick. Only Invisible is so whatever is connected.
+        if (summary.partial && !this.holdsConnections && row.chosenStatus !== 'invisible') {
+          return row.status;
+        }
         // A pre-update client's AUTOMATIC away (chosen 'idle' from a PATCH
         // without the manual marker — users.chosenStatusAuto) says its device
         // is not in use, not that the user picked Away: while it stands, the
@@ -487,10 +508,15 @@ export class PresenceEngine {
             : effectiveStatus(chosen, summary);
         const resetAutoIdle = chosen !== row.chosenStatus;
         const changed = next !== row.status;
+        // Nobody else is told "offline" again about someone who reads offline
+        // already. Said at every connect, it told whoever watches that an
+        // invisible person has just opened the app.
+        const audience =
+          toOthers(next) === 'offline' && toOthers(row.status) === 'offline' ? ONLY_SELF : opts.audience;
         if (!changed && !resetAutoIdle) {
           if (opts.broadcast === 'always' && wrote === null) {
             const shown = shownChosenStatus(row.chosenStatus, row.chosenStatusAuto);
-            await this.broadcast(userId, next, shown, opts.audience);
+            await this.broadcast(userId, next, shown, audience);
           }
           return next;
         }
@@ -527,7 +553,7 @@ export class PresenceEngine {
         // 'online' as the pick, so no frame unless asked.
         if (changed || opts.broadcast === 'always') {
           const shown = shownChosenStatus(chosen, !resetAutoIdle && row.chosenStatusAuto);
-          await this.broadcast(userId, next, shown, opts.audience);
+          await this.broadcast(userId, next, shown, audience);
         }
         // One replica: recomputes are serialized here and every input change
         // queues one of its own, so what we read is what we wrote against.
@@ -577,9 +603,7 @@ export class PresenceEngine {
     }
     dispatch.presenceUpdate({
       userId,
-      // 'invisible' is private: everyone else sees plain 'offline'. The
-      // user's own clients know the difference from their chosenStatus.
-      status: status === 'invisible' ? 'offline' : status,
+      status: toOthers(status),
       guildIds: a.guildIds,
       dmChannelIds: a.dmChannelIds,
       // Friends (who may share no guild/DM) + the user's OWN connections, so
@@ -896,7 +920,12 @@ export function presence(): PresenceEngine {
     });
     client.on('error', () => {});
   }
-  engine = new PresenceEngine({ source: registry, redis: client, instanceId: clusterInstanceId() });
+  engine = new PresenceEngine({
+    source: registry,
+    redis: client,
+    instanceId: clusterInstanceId(),
+    holdsConnections: env.GATEWAY === 'node',
+  });
   return engine;
 }
 

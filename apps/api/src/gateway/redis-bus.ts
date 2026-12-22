@@ -26,6 +26,14 @@
  * to decimal strings here and decoded back to bigint on receipt; the event
  * payload (`d`) is serialized with the same bigint→string replacer the gateway
  * uses when writing to clients, so it crosses the wire in client form.
+ *
+ * Redis pub/sub keeps nothing for a listener that is away. A lost event is a
+ * message someone sees a little later; a lost signal is worse: someone who was
+ * banned goes on reading. So each process numbers what it hands to the bus
+ * (`n`, also what it had to drop) and says every few seconds how far it got
+ * (`_zk.internal.tick`). The external gateway (rust/) checks the numbers and
+ * loads everyone again when one is missing. This process, as a listener,
+ * ignores them.
  */
 
 import Redis from 'ioredis';
@@ -36,6 +44,10 @@ import { InMemoryEventBus, type EventBus, type PublishedEvent } from './bus';
 import type { Audience } from './types';
 
 const CHANNEL = 'zekktris:gateway';
+
+/** How often a process says how far it got. */
+const TICK_MS = 5_000;
+const INTERNAL_TICK = '_zk.internal.tick';
 
 // ── Audience codec ──────────────────────────────────────────────────────────
 // Explicit per-kind encode/decode: the receiving registry compares these ids as
@@ -134,14 +146,18 @@ interface WireMessage {
   t: PublishedEvent['t'];
   d: unknown;
   a: WireAudience;
+  /** How many events that process has handed to the bus, this one included
+   *  (a tick: not included). Absent from older versions. */
+  n?: number;
 }
 
-export function serializeEvent(instanceId: string, event: PublishedEvent): string {
+export function serializeEvent(instanceId: string, event: PublishedEvent, n?: number): string {
   const msg: WireMessage = {
     i: instanceId,
     t: event.t,
     d: event.d,
     a: encodeAudience(event.audience),
+    n,
   };
   // jsonReplacer mirrors the gateway's client serialization (bigint → string),
   // so any stray bigint in `d` crosses the wire exactly as a client would see it.
@@ -191,16 +207,21 @@ export class RedisEventBus implements EventBus {
   private publishDegraded = false;
   /** Events skipped or failed during the current outage (reported on recovery). */
   private droppedPublishes = 0;
+  /** Events handed to the bus so far (WireMessage.n). */
+  private count = 0;
+  private ticking: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private readonly pub: RedisLike,
-    private readonly sub: RedisLike,
+    /** Null for a process that holds no connections: it has nobody to tell. */
+    private readonly sub: RedisLike | null,
     opts: RedisEventBusOptions = {},
   ) {
     this.instanceId = opts.instanceId ?? randomUUID();
     this.channel = opts.channel ?? CHANNEL;
     this.onError = opts.onError;
 
+    if (!this.sub) return;
     Promise.resolve(this.sub.subscribe(this.channel)).catch((e) => this.onError?.(e));
     this.sub.on('message', (channel, raw) => {
       if (channel !== this.channel) return;
@@ -235,7 +256,32 @@ export class RedisEventBus implements EventBus {
     this.fanToRedis(event);
   }
 
+  /** Say every few seconds how far we got, until `close`. */
+  startTicking(everyMs = TICK_MS): void {
+    this.ticking ??= setInterval(() => {
+      if (this.pub.status !== undefined && this.pub.status !== 'ready') return;
+      const tick = { t: INTERNAL_TICK as never, d: {}, audience: { kind: 'user' as const, userId: 0n } };
+      // Nobody is told if it fails: the next one says the same.
+      Promise.resolve(
+        this.pub.publish(this.channel, serializeEvent(this.instanceId, tick, this.count)),
+      ).catch(() => undefined);
+    }, everyMs);
+    (this.ticking as { unref?: () => void }).unref?.();
+  }
+
+  /** Resolves once events can be sent, or after `timeoutMs`. */
+  async whenReady(timeoutMs = 5000): Promise<boolean> {
+    const until = Date.now() + timeoutMs;
+    while (this.pub.status !== undefined && this.pub.status !== 'ready') {
+      if (Date.now() >= until) return false;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return true;
+  }
+
   private fanToRedis(event: PublishedEvent): void {
+    // Counted even if it is dropped below: that is how a listener notices.
+    const n = ++this.count;
     // Redis down / reconnecting: skip the cross-replica publish rather than
     // queue it. The publisher has no offline queue (see createRedisEventBus),
     // so it would reject anyway; checking first avoids an error per event.
@@ -248,7 +294,7 @@ export class RedisEventBus implements EventBus {
     }
     let raw: string;
     try {
-      raw = serializeEvent(this.instanceId, event);
+      raw = serializeEvent(this.instanceId, event, n);
     } catch (e) {
       this.onError?.(e);
       return;
@@ -283,9 +329,10 @@ export class RedisEventBus implements EventBus {
   }
 
   async close(): Promise<void> {
+    if (this.ticking) clearInterval(this.ticking);
     await Promise.allSettled([
       Promise.resolve(this.pub.quit?.()),
-      Promise.resolve(this.sub.quit?.()),
+      Promise.resolve(this.sub?.quit?.()),
     ]);
   }
 
@@ -321,11 +368,12 @@ export class RedisEventBus implements EventBus {
  * during an outage (one per message, typing and presence event) would be
  * buffered in memory without bound and flushed late on reconnect. The
  * subscriber keeps the defaults: it issues one SUBSCRIBE, which ioredis
- * replays on reconnect.
+ * replays on reconnect. `publishOnly` leaves it out.
  */
 export function createRedisEventBus(
   url: string,
   onError?: (err: unknown) => void,
+  { publishOnly = false }: { publishOnly?: boolean } = {},
 ): RedisEventBus {
   const pub = new Redis(url, {
     maxRetriesPerRequest: 1,
@@ -333,8 +381,10 @@ export function createRedisEventBus(
     commandTimeout: 1000,
     lazyConnect: false,
   });
-  const sub = new Redis(url, { maxRetriesPerRequest: null, lazyConnect: false });
   pub.on('error', (e) => onError?.(e));
-  sub.on('error', (e) => onError?.(e));
-  return new RedisEventBus(pub, sub, { onError });
+  const sub = publishOnly ? null : new Redis(url, { maxRetriesPerRequest: null, lazyConnect: false });
+  sub?.on('error', (e) => onError?.(e));
+  const bus = new RedisEventBus(pub, sub, { onError });
+  bus.startTicking();
+  return bus;
 }

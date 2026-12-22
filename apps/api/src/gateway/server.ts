@@ -39,7 +39,7 @@ import type {
 } from '@zekktris/shared/events';
 import { verifyAccessToken } from '../auth/tokens';
 import { db, schema } from '../db';
-import { eq, inArray } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { log } from '../log';
 import { Connection } from './connection';
 import { FrameBudget, rawFrameBytes } from './frameBudget';
@@ -52,7 +52,7 @@ import {
   dispatchFrame,
   invalidSessionFrame,
 } from './types';
-import { toSelfUser, toReadState, toVoiceState, leftVoiceStateDTO, toMessage } from '../lib/dto';
+import { toSelfUser, toReadState, toVoiceState } from '../lib/dto';
 import * as readStates from '../services/readStates';
 import * as permissions from '../services/permissions';
 import * as voice from '../services/voice';
@@ -273,91 +273,8 @@ export function attachGateway(httpServer: HttpServer, opts: GatewayOptions = {})
 
   function runDisconnectCleanup(userId: bigint, opts?: { evictFromSfu?: boolean }): void {
     void (async () => {
-      try {
-        const result = await voice.leaveVoice(userId, opts);
-        if (result.priorState) {
-          dispatch.voiceStateUpdate({
-            guildId: result.priorState.guildId,
-            channelId: result.priorState.channelId,
-            voiceState: leftVoiceStateDTO({
-              userId,
-              guildId: result.priorState.guildId,
-              channelId: result.priorState.channelId,
-            }),
-          });
-        }
-        // If leaving voice ended a 1:1 DM call, dispatch the
-        // system_call message so the partner's transcript shows
-        // the disconnect-as-hangup.
-        if (result.systemCallMessage && result.systemCallChannelId !== null) {
-          const m = result.systemCallMessage;
-          const author = m.authorId
-            ? (await db
-                .select()
-                .from(schema.users)
-                .where(eq(schema.users.id, m.authorId))
-                .limit(1))[0] ?? null
-            : null;
-          dispatch.messageCreate({
-            messageDTO: toMessage({ message: m, author }),
-            channelId: result.systemCallChannelId,
-            guildId: null,
-          });
-          // The initiator's held read marker, as dispatchSystemCallMessage
-          // (routes/voice.ts) sends it.
-          if (m.authorId !== null) {
-            await dms.notifyHeldReadMarkerIfWaiting({
-              userId: m.authorId,
-              channelId: result.systemCallChannelId,
-              belowId: m.id,
-            });
-          }
-        }
-      } catch (err) {
-        log.warn('gateway: voice cleanup on disconnect failed', {
-          userId: userId.toString(),
-          err: (err as Error).message,
-        });
-      }
-
-      try {
-        // Stage roster cleanup. Stage joins create stage_participants
-        // rows WITHOUT a voice_states row, so the leaveVoice above never
-        // touches them — without this, a closed tab / dead connection
-        // leaves a ghost participant (or ghost SPEAKER) on the roster
-        // forever, and their own re-join short-circuits on the stale row.
-        // Runs after the same 45s grace as voice eviction.
-        const removedStage = await db
-          .delete(schema.stageParticipants)
-          .where(eq(schema.stageParticipants.userId, userId))
-          .returning({ channelId: schema.stageParticipants.channelId });
-        if (removedStage.length > 0) {
-          // Batch the channel→guild lookups (was one query per removed row) and
-          // hoist the dynamic imports out of the loop.
-          const stageChannels = await db
-            .select({ id: schema.channels.id, guildId: schema.channels.guildId })
-            .from(schema.channels)
-            .where(inArray(schema.channels.id, removedStage.map((r) => r.channelId)));
-          const guildByChannel = new Map(stageChannels.map((c) => [c.id, c.guildId]));
-          const stageSvc = await import('../services/stage');
-          const { toStageParticipant } = await import('../lib/dto');
-          for (const r of removedStage) {
-            const guildId = guildByChannel.get(r.channelId);
-            if (!guildId) continue;
-            const remaining = await stageSvc.listParticipants(r.channelId);
-            dispatch.stageParticipantsUpdate({
-              guildId,
-              channelId: r.channelId,
-              participants: remaining.map(toStageParticipant),
-            });
-          }
-        }
-      } catch (err) {
-        log.warn('gateway: stage cleanup on disconnect failed', {
-          userId: userId.toString(),
-          err: (err as Error).message,
-        });
-      }
+      const { leaveVoiceAndStages } = await import('../services/gatewayJobs');
+      await leaveVoiceAndStages(userId, opts);
 
       try {
         // The grace is over: drop the hold and recompute. With no live

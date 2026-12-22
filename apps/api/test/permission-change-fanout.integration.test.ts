@@ -137,11 +137,6 @@ describe.runIf(dbReady)('applyGuildPermissionChange fan-out (integration)', () =
       { channelId: stageId, userId: stayer, isSpeaker: true },
     ]);
 
-    // The evictee needs a connection with a stale snapshot that still lists
-    // the stage channel — that's what makes removed.length > 0 and triggers
-    // the per-connection eviction.
-    connect(evictee, guildId, [{ channelId: stageId, guildId }]);
-
     // Capture the guild-wide broadcast at the bus (the registry→bus delivery
     // is only wired in index.ts, which tests don't load — subscribing here
     // verifies dispatch publishes the right event with the right payload).
@@ -184,54 +179,49 @@ describe.runIf(dbReady)('applyGuildPermissionChange fan-out (integration)', () =
     expect(participantIds).toContain(stayer.toString());
   });
 
-  it('scale: one batched voice_states read regardless of member count (no per-user query)', async () => {
+  it('scale: one voice_states read regardless of member count', async () => {
     const owner = await createUser();
     const guildId = await createGuild(owner, P.VIEW_CHANNEL);
     const chHidden = await createChannel(guildId);
     await addOverride(chHidden, 'role', guildId, 0n, P.VIEW_CHANNEL);
-
-    const N = 30;
-    for (let i = 0; i < N; i++) {
+    for (let i = 0; i < 30; i++) {
       const u = await createUser();
       await addMember(guildId, u);
-      // Stale snapshot includes chHidden so every user has removed.length > 0,
-      // which is exactly the path that used to run a per-user voice query.
       connect(u, guildId, [{ channelId: chHidden, guildId }]);
     }
-
-    const batchSpy = vi.spyOn(voice, 'listGuildVoiceChannels');
-    const perUserSpy = vi.spyOn(voice, 'voiceChannelInGuild');
-
+    const reads = vi.spyOn(voice, 'listGuildVoiceChannels');
     await dispatch.applyGuildPermissionChange({ guildId });
-
-    // Exactly one batched read, and the per-user query is never used in the
-    // bulk path — so voice_states reads are O(1), not O(N).
-    expect(batchSpy).toHaveBeenCalledTimes(1);
-    expect(perUserSpy).toHaveBeenCalledTimes(0);
+    expect(reads).toHaveBeenCalledTimes(1);
   });
 
-  it('the batched map is equivalent to the per-user lookup it replaces', async () => {
+  // The call runs over LiveKit and goes on without a connection to us, or the
+  // connection is held by another process.
+  it('takes someone out of a hidden channel whose connection isn’t here', async () => {
     const owner = await createUser();
     const guildId = await createGuild(owner, P.VIEW_CHANNEL);
-    const otherGuild = await createGuild(owner, P.VIEW_CHANNEL);
-    const chA = await createChannel(guildId);
-    const chOther = await createChannel(otherGuild);
+    const [gone, parked, admin, moved] = [await createUser(), await createUser(), owner, await createUser()];
+    for (const u of [gone, parked, admin, moved]) await addMember(guildId, u);
+    const [hidden, afk, open] = [await createChannel(guildId), await createChannel(guildId), await createChannel(guildId)];
+    for (const ch of [hidden, afk]) await addOverride(ch, 'role', guildId, 0n, P.VIEW_CHANNEL);
+    await db.update(schema.guilds).set({ afkChannelId: afk }).where(eq(schema.guilds.id, guildId));
+    await addVoiceState(gone, guildId, hidden);
+    await addVoiceState(admin, guildId, hidden); // the owner sees everything
+    await addVoiceState(parked, guildId, afk); // put there by the AFK sweep
+    await addVoiceState(moved, guildId, open);
 
-    const inVoice = await createUser();
-    const inOtherGuild = await createUser();
-    const notInVoice = await createUser();
-    await addVoiceState(inVoice, guildId, chA);
-    await addVoiceState(inOtherGuild, otherGuild, chOther);
+    const published: PublishedEvent[] = [];
+    const unsubscribe = eventBus().subscribe((e) => published.push(e));
+    await dispatch.applyMemberRoleChange({ guildId, userId: moved });
+    expect(await voice.listGuildVoiceChannels(guildId)).toHaveProperty('size', 4); // nobody else's business
+    await dispatch.applyMemberRoleChange({ guildId, userId: gone });
+    unsubscribe();
 
-    const map = await voice.listGuildVoiceChannels(guildId);
-    for (const u of [inVoice, inOtherGuild, notInVoice]) {
-      const fromMap = map.get(u) ?? null;
-      const fromQuery = await voice.voiceChannelInGuild(u, guildId);
-      expect(fromMap).toBe(fromQuery);
-    }
-    // Concretely: the in-guild voice user resolves to chA; the others to null.
-    expect(map.get(inVoice)).toBe(chA);
-    expect(map.get(inOtherGuild)).toBeUndefined();
-    expect(map.get(notInVoice)).toBeUndefined();
+    const left = await voice.listGuildVoiceChannels(guildId);
+    expect(new Set(left.keys())).toEqual(new Set([admin, parked, moved]));
+    // To the whole guild: they can't see the channel any more.
+    const told = published.filter((e) => e.t === 'VOICE_STATE_UPDATE');
+    expect(told).toHaveLength(1);
+    expect(told[0]!.audience).toEqual({ kind: 'guild', guildId });
+    expect(told[0]!.d).toMatchObject({ userId: gone.toString(), channelId: null });
   });
 });

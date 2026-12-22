@@ -1377,11 +1377,9 @@ export async function syncAndNotifyAchievements(userId: bigint): Promise<void> {
 const lastSyncAt = new Map<string, number>();
 const SYNC_THROTTLE_MS = 60_000;
 
-/**
- * Throttled fire-and-forget sync for hot paths (message send). Skips if the
- * user was synced within the last minute; otherwise runs in the background.
- */
-export function syncAndNotifyAchievementsThrottled(userId: bigint): void {
+/** Resolves when it is done, or at once if the user was synced within the last
+ *  minute. */
+export async function syncAchievementsAtMostOncePerMinute(userId: bigint): Promise<void> {
   const key = userId.toString();
   const now = Date.now();
   const prev = lastSyncAt.get(key);
@@ -1392,7 +1390,15 @@ export function syncAndNotifyAchievementsThrottled(userId: bigint): void {
       if (now - t > SYNC_THROTTLE_MS) lastSyncAt.delete(k);
     }
   }
-  void syncAndNotifyAchievements(userId).catch((err) => {
+  await syncAndNotifyAchievements(userId);
+}
+
+/**
+ * Throttled fire-and-forget sync for hot paths (message send). Skips if the
+ * user was synced within the last minute; otherwise runs in the background.
+ */
+export function syncAndNotifyAchievementsThrottled(userId: bigint): void {
+  void syncAchievementsAtMostOncePerMinute(userId).catch((err) => {
     console.error('[achievements] throttled sync failed:', err);
   });
 }

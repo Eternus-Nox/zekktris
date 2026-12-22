@@ -44,7 +44,6 @@ import { revokeAllUserSessions } from '../auth/sessions';
 import * as voice from '../services/voice';
 import * as dispatch from '../gateway/dispatch';
 import { toAttachment } from '../lib/dto';
-import { registry } from '../gateway/registry';
 import { MAINTENANCE_ACTIONS } from '../services/backupSnapshots';
 import {
   listStorageItems,
@@ -771,13 +770,7 @@ adminRouter.delete('/users/:id', validate('param', userIdParam), async (c) => {
 
   // Boot them before the row disappears.
   await revokeAllUserSessions(targetId);
-  for (const conn of registry.byUserId(targetId)) {
-    try {
-      conn.close(4004, 'account deleted');
-    } catch {
-      // already closing
-    }
-  }
+  dispatch.forceDisconnectUser(targetId);
 
   // Before the purge takes their voice row, and once more after it: until
   // then the token of a bot that wants back in still works.

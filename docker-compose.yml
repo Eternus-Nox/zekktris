@@ -131,6 +131,9 @@ services:
       # true for a free query-plan-caching speedup.
       DB_PREPARED: ${DB_PREPARED:-false}
       REDIS_URL: redis://cache:6379
+      # Who holds the apps' live connections: the api itself, unless
+      # COMPOSE_PROFILES in .env names the Rust gateway (env.ts, GATEWAY).
+      GATEWAY: ${COMPOSE_PROFILES:-}
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:5550}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env (>=32 chars)}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set in .env (>=32 chars, different from JWT_SECRET)}

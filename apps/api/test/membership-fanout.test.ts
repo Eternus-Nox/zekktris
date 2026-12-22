@@ -243,4 +243,36 @@ describe('membership snapshots fan out across replicas', () => {
     onReplicaA(() => dispatch.dmSubscribeRecipients({ channelId: DM, recipientIds: [U] }));
     expect(b.sent).toEqual([]);
   });
+
+  // The browser that was closed says goodbye to whichever replica answers it.
+  it('closes a closed tab’s connections wherever they are, and no other device’s', () => {
+    const [tab, phone] = [makeConn(), makeConn()];
+    const closed: unknown[] = [];
+    for (const [c, session] of [[tab, 71n], [phone, 72n]] as const) {
+      c.conn.markAuthenticated(U, [], [], []);
+      c.conn.authSessionId = session;
+      c.conn.close = (code, reason) => void closed.push([session, code, reason]);
+      registry.add(c.conn);
+      registry.index(c.conn);
+      live.push(c.conn);
+    }
+    let here = -1;
+    onReplicaA(() => (here = dispatch.sessionDisconnect(U, 71n)));
+    expect(here).toBe(0);
+    expect(closed).toEqual([[71n, 1000, 'page hide beacon']]);
+  });
+
+  it('leaves it to whoever holds the recipient to note that a DM has arrived', () => {
+    const d = { messageId: 1n, channelId: DM, authorId: PEER, recipientId: U };
+    const said = runOnA(() => void dispatch.dmDelivery(d)).map((raw) => JSON.parse(raw) as unknown);
+    expect(said).toEqual([
+      {
+        i: 'A',
+        t: '_zk.internal.dm_delivery',
+        d: { messageId: '1', channelId: String(DM), authorId: String(PEER), recipientId: String(U) },
+        a: { kind: 'user', userId: String(U) },
+        n: 1,
+      },
+    ]);
+  });
 });

@@ -1002,6 +1002,13 @@
       "when": 1786241930000,
       "tag": "0143_dropped_push_endpoints",
       "breakpoints": true
+    },
+    {
+      "idx": 143,
+      "version": "7",
+      "when": 1786328330000,
+      "tag": "0144_system_join_index",
+      "breakpoints": true
     }
   ]
 }

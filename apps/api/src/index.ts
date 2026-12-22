@@ -28,6 +28,7 @@ import { pruneDeadInvites } from './services/invites';
 import { sweepParentLinksByAge } from './services/supervisionAgeSweep';
 import { refreshDiscoverableMemberCounts } from './services/discovery';
 import { startCdnRekey } from './services/cdnRekey';
+import { startGatewayJobs } from './services/gatewayJobs';
 import { initClusterIdentity, startLeaderElection, releaseCluster } from './cluster';
 import { leaderInterval, leaderTimeout } from './lib/leaderTimers';
 
@@ -70,6 +71,41 @@ async function main(): Promise<void> {
       log.error('banned-words seed failed', { err });
     });
 
+  // Gateway event bus. Default is in-process (correct for a single instance).
+  // When REDIS_URL is set, swap in the Redis-backed bus so gateway events fan
+  // out across API replicas and to the external gateway. MUST run before
+  // attachGateway() — the connection registry subscribes to whichever bus is
+  // active at that moment — and before the first request: what a request
+  // published to the in-process bus would reach nobody. The Redis module (and
+  // ioredis) is only imported when actually enabled.
+  const external = env.GATEWAY === 'external';
+  if (env.REDIS_URL) {
+    const { createRedisEventBus } = await import('./gateway/redis-bus');
+    const bus = createRedisEventBus(
+      env.REDIS_URL,
+      (err) =>
+        log.error('gateway redis bus error', {
+          err: (err as Error)?.message ?? String(err),
+        }),
+      { publishOnly: external },
+    );
+    setEventBus(bus);
+    log.info('gateway event bus: redis (multi-instance fan-out enabled)');
+    // Redis may be a moment behind after a reboot. Without it the api works,
+    // and nobody hears of anything live.
+    if (external && !(await bus.whenReady())) {
+      log.warn('gateway event bus: redis is not reachable yet, starting without live events');
+    }
+  } else {
+    log.info('gateway event bus: in-memory (single instance)');
+  }
+  if (external) {
+    // attachGateway() creates this otherwise. Made by the first change of
+    // status instead, it would find Redis not connected yet, and nobody there.
+    const { presence } = await import('./gateway/presence');
+    await presence().whenReady();
+  }
+
   const app = createApp();
 
   const server: ServerType = serve({
@@ -88,29 +124,14 @@ async function main(): Promise<void> {
     serverOptions: { requestTimeout: UPLOAD_REQUEST_TIMEOUT_MS },
   });
 
-  // Gateway event bus. Default is in-process (correct for a single instance).
-  // When REDIS_URL is set, swap in the Redis-backed bus so gateway events fan
-  // out across API replicas. MUST run before attachGateway() — the connection
-  // registry subscribes to whichever bus is active at that moment. The Redis
-  // module (and ioredis) is only imported when actually enabled.
-  if (env.REDIS_URL) {
-    const { createRedisEventBus } = await import('./gateway/redis-bus');
-    setEventBus(
-      createRedisEventBus(env.REDIS_URL, (err) =>
-        log.error('gateway redis bus error', {
-          err: (err as Error)?.message ?? String(err),
-        }),
-      ),
-    );
-    log.info('gateway event bus: redis (multi-instance fan-out enabled)');
-  } else {
-    log.info('gateway event bus: in-memory (single instance)');
-  }
-
   // Attach the WebSocket gateway to the same HTTP listener. The gateway
   // handles its own /gateway path via `upgrade` events; Hono never sees
-  // those requests.
-  attachGateway(server as unknown as import('node:http').Server);
+  // those requests. With an external gateway (rust/) nothing is attached: this
+  // process holds no connections, and leaves the beat, the sweep and the boot
+  // reset of everyone's status to it.
+  if (external) log.info('gateway: external, this process holds no connections');
+  else attachGateway(server as unknown as import('node:http').Server);
+  const stopGatewayJobs = startGatewayJobs();
 
   log.info('server listening', {
     host: env.HOST,
@@ -775,12 +796,7 @@ async function main(): Promise<void> {
       log.error('presence shutdown failed', { err });
     }
 
-    // Release the event bus's resources (Redis connections, when enabled).
-    try {
-      await closeEventBus();
-    } catch (err) {
-      log.error('event bus close failed during shutdown', { err });
-    }
+    await stopGatewayJobs();
 
     // Hand back the sweep leadership and this process's worker-id slot now,
     // rather than leaving them to expire. On a rolling restart that lets the
@@ -799,6 +815,15 @@ async function main(): Promise<void> {
       server.close(() => resolve());
       (server as unknown as { closeIdleConnections?: () => void }).closeIdleConnections?.();
     });
+
+    // Release the event bus's resources (Redis connections, when enabled).
+    // Only now: other processes hold connections too, and what the last
+    // requests changed has to reach them.
+    try {
+      await closeEventBus();
+    } catch (err) {
+      log.error('event bus close failed during shutdown', { err });
+    }
 
     await cdnRekeyStopped;
 

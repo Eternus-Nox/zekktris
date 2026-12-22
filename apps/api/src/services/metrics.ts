@@ -20,6 +20,7 @@ import { db, schema } from '../db';
 import { env } from '../env';
 import { registry } from '../gateway/registry';
 import { eventBus } from '../gateway/bus';
+import { externalGatewayCounts } from './gatewayJobs';
 import { RedisEventBus } from '../gateway/redis-bus';
 
 export interface InstanceMetrics {
@@ -181,6 +182,8 @@ export async function gatherMetrics(): Promise<InstanceMetrics> {
     redisHealthy = bus instanceof RedisEventBus ? await bus.health() : null;
   }
 
+  const external = await externalGatewayCounts();
+
   return {
     process: {
       uptimeSeconds: Math.round(process.uptime()),
@@ -191,8 +194,8 @@ export async function gatherMetrics(): Promise<InstanceMetrics> {
       // Live-socket counts: byUser/bySession also retain detached
       // resume-window ghosts for up to 60s after a disconnect, which would
       // overcount "connected" on a dashboard.
-      connections: registry.liveConnectionCount,
-      onlineUsers: registry.liveUserCount,
+      connections: registry.liveConnectionCount + external.connections,
+      onlineUsers: registry.liveUserCount + external.users,
     },
     counts,
     voice,

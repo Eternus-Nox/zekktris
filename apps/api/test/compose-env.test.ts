@@ -38,6 +38,7 @@ const CONTAINER_INTERNAL = new Set(['NODE_ENV', 'HOST', 'PORT', 'UPLOAD_DIR', 'B
 const FIXED = new Set([
   'TRUST_PROXY', // Caddy is always in front of the api
   'REDIS_URL', // the bundled `cache` service
+  'GATEWAY', // COMPOSE_PROFILES: one setting for Compose, Caddy and the api
 ]);
 
 /** Compose defaults that differ from env.ts on purpose. */

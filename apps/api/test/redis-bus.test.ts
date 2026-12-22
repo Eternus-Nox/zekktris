@@ -222,4 +222,63 @@ describe('RedisEventBus during a Redis outage', () => {
       warn.mockRestore();
     }
   });
+
+  // Redis keeps nothing for a listener that is away. The external gateway
+  // notices from the numbers, and from the tick on a quiet server.
+  it('numbers every event it is handed, also those it has to drop, and says how far it got', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    try {
+      const pub = Object.assign(fakeRedis(), { status: 'ready' });
+      const bus = new RedisEventBus(pub as RedisLike, null, { instanceId: 'A', channel: 'test' });
+      bus.startTicking(5_000);
+      const heard = () => pub.published.splice(0).map((p) => JSON.parse(p.message) as { t: string; n: number });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(heard()).toMatchObject([{ t: '_zk.internal.tick', n: 0 }]);
+      bus.publish(ev());
+      bus.publishRemote(ev());
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(heard().map((m) => [m.t, m.n])).toEqual([
+        ['MESSAGE_CREATE', 1],
+        ['MESSAGE_CREATE', 2],
+        ['_zk.internal.tick', 2],
+      ]);
+      pub.status = 'reconnecting';
+      bus.publish(ev()); // lost
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(heard()).toEqual([]);
+      pub.status = 'ready';
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(heard().map((m) => m.n)).toEqual([3]);
+      await bus.close();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(heard()).toEqual([]);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('a tick reaches no client, and a process without connections doesn’t listen', () => {
+    const sub = fakeRedis();
+    const bus = new RedisEventBus(fakeRedis() as RedisLike, sub as RedisLike, { instanceId: 'B', channel: 'test' });
+    const got: PublishedEvent[] = [];
+    bus.subscribe((e) => got.push(e));
+    const tick = { t: '_zk.internal.tick' as never, d: {}, audience: { kind: 'user' as const, userId: 0n } };
+    sub.emit('test', serializeEvent('A', tick, 7));
+    expect(got).toMatchObject([{ t: '_zk.internal.tick' }]); // registry.onPublished drops every `_zk.internal.`
+    // Publishing only: what it publishes still reaches its own subscribers.
+    const alone = new RedisEventBus(fakeRedis() as RedisLike, null, { instanceId: 'C', channel: 'test' });
+    alone.subscribe((e) => got.push(e));
+    alone.publish(ev());
+    expect(got).toHaveLength(2);
+  });
+
+  it('waits until events can be sent, but not for ever', async () => {
+    const pub = Object.assign(fakeRedis(), { status: 'connecting' });
+    const bus = new RedisEventBus(pub as RedisLike, null, { instanceId: 'A', channel: 'test' });
+    expect(await bus.whenReady(50)).toBe(false);
+    setTimeout(() => (pub.status = 'ready'), 40);
+    expect(await bus.whenReady(2_000)).toBe(true);
+  });
 });

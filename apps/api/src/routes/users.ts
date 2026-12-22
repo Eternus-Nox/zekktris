@@ -29,7 +29,6 @@ import {
 } from '../auth/middleware';
 import { hashPassword, verifyPassword } from '../auth/passwords';
 import { consumeStepUp, assertStepUpPassword } from '../auth/stepUp';
-import { registry } from '../gateway/registry';
 import { clearRefreshCookie } from '../auth/cookies';
 import {
   cancelWhatSessionsLeft,
@@ -2962,13 +2961,8 @@ usersRouter.delete(
 
     // Step 4 — boot every session and live socket before the row disappears.
     await revokeAllUserSessions(userId);
-    for (const conn of registry.byUserId(userId)) {
-      try {
-        conn.close(4004, 'account deleted');
-      } catch {
-        // already closing
-      }
-    }
+    const { forceDisconnectUser } = await import('../gateway/dispatch');
+    forceDisconnectUser(userId);
 
     // Out of voice before the purge takes their voice row, and once more
     // after it: until then the token of a bot that wants back in still works.

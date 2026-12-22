@@ -329,9 +329,14 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     await sleep(VOICE_GRACE_MS + 300);
 
     expect(await statusOf(u)).toBe('invisible');
-    const seen = w.presenceOf(u);
-    expect(seen.length).toBeGreaterThan(0);
-    expect(new Set(seen)).toEqual(new Set(['offline']));
+    // Not even that they are offline: said each time they connect, it told
+    // whoever watches that they are there. Their own devices do hear.
+    expect(w.presenceOf(u)).toEqual([]);
+    expect(b.frames.find((f) => f.t === 'PRESENCE_UPDATE')?.d).toMatchObject({
+      user_id: u.toString(),
+      status: 'offline',
+      chosen_status: 'invisible',
+    });
     // lastSeenAt privacy: frozen while invisible.
     expect((await row(u)).lastSeenAt).toEqual(frozenLastSeen);
     await w.close();
@@ -689,6 +694,9 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     const token = await tokenFor(u);
     const mac = await connect(u, { active: false });
     const oldPhone = await connect(u);
+    // Its arrival, which ends an earlier automatic away, is dealt with after
+    // READY: not before that, or it ends this one.
+    await expectStatus(u, 'online');
     await patchStatus(token, 'idle'); // its automatic away
     await expectStatus(u, 'idle');
     // Its socket drops and it RESUMEs, as old builds do on their own: the
@@ -736,6 +744,9 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     const token = await tokenFor(u);
     const mac = await connect(u, { active: false });
     const oldPhone = await connect(u);
+    // Its arrival, which ends an earlier automatic away, is dealt with after
+    // READY: not before that, or it ends this one.
+    await expectStatus(u, 'online');
     await patchStatus(token, 'idle'); // its automatic away
     await expectStatus(u, 'idle');
     // Its socket drops; it RESUMEs a session this server doesn't have, is

@@ -1111,17 +1111,8 @@ authRouter.post('/disconnect-beacon', async (c) => {
     // then recompute presence (gateway/presence.ts): 'offline' once nothing
     // is connected (after the usual grace), or whatever the user's remaining
     // devices say.
-    const { registry } = await import('../gateway/registry');
-    const conns = registry
-      .byUserId(session.userId)
-      .filter((conn) => conn.authSessionId === session.id);
-    for (const c of conns) {
-      try {
-        c.close(1000, 'page hide beacon');
-      } catch {
-        // Already closed; the close-side cleanup will still run.
-      }
-    }
+    const { sessionDisconnect } = await import('../gateway/dispatch');
+    const closed = sessionDisconnect(session.userId, session.id);
 
     // Defensive: if there were no open connections (e.g. the WS was
     // already torn down by iOS before the beacon fired), recompute anyway
@@ -1129,7 +1120,8 @@ authRouter.post('/disconnect-beacon', async (c) => {
     // guilds, DM peers and friends. The recompute is the single writer of
     // users.status: it keeps an invisible user invisible and counts the
     // user's connections on every replica.
-    if (conns.length === 0) {
+    // (With an external gateway that is its job: it got the signal.)
+    if (closed === 0 && env.GATEWAY === 'node') {
       const { presence } = await import('../gateway/presence');
       await presence().recompute(session.userId);
     }

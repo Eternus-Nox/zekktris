@@ -20,6 +20,7 @@
 import { GatewayEvent } from '@zekktris/shared/events';
 import { eventBus } from './bus';
 import { registry } from './registry';
+import { log } from '../log';
 import type { Audience } from './types';
 import { dispatchFrame } from './types';
 import * as permissions from '../services/permissions';
@@ -1144,15 +1145,6 @@ async function refreshUserViewableChannels(args: {
    * back to listViewableGuildChannelIds for single-user callers.
    */
   precomputedViewable?: Set<bigint>;
-  /**
-   * Pre-loaded map of userId → in-voice channelId for this guild, supplied by
-   * the bulk path (applyGuildPermissionChange) so the eviction check is an
-   * in-memory lookup instead of a per-user voice_states query — removing the
-   * last per-member DB hit on a bulk flip. Undefined → single-user callers do
-   * the one-row lookup themselves (identical result, since voice_states is
-   * keyed by userId).
-   */
-  voiceByUser?: Map<bigint, bigint>;
 }): Promise<void> {
   const conns = registry.byUserId(args.userId);
   if (conns.length === 0) return;
@@ -1195,77 +1187,6 @@ async function refreshUserViewableChannels(args: {
     for (const cid of removed) conn.removeViewableChannel(cid);
     for (const cid of added) conn.addViewableChannel(cid, args.guildId);
 
-    // Voice / stage eviction. If any newly-removed channel is one the
-    // user is currently connected to via voice, they need to be kicked
-    // out of the SFU and the voice_states row deleted. Without this,
-    // a user who loses VIEW_CHANNEL on a voice channel they're in keeps
-    // their LiveKit token (valid up to ~1 hour) and continues to talk
-    // and listen in a channel they can no longer see in their UI —
-    // effectively kicked from the sidebar but still in the audio room.
-    //
-    // Cost: in the bulk path the in-voice channel comes from the pre-loaded
-    // voiceByUser map (one voice_states read for the whole guild); the
-    // single-user path does the one-row lookup itself. If the user isn't in
-    // voice in this guild we do no further work. If they are AND the
-    // channel they're in just got removed, run the full eviction:
-    // voice_states delete + LiveKit removeParticipant + (for stage)
-    // stage_participants cleanup + VOICE_STATE_UPDATE broadcast so
-    // remaining guild members see the disconnect.
-    if (removed.length > 0) {
-      const vsChannelId = args.voiceByUser
-        ? args.voiceByUser.get(args.userId)
-        : ((await voice.voiceChannelInGuild(args.userId, args.guildId)) ?? undefined);
-      if (vsChannelId !== undefined && removed.includes(vsChannelId)) {
-        // Drop the SFU + DB rows in voice_states. The evict helper also
-        // returns the row so we can fan out the leave broadcast.
-        const evicted = await voice.evictFromVoiceInGuild(args.userId, args.guildId);
-        if (evicted) {
-          // For stage channels we also clean up the roster row. The
-          // SFU presence is gone via the voice eviction above; the
-          // stage_participants row would otherwise show the user as
-          // "still on stage" forever, including blocking their own
-          // re-join attempts which short-circuit on existing.
-          // Cheap (channel-id + user-id is a PK on stage_participants).
-          // Run unconditionally — if the channel isn't a stage the
-          // delete affects zero rows and returns harmlessly. The
-          // returned rows tell us whether this WAS a stage roster
-          // member (only stage channels have rows), which gates the
-          // STAGE_PARTICIPANTS_UPDATE fan-out below.
-          const removedStage = await db
-            .delete(schema.stageParticipants)
-            .where(
-              and(
-                eq(schema.stageParticipants.channelId, evicted.channelId),
-                eq(schema.stageParticipants.userId, args.userId),
-              ),
-            )
-            .returning({ id: schema.stageParticipants.userId });
-          publish(
-            GatewayEvent.VOICE_STATE_UPDATE,
-            leftVoiceStateDTO({ userId: args.userId, guildId: args.guildId }),
-            { kind: 'guild', guildId: args.guildId },
-          );
-          // If the user was on the stage roster, the VOICE_STATE_UPDATE
-          // above isn't enough — other clients render the stage roster
-          // from STAGE_PARTICIPANTS_UPDATE, so without this they'd keep
-          // showing the evicted user on stage. Re-list and fan out the
-          // post-eviction roster, mirroring broadcastParticipants in
-          // routes/stage.ts. Gated on removedStage so non-stage voice
-          // channels (the common case) emit no spurious stage event.
-          if (removedStage.length > 0) {
-            const stageSvc = await import('../services/stage');
-            const { toStageParticipant } = await import('../lib/dto');
-            const remaining = await stageSvc.listParticipants(evicted.channelId);
-            stageParticipantsUpdate({
-              guildId: args.guildId,
-              channelId: evicted.channelId,
-              participants: remaining.map(toStageParticipant),
-            });
-          }
-        }
-      }
-    }
-
     // Hidden channels: id-only DELETE is enough — the client knows which
     // channel and which guild.
     for (const cid of removed) {
@@ -1288,6 +1209,78 @@ async function refreshUserViewableChannels(args: {
       }
     }
   }
+}
+
+/**
+ * Who may see what has changed in a guild, for everyone or for one member:
+ * take whoever can't see the voice channel they are in any more out of it.
+ * Losing the channel in the app is not enough. Their LiveKit token is good for
+ * another hour, so they would go on talking and listening in a channel they
+ * no longer see.
+ *
+ * Decided from the database, once, by the process that made the change. The
+ * person's connection may be held by another one, or by the external gateway,
+ * or be gone for a moment while the call goes on.
+ *
+ * Usually nobody is in voice, and this is one query.
+ */
+async function evictFromHiddenVoice(guildId: bigint, userId?: bigint): Promise<void> {
+  const inVoice = await voice.listGuildVoiceChannels(guildId);
+  const users = userId === undefined ? [...inVoice.keys()] : inVoice.has(userId) ? [userId] : [];
+  if (users.length === 0) return;
+  const [[guild], viewable] = await Promise.all([
+    db
+      .select({ afkChannelId: schema.guilds.afkChannelId })
+      .from(schema.guilds)
+      .where(eq(schema.guilds.id, guildId))
+      .limit(1),
+    permissions.listViewableGuildChannelIdsForUsers(guildId, users),
+  ]);
+  for (const user of users) {
+    const channelId = inVoice.get(user)!;
+    // The AFK sweep parks people there without asking whether they see it.
+    if (viewable.get(user)?.has(channelId) || channelId === guild?.afkChannelId) continue;
+    // Drops the voice_states row and the LiveKit participant.
+    const evicted = await voice.evictFromVoiceInGuild(user, guildId, channelId);
+    if (!evicted) continue;
+    // Only a stage has roster rows. Left there, they would show the person as
+    // on stage forever, and block their own next try to join.
+    const offStage = await db
+      .delete(schema.stageParticipants)
+      .where(
+        and(
+          eq(schema.stageParticipants.channelId, evicted.channelId),
+          eq(schema.stageParticipants.userId, user),
+        ),
+      )
+      .returning({ id: schema.stageParticipants.userId });
+    // To the whole guild: they have just lost the channel, so an event for
+    // those who see it would not reach them.
+    publish(GatewayEvent.VOICE_STATE_UPDATE, leftVoiceStateDTO({ userId: user, guildId }), {
+      kind: 'guild',
+      guildId,
+    });
+    if (offStage.length > 0) {
+      const stageSvc = await import('../services/stage');
+      const { toStageParticipant } = await import('../lib/dto');
+      stageParticipantsUpdate({
+        guildId,
+        channelId: evicted.channelId,
+        participants: (await stageSvc.listParticipants(evicted.channelId)).map(toStageParticipant),
+      });
+    }
+  }
+}
+
+/** The change is made and announced; a failure here must not fail the request
+ *  that made it. */
+function thenEvict(guildId: bigint, userId?: bigint): Promise<void> {
+  return evictFromHiddenVoice(guildId, userId).catch((err: unknown) => {
+    log.error('taking people out of a hidden voice channel failed', {
+      guildId: guildId.toString(),
+      err: (err as Error).message,
+    });
+  });
 }
 
 /**
@@ -1344,6 +1337,84 @@ export function forceDisconnectUser(userId: bigint): void {
     t: INTERNAL_FORCE_DISCONNECT as never,
     d: { userId: userId.toString() },
     audience: { kind: 'user', userId },
+  });
+}
+
+/**
+ * A browser tab was closed: close the connections opened with that sign-in,
+ * wherever they are held. The browser may leave the socket open for a while,
+ * and they would read as online until its heartbeat is missed. Returns how
+ * many this process held.
+ */
+const INTERNAL_SESSION_DISCONNECT = '_zk.internal.session_disconnect';
+
+function sessionDisconnectLocal(userId: bigint, sessionId: bigint): number {
+  const conns = registry.byUserId(userId).filter((conn) => conn.authSessionId === sessionId);
+  for (const c of conns) {
+    try {
+      c.close(1000, 'page hide beacon');
+    } catch {
+      // Already closed; the close-side cleanup will still run.
+    }
+  }
+  return conns.length;
+}
+
+export function sessionDisconnect(userId: bigint, sessionId: bigint): number {
+  const here = sessionDisconnectLocal(userId, sessionId);
+  eventBus().publishRemote({
+    t: INTERNAL_SESSION_DISCONNECT as never,
+    d: { userId: userId.toString(), sessionId: sessionId.toString() },
+    audience: { kind: 'user', userId },
+  });
+  return here;
+}
+
+/**
+ * A 1:1 message was sent. If its recipient is connected it has just arrived on
+ * their device: note that, and tell the sender ("Delivered"). Whoever holds
+ * the connection does it. If nobody does, the recipient's next sign-in catches
+ * up. To be called after the message's own event, which then goes first.
+ */
+const INTERNAL_DM_DELIVERY = '_zk.internal.dm_delivery';
+
+interface DmDelivery {
+  messageId: bigint;
+  channelId: bigint;
+  authorId: bigint;
+  recipientId: bigint;
+}
+
+async function noteDelivered(d: DmDelivery): Promise<void> {
+  const dms = await import('../services/dms');
+  const { stamped, recipientReceiptsEnabled } = await dms.markMessageDelivered(
+    d.messageId,
+    d.recipientId,
+  );
+  // Noted either way; the sender is told only if the recipient shares it.
+  if (stamped && recipientReceiptsEnabled) {
+    messageDelivered({
+      authorId: d.authorId,
+      channelId: d.channelId,
+      messageIds: [d.messageId],
+      deliveredAt: new Date(),
+    });
+  }
+}
+
+export async function dmDelivery(d: DmDelivery): Promise<void> {
+  // LIVE: a detached session waiting for its client doesn't count, it may
+  // never read the message.
+  if (registry.hasLiveConnection(d.recipientId)) return noteDelivered(d);
+  eventBus().publishRemote({
+    t: INTERNAL_DM_DELIVERY as never,
+    d: {
+      messageId: d.messageId.toString(),
+      channelId: d.channelId.toString(),
+      authorId: d.authorId.toString(),
+      recipientId: d.recipientId.toString(),
+    },
+    audience: { kind: 'user', userId: d.recipientId },
   });
 }
 
@@ -1420,6 +1491,24 @@ export function initInternalDispatchBus(): void {
       forceDisconnectUserLocal(BigInt(d.userId));
       return;
     }
+    if (event.t === (INTERNAL_SESSION_DISCONNECT as never)) {
+      const d = event.d as { userId: string; sessionId: string };
+      sessionDisconnectLocal(BigInt(d.userId), BigInt(d.sessionId));
+      return;
+    }
+    if (event.t === (INTERNAL_DM_DELIVERY as never)) {
+      const d = event.d as Record<keyof DmDelivery, string>;
+      const recipientId = BigInt(d.recipientId);
+      if (!registry.hasLiveConnection(recipientId)) return;
+      // Several processes may hold one: the stamp lands once.
+      void noteDelivered({
+        messageId: BigInt(d.messageId),
+        channelId: BigInt(d.channelId),
+        authorId: BigInt(d.authorId),
+        recipientId,
+      }).catch(() => undefined);
+      return;
+    }
     if (event.t !== (INTERNAL_VIEWABILITY_INVALIDATE as never)) return;
     const d = event.d as { scope: 'guild' | 'user'; guildId: string; userId?: string };
     // Run the recompute against THIS node's local connections. Nodes that
@@ -1451,6 +1540,7 @@ export async function applyMemberRoleChange(args: {
     d: { scope: 'user', guildId: args.guildId.toString(), userId: args.userId.toString() },
     audience: { kind: 'guild', guildId: args.guildId },
   });
+  await thenEvict(args.guildId, args.userId);
 }
 
 /**
@@ -1481,6 +1571,7 @@ export async function applyGuildPermissionChange(args: {
     d: { scope: 'guild', guildId: args.guildId.toString() },
     audience: { kind: 'guild', guildId: args.guildId },
   });
+  await thenEvict(args.guildId);
 }
 
 /** Node-local recompute worker — see applyGuildPermissionChange. Runs against
@@ -1510,17 +1601,10 @@ async function applyGuildPermissionChangeLocal(args: {
     userIds,
   );
 
-  // One voice_states read for the whole guild (userId → in-voice channelId),
-  // shared across the per-user refreshes. This removes the last per-member DB
-  // query: previously every connected user who lost a channel ran its own
-  // voice_states lookup, so a bulk flip fired ~N of them even though almost
-  // nobody is in voice. Now it's a single query + in-memory map lookups.
-  const voiceByUser = await voice.listGuildVoiceChannels(args.guildId);
-
   // Per-user refresh now consults the pre-computed sets rather than
-  // re-running the permission resolver or re-querying voice_states. Kept in
-  // parallel because the remaining per-user work (gateway sends, the rare
-  // actual voice eviction) touches disjoint Connection objects.
+  // re-running the permission resolver. Kept in parallel because the
+  // remaining per-user work (gateway sends) touches disjoint Connection
+  // objects.
   await Promise.all(
     userIds.map((userId) =>
       refreshUserViewableChannels({
@@ -1528,7 +1612,6 @@ async function applyGuildPermissionChangeLocal(args: {
         guildId: args.guildId,
         dtoMap,
         precomputedViewable: viewableByUser.get(userId) ?? new Set(),
-        voiceByUser,
       }),
     ),
   );

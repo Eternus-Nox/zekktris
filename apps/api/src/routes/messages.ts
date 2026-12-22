@@ -50,7 +50,6 @@ import * as threads from '../services/threads';
 import * as pokesSvc from '../services/pokes';
 import * as messagePush from '../services/messagePush';
 import * as dispatch from '../gateway/dispatch';
-import { registry } from '../gateway/registry';
 import { writeAudit } from '../services/audit';
 import { log } from '../log';
 import {
@@ -1495,10 +1494,10 @@ messagesRouter.post(
 
     // DM read-receipt: delivered-at stamping. Only relevant on 1:1
     // DMs (group DMs and guild messages don't carry receipts). If
-    // the recipient is currently connected to the gateway, the
-    // message just landed on their device — stamp delivered_at
-    // and dispatch MESSAGE_DELIVERED to the author. If they're
-    // offline, leave delivered_at NULL; the IDENTIFY-time backfill
+    // the recipient is connected, the message just landed on their
+    // device — whoever holds the connection stamps delivered_at
+    // and tells the author (dispatch.dmDelivery). If they're
+    // offline, delivered_at stays NULL; the IDENTIFY-time backfill
     // will pick it up when they next connect. Fire-and-forget so
     // the REST response isn't blocked on the second DB write.
     if (ctx.isDM && ctx.channel.type === 'dm') {
@@ -1506,29 +1505,11 @@ messagesRouter.post(
         try {
           const other = await dms.getOtherRecipient(channelId, userId);
           if (other === null) return;
-          // Only stamp if the recipient has a LIVE connection. byUserId
-          // also returns detached resume-window ghosts (sockets that
-          // closed up to 60s ago) — stamping against a ghost would flip
-          // the sender's UI to Delivered for a message the recipient may
-          // never receive (frame buffered, then discarded at eviction).
-          // Offline recipients are handled by the IDENTIFY-time backfill,
-          // which stamps only when they actually reconnect. Their
-          // dmReadReceiptsEnabled toggle is also re-checked inside
-          // markMessageDelivered so the gate is honored either way.
-          if (!registry.hasLiveConnection(other)) return;
-          const { stamped, recipientReceiptsEnabled } =
-            await dms.markMessageDelivered(result.message.id, other);
-          if (!stamped) return;
-          // Stamp landed (column flipped from NULL to now()). Dispatch
-          // only if the recipient has receipts enabled — the stamp
-          // stays in the DB either way for any future use, but the
-          // sender's UI flip Sent → Delivered is gated.
-          if (!recipientReceiptsEnabled) return;
-          dispatch.messageDelivered({
-            authorId: userId,
+          await dispatch.dmDelivery({
+            messageId: result.message.id,
             channelId,
-            messageIds: [result.message.id],
-            deliveredAt: new Date(),
+            authorId: userId,
+            recipientId: other,
           });
         } catch {
           // Best-effort. A failed stamp leaves delivered_at NULL;

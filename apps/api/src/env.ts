@@ -62,6 +62,21 @@ export const envSchema = z.object({
   // ── Cache / pubsub ─────────────────────────────────────────────────────
   REDIS_URL: emptyAsUndefined(z.string().url().optional()),
 
+  /**
+   * Who holds the apps' live connections. `node` (the default): this process.
+   * `external`: the Rust gateway (rust/, docs/GATEWAY.md); this process then
+   * only publishes, and needs REDIS_URL to do so.
+   *
+   * The value is COMPOSE_PROFILES, which also starts the gateway's container
+   * and points Caddy at it. All three have to agree, so nothing is trimmed or
+   * guessed here: with `a, rust-gateway` Compose starts the container, but
+   * Caddy goes on sending everyone to this process.
+   */
+  GATEWAY: z
+    .string()
+    .default('')
+    .transform((v) => (v.split(',').includes('rust-gateway') ? ('external' as const) : ('node' as const))),
+
   // ── Observability ──────────────────────────────────────────────────────
   /**
    * Opt-in bearer token for the Prometheus scrape endpoint GET /metrics.
@@ -591,6 +606,10 @@ function loadEnv(): Env {
       parsed.data.FIELD_ENCRYPTION_KEY === parsed.data.JWT_REFRESH_SECRET)
   ) {
     console.error('✗ FIELD_ENCRYPTION_KEY must differ from the JWT secrets.');
+    process.exit(1);
+  }
+  if (parsed.data.GATEWAY === 'external' && !parsed.data.REDIS_URL) {
+    console.error('✗ GATEWAY=rust-gateway needs REDIS_URL: that is how events reach the gateway.');
     process.exit(1);
   }
   return parsed.data;
