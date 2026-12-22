@@ -75,6 +75,7 @@ import {
 } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useToasts } from './Toasts';
+import { serverBarChange, type ServerBar } from '../lib/serverBar';
 import { hydrateVoicePrefs, setVoicePrefsSyncer, getVoicePrefs } from '../lib/voicePrefs';
 // Static, unlike the lazy voice imports further down: hangUpCall must reach
 // voice.ts inside the click, before React re-renders. voice.ts imports
@@ -3432,7 +3433,7 @@ async function prepareUpload(
 }
 
 export function AppStateProvider({ children }: { children: ReactNode }) {
-  const { rest, gateway, token, user } = useAuth();
+  const { rest, gateway, token, user, updateUser } = useAuth();
   const toasts = useToasts();
   const [state, dispatch] = useReducer(reducer, initialState);
 
@@ -4983,6 +4984,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     (gateway: GatewayClient) => {
       const selfId = user?.id ?? '';
       const unsubs: Array<() => void> = [];
+      const followServerBar = (bar: ServerBar | undefined) => {
+        const change = user && serverBarChange(user, bar);
+        if (change) updateUser(change);
+      };
 
     unsubs.push(
       gateway.on<Message>(GatewayEvent.MESSAGE_CREATE, (m) => {
@@ -5616,6 +5621,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         });
       }),
 
+      // The order of the servers or the folders, changed on another device
+      // (or here, and then it is what we have).
+      gateway.on<ServerBar>(
+        GatewayEvent.SERVER_BAR_UPDATE,
+        followServerBar,
+      ),
+
       // CHANNEL_ACK keeps cross-tab read state in sync. The server publishes
       // to the user's audience after every ack; both this tab and any other
       // open client of the same user converge on the same marker.
@@ -5809,7 +5821,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // First READY in a session: the initial-load useEffect above
       // is already running the bootstrap in parallel; doing it twice
       // would just thrash. We skip with the readyOnceRef flag.
-      gateway.on<{ voice_states?: VoiceState[] }>('READY', (payload) => {
+      gateway.on<{ user?: ServerBar; voice_states?: VoiceState[] }>('READY', (payload) => {
         if (payload?.voice_states) {
           dispatch({ type: 'VOICE_STATES_SET', voiceStates: payload.voice_states });
         }
@@ -5833,6 +5845,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // safe even if state hasn't drifted. We fan out in parallel
         // and swallow individual failures so one slow endpoint
         // can't block the others.
+        followServerBar(payload?.user);
         void refreshGuilds().catch(() => undefined);
         void loadDMs().catch(() => undefined);
         void loadReadStates().catch(() => undefined);
@@ -5916,6 +5929,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       bumpPokeEpoch,
       sendPoke,
       user,
+      updateUser,
       token,
       loadChannels,
       loadMembers,

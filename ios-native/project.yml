@@ -745,6 +745,9 @@ targets:
       # When the alert token is sent to the server again, including after a
       # password change dropped this device's registration.
       - path: Zekktris/PushRegistrationLatch.swift
+      # The server bar's folders: the request the server takes, and what each
+      # menu item does to the list. Foundation only.
+      - path: Zekktris/GuildFolders.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zekktris.native.tests

@@ -1355,6 +1355,9 @@ final class AppStore: ObservableObject {
     /// Session.currentUser (set by the app), so the Settings picker follows a
     /// pick made on another device.
     var applySelfStatus: ((_ chosen: String, _ effective: String?) -> Void)?
+    /// The server bar's folders as the server has them, for Session (which the
+    /// bar reads them from).
+    var applyFolders: (([GuildFolder]) -> Void)?
     /// Whether the app lock (Face ID) covers the app right now (set by the
     /// app to Session.locked, read live). The lock screen replaces the chat
     /// while it stays selected here, so readsCountAsSeen holds reads under it;
@@ -8487,6 +8490,8 @@ final class AppStore: ObservableObject {
                let chosen = u["chosenStatus"] as? String {
                 noteSelfStatus(chosen: chosen, effective: nil)
             }
+            // Folders changed on another device while this one was away.
+            if let folders = [GuildFolder].read(jsonDict(data)?["user"] as? [String: Any]) { applyFolders?(folders) }
             // Zekk Pets come with READY's features. The open 1:1 DM's pet:
             // fetched now on the first READY (a DM opened before it arrived
             // skipped the fetch) and re-read after a reconnect (a
@@ -9066,6 +9071,8 @@ final class AppStore: ObservableObject {
                     members[uid] = member
                 }
             }
+        case "SERVER_BAR_UPDATE":
+            if let folders = [GuildFolder].read(jsonDict(data)) { applyFolders?(folders) }
         case "GUILD_EMOJIS_UPDATE":
             if let d = jsonDict(data), (d["guild_id"] as? String) == selectedGuild?.id {
                 Task { await loadEmojis() }

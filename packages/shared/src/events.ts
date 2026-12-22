@@ -142,6 +142,13 @@ export const GatewayEvent = {
   // User
   USER_UPDATE: 'USER_UPDATE',
 
+  // Your server bar changed on one of your devices: the order of the servers,
+  // or the folders. Payload: { guildOrder: string[] } or { guildFolders:
+  // [{ id, name, color, guildIds }] }, the whole list as on SelfUser. Your own
+  // connections only, the one that changed it included. READY's `user` has
+  // both, for a device that was away.
+  SERVER_BAR_UPDATE: 'SERVER_BAR_UPDATE',
+
   // Relationships (friends / blocks)
   RELATIONSHIP_ADD: 'RELATIONSHIP_ADD',
   RELATIONSHIP_UPDATE: 'RELATIONSHIP_UPDATE',

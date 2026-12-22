@@ -49,6 +49,14 @@ data class GuildFolder(
     val guildIds: List<String> = emptyList(),
 )
 
+@Serializable
+data class GuildFoldersWrap(val folders: List<GuildFolder> = emptyList())
+
+/** The parts of the server bar that changed (SERVER_BAR_UPDATE), or both of
+ *  them (READY's `user`). Null: no word on it. */
+@Serializable
+data class ServerBar(val guildOrder: List<String>? = null, val guildFolders: List<GuildFolder>? = null)
+
 // The authenticated /users/@me user — a superset of PublicUser plus self-only prefs.
 @Serializable
 data class SelfUser(

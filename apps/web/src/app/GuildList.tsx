@@ -12,12 +12,13 @@
  */
 
 import { Link, useLocation } from 'react-router-dom';
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { useSelfStatus } from '../lib/selfStatus';
 import { isChannelMuted, useAppStateSelector } from '../state/AppState';
+import { useToasts } from '../state/Toasts';
 import { unseenPokeEmoji } from '../lib/pendingPokes';
-import type { Guild, GuildFolder } from '@zekktris/client';
+import { ApiError, type Guild, type GuildFolder } from '@zekktris/client';
 import { Plus, MessagesSquare, Compass, Folder, Trash, AtSign, Shield, Users } from '../lib/icons';
 import { useParentalControlsEnabled } from '../lib/familyPrefs';
 import { avatarColor, avatarInitials } from '../lib/avatar';
@@ -40,6 +41,7 @@ import {
   isFolderCollapsed,
   setFolderCollapsed,
 } from '../lib/guildFolders';
+import { LatestSave } from '../lib/latestSave';
 import { useGuildDragReorder } from '../lib/useGuildDragReorder';
 
 export function GuildList({ activeGuildId }: { activeGuildId: string | undefined }) {
@@ -47,7 +49,8 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
   // only when the guild set or guild metadata changes, not on every dispatch.
   const guildIds = useAppStateSelector((v) => v.state.guildIds);
   const guildsById = useAppStateSelector((v) => v.state.guildsById);
-  const { user, rest } = useAuth();
+  const { user, rest, updateUser } = useAuth();
+  const toasts = useToasts();
   // Our effective status (follows the device in use), for the avatar dot.
   const { status: selfStatus } = useSelfStatus();
   const location = useLocation();
@@ -90,13 +93,11 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
   //   - On mount: prefer auth.user.guildOrder if present, else
   //     localStorage. Mirror the server's value into localStorage so
   //     subsequent cold loads start from the right place.
-  //   - On reorder: write to the server (fire-and-forget — error
-  //     toasts are noisy for a setting), AND mirror to localStorage
+  //   - On reorder: write to the server, AND mirror to localStorage
   //     as an offline cache so the next reload looks right even if
   //     the auth refresh round-trips slowly.
-  //   - On auth.user.guildOrder change (e.g. a different device
-  //     wrote a new order, the server pushed it via the next
-  //     refresh): adopt it and update localStorage.
+  //   - On auth.user.guildOrder change (a different device wrote a new
+  //     order: SERVER_BAR_UPDATE): adopt it and update localStorage.
   const serverOrder = user?.guildOrder ?? null;
   const [savedOrder, setSavedOrder] = useState<string[]>(() =>
     serverOrder && serverOrder.length > 0 ? serverOrder : readGuildOrder(),
@@ -105,8 +106,19 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
   // pull a different order (cross-device sync). Comparison is cheap;
   // arrays of guild ids stay short. If the server says null/empty we
   // don't clobber an offline-cached order.
+  const [orderSaver] = useState(
+    () =>
+      new LatestSave<string[]>(
+        async (next) => (await rest.setGuildOrder(next)).guildOrder,
+        (order) => updateUser({ guildOrder: order }),
+        () => {
+          // Not a toast on every network blip for a preference: the order
+          // stays as it was dragged, and the next save sends it whole.
+        },
+      ),
+  );
   useEffect(() => {
-    if (!serverOrder) return;
+    if (!serverOrder || orderSaver.busy) return;
     const same =
       serverOrder.length === savedOrder.length &&
       serverOrder.every((id, i) => savedOrder[i] === id);
@@ -117,7 +129,7 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
     // savedOrder is intentionally NOT in deps — including it would
     // re-fire after our own setSavedOrder above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serverOrder]);
+  }, [serverOrder, orderSaver]);
   const orderedGuildIds = useMemo(
     () => applyGuildOrder(guildIds, savedOrder),
     [guildIds, savedOrder],
@@ -136,17 +148,34 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
   // ── Rail folders ────────────────────────────────────────────────────
   // Authoritative source is `user.guildFolders` from auth (server-
   // synced). Local state lets us mutate optimistically without waiting
-  // for the round-trip — the PATCH call is fire-and-forget; the next
-  // auth refresh will reconcile if anything fails. Pattern mirrors the
-  // existing guildOrder handling above.
+  // for the round-trip. Pattern mirrors the guildOrder handling above.
   const serverFolders = user?.guildFolders ?? null;
   const [savedFolders, setSavedFolders] = useState<GuildFolder[]>(
     () => serverFolders ?? [],
   );
+  // What the server has: back to it when a change is refused.
+  const serverFoldersRef = useRef(serverFolders);
+  serverFoldersRef.current = serverFolders;
+  const [folderSaver] = useState(
+    () =>
+      new LatestSave<GuildFolder[]>(
+        async (next) => (await rest.updateGuildFolders(next)).folders,
+        // Into the auth user, or this list is back to the old one the next
+        // time it is mounted.
+        (folders) => updateUser({ guildFolders: folders }),
+        (e) => {
+          setSavedFolders(serverFoldersRef.current ?? []);
+          toasts.push(
+            e instanceof ApiError ? e.message : "Couldn't save your folders. Check your connection and try again.",
+            'error',
+          );
+        },
+      ),
+  );
   useEffect(() => {
-    if (!serverFolders) return;
+    if (!serverFolders || folderSaver.busy) return;
     setSavedFolders(serverFolders);
-  }, [serverFolders]);
+  }, [serverFolders, folderSaver]);
 
   // Local force-render counter for collapse state — the collapsed set
   // lives in localStorage and is read on every render. Toggling it
@@ -155,11 +184,7 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
 
   function commitFolders(next: GuildFolder[]): void {
     setSavedFolders(next);
-    void rest.updateGuildFolders(next).catch(() => {
-      // Same noisy-toast suppression rationale as guildOrder above:
-      // folder writes are preferences, not user-facing operations.
-      // Next refresh will sync.
-    });
+    folderSaver.push(next);
   }
 
   // Folder context menu — opened by right-click on a folder tile.
@@ -196,15 +221,10 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
     onReorder: (next) => {
       // Optimistic: update local state + offline cache immediately so
       // the rail snaps to the new order without waiting for the round
-      // trip. The server call is fire-and-forget — if it fails the
-      // next refresh will sync us back to the server's view.
+      // trip.
       writeGuildOrder(next);
       setSavedOrder(next);
-      void rest.setGuildOrder(next).catch(() => {
-        // Swallow — surfacing a toast on every transient network blip
-        // for a "preference" setting is noisy. The next /auth/refresh
-        // cycle will pull whatever the server has and reconcile.
-      });
+      orderSaver.push(next);
     },
   });
 

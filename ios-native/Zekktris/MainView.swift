@@ -790,9 +790,8 @@ struct ServerRailView: View {
             TextField("Folder name", text: $renameText)
             Button("Cancel", role: .cancel) { renamingFolder = nil }
             Button("Save") {
-                let trimmed = renameText.trimmingCharacters(in: .whitespaces)
-                if let f = renamingFolder, !trimmed.isEmpty {
-                    Task { await session.renameFolder(f.id, name: trimmed) }
+                if let f = renamingFolder, let name = [GuildFolder].usableName(renameText) {
+                    changeFolders { $0.renaming(f.id, to: name) }
                 }
                 renamingFolder = nil
             }
@@ -832,6 +831,13 @@ struct ServerRailView: View {
         }
         return entries
     }
+    /// Saved first, then shown. A refusal is shown too: it used to land in the
+    /// sign-in page's error line, where nobody saw it.
+    private func changeFolders(_ change: @escaping ([GuildFolder]) -> [GuildFolder]) {
+        Task {
+            if let error = await session.changeFolders(change) { store.errorText = error }
+        }
+    }
     private func folderColor(_ f: GuildFolder) -> Color {
         if let hex = f.color, hex.hasPrefix("#"), let v = UInt32(hex.dropFirst(), radix: 16) { return Color(hex: v) }
         return Theme.accent
@@ -868,18 +874,18 @@ struct ServerRailView: View {
             }
             Divider()
             if inFolder {
-                Button { Task { await session.removeGuildFromFolders(guild.id) } } label: {
+                Button { changeFolders { $0.removing(guild.id) } } label: {
                     Label("Remove from Folder", systemImage: "folder.badge.minus")
                 }
             } else {
                 if !session.guildFolders.isEmpty {
                     Menu {
                         ForEach(session.guildFolders) { f in
-                            Button(f.name) { Task { await session.addGuild(guild.id, toFolder: f.id) } }
+                            Button(f.name) { changeFolders { $0.adding(guild.id, to: f.id) } }
                         }
                     } label: { Label("Move to Folder", systemImage: "folder") }
                 }
-                Button { Task { await session.createFolder(with: guild.id) } } label: {
+                Button { changeFolders { $0.creating(with: guild.id) } } label: {
                     Label("New Folder", systemImage: "folder.badge.plus")
                 }
             }
@@ -928,7 +934,7 @@ struct ServerRailView: View {
         Button { renameText = f.name; renamingFolder = f } label: {
             Label("Rename Folder", systemImage: "pencil")
         }
-        Button(role: .destructive) { Task { await session.deleteFolder(f.id) } } label: {
+        Button(role: .destructive) { changeFolders { $0.deleting(f.id) } } label: {
             Label("Delete Folder", systemImage: "trash")
         }
     }

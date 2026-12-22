@@ -82,8 +82,10 @@ import com.zekktris.AppStore
 import com.zekktris.HomeTab
 import com.zekktris.RailPage
 import com.zekktris.data.Config
+import com.zekktris.data.GuildFolders
 import com.zekktris.data.model.Channel
 import com.zekktris.ui.components.AbyssBackground
+import com.zekktris.ui.components.FilledTextField
 import androidx.compose.ui.layout.ContentScale
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.NameTag
@@ -155,9 +157,17 @@ private fun ServerRail(store: AppStore, state: AppState) {
     val home = state.selectedGuildId == null && state.railPage == null
     // Long-pressed guild → Mark as Read / Mute sheet (iOS rail context menu).
     var railMenuGuild by remember { mutableStateOf<com.zekktris.data.model.Guild?>(null) }
-    // Locally-collapsed folders (read-only folder rendering; editing stays on
-    // iOS/web). Folders start collapsed → the 2x2 mini-grid.
-    var expandedFolders by remember { mutableStateOf(emptySet<String>()) }
+    // Long-pressed folder → Rename / Delete, and the one being renamed.
+    var railMenuFolder by remember { mutableStateOf<com.zekktris.data.model.GuildFolder?>(null) }
+    var renamingFolder by remember { mutableStateOf<com.zekktris.data.model.GuildFolder?>(null) }
+    // Collapsed on this device only, like iOS: the 2x2 mini-grid.
+    val prefs = remember { ctx.getSharedPreferences("zk_prefs", android.content.Context.MODE_PRIVATE) }
+    var collapsedFolders by remember { mutableStateOf(prefs.getStringSet("zk.collapsedFolders", null).orEmpty().toSet()) }
+    fun changeFolders(change: (List<com.zekktris.data.model.GuildFolder>) -> List<com.zekktris.data.model.GuildFolder>) =
+        store.changeFolders(
+            onError = { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show() },
+            change = change,
+        )
     Column(
         Modifier
             .fillMaxHeight()
@@ -195,6 +205,7 @@ private fun ServerRail(store: AppStore, state: AppState) {
                 }
             }
             val renderedFolders = HashSet<String>()
+            val guildById = ordered.associateBy { it.id }
             @Composable
             fun guildTile(g: com.zekktris.data.model.Guild) {
                 // A guild only reads selected while no rail page is open
@@ -232,16 +243,19 @@ private fun ServerRail(store: AppStore, state: AppState) {
                 if (folder == null) {
                     guildTile(g)
                 } else if (renderedFolders.add(folder.id)) {
-                    val members = ordered.filter { folderByGuild[it.id]?.id == folder.id }
-                    val expanded = expandedFolders.contains(folder.id)
+                    // In the folder's own order, as on iOS and the web.
+                    val members = folder.guildIds.mapNotNull { guildById[it] }
+                    val expanded = folder.id !in collapsedFolders
                     FolderTile(
                         folder = folder,
                         members = members,
                         expanded = expanded,
                         onToggle = {
-                            expandedFolders =
-                                if (expanded) expandedFolders - folder.id else expandedFolders + folder.id
+                            collapsedFolders =
+                                if (expanded) collapsedFolders + folder.id else collapsedFolders - folder.id
+                            prefs.edit().putStringSet("zk.collapsedFolders", collapsedFolders).apply()
                         },
+                        onLongPress = { railMenuFolder = folder },
                     )
                     if (expanded) members.forEach { guildTile(it) }
                 }
@@ -305,41 +319,105 @@ private fun ServerRail(store: AppStore, state: AppState) {
         }
     }
 
-    // Rail guild long-press: Mark as Read / Mute (iOS MainView.swift:844-877).
+    // Rail guild long-press: Mark as Read, Mute, folders (iOS guildButton's
+    // context menu).
     railMenuGuild?.let { g ->
         val muted = store.isGuildMuted(g.id)
-        androidx.compose.material3.ModalBottomSheet(
-            onDismissRequest = { railMenuGuild = null },
-            containerColor = p.bg2,
-        ) {
-            Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
-                Text(
-                    g.name, color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                )
-                Text(
-                    "Mark as Read", color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp,
-                    modifier = Modifier.fillMaxWidth().clickable { store.markGuildRead(g.id); railMenuGuild = null }.padding(horizontal = 20.dp, vertical = 14.dp),
-                )
-                Text(
-                    if (muted) "Unmute Server" else "Mute Server", color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp,
-                    modifier = Modifier.fillMaxWidth().clickable { store.setGuildMuted(g.id, !muted); railMenuGuild = null }.padding(horizontal = 20.dp, vertical = 14.dp),
-                )
+        val folders = me?.guildFolders.orEmpty()
+        RailMenu(g.name, onDismiss = { railMenuGuild = null }) {
+            item("Mark as Read") { store.markGuildRead(g.id) }
+            item(if (muted) "Unmute Server" else "Mute Server") { store.setGuildMuted(g.id, !muted) }
+            if (folders.any { g.id in it.guildIds }) {
+                item("Remove from Folder") { changeFolders { GuildFolders.remove(it, g.id) } }
+            } else {
+                folders.forEach { f ->
+                    item("Move to “${f.name ?: "Folder"}”") { changeFolders { GuildFolders.add(it, g.id, f.id) } }
+                }
+                item("New Folder") { changeFolders { GuildFolders.create(it, g.id) } }
             }
+        }
+    }
+
+    // Folder long-press (iOS folderContextMenu).
+    railMenuFolder?.let { f ->
+        RailMenu(f.name ?: "Folder", onDismiss = { railMenuFolder = null }) {
+            item("Rename Folder") { renamingFolder = f }
+            item("Delete Folder", danger = true) { changeFolders { GuildFolders.delete(it, f.id) } }
+        }
+    }
+
+    renamingFolder?.let { f ->
+        RenameFolderDialog(
+            current = f.name.orEmpty(),
+            onSave = { name -> changeFolders { GuildFolders.rename(it, f.id, name) }; renamingFolder = null },
+            onDismiss = { renamingFolder = null },
+        )
+    }
+}
+
+private class RailMenuScope(private val close: () -> Unit) {
+    @Composable
+    fun item(text: String, danger: Boolean = false, onClick: () -> Unit) = Text(
+        text, color = if (danger) ZkStatus.danger else ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp,
+        maxLines = 1, overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { close(); onClick() }
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+    )
+}
+
+/** What a long press on the server bar opens. */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun RailMenu(title: String, onDismiss: () -> Unit, items: @Composable RailMenuScope.() -> Unit) {
+    androidx.compose.material3.ModalBottomSheet(onDismissRequest = onDismiss, containerColor = ZkTheme.palette.bg2) {
+        // Scrolls: one row per folder.
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+            Text(
+                title, color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+            )
+            RailMenuScope(onDismiss).items()
         }
     }
 }
 
+@Composable
+private fun RenameFolderDialog(current: String, onSave: (String) -> Unit, onDismiss: () -> Unit) {
+    val p = ZkTheme.palette
+    var draft by remember { mutableStateOf(current) }
+    val name = GuildFolders.usableName(draft)
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename Folder", color = ZkInk.ink1, fontFamily = ZkSans) },
+        text = { FilledTextField(draft, { draft = it }, "Folder name", Modifier.fillMaxWidth()) },
+        confirmButton = {
+            androidx.compose.material3.TextButton(enabled = name != null, onClick = { name?.let(onSave) }) {
+                Text("Save", color = if (name != null) p.accent else ZkInk.ink4, fontFamily = ZkSans)
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) {
+                Text("Cancel", color = ZkInk.ink2, fontFamily = ZkSans)
+            }
+        },
+        containerColor = p.bg2,
+    )
+}
+
 /** A guild folder on the rail: 48dp squircle tinted the folder color; collapsed
  *  → a 2x2 mini-grid of member icons, expanded → a folder glyph (iOS
- *  MainView.swift:880-912). Tap toggles the local collapse. */
+ *  folderView). Tap toggles the local collapse, a long press opens its menu. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FolderTile(
     folder: com.zekktris.data.model.GuildFolder,
     members: List<com.zekktris.data.model.Guild>,
     expanded: Boolean,
     onToggle: () -> Unit,
+    onLongPress: () -> Unit,
 ) {
     val p = ZkTheme.palette
     val tint = folder.color?.let { c ->
@@ -351,7 +429,7 @@ private fun FolderTile(
                 .size(48.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(tint.copy(alpha = 0.22f))
-                .clickable(onClick = onToggle),
+                .combinedClickable(onClick = onToggle, onLongClick = onLongPress),
             contentAlignment = Alignment.Center,
         ) {
             if (expanded) {

@@ -191,14 +191,6 @@ struct Guild: Codable, Identifiable, Hashable {
     var discoveryCategory: String?
 }
 
-struct GuildFolder: Codable, Identifiable, Hashable {
-    let id: String
-    var name: String
-    var color: String?
-    var guildIds: [String]
-}
-struct GuildFoldersWrap: Codable { let folders: [GuildFolder] }
-
 struct Channel: Codable, Identifiable, Hashable {
     let id: String
     var type: String?

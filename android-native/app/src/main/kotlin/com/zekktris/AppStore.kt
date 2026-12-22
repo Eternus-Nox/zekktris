@@ -3909,6 +3909,38 @@ class AppStore(
         scope.launch { runCatching { api.setNotificationOverride("guild", guildId, if (muted) "nothing" else null) } }
     }
 
+    /** One change to the folders after the other: two quick ones would both
+     *  start from the same list, and the second would undo the first. */
+    private val folderChanges = kotlinx.coroutines.sync.Mutex()
+
+    fun changeFolders(
+        onError: (String) -> Unit,
+        change: (List<com.zekktris.data.model.GuildFolder>) -> List<com.zekktris.data.model.GuildFolder>,
+    ) {
+        scope.launch {
+            folderChanges.lock()
+            try {
+                val me = _state.value.me ?: return@launch
+                val saved = api.updateGuildFolders(change(me.guildFolders.orEmpty()))
+                _state.update { st ->
+                    if (st.me?.id == me.id) st.copy(me = st.me.copy(guildFolders = saved)) else st
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onError(whyNot(e, "Couldn't save your folders. Check your connection and try again."))
+            } finally {
+                folderChanges.unlock()
+            }
+        }
+    }
+
+    /** The server bar was changed on another device. */
+    private fun followServerBar(bar: com.zekktris.data.model.ServerBar) = _state.update { st ->
+        val me = st.me ?: return@update st
+        st.copy(me = me.copy(guildOrder = bar.guildOrder ?: me.guildOrder, guildFolders = bar.guildFolders ?: me.guildFolders))
+    }
+
     fun markGuildRead(guildId: String) {
         scope.launch {
             val rs = runCatching { api.markGuildRead(guildId) }.getOrDefault(emptyList())
@@ -5795,6 +5827,7 @@ class AppStore(
                 }
             }
             "USER_UPDATE" -> onUserUpdate(d.data)
+            "SERVER_BAR_UPDATE" -> decode<com.zekktris.data.model.ServerBar>(d.data)?.let(::followServerBar)
             "MESSAGE_DELETE_BULK" -> {
                 // Snake_case: { ids[], channel_id, guild_id }. Server sends this on
                 // a channel purge / bulk mod-delete instead of N MESSAGE_DELETE
@@ -6080,6 +6113,9 @@ class AppStore(
             ?.let { runCatching { api.json.decodeFromJsonElement<com.zekktris.data.model.ReadyFeatures>(it) }.getOrNull() }
             ?.pokeState == true
         if (_state.value.pokeStateEnabled != pokeStateOn) _state.update { it.copy(pokeStateEnabled = pokeStateOn) }
+        // Changed on another device while this one was away.
+        decode<com.zekktris.data.model.ServerBar>((d as? kotlinx.serialization.json.JsonObject)?.get("user"))
+            ?.let(::followServerBar)
         // guilds/private_channels in READY are ID-only stubs; refetch the real
         // trees, and reconcile the open channel (a fresh READY replays nothing).
         scope.launch {

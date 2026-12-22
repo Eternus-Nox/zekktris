@@ -422,45 +422,29 @@ final class Session: ObservableObject {
 
     var guildFolders: [GuildFolder] { currentUser?.guildFolders ?? [] }
 
-    private func commitFolders(_ folders: [GuildFolder]) async {
-        do {
-            let updated = try await api.updateGuildFolders(folders)
-            currentUser?.guildFolders = updated
-        } catch { authError = message(for: error) }
-    }
-    private func newFolderId() -> String { "fldr_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))" }
+    /// The change before the next one. Two quick ones would both start from
+    /// the same list, and the second would undo the first.
+    private var folderChange: Task<String?, Never>?
 
-    /// Create a new folder containing the given guild (removed from any other).
-    func createFolder(with guildId: String, name: String = "New Folder") async {
-        var folders = stripGuild(guildId, from: guildFolders)
-        folders.append(GuildFolder(id: newFolderId(), name: name, color: nil, guildIds: [guildId]))
-        await commitFolders(folders)
-    }
-    /// Add a guild to an existing folder (removed from any other first).
-    func addGuild(_ guildId: String, toFolder folderId: String) async {
-        var folders = stripGuild(guildId, from: guildFolders)
-        if let i = folders.firstIndex(where: { $0.id == folderId }) {
-            folders[i].guildIds.append(guildId)
+    /// Change the folders and save them. Returns an error string on failure.
+    func changeFolders(_ change: @escaping ([GuildFolder]) -> [GuildFolder]) async -> String? {
+        let before = folderChange
+        let this = Task { () -> String? in
+            _ = await before?.value
+            guard let who = currentUser?.id else { return nil }
+            do {
+                let saved = try await api.updateGuildFolders(change(guildFolders))
+                if currentUser?.id == who { currentUser?.guildFolders = saved }
+                return nil
+            } catch { return message(for: error) }
         }
-        await commitFolders(folders.filter { !$0.guildIds.isEmpty })
+        folderChange = this
+        return await this.value
     }
-    func removeGuildFromFolders(_ guildId: String) async {
-        await commitFolders(stripGuild(guildId, from: guildFolders).filter { !$0.guildIds.isEmpty })
-    }
-    func renameFolder(_ folderId: String, name: String) async {
-        var folders = guildFolders
-        if let i = folders.firstIndex(where: { $0.id == folderId }) { folders[i].name = name }
-        await commitFolders(folders)
-    }
-    func deleteFolder(_ folderId: String) async {
-        await commitFolders(guildFolders.filter { $0.id != folderId })
-    }
-    private func stripGuild(_ guildId: String, from folders: [GuildFolder]) -> [GuildFolder] {
-        folders.map { f in
-            var copy = f
-            copy.guildIds = f.guildIds.filter { $0 != guildId }
-            return copy
-        }
+
+    /// The folders as the server has them (changed on another device).
+    func followFolders(_ folders: [GuildFolder]) {
+        if currentUser != nil, folders != guildFolders { currentUser?.guildFolders = folders }
     }
 
     /// How to treat the custom-status auto-clear time on save:

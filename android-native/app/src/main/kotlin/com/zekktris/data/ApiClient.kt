@@ -601,6 +601,14 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
             contentType(ContentType.Application.Json); setBody(patch)
         }.decodeOrThrow<UserWrap>().user
 
+    /** The whole list; the answer is the list as the server keeps it. */
+    suspend fun updateGuildFolders(
+        folders: List<com.zekktris.data.model.GuildFolder>,
+    ): List<com.zekktris.data.model.GuildFolder> =
+        authorized(HttpMethod.Patch, "/users/@me/guild-folders") {
+            contentType(ContentType.Application.Json); setBody(GuildFolders.request(folders).toString())
+        }.decodeOrThrow<com.zekktris.data.model.GuildFoldersWrap>().folders
+
     private suspend fun uploadImage(path: String, filename: String, mime: String, bytes: ByteArray): SelfUser =
         authorized(HttpMethod.Post, path) {
             uploadTimeout()

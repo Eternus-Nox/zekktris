@@ -167,6 +167,7 @@ struct RootView: View {
                     if let effective { u.effectiveStatus = effective }
                     if u != session.currentUser { session.currentUser = u }
                 }
+                store.applyFolders = { [weak session] folders in session?.followFolders(folders) }
                 PushManager.shared.requestAuthorizationAndRegister()
                 // Siri on its own, whatever the notification answer is.
                 PushManager.requestSiriAuthorizationIfNeeded()

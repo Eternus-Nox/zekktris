@@ -651,6 +651,8 @@ usersRouter.patch(
       .update(schema.users)
       .set({ guildOrder: sanitized, updatedAt: new Date() })
       .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt)));
+    const { serverBarUpdated } = await import('../gateway/dispatch');
+    serverBarUpdated(userId, { guildOrder: sanitized });
 
     return c.json({ guildOrder: sanitized });
   },
@@ -684,7 +686,9 @@ const setFoldersSchema = z.object({
       z.object({
         id: z.string().regex(FOLDER_ID_RE, 'folder id must match fldr_…'),
         name: z.string().min(1).max(40),
-        color: z.string().regex(FOLDER_COLOR_RE).nullable(),
+        // Absent means none. The iPhone app leaves out what is nil, and a new
+        // folder has no colour: every one of them was refused.
+        color: z.string().regex(FOLDER_COLOR_RE).nullish().transform((c) => c ?? null),
         guildIds: z
           .array(z.string().regex(/^[0-9]+$/, 'guild id must be numeric'))
           .max(500),
@@ -739,6 +743,8 @@ usersRouter.patch(
       .update(schema.users)
       .set({ guildFolders: sanitized, updatedAt: new Date() })
       .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt)));
+    const { serverBarUpdated } = await import('../gateway/dispatch');
+    serverBarUpdated(userId, { guildFolders: sanitized });
 
     return c.json({ folders: sanitized });
   },

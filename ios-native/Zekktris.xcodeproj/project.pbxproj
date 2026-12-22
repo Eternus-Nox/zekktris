@@ -16,6 +16,7 @@
 		0B630042A6F7D8AECDA87A59 /* ComposerResend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A507D9CC1F9585DFA5F3172 /* ComposerResend.swift */; };
 		0DE415A258AB346699002B14 /* LICENSE-SpaceGrotesk-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 0F28B4D6989428AF6FAB483B /* LICENSE-SpaceGrotesk-OFL.txt */; };
 		0E9037B20AAE876D7DDCE9B8 /* WatchSendMessageIntentHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA7AFD539FE25C1424933986 /* WatchSendMessageIntentHandler.swift */; };
+		0EFB651C48D828E9CF5D9E50 /* GuildFolders.swift in Sources */ = {isa = PBXBuildFile; fileRef = 686907D32247D7D719A4376C /* GuildFolders.swift */; };
 		0EFBBAFB7A69E99A08A0F085 /* Voice.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F187A696EC8CAC9D837A4F /* Voice.swift */; };
 		0F1D91CD65D7219F6A0E4ED7 /* ThemePalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E256817C8B4EA6428EC4958 /* ThemePalette.swift */; };
 		0FC78BDB61C2EAD86E677849 /* E2EE.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */; };
@@ -82,6 +83,7 @@
 		65E1B834E07A37B2757D9D7E /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42797CA878D26DB332BEF804 /* Config.swift */; };
 		66811E7792C3A4A9EBA86603 /* SpaceGrotesk-Bold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = F6D2DCE87AACD4BDB1B2308C /* SpaceGrotesk-Bold.ttf */; };
 		69549CE64B1ED2A9923CC832 /* PendingPokes.swift in Sources */ = {isa = PBXBuildFile; fileRef = C379BEBBDB0E73908E3C491D /* PendingPokes.swift */; };
+		6A52EEA1F6C15A063E5AEA19 /* GuildFolders.swift in Sources */ = {isa = PBXBuildFile; fileRef = 686907D32247D7D719A4376C /* GuildFolders.swift */; };
 		6C711B99A11473E325C45E6E /* WatchSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 002FCEE55B6853EFA7C8C882 /* WatchSync.swift */; };
 		6DB4127EA620B78D8D2A1FB6 /* ZekktrisWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD09BDD3AE92E7DDA94230FD /* ZekktrisWidgetBundle.swift */; };
 		6F3430211F07DF723F0F9C49 /* ZekktrisWatchIntents.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = CD46A1C913D57FEF5EF82DBC /* ZekktrisWatchIntents.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -120,6 +122,7 @@
 		A5913BC6E9AD60BCF16591B2 /* DevicePresenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA00AD2EE6EC781961750E20 /* DevicePresenceTests.swift */; };
 		A8063E459DE41FBCAAC5EC8D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B00D99F1C7CCFC6FE3B52D73 /* Assets.xcassets */; };
 		A90F73EFD16C394262103F98 /* PokeVariant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D00B64A7AC23ACDD826C35B /* PokeVariant.swift */; };
+		AAE941359ADEC5EB0F9DC918 /* GuildFoldersTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC313ED0FE1BF844974A7A57 /* GuildFoldersTests.swift */; };
 		ABCEA9F732358EDF3CB28667 /* SendMessageIntentHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF547DB82BDDE0604BB84EB0 /* SendMessageIntentHandler.swift */; };
 		AC5DD2CA02E1E5818E809D8B /* WatchWidgetBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB1DABCBB91052FA798E7BFE /* WatchWidgetBridge.swift */; };
 		ACEF57445AD6DB547AC80F45 /* MultipartBody.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12922ED04EB1988FC69F41E3 /* MultipartBody.swift */; };
@@ -335,6 +338,7 @@
 		6661A5CF9DA76B2731A6AAB5 /* ZekktrisIntents.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ZekktrisIntents.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		677156C08E97184D6004987A /* ShareRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareRulesTests.swift; sourceTree = "<group>"; };
 		682FD7D3EE885FC488962C33 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
+		686907D32247D7D719A4376C /* GuildFolders.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuildFolders.swift; sourceTree = "<group>"; };
 		6A7CB777C26F090990345AE1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2EE.swift; sourceTree = "<group>"; };
 		715C83CE44FC0812FC56D391 /* WatchWidgetViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchWidgetViews.swift; sourceTree = "<group>"; };
@@ -405,6 +409,7 @@
 		DAE4782BEFCECFF65F8EAD34 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
 		DB1DABCBB91052FA798E7BFE /* WatchWidgetBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchWidgetBridge.swift; sourceTree = "<group>"; };
 		DB43CE87C9AB5904A9B51CBD /* E2EECallKeyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2EECallKeyTests.swift; sourceTree = "<group>"; };
+		DC313ED0FE1BF844974A7A57 /* GuildFoldersTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuildFoldersTests.swift; sourceTree = "<group>"; };
 		DD09BDD3AE92E7DDA94230FD /* ZekktrisWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZekktrisWidgetBundle.swift; sourceTree = "<group>"; };
 		DD705965C3FC56C76A287E6B /* ShareOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareOutbox.swift; sourceTree = "<group>"; };
 		DEFD03601F4BEA07A05F1A45 /* TransferProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferProgress.swift; sourceTree = "<group>"; };
@@ -490,6 +495,7 @@
 				CA00AD2EE6EC781961750E20 /* DevicePresenceTests.swift */,
 				DB43CE87C9AB5904A9B51CBD /* E2EECallKeyTests.swift */,
 				E6905CEADFFD05E5E23CCD97 /* EmailVerificationTests.swift */,
+				DC313ED0FE1BF844974A7A57 /* GuildFoldersTests.swift */,
 				F53C9AFEF72E472F0004621A /* MultipartBodyTests.swift */,
 				FA7B96D1D69E98BDDEFEBF04 /* NotificationMediaTests.swift */,
 				A0CB057A2150BFFCEAFA1146 /* PendingPokesTests.swift */,
@@ -541,6 +547,7 @@
 				6B7050D0DC1B41D6A1BCE289 /* E2EE.swift */,
 				40F9A3457458DC0DA55C6270 /* EmailVerification.swift */,
 				B2136069A842EF82A1167EBC /* Gateway.swift */,
+				686907D32247D7D719A4376C /* GuildFolders.swift */,
 				928A96BF32CD0722F5B2AD6B /* Info.plist */,
 				0503A3312574F4248568EACD /* Keychain.swift */,
 				B29C5101ACD0AD964CE564A4 /* MainView.swift */,
@@ -1064,6 +1071,8 @@
 				E5E21274421C59B237724A61 /* E2EECallKeyTests.swift in Sources */,
 				90ABC4D8CBD2C295C7FDC6EE /* EmailVerification.swift in Sources */,
 				32C34F7A32CFA15BE95681FC /* EmailVerificationTests.swift in Sources */,
+				0EFB651C48D828E9CF5D9E50 /* GuildFolders.swift in Sources */,
+				AAE941359ADEC5EB0F9DC918 /* GuildFoldersTests.swift in Sources */,
 				C0985C16FCB2E569EB51D256 /* Keychain.swift in Sources */,
 				2148D422166CF5058FAB6AAB /* MultipartBody.swift in Sources */,
 				01D2E8FA51FB265ABA2EBA31 /* MultipartBodyTests.swift in Sources */,
@@ -1131,6 +1140,7 @@
 				EB8ECC29D87BB4388F1A8AB0 /* E2EE.swift in Sources */,
 				4EE8466884110DD8DBB334A1 /* EmailVerification.swift in Sources */,
 				927EF8923215A96F66A136F6 /* Gateway.swift in Sources */,
+				6A52EEA1F6C15A063E5AEA19 /* GuildFolders.swift in Sources */,
 				40F515E3FE190F65007139CA /* Keychain.swift in Sources */,
 				8E99A2F05E4F879FA6B3CF0C /* MainView.swift in Sources */,
 				57D862BA15363000A4CF65DF /* MediaPrep.swift in Sources */,

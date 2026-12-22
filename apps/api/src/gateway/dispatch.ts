@@ -27,7 +27,7 @@ import * as channelsSvc from '../services/channels';
 import * as voice from '../services/voice';
 import { db, schema } from '../db';
 import { and, eq } from 'drizzle-orm';
-import { toChannel, leftVoiceStateDTO } from '../lib/dto';
+import { toChannel, leftVoiceStateDTO, type SelfUserDTO } from '../lib/dto';
 import type { PetDTO } from '../services/pets';
 
 /** Shared empty set for "no viewable channels in this guild" lookups. */
@@ -749,6 +749,14 @@ export function dmPetUpdate(args: {
     { channelId: args.channelId.toString(), pet: args.pet },
     { kind: 'users', userIds: args.recipientIds },
   );
+}
+
+/** Someone arranged their server bar: their other devices follow. */
+export function serverBarUpdated(
+  userId: bigint,
+  change: { guildOrder: string[] } | { guildFolders: SelfUserDTO['guildFolders'] },
+): void {
+  publish(GatewayEvent.SERVER_BAR_UPDATE, change, { kind: 'user', userId });
 }
 
 /** A user just unlocked a new achievement — push it to their own connections
