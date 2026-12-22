@@ -47,8 +47,11 @@ describe.runIf(dbReady)('push subscription list (route)', () => {
     const token = await tokenFor(user);
     const phone = `https://push.example/phone-${user}`;
     const laptop = `https://push.example/laptop-${user}`;
-    await upsertSubscription({ userId: user, endpoint: phone, p256dh: 'p', auth: 'a', label: 'Phone' });
-    await upsertSubscription({ userId: user, endpoint: laptop, p256dh: 'p', auth: 'a', label: 'Laptop' });
+    // Each registered from its own session, as the route records them.
+    const sessionOf = async () =>
+      (await createSession({ userId: user, userAgent: 'test', ipAddress: null })).session.id;
+    await upsertSubscription({ userId: user, sessionId: await sessionOf(), endpoint: phone, p256dh: 'p', auth: 'a', label: 'Phone' });
+    await upsertSubscription({ userId: user, sessionId: await sessionOf(), endpoint: laptop, p256dh: 'p', auth: 'a', label: 'Laptop' });
 
     const devices = await list(token);
     expect(devices).toHaveLength(2);

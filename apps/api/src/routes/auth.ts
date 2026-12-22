@@ -7,7 +7,8 @@
  * POST /api/v1/auth/logout     revoke current session, clear cookie
  */
 
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
+import { codedError } from '../lib/clientCodes';
 import { validate } from '../lib/validate';
 import { z } from 'zod';
 import { and, desc, eq, gt, isNull } from 'drizzle-orm';
@@ -26,11 +27,14 @@ import {
   rotateSession,
   revokeSession,
   revokeAllUserSessions,
+  cancelWhatSessionsLeft,
+  getSession,
   detectRefreshTokenReuse,
   recoverRotatedRefreshToken,
 } from '../auth/sessions';
 import { noteRecoveredRotation } from '../auth/refresh-replay';
 import { logEvent } from '../services/security';
+import { issueEmailVerification } from '../services/emailVerification';
 import {
   setRefreshCookie,
   clearRefreshCookie,
@@ -46,7 +50,7 @@ import {
   requireHumanSession,
   assertSessionLive,
 } from '../auth/middleware';
-import { snowflakeSchema } from '../lib/validation';
+import { isReservedEmailDomain, snowflakeSchema } from '../lib/validation';
 import {
   rpID,
   rpName,
@@ -70,6 +74,7 @@ import {
 import { RateLimiter } from '../lib/rateLimit';
 import {
   emailSchema,
+  newEmailSchema,
   passwordSchema,
   usernameSchema,
   displayNameSchema,
@@ -119,56 +124,6 @@ const deviceLoginPollByIp = new RateLimiter(600, 15 * 60_000, 'devicelogin-poll-
 const deviceLoginLookupByUser = new RateLimiter(20, 60_000, 'devicelogin-lookup-user');
 const deviceLoginDecideByUser = new RateLimiter(20, 60_000, 'devicelogin-decide-user');
 
-// Email verification token lifetime.
-const EMAIL_VERIFICATION_EXPIRY_MS = 24 * 60 * 60_000; // 24h
-
-/**
- * Generate a single-use verification token, store its hash, and email
- * the verification link to the user. Mirrors the password-reset flow.
- * Caller is responsible for gating on isEmailConfigured().
- *
- * A token only ever verifies the address it was mailed to. The rows don't
- * record that address, so it's held as a lock-ordered invariant instead: the
- * token is stored only while the account (row-locked) still has `email`, and
- * /change-unverified-email deletes every token in the same transaction that
- * changes the address, under the same lock; /verify-email takes that lock
- * before claiming. Without it a concurrent change could let a link mailed to
- * one inbox verify another address (e.g. BOOTSTRAP_ADMIN_EMAIL). Sends
- * nothing if the address changed (or got verified) meanwhile.
- */
-async function issueEmailVerification(userId: bigint, email: string): Promise<void> {
-  const { randomBytes, createHash } = await import('node:crypto');
-  const plaintext = randomBytes(32)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-  const tokenHash = createHash('sha256').update(plaintext).digest('hex');
-  const stored = await db.transaction(async (tx) => {
-    const [u] = await tx
-      .select({ email: schema.users.email, emailVerified: schema.users.emailVerified })
-      .from(schema.users)
-      .where(eq(schema.users.id, userId))
-      .for('update');
-    if (!u || u.email !== email || u.emailVerified) return false;
-    await tx.insert(schema.emailVerifications).values({
-      id: nextSnowflake(),
-      userId,
-      tokenHash,
-      expiresAt: new Date(Date.now() + EMAIL_VERIFICATION_EXPIRY_MS),
-    });
-    return true;
-  });
-  if (!stored) return;
-  const verifyUrl = `${env.PUBLIC_URL}/verify-email?token=${encodeURIComponent(plaintext)}`;
-  const { sendEmailVerification } = await import('../services/email');
-  await sendEmailVerification({
-    to: email,
-    verifyUrl,
-    expiresInMinutes: Math.floor(EMAIL_VERIFICATION_EXPIRY_MS / 60_000),
-  });
-}
-
 // ───────────────────────────────────────────────────────────────────────────
 // POST /register
 // ───────────────────────────────────────────────────────────────────────────
@@ -196,7 +151,10 @@ const dateOfBirthSchema = z
   });
 
 const registerSchema = z.object({
-  email: emailSchema,
+  // An address being claimed: never one under a reserved domain (see
+  // newEmailSchema). Login and forgot-password keep emailSchema, so an
+  // account that already holds one can still sign in.
+  email: newEmailSchema,
   username: usernameSchema,
   displayName: displayNameSchema,
   password: passwordSchema,
@@ -262,8 +220,11 @@ authRouter.post('/register', validate('json', registerSchema), async (c) => {
     // Email verification gate. When email is configured, the account
     // starts unverified and we send a verification link. When email
     // ISN'T configured there's no way to verify, so we mark verified
-    // immediately — otherwise the account could never be used.
-    const { isEmailConfigured } = await import('../services/email');
+    // immediately — otherwise the account could never be used. That proves
+    // nothing about the address, so email_proven_at stays NULL: if the
+    // server gets mail later, whatever needs proof (guardian requests by
+    // email, a reset's reclaim) still treats the address as unproven.
+    const { isEmailConfigured, mailErrorForLog } = await import('../services/email');
     let verifiedUser = user;
     if (isEmailConfigured()) {
       // Fire-and-forget so signup isn't blocked on SMTP, but log at ERROR (not
@@ -271,9 +232,10 @@ authRouter.post('/register', validate('json', registerSchema), async (c) => {
       // no email — ops needs to see it. The user can recover via
       // /resend-verification.
       void issueEmailVerification(user.id, user.email).catch((err) =>
+        // The error's kind only: an SMTP error message can quote the address.
         log.error('signup verification email failed — account created but unverified', {
           userId: user.id.toString(),
-          err: String(err),
+          ...mailErrorForLog(err),
         }),
       );
     } else {
@@ -492,6 +454,10 @@ authRouter.post('/quick-login/create', requireAuth, requireHumanSession, async (
   const userId = requireUserId(c);
   const rl = await quickLoginCreateByUser.consume(userId.toString());
   if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
+  // A code logs a new device in, so a session revoked a moment ago (a reset,
+  // log out everywhere) must not mint one: the Bearer path doesn't read the
+  // session row and the blacklist fails open.
+  await assertSessionLive(userId, requireSessionId(c));
   const { code, expiresIn } = await quickLoginStore.create(userId.toString());
   // Never log the code — it's a bearer login credential.
   return c.json({ code, expiresIn });
@@ -651,6 +617,16 @@ authRouter.post(
     if (isCurrentlyBanned(user)) {
       throw errors.forbidden('This account has been disabled');
     }
+    // The session that approved must still be live: a password reset or log
+    // out everywhere since the approval voids the grant along with it, so a
+    // device approved before either can't sign in after it.
+    if (result.approverSessionId !== null) {
+      try {
+        await assertSessionLive(user.id, BigInt(result.approverSessionId));
+      } catch {
+        throw errors.badRequest('That request is no longer valid.');
+      }
+    }
 
     const { session, refreshToken } = await createSession({
       userId: user.id,
@@ -732,11 +708,18 @@ authRouter.post(
   validate('json', deviceLoginUserCodeSchema),
   async (c) => {
     const userId = requireUserId(c);
+    const sessionId = requireSessionId(c);
     const rl = await deviceLoginDecideByUser.consume(userId.toString());
     if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
+    // Approving logs a new device in: like quick-login/create, a session
+    // revoked a moment ago must not (the Bearer path doesn't read the row).
+    await assertSessionLive(userId, sessionId);
     const userCode = normalizeUserCode(c.req.valid('json').userCode);
     const decision = userCode
-      ? await deviceLoginStore.decide(userCode, userId.toString())
+      ? await deviceLoginStore.decide(userCode, {
+          userId: userId.toString(),
+          sessionId: sessionId.toString(),
+        })
       : ({ result: 'gone' } as const);
     if (decision.result === 'gone') {
       throw errors.notFound('Login request');
@@ -971,6 +954,9 @@ authRouter.post('/refresh', async (c) => {
       // racing the legitimate holder — revoke that session family so the stolen
       // token (and whatever the thief already rotated it into) stops working.
       await revokeSession(reuse.sessionId).catch(() => undefined);
+      // And so does whatever the thief prepared to get back in with.
+      const stolen = await getSession(reuse.sessionId).catch(() => null);
+      if (stolen) await cancelWhatSessionsLeft(stolen.userId).catch(() => undefined);
     }
     // Possible scenarios: token unknown, session revoked, session expired, or
     // detected reuse (now revoked). All map to the same response — clear the
@@ -1079,7 +1065,11 @@ authRouter.post('/logout', async (c) => {
   const token = readRefreshCookie(c);
   if (token) {
     const session = await findActiveSessionByRefreshToken(token);
-    if (session) await revokeSession(session.id);
+    // A refresh still on its way back when the tab signed out has replaced
+    // this token already. Its session is the one being signed out all the
+    // same; left alone it stayed valid for a month, and kept its push.
+    const id = session?.id ?? (await detectRefreshTokenReuse(token))?.sessionId;
+    if (id !== undefined) await revokeSession(id);
   }
   // Always clear the cookie — even if it was already invalid. The client's
   // expectation post-logout is "I have no session", not "the server says
@@ -1245,9 +1235,10 @@ authRouter.post(
           .where(and(eq(schema.users.email, email), isNull(schema.users.deletedAt)))
           .limit(1);
 
-        if (!user || isCurrentlyBanned(user)) {
-          // No account, or banned (an EXPIRED timed ban doesn't count —
-          // same predicate as /login). Nothing to do — but we still
+        if (!user || isCurrentlyBanned(user) || isReservedEmailDomain(user.email)) {
+          // No account, banned (an EXPIRED timed ban doesn't count —
+          // same predicate as /login), or a bot's placeholder address,
+          // which receives no mail. Nothing to do — but we still
           // reached this point asynchronously, so the response
           // already went out at constant time.
           return;
@@ -1262,8 +1253,10 @@ authRouter.post(
         // the generic ok, so we can't surface anything. If email
         // delivery is broken the operator sees it in the logs;
         // affected users just don't receive the link and can
-        // retry after the rate-limit window expires.
-        log.error('password reset background task failed', { err });
+        // retry after the rate-limit window expires. The error's kind
+        // only: an SMTP error message can quote the address.
+        const { mailErrorForLog } = await import('../services/email');
+        log.error('password reset background task failed', mailErrorForLog(err));
       }
     })();
 
@@ -1282,7 +1275,13 @@ authRouter.post(
 // are revoked. The session revocation is a safety measure — if an
 // attacker initiated the reset flow (e.g. through stolen email
 // access), they lose any concurrent sessions the legit user is
-// trying to reset away from.
+// trying to reset away from. The same transaction drops the account's
+// push registrations and pending email changes, and on an account whose
+// address was never proven (users.email_proven_at) reclaims it for the
+// inbox's owner (passkeys, 2FA, pending supervision requests and bot
+// credentials go; the address becomes verified and proven; that address is
+// then told what went) — see clearOnPasswordReset
+// in services/passwordReset. /verify-email doesn't (see there for why).
 //
 // Failure modes (all 400):
 //   - Token not found
@@ -1330,58 +1329,75 @@ authRouter.post(
     const tokenError = () =>
       errors.badRequest('Reset link is invalid or has expired. Please request a new one.');
 
-    // Atomically claim the token. The previous implementation did
-    // a SELECT (check used_at IS NULL + expiry) then a later
-    // UPDATE — two concurrent callers holding the same token (an
-    // attacker plus a user from a phished email link) could BOTH
-    // pass the check, BOTH compute scrypt, BOTH write the
-    // password; whichever UPDATE landed last would silently win,
-    // potentially overriding the user's choice with the
-    // attacker's. The atomic UPDATE ... WHERE used_at IS NULL
-    // RETURNING ensures exactly one caller wins; the other gets
-    // 0 rows back and fails with tokenError.
-    //
-    // We claim BEFORE running scrypt on the new password so a
-    // concurrent loser doesn't waste 100ms of CPU before
-    // discovering they lost.
-    const claimed = await db
-      .update(schema.passwordResets)
-      .set({ usedAt: new Date() })
+    // A cheap read first, so an unknown, used or expired link costs no
+    // scrypt. Not the claim: that happens under the account lock below.
+    const [pending] = await db
+      .select({ userId: schema.passwordResets.userId })
+      .from(schema.passwordResets)
       .where(
         and(
           eq(schema.passwordResets.tokenHash, tokenHash),
           isNull(schema.passwordResets.usedAt),
+          gt(schema.passwordResets.expiresAt, new Date()),
         ),
       )
-      .returning({
-        id: schema.passwordResets.id,
-        userId: schema.passwordResets.userId,
-        expiresAt: schema.passwordResets.expiresAt,
-      });
+      .limit(1);
+    if (!pending) throw tokenError();
 
-    if (claimed.length === 0) {
-      // Token not found, or already claimed by a concurrent
-      // request, or by a previous use. All three are equivalent
-      // from the caller's perspective.
-      throw tokenError();
-    }
-    const row = claimed[0]!;
-    if (row.expiresAt.getTime() < Date.now()) {
-      // Expired. We claimed the row (marked used_at) on the way
-      // through; that's fine — an expired token can't be replayed
-      // even before this fix, and burning it now keeps the state
-      // tidy.
-      throw tokenError();
-    }
-
-    // Apply the new password. We rehash via the same path the
-    // /register and /users/@me/password endpoints use so the
-    // resulting hash is indistinguishable from a normal account.
+    // We rehash via the same path the /register and /users/@me/password
+    // endpoints use so the resulting hash is indistinguishable from a
+    // normal account.
     const newHash = await hashPassword(newPassword);
-    await db
-      .update(schema.users)
-      .set({ passwordHash: newHash, updatedAt: new Date() })
-      .where(eq(schema.users.id, row.userId));
+
+    // Claim the token, set the password and clear what a reset takes away,
+    // in one transaction. The claim is an UPDATE ... WHERE used_at IS NULL,
+    // so of two callers holding the same token (an attacker plus a user from
+    // a phished email link) exactly one wins and the other matches 0 rows
+    // and fails with tokenError — a SELECT-then-UPDATE let both write the
+    // password, the last one silently winning. The account row is locked
+    // before the claim: whatever changes the address deletes the reset links
+    // mailed to the old one under that same lock (services/accountChanges.ts
+    // voidMailedLinks), so a link only ever resets (and, unverified, verifies)
+    // the address it was mailed to.
+    const { clearOnPasswordReset, notifyResetRemovals } =
+      await import('../services/passwordReset');
+    const row = await db.transaction(async (tx) => {
+      const [account] = await tx
+        .select({ email: schema.users.email, emailProvenAt: schema.users.emailProvenAt })
+        .from(schema.users)
+        .where(eq(schema.users.id, pending.userId))
+        .for('update');
+      if (!account) return null;
+      const now = new Date();
+      const claimed = await tx
+        .update(schema.passwordResets)
+        .set({ usedAt: now })
+        .where(
+          and(
+            eq(schema.passwordResets.tokenHash, tokenHash),
+            eq(schema.passwordResets.userId, pending.userId),
+            isNull(schema.passwordResets.usedAt),
+            gt(schema.passwordResets.expiresAt, now),
+          ),
+        )
+        .returning({ id: schema.passwordResets.id });
+      // Used by a concurrent request in the meantime, or deleted by an
+      // address change.
+      if (claimed.length === 0) return null;
+      await tx
+        .update(schema.users)
+        .set({ passwordHash: newHash, updatedAt: now })
+        .where(eq(schema.users.id, pending.userId));
+      // Never proven: never verified, or verified only because the server
+      // had no mail at signup. Either way whoever registered the address may
+      // not own it, and this reset is the first proof of who does.
+      const reclaimed = !account.emailProvenAt;
+      const { removed } = await clearOnPasswordReset(tx, pending.userId, {
+        reclaim: reclaimed,
+      });
+      return { userId: pending.userId, email: account.email, reclaimed, removed };
+    });
+    if (!row) throw tokenError();
 
     // Revoke ALL existing sessions (no exception — a reset proves email
     // control, not session control, and is often done precisely because an
@@ -1391,6 +1407,26 @@ authRouter.post(
     // ~15min token TTL. (The previous raw UPDATE here revoked the DB rows but
     // skipped the blacklist, leaving a stolen token usable on REST.)
     await revokeAllUserSessions(row.userId);
+
+    // A quick-login code minted by one of those sessions would still log a
+    // new device in for its 90 seconds. None can be minted from here on
+    // (/quick-login/create checks its session in the database).
+    try {
+      await quickLoginStore.cancel(row.userId.toString());
+    } catch (err) {
+      log.error('password reset: failed to cancel the quick-login code', { err });
+    }
+
+    // The transaction above deleted the push registrations, but one written
+    // by a session still live then could land after that delete. Now that no
+    // session is live (the registration routes re-check theirs after
+    // writing), one more pass catches it.
+    try {
+      const { deleteAllPushRegistrations } = await import('../services/push');
+      await db.transaction((tx) => deleteAllPushRegistrations(tx, row.userId));
+    } catch (err) {
+      log.error('password reset: push registration sweep failed', { err });
+    }
 
     // Close any live gateway WebSockets for this user. Session
     // revocation alone leaves them readable up to the access-token
@@ -1419,7 +1455,20 @@ authRouter.post(
       log.error('password reset: failed to close gateway connections', { err });
     }
 
-    log.info('password reset completed', { userId: row.userId.toString() });
+    if (row.reclaimed) {
+      // Say what the reclaim removed, to the address this reset just proved
+      // (the one the link was mailed to). Supervision links that were active
+      // stay, so no device needs new restrictions.
+      if (row.removed) notifyResetRemovals(row.email, row.removed);
+      // The address is verified now, as /verify-email would have left it.
+      const { promoteIfBootstrapAdmin } = await import('../bootstrap-admin');
+      await promoteIfBootstrapAdmin(row.userId);
+    }
+
+    log.info('password reset completed', {
+      userId: row.userId.toString(),
+      reclaimedUnproven: row.reclaimed,
+    });
 
     return c.json({ ok: true });
   },
@@ -1441,7 +1490,15 @@ authRouter.post(
 // currently logged into on (different phone, work computer, etc).
 // The token itself is the credential — knowledge of an unexpired,
 // unused token is sufficient proof that the user controls the new
-// email address.
+// email address. Confirming also marks the address verified (see
+// confirmEmailChange).
+//
+// Known gap, unlike /verify-email: someone can ask to move their own account
+// onto an address they don't hold, and if its owner clicks the link mailed
+// there, the account becomes verified at that address. The owner's later
+// password reset is then no reclaim, so the requester's passkey survives it.
+// It needs the owner to confirm a change they never asked for (the mail says
+// to ignore one); requiring the account's session here as well would close it.
 
 const confirmEmailChangeSchema = z.object({
   token: z.string().min(8).max(200),
@@ -1508,17 +1565,47 @@ authRouter.get('/email-verification-required', async (c) => {
   return c.json({ required: isEmailConfigured() });
 });
 
-// Consume a verification token and mark the account verified. Public
-// (the link is clicked from an email, possibly logged-out).
+// Consume a verification token and mark the account verified. Only from the
+// account's own session: the link proves the inbox, the session proves the
+// password, and an address counts as verified only for someone holding both.
+// Anyone can register an address they don't own and have a verification link
+// mailed to it (resend-verification) whenever they like; if its owner's click
+// alone verified it, the squatter's account would stop counting as never
+// verified, and the owner's password reset would no longer reclaim it
+// (clearOnPasswordReset) from the squatter's passkey. Signed out, the answer
+// is 401 SIGN_IN_TO_VERIFY (the web page sends the user to sign in, then back
+// here); signed in as someone else, 403 WRONG_ACCOUNT. Neither uses up the
+// link. A password reset still verifies: it proves the inbox and sets the
+// password.
+//
+// Unlike a reset, verifying doesn't reclaim the account (clearOnPasswordReset):
+// it doesn't change the password, so whoever registered the address could
+// just set everything up again. And the iOS and Android apps don't wait for
+// verification, so real accounts often have passkeys, 2FA, a guardian link (an
+// unlinked minor is locked down until they add one) and push before the link
+// is clicked; a wipe here would take those from every such user.
 const verifyEmailByIp = new RateLimiter(50, 60 * 60_000, 'verify-email-ip');
+
+/** requireAuth for a request that carries credentials at all, checked exactly
+ *  as everywhere else (an expired token is a 401 the client refreshes on);
+ *  one with none passes through signed out, with no userId. */
+const authIfPresent: MiddlewareHandler = (c, next) =>
+  c.req.header('authorization') ? requireAuth(c, next) : next();
+
 authRouter.post(
   '/verify-email',
+  authIfPresent,
   validate('json', z.object({ token: z.string().min(1).max(512) })),
   async (c) => {
     const ip = getClientIp(c) ?? 'unknown';
     {
       const r = await verifyEmailByIp.consume(ip);
       if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
+    }
+
+    const callerId = c.get('userId');
+    if (callerId === undefined) {
+      return codedError(c, 401, 'SIGN_IN_TO_VERIFY', 'Sign in to confirm your email.');
     }
 
     const { token } = c.req.valid('json');
@@ -1532,19 +1619,27 @@ authRouter.post(
     // The account row is locked FIRST (same order as /change-unverified-email:
     // account, then its tokens), so an address change can't land between the
     // claim and the verify; one that already did has deleted the token, and
-    // the claim finds nothing. See issueEmailVerification.
+    // the claim finds nothing. See services/emailVerification.ts.
     const now = new Date();
-    const userId = await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       const [tok] = await tx
         .select({ userId: schema.emailVerifications.userId })
         .from(schema.emailVerifications)
-        .where(eq(schema.emailVerifications.tokenHash, tokenHash))
+        .where(
+          and(
+            eq(schema.emailVerifications.tokenHash, tokenHash),
+            isNull(schema.emailVerifications.usedAt),
+            gt(schema.emailVerifications.expiresAt, now),
+          ),
+        )
         .limit(1);
-      if (!tok) return null;
+      if (!tok) return 'invalid' as const;
+      // Another account's link: left unused, for its own account to open.
+      if (tok.userId !== callerId) return 'wrong-account' as const;
       await tx
         .select({ id: schema.users.id })
         .from(schema.users)
-        .where(eq(schema.users.id, tok.userId))
+        .where(eq(schema.users.id, callerId))
         .for('update');
       const claimed = await tx
         .update(schema.emailVerifications)
@@ -1552,26 +1647,34 @@ authRouter.post(
         .where(
           and(
             eq(schema.emailVerifications.tokenHash, tokenHash),
-            eq(schema.emailVerifications.userId, tok.userId),
+            eq(schema.emailVerifications.userId, callerId),
             isNull(schema.emailVerifications.usedAt),
             gt(schema.emailVerifications.expiresAt, now),
           ),
         )
         .returning({ userId: schema.emailVerifications.userId });
-      if (claimed.length === 0) return null;
+      if (claimed.length === 0) return 'invalid' as const;
       await tx
         .update(schema.users)
-        .set({ emailVerified: true })
-        .where(eq(schema.users.id, tok.userId));
-      return tok.userId;
+        .set({ emailVerified: true, emailProvenAt: now })
+        .where(eq(schema.users.id, callerId));
+      return 'verified' as const;
     });
-    if (userId === null) {
+    if (outcome === 'invalid') {
       throw errors.badRequest('This verification link is invalid or has expired');
+    }
+    if (outcome === 'wrong-account') {
+      return codedError(
+        c,
+        403,
+        'WRONG_ACCOUNT',
+        'This link is for a different account. Sign out, then sign in as that account.',
+      );
     }
 
     // A verified BOOTSTRAP_ADMIN_EMAIL on a server with no admin yet.
     const { promoteIfBootstrapAdmin } = await import('../bootstrap-admin');
-    await promoteIfBootstrapAdmin(userId);
+    await promoteIfBootstrapAdmin(callerId);
 
     return c.json({ ok: true });
   },
@@ -1579,26 +1682,44 @@ authRouter.post(
 
 // Resend the verification email to the logged-in user's address.
 const resendByUser = new RateLimiter(3, 10 * 60_000, 'resend-verification');
-authRouter.post('/resend-verification', requireAuth, async (c) => {
+authRouter.post('/resend-verification', requireAuth, requireHumanSession, async (c) => {
   const userId = requireUserId(c);
   const r = await resendByUser.consume(userId.toString());
   if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
 
-  const { isEmailConfigured } = await import('../services/email');
-  if (!isEmailConfigured()) return c.json({ ok: true }); // nothing to do
+  // 200 means a link went out, unless the address changed or got confirmed
+  // in the meantime (see below). When none can go out, the answer is a 400
+  // the apps show as written, so a tap on "Resend" never reads "Sent" for
+  // nothing.
+  const { isEmailConfigured, mailErrorForLog } = await import('../services/email');
+  if (!isEmailConfigured()) {
+    throw errors.badRequest("This server can't send email, so there's no link to send.");
+  }
 
   const [user] = await db
-    .select({ email: schema.users.email, emailVerified: schema.users.emailVerified })
+    .select({ email: schema.users.email, emailProvenAt: schema.users.emailProvenAt })
     .from(schema.users)
     .where(eq(schema.users.id, userId))
     .limit(1);
-  if (user && !user.emailVerified) {
-    try {
-      await issueEmailVerification(userId, user.email);
-    } catch (err) {
-      log.warn('resend verification failed', { err: String(err) });
-      throw errors.internal('Could not send the verification email');
-    }
+  if (!user) throw errors.unauthenticated();
+  // An account auto-verified while the server had no mail still gets a link:
+  // accepting a child's request by email needs the address proven, and the
+  // apps offer this link when that is refused.
+  if (user.emailProvenAt) throw errors.badRequest('Your email address is already confirmed.');
+  // The server's own placeholder domains (bots, deleted accounts) receive no mail.
+  if (isReservedEmailDomain(user.email)) {
+    throw errors.badRequest(
+      "This account's email address can't receive email. Change it to one that can first.",
+    );
+  }
+  try {
+    // Sends nothing if the address changed or got confirmed since the read
+    // above: the change mails its own link, and a confirmed one needs none.
+    await issueEmailVerification(userId, user.email);
+  } catch (err) {
+    // The error's kind only: an SMTP error message can quote the address.
+    log.warn('resend verification failed', mailErrorForLog(err));
+    throw errors.internal('Could not send the verification email');
   }
   return c.json({ ok: true });
 });
@@ -1618,19 +1739,38 @@ authRouter.post('/resend-verification', requireAuth, async (c) => {
 // is UNIQUE, so you can never collide with / take over an existing account's
 // email (409 instead). The account stays unverified until the NEW address is
 // confirmed.
+//
+// Step-up, like every other change to how the account is recovered: the
+// current password, plus a TOTP or recovery code when 2FA is on. A reset
+// mailed to the new address reclaims a never-verified account, and the reclaim
+// removes its 2FA and passkeys (clearOnPasswordReset), so without step-up a
+// stolen access token alone (XSS, a borrowed phone) would end in a takeover no
+// second factor stops: move the address here, then reset from it. The old
+// address is told, as after a verified change.
 const changeUnverifiedEmailByUser = new RateLimiter(5, 60 * 60_000, 'change-unverified-email');
+const changeUnverifiedEmailSchema = z.object({
+  email: newEmailSchema,
+  currentPassword: z.string().min(1).max(1024),
+  // A TOTP code or a recovery code, when the account has 2FA on. A dashed
+  // recovery code is 11 characters, so the bound is login's, not 10.
+  code: z.string().trim().min(1).max(32).optional(),
+});
 authRouter.post(
   '/change-unverified-email',
   requireAuth,
-  validate('json', z.object({ email: emailSchema })),
+  validate('json', changeUnverifiedEmailSchema),
   async (c) => {
     const userId = requireUserId(c);
-    const { email } = c.req.valid('json');
+    const { email, currentPassword, code } = c.req.valid('json');
     const r = await changeUnverifiedEmailByUser.consume(userId.toString());
     if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
 
     const [user] = await db
-      .select({ email: schema.users.email, emailVerified: schema.users.emailVerified })
+      .select({
+        email: schema.users.email,
+        emailVerified: schema.users.emailVerified,
+        totpEnabled: schema.users.totpEnabled,
+      })
       .from(schema.users)
       .where(eq(schema.users.id, userId))
       .limit(1);
@@ -1639,27 +1779,45 @@ authRouter.post(
     if (user.emailVerified) {
       throw errors.badRequest('This account is already verified; change your email in settings.');
     }
+
+    // The password (shared per-user step-up budget), then the second factor:
+    // the same checks, in the same order, with the same errors as deleting
+    // the account (DELETE /users/@me), so a wrong password never says whether
+    // 2FA is on. A recovery code is accepted, and used up.
+    await assertStepUpPassword(userId, currentPassword);
+    if (user.totpEnabled) {
+      if (!code) throw errors.badRequest('A two-factor code is required', { requires2FA: true });
+      if (!(await twoFactor.verifyForLogin({ userId, code }))) throw errors.invalidCredentials();
+    }
+
     // No-op when unchanged — still re-send so a user who just mistyped can
     // retry the same address without an error.
     if (user.email !== email) {
-      // One transaction, account row locked by the UPDATE before the tokens
-      // are touched (the order /verify-email uses too): no link mailed to the
-      // OLD address can verify the new one, even mid-flight.
-      const changed = await db
+      // One transaction, account row locked before the tokens are touched
+      // (the order /verify-email uses too): no link mailed to the OLD address
+      // can verify the new one, even mid-flight.
+      const replaced = await db
         .transaction(async (tx) => {
-          const rows = await tx
-            .update(schema.users)
-            .set({ email })
-            .where(
-              and(eq(schema.users.id, userId), eq(schema.users.emailVerified, false)),
-            )
-            .returning({ id: schema.users.id });
-          if (rows.length === 0) return false;
-          // Invalidate any verification links sent to the OLD address.
+          const [locked] = await tx
+            .select({ email: schema.users.email, emailVerified: schema.users.emailVerified })
+            .from(schema.users)
+            .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt)))
+            .for('update');
+          // Verified in the meantime (its own link was just clicked), or gone.
+          if (!locked || locked.emailVerified) return null;
           await tx
-            .delete(schema.emailVerifications)
-            .where(eq(schema.emailVerifications.userId, userId));
-          return true;
+            .update(schema.users)
+            .set({ email, emailProvenAt: null, updatedAt: new Date() })
+            .where(eq(schema.users.id, userId));
+          // Links mailed to the OLD address must not verify the new one: its
+          // verification links, and its reset links, as on a never-verified
+          // account a reset also verifies the address.
+          const { voidMailedLinks } = await import('../services/accountChanges');
+          await voidMailedLinks(tx, userId);
+          // Guardian invites children sent to the old address (see there).
+          const { dropGuardianInvitesTo } = await import('../services/supervision');
+          await dropGuardianInvitesTo(tx, userId);
+          return locked.email;
         })
         .catch((err) => {
           if (isUniqueViolation(err)) {
@@ -1667,18 +1825,22 @@ authRouter.post(
           }
           throw err;
         });
-      // Verified in the meantime (its own link was just clicked).
-      if (!changed) {
+      if (replaced === null) {
         throw errors.badRequest('This account is already verified; change your email in settings.');
+      }
+      if (replaced !== email) {
+        const { notifyReplacedAddress } = await import('../services/accountChanges');
+        notifyReplacedAddress(replaced, email);
       }
     }
 
-    const { isEmailConfigured } = await import('../services/email');
+    const { isEmailConfigured, mailErrorForLog } = await import('../services/email');
     if (isEmailConfigured()) {
       try {
         await issueEmailVerification(userId, email);
       } catch (err) {
-        log.warn('change-unverified-email send failed', { err: String(err) });
+        // The error's kind only: an SMTP error message can quote the address.
+        log.warn('change-unverified-email send failed', mailErrorForLog(err));
         throw errors.internal('Could not send the verification email');
       }
     }

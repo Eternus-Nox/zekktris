@@ -38,6 +38,7 @@
  * do NOT filter it, still resolve the old name.
  */
 
+import { randomBytes } from 'node:crypto';
 import { and, eq, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
@@ -75,6 +76,17 @@ async function removeFiles(ids: Iterable<bigint>): Promise<number> {
 function collectCdnId(into: Set<bigint>, url: string | null | undefined): void {
   const id = parseCdnAttachmentId(url);
   if (id) into.add(id);
+}
+
+/**
+ * The address a deleted account's row is left holding. The random part is
+ * what matters: users.email is unique, and a plain `deleted-<id>@deleted.invalid`
+ * could be registered ahead of time by anyone who knows the id (it's in every
+ * user object), which made the tombstone UPDATE fail and left the deletion
+ * half done, for good.
+ */
+function tombstoneEmail(userId: bigint): string {
+  return `deleted-${userId}-${randomBytes(12).toString('hex')}@deleted.invalid`;
 }
 
 /**
@@ -242,10 +254,44 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
   collectCdnId(profileFiles, user.bannerUrl);
 
   await db.transaction(async (tx) => {
+    // ── What others change about the person ──────────────────────────────
+    // Before the account row is locked: a block, a ban and a role change take
+    // the row they find here first and then insert one that names the
+    // account, which waits for that lock. The other way round, each deadlocked
+    // with the deletion, and one of the two failed.
+    // Of a friendship the other person's row goes first: someone who blocks,
+    // accepts or unfriends the account takes their own before this one's.
+    const dropTies = async () => {
+      await tx.delete(schema.relationships).where(eq(schema.relationships.targetId, userId));
+      await tx.delete(schema.relationships).where(eq(schema.relationships.userId, userId));
+      await tx.delete(schema.guildMembers).where(eq(schema.guildMembers.userId, userId));
+      await tx.delete(schema.memberRoles).where(eq(schema.memberRoles.userId, userId));
+    };
+    await dropTies();
+
+    // Then the account row before everything of the account's own: the order
+    // that takes the two in everywhere else. Taken last, a link opened or a
+    // password changed at the same moment deadlocked with the deletion, and a
+    // change of address could be stored for an account about to be a
+    // tombstone.
+    await tx
+      .select({ id: schema.users.id })
+      .from(schema.users)
+      .where(eq(schema.users.id, userId))
+      .for('update');
+    // What was added in between. Nothing more can be: that takes the account
+    // row too.
+    await dropTies();
+
     // ── Credentials and devices ──────────────────────────────────────────
     await tx.delete(schema.sessions).where(eq(schema.sessions.userId, userId));
     await tx.delete(schema.apnsDeviceTokens).where(eq(schema.apnsDeviceTokens.userId, userId));
     await tx.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, userId));
+    // What the caller's revokeAllUserSessions just recorded as dropped (the
+    // tombstone row stays, so the foreign key's cascade never runs).
+    await tx
+      .delete(schema.droppedPushEndpoints)
+      .where(eq(schema.droppedPushEndpoints.userId, userId));
     await tx
       .delete(schema.webauthnCredentials)
       .where(eq(schema.webauthnCredentials.userId, userId));
@@ -256,15 +302,7 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
       .where(eq(schema.emailChangeRequests.userId, userId));
     await tx.delete(schema.passwordResets).where(eq(schema.passwordResets.userId, userId));
 
-    // ── Social graph, preferences, activity ──────────────────────────────
-    await tx
-      .delete(schema.relationships)
-      .where(
-        or(
-          eq(schema.relationships.userId, userId),
-          eq(schema.relationships.targetId, userId),
-        ),
-      );
+    // ── Preferences, activity ────────────────────────────────────────────
     await tx.delete(schema.readStates).where(eq(schema.readStates.userId, userId));
     await tx.delete(schema.savedMessages).where(eq(schema.savedMessages.userId, userId));
     await tx
@@ -294,9 +332,7 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
       .delete(schema.scheduledMessages)
       .where(eq(schema.scheduledMessages.authorId, userId));
 
-    // ── Memberships and live state ───────────────────────────────────────
-    await tx.delete(schema.memberRoles).where(eq(schema.memberRoles.userId, userId));
-    await tx.delete(schema.guildMembers).where(eq(schema.guildMembers.userId, userId));
+    // ── Live state ───────────────────────────────────────────────────────
     await tx.delete(schema.voiceStates).where(eq(schema.voiceStates.userId, userId));
     await tx.delete(schema.stageParticipants).where(eq(schema.stageParticipants.userId, userId));
 
@@ -317,13 +353,14 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
     // Everything that identifies the person goes; the name stays so their side
     // of a DM still reads as a conversation with someone rather than a blank.
     // The email is rewritten rather than nulled (NOT NULL, and unique) so the
-    // address is free for a new signup.
+    // address is free for a new signup; tombstoneEmail says why it's random.
     await tx
       .update(schema.users)
       .set({
         deletedAt: new Date(),
-        email: `deleted-${userId}@deleted.invalid`,
+        email: tombstoneEmail(userId),
         emailVerified: false,
+        emailProvenAt: null,
         passwordHash: '',
         dateOfBirth: null,
         avatarUrl: null,

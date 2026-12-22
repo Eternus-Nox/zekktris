@@ -25,6 +25,7 @@ import { useParentalControlsEnabled, setParentalControlsEnabled } from '../lib/f
 import { useHideClanTags, setHideClanTags } from '../lib/displayPrefs';
 import { E2eeLinkPreviewsToggle } from './E2eeLinkPreviewsToggle';
 import { findOwnPushDevice } from '../lib/pushEndpoint';
+import { detectDeviceLabel, forgetWebPush, registerPushAgain, rememberWebPush } from '../lib/pushResync';
 import { TierBadge, TIER_META } from '../lib/TierBadge';
 import { isNative, requestNotificationPermission } from '../lib/native';
 import {
@@ -2360,7 +2361,7 @@ function ReactionNotificationsToggle() {
 }
 
 function NotificationSettings() {
-  const { rest } = useAuth();
+  const { rest, user } = useAuth();
   const toasts = useToasts();
   const [enabled, setEnabled] = useState<boolean | null>(null); // null = loading
   const [subscribed, setSubscribed] = useState<boolean | null>(null);
@@ -2400,11 +2401,16 @@ function NotificationSettings() {
         // pushManager.subscribe() does.
         const reg = await navigator.serviceWorker.getRegistration();
         const existing = reg ? await reg.pushManager.getSubscription() : null;
-        if (!cancelled) setSubscribed(existing !== null);
 
         // Server-side device list — for the "your devices" UI.
         const { subscriptions } = await rest.listPushSubscriptions();
-        if (!cancelled) setDevices(subscriptions);
+        if (cancelled) return;
+        setDevices(subscriptions);
+        // On only if this account gets this browser's notifications. A
+        // subscription alone doesn't say so: another account on this browser
+        // may have turned it on, or its row may have been removed.
+        const own = existing ? await findOwnPushDevice(subscriptions, existing.endpoint) : undefined;
+        if (!cancelled) setSubscribed(own !== undefined);
       } catch {
         if (!cancelled) {
           setEnabled(false);
@@ -2463,6 +2469,9 @@ function NotificationSettings() {
         },
         label: detectDeviceLabel(),
       });
+      // This account turned push on in this browser: a new sign-in here sends
+      // the subscription again (see pushResync).
+      if (user) rememberWebPush(user.id, json.endpoint!);
 
       setSubscribed(true);
       const { subscriptions } = await rest.listPushSubscriptions();
@@ -2481,6 +2490,9 @@ function NotificationSettings() {
   async function handleDisable() {
     setPending(true);
     try {
+      // First, so nothing sends the subscription again even if what follows
+      // fails part way.
+      forgetWebPush();
       const reg = await navigator.serviceWorker.getRegistration();
       const sub = reg ? await reg.pushManager.getSubscription() : null;
       if (sub) {
@@ -2514,7 +2526,20 @@ function NotificationSettings() {
 
   async function removeDevice(id: string) {
     try {
+      // Removing this browser's own row turns push off here, as Disable does.
+      // Otherwise the next sign-in here would send the subscription again and
+      // undo the Remove.
+      const reg = supported
+        ? await navigator.serviceWorker.getRegistration().catch(() => undefined)
+        : undefined;
+      const sub = reg ? await reg.pushManager.getSubscription().catch(() => null) : null;
+      const thisBrowser = sub ? (await findOwnPushDevice(devices, sub.endpoint))?.id === id : false;
+      if (thisBrowser) forgetWebPush();
       await rest.deletePushSubscription(id);
+      if (thisBrowser) {
+        await sub?.unsubscribe().catch(() => undefined);
+        setSubscribed(false);
+      }
       const { subscriptions } = await rest.listPushSubscriptions();
       setDevices(subscriptions);
     } catch (e) {
@@ -2703,36 +2728,6 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
     outputArray[i] = rawData.charCodeAt(i);
   }
   return outputArray;
-}
-
-/**
- * Build a human-friendly device label from the user agent and platform
- * hints. The raw UA string is dense and unreadable in a "your devices"
- * list; this produces things like "MacBook · Chrome" or "iPhone · Safari".
- *
- * UA parsing is famously messy — we keep it simple and best-effort.
- * Worst case we fall back to the truncated UA which still works.
- */
-function detectDeviceLabel(): string {
-  const ua = navigator.userAgent;
-  // Browser
-  let browser = 'Browser';
-  if (/Edg\//.test(ua)) browser = 'Edge';
-  else if (/OPR\/|Opera/.test(ua)) browser = 'Opera';
-  else if (/Firefox\//.test(ua)) browser = 'Firefox';
-  else if (/Chrome\//.test(ua)) browser = 'Chrome';
-  else if (/Safari\//.test(ua)) browser = 'Safari';
-
-  // Device / OS
-  let device = 'Device';
-  if (/iPhone/.test(ua)) device = 'iPhone';
-  else if (/iPad/.test(ua)) device = 'iPad';
-  else if (/Android/.test(ua)) device = 'Android';
-  else if (/Mac OS X/.test(ua)) device = 'Mac';
-  else if (/Windows/.test(ua)) device = 'Windows';
-  else if (/Linux/.test(ua)) device = 'Linux';
-
-  return `${device} \u00b7 ${browser}`;
 }
 
 // ── Blocked users settings ──────────────────────────────────────────────────
@@ -3071,7 +3066,7 @@ function sessionRelativeTime(iso: string): string {
  * user's own review and go nowhere else — no logging, no query strings.
  */
 function SessionsSection() {
-  const { rest } = useAuth();
+  const { rest, user } = useAuth();
   const toasts = useToasts();
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null);
   const [revoking, setRevoking] = useState<Set<string>>(new Set());
@@ -3116,7 +3111,8 @@ function SessionsSection() {
       return;
     setBulkBusy(true);
     try {
-      await rest.revokeOtherSessions();
+      await rest.revokeOtherSessions({ registersPushAgain: true });
+      if (user) registerPushAgain(rest, user.id);
       // Keep only the server-flagged current session rather than re-fetching.
       setSessions((list) => (list ?? []).filter((s) => s.current));
       toasts.push('Signed out everywhere else', 'success');
@@ -3549,7 +3545,7 @@ function TwoFactorSection() {
 }
 
 function PasswordSection() {
-  const { rest } = useAuth();
+  const { rest, user } = useAuth();
   const toasts = useToasts();
   const [open, setOpen] = useState(false);
   const [current, setCurrent] = useState('');
@@ -3590,7 +3586,9 @@ function PasswordSection() {
         currentPassword: current,
         newPassword: next,
         revokeOtherSessions: revokeOthers,
+        registersPushAgain: true,
       });
+      if (revokeOthers && user) registerPushAgain(rest, user.id);
       reset();
       const revoked = r.revokedSessions ?? 0;
       toasts.push(

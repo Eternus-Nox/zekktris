@@ -23,6 +23,7 @@
  */
 
 import type { IncomingMessage } from 'node:http';
+import { isIPv6 } from 'node:net';
 import type { Context } from 'hono';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { env } from '../env';
@@ -77,6 +78,29 @@ export function getIncomingClientIp(req: IncomingMessage): string | null {
     },
     () => req.socket.remoteAddress ?? null,
   );
+}
+
+/**
+ * The rate-limit key for a client address: an IPv6 address's /64, else the
+ * address itself. One IPv6 subscriber holds a whole /64 (often far more), so a
+ * limit keyed on the full address gives every such host endless fresh budgets.
+ * IPv4 and IPv4-mapped IPv6 stay per address. Keys only: session rows, logs
+ * and the device-login screen keep the full address.
+ */
+export function ipRateLimitKey(ip: string | null): string {
+  if (!ip) return 'unknown';
+  if (!isIPv6(ip) || ip.includes('.')) return ip; // v4, or v4-mapped v6
+  const [head = '', tail = ''] = ip.toLowerCase().split('::');
+  const left = head ? head.split(':') : [];
+  const right = ip.includes('::') && tail ? tail.split(':') : [];
+  const groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right];
+  // An IPv4 client however it is spelled (::ffff:cb00:7107): per address, or
+  // every such client would share one bucket.
+  if (groups.slice(0, 5).every((g) => /^0+$/.test(g)) && /^0*ffff$/.test(groups[5] ?? '')) return ip;
+  return groups
+    .slice(0, 4)
+    .map((g) => g.replace(/^0+(?=.)/, ''))
+    .join(':') + '::/64';
 }
 
 export function getUserAgent(c: Context): string | null {

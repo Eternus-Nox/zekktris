@@ -394,6 +394,7 @@ private val CHANNEL_LEVELS = listOf("all" to "All messages", "mentions" to "Only
 fun ChannelMenuSheet(store: AppStore, state: AppState, channel: com.zekktris.data.model.Channel, guildId: String, canManageChannels: Boolean, onEdit: () -> Unit, onPermissions: () -> Unit, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
     val current = store.channelLevel(channel.id, guildId)
+    val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
     var confirmDelete by remember { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
@@ -432,7 +433,10 @@ fun ChannelMenuSheet(store: AppStore, state: AppState, channel: com.zekktris.dat
             onDismissRequest = { confirmDelete = false },
             title = { Text("Delete #${channel.name ?: "channel"}?", color = ZkInk.ink1, fontFamily = ZkSans) },
             text = { Text("This can't be undone.", color = ZkInk.ink3, fontFamily = ZkSans) },
-            confirmButton = { androidx.compose.material3.TextButton(onClick = { store.deleteChannel(channel.id, guildId); confirmDelete = false; onDismiss() }) { Text("Delete", color = ZkStatus.dangerSoft, fontFamily = ZkSans) } },
+            confirmButton = { androidx.compose.material3.TextButton(onClick = {
+                store.deleteChannel(channel.id, guildId) { reason -> android.widget.Toast.makeText(appContext, reason, android.widget.Toast.LENGTH_LONG).show() }
+                confirmDelete = false; onDismiss()
+            }) { Text("Delete", color = ZkStatus.dangerSoft, fontFamily = ZkSans) } },
             dismissButton = { androidx.compose.material3.TextButton(onClick = { confirmDelete = false }) { Text("Cancel", color = ZkInk.ink2, fontFamily = ZkSans) } },
             containerColor = p.bg2,
         )

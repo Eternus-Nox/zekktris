@@ -8,7 +8,7 @@
  * and moderation records outlive both.
  */
 import { describe, it, expect, afterAll } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import { nextSnowflake } from '../src/snowflake';
 import {
@@ -17,6 +17,7 @@ import {
   createChannel,
   createMessage,
   createDmChannel,
+  createRole,
   addMember,
   cleanupAll,
 } from './seed';
@@ -55,6 +56,77 @@ describe.runIf(dbReady)('purge', () => {
   afterAll(async () => {
     await cleanupAll();
     await closeDb();
+  });
+
+  // A ban, a role change and a block each take a row of the person's first and
+  // then add one that names the account. The deletion took the account first
+  // and then waited for that row: a deadlock, and one of the two failed.
+  it('an account can be deleted while someone else bans it, gives it a role or blocks it', async () => {
+    const other = await createUser();
+    const guildId = await createGuild(other);
+    const roleId = await createRole(guildId, 0n);
+    type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+    const { bans, guildMembers, memberRoles, relationships } = schema;
+    const actions: Record<string, [(tx: Tx, u: bigint) => Promise<unknown>, (tx: Tx, u: bigint) => Promise<unknown>]> = {
+      'services/bans.ts banMember': [
+        (tx, u) => tx.delete(guildMembers).where(eq(guildMembers.userId, u)),
+        (tx, u) => tx.insert(bans).values({ guildId, userId: u, moderatorId: other }),
+      ],
+      'services/members.ts setMemberRoles': [
+        (tx, u) => tx.select().from(guildMembers).where(eq(guildMembers.userId, u)).for('update'),
+        (tx, u) => tx.insert(memberRoles).values({ guildId, userId: u, roleId }),
+      ],
+      'services/relationships.ts blockUser': [
+        (tx, u) => tx.delete(relationships).where(eq(relationships.targetId, u)),
+        (tx, u) => tx.insert(relationships).values({ userId: other, targetId: u, type: 'blocked' }),
+      ],
+    };
+    for (const [name, [first, then]] of Object.entries(actions)) {
+      const user = await createUser();
+      await addMember(guildId, user);
+      await db.insert(relationships).values({ userId: other, targetId: user, type: 'friend' });
+      let deletion!: Promise<unknown>;
+      await db.transaction(async (tx) => {
+        await first(tx, user);
+        deletion = purgeAccount(user);
+        await new Promise((r) => setTimeout(r, 150));
+        await then(tx, user);
+      });
+      await deletion;
+      const [row] = await db.select().from(schema.users).where(eq(schema.users.id, user));
+      expect(row!.deletedAt, name).not.toBeNull();
+      for (const t of [guildMembers, memberRoles]) {
+        expect(await db.select().from(t).where(eq(t.userId, user)), name).toEqual([]);
+      }
+      expect(await db.select().from(relationships).where(eq(relationships.targetId, user)), name).toEqual([]);
+    }
+  });
+
+  // A friendship is two rows. The other person's request takes their own row
+  // first, whichever way round the two were written; the deletion took them as
+  // they lay in the table.
+  it('nor does it clash with a friend who blocks, accepts or unfriends the account', async () => {
+    const { relationships } = schema;
+    for (const accountFirst of [true, false]) {
+      const [user, friend] = [await createUser(), await createUser()];
+      const rows = [
+        { userId: user, targetId: friend, type: 'friend' as const },
+        { userId: friend, targetId: user, type: 'friend' as const },
+      ];
+      for (const row of accountFirst ? rows : rows.reverse()) await db.insert(relationships).values(row);
+      let deletion!: Promise<unknown>;
+      await db.transaction(async (tx) => {
+        const drop = (a: bigint, b: bigint) =>
+          tx.delete(relationships).where(and(eq(relationships.userId, a), eq(relationships.targetId, b)));
+        await drop(friend, user);
+        deletion = purgeAccount(user);
+        await new Promise((r) => setTimeout(r, 150));
+        await drop(user, friend);
+      });
+      await deletion;
+      const [row] = await db.select().from(schema.users).where(eq(schema.users.id, user));
+      expect(row!.deletedAt).not.toBeNull();
+    }
   });
 
   it('a purged server takes its channels and messages with it', async () => {

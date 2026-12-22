@@ -12,7 +12,7 @@
  * skipped otherwise.
  */
 
-import { db, closeDb } from '../src/db';
+import { client, db, closeDb } from '../src/db';
 import { sql } from 'drizzle-orm';
 
 export { closeDb };
@@ -39,4 +39,18 @@ export async function probeDb(timeoutMs = 2500): Promise<boolean> {
     }
     return false;
   }
+}
+
+/**
+ * Files run side by side on one database. One that needs something in it for
+ * itself, like the queue of messages that are due, calls this first: others
+ * that ask for the same thing wait until it calls the function it gets back.
+ */
+export async function holdAlone(what: string): Promise<() => Promise<void>> {
+  const connection = await client.reserve();
+  await connection`SELECT pg_advisory_lock(hashtextextended(${what}, 0))`;
+  return async () => {
+    await connection`SELECT pg_advisory_unlock(hashtextextended(${what}, 0))`;
+    connection.release();
+  };
 }

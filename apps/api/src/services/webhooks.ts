@@ -37,6 +37,7 @@ import { writeAudit } from './audit';
 import { log } from '../log';
 import { createMessage } from './messages';
 import { isCurrentlyBanned } from './instanceBans';
+import { ownerMayAct } from './botOwner';
 import * as dispatch from '../gateway/dispatch';
 import { toMessage } from '../lib/dto';
 import { computeMemberChannelPermissions, Permissions, hasPermission } from './permissions';
@@ -329,6 +330,14 @@ function richEmbedText(embeds: schema.MessageEmbedJson[] | null | undefined): st
   return out.filter((t) => t.length > 0);
 }
 
+/** The addresses webhook-supplied embeds link to or load a picture from. Not
+ *  part of their text: only automod's link filter looks at them. */
+function richEmbedLinks(embeds: schema.MessageEmbedJson[] | null | undefined): string[] {
+  return (embeds ?? [])
+    .flatMap((e) => [e.url, e.imageUrl, e.thumbnailUrl, e.authorIconUrl, e.footerIconUrl])
+    .filter((url): url is string => !!url);
+}
+
 export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema.Message> {
   // Pin the lookup on BOTH id and token. We read both in a single query
   // so a leaked id without the token can't be confirmed (the row simply
@@ -396,9 +405,18 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
     .from(schema.users)
     .where(eq(schema.users.id, wh.createdBy))
     .limit(1);
-  if (!ownerRows[0] || isCurrentlyBanned(ownerRows[0]) || ownerRows[0].deletedAt !== null) {
+  if (
+    !ownerRows[0] ||
+    isCurrentlyBanned(ownerRows[0]) ||
+    ownerRows[0].deletedAt !== null ||
+    // Made by a bot: the person behind that must be all right too.
+    !(await ownerMayAct(ownerRows[0]))
+  ) {
     throw errors.unauthenticated('Invalid webhook id or token');
   }
+  // Muted by staff: a webhook of their own would be a way to post all the same.
+  const { assertNotInstanceMuted } = await import('./instanceMutes');
+  await assertNotInstanceMuted(wh.createdBy);
 
   // Guild content moderation: the same banned-words + automod gate as every
   // other send, over the content AND any rich-embed text (a webhook could
@@ -411,6 +429,7 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
     channelId: wh.channelId,
     userId: wh.createdBy,
     content: [input.content, ...richEmbedText(input.embeds)].filter(Boolean).join('\n'),
+    links: richEmbedLinks(input.embeds),
     webhookId: wh.id,
   });
 

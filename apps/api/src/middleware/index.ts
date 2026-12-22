@@ -57,10 +57,13 @@ export const requestId: MiddlewareHandler = async (c, next) => {
  * webhook execute route (/api/webhooks/:webhookId/:token, Discord-compatible
  * shape) carries its secret as a path segment, so logging the raw path would
  * write a usable credential on every webhook call. The id is kept so a log
- * line still identifies the webhook.
+ * line still identifies the webhook. An upload's random key (/cdn/<id>/<key>/
+ * <name>) is all that guards a private photo, so it goes too.
  */
 export function redactPathForLog(path: string): string {
-  return path.replace(/^(\/api\/webhooks\/[^/]+\/)[^/]+/i, '$1[redacted]');
+  return path
+    .replace(/^(\/api\/webhooks\/[^/]+\/)[^/]+/i, '$1[redacted]')
+    .replace(/^(\/cdn\/\d+\/)[A-Za-z0-9_-]{22}(?=\/)/, '$1[redacted]');
 }
 
 export const accessLog: MiddlewareHandler = async (c, next) => {
@@ -102,6 +105,10 @@ export function errorHandler(err: Error, c: Context): Response {
     } else {
       log.debug('app error', { requestId: c.get('requestId'), code: err.code, msg: err.message });
     }
+    // The wait goes out as the standard header too: whatever posts through a
+    // webhook reads that, not our error body.
+    const wait = err.code === 'RATE_LIMITED' ? err.details?.retryAfterSeconds : undefined;
+    if (typeof wait === 'number') c.header('Retry-After', String(Math.max(1, Math.ceil(wait))));
     return c.json(err.toResponseBody(), err.status as 400);
   }
 

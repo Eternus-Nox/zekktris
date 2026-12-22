@@ -232,7 +232,7 @@ tar -xf "$STAGE/secrets.tar" -C . || fail "could not unpack secrets/ (APNs key) 
 ok "config in place"
 
 # The api must not write into the database while it is replaced (and its open
-# connections would hold the locks pg_restore --clean needs to drop tables).
+# connections would hold the locks that emptying it needs).
 $COMPOSE stop api >/dev/null 2>&1 || warn "could not stop the api before restoring"
 
 # The role's password is fixed when a volume is first initialised and pg_dump
@@ -253,18 +253,38 @@ fi
 
 # ── 5. Database ─────────────────────────────────────────────────────────────
 step "Restoring database"
-# --clean --if-exists drops what is there first, so a --force restore replaces
-# rather than merges. Ordinary object-ownership noise is expected on a fresh
-# volume, so a non-zero exit is reported but not fatal; the row counts below
-# are the real check.
 # Same reason as the verification above: land the archive as a real file inside
 # the container rather than piping it, so pg_restore can seek.
 $COMPOSE exec -T db sh -c 'cat > /tmp/zk-restore.dump' < "$STAGE/db.dump" \
     || fail "could not copy the dump into the db container"
+# Nothing has been dropped yet: make sure this server can read the dump first
+# (the check above is skipped when the database wasn't running then).
+$COMPOSE exec -T db pg_restore -l /tmp/zk-restore.dump >/dev/null 2>"$STAGE/restore.err" \
+    || { sed -n '1,5p' "$STAGE/restore.err" >&2; fail "this database server can't read the dump. The database is untouched; the api is left stopped."; }
+# Into an empty database, so a --force restore replaces rather than merges.
+# pg_restore --clean alone drops only what the dump names, and a table can't be
+# dropped while one the dump doesn't know points at it: restoring a bundle from
+# before an update that added such a table left accounts and sessions as they
+# were, and said they had been restored.
+$COMPOSE exec -T db psql -U commune -d commune -v ON_ERROR_STOP=1 -q \
+    -c 'DROP SCHEMA IF EXISTS drizzle CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public;' \
+    >/dev/null 2>"$STAGE/restore.err" \
+    || { sed -n '1,5p' "$STAGE/restore.err" >&2; fail "could not empty the database before restoring. It is untouched; the api is left stopped."; }
+# The errors that don't matter: a role this server doesn't have, and what is
+# there already in a schema of the operator's own (ours were just emptied).
+# After any other, something is missing: rows, or the keys and indexes, which
+# are built last and without which a second account can take an existing name.
+# So it is without pg_restore's closing line: it was killed on the way.
 if ! $COMPOSE exec -T db pg_restore -U commune -d commune --clean --if-exists --no-owner /tmp/zk-restore.dump \
     2>"$STAGE/restore.err"; then
-    warn "pg_restore reported $(grep -c 'error' "$STAGE/restore.err" || true) issue(s) (often harmless ownership noise); first lines:"
-    sed -n '1,5p' "$STAGE/restore.err" | sed 's/^/      /' >&2
+    ERRORS="$(grep -E '^pg_restore: error' "$STAGE/restore.err" || true)"
+    MISSING="$(grep -vE 'already exists$|cannot drop|role "[^"]*" does not exist' <<<"$ERRORS" || true)"
+    if [[ -z "$ERRORS" || -n "$MISSING" ]] || ! grep -q 'errors ignored on restore' "$STAGE/restore.err"; then
+        sed -n '1,20p' <<<"${MISSING:-$(cat "$STAGE/restore.err")}" >&2
+        fail "the database was only partly restored. The bundle is intact: fix the cause above, then run this again with --force (the api is left stopped)."
+    fi
+    warn "pg_restore reported $(grep -c . <<<"$ERRORS") harmless issue(s) (ownership, or schemas of your own); first lines:"
+    sed -n '1,5p' <<<"$ERRORS" | sed 's/^/      /' >&2
 fi
 $COMPOSE exec -T db rm -f /tmp/zk-restore.dump >/dev/null 2>&1 || true
 RESTORED="$($COMPOSE exec -T db psql -U commune -d commune -tAc "select count(*) from users" 2>/dev/null | tr -d '[:space:]' || echo 0)"

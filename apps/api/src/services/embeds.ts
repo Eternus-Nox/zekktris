@@ -17,11 +17,8 @@
  *   - Body size cap: 2 MB. Streamed read aborts past the cap.
  *   - Time cap: 5 seconds for connect + headers + body, enforced by one
  *     AbortController per call plus undici headers/body timeouts.
- *     NOT covered: `safeResolve`'s dns.lookup, which is getaddrinfo on the
- *     libuv threadpool — it takes no AbortSignal, runs once per redirect hop,
- *     and a black-holed resolver can block it for ~20 s (glibc default
- *     timeout:5 attempts:2 over two nameservers). Those threads are shared
- *     with scrypt, so slow DNS here contends with password hashing.
+ *     NOT covered: the name lookup, once per redirect hop, which gives up
+ *     by itself after five seconds (lib/resolveHost.ts).
  *   - Content-Type filter: only text/html (no other media types).
  *   - Redirect following: max 3 redirects, each re-validated for
  *     SSRF.
@@ -35,18 +32,22 @@
  *     read-through + in-process single-flight). The persist path here reads
  *     POSITIVE entries only, so a transient failure can't be baked onto a
  *     message row permanently.
- *   - HTML parsing is regex-based, not a real DOM. Misses pages with
- *     fancy HTML quirks. Trade-off: zero new dependencies.
+ *   - HTML parsing is a small linear scanner (services/htmlMeta.ts), not a
+ *     real DOM. Misses pages with fancy HTML quirks. Trade-off: zero new
+ *     dependencies. It must stay linear: it runs on the event loop over
+ *     attacker-chosen markup (the regexes it replaced took hours on a
+ *     crafted page).
  */
 
-import { promises as dns } from 'node:dns';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { log } from '../log';
 import * as dispatch from '../gateway/dispatch';
+import { resolveHost } from '../lib/resolveHost';
 import type { MessageEmbedJson } from '@zekktris/db/schema';
 import { cachedResolveEmbed } from './embedCache';
+import { parseHtmlMeta, type HtmlMeta } from './htmlMeta';
 
 // ── Tunables ───────────────────────────────────────────────────────────────
 
@@ -175,19 +176,12 @@ async function safeResolve(hostname: string): Promise<{ ip: string; family: 4 | 
   const overridden = resolveOverride?.(hostname);
   if (overridden !== undefined) return overridden;
   try {
-    // Get all addresses; prefer IPv4 because many container/edge
-    // networks have broken IPv6 (AAAA records advertise reachable
-    // IPv6 but the actual route fails with EHOSTUNREACH, masking as
-    // "fetch failed at 155ms"). Sort v4 first, fall back to v6 only
-    // if no v4 records exist.
-    const records = await dns.lookup(hostname, { all: true, verbatim: false });
-    const v4Records = records.filter((r) => r.family === 4);
-    const v6Records = records.filter((r) => r.family === 6);
-    const ordered = [...v4Records, ...v6Records];
-    for (const r of ordered) {
-      if (!isPrivateIp(r.address)) {
-        return { ip: r.address, family: r.family as 4 | 6 };
-      }
+    // IPv4 comes first: many container/edge networks have broken IPv6
+    // (AAAA records advertise reachable IPv6 but the actual route fails
+    // with EHOSTUNREACH, masking as "fetch failed at 155ms").
+    const records = await resolveHost(hostname);
+    for (const r of records) {
+      if (!isPrivateIp(r.address)) return { ip: r.address, family: r.family };
     }
     // All addresses were private — log so admins can diagnose
     // (e.g. hostname pointing to a CGNAT IP because the user's ISP
@@ -218,49 +212,25 @@ export function __setResolveOverride(fn: ResolveOverride | null): void {
 
 // ── HTML parsing ───────────────────────────────────────────────────────────
 
-/**
- * Match an HTML meta tag of the form
- *   <meta property="og:title" content="…">
- * or <meta name="description" content="…">. Tolerant of attribute order
- * and single/double quotes. Returns the matched content value, or null.
- *
- * This is intentionally regex-based rather than a real HTML parser
- * because the universe of pages we care about uses well-formed meta
- * tags and we want to avoid pulling in a parser dependency.
- */
-function metaContent(html: string, key: string): string | null {
-  // Try property= first (OG convention), then name= (Twitter / generic).
-  // The capture group grabs the content attribute.
-  const patterns = [
-    // <meta property="og:foo" content="…">
-    new RegExp(
-      `<meta\\s+[^>]*property\\s*=\\s*['"]${escape(key)}['"]\\s+[^>]*content\\s*=\\s*['"]([^'"]*)['"]`,
-      'i',
-    ),
-    // <meta content="…" property="og:foo">  (reversed attr order)
-    new RegExp(
-      `<meta\\s+[^>]*content\\s*=\\s*['"]([^'"]*)['"]\\s+[^>]*property\\s*=\\s*['"]${escape(key)}['"]`,
-      'i',
-    ),
-    // <meta name="foo" content="…">
-    new RegExp(
-      `<meta\\s+[^>]*name\\s*=\\s*['"]${escape(key)}['"]\\s+[^>]*content\\s*=\\s*['"]([^'"]*)['"]`,
-      'i',
-    ),
-    new RegExp(
-      `<meta\\s+[^>]*content\\s*=\\s*['"]([^'"]*)['"]\\s+[^>]*name\\s*=\\s*['"]${escape(key)}['"]`,
-      'i',
-    ),
-  ];
-  for (const re of patterns) {
-    const m = html.match(re);
-    if (m && m[1]) return decodeEntities(m[1]);
-  }
-  return null;
-}
+/** The <meta> keys a preview reads, as property= or name= values. */
+const META_KEYS: ReadonlySet<string> = new Set([
+  'og:title',
+  'og:description',
+  'description',
+  'og:site_name',
+  'og:image',
+  'twitter:image',
+]);
 
-function escape(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/**
+ * The content of `<meta property="key">` (the Open Graph convention), else
+ * of `<meta name="key">` (Twitter / generic), entity-decoded. Either
+ * attribute order and quote style; null when the page has no non-blank
+ * value for the key.
+ */
+function metaContent(meta: HtmlMeta, key: string): string | null {
+  const value = meta.property.get(key) ?? meta.name.get(key);
+  return value ? decodeEntities(value) : null;
 }
 
 function decodeEntities(s: string): string {
@@ -274,22 +244,19 @@ function decodeEntities(s: string): string {
     .replace(/&nbsp;/g, ' ');
 }
 
-function htmlTitle(html: string): string | null {
-  const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  return m && m[1] ? decodeEntities(m[1].trim()) : null;
+function htmlTitle(meta: HtmlMeta): string | null {
+  const title = meta.title?.trim();
+  return title ? decodeEntities(title) : null;
 }
 
-function htmlFavicon(html: string, baseUrl: URL): string | null {
-  // <link rel="icon" href="…"> or rel="shortcut icon"
-  const m = html.match(
-    /<link\s+[^>]*rel\s*=\s*['"](?:shortcut\s+icon|icon|apple-touch-icon)['"][^>]*href\s*=\s*['"]([^'"]+)['"]/i,
-  );
-  if (!m || !m[1]) {
+function htmlFavicon(meta: HtmlMeta, baseUrl: URL): string | null {
+  // <link rel="icon" href="…">, rel="shortcut icon" or rel="apple-touch-icon"
+  if (!meta.iconHref) {
     // Default favicon location.
     return new URL('/favicon.ico', baseUrl.origin).href;
   }
   try {
-    const u = new URL(m[1], baseUrl);
+    const u = new URL(decodeEntities(meta.iconHref), baseUrl);
     // Only surface http(s) favicons. new URL() ignores the base for an
     // absolute href, so an attacker-controlled <link rel=icon> of
     // javascript:/data:/etc. would otherwise pass straight through to the
@@ -622,9 +589,9 @@ async function fetchHtml(rawUrl: string): Promise<{ html: string; finalUrl: URL 
     allowPartial: true,
   });
   if (!fetched) return null;
-  // Best-effort utf-8 decode; the meta-tag matches we run later only
-  // care about ASCII syntax so misdecoded body bytes mostly lose us
-  // non-ASCII title text without breaking the rest of the parse.
+  // Best-effort utf-8 decode; the markup scan we run later only cares
+  // about ASCII syntax so misdecoded body bytes mostly lose us non-ASCII
+  // title text without breaking the rest of the parse.
   return { html: fetched.body.toString('utf8'), finalUrl: fetched.finalUrl };
 }
 
@@ -637,13 +604,26 @@ async function fetchHtml(rawUrl: string): Promise<{ html: string; finalUrl: URL 
 export async function resolveEmbed(rawUrl: string): Promise<MessageEmbedJson | null> {
   const fetched = await fetchHtml(rawUrl);
   if (!fetched) return null;
-  const { html, finalUrl } = fetched;
+  return embedFromHtml(rawUrl, fetched.html, fetched.finalUrl);
+}
 
-  const title = metaContent(html, 'og:title') ?? htmlTitle(html);
+/**
+ * The link embed for a fetched page: Open Graph / Twitter Card / <title>
+ * metadata, with the favicon. Null when the page offers nothing to show.
+ * Synchronous and linear in the page size (see services/htmlMeta.ts).
+ * Exported for tests.
+ */
+export function embedFromHtml(
+  rawUrl: string,
+  html: string,
+  finalUrl: URL,
+): MessageEmbedJson | null {
+  const meta = parseHtmlMeta(html, META_KEYS);
+  const title = metaContent(meta, 'og:title') ?? htmlTitle(meta);
   const description =
-    metaContent(html, 'og:description') ?? metaContent(html, 'description');
-  const siteName = metaContent(html, 'og:site_name');
-  const rawImage = metaContent(html, 'og:image') ?? metaContent(html, 'twitter:image');
+    metaContent(meta, 'og:description') ?? metaContent(meta, 'description');
+  const siteName = metaContent(meta, 'og:site_name');
+  const rawImage = metaContent(meta, 'og:image') ?? metaContent(meta, 'twitter:image');
   let imageUrl: string | null = null;
   if (rawImage) {
     try {
@@ -656,7 +636,7 @@ export async function resolveEmbed(rawUrl: string): Promise<MessageEmbedJson | n
       // ignore — bad og:image is recoverable, just no image
     }
   }
-  const faviconUrl = htmlFavicon(html, finalUrl);
+  const faviconUrl = htmlFavicon(meta, finalUrl);
 
   // Bail if we got literally nothing useful — saves clients from
   // rendering an empty card.
@@ -675,10 +655,10 @@ export async function resolveEmbed(rawUrl: string): Promise<MessageEmbedJson | n
   });
 
   // The URL fields are capped too, not just the text ones. imageUrl and
-  // faviconUrl come straight out of attacker-controlled markup — the
-  // metaContent capture will take an `og:image` href as long as the page
-  // itself — and they are written to the messages row, shipped to every
-  // client, and cached. A real image URL is nowhere near 1 KB.
+  // faviconUrl come straight out of attacker-controlled markup — the parser
+  // keeps attribute values up to 8 KB — and they are written to the messages
+  // row, shipped to every client, and cached. A real image URL is nowhere
+  // near 1 KB.
   return {
     url: truncate(rawUrl, MAX_URL_CHARS),
     kind: 'link',

@@ -23,6 +23,7 @@
  *   5. @everyone channel override (deny then allow)
  *   6. Per-role channel overrides (folded together: deny then allow)
  *   7. Per-member channel override (deny then allow)
+ *   8. Implicit deny: no VIEW_CHANNEL in the channel means no permissions there
  *
  * The API (source of truth) uses this file. Never branch the algorithm. The
  * web client keeps its own display catalog of the same bits in
@@ -264,6 +265,15 @@ export function computeChannelPermissions(input: ResolveChannelInput): bigint {
     input.roleOverrides,
     input.memberOverride ?? null,
   );
+
+  // 3. Implicit deny (Discord's rule): a member who can't see the channel
+  //    holds nothing in it. Without this, a moderator kept out of a private
+  //    channel still had MANAGE_ROLES / MANAGE_CHANNELS there and could
+  //    rewrite its overrides (unhiding it), move or delete it, mint invites
+  //    and webhooks into it. "Can see" is judged by hasPermission, the same
+  //    test every caller uses, so a channel the member can see resolves
+  //    exactly as before.
+  if (!hasPermission(perms, Permissions.VIEW_CHANNEL)) return 0n;
 
   return perms;
 }

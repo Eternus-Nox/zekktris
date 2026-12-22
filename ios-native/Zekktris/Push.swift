@@ -24,12 +24,15 @@ final class PushManager: ObservableObject {
 
     /// System notification permission, surfaced for the Settings panel.
     @Published private(set) var authStatus: UNAuthorizationStatus = .notDetermined
+    /// What the server said to the token, deciding whether it's sent again
+    /// (see PushRegistrationLatch).
+    @Published private var registration = PushRegistrationLatch()
     /// Whether the device token was accepted by the server this session.
-    @Published private(set) var registeredWithServer = false
+    var registeredWithServer: Bool { registration.registered }
     /// Server said 503 — APNs keys missing there. Latched for the session so
     /// we stop re-POSTing a token the server can't use, and Settings can say
     /// why pushes are off.
-    @Published private(set) var serverPushUnavailable = false
+    var serverPushUnavailable: Bool { registration.serverUnconfigured }
 
     /// Re-read the system permission (call on appear/foreground).
     func refreshStatus() {
@@ -135,14 +138,27 @@ final class PushManager: ObservableObject {
     /// can't change without a server restart, so retrying just spams logs.
     func registerWithServerIfPossible(force: Bool = false) {
         guard let token = apnsTokenHex, APIClient.shared.token != nil else { return }
-        guard force || (!serverPushUnavailable && !registeredWithServer) else { return }
+        guard registration.shouldSend(force: force) else { return }
         Task {
             let result = await APIClient.shared.registerDeviceToken(token: token)
             await MainActor.run {
-                self.registeredWithServer = result == .ok
-                self.serverPushUnavailable = result == .serverUnconfigured
+                switch result {
+                case .ok: self.registration.record(.accepted)
+                case .serverUnconfigured: self.registration.record(.serverUnconfigured)
+                case .failed: self.registration.record(.failed)
+                }
             }
         }
+    }
+
+    /// The server dropped this device's registration while it stayed signed
+    /// in (a password change does, see Session.changePassword): send the token
+    /// again now. Without this the latch above still says "registered", so
+    /// nothing would re-send it before the next launch, and no notification
+    /// reaches this phone until then.
+    func registrationDroppedByServer() {
+        registration.serverDroppedRegistration()
+        registerWithServerIfPossible()
     }
 
     /// Best-effort unregister on logout.

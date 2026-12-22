@@ -25,16 +25,30 @@
  * same minute past `spamMaxMessages` is refused in part; those rows retry
  * on later ticks (one passes per minute during the cooldown) and only
  * freeze if the burst is large enough to exhaust their 3 attempts.
+ *
+ * A refusal because the server was too busy to check the text (automod's 429)
+ * isn't a failure of the message: the row waits for the next poll and keeps
+ * its attempts (see recordFireFailure).
  */
 
 import { and, asc, eq, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
-import { errors } from '../errors';
+import { AppError, errors } from '../errors';
 
 // Max retries before the worker stops trying a row. Matches the
 // partial index predicate (attempts < 3) in migration 0046.
 const MAX_ATTEMPTS = 3;
+// How many polls a row may be put back for because the server was too busy to
+// check it; after that, each such poll counts as a failed attempt. Polls run
+// once a minute.
+const MAX_BUSY_POLLS = 15;
+// How many scheduled messages one account can have waiting, and how many of a
+// person's (their bots' included) one poll takes. Rows are taken oldest first,
+// and one put back keeps its place: without these, one account with a few
+// hundred due rows that kept failing held up everyone else's for hours.
+export const MAX_PENDING_PER_AUTHOR = 100;
+const POLL_SHARE_PER_PERSON = 10;
 // How many due rows the worker processes per poll. Big enough to
 // catch up after a brief outage, small enough that one poll can't
 // monopolize the DB on a long backlog.
@@ -79,18 +93,38 @@ export async function createScheduled(
     );
   }
   const id = nextSnowflake();
-  const [row] = await db
-    .insert(schema.scheduledMessages)
-    .values({
-      id,
-      authorId: input.authorId,
-      channelId: input.channelId,
-      content: input.content,
-      attachmentsJson: input.attachments ?? [],
-      replyToMessageId: input.replyToMessageId ?? null,
-      scheduledFor: input.scheduledFor,
-    })
-    .returning();
+  const [row] = await db.transaction(async (tx) => {
+    // One at a time per author, so several at once can't all count 99.
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${'scheduled-messages:' + input.authorId.toString()}, 0))`,
+    );
+    const [pending] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(schema.scheduledMessages)
+      .where(
+        and(
+          eq(schema.scheduledMessages.authorId, input.authorId),
+          lt(schema.scheduledMessages.attempts, MAX_ATTEMPTS),
+        ),
+      );
+    if ((pending?.count ?? 0) >= MAX_PENDING_PER_AUTHOR) {
+      throw errors.badRequest(
+        `You can have up to ${MAX_PENDING_PER_AUTHOR} scheduled messages waiting. Cancel one to add another.`,
+      );
+    }
+    return tx
+      .insert(schema.scheduledMessages)
+      .values({
+        id,
+        authorId: input.authorId,
+        channelId: input.channelId,
+        content: input.content,
+        attachmentsJson: input.attachments ?? [],
+        replyToMessageId: input.replyToMessageId ?? null,
+        scheduledFor: input.scheduledFor,
+      })
+      .returning();
+  });
   if (!row) throw errors.internal('Failed to schedule message');
   return row;
 }
@@ -150,34 +184,63 @@ const STALE_CLAIM_MS = 5 * 60 * 1000;
  * succeeds, which can be after the next poll). A claim older than
  * STALE_CLAIM_MS is reclaimable, so a worker that crashed mid-send doesn't
  * strand the row. The caller must finish each returned row with
- * completeScheduled (success → delete) or failScheduled (error → bump +
- * release the claim).
+ * completeScheduled (success → delete) or recordFireFailure (error → bump the
+ * attempts, or not, and release the claim).
+ *
+ * At most POLL_SHARE_PER_PERSON rows of one person, their oldest, their bots'
+ * counting as theirs; and everyone's first before anyone's second, so no
+ * number of accounts fills a poll while someone else waits. Postgres doesn't
+ * lock rows in a query that ranks them, so the ranking is a subquery, and the
+ * select that locks checks again that each row is due.
+ *
+ * Returned in the order they are due, and those due at the same time in the
+ * order they were written: parts of one text, say.
  */
 export async function claimDue(): Promise<schema.ScheduledMessage[]> {
   const now = new Date();
   const staleCutoff = new Date(now.getTime() - STALE_CLAIM_MS);
+  const isDue = and(
+    lte(schema.scheduledMessages.scheduledFor, now),
+    lt(schema.scheduledMessages.attempts, MAX_ATTEMPTS),
+    or(
+      isNull(schema.scheduledMessages.claimedAt),
+      lt(schema.scheduledMessages.claimedAt, staleCutoff),
+    ),
+  );
+  const ranked = db
+    .select({
+      id: schema.scheduledMessages.id,
+      due: schema.scheduledMessages.scheduledFor,
+      nth: sql<number>`row_number() OVER (PARTITION BY coalesce(${schema.users.botOwnerId}, ${schema.users.id}) ORDER BY ${schema.scheduledMessages.scheduledFor}, ${schema.scheduledMessages.id})`.as(
+        'nth',
+      ),
+    })
+    .from(schema.scheduledMessages)
+    .innerJoin(schema.users, eq(schema.users.id, schema.scheduledMessages.authorId))
+    .where(isDue)
+    .as('ranked');
+  const shares = db
+    .select({ id: ranked.id })
+    .from(ranked)
+    .where(lte(ranked.nth, POLL_SHARE_PER_PERSON))
+    .orderBy(asc(ranked.nth), asc(ranked.due))
+    .limit(POLL_BATCH);
   const candidates = db
     .select({ id: schema.scheduledMessages.id })
     .from(schema.scheduledMessages)
-    .where(
-      and(
-        lte(schema.scheduledMessages.scheduledFor, now),
-        lt(schema.scheduledMessages.attempts, MAX_ATTEMPTS),
-        or(
-          isNull(schema.scheduledMessages.claimedAt),
-          lt(schema.scheduledMessages.claimedAt, staleCutoff),
-        ),
-      ),
-    )
+    .where(and(inArray(schema.scheduledMessages.id, shares), isDue))
     .orderBy(asc(schema.scheduledMessages.scheduledFor))
     .limit(POLL_BATCH)
     .for('update', { skipLocked: true });
 
-  return db
+  const claimed = await db
     .update(schema.scheduledMessages)
     .set({ claimedAt: now })
     .where(inArray(schema.scheduledMessages.id, candidates))
     .returning();
+  return claimed.sort(
+    (a, b) => a.scheduledFor.getTime() - b.scheduledFor.getTime() || (a.id < b.id ? -1 : 1),
+  );
 }
 
 /**
@@ -185,6 +248,7 @@ export async function claimDue(): Promise<schema.ScheduledMessage[]> {
  * real message. Deletes the schedule entry.
  */
 export async function completeScheduled(scheduledId: bigint): Promise<void> {
+  busyPolls.delete(scheduledId);
   await db
     .delete(schema.scheduledMessages)
     .where(eq(schema.scheduledMessages.id, scheduledId));
@@ -200,14 +264,47 @@ export async function failScheduled(
   scheduledId: bigint,
   error: string,
 ): Promise<void> {
-  await db
+  const [row] = await db
     .update(schema.scheduledMessages)
     .set({
       attempts: sql`${schema.scheduledMessages.attempts} + 1`,
       lastError: error.slice(0, 500),
       claimedAt: null,
     })
-    .where(eq(schema.scheduledMessages.id, scheduledId));
+    .where(eq(schema.scheduledMessages.id, scheduledId))
+    .returning({ attempts: schema.scheduledMessages.attempts });
+  // Given up on, or cancelled meanwhile: no poll takes it again.
+  if (!row || row.attempts >= MAX_ATTEMPTS) busyPolls.delete(scheduledId);
+}
+
+// Polls each row still being tried was put back for, by row id. In memory:
+// after a restart the count starts over, which only means more tries.
+const busyPolls = new Map<bigint, number>();
+
+/**
+ * Worker calls this when fireScheduled threw. Any error counts as a failed
+ * attempt (failScheduled) but one: RATE_LIMITED, which from the fire-time
+ * gates means automod had no time left to check the text (its author's or the
+ * server's allowance was used up, services/automodBudget.ts). That says
+ * nothing about the message, and three such polls would freeze one its author
+ * did nothing wrong with. So its claim is only released and the next poll
+ * tries again, MAX_BUSY_POLLS times at most over the row's life.
+ */
+export async function recordFireFailure(
+  scheduledId: bigint,
+  err: unknown,
+): Promise<'failed' | 'postponed'> {
+  const polls = (busyPolls.get(scheduledId) ?? 0) + 1;
+  if (err instanceof AppError && err.code === 'RATE_LIMITED' && polls <= MAX_BUSY_POLLS) {
+    busyPolls.set(scheduledId, polls);
+    await db
+      .update(schema.scheduledMessages)
+      .set({ claimedAt: null })
+      .where(eq(schema.scheduledMessages.id, scheduledId));
+    return 'postponed';
+  }
+  await failScheduled(scheduledId, err instanceof Error ? err.message : 'Unknown send error');
+  return 'failed';
 }
 
 /**
@@ -216,7 +313,8 @@ export async function failScheduled(
  * timed out, kicked or blocked since scheduling, or automod rules may have
  * changed), create the message, broadcast it, and run the parental
  * watch-word scan the live send runs. Throws on a gate failure; the caller
- * records it with failScheduled and finishes a success with completeScheduled.
+ * records it with recordFireFailure and finishes a success with
+ * completeScheduled.
  */
 export async function fireScheduled(args: {
   row: schema.ScheduledMessage;

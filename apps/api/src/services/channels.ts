@@ -16,13 +16,16 @@
  * category as parent or be top-level.
  */
 
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { computeChannelPermissions, type ResolvableOverride } from '@zekktris/shared/permissions';
 import { db, schema } from '../db';
-import { errors } from '../errors';
+import { AppError, errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { writeAudit } from './audit';
+import { assertCanManageRole, computeMemberGuildPermissions, PARTICIPATION_PERMISSIONS } from './permissions';
 
 type Channel = typeof schema.channels.$inferSelect;
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export type GuildChannelType =
   | 'guild_text'
@@ -60,7 +63,21 @@ export async function createChannel(input: CreateChannelInput) {
     throw errors.badRequest('linkUrl is only valid for link channels');
   }
 
-  await db.transaction(async (tx) => {
+  // Place new channels at the end. Position is per-guild but the sort key
+  // really used by the client is (parentId, position) — so "end" means
+  // largest among siblings with the same parent, a scalar subquery inside the
+  // insert.
+  const parentCond =
+    input.parentId === null || input.parentId === undefined
+      ? sql`${schema.channels.parentId} IS NULL`
+      : sql`${schema.channels.parentId} = ${input.parentId}`;
+
+  const id = nextSnowflake();
+  const [channel] = await db.transaction(async (tx) => {
+    // The check and the insert together, one layout change per server at a
+    // time (as a move): otherwise the category could be deleted in between,
+    // leaving the new channel live under it.
+    await holdLayout(tx, input.guildId);
     if (input.parentId) {
       const parent = await tx
         .select({ id: schema.channels.id, type: schema.channels.type, guildId: schema.channels.guildId })
@@ -87,36 +104,22 @@ export async function createChannel(input: CreateChannelInput) {
         throw errors.badRequest('Parent must be a category');
       }
     }
+    return tx
+      .insert(schema.channels)
+      .values({
+        id,
+        guildId: input.guildId,
+        type: input.type,
+        name: input.name,
+        topic: input.topic ?? null,
+        parentId: input.parentId ?? null,
+        nsfw: input.nsfw ?? false,
+        rateLimitPerUser: input.rateLimitPerUser ?? 0,
+        linkUrl: input.linkUrl ?? null,
+        position: sql`(SELECT COALESCE(MAX(${schema.channels.position}), -1) + 1 FROM ${schema.channels} WHERE ${schema.channels.guildId} = ${input.guildId} AND ${parentCond})`,
+      })
+      .returning();
   });
-
-  // Place new channels at the end. Position is per-guild but the sort key
-  // really used by the client is (parentId, position) — so "end" means
-  // largest among siblings with the same parent. The MAX+1 is computed as
-  // an inline scalar subquery INSIDE the insert so two concurrent creates
-  // under the same parent can't read the same max and collide (ties were
-  // only cosmetic — list order breaks them by id — but the append
-  // invariant should hold).
-  const parentCond =
-    input.parentId === null || input.parentId === undefined
-      ? sql`${schema.channels.parentId} IS NULL`
-      : sql`${schema.channels.parentId} = ${input.parentId}`;
-
-  const id = nextSnowflake();
-  const [channel] = await db
-    .insert(schema.channels)
-    .values({
-      id,
-      guildId: input.guildId,
-      type: input.type,
-      name: input.name,
-      topic: input.topic ?? null,
-      parentId: input.parentId ?? null,
-      nsfw: input.nsfw ?? false,
-      rateLimitPerUser: input.rateLimitPerUser ?? 0,
-      linkUrl: input.linkUrl ?? null,
-      position: sql`(SELECT COALESCE(MAX(${schema.channels.position}), -1) + 1 FROM ${schema.channels} WHERE ${schema.channels.guildId} = ${input.guildId} AND ${parentCond})`,
-    })
-    .returning();
   if (!channel) throw errors.internal('Channel insert returned no row');
 
   await writeAudit({
@@ -153,6 +156,16 @@ export async function getChannel(channelId: bigint) {
   return r[0] ?? null;
 }
 
+/** Ids of the live channels directly under `parentId` (a category's
+    channels, or a channel's threads). */
+export async function listChildChannelIds(parentId: bigint): Promise<bigint[]> {
+  const rows = await db
+    .select({ id: schema.channels.id })
+    .from(schema.channels)
+    .where(and(eq(schema.channels.parentId, parentId), isNull(schema.channels.deletedAt)));
+  return rows.map((r) => r.id);
+}
+
 export interface UpdateChannelInput {
   channelId: bigint;
   actorId: bigint;
@@ -167,7 +180,44 @@ export interface UpdateChannelInput {
   /** Link-channel URL update. Only valid on guild_link channels;
       the route layer enforces that. */
   linkUrl?: string;
+  /** With parentId: the parent the channel had when the move was authorized.
+      One that has changed since makes the move a 409, as who may move a
+      channel depends on the category it leaves. */
+  fromParentId?: bigint | null;
 }
+
+/** Hold the category a channel is moving into against a delete until the move
+    commits (deleteChannel removes a category's channels with it, and would
+    miss one still on its way in, leaving it live under a deleted category).
+    Throws when it is already gone. */
+async function holdCategory(tx: Tx, categoryId: bigint): Promise<void> {
+  const [held] = await tx
+    .select({ id: schema.channels.id })
+    .from(schema.channels)
+    .where(and(eq(schema.channels.id, categoryId), isNull(schema.channels.deletedAt)))
+    .for('share');
+  if (!held) throw errors.notFound('Parent channel');
+}
+
+/** What a move answers when the channel is no longer where it was moved from. */
+const MOVED_MEANWHILE = 'This channel was just moved. Check where it is and try again.';
+
+/**
+ * One layout change per server at a time (a create, a move, a reorder, a
+ * delete). They touch the same rows in different orders (the phones renumber
+ * the category headings with every drag), so two at once locked each other
+ * out and one failed with a 500 a second later.
+ */
+async function holdLayout(tx: Tx, guildId: bigint | null): Promise<void> {
+  if (guildId === null) return;
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended(${'channel-layout:' + guildId.toString()}, 0))`,
+  );
+}
+
+/** The channel is (still) under `parentId`. */
+const underParent = (parentId: bigint | null) =>
+  parentId === null ? isNull(schema.channels.parentId) : eq(schema.channels.parentId, parentId);
 
 export async function updateChannel(input: UpdateChannelInput) {
   const existing = await getChannel(input.channelId);
@@ -211,12 +261,27 @@ export async function updateChannel(input: UpdateChannelInput) {
   if (input.voiceDisabled !== undefined) update.voiceDisabled = input.voiceDisabled;
   if (input.linkUrl !== undefined) update.linkUrl = input.linkUrl;
 
-  const [updated] = await db
-    .update(schema.channels)
-    .set(update)
-    .where(and(eq(schema.channels.id, input.channelId), isNull(schema.channels.deletedAt)))
-    .returning();
-  if (!updated) throw errors.notFound('Channel');
+  const [updated] = await db.transaction(async (tx) => {
+    if (input.parentId !== undefined) await holdLayout(tx, existing.guildId);
+    if (input.parentId) await holdCategory(tx, input.parentId);
+    return tx
+      .update(schema.channels)
+      .set(update)
+      .where(
+        and(
+          eq(schema.channels.id, input.channelId),
+          isNull(schema.channels.deletedAt),
+          input.fromParentId === undefined ? undefined : underParent(input.fromParentId),
+        ),
+      )
+      .returning();
+  });
+  if (!updated) {
+    if (input.fromParentId !== undefined && (await getChannel(input.channelId))) {
+      throw errors.conflict(MOVED_MEANWHILE);
+    }
+    throw errors.notFound('Channel');
+  }
 
   if (existing.guildId) {
     await writeAudit({
@@ -232,6 +297,20 @@ export async function updateChannel(input: UpdateChannelInput) {
   }
 
   return updated;
+}
+
+/** One row of a bulk reorder, as reorderChannels' `authorize` hook sees it. */
+export interface ReorderRow {
+  /** The channel as it is now, before the reorder. */
+  channel: Channel;
+  position: number;
+  /** The parent the channel ends up with (its current one when the row
+      leaves parentId out). */
+  parentId: bigint | null;
+  /** The row changes the channel's position or parent. */
+  moves: boolean;
+  /** The row changes the channel's parent. */
+  reparents: boolean;
 }
 
 /**
@@ -258,6 +337,16 @@ export async function reorderChannels(input: {
     position: number;
     parentId?: bigint | null;
   }>;
+  /**
+   * The caller's per-channel authorization. Runs once every row is known to
+   * name a live channel of this guild, before the remaining validation and
+   * any write, so a refused request learns nothing more about the channels
+   * it named. Throw to refuse the whole batch. Return the ids of channels
+   * whose rows should be left out instead: those keep their position.
+   */
+  authorize?: (
+    rows: readonly ReorderRow[],
+  ) => ReadonlySet<bigint> | void | Promise<ReadonlySet<bigint> | void>;
 }): Promise<Channel[]> {
   if (input.updates.length === 0) return [];
 
@@ -284,7 +373,24 @@ export async function reorderChannels(input: {
     if (ch.guildId !== input.guildId) {
       throw errors.badRequest('Channel does not belong to this guild');
     }
-    if (ch.type === 'guild_category' && u.parentId) {
+  }
+
+  const rows: ReorderRow[] = input.updates.map((u) => {
+    const ch = byId.get(u.channelId)!;
+    const parentId = u.parentId === undefined ? ch.parentId : u.parentId;
+    const reparents = parentId !== ch.parentId;
+    return {
+      channel: ch,
+      position: u.position,
+      parentId,
+      moves: reparents || ch.position !== u.position,
+      reparents,
+    };
+  });
+  const leftAsIs = (input.authorize ? await input.authorize(rows) : undefined) ?? new Set<bigint>();
+
+  for (const u of input.updates) {
+    if (byId.get(u.channelId)!.type === 'guild_category' && u.parentId) {
       throw errors.badRequest('Categories cannot have a parent');
     }
   }
@@ -326,17 +432,11 @@ export async function reorderChannels(input: {
     }
   }
 
-  // Compute which rows would actually change. Skipping no-op rows
-  // keeps the CASE expression below tight, and skipping the whole
+  // Only rows that actually change go into the UPDATE. Skipping no-op
+  // rows keeps the CASE expression below tight, and skipping the whole
   // UPDATE when nothing changed (drag ended in the same spot) saves
   // an entire round-trip.
-  const willChange = input.updates.filter((u) => {
-    const before = byId.get(u.channelId)!;
-    return (
-      before.position !== u.position ||
-      (u.parentId !== undefined && before.parentId !== (u.parentId ?? null))
-    );
-  });
+  const willChange = input.updates.filter((u, i) => rows[i]!.moves && !leftAsIs.has(u.channelId));
   if (willChange.length === 0) return [];
 
   // Apply all updates inside one transaction. We use a single UPDATE
@@ -360,17 +460,20 @@ export async function reorderChannels(input: {
       sql.empty(),
     );
 
-  // parent_id CASE — only populated when at least one row in the
-  // batch supplies a parentId (undefined means "don't touch
-  // parent_id"). The ELSE branch preserves the existing parent for
-  // rows that only changed position. When no row reparents, we
-  // omit the parent_id column from the SET clause entirely.
-  const reparented = willChange.filter((u) => u.parentId !== undefined);
+  // parent_id CASE — only for the rows that move to another parent.
+  // The phones name every channel's parent on every drag, and one
+  // that names the current parent wasn't authorized as a move: written
+  // back, it would undo a move someone else made in the meantime. For
+  // the same reason a move applies only while the channel is still
+  // where it was authorized to leave. The ELSE branch keeps the
+  // parent for everything else, and when no row reparents we omit the
+  // parent_id column from the SET clause entirely.
+  const reparented = rows.filter((r) => r.reparents && !leftAsIs.has(r.channel.id));
   const parentCases = reparented.length
     ? reparented
         .map(
-          (u) =>
-            sql`WHEN ${schema.channels.id} = ${u.channelId} THEN ${u.parentId ?? null}`,
+          (r) =>
+            sql`WHEN ${schema.channels.id} = ${r.channel.id} AND ${underParent(r.channel.parentId)} THEN ${r.parentId}`,
         )
         .reduce(
           (acc, cur, i) => (i === 0 ? cur : sql`${acc} ${cur}`),
@@ -379,6 +482,9 @@ export async function reorderChannels(input: {
     : null;
 
   const updatedRows = await db.transaction(async (tx) => {
+    await holdLayout(tx, input.guildId);
+    const joined = [...new Set(reparented.map((r) => r.parentId).filter((p) => p !== null))];
+    for (const id of joined.sort((a, b) => (a < b ? -1 : 1))) await holdCategory(tx, id);
     const setPatch: Record<string, unknown> = {
       position: sql`CASE ${positionCases} ELSE ${schema.channels.position} END`,
       updatedAt: now,
@@ -386,11 +492,19 @@ export async function reorderChannels(input: {
     if (parentCases) {
       setPatch.parentId = sql`CASE ${parentCases} ELSE ${schema.channels.parentId} END`;
     }
-    return tx
+    const updated = await tx
       .update(schema.channels)
       .set(setPatch)
       .where(inArray(schema.channels.id, updateIds))
       .returning();
+    // Someone else moved it since: nothing is saved, and the caller says so
+    // (the same answer updateChannel gives), rather than a 200 that shows the
+    // channel where it isn't.
+    const parentNow = new Map(updated.map((u) => [u.id, u.parentId]));
+    if (reparented.some((r) => parentNow.has(r.channel.id) && parentNow.get(r.channel.id) !== r.parentId)) {
+      throw errors.conflict(MOVED_MEANWHILE);
+    }
+    return updated;
   });
 
   if (updatedRows.length > 0) {
@@ -400,7 +514,20 @@ export async function reorderChannels(input: {
       action: 'channel.reorder',
       targetType: 'guild',
       targetId: input.guildId,
-      changes: { changed: updatedRows.length },
+      // Name the channels, not just how many: a move into or out of a
+      // category changes who can see the channel, and a bare count could
+      // never show which one was moved, or where from.
+      changes: {
+        changed: updatedRows.length,
+        channelIds: updatedRows.map((r) => r.id.toString()),
+        reparented: reparented
+          .filter((r) => updatedRows.some((u) => u.id === r.channel.id && u.parentId === r.parentId))
+          .map((r) => ({
+            id: r.channel.id.toString(),
+            from: r.channel.parentId?.toString() ?? null,
+            to: r.parentId?.toString() ?? null,
+          })),
+      },
     });
   }
 
@@ -435,6 +562,7 @@ export async function deleteChannel(channelId: bigint, actorId: bigint): Promise
 
   return db.transaction(async (tx) => {
     const now = new Date();
+    await holdLayout(tx, existing.guildId);
     // Soft-delete the channel row first.
     await tx
       .update(schema.channels)
@@ -637,9 +765,225 @@ export async function deleteOverride(input: DeleteOverrideInput): Promise<void> 
   }
 }
 
+/**
+ * Remove the named overrides from a channel in one transaction, writing the
+ * same audit entry per override that deleteOverride does. Only the named
+ * rows go, so an override added after the caller's checks ran stays.
+ * Returns how many were removed.
+ */
+export async function deleteOverrides(input: {
+  channelId: bigint;
+  guildId: bigint;
+  actorId: bigint;
+  targets: ReadonlyArray<{ targetType: 'role' | 'member'; targetId: bigint }>;
+}): Promise<number> {
+  const idsOf = (type: 'role' | 'member') =>
+    input.targets.filter((t) => t.targetType === type).map((t) => t.targetId);
+  const roleIds = idsOf('role');
+  const memberIds = idsOf('member');
+  if (roleIds.length === 0 && memberIds.length === 0) return 0;
+
+  return db.transaction(async (tx) => {
+    const removed = await tx
+      .delete(schema.permissionOverrides)
+      .where(
+        and(
+          eq(schema.permissionOverrides.channelId, input.channelId),
+          or(
+            roleIds.length > 0
+              ? and(
+                  eq(schema.permissionOverrides.targetType, 'role'),
+                  inArray(schema.permissionOverrides.targetId, roleIds),
+                )
+              : undefined,
+            memberIds.length > 0
+              ? and(
+                  eq(schema.permissionOverrides.targetType, 'member'),
+                  inArray(schema.permissionOverrides.targetId, memberIds),
+                )
+              : undefined,
+          ),
+        ),
+      )
+      .returning({
+        targetType: schema.permissionOverrides.targetType,
+        targetId: schema.permissionOverrides.targetId,
+      });
+    // Same order as listOverrides, so the audit log reads predictably.
+    removed.sort((a, b) => {
+      if (a.targetType !== b.targetType) return a.targetType === 'role' ? -1 : 1;
+      return a.targetId < b.targetId ? -1 : a.targetId > b.targetId ? 1 : 0;
+    });
+    for (const r of removed) {
+      await writeAudit({
+        tx,
+        guildId: input.guildId,
+        actorId: input.actorId,
+        action: 'channel.override_delete',
+        targetType: 'channel',
+        targetId: input.channelId,
+        changes: { target: { type: r.targetType, id: r.targetId.toString() } },
+      });
+    }
+    return removed.length;
+  });
+}
+
+/** A channel's overrides, roles first (the @everyone override leads them,
+    its id being the guild's), then members, each by id. A fixed order keeps
+    every client's list, and anything that walks it, the same on each load. */
 export async function listOverrides(channelId: bigint) {
   return db
     .select()
     .from(schema.permissionOverrides)
-    .where(eq(schema.permissionOverrides.channelId, channelId));
+    .where(eq(schema.permissionOverrides.channelId, channelId))
+    .orderBy(asc(schema.permissionOverrides.targetType), asc(schema.permissionOverrides.targetId));
+}
+
+/**
+ * Whether the member passes the check the override routes make, after their
+ * MANAGE_ROLES gate, before anyone rewrites or removes a channel's @everyone
+ * override: assertCanManageRole on the @everyone role, whose id is the
+ * guild's. Only its refusals count as a no; any other error (the
+ * database's, say) still throws. Moving a channel between categories with
+ * overrides (routes/channels.ts assertCanReparent) needs it too: that swaps
+ * which category's @everyone override applies.
+ */
+export async function canEditEveryoneOverride(guildId: bigint, userId: bigint): Promise<boolean> {
+  try {
+    await assertCanManageRole(guildId, userId, guildId);
+    return true;
+  } catch (err) {
+    if (!(err instanceof AppError)) throw err;
+    return false;
+  }
+}
+
+/**
+ * What a member may hand out through a channel's overrides: from their
+ * permissions in the channel, except that a member who could edit this
+ * channel's @everyone override themselves isn't held to the deny half of the
+ * @everyone overrides (the channel's own and its category's).
+ *
+ * Those denies are how a channel is made read-only, media-free or
+ * speaker-only for everyone, and letting one role back in is what a channel
+ * override is for. Checked against the full channel permissions, a
+ * moderator who made #announcements read-only could no longer let the
+ * Announcers role post. "Could edit" is the override routes' own test for
+ * the @everyone override: MANAGE_ROLES in the channel, which the PUT route
+ * checks before calling this, and canEditEveryoneOverride, which only the
+ * owner, or a member with MANAGE_ROLES across the server and a role above
+ * @everyone, passes. Leaving the denies out gives that member no reach they
+ * lack: they can lift the channel's own @everyone deny outright, and
+ * overrule the category's for this channel with an @everyone allow here,
+ * since a channel's own overrides apply after its category's.
+ *
+ * Anyone else is held to those denies. A member whose MANAGE_ROLES comes
+ * only from an override on this channel or its category may edit the member
+ * overrides here (their own, and those of members ranked below them) but not
+ * the @everyone one. Without the denies they could hand themselves, or those
+ * members, what this channel denies everyone, past a deny they could never
+ * lift.
+ *
+ * The @everyone allows always count: where @everyone sees a channel only
+ * through one, dropping it would leave the member with nothing to grant at
+ * all. Role and member overrides apply as usual, so a deny on a role the
+ * member can't manage (their own top role, say) still stops them granting
+ * that bit to anyone, themselves included. A deny on a role they hold but
+ * outrank is set aside like @everyone's, for the same reason and for the same
+ * people: servers that let everyone in with a Member role make a channel
+ * read-only by denying that role, and its moderators hold it too.
+ *
+ * Of all that, they may hand on only what they have across the server, or
+ * plain participation that @everyone is allowed here. A bit that comes from a
+ * role or member override in this channel is theirs to use, not to give:
+ * whoever set it gave it to that role. Handed on, it would reach everyone (a
+ * moderator allowed @everyone mentions in #announcements could allow them for
+ * all of @everyone), or outlive the override it came from, as an override on
+ * the member themselves. A power given to @everyone for an evening is the
+ * same: whoever hands it on would keep it once it is taken back.
+ */
+export async function computeOverrideGrantPermissions(
+  channel: { id: bigint; guildId: bigint | null; type: string; parentId: bigint | null },
+  userId: bigint,
+): Promise<bigint> {
+  if (channel.guildId === null) return 0n;
+  // A thread resolves as its parent channel (the resolver never reads a
+  // thread's own overrides), so it grants what the parent does.
+  if (channel.type === 'public_thread' && channel.parentId !== null) {
+    const [parent] = await db
+      .select({
+        id: schema.channels.id,
+        guildId: schema.channels.guildId,
+        type: schema.channels.type,
+        parentId: schema.channels.parentId,
+      })
+      .from(schema.channels)
+      .where(eq(schema.channels.id, channel.parentId))
+      .limit(1);
+    return parent ? computeOverrideGrantPermissions(parent, userId) : 0n;
+  }
+
+  const guildId = channel.guildId;
+  const [base, roleRows, overrideRows, canEditEveryone] = await Promise.all([
+    computeMemberGuildPermissions(guildId, userId),
+    db
+      .select({ roleId: schema.memberRoles.roleId, position: schema.roles.position })
+      .from(schema.memberRoles)
+      .innerJoin(schema.roles, eq(schema.roles.id, schema.memberRoles.roleId))
+      .where(and(eq(schema.memberRoles.guildId, guildId), eq(schema.memberRoles.userId, userId))),
+    db
+      .select()
+      .from(schema.permissionOverrides)
+      .where(
+        inArray(
+          schema.permissionOverrides.channelId,
+          channel.parentId === null ? [channel.id] : [channel.id, channel.parentId],
+        ),
+      ),
+    // Once per call, and after the thread hop, so a thread asks only in
+    // its parent's call.
+    canEditEveryoneOverride(guildId, userId),
+  ]);
+  const rankOf = new Map(roleRows.map((r) => [r.roleId, r.position]));
+  const top = Math.max(0, ...rankOf.values());
+
+  type Tier = {
+    everyone: ResolvableOverride | null;
+    roles: ResolvableOverride[];
+    member: ResolvableOverride | null;
+  };
+  const own: Tier = { everyone: null, roles: [], member: null };
+  const category: Tier = { everyone: null, roles: [], member: null };
+  for (const ov of overrideRows) {
+    const tier = ov.channelId === channel.id ? own : category;
+    if (ov.targetType === 'role') {
+      if (ov.targetId === guildId) {
+        tier.everyone = { allow: ov.allow, deny: canEditEveryone ? 0n : ov.deny };
+      } else if (rankOf.has(ov.targetId)) {
+        const liftable = canEditEveryone && rankOf.get(ov.targetId)! < top;
+        tier.roles.push({ allow: ov.allow, deny: liftable ? 0n : ov.deny });
+      }
+    } else if (ov.targetId === userId) {
+      tier.member = { allow: ov.allow, deny: ov.deny };
+    }
+  }
+
+  const held = computeChannelPermissions({
+    // The guild-level permissions stand in for the member's roles: the
+    // resolver only ORs those together, and an owner or ADMINISTRATOR comes
+    // out of that as every bit, which it short-circuits on.
+    isOwner: false,
+    everyoneRole: { position: 0, permissions: base },
+    memberRoles: [],
+    everyoneOverride: own.everyone,
+    roleOverrides: own.roles,
+    memberOverride: own.member,
+    categoryEveryoneOverride: category.everyone,
+    categoryRoleOverrides: category.roles,
+    categoryMemberOverride: category.member,
+  });
+  const everyoneHas =
+    (own.everyone?.allow ?? 0n) | ((category.everyone?.allow ?? 0n) & ~(own.everyone?.deny ?? 0n));
+  return held & (base | (everyoneHas & PARTICIPATION_PERMISSIONS));
 }

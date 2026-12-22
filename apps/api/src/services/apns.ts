@@ -30,7 +30,6 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { errors } from '../errors';
-import { nextSnowflake } from '../snowflake';
 import { runBounded, PUSH_FANOUT_CONCURRENCY } from '../lib/concurrency';
 import type { PushPayload } from './push';
 import { APNS_MAX_PAYLOAD_BYTES, fitPushData, utf8Bytes } from './pushBudget';
@@ -407,45 +406,8 @@ export async function sendVoipToUser(
 
 // ── CRUD ───────────────────────────────────────────────────────────────────
 
-interface UpsertTokenInput {
-  userId: bigint;
-  token: string;
-  platform?: string;
-  label?: string | null;
-}
-
-/** Upsert a device token. Token is unique server-wide so a device that
-    re-registers (token reissued) overwrites the existing row. */
-export async function upsertDeviceToken(input: UpsertTokenInput) {
-  const id = nextSnowflake();
-  const [row] = await db
-    .insert(schema.apnsDeviceTokens)
-    .values({
-      id,
-      userId: input.userId,
-      token: input.token,
-      platform: input.platform ?? 'ios',
-      label: input.label ?? null,
-    })
-    .onConflictDoUpdate({
-      target: schema.apnsDeviceTokens.token,
-      set: {
-        userId: input.userId,
-        platform: input.platform ?? 'ios',
-        label: input.label ?? null,
-        lastUsedAt: new Date(),
-      },
-      // Only take the update if the row already belongs to the caller.
-      // A token already registered to a DIFFERENT user is left untouched
-      // (no ownership transfer): the UPDATE is skipped, .returning() yields
-      // no row, and we reject with a 409 below. A device legitimately moving
-      // accounts must DELETE its old token (scoped) before re-registering.
-      setWhere: eq(schema.apnsDeviceTokens.userId, input.userId),
-    })
-    .returning();
-  if (!row) throw errors.conflict('Device token is registered to another account');
-  return row;
-}
+// Registering a token is services/push.ts upsertDeviceToken, which also
+// records the session that registered it (revoking that session drops it).
 
 /** Unregister a device token for a SPECIFIC user (the unregister-on-logout
     flow). Scoped to userId so a caller can only remove their own token —

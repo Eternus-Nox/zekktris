@@ -23,10 +23,20 @@
  *
  * Each limiter instance carries a unique `name` so its Redis keys don't collide
  * with another limiter's. In-memory buckets are swept lazily on access.
+ *
+ * Per-IP keys: a key that is an IPv6 address counts against its /64 (see
+ * ipRateLimitKey). One IPv6 host holds a whole /64, so per-address buckets
+ * would let it rotate source addresses past every per-IP limit. Doing it here
+ * covers every per-IP limiter at once, the gateway's included, and leaves the
+ * other keys (user ids, emails, `a:b` pairs of ids, none of which parse as an
+ * IPv6 address) as they are. A key that joins an address with other parts
+ * must pass the address through ipRateLimitKey itself.
  */
 
+import { isIPv6 } from 'node:net';
 import Redis from 'ioredis';
 import { env } from '../env';
+import { ipRateLimitKey } from './request';
 
 interface Bucket {
   count: number;
@@ -88,6 +98,12 @@ function getRedis(): RateLimitRedis | null {
   return redisClient;
 }
 
+/** The bucket a key counts against: an IPv6 address's /64, anything else
+ *  as given (see "Per-IP keys" above). */
+function bucketKey(key: string): string {
+  return isIPv6(key) ? ipRateLimitKey(key) : key;
+}
+
 export class RateLimiter {
   private buckets = new Map<string, Bucket>();
   private lastSweep = 0;
@@ -123,6 +139,7 @@ export class RateLimiter {
    * network-bound; the in-memory backend resolves synchronously.
    */
   async consume(key: string): Promise<ConsumeResult> {
+    key = bucketKey(key);
     const redis = getRedis();
     if (!redis) return this.consumeMemory(key);
     return this.failOpen<ConsumeResult>(async () => {
@@ -142,6 +159,7 @@ export class RateLimiter {
 
   /** Reset the counter for a key — e.g. after a successful login. */
   async reset(key: string): Promise<void> {
+    key = bucketKey(key);
     const redis = getRedis();
     if (!redis) {
       this.buckets.delete(key);

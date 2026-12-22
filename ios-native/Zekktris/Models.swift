@@ -105,6 +105,9 @@ struct SelfUser: Codable, Identifiable, Hashable {
     var bannerUrl: String?
     var bio: String?
     var email: String?
+    /// Whether the account has confirmed `email` (from the link the server
+    /// mails). nil from older servers and a user cached before the field.
+    var emailVerified: Bool?
     /// The status the user PICKED. A server with multi-device presence (READY
     /// `features.presence_activity`) sends the same value as `chosenStatus`
     /// here (except during an older app's automatic away: "idle" here,

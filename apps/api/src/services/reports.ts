@@ -9,6 +9,8 @@ import { and, eq, desc, lt, isNull, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
+import { Permissions, hasPermission } from '@zekktris/shared/permissions';
+import { computeMemberGuildPermissions, listViewableGuildChannelIds } from './permissions';
 
 export type ReportReason = 'spam' | 'harassment' | 'nsfw' | 'violence' | 'other';
 export type ReportStatus = 'open' | 'resolved' | 'dismissed';
@@ -145,4 +147,39 @@ export async function handleReport(
     .returning();
   if (!row) throw errors.notFound('Report');
   return row;
+}
+
+/**
+ * Whose report snapshots a moderator may read. The copy of a reported
+ * message is the channel's content, so it is shown only to a moderator who
+ * can read that channel's history now. The queue is open to anyone with a
+ * moderation permission (kick, ban, timeout, manage server), and without
+ * this a moderator shut out of a channel could read it through the reports
+ * filed there. Owners and ADMINISTRATOR holders read every channel, deleted
+ * ones included.
+ */
+export type SnapshotAccess = 'all' | ReadonlySet<bigint>;
+
+export async function snapshotAccessFor(
+  guildId: bigint,
+  viewerId: bigint,
+): Promise<SnapshotAccess> {
+  const perms = await computeMemberGuildPermissions(guildId, viewerId);
+  if (hasPermission(perms, Permissions.ADMINISTRATOR)) return 'all';
+  return new Set(
+    await listViewableGuildChannelIds(guildId, viewerId, {
+      alsoRequire: Permissions.READ_MESSAGE_HISTORY,
+    }),
+  );
+}
+
+/** The report as this moderator may see it: the message snapshot is left
+ *  out unless they can read the channel it was taken from. */
+export function redactSnapshot<T extends { channelId: bigint | null; messageContent: string | null }>(
+  report: T,
+  access: SnapshotAccess,
+): T {
+  if (report.messageContent === null || access === 'all') return report;
+  if (report.channelId !== null && access.has(report.channelId)) return report;
+  return { ...report, messageContent: null };
 }

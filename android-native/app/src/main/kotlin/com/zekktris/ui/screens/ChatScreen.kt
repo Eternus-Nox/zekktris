@@ -206,6 +206,7 @@ import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkStatus
 import com.zekktris.ui.theme.ZkTheme
 import com.zekktris.crypto.E2EE
+import com.zekktris.crypto.E2EEPassword
 import com.zekktris.util.ProfanityFilter
 
 private const val AVATAR_LANE = 52 // avatar area width so grouped lines align
@@ -1034,8 +1035,12 @@ private fun DmSettingsSheet(store: AppStore, state: AppState, channelId: String,
                 else -> {
                     Text("End-to-end encrypt this conversation. Both people must enter the same shared password; the server never sees it or the key.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
                     FilledTextField(e2eePw, { e2eePw = it; e2eeErr = null }, "Choose a shared password", Modifier.fillMaxWidth(), masked = true)
+                    // A new password needs 10+ characters: the server holds what it
+                    // takes to guess short ones offline. Unlock (above) has no
+                    // minimum, so older chats with shorter passwords still open.
+                    E2EEPassword.hint(e2eePw)?.let { Text(it, color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp) }
                     e2eeErr?.let { Text(it, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 12.sp) }
-                    PrimaryButton(if (e2eeBusy) "Enabling…" else "Turn on encryption", enabled = !e2eeBusy && e2eePw.length >= 4) {
+                    PrimaryButton(if (e2eeBusy) "Enabling…" else "Turn on encryption", enabled = !e2eeBusy && E2EEPassword.isLongEnough(e2eePw)) {
                         e2eeBusy = true
                         store.enableE2EE(channelId, e2eePw) { ok -> e2eeBusy = false; if (ok) e2eePw = "" else e2eeErr = "Couldn't enable encryption" }
                     }

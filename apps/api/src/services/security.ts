@@ -21,6 +21,7 @@ import { alias } from 'drizzle-orm/pg-core';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
 import { errors } from '../errors';
+import { foldForWordMatch } from '../lib/validation';
 
 // ── Config + word list caches (refreshed at most every 15s) ────────────────
 
@@ -201,6 +202,11 @@ export async function seedPresetWordsIfEmpty(): Promise<number> {
  * blocked OR watch. Used to keep identity fields (usernames, display names,
  * guild nicknames, clan tags) free of vulgar words entirely, per the
  * instance-wide identity policy. Respects the master wordFilterEnabled switch.
+ *
+ * Checks the text as written and its folded form (foldForWordMatch: invisible
+ * characters out, NFKC), so a soft hyphen or joiner inside a word, or
+ * fullwidth letters, can't carry a listed word past the filter while it still
+ * reads as that word. Matching both keeps every match the plain text had.
  */
 export async function containsListedWord(text: string | null | undefined): Promise<string | null> {
   const cfg = await getConfig();
@@ -208,9 +214,10 @@ export async function containsListedWord(text: string | null | undefined): Promi
   const v = text ?? '';
   if (!v) return null;
   const { blocked, watch } = await loadWordMatchers();
+  const folded = foldForWordMatch(v);
   for (const re of [blocked, watch]) {
     if (!re) continue;
-    const m = re.exec(v);
+    const m = re.exec(v) ?? (folded !== v ? re.exec(folded) : null);
     if (m) return (m[1] ?? m[0]).toLowerCase();
   }
   return null;
@@ -389,9 +396,9 @@ export async function checkSpam(args: {
   userId: bigint;
   guildId: bigint | null;
   channelId: bigint;
-}): Promise<void> {
+}): Promise<() => void> {
   const cfg = await getConfig();
-  if (!cfg.spamEnabled) return;
+  if (!cfg.spamEnabled) return () => undefined;
 
   const key = args.userId.toString();
   const now = Date.now();
@@ -410,9 +417,12 @@ export async function checkSpam(args: {
         `You're sending messages too fast — you can send again in ${wait}s.`,
       );
     }
+    const previous = st.lastDuringCooldown;
     st.lastDuringCooldown = now;
     spamByUser.set(key, st);
-    return;
+    return () => {
+      if (st.lastDuringCooldown === now) st.lastDuringCooldown = previous;
+    };
   }
 
   const windowMs = cfg.spamWindowSeconds * 1000;
@@ -420,7 +430,9 @@ export async function checkSpam(args: {
   st.recent.push(now);
 
   if (st.recent.length > cfg.spamMaxMessages) {
-    st.cooldownUntil = now + cfg.spamCooldownSeconds * 1000;
+    const until = now + cfg.spamCooldownSeconds * 1000;
+    const others = st.recent.slice(0, -1);
+    st.cooldownUntil = until;
     st.lastDuringCooldown = now;
     st.recent = [];
     if (!st.logged) {
@@ -436,27 +448,40 @@ export async function checkSpam(args: {
     spamByUser.set(key, st);
     // The triggering message still sends (it's the N+1th); the NEXT one
     // hits the cooldown gate above.
-    return;
+    return () => {
+      if (st.cooldownUntil !== until) return;
+      st.cooldownUntil = 0;
+      st.lastDuringCooldown = 0;
+      st.recent = others;
+    };
   }
   st.logged = false;
   spamByUser.set(key, st);
+  return () => {
+    const at = st.recent.lastIndexOf(now);
+    if (at >= 0) st.recent.splice(at, 1);
+  };
 }
 
 /**
  * Banned-word gate for guild messages. Forward snapshots are checked too, even
  * when they are E2EE ciphertext (the prefix is never trusted to skip it).
- * Throws 400 and logs a report when the content matches.
+ * Throws 400 and logs a report when the content matches a blocked word. One
+ * that is only watched (general profanity) doesn't gate the message: the
+ * caller notes it with `logWatched` once the message has passed its checks, so
+ * moderators see usage.
  */
 export async function checkBannedWords(args: {
   userId: bigint;
   guildId: bigint | null;
   channelId: bigint;
   content: string | null | undefined;
-}): Promise<void> {
+}): Promise<{ logWatched: () => void }> {
+  const nothing = { logWatched: () => undefined };
   const cfg = await getConfig();
-  if (!cfg.wordFilterEnabled) return;
+  if (!cfg.wordFilterEnabled) return nothing;
   const content = args.content ?? '';
-  if (!content) return;
+  if (!content) return nothing;
   const { blocked, watch } = await loadWordMatchers();
 
   // BLOCKED tier (slurs etc.) — reject the message.
@@ -475,19 +500,19 @@ export async function checkBannedWords(args: {
     }
   }
 
-  // WATCH tier (general profanity) — log only, DO NOT block. Lets moderators
-  // see usage without gating the message.
-  if (watch) {
-    const match = watch.exec(content);
-    if (match) {
+  // WATCH tier — log only, DO NOT block.
+  const watched = watch?.exec(content);
+  if (!watched) return nothing;
+  return {
+    logWatched: () => {
       void logEvent({
         kind: 'watch_word',
         userId: args.userId,
         guildId: args.guildId,
         channelId: args.channelId,
-        detail: `Watch-word used: "${(match[1] ?? match[0]).toLowerCase()}"`,
+        detail: `Watch-word used: "${(watched[1] ?? watched[0]).toLowerCase()}"`,
         contentSnapshot: content.slice(0, 500),
       }).catch(() => {});
-    }
-  }
+    },
+  };
 }

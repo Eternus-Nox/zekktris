@@ -28,6 +28,7 @@ import {
 } from 'react';
 import { ApiError, GatewayClient, RestClient, type AuthSession, type SelfUser } from '@zekktris/client';
 import { clearDecryptedMediaCache } from '../lib/e2ee';
+import { syncWebPush } from '../lib/pushResync';
 import { setMonetization, setUserTier } from '../lib/voice';
 
 const TOKEN_STORAGE_KEY = 'zekktris.accessToken';
@@ -112,6 +113,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [stalled, setStalled] = useState(false);
   // Bumping this restarts the hydration effect from a clean ladder ("Try again").
   const [hydrateAttempt, setHydrateAttempt] = useState(0);
+  // How the signed-in session began: found in storage when the page loaded,
+  // or started in this tab (sign-in, sign-up, passkey or device login). Only
+  // the latter re-sends this browser's push subscription (see pushResync).
+  const sessionOriginRef = useRef<'stored' | 'new'>('stored');
   // Read inside the hydration ladder's async catch, where `state` would be a
   // stale closure. Mirrors "do we have anything to render?".
   const hasUserRef = useRef<boolean>(state.user !== null);
@@ -406,11 +411,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [gateway, gatewaySessionKey]);
 
+  // Web Push, once per signed-in account in this tab (the socket's key, which
+  // a token refresh doesn't change). A session started here sends the
+  // subscription this browser turned on for this account again: the server
+  // deleted its row when the account last signed out here, or with every
+  // other row on a password reset. A session found at startup only checks
+  // that the row wasn't removed from another device meanwhile. Never prompts
+  // or subscribes; see pushResync.
+  useEffect(() => {
+    if (!tokenRef.current || !gatewaySessionKey) return;
+    void syncWebPush(
+      rest,
+      gatewaySessionKey,
+      sessionOriginRef.current === 'new' ? 'signed-in' : 'app-start',
+    );
+  }, [rest, gatewaySessionKey]);
+
   // ── Public methods ────────────────────────────────────────────────────
 
   const login = useCallback<AuthContextValue['login']>(
     async (email, password, code) => {
       const r = await rest.login({ email, password, code });
+      sessionOriginRef.current = 'new';
       setToken(r.accessToken, r.user);
     },
     [rest, setToken],
@@ -422,11 +444,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { challengeId, options } = await rest.passkeyLoginOptions();
     const response = await startAuthentication({ optionsJSON: options as never });
     const r = await rest.passkeyLoginVerify({ challengeId, response });
+    sessionOriginRef.current = 'new';
     setToken(r.accessToken, r.user);
   }, [rest, setToken]);
 
   const adoptDeviceSession = useCallback<AuthContextValue['adoptDeviceSession']>(
     (session) => {
+      sessionOriginRef.current = 'new';
       setToken(session.accessToken, session.user);
     },
     [setToken],
@@ -435,6 +459,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const register = useCallback<AuthContextValue['register']>(
     async (input) => {
       const r = await rest.register(input);
+      sessionOriginRef.current = 'new';
       setToken(r.accessToken, r.user);
     },
     [rest, setToken],

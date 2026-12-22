@@ -9,7 +9,8 @@
  * on Redis errors):
  *
  *   - upgrades per client IP (GATEWAY_CONNECTS_PER_MINUTE_PER_IP), checked
- *     before the WebSocket handshake;
+ *     before the WebSocket handshake. An IPv6 client counts per /64, so one
+ *     host can't rotate addresses within its prefix for fresh budgets;
  *   - IDENTIFY + RESUME attempts per user (GATEWAY_IDENTIFIES_PER_MINUTE_PER_USER),
  *     checked after the token verifies and before any DB work.
  *
@@ -20,6 +21,7 @@
  */
 
 import { RateLimiter } from '../lib/rateLimit';
+import { ipRateLimitKey } from '../lib/request';
 import { env } from '../env';
 
 const MINUTE_MS = 60_000;
@@ -39,7 +41,7 @@ const identifyLimiter =
  *  nothing to key on). */
 export async function consumeGatewayConnect(ip: string | null): Promise<number | null> {
   if (!connectLimiter || !ip) return null;
-  const r = await connectLimiter.consume(ip);
+  const r = await connectLimiter.consume(ipRateLimitKey(ip));
   return r.ok ? null : r.retryAfterMs;
 }
 

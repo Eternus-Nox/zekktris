@@ -97,6 +97,9 @@ import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.data.Config
+import com.zekktris.data.EmailVerification
+import com.zekktris.ui.components.ResendVerificationResult
+import com.zekktris.ui.components.rememberResendVerification
 import com.zekktris.data.model.PublicUser
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.EmojiPickerSheet
@@ -230,7 +233,7 @@ fun SettingsScreen(store: AppStore, state: AppState) {
                     Spacer(Modifier.height(24.dp).navigationBarsPadding())
                 }
                 SettingsTab.Security -> {
-                    SecuritySection(state) { securityPage = it }
+                    SecuritySection(store, state) { securityPage = it }
                     // Bots close out the ACCOUNT section that SecuritySection opens.
                     NavRow("Bots", "Create bot accounts and API tokens", leading = Icons.Filled.Memory) { showBots = true }
                     Spacer(Modifier.height(16.dp))
@@ -742,8 +745,11 @@ private fun InfoRow(label: String, value: String) {
 }
 
 @Composable
-private fun SecuritySection(state: AppState, onOpen: (SecurityPage) -> Unit) {
+private fun SecuritySection(store: AppStore, state: AppState, onOpen: (SecurityPage) -> Unit) {
     val me = state.me
+    // Each visit: the address may have been confirmed on the web since the
+    // app started, and nothing pushes that here.
+    LaunchedEffect(Unit) { store.refreshEmailVerification() }
     Column {
         // ── SECURITY: device unlock + second factors (iOS SECURITY group). ──
         SectionLabel("SECURITY", Modifier.padding(start = 16.dp, top = 4.dp, bottom = 2.dp))
@@ -767,7 +773,12 @@ private fun SecuritySection(state: AppState, onOpen: (SecurityPage) -> Unit) {
         Spacer(Modifier.height(14.dp))
         SectionLabel("ACCOUNT", Modifier.padding(start = 16.dp, top = 4.dp, bottom = 2.dp))
         AccountValueRow("Username", me?.username?.let { "@$it" } ?: "—", leading = Icons.Filled.Person) { onOpen(SecurityPage.Username) }
-        AccountValueRow("Email", me?.email ?: "—", leading = Icons.Filled.Email) { onOpen(SecurityPage.Email) }
+        AccountValueRow(
+            "Email", me?.email ?: "—", leading = Icons.Filled.Email,
+            below = if (EmailVerification.showNotConfirmed(state.emailVerificationRequired, me?.emailVerified)) {
+                { EmailNotConfirmed(store) }
+            } else null,
+        ) { onOpen(SecurityPage.Email) }
         // Only for an account that can still change it. The server locks the
         // date the moment it is set, so offering the row to everyone else would
         // be a button whose only outcome is an error.
@@ -782,9 +793,16 @@ private fun SecuritySection(state: AppState, onOpen: (SecurityPage) -> Unit) {
     }
 }
 
-/** ACCOUNT value row: leading icon + label + current value + accent "Change" pill. */
+/** ACCOUNT value row: leading icon + label + current value + accent "Change" pill.
+ *  [below] goes under the value (the email's "Not confirmed"). */
 @Composable
-private fun AccountValueRow(label: String, value: String, leading: ImageVector, onChange: () -> Unit) {
+private fun AccountValueRow(
+    label: String,
+    value: String,
+    leading: ImageVector,
+    below: (@Composable () -> Unit)? = null,
+    onChange: () -> Unit,
+) {
     val p = ZkTheme.palette
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -794,12 +812,41 @@ private fun AccountValueRow(label: String, value: String, leading: ImageVector, 
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
             Text(label, color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
             Text(value, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.padding(top = 1.dp))
+            below?.invoke()
         }
         Text(
             "Change",
             color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
             modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(p.accent.copy(alpha = 0.12f)).clickable(onClick = onChange).padding(horizontal = 12.dp, vertical = 7.dp),
         )
+    }
+}
+
+/**
+ * Under the Email value when this server wants the address confirmed and it
+ * isn't yet: says so, and sends the link again. The link opens the web app,
+ * where they sign in to confirm; this row goes once Settings sees it done.
+ */
+@Composable
+private fun EmailNotConfirmed(store: AppStore) {
+    val p = ZkTheme.palette
+    val resend = rememberResendVerification(store)
+    Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Not confirmed", color = ZkStatus.warning, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+        Text(
+            "We'll email you a link. Open it and sign in to confirm this address.",
+            color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 12.sp,
+        )
+        Text(
+            resend.label,
+            color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(p.accent.copy(alpha = if (resend.busy) 0.06f else 0.12f))
+                .clickable(enabled = !resend.busy) { resend.send() }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        )
+        ResendVerificationResult(resend)
     }
 }
 

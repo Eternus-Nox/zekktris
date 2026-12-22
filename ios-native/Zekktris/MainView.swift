@@ -2058,6 +2058,9 @@ struct SettingsView: View {
     @State private var showPasskeys = false
     @State private var showDeviceLogin = false
     @State private var showBots = false
+    /// Whether this server makes accounts confirm their email (nil until asked,
+    /// or when it couldn't be): with `emailVerified`, decides "Not confirmed".
+    @State private var emailVerificationRequired: Bool?
     @State private var showAchievements = false
     @State private var showTermsSheet = false
     @State private var showPrivacySheet = false
@@ -3449,6 +3452,12 @@ struct SettingsView: View {
                        changeAction: { showChangeUsername = true })
             accountRow(label: "Email", value: session.currentUser?.email ?? "—",
                        changeAction: { showChangeEmail = true })
+            if EmailVerification.showsUnconfirmed(required: emailVerificationRequired,
+                                                  verified: session.currentUser?.emailVerified) {
+                EmailConfirmationCard(
+                    title: "Not confirmed",
+                    message: "We'll email you a link. Open it and sign in to confirm this address.")
+            }
             accountRow(label: "User ID", value: session.currentUser?.id ?? "—", copyable: true, mono: true)
 
             Button { showChangePassword = true } label: {
@@ -3491,6 +3500,9 @@ struct SettingsView: View {
             .buttonStyle(.plain)
 
         }
+        // Asked each time this tab opens: the address is confirmed from a
+        // link opened in a browser, which the app hears nothing about.
+        .task { await loadEmailVerification() }
         .sheet(isPresented: $showChangePassword) { ChangePasswordSheet() }
         .sheet(isPresented: $showChangeUsername) { ChangeUsernameSheet() }
         .sheet(isPresented: $showChangeEmail) { ChangeEmailSheet() }
@@ -3499,6 +3511,18 @@ struct SettingsView: View {
         .sheet(isPresented: $showPasskeys) { PasskeysSheet() }
         .sheet(isPresented: $showDeviceLogin) { DeviceLoginApproveSheet() }
         .sheet(isPresented: $showBots) { BotsView() }
+    }
+
+    /// Whether to mark the email "Not confirmed": the server says once whether
+    /// it requires confirmation, and the account's state is fetched again only
+    /// while our copy doesn't already say confirmed.
+    private func loadEmailVerification() async {
+        if emailVerificationRequired == nil {
+            emailVerificationRequired = await session.emailVerificationRequired()
+        }
+        if emailVerificationRequired == true, session.currentUser?.emailVerified != true {
+            await session.refreshEmailVerified()
+        }
     }
 
     private func accountRow(label: String, value: String, copyable: Bool = false, mono: Bool = false,
@@ -5500,6 +5524,11 @@ struct FamilyView: View {
     @State private var childUsername = ""
     @State private var guardianEmail = ""
     @State private var managingChild: FamilyUser?
+    /// Accepting a child's request was refused because this account hasn't
+    /// confirmed its email address: explain that and offer the link.
+    @State private var needsEmailConfirmation = false
+    /// Why the server refused accepting a child's request otherwise.
+    @State private var acceptChildError: String?
 
     private enum RowAction { case accept, acceptChild, remove }
 
@@ -5539,7 +5568,17 @@ struct FamilyView: View {
                         if let f = store.family {
                             let isMinor = (f.isMinor ?? false)
                             if !isMinor, let childReqs = f.incomingChildRequests, !childReqs.isEmpty {
-                                section("ASKING YOU TO SUPERVISE THEM", users: childReqs, action: .acceptChild)
+                                VStack(alignment: .leading, spacing: 10) {
+                                    section("ASKING YOU TO SUPERVISE THEM", users: childReqs, action: .acceptChild)
+                                    if needsEmailConfirmation {
+                                        EmailConfirmationCard(
+                                            message: "Confirm your email address first: we'll send you a link. Open it, sign in, and come back to accept.")
+                                    } else if let acceptChildError {
+                                        Text(acceptChildError)
+                                            .font(.zkSans(12)).foregroundColor(Theme.danger)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
                             }
                             if !f.incomingRequests.isEmpty {
                                 section("REQUESTS TO ACCEPT", users: f.incomingRequests, action: .accept)
@@ -5607,7 +5646,10 @@ struct FamilyView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("LINK A GUARDIAN")
                 .font(.zkSans(11, weight: .bold)).foregroundColor(Theme.ink3)
-            Text("Enter a parent or guardian's email. If they have an account they'll get a request to approve; otherwise we'll email them an invite to create one.")
+            // The email path isn't the only one: a guardian whose account
+            // can't take an email request yet (its address isn't confirmed)
+            // can still ask for the child by username.
+            Text("Enter a parent or guardian's email and we'll ask them to supervise your account. Or ask them to send a request to your username from their own account (Parental Controls → Supervise a child account).")
                 .font(.zkSans(12)).foregroundColor(Theme.ink3)
             HStack(spacing: 8) {
                 TextField("guardian@email.com", text: $guardianEmail)
@@ -5643,8 +5685,21 @@ struct FamilyView: View {
                     if action == .accept || action == .acceptChild {
                         Button {
                             Task {
-                                if action == .acceptChild { await store.familyAcceptChild(u) }
-                                else { await store.familyAccept(u) }
+                                guard action == .acceptChild else {
+                                    await store.familyAccept(u)
+                                    return
+                                }
+                                switch await store.familyAcceptChild(u) {
+                                case .accepted:
+                                    needsEmailConfirmation = false
+                                    acceptChildError = nil
+                                case .needsEmailConfirmation:
+                                    needsEmailConfirmation = true
+                                    acceptChildError = nil
+                                case .failed(let reason):
+                                    needsEmailConfirmation = false
+                                    acceptChildError = reason
+                                }
                             }
                         } label: {
                             Text("Accept").font(.zkSans(13, weight: .semibold)).foregroundColor(Theme.online)
@@ -5692,6 +5747,71 @@ struct FamilyView: View {
                 .font(.system(size: 13)).foregroundColor(allowed ? Theme.online : Theme.ink4)
             Text(label).font(.zkSans(13)).foregroundColor(Theme.ink2)
             Spacer()
+        }
+    }
+}
+
+/// The account's email address needs confirming: why, and a "Resend
+/// verification email" button that mails a fresh link, then says it went or
+/// gives the server's reason it didn't. The link opens the web app, where
+/// signing in confirms the address (the app can't do it itself). Shown in
+/// Parental Controls when accepting a child's request needs it, and in
+/// Settings under an unconfirmed email. Same look as the Parental Controls
+/// banners.
+struct EmailConfirmationCard: View {
+    @EnvironmentObject private var session: Session
+    /// A heading above the message ("Not confirmed" in Settings).
+    var title: String? = nil
+    let message: String
+    @State private var sending = false
+    @State private var sent = false
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let title {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill").font(.system(size: 13))
+                    Text(title).font(.zkSans(13, weight: .semibold))
+                }
+                .foregroundColor(Theme.warning)
+            }
+            Text(message)
+                .font(.zkSans(13)).foregroundColor(Theme.ink1)
+                .fixedSize(horizontal: false, vertical: true)
+            Button { resend() } label: {
+                Text(sending ? "Sending…" : "Resend verification email")
+                    .font(.zkSans(13, weight: .semibold)).foregroundColor(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(Theme.accent).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(sending)
+            if sent {
+                Text("Sent. Check your inbox (and spam).")
+                    .font(.zkSans(12)).foregroundColor(Theme.online)
+            } else if let failure {
+                Text(failure)
+                    .font(.zkSans(12)).foregroundColor(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Theme.warning.opacity(0.15))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warning.opacity(0.4), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func resend() {
+        guard !sending else { return }
+        sending = true
+        sent = false
+        failure = nil
+        Task {
+            let error = await session.resendVerificationEmail()
+            sending = false
+            if let error { failure = error } else { sent = true }
         }
     }
 }
@@ -5994,6 +6114,9 @@ struct EditChannelSheet: View {
     @State private var name = ""
     @State private var topic = ""
     @State private var parentId: String?
+    /// The category it was in when this sheet opened: only a different pick is
+    /// sent as a move, or saving a topic would undo a move made meanwhile.
+    @State private var openedParentId: String?
     @State private var slowmode = 0
     @State private var showWebhooks = false
     @State private var showPermissions = false
@@ -6149,6 +6272,7 @@ struct EditChannelSheet: View {
                 name = channel.name ?? ""
                 topic = channel.topic ?? ""
                 parentId = channel.parentId
+                openedParentId = channel.parentId
                 slowmode = channel.rateLimitPerUser ?? 0
             }
             .sheet(isPresented: $showWebhooks) {
@@ -6166,7 +6290,11 @@ struct EditChannelSheet: View {
             ? name.trimmingCharacters(in: .whitespacesAndNewlines)
             : name.lowercased().trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "-")
         Task {
-            let err = await store.editChannel(channel, name: finalName, topic: topic, parentId: parentId, rateLimitPerUser: channel.isCategory ? nil : slowmode)
+            let err = await store.editChannel(
+                channel, name: finalName, topic: topic,
+                parentId: parentId, moves: parentId != openedParentId,
+                rateLimitPerUser: channel.isCategory ? nil : slowmode
+            )
             busy = false
             if let err { error = err } else { dismiss() }
         }
@@ -8545,7 +8673,7 @@ struct StorageItemsView: View {
             Image(systemName: icon(item))
                 .font(.system(size: 16)).foregroundColor(Theme.ink3).frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.filename ?? "(unnamed)")
+                Text(storageDisplayName(item))
                     .font(.zkSans(14)).foregroundColor(Theme.ink1).lineLimit(1)
                 HStack(spacing: 6) {
                     Text(item.category).font(.zkSans(11)).foregroundColor(Theme.ink4)
@@ -8788,9 +8916,12 @@ struct ReorderChannelsView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @State private var rows: [Row] = []
+    /// Why the last drag wasn't saved. Shown here: the app's own error toast
+    /// sits under this sheet.
+    @State private var saveError: String?
 
     struct Row: Identifiable {
-        let channel: Channel
+        var channel: Channel
         var id: String { channel.id }
         var isCategory: Bool { channel.isCategory }
     }
@@ -8811,6 +8942,12 @@ struct ReorderChannelsView: View {
                                 rowView(row, indented: isUnderCategory(index))
                             }
                             .onMove(perform: move)
+                        } header: {
+                            if let saveError {
+                                Text("Couldn't save the new order: \(saveError)")
+                                    .font(.zkSans(13)).foregroundColor(Theme.danger)
+                                    .textCase(nil)
+                            }
                         } footer: {
                             Text("Drag a channel under a category heading to move it there, or above every heading to take it out. Dragging a category takes its channels with it.")
                                 .font(.zkSans(12)).foregroundColor(Theme.ink3)
@@ -8878,28 +9015,48 @@ struct ReorderChannelsView: View {
         return i
     }
 
-    /// Write the flat order back out as per-sibling-group positions.
+    /// Write the flat order back out as per-sibling-group positions. A row
+    /// names its category only when a drag here changed it: the rows are as old
+    /// as this sheet, and naming the category of one nobody dragged would undo
+    /// a move made elsewhere since (out of a private category, say).
     private func commit() {
         var entries: [[String: Any]] = []
         var currentCategory: String?
         var categoryIndex = 0
         var topLevelIndex = 0
         var childIndex: [String: Int] = [:]
-        for row in rows {
+        for i in rows.indices {
+            let row = rows[i]
             if row.isCategory {
                 currentCategory = row.id
-                entries.append(["id": row.id, "position": categoryIndex, "parentId": NSNull()])
+                entries.append(["id": row.id, "position": categoryIndex])
                 categoryIndex += 1
-            } else if let parent = currentCategory {
-                let i = childIndex[parent] ?? 0
-                entries.append(["id": row.id, "position": i, "parentId": parent])
-                childIndex[parent] = i + 1
+                continue
+            }
+            var entry: [String: Any] = ["id": row.id]
+            if let parent = currentCategory {
+                entry["position"] = childIndex[parent] ?? 0
+                childIndex[parent, default: 0] += 1
             } else {
-                entries.append(["id": row.id, "position": topLevelIndex, "parentId": NSNull()])
+                entry["position"] = topLevelIndex
                 topLevelIndex += 1
             }
+            if row.channel.parentId != currentCategory {
+                entry["parentId"] = currentCategory.map { $0 as Any } ?? NSNull()
+                rows[i].channel.parentId = currentCategory
+            }
+            entries.append(entry)
         }
-        Task { await store.applyChannelOrder(entries) }
+        saveError = nil
+        Task {
+            if let reason = await store.applyChannelOrder(entries) {
+                // Back to what the server has. Left as dragged, every later
+                // drag here would send the refused move again and be refused
+                // with it.
+                buildRows()
+                saveError = reason
+            }
+        }
     }
 
     @ViewBuilder
@@ -9847,6 +10004,8 @@ struct StorageItemPreview: View {
     @Environment(\.dismiss) private var dismiss
 
     private var fileURL: URL? {
+        // The full filename, "<key>/<name>" for newer uploads: .urlPathAllowed
+        // keeps its slash, so this is /cdn/<id>/<key>/<name>.
         guard let name = item.filename,
               let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
         else { return nil }
@@ -9895,7 +10054,7 @@ struct StorageItemPreview: View {
                     }
 
                     VStack(spacing: 0) {
-                        metaRow("Filename", item.filename ?? "(unnamed)")
+                        metaRow("Filename", storageDisplayName(item))
                         Divider().overlay(Theme.line)
                         metaRow("Category", item.category.capitalized)
                         Divider().overlay(Theme.line)
@@ -9933,6 +10092,16 @@ struct StorageItemPreview: View {
     }
 }
 
+
+/// A stored file's name as the storage browser shows it. Newer uploads sit
+/// under a random key, so the server sends "<key>/<name>": only the name means
+/// anything to a reader. The preview URL needs the whole value (fileURL).
+func storageDisplayName(_ item: StorageItem) -> String {
+    guard let full = item.filename, !full.isEmpty else { return "(unnamed)" }
+    guard let slash = full.lastIndex(of: "/") else { return full }
+    let name = full[full.index(after: slash)...]
+    return name.isEmpty ? full : String(name)
+}
 
 /// Shared byte formatter for the storage browser.
 func storageByteString(_ bytes: Int) -> String {

@@ -7,8 +7,10 @@
  *
  * Lifecycle:
  *   create  → on register or login
- *   rotate  → on refresh; new token returned, old hash overwritten
- *   revoke  → on logout, password change, or explicit user action
+ *   rotate  → on refresh; new token returned, old hash overwritten (the id,
+ *             which push registrations are bound to, stays)
+ *   revoke  → on logout, password change, or explicit user action; takes the
+ *             session's push registrations with it
  *   purge   → cron-style cleanup of long-expired rows (deferred to v1.x)
  */
 
@@ -16,6 +18,8 @@ import { and, desc, eq, gt, isNull, ne, lt } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
 import { env } from '../env';
+import { log } from '../log';
+import { deleteAccountPushRegistrations, deleteSessionPushRegistrations } from '../services/push';
 import { generateRefreshToken, hashRefreshToken } from './tokens';
 import { blacklistSession } from './session-blacklist';
 import { rememberRotatedToken, recallRotatedToken } from './refresh-replay';
@@ -336,6 +340,12 @@ export async function detectRefreshTokenReuse(
   return { kind: 'theft', sessionId: s.id };
 }
 
+/**
+ * Revoke one session: logout, a revoke from the sessions list, a refresh
+ * token caught being reused. Every way a session is revoked comes through
+ * here or revokeAllUserSessions, so this is where what it leaves behind is
+ * cleaned up.
+ */
 export async function revokeSession(sessionId: bigint): Promise<void> {
   await db
     .update(schema.sessions)
@@ -344,20 +354,37 @@ export async function revokeSession(sessionId: bigint): Promise<void> {
   // Cut off the session's still-valid access tokens on REST immediately, not
   // just at gateway re-check / token expiry. Idempotent if already revoked.
   await blacklistSession(sessionId);
+  // The push registrations it made go with it, or one registered from a
+  // stolen session would keep receiving message previews. After the revoke
+  // has committed, so a registration racing it is caught either here or by
+  // the route's own re-check (keepIfSessionLive in routes/users.ts). Run even
+  // when the session was already revoked, so a retry finishes the job.
+  await deleteSessionPushRegistrations(sessionId);
 }
 
 /**
- * Revoke every active session belonging to a user. If `exceptSessionId` is
- * given, that one is left intact — used for "log out other devices".
+ * Revoke every active session belonging to a user. If `except` is given,
+ * that session is left intact: log out everywhere else, or a password change
+ * that signs the other devices out. Staff sign-out, bans, resets and account
+ * deletion pass none.
+ *
+ * It also takes away what those sessions could still use: their push
+ * registrations, a pending quick-login code, which one of them could have
+ * minted to sign a new device in after this, and a pending change of address
+ * (cancelEmailChangesOf).
+ *
+ * `except.registersPushAgain`: the kept device has said that it registers for
+ * push again right after. Then its own registrations go too. A target planted
+ * with a token copied from that very device is bound to its session and looks
+ * like any other of them; the device comes back and the planted one doesn't.
+ * Apps from before that don't say it, and would go quiet.
  */
 export async function revokeAllUserSessions(
   userId: bigint,
-  exceptSessionId?: bigint,
+  except?: { sessionId: bigint; registersPushAgain: boolean },
 ): Promise<void> {
   const conditions = [eq(schema.sessions.userId, userId), isNull(schema.sessions.revokedAt)];
-  if (exceptSessionId !== undefined) {
-    conditions.push(ne(schema.sessions.id, exceptSessionId));
-  }
+  if (except) conditions.push(ne(schema.sessions.id, except.sessionId));
   const revoked = await db
     .update(schema.sessions)
     .set({ revokedAt: new Date() })
@@ -366,6 +393,30 @@ export async function revokeAllUserSessions(
   // Blacklist exactly the sessions we just revoked so their live access tokens
   // stop working on REST right away (mirrors revokeSession).
   await Promise.all(revoked.map((r) => blacklistSession(r.id)));
+  await cancelWhatSessionsLeft(userId);
+  // After the revoke has committed, as in revokeSession. Run even when nothing
+  // was left to revoke, so a retry finishes the job.
+  await deleteAccountPushRegistrations(
+    userId,
+    except && !except.registersPushAgain ? except.sessionId : undefined,
+  );
+}
+
+/**
+ * Void what a session that is being signed out could still get back in with,
+ * or take the account over with: a quick-login code it minted, which asks for
+ * neither password nor second factor, and a change of address it asked for.
+ */
+export async function cancelWhatSessionsLeft(userId: bigint): Promise<void> {
+  try {
+    // Loaded on use: the store opens its Redis connection when imported.
+    const { quickLoginStore } = await import('./quick-login-store');
+    await quickLoginStore.cancel(userId.toString());
+  } catch (err) {
+    log.error('session revoke: failed to cancel the quick-login code', { err });
+  }
+  const { cancelEmailChangesOf } = await import('../services/accountChanges');
+  await cancelEmailChangesOf(userId);
 }
 
 /** List the user's currently-active sessions, newest activity first. */

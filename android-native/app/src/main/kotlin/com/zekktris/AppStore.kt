@@ -2,8 +2,11 @@ package com.zekktris
 
 import com.zekktris.data.ApiClient
 import com.zekktris.data.Disappearing
+import com.zekktris.data.EmailVerification
+import com.zekktris.data.FamilyOutcome
 import com.zekktris.data.Gateway
 import com.zekktris.data.LoginResult
+import com.zekktris.data.PasswordChange
 import com.zekktris.data.Pokes
 import com.zekktris.data.RefreshOutcome
 import com.zekktris.data.ZekkPet
@@ -31,6 +34,7 @@ import com.zekktris.data.model.SelfUser
 import com.zekktris.push.PushManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -100,6 +104,16 @@ enum class RailPage { Discover, CreateServer, JoinInvite, Admin, Family }
 
 /** A ringing incoming 1:1 DM call (someone joined a DM we're a recipient of). */
 data class IncomingCall(val channelId: String, val callerId: String, val callerName: String)
+
+/** One row of a dragged channel order (ReorderChannelsSheet). [parentId] is the
+ *  category to move it to, null for the top level, and only means anything
+ *  when the drag changed it ([moved]). */
+data class ChannelOrderEntry(
+    val id: String,
+    val position: Int,
+    val parentId: String? = null,
+    val moved: Boolean = false,
+)
 
 /** Which content the home (non-guild) view shows in the rail's content pane. */
 enum class HomeTab { Dms, Mentions }
@@ -235,6 +249,10 @@ data class AppState(
     val family: FamilySummary? = null,
     val loadingFamily: Boolean = false,
     val childRestrictions: Map<String, ChildRestrictions> = emptyMap(),
+    /** The server asks accounts to confirm their email address (GET
+     *  /auth/email-verification-required). Null until Settings asked, and on
+     *  a server that doesn't say; see [com.zekktris.data.EmailVerification]. */
+    val emailVerificationRequired: Boolean? = null,
     val adminStats: AdminStats? = null,
     val adminMetrics: InstanceMetrics? = null,
     val loadingAdmin: Boolean = false,
@@ -1590,24 +1608,97 @@ class AppStore(
         scope.launch { _state.update { it.copy(loadingFamily = true) }; refreshFamily() }
     }
 
-    fun familyRequestLink(username: String) {
-        scope.launch { runCatching { api.familyRequestLink(username.trim()) }; refreshFamily() }
+    fun familyRequestLink(username: String, onDone: (FamilyOutcome) -> Unit = {}) =
+        familyWrite(onDone) { api.familyRequestLink(username.trim()) }
+
+    fun familyRemove(otherId: String, onDone: (FamilyOutcome) -> Unit = {}) =
+        familyWrite(onDone) { api.familyRemoveLink(otherId) }
+
+    fun familyAcceptLink(parentId: String, onDone: (FamilyOutcome) -> Unit = {}) =
+        familyWrite(onDone) { api.familyAcceptLink(parentId) }
+
+    /** [FamilyOutcome.ConfirmEmailFirst] while this account's email address
+     *  isn't confirmed: the child's request was addressed to it by email. */
+    fun familyAcceptChild(childId: String, onDone: (FamilyOutcome) -> Unit = {}) =
+        familyWrite(onDone) { api.familyAcceptChild(childId) }
+
+    fun familyRequestParent(email: String, onDone: (FamilyOutcome) -> Unit = {}) =
+        familyWrite(onDone) { api.familyRequestParent(email.trim()) }
+
+    /**
+     * One family write, then a fresh summary whichever way it went (a refusal
+     * can still mean the lists moved: the other side answered first). Runs on
+     * the store's scope, so leaving the screen mid-request doesn't cut it
+     * short; [onDone] gets how it ended, the server's reason included.
+     */
+    private fun familyWrite(onDone: (FamilyOutcome) -> Unit, write: suspend () -> Unit) {
+        scope.launch {
+            val error = try {
+                write()
+                null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e
+            }
+            val outcome = FamilyOutcome.of(error)
+            if (outcome == FamilyOutcome.ConfirmEmailFirst) {
+                // The server just said this address isn't confirmed, so
+                // Settings shouldn't go on showing what an older fetch said.
+                _state.update { st -> st.copy(me = st.me?.copy(emailVerified = false)) }
+            }
+            refreshFamily()
+            onDone(outcome)
+        }
     }
 
-    fun familyRemove(otherId: String) {
-        scope.launch { runCatching { api.familyRemoveLink(otherId) }; refreshFamily() }
+    /**
+     * Ask the server to mail this account a fresh confirmation link. [onDone]
+     * gets what to tell the person: sent, or the server's reason it wasn't.
+     */
+    fun resendVerificationEmail(onDone: (EmailVerification.ResendResult) -> Unit) {
+        scope.launch {
+            val error = try {
+                api.resendVerificationEmail()
+                null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e
+            }
+            onDone(EmailVerification.resendResult(error))
+            // Whatever it said, look again: a refusal can mean the address was
+            // confirmed meanwhile (on the web), and then "Not confirmed" goes.
+            refreshEmailVerificationNow()
+        }
     }
 
-    fun familyAcceptLink(parentId: String) {
-        scope.launch { runCatching { api.familyAcceptLink(parentId) }; refreshFamily() }
+    /** Fetch whether this server wants addresses confirmed and whether ours
+     *  is, for Settings' "Not confirmed". */
+    fun refreshEmailVerification() {
+        scope.launch { refreshEmailVerificationNow() }
     }
 
-    fun familyAcceptChild(childId: String) {
-        scope.launch { runCatching { api.familyAcceptChild(childId) }; refreshFamily() }
-    }
-
-    fun familyRequestParent(email: String) {
-        scope.launch { runCatching { api.familyRequestParent(email.trim()) }; refreshFamily() }
+    private suspend fun refreshEmailVerificationNow() {
+        val accountId = _state.value.me?.id ?: return
+        // Server config: one answer per session is plenty.
+        val required = _state.value.emailVerificationRequired
+            ?: runCatching { api.emailVerificationRequired() }.getOrNull()
+        val fresh = runCatching { api.getMe() }.getOrNull()
+        _state.update { st ->
+            val me = st.me
+            // Signed out (or into another account) while this was out: none
+            // of it applies to whoever is here now.
+            if (me == null || me.id != accountId) return@update st
+            st.copy(
+                emailVerificationRequired = required ?: st.emailVerificationRequired,
+                // Only the address and its state: the rest of `me` has its
+                // own, livelier sources.
+                me = if (fresh != null && fresh.id == me.id) {
+                    me.copy(email = fresh.email ?: me.email, emailVerified = fresh.emailVerified ?: me.emailVerified)
+                } else me,
+            )
+        }
     }
 
     fun loadChildRestrictions(childId: String) {
@@ -3925,35 +4016,47 @@ class AppStore(
         }
     }
 
+    /** Save a dragged channel order, shown at once. When the server refuses it
+     *  the old order is put back before [onError] gets the reason: the refused
+     *  one used to stay on screen as if saved, with a channel shown in a
+     *  (private) category it never moved to. */
     fun applyChannelOrder(
         guildId: String,
-        entries: List<Triple<String, Int, String?>>,
+        entries: List<ChannelOrderEntry>,
         onError: (String) -> Unit = {},
     ) {
-        val byId = entries.associateBy { it.first }
+        val byId = entries.associateBy { it.id }
+        val before = _state.value.channelsByGuild[guildId]
         _state.update { st ->
             val current = st.channelsByGuild[guildId] ?: return@update st
             val next = current.map { ch ->
                 val e = byId[ch.id] ?: return@map ch
-                ch.copy(position = e.second, parentId = e.third)
+                ch.copy(position = e.position, parentId = if (e.moved) e.parentId else ch.parentId)
             }
             st.copy(channelsByGuild = st.channelsByGuild + (guildId to next))
         }
         scope.launch {
             // An explicit JSON null is "move to the top level"; omitting the key
-            // would mean "leave the parent alone", which is never what a drag
-            // means here.
-            val wire = entries.map { (id, position, parent) ->
+            // means "leave the parent alone", for a row the drag didn't move.
+            val wire = entries.map { e ->
                 Triple<String, Int, kotlinx.serialization.json.JsonElement?>(
-                    id,
-                    position,
-                    if (parent == null) kotlinx.serialization.json.JsonNull else JsonPrimitive(parent),
+                    e.id,
+                    e.position,
+                    when {
+                        !e.moved -> null
+                        e.parentId == null -> kotlinx.serialization.json.JsonNull
+                        else -> JsonPrimitive(e.parentId)
+                    },
                 )
             }
-            val ok = runCatching { api.reorderChannels(guildId, wire) }.isSuccess
-            if (!ok) {
-                refreshGuildChannels(guildId)
-                onError("Couldn't save the new order.")
+            val error = runCatching { api.reorderChannels(guildId, wire) }.exceptionOrNull()
+            if (error != null) {
+                if (before != null) {
+                    _state.update { it.copy(channelsByGuild = it.channelsByGuild + (guildId to before)) }
+                }
+                reloadGuildChannelsSafe(guildId)
+                val refusal = (error as? com.zekktris.data.ApiException)?.takeIf { it.status in 400..499 }?.message
+                onError(if (refusal != null) "Couldn't save the new order: $refusal" else "Couldn't save the new order.")
             }
         }
     }
@@ -3983,9 +4086,18 @@ class AppStore(
         }
     }
 
-    fun deleteChannel(channelId: String, guildId: String) {
+    /** What to say when a channel change didn't go through: the server's own
+        reason when it refused, else [otherwise]. */
+    private fun whyNot(e: Throwable, otherwise: String): String =
+        (e as? com.zekktris.data.ApiException)?.takeIf { it.status in 400..499 }?.message ?: otherwise
+
+    fun deleteChannel(channelId: String, guildId: String, onError: (String) -> Unit = {}) {
         scope.launch {
-            runCatching { api.deleteChannel(channelId) }
+            runCatching { api.deleteChannel(channelId) }.onFailure { e ->
+                // It is still there, so stay in it.
+                onError(whyNot(e, "Couldn't delete it. Check your connection and try again."))
+                return@launch
+            }
             refreshGuildChannels(guildId)
             _state.update { if (it.selectedChannelId == channelId) it.copy(selectedChannelId = null) else it }
         }
@@ -4063,9 +4175,10 @@ class AppStore(
     /** Edit a channel/category. Name blank ignored; topic blank clears it.
         `parentId`: null = don't touch, JsonNull = move out of a category,
         JsonPrimitive = move into that category (so "None" actually un-parents). */
-    fun editChannel(channelId: String, guildId: String, name: String, topic: String, parentId: JsonElement?, nsfw: Boolean?, slowmode: Int?, onDone: (Boolean) -> Unit = {}) {
+    /** [onDone] gets null once saved, else why it wasn't (the server's words). */
+    fun editChannel(channelId: String, guildId: String, name: String, topic: String, parentId: JsonElement?, nsfw: Boolean?, slowmode: Int?, onDone: (String?) -> Unit = {}) {
         scope.launch {
-            val ch = runCatching {
+            val result = runCatching {
                 api.patchChannel(
                     channelId,
                     name = name.trim().ifBlank { null },
@@ -4074,9 +4187,9 @@ class AppStore(
                     nsfw = nsfw,
                     rateLimitPerUser = slowmode,
                 )
-            }.getOrNull()
-            if (ch != null) refreshGuildChannels(guildId)
-            onDone(ch != null)
+            }
+            if (result.isSuccess) refreshGuildChannels(guildId)
+            onDone(result.exceptionOrNull()?.let { whyNot(it, "Couldn't save the changes. Check your connection and try again.") })
         }
     }
 
@@ -4273,12 +4386,20 @@ class AppStore(
     suspend fun channelPermissions(channelId: String): List<com.zekktris.data.model.PermissionOverride> =
         runCatching { api.listChannelPermissions(channelId) }.getOrDefault(emptyList())
 
-    fun setChannelPermission(channelId: String, targetId: String, type: String, allow: String, deny: String, onDone: (Boolean) -> Unit = {}) {
-        scope.launch { onDone(runCatching { api.setChannelPermission(channelId, targetId, type, allow, deny) }.isSuccess) }
+    /** [onDone] gets null once the override is saved, else why it wasn't. */
+    fun setChannelPermission(channelId: String, targetId: String, type: String, allow: String, deny: String, onDone: (String?) -> Unit = {}) {
+        scope.launch {
+            val result = runCatching { api.setChannelPermission(channelId, targetId, type, allow, deny) }
+            onDone(result.exceptionOrNull()?.let { whyNot(it, "Couldn't save the override. Check your connection and try again.") })
+        }
     }
 
-    fun clearChannelPermission(channelId: String, targetId: String, type: String, onDone: (Boolean) -> Unit = {}) {
-        scope.launch { onDone(runCatching { api.deleteChannelPermission(channelId, targetId, type) }.isSuccess) }
+    /** [onDone] gets null once the override is gone, else why it isn't. */
+    fun clearChannelPermission(channelId: String, targetId: String, type: String, onDone: (String?) -> Unit = {}) {
+        scope.launch {
+            val result = runCatching { api.deleteChannelPermission(channelId, targetId, type) }
+            onDone(result.exceptionOrNull()?.let { whyNot(it, "Couldn't remove the override. Check your connection and try again.") })
+        }
     }
 
     // ---- pinned messages -----------------------------------------------------
@@ -5234,9 +5355,20 @@ class AppStore(
         }
     }
 
+    /**
+     * Change the password, then register this device for push again: the
+     * server signs out every other session, and may drop this device's own
+     * push registration along with theirs (see [PasswordChange]). Runs on the
+     * store's scope, so leaving the screen while the answer is on its way
+     * can't skip the registration once the server has changed the password.
+     */
     suspend fun changePassword(current: String, new: String): String? =
-        runCatching { api.changePassword(current, new) }
-            .fold({ null }, { securityError(it) })
+        scope.async {
+            PasswordChange.changeThenRegisterPush(
+                change = { api.changePassword(current, new) },
+                registerPush = { push.registerCurrentToken() },
+            )
+        }.await()?.let { securityError(it) }
 
     suspend fun changeUsername(username: String, currentPassword: String): String? =
         runCatching { api.changeUsername(username, currentPassword) }

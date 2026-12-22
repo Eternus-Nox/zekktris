@@ -328,11 +328,11 @@ the roster.
 ## 10. File uploads & CDN
 
 `multipart/form-data` uploads validate size/MIME, write to
-`${UPLOAD_DIR}/…/<snowflake>-<name>`, and return `{ id, url, size, contentType }`.
+`${UPLOAD_DIR}/<id>/<random key>/<name>`, and return `{ id, url, size, contentType }`.
 Images get `width`/`height` extracted via `sharp` (with a decompression-bomb
-pixel cap) and are recompressed to WebP. Files are public-read by URL (the
-URL contains a non-guessable snowflake; channel access is gated by *not handing
-out the URL*) — Discord's model. Caddy serves `/cdn/*` straight off the shared
+pixel cap) and are recompressed to WebP. Files are public-read by URL: the id
+can be guessed (it is a timestamp), the random key can't, so channel access is
+gated by *not handing out the URL* — Discord's model. Caddy serves `/cdn/*` straight off the shared
 `uploads` volume, falling back to the API for misses.
 
 Configurable limits: `MAX_UPLOAD_SIZE_MB` (default 100), `MAX_FILES_PER_MESSAGE`.

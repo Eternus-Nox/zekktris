@@ -119,8 +119,9 @@ describe.runIf(sharpAvailable)('saveUploadedFile decompression-bomb guard', () =
       const onDisk = await fs.stat(saved.diskPath);
       expect(onDisk.isFile()).toBe(true);
     } finally {
-      // Clean up the per-attachment dir this test wrote.
-      await fs.rm(path.dirname(saved.diskPath), { recursive: true, force: true });
+      // Clean up the per-attachment dir this test wrote (the file sits in a
+      // key folder inside it: UPLOAD_DIR/<id>/<key>/<name>).
+      await fs.rm(path.dirname(path.dirname(saved.diskPath)), { recursive: true, force: true });
     }
   });
 });

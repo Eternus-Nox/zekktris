@@ -16,11 +16,15 @@
  * scheduled messages, poll votes, reactions, pokes. Voice is covered at the
  * token: a muted account gets a non-publishing LiveKit grant (services/voice,
  * services/stage), and muting evicts it from any call it is already in.
+ *
+ * A muted person's bots and webhooks are muted with them, or making one would
+ * be all it takes to go on posting.
  */
 
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
+import { botOwner } from './botOwner';
 
 export type MuteDuration = '1h' | '1d' | '1w' | 'perm';
 
@@ -50,19 +54,24 @@ export function isCurrentlyMuted(
 }
 
 /**
- * The account's current mute, or null. One primary-key read — the same order
- * of cost as the supervision check every send already pays. Deliberately not
- * cached: an unmute must take effect on the very next message, and a cache
- * would need invalidating across API processes to guarantee that.
+ * The account's current mute, a bot's owner's included, or null. One
+ * primary-key read (two for a bot) — the same order of cost as the supervision
+ * check every send already pays. Deliberately not cached: an unmute must take
+ * effect on the very next message, and a cache would need invalidating across
+ * API processes to guarantee that.
  */
 export async function getInstanceMute(userId: bigint): Promise<{ until: Date | null } | null> {
   const [row] = await db
-    .select({ mutedAt: schema.users.mutedAt, mutedUntil: schema.users.mutedUntil })
+    .select({
+      own: { mutedAt: schema.users.mutedAt, mutedUntil: schema.users.mutedUntil },
+      owners: { mutedAt: botOwner.mutedAt, mutedUntil: botOwner.mutedUntil },
+    })
     .from(schema.users)
+    .leftJoin(botOwner, eq(botOwner.id, schema.users.botOwnerId))
     .where(eq(schema.users.id, userId))
     .limit(1);
-  if (!row || !isCurrentlyMuted(row)) return null;
-  return { until: row.mutedUntil };
+  const mute = [row?.own, row?.owners].find((m) => m && isCurrentlyMuted(m));
+  return mute ? { until: mute.mutedUntil } : null;
 }
 
 /** Throw INSTANCE_MUTED if the account is muted. Call on every "say something" path. */

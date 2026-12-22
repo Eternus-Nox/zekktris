@@ -329,7 +329,8 @@ phones notifications only arrive while the app is open.
 ```
 
 Migrations run automatically on API boot and are **not** undone by a rollback —
-that is what the pre-update backup is for. Local edits to tracked files (an
+the pre-update backup is there in case the previous version can't run on them.
+Local edits to tracked files (an
 `ops/livekit.yaml` interface filter, a compose tweak) are kept across the update
 and a rollback; if the update itself changes one of those files, the script
 stops before touching anything and tells you which.
@@ -347,6 +348,34 @@ Finish an interrupted update one of those two ways rather than with a manual
 next update would still treat the commit the interrupted one started from as
 the version to roll back to. If you did rebuild by hand, delete
 `.git/zekktris-update-unfinished`.
+
+### Going back to the previous version
+
+Go back **without** restoring the database: the previous version is meant to
+run on the newer schema, and everything written since the update stays. Restore
+the pre-update backup only if it doesn't work, and know that:
+
+- The restore script of the previous version may be the one on disk again. The
+  one before December 2026 left accounts untouched when restoring over a newer
+  database, and said it had restored them. Update first, then restore.
+- The December 2026 update moves older attachments under random keys in the
+  background (`docker compose logs api | grep "cdn re-key"`). A database from
+  before it doesn't know where they went, so they show as missing until you
+  update again, which finds them.
+- People who confirmed their email address while the previous version was
+  running count as unconfirmed for guardian requests and for "Forgot password"
+  afterwards. Once you have updated again, this makes up for it:
+
+  ```bash
+  sed -n '/^UPDATE /,/^--> /p' packages/db/migrations/0142_email_proven_at.sql | docker compose exec -T db psql -U commune -d commune
+  ```
+
+### Once, after the December 2026 update, behind Cloudflare
+
+Older attachments had guessable addresses that Cloudflare may still be serving
+from its cache. When the log says `cdn re-key finished`, use **Caching →
+Configuration → Purge Everything** once. (Not earlier, or the old addresses can
+be cached again.)
 
 ---
 
@@ -389,6 +418,7 @@ differently, run `./install.sh --reconfigure` afterwards.
 | Can register but never stay logged in | `COOKIE_SECURE` doesn't match `PUBLIC_URL` scheme. https→true, http→false. |
 | HTTPS cert never issues | DNS A record not pointing here, or ports 80/443 closed. `docker compose logs proxy`. |
 | API won't start | Check `docker compose logs api` — usually a bad `.env` value (e.g. equal JWT secrets, or a missing required var). |
+| An update rolls back every time, and the api's log looks healthy | That log is the previous version's. The new one's last lines are in the update's own output, just before "rolling the code back". Usually a value in `.env` it no longer accepts: compare `JWT_SECRET`, `JWT_REFRESH_SECRET` and `DB_PASSWORD` with `.env.example`, whose examples it refuses to start on. |
 | Joining voice says "Voice isn't set up on this server yet" (iPhone: "presence only", Android: "Voice not available") | LiveKit keys not set — see §5. |
 | Password reset says no email is configured | SMTP not configured — see §5. |
 | No admin account | `docker compose exec -w /app/apps/api api node --import tsx/esm scripts/create-admin.ts --email you@example.com` (see §3). |

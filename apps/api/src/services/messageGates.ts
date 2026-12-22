@@ -19,6 +19,7 @@ import { toGuildMember } from '../lib/dto';
 import { Permissions, hasPermission, computeMemberChannelPermissions } from './permissions';
 import { assertNotInstanceMuted } from './instanceMutes';
 import { isCurrentlyBanned } from './instanceBans';
+import { ownerMayAct } from './botOwner';
 import type { schema } from '../db';
 
 /** Our E2EE wire format: `zkE2EE/<version>:<base64>`. Used server-side only to
@@ -85,7 +86,10 @@ export async function enforceGuildParticipationGates(guildId: bigint, userId: bi
  * the message's recorded author): a webhook is not a member, so no role
  * exemptions apply, repeat_message is skipped (see automod.checkMessage),
  * and a block_and_timeout rule only blocks — it must not time out whoever
- * happened to create the webhook.
+ * happened to create the webhook. Nor do its checks cost the creator's time
+ * allowance: they cost the webhook's own and one all the creator's webhooks
+ * share (see CheckTimeBudget), so a busy webhook gets only its own executes
+ * refused, never the creator's messages.
  *
  * Pass `skipRepeatMessage` when `content` is not stored as message content
  * (a title, thread name, poll text, forward snapshot or bot command
@@ -97,14 +101,18 @@ export async function enforceGuildContentModeration(args: {
   channelId: bigint;
   userId: bigint;
   content: string;
+  /** Links the message carries outside its text (a webhook embed's), for
+   *  automod's link filter. */
+  links?: readonly string[];
   webhookId?: bigint;
   skipRepeatMessage?: boolean;
   /** The send's nonce, for automod's repeat_message (see checkMessage). */
   clientNonce?: string | null;
 }): Promise<void> {
-  const { guildId, channelId, userId, content, webhookId, skipRepeatMessage, clientNonce } = args;
+  const { guildId, channelId, userId, content, links, webhookId, skipRepeatMessage, clientNonce } =
+    args;
   const security = await import('./security');
-  await security.checkBannedWords({ userId, guildId, channelId, content });
+  const words = await security.checkBannedWords({ userId, guildId, channelId, content });
 
   const { checkMessage } = await import('./automod');
   const roleIds = webhookId !== undefined ? [] : await membersSvc.getMemberRoleIds(guildId, userId);
@@ -113,11 +121,15 @@ export async function enforceGuildContentModeration(args: {
     channelId,
     userId,
     content,
+    links,
     memberRoleIds: roleIds,
     webhookId,
     skipRepeatMessage,
     clientNonce,
   });
+  // Only now: a message refused above for want of time to check it is tried
+  // again, and each try would leave staff an entry for something never sent.
+  words.logWatched();
   if (!violation) return;
 
   let timeoutApplied = false;
@@ -237,16 +249,30 @@ export async function enforceGuildSendGates(args: {
   // Instance security (Admin → Security): spam throttle, then banned words +
   // automod. Guild plaintext only — E2EE/DMs are exempt by design.
   const security = await import('./security');
-  await security.checkSpam({ userId, guildId, channelId: channel.id });
-  await enforceGuildContentModeration({ guildId, channelId: channel.id, userId, content, clientNonce });
-  if (extraText) {
+  const uncount = await security.checkSpam({ userId, guildId, channelId: channel.id });
+  try {
     await enforceGuildContentModeration({
       guildId,
       channelId: channel.id,
       userId,
-      content: extraText,
-      skipRepeatMessage: true,
+      content,
+      clientNonce,
     });
+    if (extraText) {
+      await enforceGuildContentModeration({
+        guildId,
+        channelId: channel.id,
+        userId,
+        content: extraText,
+        skipRepeatMessage: true,
+      });
+    }
+  } catch (err) {
+    // Refused because there was no time to check it (automod's 429), not for
+    // what it says: nothing was sent and the sender is told to try again, so
+    // it isn't a message to count towards the spam throttle.
+    if (err instanceof AppError && err.code === 'RATE_LIMITED') uncount();
+    throw err;
   }
 }
 
@@ -262,14 +288,20 @@ export async function enforceScheduledFireGates(args: {
   channel: schema.Channel;
   authorId: bigint;
   /** The author's user row (null if it no longer exists). */
-  author: Pick<schema.User, 'bannedAt' | 'bannedUntil' | 'deletedAt'> | null;
+  author: Pick<schema.User, 'id' | 'isBot' | 'bannedAt' | 'bannedUntil' | 'deletedAt'> | null;
   content: string;
 }): Promise<void> {
   const { channel, authorId, author, content } = args;
   // requireAuth refuses every live send from a banned or deleted account; the
   // worker has no request, so apply the same predicate here. An expired timed
   // ban is not a ban (isCurrentlyBanned), so its queued messages still post.
-  if (!author || isCurrentlyBanned(author) || author.deletedAt !== null) {
+  // A bot's token stops working with its owner, and so do its queued messages.
+  if (
+    !author ||
+    isCurrentlyBanned(author) ||
+    author.deletedAt !== null ||
+    !(await ownerMayAct(author))
+  ) {
     throw new Error('Account unavailable');
   }
   await assertNotInstanceMuted(authorId);

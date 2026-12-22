@@ -26,6 +26,7 @@ import { Plus, Trash, Search, X } from '../lib/icons';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
 import { Portal } from '../lib/Portal';
+import { syncChannelToCategory } from '../lib/channelOverrideSync';
 import {
   PERMISSIONS,
   PERMISSION_GROUPS,
@@ -73,9 +74,8 @@ export function ChannelPermissionsTab({ channel }: { channel: Channel }) {
     id: string;
   } | null>(null);
   const [picking, setPicking] = useState(false);
-  // Tracks the in-flight "sync to category" loop. Disables the button
-  // while the per-override DELETE calls are still pending so the user
-  // can't fire it twice.
+  // Tracks the in-flight "sync to category" request. Disables the button
+  // while it is pending so the user can't fire it twice.
   const [syncing, setSyncing] = useState(false);
 
   const guildId = channel.guildId;
@@ -170,26 +170,11 @@ export function ChannelPermissionsTab({ channel }: { channel: Channel }) {
       `its permissions directly from the category.`,
     )) return;
     setSyncing(true);
-    let failed = 0;
-    // Snapshot before mutating so concurrent additions during the
-    // loop don't cause us to delete fresh ones.
-    const snapshot = [...overrides];
-    for (const o of snapshot) {
-      try {
-        await rest.deleteChannelOverride(channel.id, o.targetId, o.targetType);
-      } catch {
-        failed += 1;
-      }
-    }
+    // One request: the server removes every override or none of them.
+    const result = await syncChannelToCategory(rest, channel.id);
     setSyncing(false);
-    if (failed > 0) {
-      toasts.push(
-        `Synced with ${failed} override${failed === 1 ? '' : 's'} that couldn't be removed`,
-        'error',
-      );
-    } else {
-      toasts.push('Synced to category', 'success');
-    }
+    toasts.push(result.message, result.ok ? 'success' : 'error');
+    if (result.ok) setSelectedTarget(null);
     void refresh();
   }
 

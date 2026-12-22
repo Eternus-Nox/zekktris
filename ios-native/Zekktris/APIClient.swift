@@ -12,6 +12,9 @@ struct APIError: LocalizedError {
     /// The error body's `details.reason`, where the server gives one — a
     /// send's 409: "deleted" (sent, then deleted) or "already_sent".
     var reason: String? = nil
+    /// The error body's machine-readable `code` ("EMAIL_NOT_VERIFIED",
+    /// "RATE_LIMITED", …), where the server gives one.
+    var code: String? = nil
     var errorDescription: String? { message }
 }
 
@@ -86,6 +89,11 @@ final class APIClient {
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 60
         cfg.waitsForConnectivity = false
+        // No URL cache. The default is URLCache.shared, whose disk tier would
+        // keep API answers (message history, the account email, session
+        // lists, webhook tokens) in Library/Caches past sign-out. Nothing
+        // here is meant to be served from a cache anyway.
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
     /// Multipart uploads (attachments, voice messages, avatars, emoji) get
@@ -106,6 +114,8 @@ final class APIClient {
         // The whole upload, body plus response.
         cfg.timeoutIntervalForResource = 15 * 60
         cfg.waitsForConnectivity = false
+        // Off the disk cache too, like the session above.
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
     private let decoder = JSONDecoder()
@@ -293,7 +303,8 @@ final class APIClient {
                     ? "Enter your two-factor code."
                     : (Self.extractError(data) ?? "Request failed (\(http.statusCode))"),
                 requires2FA: needs2FA,
-                reason: Self.extractReason(data)
+                reason: Self.extractReason(data),
+                code: Self.extractCode(data)
             )
         }
         // A caller that reads the answer's headers (messages: its Date).
@@ -377,7 +388,9 @@ final class APIClient {
             return try await sendVoid(method, path, bodyData: bodyData, authorized: authorized, isRetry: true)
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw APIError(status: http.statusCode, message: Self.extractError(data) ?? "Request failed (\(http.statusCode))")
+            throw APIError(status: http.statusCode,
+                           message: Self.extractError(data) ?? "Request failed (\(http.statusCode))",
+                           code: Self.extractCode(data))
         }
     }
 
@@ -444,6 +457,13 @@ final class APIClient {
               let e = obj["error"] as? [String: Any],
               let details = e["details"] as? [String: Any] else { return nil }
         return details["reason"] as? String
+    }
+
+    /// `{"error": {"code": …}}` (APIError.code).
+    private static func extractCode(_ data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let e = obj["error"] as? [String: Any] else { return nil }
+        return e["code"] as? String
     }
 
     // ── Auth ──────────────────────────────────────────────────────────────
@@ -559,6 +579,23 @@ final class APIClient {
     func resetPassword(token: String, newPassword: String) async throws {
         let body = try JSONSerialization.data(withJSONObject: ["token": token, "newPassword": newPassword])
         try await sendVoid("POST", "/auth/reset-password", bodyData: body, authorized: false)
+    }
+
+    // ── Email confirmation ──────────────────────────────────────────────────
+    /// [public] Whether this server makes accounts confirm their email address
+    /// (it does when it can send mail).
+    func emailVerificationRequired() async throws -> Bool {
+        struct Wrap: Decodable { let required: Bool }
+        let w: Wrap = try await send("GET", "/auth/email-verification-required", authorized: false)
+        return w.required
+    }
+
+    /// [authed] Mail the account's address a fresh confirmation link, which
+    /// opens the web app. The server answers 429 when asked too often, and 400
+    /// when the address is already confirmed or it can't send mail. Another
+    /// authed route under `/auth/`, hence the explicit refresh-and-replay.
+    func resendVerificationEmail() async throws {
+        let _: OkWrap = try await sendAuthRouteAuthorized("/auth/resend-verification", bodyData: Data("{}".utf8))
     }
 
     func register(email: String, username: String, displayName: String, password: String, dateOfBirth: String, code: String? = nil) async throws -> AuthSession {
@@ -2022,8 +2059,14 @@ extension APIClient {
         try await sendVoid("DELETE", "/invites/\(code)")
     }
 
-    func changePassword(currentPassword: String, newPassword: String) async throws {
-        let body: [String: Any] = ["currentPassword": currentPassword, "newPassword": newPassword]
+    /// `registersPushAgain` promises that this phone sends its push tokens
+    /// again afterwards, so the server may drop them with everyone else's.
+    func changePassword(currentPassword: String, newPassword: String, registersPushAgain: Bool) async throws {
+        let body: [String: Any] = [
+            "currentPassword": currentPassword,
+            "newPassword": newPassword,
+            "registersPushAgain": registersPushAgain,
+        ]
         let data = try JSONSerialization.data(withJSONObject: body)
         try await sendVoid("POST", "/users/@me/password", bodyData: data)
     }

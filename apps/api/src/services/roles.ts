@@ -18,39 +18,21 @@ import { db, schema } from '../db';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { writeAudit } from './audit';
-import { Permissions } from '@zekktris/shared/permissions';
+import { PARTICIPATION_PERMISSIONS } from './permissions';
+
+/** True when `perms` carries any bit a self-assignable role must not have.
+    selfAssignRole grants a flagged role to any member with NO permission or
+    hierarchy check, so it may only take part (PARTICIPATION_PERMISSIONS). */
+function carriesPrivilegedBits(perms: bigint): boolean {
+  return (perms & ~PARTICIPATION_PERMISSIONS) !== 0n;
+}
 
 /**
- * Permission bits a self-assignable role MAY carry. selfAssignRole grants a
- * flagged role to any member with NO permission or hierarchy check, so this
- * is an ALLOWLIST of harmless participation-level bits (channel access,
- * messaging, voice participation) rather than a denylist of known-dangerous
- * ones — a denylist silently opens a hole every time a new permission bit is
- * added to the enum (which is exactly how MANAGE_THREADS, MOVE_MEMBERS,
- * MENTION_EVERYONE, VIEW_AUDIT_LOG et al. became self-grantable). Anything
- * not listed here — every MANAGE_*, kick/ban/timeout, mute/deafen/move,
- * audit-log access, @everyone mentions, priority speaker — is refused.
+ * Most roles one guild holds, @everyone included: what a guild backup can
+ * carry. The routes that take a list of role ids (a member's role set, a
+ * reorder) cap it at this, so no real guild's full list is ever refused.
  */
-const SELF_ASSIGNABLE_ALLOWED_PERMS =
-  Permissions.VIEW_CHANNEL |
-  Permissions.READ_MESSAGE_HISTORY |
-  Permissions.SEND_MESSAGES |
-  Permissions.ATTACH_FILES |
-  Permissions.EMBED_LINKS |
-  Permissions.ADD_REACTIONS |
-  Permissions.USE_EXTERNAL_EMOJIS |
-  Permissions.CREATE_INVITE |
-  Permissions.CHANGE_NICKNAME |
-  Permissions.CONNECT |
-  Permissions.SPEAK |
-  Permissions.USE_VAD |
-  Permissions.STREAM |
-  Permissions.USE_EMBEDDED_ACTIVITIES;
-
-/** True when `perms` carries any bit a self-assignable role must not have. */
-function carriesPrivilegedBits(perms: bigint): boolean {
-  return (perms & ~SELF_ASSIGNABLE_ALLOWED_PERMS) !== 0n;
-}
+export const MAX_GUILD_ROLES = 1000;
 
 export interface CreateRoleInput {
   guildId: bigint;
@@ -73,6 +55,15 @@ export async function createRole(input: CreateRoleInput) {
   // they'd just made. Positions are non-unique (ties broken by id), so
   // a fixed 1 needs no renumbering of existing roles.
   const nextPosition = 1;
+
+  // Keep every guild's full role list within the routes' list caps.
+  const [count] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(schema.roles)
+    .where(eq(schema.roles.guildId, input.guildId));
+  if (Number(count?.n ?? 0) >= MAX_GUILD_ROLES) {
+    throw errors.badRequest(`A server can have at most ${MAX_GUILD_ROLES} roles`);
+  }
 
   const id = nextSnowflake();
   const [role] = await db

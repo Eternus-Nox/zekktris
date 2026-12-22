@@ -1,17 +1,26 @@
 /**
  * CDN router
  * ----------
- * Streams attachment files from disk. Mounted at /cdn.
+ * Streams stored files from disk. Mounted at /cdn.
  *
- * In production this should be bypassed: Caddy serves /cdn/* directly off
- * the volume for performance. But Caddy can't enforce per-channel
- * permission checks, so when MAX security matters (private servers) you'd
- * leave this Node-served. The trade-off is documented in the deploy
- * instructions; the default docker-compose lets Caddy serve directly.
+ * In production Caddy serves /cdn/* straight off the upload volume
+ * (ops/Caddyfile) and only a file that isn't on disk reaches this handler;
+ * in dev it serves everything.
  *
- * Auth model: requires a Bearer token. The caller must have VIEW_CHANNEL
- * on the channel that owns the message that owns the attachment. For DM
- * attachments, the caller must be a recipient.
+ * Access model: public-read by URL, like Discord's CDN. Browsers can't attach
+ * a Bearer token to <img>/<audio>, so there is no per-channel check here.
+ * What keeps a private file private is that its URL can't be guessed: every
+ * file saved now lives at /cdn/<id>/<key>/<name>, where <key> is 128 random
+ * bits (services/uploads.ts). Public files saved before keys (avatars, emoji,
+ * server images...) keep their older /cdn/<id>/<name> URLs; message
+ * attachments saved then are moved under a key once, after boot
+ * (services/cdnRekey.ts), and their old URL stops working. A file is only
+ * served at the exact URL stored for it (attachment row, avatar, emoji,
+ * sticker, guild image).
+ *
+ * Caching is `private`: browsers keep their copy for a year, shared caches
+ * such as Cloudflare keep none, so a deleted or moderated file stops being
+ * served once it is gone from disk instead of living on at the edge.
  */
 
 import { Hono, type Context } from 'hono';
@@ -25,14 +34,10 @@ import { errors } from '../errors';
 import * as uploads from '../services/uploads';
 
 export const cdnRouter = new Hono();
-// CDN is public-read. Browsers can't attach a Bearer token to <img>
-// or <audio> requests, so requiring auth here would mean avatars,
-// voice messages, attachments, emoji, and stickers all fail to render
-// for the user that uploaded them. URLs are snowflake-namespaced and
-// not enumerable in practice, matching Discord's CDN model. The
-// trade-off: anyone who obtains a URL can fetch it, so message
-// attachments are private up to URL secrecy, not up to channel
-// permissions. v1 deliberate.
+
+/** Browsers may keep a file for a year (its URL never changes content);
+ *  shared caches may not keep it at all. See the header comment. */
+export const CDN_CACHE_CONTROL = 'private, max-age=31536000, immutable';
 
 /**
  * Map an avatar filename's extension to a content type. We accept
@@ -136,274 +141,168 @@ function applyCdnHeaders(
   c.header('X-Content-Type-Options', 'nosniff');
 }
 
+/** Stream one stored file with the CDN headers, or 404 if it's not on disk. */
+async function sendStoredFile(
+  c: Context,
+  attachmentId: bigint,
+  key: string | null,
+  name: string,
+  contentType: string,
+): Promise<Response> {
+  const opened = await uploads.openAttachmentForRead(attachmentId, name, key);
+  // Row exists but file is gone — honest 404 rather than a hang.
+  if (!opened) throw errors.notFound('Attachment file');
+  applyCdnHeaders(c, {
+    contentType,
+    size: opened.size,
+    filename: name,
+    cacheControl: CDN_CACHE_CONTROL,
+  });
+  return stream(c, async (s) => {
+    // Node's fs.createReadStream is async-iterable.
+    for await (const chunk of opened.stream as AsyncIterable<Buffer>) {
+      await s.write(chunk);
+    }
+  });
+}
+
+/**
+ * Serve /cdn/<id>[/<key>]/<name>, but only when that exact URL is one the
+ * upload flow stored. `key` is null for an older keyless URL. `name` is the
+ * decoded filename (Hono decodes path params once; don't decode it again).
+ */
+async function serveCdnFile(
+  c: Context,
+  attachmentId: bigint,
+  key: string | null,
+  name: string,
+): Promise<Response> {
+  // Look up attachment + parent message + channel.
+  const rows = await db
+    .select({
+      attachment: schema.attachments,
+      message: schema.messages,
+      channel: schema.channels,
+    })
+    .from(schema.attachments)
+    .innerJoin(schema.messages, eq(schema.messages.id, schema.attachments.messageId))
+    .innerJoin(schema.channels, eq(schema.channels.id, schema.messages.channelId))
+    .where(eq(schema.attachments.id, attachmentId))
+    .limit(1);
+  const r = rows[0];
+
+  if (!r) {
+    // Avatars, banners, emoji, stickers and guild images share the
+    // /cdn/<id>/... URL space (and ${UPLOAD_DIR}/<id>/ on disk) but have no
+    // attachment row. They are found by their stored URL. Rebuilding it from
+    // the decoded name with encodeURIComponent gives the exact form the
+    // upload flow stored, so a name with spaces, `&` or `+` still matches.
+    const requestedUrl = uploads.cdnUrlFor(attachmentId, key, name);
+
+    // ── User avatar / banner ────────────────────────────────────────────
+    // Public: any client showing a profile needs the image, and `<img>`
+    // requests can't carry auth. Matching bannerUrl too is what makes
+    // `<img src={user.bannerUrl}>` return a body.
+    const userRows = await db
+      .select({ id: schema.users.id })
+      .from(schema.users)
+      .where(
+        or(eq(schema.users.avatarUrl, requestedUrl), eq(schema.users.bannerUrl, requestedUrl)),
+      )
+      .limit(1);
+    if (userRows[0]) {
+      // Avatar/banner content type isn't stored anywhere — the upload
+      // routes restrict to png/jpg/gif/webp, so the extension is reliable.
+      return sendStoredFile(c, attachmentId, key, name, avatarContentTypeFromName(name));
+    }
+
+    // ── Emoji ───────────────────────────────────────────────────────────
+    // Public CDN — no membership check (browsers can't auth img tags).
+    const { getGuildEmojiByUrl } = await import('../services/emojis');
+    if (await getGuildEmojiByUrl(requestedUrl)) {
+      return sendStoredFile(c, attachmentId, key, name, avatarContentTypeFromName(name));
+    }
+
+    // ── Sticker ─────────────────────────────────────────────────────────
+    // Same shape as emoji. A future "replace image" feature must allocate a
+    // new URL to stay cache-coherent.
+    const { getStickerByUrl } = await import('../services/stickers');
+    if (await getStickerByUrl(requestedUrl)) {
+      return sendStoredFile(c, attachmentId, key, name, avatarContentTypeFromName(name));
+    }
+
+    // ── Guild icon / banner ─────────────────────────────────────────────
+    // Uploaded via POST /guilds/:id/icon and /banner. Public-read like
+    // avatars: any client showing a server tile needs the image.
+    const guildImageRows = await db
+      .select({ id: schema.guilds.id })
+      .from(schema.guilds)
+      .where(or(eq(schema.guilds.iconUrl, requestedUrl), eq(schema.guilds.bannerUrl, requestedUrl)))
+      .limit(1);
+    if (guildImageRows[0]) {
+      return sendStoredFile(c, attachmentId, key, name, avatarContentTypeFromName(name));
+    }
+
+    throw errors.notFound('Attachment');
+  }
+
+  // ── Message attachment ──────────────────────────────────────────────
+  // Both the filename and the key must be the stored ones. The key check is
+  // what keeps a keyed file from being fetched at the guessable keyless URL
+  // /cdn/<id>/<name> (or with some other key), including an older attachment
+  // the re-key has moved since: its row has a key now, so its old URL is a
+  // 404 here, and in production Caddy finds no file there any more and asks
+  // this handler. One the re-key hasn't reached yet is served where it is.
+  //
+  // Permission gate intentionally OMITTED: see the header comment. Channel
+  // gating would need Bearer auth on every <img>/<audio>, which browsers
+  // don't attach.
+  if (name !== r.attachment.filename || uploads.storageKeyOfCdnUrl(r.attachment.url) !== key) {
+    throw errors.notFound('Attachment');
+  }
+  return sendStoredFile(c, attachmentId, key, r.attachment.filename, r.attachment.contentType);
+}
+
+// filename can have a wide range of characters; we don't validate strictly
+// here since the stored URL is the authority.
+const filenameParam = z.string().min(1).max(512);
+
+// Older keyless URLs: /cdn/<id>/<name>.
 cdnRouter.get(
   '/:attachmentId/:filename',
+  validate('param', z.object({ attachmentId: snowflakeSchema, filename: filenameParam })),
+  async (c) => {
+    const { attachmentId, filename } = c.req.valid('param');
+    const id = BigInt(attachmentId);
+    // A stored name never contains "/", so one here is a keyed path whose
+    // slash was sent as %2F (the web admin storage preview encodes the whole
+    // "<key>/<name>"). Caddy serves that form too; treat it the same.
+    const slash = filename.indexOf('/');
+    if (slash !== -1) {
+      const key = filename.slice(0, slash);
+      const name = filename.slice(slash + 1);
+      if (!uploads.isStorageKey(key) || !name || name.includes('/')) {
+        throw errors.notFound('Attachment');
+      }
+      return serveCdnFile(c, id, key, name);
+    }
+    return serveCdnFile(c, id, null, filename);
+  },
+);
+
+// Current URLs: /cdn/<id>/<key>/<name>.
+cdnRouter.get(
+  '/:attachmentId/:key/:filename',
   validate(
     'param',
     z.object({
       attachmentId: snowflakeSchema,
-      // filename can have a wide range of characters; we don't validate
-      // strictly here since the disk filename is the authority.
-      filename: z.string().min(1).max(512),
+      key: z.string().regex(uploads.STORAGE_KEY_PATTERN),
+      filename: filenameParam,
     }),
   ),
   async (c) => {
-    const { attachmentId: aid, filename } = c.req.valid('param');
-    const attachmentId = BigInt(aid);
-
-    // Look up attachment + parent message + channel.
-    const rows = await db
-      .select({
-        attachment: schema.attachments,
-        message: schema.messages,
-        channel: schema.channels,
-      })
-      .from(schema.attachments)
-      .innerJoin(schema.messages, eq(schema.messages.id, schema.attachments.messageId))
-      .innerJoin(schema.channels, eq(schema.channels.id, schema.messages.channelId))
-      .where(eq(schema.attachments.id, attachmentId))
-      .limit(1);
-    const r = rows[0];
-
-    // ── User avatar/banner fallback ───────────────────────────────────
-    // Avatars and banners share the /cdn/<id>/<file> URL space with
-    // message attachments for storage simplicity — all go to
-    // ${UPLOAD_DIR}/<id>/<file> on disk — but they DON'T have an
-    // attachment row (profile images aren't anchored to a message).
-    // When the join above misses, we check whether some user has this
-    // exact URL as either their avatarUrl or bannerUrl; if so, the
-    // file is a profile image and any client may fetch it. Matching
-    // both fields here is what makes `<img src={user.bannerUrl}>`
-    // actually return a body — without the bannerUrl branch this
-    // query missed and the request fell all the way through to a
-    // 404, leaving the banner area blank in profile cards and
-    // settings previews.
-    if (!r) {
-      // Re-encode the filename to match the form stored in the DB.
-      //
-      // Hono auto-decodes path parameters: a request for
-      // `/cdn/123/geth%20discord%20image.jpg` arrives with
-      // `filename = "geth discord image.jpg"` (raw spaces). But
-      // saveUploadedFile stored the avatar/icon/emoji/etc. URLs
-      // using `encodeURIComponent`, so the DB has the %20 form.
-      //
-      // Comparing the raw-spaces rebuild against the encoded stored
-      // URL via eq() never matches, and every file with a space,
-      // ampersand, plus, or other URL-significant character in its
-      // filename silently 404s. Encoding the filename back to its
-      // canonical form makes the lookup deterministic.
-      const requestedUrl = `/cdn/${attachmentId.toString()}/${encodeURIComponent(filename)}`;
-      const userRows = await db
-        .select()
-        .from(schema.users)
-        .where(
-          or(
-            eq(schema.users.avatarUrl, requestedUrl),
-            eq(schema.users.bannerUrl, requestedUrl),
-          ),
-        )
-        .limit(1);
-      const u = userRows[0];
-      if (u) {
-        const decoded = decodeURIComponent(filename);
-        // Reconstruct the disk filename. Either avatarUrl OR
-        // bannerUrl might be the match — pick whichever one equals
-        // the requested URL so the encoded-name comparison below
-        // checks the field that actually authorized this fetch.
-        const matchedUrl = u.avatarUrl === requestedUrl ? u.avatarUrl : u.bannerUrl;
-        const expectedEncoded = matchedUrl?.split('/').pop() ?? '';
-        if (encodeURIComponent(decoded) !== expectedEncoded) {
-          throw errors.notFound('Attachment');
-        }
-        const opened = await uploads.openAttachmentForRead(attachmentId, decoded);
-        if (!opened) throw errors.notFound('Attachment file');
-        // Avatar/banner content type isn't stored anywhere — sniff
-        // from the extension. The upload routes restrict to
-        // png/jpg/gif/webp so the extension is reliable.
-        const contentType = avatarContentTypeFromName(decoded);
-        applyCdnHeaders(c, {
-          contentType,
-          size: opened.size,
-          filename: decoded,
-          // URL is content-addressed by snowflake attachmentId — a
-          // new avatar produces a new URL, and the upload routes
-          // clean up the old file. So a given URL is truly immutable
-          // for its entire lifetime. immutable + 1 year removes the
-          // revalidation round-trip on every repeat visit.
-          cacheControl: 'public, max-age=31536000, immutable',
-        });
-        return stream(c, async (s) => {
-          const reader = opened.stream as NodeJS.ReadableStream & {
-            [Symbol.asyncIterator]?: () => AsyncIterableIterator<Buffer>;
-          };
-          for await (const chunk of reader as AsyncIterable<Buffer>) {
-            await s.write(chunk);
-          }
-        });
-      }
-
-      // ── Emoji fallback ────────────────────────────────────────────────
-      // Third storage class living under /cdn/<id>/<file>: custom guild
-      // emoji. Visibility is scoped to members of the owning guild —
-      // non-members shouldn't be able to fetch a guild's emoji either
-      // by direct enumeration or by URL leak. Otherwise the URL shape
-      // and filename-roundtrip guard mirror the avatar path.
-      const { getGuildEmojiByUrl } = await import('../services/emojis');
-      const emoji = await getGuildEmojiByUrl(requestedUrl);
-      if (emoji) {
-        const decoded = decodeURIComponent(filename);
-        const expectedEncoded = emoji.url.split('/').pop() ?? '';
-        if (encodeURIComponent(decoded) !== expectedEncoded) {
-          throw errors.notFound('Attachment');
-        }
-        // Public CDN — no membership check (browsers can't auth img tags).
-        const opened = await uploads.openAttachmentForRead(attachmentId, decoded);
-        if (!opened) throw errors.notFound('Attachment file');
-        // Emoji content type from extension — same upload allow-list as
-        // avatars plus we know GIFs are valid here too.
-        const contentType = avatarContentTypeFromName(decoded);
-        applyCdnHeaders(c, {
-          contentType,
-          size: opened.size,
-          filename: decoded,
-          // URL is content-addressed by snowflake — rename doesn't
-          // change the URL (only the shortcode), so cache hard.
-          cacheControl: 'public, max-age=31536000, immutable',
-        });
-        return stream(c, async (s) => {
-          const reader = opened.stream as NodeJS.ReadableStream & {
-            [Symbol.asyncIterator]?: () => AsyncIterableIterator<Buffer>;
-          };
-          for await (const chunk of reader as AsyncIterable<Buffer>) {
-            await s.write(chunk);
-          }
-        });
-      }
-
-      // ── Sticker fallback ──────────────────────────────────────────────
-      // Fourth storage class. Same shape as emoji — guild-scoped
-      // visibility, members-only fetch. URL content-addressed by
-      // snowflake; a future "replace image" feature must allocate a
-      // new URL to stay cache-coherent.
-      const { getStickerByUrl } = await import('../services/stickers');
-      const sticker = await getStickerByUrl(requestedUrl);
-      if (sticker) {
-        const decoded = decodeURIComponent(filename);
-        const expectedEncoded = sticker.url.split('/').pop() ?? '';
-        if (encodeURIComponent(decoded) !== expectedEncoded) {
-          throw errors.notFound('Attachment');
-        }
-        // Public CDN — no membership check (browsers can't auth img tags).
-        const opened = await uploads.openAttachmentForRead(attachmentId, decoded);
-        if (!opened) throw errors.notFound('Attachment file');
-        const contentType = avatarContentTypeFromName(decoded);
-        applyCdnHeaders(c, {
-          contentType,
-          size: opened.size,
-          filename: decoded,
-          cacheControl: 'public, max-age=31536000, immutable',
-        });
-        return stream(c, async (s) => {
-          const reader = opened.stream as NodeJS.ReadableStream & {
-            [Symbol.asyncIterator]?: () => AsyncIterableIterator<Buffer>;
-          };
-          for await (const chunk of reader as AsyncIterable<Buffer>) {
-            await s.write(chunk);
-          }
-        });
-      }
-
-      // ── Guild icon / banner fallback ──────────────────────────────────
-      // Fifth storage class. Guild icons and banners are uploaded via
-      // POST /guilds/:id/icon and /guilds/:id/banner — they share the
-      // /cdn/<id>/<file> URL space with everything else but don't
-      // attach to a message, user avatar, emoji, or sticker. We look
-      // them up by matching the requested URL against guilds.iconUrl
-      // and guilds.bannerUrl. Public-read like avatars: any client
-      // displaying a server tile or banner needs to fetch the image,
-      // and `<img>` requests can't carry auth.
-      const guildImageRows = await db
-        .select({
-          iconUrl: schema.guilds.iconUrl,
-          bannerUrl: schema.guilds.bannerUrl,
-        })
-        .from(schema.guilds)
-        .where(or(eq(schema.guilds.iconUrl, requestedUrl), eq(schema.guilds.bannerUrl, requestedUrl)))
-        .limit(1);
-      const guildImage = guildImageRows[0];
-      if (guildImage) {
-        const decoded = decodeURIComponent(filename);
-        const expectedEncoded =
-          (guildImage.iconUrl === requestedUrl ? guildImage.iconUrl : guildImage.bannerUrl)
-            ?.split('/')
-            .pop() ?? '';
-        if (encodeURIComponent(decoded) !== expectedEncoded) {
-          throw errors.notFound('Attachment');
-        }
-        const opened = await uploads.openAttachmentForRead(attachmentId, decoded);
-        if (!opened) throw errors.notFound('Attachment file');
-        const contentType = avatarContentTypeFromName(decoded);
-        applyCdnHeaders(c, {
-          contentType,
-          size: opened.size,
-          filename: decoded,
-          // Guild icons/banners are content-addressed by snowflake;
-          // updates produce new URLs and updateGuild cleans up the
-          // old file. URL is immutable for its lifetime.
-          cacheControl: 'public, max-age=31536000, immutable',
-        });
-        return stream(c, async (s) => {
-          const reader = opened.stream as NodeJS.ReadableStream & {
-            [Symbol.asyncIterator]?: () => AsyncIterableIterator<Buffer>;
-          };
-          for await (const chunk of reader as AsyncIterable<Buffer>) {
-            await s.write(chunk);
-          }
-        });
-      }
-
-      throw errors.notFound('Attachment');
-    }
-
-    // ── Message-attachment path ────────────────────────────────────────
-    // Verify the URL filename matches the stored filename — prevents enumerating
-    // attachments by guessing IDs and trying arbitrary filenames.
-    if (decodeURIComponent(filename) !== r.attachment.filename) {
-      throw errors.notFound('Attachment');
-    }
-
-    // Permission gate intentionally OMITTED. CDN is public-read by URL
-    // possession — same model as Discord's CDN. Channel-permission gating
-    // would require Bearer auth on every <img>/<audio>, which browsers
-    // don't attach. URLs include a 64-bit snowflake and the original
-    // filename, both of which must match exactly, so blind enumeration
-    // is impractical.
-
-    const opened = await uploads.openAttachmentForRead(attachmentId, r.attachment.filename);
-    if (!opened) {
-      // Row exists but file is gone — honest 404 rather than a hang.
-      throw errors.notFound('Attachment file');
-    }
-
-    applyCdnHeaders(c, {
-      contentType: r.attachment.contentType,
-      size: opened.size,
-      filename: r.attachment.filename,
-      // Content-addressed (id is immutable), so cache for a year like
-      // the avatar/banner/emoji classes — repeat loads stay in the
-      // browser cache and never hit the server.
-      cacheControl: 'public, max-age=31536000, immutable',
-    });
-
-    return stream(c, async (s) => {
-      // Pipe the read stream into Hono's body writer.
-      const reader = opened.stream as NodeJS.ReadableStream & {
-        [Symbol.asyncIterator]?: () => AsyncIterableIterator<Buffer>;
-      };
-      // Node's fs.createReadStream is async-iterable.
-      for await (const chunk of reader as AsyncIterable<Buffer>) {
-        await s.write(chunk);
-      }
-    });
+    const { attachmentId, key, filename } = c.req.valid('param');
+    return serveCdnFile(c, BigInt(attachmentId), key, filename);
   },
 );

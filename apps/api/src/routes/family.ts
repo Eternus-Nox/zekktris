@@ -20,7 +20,8 @@ import { db, schema } from '../db';
 import { validate } from '../lib/validate';
 import { RateLimiter } from '../lib/rateLimit';
 import { requireAuth, requireUserId } from '../auth/middleware';
-import { snowflakeSchema } from '../lib/validation';
+import { codedError } from '../lib/clientCodes';
+import { newEmailSchema, snowflakeSchema } from '../lib/validation';
 import { errors } from '../errors';
 import { toAttachment } from '../lib/dto';
 import * as supervision from '../services/supervision';
@@ -59,6 +60,8 @@ familyRouter.post(
   },
 );
 
+// :otherId is the other account's id, or for a child's own guardian invite the
+// handle /family/me shows in its place.
 familyRouter.delete(
   '/family/links/:otherId',
   requireAuth,
@@ -71,13 +74,18 @@ familyRouter.delete(
   },
 );
 
-// Child invites a parent to supervise them, BY EMAIL. If that email already
-// has an account, a pending child-initiated link is created for the parent to
-// accept; otherwise we email them an invite to sign up.
+// Child invites a parent to supervise them, BY EMAIL. If an account has
+// proven that address (users.email_proven_at), a pending child-initiated link
+// is created for the parent to accept; otherwise we email the address, asking
+// its owner to confirm it (or to sign up with it) and have the invite sent
+// again.
+// Only an unlinked minor may ask, the answer is the same either way, and the
+// service caps it per child and per address (requestParentByEmail).
 familyRouter.post(
   '/family/request-parent',
   requireAuth,
-  validate('json', z.object({ email: z.string().trim().email().max(254) })),
+  // newEmailSchema: an invite to a reserved domain could never be delivered.
+  validate('json', z.object({ email: newEmailSchema })),
   async (c) => {
     const userId = requireUserId(c);
     const rl = await linkRl.consume(userId.toString());
@@ -88,7 +96,9 @@ familyRouter.post(
   },
 );
 
-// Parent accepts a child-initiated supervision request.
+// Parent accepts a child-initiated supervision request. Only with a confirmed
+// address: before that the answer is 403 EMAIL_NOT_VERIFIED, on which the
+// apps offer POST /auth/resend-verification.
 familyRouter.post(
   '/family/child-requests/:childId/accept',
   requireAuth,
@@ -96,7 +106,14 @@ familyRouter.post(
   async (c) => {
     const userId = requireUserId(c);
     const { childId } = c.req.valid('param');
-    await supervision.acceptChildInitiatedLink(userId, BigInt(childId));
+    try {
+      await supervision.acceptChildInitiatedLink(userId, BigInt(childId));
+    } catch (err) {
+      if (err instanceof supervision.EmailNotVerifiedError) {
+        return codedError(c, 403, 'EMAIL_NOT_VERIFIED', err.message);
+      }
+      throw err;
+    }
     return c.json({ ok: true });
   },
 );

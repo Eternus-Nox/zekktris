@@ -4157,6 +4157,10 @@ struct MessageRow: View, Equatable {
     // row's own context menu (see singleSavableImage / menuItems) instead of a
     // nested .imageActions menu that used to swallow the reaction menu.
     @State private var imageShareItem: ImageShareItem?
+    // A masked link tapped in this row, waiting on "Leave Zekktris?"
+    // (see linkOpenURL).
+    @State private var showExternalLinkPrompt = false
+    @State private var pendingExternalLink: URL?
 
     var body: some View {
         // Web parity: ONLY system_call renders as a quiet notice line.
@@ -4201,6 +4205,15 @@ struct MessageRow: View, Equatable {
                 VideoLightboxView(url: item.url)
             }
             .sheet(item: $imageShareItem) { ActivityItemsView(items: [$0.image]) }
+            // The words of web's link-channel prompt; the host is the one the
+            // link really opens, whatever its text says.
+            .alert("Leave Zekktris?", isPresented: $showExternalLinkPrompt,
+                   presenting: pendingExternalLink) { url in
+                Button("Cancel", role: .cancel) {}
+                Button("Open") { openURL(url) }
+            } message: { url in
+                Text(verbatim: "You're about to visit an external site:\n" + MarkdownLinks.hostLabel(url))
+            }
         }
     }
 
@@ -4791,7 +4804,7 @@ struct MessageRow: View, Equatable {
                 .foregroundColor(Theme.ink1)
                 .tint(Theme.accent)
                 .fixedSize(horizontal: false, vertical: true)
-                .environment(\.openURL, mentionOpenURL())
+                .environment(\.openURL, linkOpenURL())
         case .code(let cc):
             codeBlockView(cc)
         }
@@ -4896,16 +4909,23 @@ struct MessageRow: View, Equatable {
         return result
     }
 
-    /// openURL handler for richContent: routes a tapped user-mention chip
-    /// (zk://user/<id>) to that user's profile; every other URL (markdown/http
-    /// links, embed link taps) falls through to the system unchanged.
-    private func mentionOpenURL() -> OpenURLAction {
+    /// openURL handler for richContent: a user-mention chip (zk://user/<id>)
+    /// opens that user's profile; a masked markdown link, or an address that
+    /// hides its real host (see MarkdownLinks), asks "Leave Zekktris?" first;
+    /// a plain http(s) link opens as before. Nothing else opens, whatever a
+    /// message manages to put in a link.
+    private func linkOpenURL() -> OpenURLAction {
         OpenURLAction { url in
             if url.scheme == "zk", url.host == "user" {
                 store.openProfile(byId: url.lastPathComponent)
                 return .handled
             }
-            return .systemAction
+            if let target = MarkdownLinks.unwrap(url) {
+                pendingExternalLink = target
+                showExternalLinkPrompt = true
+                return .handled
+            }
+            return MarkdownLinks.isWeb(url) ? .systemAction : .discarded
         }
     }
 
@@ -5082,7 +5102,7 @@ struct MessageRow: View, Equatable {
                     // descriptions — route through the same renderer as message
                     // bodies instead of plain Text.
                     Text(richContent(desc)).font(.zkSans(13)).foregroundColor(Theme.ink2)
-                        .environment(\.openURL, mentionOpenURL())
+                        .environment(\.openURL, linkOpenURL())
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let fields = e.fields, !fields.isEmpty {
@@ -5091,7 +5111,7 @@ struct MessageRow: View, Equatable {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(f.name).font(.zkSans(12, weight: .semibold)).foregroundColor(Theme.ink1)
                                 Text(richContent(f.value)).font(.zkSans(13)).foregroundColor(Theme.ink2)
-                                    .environment(\.openURL, mentionOpenURL())
+                                    .environment(\.openURL, linkOpenURL())
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
@@ -5696,7 +5716,15 @@ private struct EnableE2EESheet: View {
     @State private var confirm = ""
     @State private var busy = false
 
-    private var canEnable: Bool { password.count >= 4 && password == confirm }
+    /// Shortest password a NEW encryption may start with. The server keeps the
+    /// salt and a verifier of the key, so anyone holding a copy of the database
+    /// can try guesses offline; short ones fall in minutes. Only checked here,
+    /// where a password is chosen: UnlockPanel takes whatever the other person
+    /// set, so older, shorter passwords still open their chats.
+    private static let minPasswordLength = 10
+
+    private var longEnough: Bool { password.count >= Self.minPasswordLength }
+    private var canEnable: Bool { longEnough && password == confirm }
 
     var body: some View {
         NavigationStack {
@@ -5710,6 +5738,13 @@ private struct EnableE2EESheet: View {
                     secureField("Password", text: $password)
                     secureField("Confirm password", text: $confirm)
 
+                    if !longEnough {
+                        // A hint while the first field is being typed; an error
+                        // once a too-short password is being confirmed.
+                        Text("Use at least \(Self.minPasswordLength) characters")
+                            .font(.zkSans(12))
+                            .foregroundColor(confirm.isEmpty ? Theme.ink3 : Theme.danger)
+                    }
                     if !confirm.isEmpty && confirm != password {
                         Text("Passwords don't match")
                             .font(.zkSans(12))
@@ -5764,6 +5799,7 @@ private struct EnableE2EESheet: View {
     }
 
     private func enable() {
+        guard canEnable, !busy else { return }
         busy = true
         Task {
             let ok = await store.enableE2EE(channel, password: password)
@@ -6544,6 +6580,7 @@ private let markdownCache: NSCache<NSString, AttributedStringBox> = {
 /// Render a chat message body as inline markdown — bold, italic, `code`,
 /// ~~strikethrough~~, and [links](url) — while preserving newlines and runs of
 /// whitespace. Falls back to the raw string if it can't be parsed as markdown.
+/// Links go through `MarkdownLinks.gate`.
 ///
 /// Result is memoized by the input string (see `markdownCache`): a pure
 /// function of `string`, so the cache never changes the rendered output.
@@ -6559,12 +6596,108 @@ func markdownAttributed(_ string: String) -> AttributedString {
     )
     let result: AttributedString
     if let attributed = try? AttributedString(markdown: string, options: options) {
-        result = attributed
+        result = MarkdownLinks.gate(attributed)
     } else {
         result = AttributedString(string)
     }
     markdownCache.setObject(AttributedStringBox(result), forKey: key)
     return result
+}
+
+/// What the links in a message may do. Message text comes from other people,
+/// and `[text](url)` lets them choose both what a link says and where it goes.
+/// So, from the markdown:
+/// - only http(s) stays a link. Any other scheme (tel:, sms:, our own
+///   zekktris:// deep links, other apps' schemes) reads as plain text, like
+///   web and Android, which link nothing but http(s) addresses.
+/// - a link whose text isn't plainly its own address (textIsURL) is
+///   re-pointed at a zk://open-link wrapper, so tapping it asks first and
+///   names the host it really goes to (MessageRow.linkOpenURL).
+/// Mention chips (zk://user/<id>) are added after this, by richContent.
+private enum MarkdownLinks {
+    private static let wrapperHost = "open-link"
+    /// RFC 3986 "unreserved": everything else in the wrapped address is
+    /// percent-encoded, so the query value round-trips exactly.
+    private static let unreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+    static func gate(_ parsed: AttributedString) -> AttributedString {
+        let links = parsed.runs[\.link]
+        guard links.contains(where: { $0.0 != nil }) else { return parsed }
+        // Rebuilt piece by piece, so no index of `parsed` is used on a
+        // mutated copy.
+        var out = AttributedString()
+        for (link, range) in links {
+            var piece = AttributedString(parsed[range])
+            if let url = link {
+                if !isWeb(url) {
+                    piece.link = nil
+                } else if !textIsURL(String(parsed[range].characters), url) {
+                    piece.link = wrap(url)
+                }
+            }
+            out.append(piece)
+        }
+        return out
+    }
+
+    static func isWeb(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased()
+        return (scheme == "http" || scheme == "https") && !(url.host ?? "").isEmpty
+    }
+
+    /// The real address behind a wrapped (masked) link; nil for any other URL.
+    static func unwrap(_ url: URL) -> URL? {
+        guard url.scheme == "zk", url.host == wrapperHost,
+              let to = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                  .queryItems?.first(where: { $0.name == "to" })?.value,
+              let target = URL(string: to), isWeb(target) else { return nil }
+        return target
+    }
+
+    /// What "Leave Zekktris?" names: the host the link really opens, kept
+    /// encoded ("xn--…" or %-escapes) so look-alike letters show as what
+    /// they are.
+    static func hostLabel(_ url: URL) -> String {
+        if let host = url.host(percentEncoded: true), !host.isEmpty { return host }
+        return url.absoluteString
+    }
+
+    private static func wrap(_ url: URL) -> URL? {
+        guard let to = url.absoluteString.addingPercentEncoding(withAllowedCharacters: unreserved)
+        else { return nil }
+        return URL(string: "zk://\(wrapperHost)?to=\(to)")
+    }
+
+    /// True when a link reads as its own address: a pasted URL, with or
+    /// without its scheme ("www.example.com" links to http://www.example.com).
+    /// Such a link needs no warning; anything else might be pretending, and
+    /// so might a full address that hides where it goes: text drawn out of
+    /// order (bidi controls, invisible marks), user info
+    /// ("https://good.com@evil.com" opens evil.com), or an international
+    /// host, whose look-alike letters the prompt spells out (hostLabel).
+    private static func textIsURL(_ text: String, _ url: URL) -> Bool {
+        let hidden: Set<Unicode.GeneralCategory> = [.format, .control]
+        if text.unicodeScalars.contains(where: { hidden.contains($0.properties.generalCategory) }) {
+            return false
+        }
+        if url.user(percentEncoded: true) != nil { return false }
+        let host = (url.host(percentEncoded: true) ?? "").lowercased()
+        if host.contains("%") || host.hasPrefix("xn--") || host.contains(".xn--") { return false }
+        let shown = withoutTrailingSlash(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !shown.isEmpty else { return false }
+        let address = url.absoluteString
+        for candidate in [address, address.removingPercentEncoding ?? address] {
+            let target = withoutTrailingSlash(candidate)
+            if shown == target { return true }
+            if let sep = target.range(of: "://"), shown == target[sep.upperBound...] { return true }
+        }
+        return false
+    }
+
+    private static func withoutTrailingSlash(_ s: String) -> String {
+        s.hasSuffix("/") ? String(s.dropLast()) : s
+    }
 }
 
 // MARK: - Profile card

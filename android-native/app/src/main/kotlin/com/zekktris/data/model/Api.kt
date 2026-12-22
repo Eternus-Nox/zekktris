@@ -469,7 +469,13 @@ data class DmChannelSettings(
 @Serializable data class PetRenameBody(val name: String)
 
 // ── Account security ─────────────────────────────────────────────────────────
-@Serializable data class ChangePasswordBody(val currentPassword: String, val newPassword: String)
+/** [registersPushAgain] promises that this device sends its push token again
+    afterwards, so the server may drop it with everyone else's. */
+@Serializable data class ChangePasswordBody(
+    val currentPassword: String,
+    val newPassword: String,
+    val registersPushAgain: Boolean,
+)
 @Serializable data class ChangeUsernameBody(val username: String, val currentPassword: String)
 @Serializable data class ChangeEmailBody(val newEmail: String, val currentPassword: String)
 @Serializable data class TotpConfirmBody(val code: String, val currentPassword: String)

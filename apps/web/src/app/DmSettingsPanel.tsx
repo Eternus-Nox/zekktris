@@ -22,6 +22,7 @@ import { useToasts } from '../state/Toasts';
 import { useAppStateSelector } from '../state/AppState';
 import { Paperclip, Shield, Timer, XCircle } from '../lib/icons';
 import { e2eeSupported, E2EE_INSECURE_MESSAGE } from '../lib/e2eeSupport';
+import { newE2eePasswordProblem } from '../lib/e2eeNewPassword';
 import { formatTimer } from '../lib/disappearing';
 
 export function DmSettingsPanel({
@@ -669,8 +670,10 @@ function PickPasswordModal({
 
   async function submit() {
     if (pending) return;
-    if (password.length < 6) {
-      setError('Use at least 6 characters.');
+    // New passwords only: unlocking an existing conversation takes any length.
+    const problem = newE2eePasswordProblem(password);
+    if (problem) {
+      setError(problem);
       return;
     }
     if (password !== confirm) {

@@ -38,6 +38,34 @@ import {
   type ResolvableRole,
 } from '@zekktris/shared/permissions';
 
+/**
+ * The permissions that only let a member take part: see channels, message,
+ * join voice. An ALLOWLIST of harmless bits rather than a denylist of
+ * known-dangerous ones — a denylist silently opens a hole every time a new
+ * permission bit is added to the enum (which is exactly how MANAGE_THREADS,
+ * MOVE_MEMBERS, MENTION_EVERYONE, VIEW_AUDIT_LOG et al. became
+ * self-grantable). Anything not listed here — every MANAGE_*, kick/ban/
+ * timeout, mute/deafen/move, audit-log access, @everyone mentions, priority
+ * speaker — counts as power over others. What a self-assignable role may carry
+ * (services/roles.ts), and what moving a channel may add to the mover's own
+ * permissions in it (routes/channels.ts assertCanReparent).
+ */
+export const PARTICIPATION_PERMISSIONS =
+  Permissions.VIEW_CHANNEL |
+  Permissions.READ_MESSAGE_HISTORY |
+  Permissions.SEND_MESSAGES |
+  Permissions.ATTACH_FILES |
+  Permissions.EMBED_LINKS |
+  Permissions.ADD_REACTIONS |
+  Permissions.USE_EXTERNAL_EMOJIS |
+  Permissions.CREATE_INVITE |
+  Permissions.CHANGE_NICKNAME |
+  Permissions.CONNECT |
+  Permissions.SPEAK |
+  Permissions.USE_VAD |
+  Permissions.STREAM |
+  Permissions.USE_EMBEDDED_ACTIVITIES;
+
 // ── Membership & role lookup ───────────────────────────────────────────────
 
 interface ResolvedMember {
@@ -346,12 +374,7 @@ export async function listViewableGuildChannelIds(
   const overrides = await db
     .select()
     .from(schema.permissionOverrides)
-    .where(
-      inArray(
-        schema.permissionOverrides.channelId,
-        channels.map((c) => c.id),
-      ),
-    );
+    .where(inArray(schema.permissionOverrides.channelId, withParents(channels)));
 
   // Group overrides by channelId so we can compute each channel's perms
   // independently. Keep the per-target separation the resolver expects.
@@ -366,8 +389,8 @@ export async function listViewableGuildChannelIds(
       roleOverrides: ResolvableOverride[];
     }
   >();
-  for (const c of channels) {
-    byChannel.set(c.id, { everyoneOverride: null, memberOverride: null, roleOverrides: [] });
+  for (const id of withParents(channels)) {
+    byChannel.set(id, { everyoneOverride: null, memberOverride: null, roleOverrides: [] });
   }
   for (const ov of overrides) {
     const bucket = byChannel.get(ov.channelId);
@@ -531,6 +554,17 @@ const VIEWER_CACHE_TTL_MS = 30_000;
 const channelViewerCache = new Map<string, { ids: bigint[]; expiresAt: number }>();
 
 /**
+ * The channels whose overrides decide who sees `channels`: themselves, and the
+ * categories they are in, deleted ones too. A channel left behind under a
+ * deleted category (a move racing the delete could do that) is still held to
+ * what the category denies by the per-channel resolver; without its overrides
+ * here, everyone was sent the channel's name and its live messages.
+ */
+function withParents(channels: Array<{ id: bigint; parentId: bigint | null }>): bigint[] {
+  return [...new Set(channels.flatMap((c) => (c.parentId === null ? [c.id] : [c.id, c.parentId])))];
+}
+
+/**
  * Snowflake ids of guild members who can VIEW a channel — the audience for a
  * guild-message push. Loads the guild's member ids then filters by the batched
  * viewability resolver, so members who can't see the channel (private/mod
@@ -621,13 +655,14 @@ export async function listViewableGuildChannelIdsForUsers(
 
   // Phase 2: overrides scoped to the actual channel ids we just loaded.
   const channelIds = channels.map((c) => c.id);
+  const overrideChannelIds = withParents(channels);
   const realOverrides =
-    channelIds.length === 0
+    overrideChannelIds.length === 0
       ? []
       : await db
           .select()
           .from(schema.permissionOverrides)
-          .where(inArray(schema.permissionOverrides.channelId, channelIds));
+          .where(inArray(schema.permissionOverrides.channelId, overrideChannelIds));
 
   const guild = guildRow[0];
   if (!guild) return result; // No guild → no one sees anything.
@@ -834,14 +869,14 @@ export async function listViewableGuildChannelIdsByGuild(
         ),
     ]);
 
-  const allChannelIds = channelRows.map((c) => c.id);
+  const overrideChannelIds = withParents(channelRows);
   const overrides =
-    allChannelIds.length === 0
+    overrideChannelIds.length === 0
       ? []
       : await db
           .select()
           .from(schema.permissionOverrides)
-          .where(inArray(schema.permissionOverrides.channelId, allChannelIds));
+          .where(inArray(schema.permissionOverrides.channelId, overrideChannelIds));
 
   // Pivot the shared result sets into per-guild buckets.
   const guildOwner = new Map<bigint, bigint>();
@@ -971,6 +1006,182 @@ export async function listViewableGuildChannelIdsByGuild(
   }
 
   return out;
+}
+
+/** What computeMemberGuildChannelAccess returns. */
+export interface GuildChannelAccess {
+  /** Effective permissions in each live channel of the guild. */
+  perms: Map<bigint, bigint>;
+  /** The channels the member's channel list shows — the same set
+      listViewableGuildChannelIds returns: what they can view, plus the
+      category heading over any child they can view. */
+  listed: Set<bigint>;
+  /** Channels and categories with an override on them. Empty for the owner
+      and for ADMINISTRATOR, whom no override binds. */
+  overridden: Set<bigint>;
+  /**
+   * What moving a channel under `to` would put within their reach in it that
+   * is out of it now: a bit an override denies them (their own top role, say),
+   * or one with power over others (not PARTICIPATION_PERMISSIONS). Reach is
+   * the most they could have there without anyone else's help, on both sides
+   * of the move: denies on @everyone, on themselves and on roles ranked below
+   * them are theirs to lift, and those roles theirs to take. Comparing what
+   * they have at the moment instead let them hide a gain behind a deny of
+   * their own, move the channel, and lift the deny.
+   */
+  moveGains(channelId: bigint, from: bigint | null, to: bigint | null): bigint;
+}
+
+const NOTHING_GAINED = { overridden: new Set<bigint>(), moveGains: () => 0n };
+
+/**
+ * One member's effective permissions in every live channel of a guild, in a
+ * fixed number of queries. For routes that check several channels at once
+ * (the bulk reorder, a re-parent, deleting a category with its channels),
+ * where computeMemberChannelPermissions per channel would cost a few queries
+ * each. Same resolver, same rule for threads (a thread has its parent
+ * channel's permissions).
+ */
+export async function computeMemberGuildChannelAccess(
+  guildId: bigint,
+  userId: bigint,
+): Promise<GuildChannelAccess> {
+  const perms = new Map<bigint, bigint>();
+  const m = await loadMember(guildId, userId);
+  if (!m) return { perms, listed: new Set(), ...NOTHING_GAINED };
+
+  const channels = await db
+    .select({
+      id: schema.channels.id,
+      parentId: schema.channels.parentId,
+      type: schema.channels.type,
+    })
+    .from(schema.channels)
+    .where(and(eq(schema.channels.guildId, guildId), isNull(schema.channels.deletedAt)));
+
+  const guildPerms = computeBasePermissions({
+    isOwner: m.isOwner,
+    everyoneRole: m.everyoneRole,
+    memberRoles: m.memberRoles,
+  });
+  if (m.isOwner || hasPermission(guildPerms, Permissions.ADMINISTRATOR)) {
+    for (const c of channels) perms.set(c.id, ALL_PERMISSIONS);
+    return { perms, listed: new Set(perms.keys()), ...NOTHING_GAINED };
+  }
+  if (channels.length === 0) return { perms, listed: new Set(), ...NOTHING_GAINED };
+
+  // Overrides of every channel and of its parent. A parent that is no longer
+  // live still counts, as it does in computeMemberChannelPermissions.
+  const overrideChannelIds = new Set<bigint>();
+  for (const c of channels) {
+    overrideChannelIds.add(c.id);
+    if (c.parentId !== null) overrideChannelIds.add(c.parentId);
+  }
+  const [overrides, roleRanks] = await Promise.all([
+    db
+      .select()
+      .from(schema.permissionOverrides)
+      .where(inArray(schema.permissionOverrides.channelId, [...overrideChannelIds])),
+    db
+      .select({ id: schema.roles.id, position: schema.roles.position, permissions: schema.roles.permissions })
+      .from(schema.roles)
+      .where(eq(schema.roles.guildId, guildId)),
+  ]);
+  const rankOf = new Map(roleRanks.map((r) => [r.id, r.position]));
+  const top = m.memberRoles.reduce((max, r) => Math.max(max, r.position), 0);
+  // What the roles ranked below them carry server-wide.
+  const lowerBase = roleRanks
+    .filter((r) => r.id !== guildId && r.position < top)
+    .reduce((bits, r) => bits | r.permissions, 0n);
+
+  // Keep only the rows that apply to this member, bucketed per channel.
+  type Buckets = {
+    everyone: ResolvableOverride | null;
+    roles: ResolvableOverride[];
+    member: ResolvableOverride | null;
+    /** What it allows roles ranked below the member. */
+    lower: bigint;
+    /** The overrides on roles the member holds and can't manage. */
+    bound: ResolvableOverride[];
+  };
+  const byChannel = new Map<bigint, Buckets>();
+  for (const ov of overrides) {
+    let b = byChannel.get(ov.channelId);
+    if (!b) {
+      b = { everyone: null, roles: [], member: null, lower: 0n, bound: [] };
+      byChannel.set(ov.channelId, b);
+    }
+    if (ov.targetType === 'role') {
+      if (ov.targetId === guildId) b.everyone = { allow: ov.allow, deny: ov.deny };
+      else {
+        const held = m.roleIds.includes(ov.targetId);
+        if (held) b.roles.push({ allow: ov.allow, deny: ov.deny });
+        if ((rankOf.get(ov.targetId) ?? Infinity) < top) b.lower |= ov.allow;
+        else if (held) b.bound.push({ allow: ov.allow, deny: ov.deny });
+      }
+    } else if (ov.targetType === 'member' && ov.targetId === userId) {
+      b.member = { allow: ov.allow, deny: ov.deny };
+    }
+  }
+  const resolve = (own: Buckets | undefined, parent: Buckets | undefined): bigint =>
+    computeChannelPermissions({
+      isOwner: false,
+      everyoneRole: m.everyoneRole,
+      memberRoles: m.memberRoles,
+      everyoneOverride: own?.everyone ?? null,
+      roleOverrides: own?.roles ?? [],
+      memberOverride: own?.member ?? null,
+      categoryEveryoneOverride: parent?.everyone ?? null,
+      categoryRoleOverrides: parent?.roles ?? [],
+      categoryMemberOverride: parent?.member ?? null,
+    });
+  // The most they could have in the channel under that parent without anyone
+  // else's help: a deny on @everyone, on themselves or on a role below them is
+  // theirs to lift, and a role below them theirs to take.
+  const reach = (own: Buckets | undefined, parent: Buckets | undefined): bigint => {
+    const allowOnly = (ov: ResolvableOverride | null | undefined) => (ov ? { allow: ov.allow, deny: 0n } : null);
+    const rolesOf = (b: Buckets | undefined) => (b ? [...b.bound, { allow: b.lower, deny: 0n }] : []);
+    return computeChannelPermissions({
+      isOwner: false,
+      everyoneRole: { ...m.everyoneRole, permissions: m.everyoneRole.permissions | lowerBase },
+      memberRoles: m.memberRoles,
+      everyoneOverride: allowOnly(own?.everyone),
+      roleOverrides: rolesOf(own),
+      memberOverride: allowOnly(own?.member),
+      categoryEveryoneOverride: allowOnly(parent?.everyone),
+      categoryRoleOverrides: rolesOf(parent),
+      categoryMemberOverride: allowOnly(parent?.member),
+    });
+  };
+  const bucketsOf = (id: bigint | null) => (id === null ? undefined : byChannel.get(id));
+  const moveGains = (channelId: bigint, from: bigint | null, to: bigint | null): bigint => {
+    const own = bucketsOf(channelId);
+    const left = bucketsOf(from);
+    const denied = [own, left].reduce(
+      (bits, b) => (b ? [...b.roles, ...(b.member ? [b.member] : [])].reduce((x, ov) => x | ov.deny, bits) : bits),
+      0n,
+    );
+    const gained = reach(own, bucketsOf(to)) & ~reach(own, left);
+    return gained & (denied | ~PARTICIPATION_PERMISSIONS);
+  };
+
+  for (const c of channels) {
+    if (c.type === 'public_thread' && c.parentId) continue; // second pass
+    perms.set(c.id, resolve(bucketsOf(c.id), bucketsOf(c.parentId)));
+  }
+  for (const c of channels) {
+    if (c.type === 'public_thread' && c.parentId) perms.set(c.id, perms.get(c.parentId) ?? 0n);
+  }
+
+  const viewable = channels
+    .filter((c) => hasPermission(perms.get(c.id) ?? 0n, Permissions.VIEW_CHANNEL))
+    .map((c) => c.id);
+  const listed = new Set(
+    reconcileCategoryVisibility(viewable, channels, {
+      preserveEmptyCategories: hasPermission(guildPerms, Permissions.MANAGE_CHANNELS),
+    }),
+  );
+  return { perms, listed, overridden: new Set(overrides.map((ov) => ov.channelId)), moveGains };
 }
 
 // ── Assertion helpers (throw on failure) ───────────────────────────────────

@@ -552,9 +552,13 @@ private fun StorageFilesSheet(store: AppStore, onDismiss: () -> Unit) {
 @Composable
 private fun StorageFileRow(item: StorageItem, onCompress: () -> Unit, onDelete: () -> Unit) {
     val p = ZkTheme.palette
+    // Newer files arrive as "<key>/<name>": the key is the random part of the
+    // file's link, not its name, so show only what follows the last "/".
+    // Older files have no key and show as before.
+    val name = item.filename?.substringAfterLast('/')?.takeIf { it.isNotEmpty() }
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(p.bg2).padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(item.filename ?: "(unnamed)", color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(name ?: "(unnamed)", color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(item.category, color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 11.sp)
                 Text(byteStr(item.sizeBytes), color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp))

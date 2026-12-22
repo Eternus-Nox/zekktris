@@ -53,6 +53,7 @@ import { AvatarImage } from '../lib/AvatarImage';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { TierBadge } from '../lib/TierBadge';
 import { ExpiredBadge, ExpiredMediaCard, EXPIRED_TITLE } from '../lib/mediaRetention';
+import { storageFileName, storageFileUrl } from '../lib/adminStorageName';
 import { Hash, Lock, Search as SearchIcon, Shield, Volume2, X as CloseIcon, Users, Archive, BarChart, ChevronLeft, ChevronRight, Eye, Trash } from '../lib/icons';
 
 type Tab =
@@ -901,7 +902,7 @@ function StorageItemsManager() {
   }, [page, category, sort, q, guildId, nonce, rest]);
 
   async function remove(item: StorageItem) {
-    const label = item.filename ? `"${item.filename}"` : `item ${item.id}`;
+    const label = item.filename ? `"${storageFileName(item.filename)}"` : `item ${item.id}`;
     const warn = item.referenced
       ? `\n\nThis file is STILL IN USE — deleting it will break wherever it's shown.`
       : '';
@@ -1082,9 +1083,10 @@ function StorageItemsManager() {
           className={`rounded-md border border-line divide-y divide-line overflow-hidden ${loading ? 'opacity-60' : ''}`}
         >
           {listing.items.map((item) => {
-            const viewUrl = item.filename
-              ? `/cdn/${item.id}/${encodeURIComponent(item.filename)}`
-              : null;
+            // filename is "<key>/<name>" for newer uploads: show the name,
+            // build the URL from all of it (lib/adminStorageName).
+            const name = item.filename ? storageFileName(item.filename) : null;
+            const viewUrl = item.filename ? storageFileUrl(item.id, item.filename) : null;
             return (
               <li
                 key={item.id}
@@ -1108,9 +1110,9 @@ function StorageItemsManager() {
                   <div className="flex items-center gap-2">
                   <span
                     className="flex-1 min-w-0 truncate text-ink-1"
-                    title={item.filename ?? item.id}
+                    title={name ?? item.id}
                   >
-                    {item.filename ?? <span className="text-ink-3">(unnamed)</span>}
+                    {name ?? <span className="text-ink-3">(unnamed)</span>}
                   </span>
                   {item.compressed === false && (
                     <button
@@ -1164,7 +1166,7 @@ function StorageItemsManager() {
                     {IMG_FORMATS.includes(item.format ?? '') ? (
                       <img
                         src={viewUrl}
-                        alt={item.filename ?? ''}
+                        alt={name ?? ''}
                         loading="lazy"
                         className="max-h-80 max-w-full rounded-lg border border-line object-contain bg-bg-0"
                       />

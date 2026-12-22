@@ -33,6 +33,14 @@ export const users = pgTable(
     id: bigint('id', { mode: 'bigint' }).primaryKey(),
     email: text('email').notNull(),
     emailVerified: boolean('email_verified').notNull().default(false),
+    /** When the current `email` was proven to belong to the account's holder:
+        a link mailed to it was opened (verify from the account's own session,
+        password reset, email change), or staff or the operator set it. NULL
+        when never proven, including accounts auto-verified by a server
+        without mail (`emailVerified` alone can't tell those apart), and
+        cleared when the address changes without proof. Guardian-by-email
+        requests and the password-reset reclaim read this. Migration 0142. */
+    emailProvenAt: timestamp('email_proven_at', { withTimezone: true }),
     /** Lowercased; unique account handle. */
     username: text('username').notNull(),
     /** Free-form display name. */
@@ -603,6 +611,13 @@ export const pushSubscriptions = pgTable(
     auth: text('auth').notNull(),
     /** Free-form, e.g. "MacBook · Chrome 142" — surfaced in settings. */
     label: text('label'),
+    /** The session that last registered this subscription. Revoking that
+        session deletes the row (auth/sessions.ts). NULL for rows from before
+        migration 0141 and once a long-expired session is purged: "unbound",
+        deleted whenever the account's other sessions are signed out. */
+    sessionId: bigint('session_id', { mode: 'bigint' }).references(() => sessions.id, {
+      onDelete: 'set null',
+    }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     /** Bumped every time we successfully send to this endpoint; used for
         eventual cleanup of stale subscriptions. */
@@ -613,6 +628,36 @@ export const pushSubscriptions = pgTable(
     // Unique on endpoint so re-subscribing from the same browser
     // overwrites the existing row instead of creating duplicates.
     endpointIdx: uniqueIndex('push_subscriptions_endpoint_idx').on(t.endpoint),
+    sessionIdx: index('push_subscriptions_session_idx').on(t.sessionId),
+  }),
+);
+
+// ───────────────────────────────────────────────────────────────────────────
+// dropped_push_endpoints
+// ───────────────────────────────────────────────────────────────────────────
+//
+// Web Push endpoints whose registration was dropped by a delete that ends
+// sessions (one session revoked or logged out, including a refresh-token
+// reuse; the other sessions signed out: log out everywhere, a password change,
+// staff sign-out, a ban; or a password reset), kept for 60 days so a browser
+// can tell a sign-out from a Remove, and take its subscription back at its
+// next sign-in or app start (apps/web/src/lib/pushResync.ts). SHA-256 hex of the endpoint, never the
+// endpoint itself (a send capability). A registration of the endpoint, for
+// any account, a Remove, or the push service reporting it gone deletes its
+// rows (by endpoint_hash). Migration 0143.
+export const droppedPushEndpoints = pgTable(
+  'dropped_push_endpoints',
+  {
+    userId: bigint('user_id', { mode: 'bigint' })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    endpointHash: text('endpoint_hash').notNull(),
+    droppedAt: timestamp('dropped_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.userId, t.endpointHash] }),
+    endpointHashIdx: index('dropped_push_endpoints_endpoint_hash_idx').on(t.endpointHash),
+    droppedAtIdx: index('dropped_push_endpoints_dropped_at_idx').on(t.droppedAt),
   }),
 );
 
@@ -643,6 +688,11 @@ export const apnsDeviceTokens = pgTable(
     platform: text('platform').notNull().default('ios'),
     /** Free-form, e.g. "iPhone" — surfaced in the manage-devices list. */
     label: text('label'),
+    /** The session that last registered this token; same rules as
+        push_subscriptions.session_id. */
+    sessionId: bigint('session_id', { mode: 'bigint' }).references(() => sessions.id, {
+      onDelete: 'set null',
+    }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     /** Bumped on every successful send; used for stale-token cleanup. */
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }).notNull().defaultNow(),
@@ -651,6 +701,7 @@ export const apnsDeviceTokens = pgTable(
     userIdx: index('apns_device_tokens_user_idx').on(t.userId),
     // Unique on token so re-registering the same device overwrites the row.
     tokenIdx: uniqueIndex('apns_device_tokens_token_idx').on(t.token),
+    sessionIdx: index('apns_device_tokens_session_idx').on(t.sessionId),
   }),
 );
 

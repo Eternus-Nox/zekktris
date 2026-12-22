@@ -212,9 +212,10 @@ if [[ "$DO_BACKUP" == "1" ]]; then
         done
     fi
     step "Taking a pre-update backup"
-    # Database + config only: it is seconds rather than minutes, and the
-    # attachments on disk are not what an update can damage. A schema migration
-    # is, which is exactly what this protects.
+    # Database + config only: it is seconds rather than minutes, and a schema
+    # migration is what an update can damage, not the attachments on disk. (One
+    # did move attachments into other folders; docs/SELF-HOSTING.md section 6
+    # says what that means for restoring this backup.)
     # Through bash, not the exec bit, which a push over SMB can drop — and a
     # backup.sh that "failed" that way would refuse every update.
     if bash "$SCRIPT_DIR/backup.sh" --no-uploads >/dev/null 2>&1; then
@@ -309,7 +310,13 @@ if [[ "$DEPLOY_ONLY" == "1" ]]; then
     run this script again. Once the cause is fixed, start it with: $COMPOSE up -d"
 fi
 
-warn "the new build did not come up healthy — rolling the code back to $CURRENT"
+# Kept: they are gone once the previous build takes over. The reason is said
+# again at the end, where it isn't buried under the rebuild. The api prints
+# every startup check, so that is the ones that failed, not the last lines.
+NEW_BUILD_LOG="$($COMPOSE logs api --tail 40 2>&1 | sed 's/^/      /' || true)"
+warn "the new build did not come up healthy. Its last log lines:"
+printf '%s\n' "$NEW_BUILD_LOG" >&2
+warn "rolling the code back to $CURRENT"
 # --keep, never --hard: it moves only the files the update changed and keeps
 # the operator's uncommitted edits (which the check above guarantees are in
 # other files). --hard silently threw those edits away.
@@ -321,8 +328,13 @@ if ! { $COMPOSE build api proxy && $COMPOSE up -d api && wait_for_api 90 && $COM
     fail "Update failed. The code is back at $(git rev-parse --short HEAD), but the previous build did not come up
     healthy either. Check: $COMPOSE logs api --tail 80
     Once the cause is fixed, start it with: $COMPOSE up -d
-    If a migration had already applied, restore the pre-update backup as well."
+    Migrations that had already applied stay, and the previous version is meant to run on them.
+    If it can't, the pre-update backup is there: docs/SELF-HOSTING.md section 6 before restoring it."
 fi
 echo
-fail "Update failed and was rolled back. Check: $COMPOSE logs api --tail 80
-If a migration had already applied, restore the pre-update backup as well."
+WHY="$(grep -A1 '✗' <<<"$NEW_BUILD_LOG" || true)"
+WHY="${WHY:-$(tail -n 10 <<<"$NEW_BUILD_LOG")}"
+fail "Update failed and was rolled back. What the new build said:
+$(cut -c1-300 <<<"$WHY")
+Migrations that had already applied stay, and the previous version is meant to run on them.
+If it doesn't work, the pre-update backup is there: docs/SELF-HOSTING.md section 6 before restoring it."

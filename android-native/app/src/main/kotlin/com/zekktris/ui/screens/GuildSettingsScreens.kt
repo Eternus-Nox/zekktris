@@ -340,11 +340,16 @@ fun EditChannelSheet(store: AppStore, state: AppState, channel: Channel, guildId
 
     var name by remember(channel.id) { mutableStateOf(channel.name ?: "") }
     var topic by remember(channel.id) { mutableStateOf(channel.topic ?: "") }
+    // Only a pick that differs from the category it was in when this opened is
+    // sent as a move, or saving a topic would undo a move made meanwhile.
+    val openedParentId = remember(channel.id) { channel.parentId }
     var parentId by remember(channel.id) { mutableStateOf(channel.parentId) }
     var nsfw by remember(channel.id) { mutableStateOf(channel.nsfw == true) }
     var slowmode by remember(channel.id) { mutableStateOf(channel.rateLimitPerUser ?: 0) }
     var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
     var confirmPurge by remember { mutableStateOf(false) }
+    val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -379,17 +384,23 @@ fun EditChannelSheet(store: AppStore, state: AppState, channel: Channel, guildId
                 }
             }
 
+            // A refused save (moving a channel can need more than editing it)
+            // used to leave the sheet open with nothing said.
+            error?.let { Text(it, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 13.sp) }
             PrimaryButton(if (busy) "Saving…" else "Save changes", enabled = name.isNotBlank() && !busy) {
                 busy = true
-                // Categories have no parent picker (don't send parentId); channels
-                // send an explicit null when "None" is chosen so they un-parent.
-                val parentJson: JsonElement? = if (isCategory) null else (parentId?.let { JsonPrimitive(it) } ?: JsonNull)
+                error = null
+                // Categories have no parent picker, and an unchanged pick is no
+                // move (don't send parentId); "None" is sent as an explicit null.
+                val parentJson: JsonElement? =
+                    if (isCategory || parentId == openedParentId) null
+                    else (parentId?.let { JsonPrimitive(it) } ?: JsonNull)
                 store.editChannel(
                     channel.id, guildId, name, topic,
                     parentId = parentJson,
                     nsfw = if (isText) nsfw else null,
                     slowmode = if (isText) slowmode else null,
-                ) { busy = false; if (it) onDismiss() }
+                ) { reason -> busy = false; error = reason; if (reason == null) onDismiss() }
             }
 
             if (isText) {
@@ -400,7 +411,10 @@ fun EditChannelSheet(store: AppStore, state: AppState, channel: Channel, guildId
             }
             Text(
                 if (isCategory) "Delete category" else "Delete channel", color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(ZkStatus.dangerSoft.copy(alpha = 0.12f)).clickable { store.deleteChannel(channel.id, guildId); onDismiss() }.padding(vertical = 11.dp),
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(ZkStatus.dangerSoft.copy(alpha = 0.12f)).clickable {
+                    store.deleteChannel(channel.id, guildId) { reason -> android.widget.Toast.makeText(appContext, reason, android.widget.Toast.LENGTH_LONG).show() }
+                    onDismiss()
+                }.padding(vertical = 11.dp),
             )
         }
     }

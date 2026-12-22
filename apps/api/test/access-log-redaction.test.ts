@@ -14,6 +14,11 @@ describe('accessLog path redaction', () => {
     expect(redactPathForLog('/api/webhooks/1/tok/github')).toBe('/api/webhooks/1/[redacted]/github');
     expect(redactPathForLog('/API/Webhooks/1/tok')).toBe('/API/Webhooks/1/[redacted]');
     expect(redactPathForLog('/api/v1/webhooks/123')).toBe('/api/v1/webhooks/123');
+    // An upload's random key is all that guards a private photo.
+    expect(redactPathForLog('/cdn/390696093681188864/AbC-_0123456789abcdefg/cat.webp')).toBe(
+      '/cdn/390696093681188864/[redacted]/cat.webp',
+    );
+    expect(redactPathForLog('/cdn/390696093681188864/cat.webp')).toBe('/cdn/390696093681188864/cat.webp');
     expect(redactPathForLog('/api/v1/channels/5/messages')).toBe('/api/v1/channels/5/messages');
   });
 

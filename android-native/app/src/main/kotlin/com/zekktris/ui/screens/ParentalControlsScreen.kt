@@ -30,21 +30,27 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.data.EmailVerification
+import com.zekktris.data.FamilyOutcome
 import com.zekktris.data.model.FamilyUser
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.FilledTextField
+import com.zekktris.ui.components.ResendVerificationResult
 import com.zekktris.ui.components.ScreenScaffold
 import com.zekktris.ui.components.SectionLabel
+import com.zekktris.ui.components.rememberResendVerification
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkStatus
@@ -53,6 +59,10 @@ import com.zekktris.ui.theme.ZkTheme
 @Composable
 fun ParentalControlsScreen(store: AppStore, state: AppState) {
     var managingChild by remember { mutableStateOf<FamilyUser?>(null) }
+    // Accepting a child's request was refused until this account's email
+    // address is confirmed. Kept until an accept goes through, so the way out
+    // is still on screen when they come back from confirming it.
+    var confirmEmailFirst by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) { store.loadFamily() }
 
     val child = managingChild
@@ -61,6 +71,24 @@ fun ParentalControlsScreen(store: AppStore, state: AppState) {
         ChildControlsScreen(store, state, child) { managingChild = null }
         return
     }
+
+    // The server's reason for a refused write, which the lists alone can't
+    // show (they're refreshed either way). The application context, since the
+    // answer can land after this screen has gone.
+    val appContext = LocalContext.current.applicationContext
+    fun report(outcome: FamilyOutcome) {
+        if (outcome is FamilyOutcome.Refused) {
+            android.widget.Toast.makeText(appContext, outcome.message, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+    fun acceptChild(u: FamilyUser) = store.familyAcceptChild(u.id) { outcome ->
+        when (outcome) {
+            FamilyOutcome.ConfirmEmailFirst -> confirmEmailFirst = true
+            FamilyOutcome.Done -> confirmEmailFirst = false
+            is FamilyOutcome.Refused -> report(outcome)
+        }
+    }
+    fun remove(u: FamilyUser) = store.familyRemove(u.id, ::report)
 
     val fam = state.family
     ScreenScaffold("Parental Controls", onBack = { store.closeRailPage() }) {
@@ -104,10 +132,12 @@ fun ParentalControlsScreen(store: AppStore, state: AppState) {
             if (showGuardianInvite) {
                 LinkField(
                     label = "LINK A GUARDIAN",
-                    description = "Enter a parent or guardian's email. If they have an account they'll get a request to approve; otherwise we'll email them an invite to create one.",
+                    description = "Enter a parent or guardian's email and we'll ask them to supervise your account. Or ask them to send a request to your username from their own account (Parental Controls → Supervise a child account).",
                     placeholder = "guardian@email.com",
                     buttonLabel = "Invite",
-                    onSubmit = { store.familyRequestParent(it) },
+                    onSubmit = { email, done ->
+                        store.familyRequestParent(email) { outcome -> report(outcome); done(outcome == FamilyOutcome.Done) }
+                    },
                 )
             }
             // Parent supervises a child.
@@ -117,20 +147,25 @@ fun ParentalControlsScreen(store: AppStore, state: AppState) {
                     description = null,
                     placeholder = "child's username",
                     buttonLabel = "Request",
-                    onSubmit = { store.familyRequestLink(it) },
+                    onSubmit = { username, done ->
+                        store.familyRequestLink(username) { outcome -> report(outcome); done(outcome == FamilyOutcome.Done) }
+                    },
                 )
             }
 
             fam?.incomingChildRequests?.let {
-                FamilySection("ASKING YOU TO SUPERVISE THEM", it, accept = { u -> store.familyAcceptChild(u.id) }, remove = { u -> store.familyRemove(u.id) }, manage = null)
+                FamilySection(
+                    "ASKING YOU TO SUPERVISE THEM", it, accept = ::acceptChild, remove = ::remove, manage = null,
+                    notice = if (confirmEmailFirst) ({ ConfirmEmailToAccept(store) }) else null,
+                )
             }
-            FamilySection("REQUESTS TO ACCEPT", fam?.incomingRequests.orEmpty(), accept = { u -> store.familyAcceptLink(u.id) }, remove = { u -> store.familyRemove(u.id) }, manage = null)
+            FamilySection("REQUESTS TO ACCEPT", fam?.incomingRequests.orEmpty(), accept = { u -> store.familyAcceptLink(u.id, ::report) }, remove = ::remove, manage = null)
             fam?.outgoingParentRequests?.let {
-                FamilySection("GUARDIAN INVITES SENT", it, accept = null, remove = { u -> store.familyRemove(u.id) }, manage = null)
+                FamilySection("GUARDIAN INVITES SENT", it, accept = null, remove = ::remove, manage = null)
             }
-            FamilySection("SUPERVISED BY", fam?.supervisedBy.orEmpty(), accept = null, remove = { u -> store.familyRemove(u.id) }, manage = null)
-            FamilySection("CHILDREN YOU SUPERVISE", fam?.children.orEmpty(), accept = null, remove = { u -> store.familyRemove(u.id) }, manage = { managingChild = it })
-            FamilySection("PENDING REQUESTS", fam?.outgoingRequests.orEmpty(), accept = null, remove = { u -> store.familyRemove(u.id) }, manage = null)
+            FamilySection("SUPERVISED BY", fam?.supervisedBy.orEmpty(), accept = null, remove = ::remove, manage = null)
+            FamilySection("CHILDREN YOU SUPERVISE", fam?.children.orEmpty(), accept = null, remove = ::remove, manage = { managingChild = it })
+            FamilySection("PENDING REQUESTS", fam?.outgoingRequests.orEmpty(), accept = null, remove = ::remove, manage = null)
         }
     }
 }
@@ -183,10 +218,57 @@ private fun RestrictionRow(label: String, allowed: Boolean) {
     }
 }
 
+/**
+ * Accepting a child's request was refused because this account's email address
+ * isn't confirmed yet. The emailed link opens the web app, where they sign in
+ * to confirm, so this says as much and sends the link again (the one from
+ * sign-up may be long expired). Styled as the screen's other banners.
+ */
 @Composable
-private fun LinkField(label: String, description: String?, placeholder: String, buttonLabel: String, onSubmit: (String) -> Unit) {
+private fun ConfirmEmailToAccept(store: AppStore) {
+    val p = ZkTheme.palette
+    val resend = rememberResendVerification(store)
+    val color = ZkStatus.warning
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(color.copy(alpha = 0.15f))
+            .border(1.dp, color.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(EmailVerification.CONFIRM_TO_ACCEPT, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 13.sp)
+        Text(
+            resend.label,
+            color = Color.White,
+            fontFamily = ZkSans,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 13.sp,
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .background(p.accent.copy(alpha = if (resend.busy) 0.4f else 1f))
+                .clickable(enabled = !resend.busy) { resend.send() }
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+        )
+        ResendVerificationResult(resend)
+    }
+}
+
+/** [onSubmit] gets the trimmed value and a `done` to call with whether the
+ *  server took it. The field empties only then, so a refused entry stays to be
+ *  fixed, and the button waits for the answer so one entry isn't sent twice. */
+@Composable
+private fun LinkField(
+    label: String,
+    description: String?,
+    placeholder: String,
+    buttonLabel: String,
+    onSubmit: (value: String, done: (sent: Boolean) -> Unit) -> Unit,
+) {
     val p = ZkTheme.palette
     var value by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(label)
         if (description != null) {
@@ -195,7 +277,7 @@ private fun LinkField(label: String, description: String?, placeholder: String, 
         Row(verticalAlignment = Alignment.CenterVertically) {
             FilledTextField(value, { value = it }, placeholder, Modifier.weight(1f))
             Spacer(Modifier.width(8.dp))
-            val enabled = value.isNotBlank()
+            val enabled = value.isNotBlank() && !sending
             Text(
                 buttonLabel,
                 color = Color.White,
@@ -205,7 +287,19 @@ private fun LinkField(label: String, description: String?, placeholder: String, 
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
                     .background(p.accent.copy(alpha = if (enabled) 1f else 0.4f))
-                    .then(if (enabled) Modifier.clickable { onSubmit(value.trim()); value = "" } else Modifier)
+                    .then(
+                        if (enabled) {
+                            Modifier.clickable {
+                                val submitted = value.trim()
+                                sending = true
+                                onSubmit(submitted) { sent ->
+                                    sending = false
+                                    // Only if they haven't started on another entry meanwhile.
+                                    if (sent && value.trim() == submitted) value = ""
+                                }
+                            }
+                        } else Modifier,
+                    )
                     .padding(horizontal = 14.dp, vertical = 11.dp),
             )
         }
@@ -219,10 +313,13 @@ private fun FamilySection(
     accept: ((FamilyUser) -> Unit)?,
     remove: (FamilyUser) -> Unit,
     manage: ((FamilyUser) -> Unit)?,
+    /** Shown under the title, above the rows it concerns. */
+    notice: (@Composable () -> Unit)? = null,
 ) {
     if (users.isEmpty()) return
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionLabel(title)
+        notice?.invoke()
         users.forEach { u ->
             Row(
                 Modifier

@@ -2,12 +2,19 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { Permissions as P } from '@zekktris/shared/permissions';
 import { db, schema } from '../src/db';
+import { errors } from '../src/errors';
 import { nextSnowflake } from '../src/snowflake';
-import { createRule } from '../src/services/automod';
+import { createRule, checkTimeBudget } from '../src/services/automod';
 import { getConfig } from '../src/services/security';
-import { failScheduled, fireScheduled, listForUser } from '../src/services/scheduledMessages';
+import {
+  claimDue,
+  completeScheduled,
+  fireScheduled,
+  listForUser,
+  recordFireFailure,
+} from '../src/services/scheduledMessages';
 import { createUser, createGuild, addMember, createChannel, addRelationship, createDmChannel, cleanupAll } from './seed';
-import { probeDb, closeDb } from './db-available';
+import { probeDb, closeDb, holdAlone } from './db-available';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -53,8 +60,10 @@ async function messagesIn(channelId: bigint) {
 describe.runIf(dbReady)('scheduled message fire-time gates', () => {
   let child: bigint;
   let parent: bigint;
+  let done: () => Promise<void>;
 
   beforeAll(async () => {
+    done = await holdAlone('scheduled messages');
     // One supervised child for the whole file: the watch-word scan caches the
     // supervised-child set for 15 s, so it must exist before the first scan.
     parent = await createUser({ dateOfBirth: dobForAge(40) });
@@ -66,9 +75,10 @@ describe.runIf(dbReady)('scheduled message fire-time gates', () => {
       initiatedBy: 'parent',
     });
     await db.insert(schema.childWatchWords).values({ childId: child, word: 'meetup' });
-  });
+  }, 60_000);
 
   afterAll(async () => {
+    await done();
     await cleanupAll();
     await closeDb();
   });
@@ -172,7 +182,7 @@ describe.runIf(dbReady)('scheduled message fire-time gates', () => {
     }
 
     // The worker's per-row path (index.ts): fire, and on a throw record the
-    // error with failScheduled, which keeps the row for the author to see.
+    // error with recordFireFailure, which keeps the row for the author to see.
     async function runWorkerOn(authorId: bigint, channelId: bigint, content: string) {
       const id = nextSnowflake();
       const [row] = await db
@@ -184,7 +194,7 @@ describe.runIf(dbReady)('scheduled message fire-time gates', () => {
       try {
         await fireScheduled({ row: row!, channel: channel!, author: author ?? null });
       } catch (err) {
-        await failScheduled(id, (err as Error).message);
+        await recordFireFailure(id, err);
       }
       return id;
     }
@@ -235,6 +245,74 @@ describe.runIf(dbReady)('scheduled message fire-time gates', () => {
       await expect(fire(u, dm, 'hello')).rejects.toThrow('Account unavailable');
       expect(await messagesIn(dm)).toHaveLength(0);
     });
+  });
+
+  it('waits for a server too busy to check it, without using up its attempts', async () => {
+    const u = await createUser();
+    const { g, ch } = await guildWith(u);
+    await createRule({ guildId: g, actorId: u, name: 'no-x', ruleType: 'word_blocklist', patterns: ['forbiddenword'] });
+    const id = nextSnowflake();
+    await db.insert(schema.scheduledMessages).values({
+      id,
+      authorId: u,
+      channelId: ch,
+      content: 'on its way',
+      scheduledFor: new Date(Date.now() - 1000),
+    });
+    const [channel] = await db.select().from(schema.channels).where(eq(schema.channels.id, ch));
+    const [author] = await db.select().from(schema.users).where(eq(schema.users.id, u));
+    // One poll of the worker's loop (index.ts), for this row alone.
+    const poll = async () => {
+      const row = (await claimDue()).find((r) => r.id === id);
+      if (!row) return 'not due';
+      try {
+        await fireScheduled({ row, channel: channel!, author: author! });
+        await completeScheduled(row.id);
+        return 'sent';
+      } catch (err) {
+        return recordFireFailure(row.id, err);
+      }
+    };
+
+    // The author's check time is used up: each poll puts the row back as it was.
+    checkTimeBudget.charge(u.toString(), 60_000, Date.now());
+    try {
+      for (let i = 0; i < 5; i++) expect(await poll()).toBe('postponed');
+      const [waiting] = await db
+        .select()
+        .from(schema.scheduledMessages)
+        .where(eq(schema.scheduledMessages.id, id));
+      expect(waiting).toMatchObject({ attempts: 0, lastError: null, claimedAt: null });
+      expect(await messagesIn(ch)).toHaveLength(0);
+    } finally {
+      checkTimeBudget.reset();
+    }
+    // With time to check it again, it goes out.
+    expect(await poll()).toBe('sent');
+    expect((await messagesIn(ch)).map((m) => m.content)).toEqual(['on its way']);
+  });
+
+  // The count started over after each failed attempt, so such a row was taken
+  // 48 times before it was given up on, not 18.
+  it('counts a busy server as a failed attempt after enough polls, and then gives up', async () => {
+    const u = await createUser();
+    const { ch } = await guildWith(u);
+    const id = nextSnowflake();
+    await db.insert(schema.scheduledMessages).values({
+      id,
+      authorId: u,
+      channelId: ch,
+      content: 'never checked',
+      scheduledFor: new Date(Date.now() - 1000),
+    });
+    const outcomes: string[] = [];
+    for (let i = 0; i < 18; i++) outcomes.push(await recordFireFailure(id, errors.rateLimited(1)));
+    expect(outcomes).toEqual([...Array<string>(15).fill('postponed'), 'failed', 'failed', 'failed']);
+    const [row] = await db
+      .select()
+      .from(schema.scheduledMessages)
+      .where(eq(schema.scheduledMessages.id, id));
+    expect(row!.attempts).toBe(3);
   });
 
   // Deliberate: scheduling is not a way around the instance flood limit, so

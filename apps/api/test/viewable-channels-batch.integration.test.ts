@@ -11,9 +11,13 @@ import {
   cleanupAll,
 } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { eq } from 'drizzle-orm';
+import { db, schema } from '../src/db';
 import {
+  computeMemberChannelPermissions,
   listViewableGuildChannelIds,
   listViewableGuildChannelIdsByGuild,
+  listViewableGuildChannelIdsForUsers,
 } from '../src/services/permissions';
 
 const dbReady = await probeDb();
@@ -99,6 +103,28 @@ describe.runIf(dbReady)('listViewableGuildChannelIdsByGuild (integration)', () =
     expect((batched.get(gB) ?? []).length).toBe(3);
     expect((batched.get(gD) ?? []).length).toBe(2);
     expect(bEmptyCat && bChan).toBeTruthy(); // referenced for clarity
+  });
+
+  // A move racing the delete of a category could leave a live channel under it.
+  // REST held it to what the category denies; these answered that it is
+  // visible, so its name and live messages went to everyone.
+  it('holds a channel left under a deleted category to what the category denies', async () => {
+    const owner = await createUser();
+    const user = await createUser();
+    const g = await createGuild(owner, P.VIEW_CHANNEL);
+    for (const who of [owner, user]) await addMember(g, who);
+    const cat = await createChannel(g, { type: 'guild_category' });
+    await addOverride(cat, 'role', g, 0n, P.VIEW_CHANNEL);
+    const left = await createChannel(g, { parentId: cat });
+    const open = await createChannel(g);
+    await db.update(schema.channels).set({ deletedAt: new Date() }).where(eq(schema.channels.id, cat));
+    expect(await computeMemberChannelPermissions(left, user)).toBe(0n);
+    expect(ids((await listViewableGuildChannelIdsByGuild([g], user)).get(g) ?? [])).toEqual(ids([open]));
+    expect(ids(await listViewableGuildChannelIds(g, user))).toEqual(ids([open]));
+    const many = await listViewableGuildChannelIdsForUsers(g, [user, owner]);
+    expect(ids([...(many.get(user) ?? [])])).toEqual(ids([open]));
+    // Its owner still finds it.
+    expect(ids(await listViewableGuildChannelIds(g, owner))).toContain(left.toString());
   });
 
   it('omits guilds the user is not a member of', async () => {

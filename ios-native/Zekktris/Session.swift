@@ -521,8 +521,55 @@ final class Session: ObservableObject {
 
     /// Change the account password. Returns an error string on failure, nil on success.
     func changePassword(current: String, new: String) async -> String? {
-        do { try await api.changePassword(currentPassword: current, newPassword: new); return nil }
-        catch { return message(for: error) }
+        var problem: String?
+        do { try await api.changePassword(currentPassword: current, newPassword: new, registersPushAgain: true) }
+        catch {
+            problem = message(for: error)
+            if PushRegistrationLatch.isRefusal(status: (error as? APIError)?.status) { return problem }
+        }
+        // The change signs out every other session and deletes every push
+        // registration of the account, this phone's own included: one planted
+        // with a stolen token looks like any other. So send both tokens again.
+        // Nothing else brings this phone's notifications back; the alert
+        // token's latch still says "registered" until the next launch. If the
+        // answer got lost it may have been a yes, and if not, this changes
+        // nothing.
+        PushManager.shared.registrationDroppedByServer()
+        VoipPushHandler.shared.registerWithServerIfPossible()
+        return problem
+    }
+
+    // MARK: Email confirmation
+
+    /// Whether this server makes accounts confirm their email address (only a
+    /// server that can send mail does). nil when it couldn't be asked.
+    func emailVerificationRequired() async -> Bool? {
+        try? await api.emailVerificationRequired()
+    }
+
+    /// Ask the server whether the account's email address is confirmed now.
+    /// It's confirmed from a link opened in a browser, so the app can't know
+    /// otherwise. Only the email fields are copied over, so nothing else on
+    /// screen (a profile edit in progress) changes under the user.
+    func refreshEmailVerified() async {
+        guard let fresh = try? await api.getMe(),
+              var user = currentUser, user.id == fresh.id,
+              user.email != fresh.email || user.emailVerified != fresh.emailVerified
+        else { return }
+        user.email = fresh.email
+        user.emailVerified = fresh.emailVerified
+        currentUser = user
+    }
+
+    /// Mail a fresh link that confirms the account's email address. Returns an
+    /// error string on failure, nil once the server has sent it.
+    func resendVerificationEmail() async -> String? {
+        do { try await api.resendVerificationEmail(); return nil }
+        catch {
+            let apiError = error as? APIError
+            return EmailVerification.resendFailureText(
+                status: apiError?.status, message: message(for: error))
+        }
     }
 
     /// Request a password-reset email. Returns an error string on failure.

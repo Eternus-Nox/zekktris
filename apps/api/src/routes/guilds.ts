@@ -12,13 +12,14 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db, schema } from '../db';
-import { eq, and, inArray, isNull, sql } from 'drizzle-orm';
+import { eq, and, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { errors, AppError } from '../errors';
 import { log } from '../log';
 import { requireAuth, requireUserId } from '../auth/middleware';
 import { validate } from '../lib/validate';
 import { parseFormBody } from '../middleware/multipartCompat';
 import { RateLimiter } from '../lib/rateLimit';
+import { boundedArray } from '../lib/boundedArray';
 import {
   snowflakeSchema,
   guildNameSchema,
@@ -64,6 +65,7 @@ import {
   assertAnyGuildPermission,
   assertCanManageRole,
   assertCanManageMember,
+  assertChannelPermission,
   computeMemberGuildPermissions,
   computeMemberChannelPermissions,
   hasPermission,
@@ -129,6 +131,74 @@ async function assertTargetPositionsWithinCeiling(
   }
 }
 
+/**
+ * Where the actor stands in the role hierarchy, worked out once per request
+ * so that a list of role ids costs the same few queries whatever its length
+ * (each assertCanManageRole call loads the actor again). Same rules as
+ * assertCanManageRole and assertTargetPositionsWithinCeiling: only the owner
+ * is above the hierarchy, MANAGE_ROLES is needed, and ADMINISTRATOR lifts the
+ * ceiling on target positions but not on which roles an admin may touch.
+ */
+async function actorRoleRank(
+  guildId: bigint,
+  actorId: bigint,
+): Promise<{ owner: boolean; admin: boolean; top: number }> {
+  const [guildRow] = await db
+    .select({ ownerId: schema.guilds.ownerId })
+    .from(schema.guilds)
+    .where(eq(schema.guilds.id, guildId))
+    .limit(1);
+  if (!guildRow) throw errors.notFound('Guild');
+  if (guildRow.ownerId === actorId) {
+    return { owner: true, admin: true, top: Number.POSITIVE_INFINITY };
+  }
+  const perms = await computeMemberGuildPermissions(guildId, actorId);
+  if (!hasPermission(perms, Permissions.MANAGE_ROLES)) {
+    throw errors.missingPermissions(['MANAGE_ROLES']);
+  }
+  const [row] = await db
+    .select({ top: sql<number | null>`max(${schema.roles.position})` })
+    .from(schema.memberRoles)
+    .innerJoin(schema.roles, eq(schema.roles.id, schema.memberRoles.roleId))
+    .where(
+      and(
+        eq(schema.memberRoles.guildId, guildId),
+        eq(schema.memberRoles.userId, actorId),
+        eq(schema.roles.guildId, guildId),
+        ne(schema.roles.id, guildId),
+      ),
+    );
+  return {
+    owner: false,
+    admin: hasPermission(perms, Permissions.ADMINISTRATOR),
+    top: Number(row?.top ?? 0),
+  };
+}
+
+/** Current positions of the given roles, limited to this guild's roles. */
+async function guildRolePositions(guildId: bigint, ids: bigint[]): Promise<Map<bigint, number>> {
+  if (ids.length === 0) return new Map();
+  const rows = await db
+    .select({ id: schema.roles.id, position: schema.roles.position })
+    .from(schema.roles)
+    .where(and(eq(schema.roles.guildId, guildId), inArray(schema.roles.id, ids)));
+  return new Map(rows.map((r) => [r.id, r.position]));
+}
+
+// Role-list mutations. Generous for people clicking through the roles UI and
+// for bots handing out roles; they stop a script from looping full-list
+// rewrites, each of which writes an audit row per role it changes.
+const memberRolesRl = new RateLimiter(60, 10_000, 'member-roles');
+const roleReorderRl = new RateLimiter(30, 10_000, 'role-reorder');
+// Creating a server (or restoring one from a backup, which may carry up to
+// 1000 roles and 2000 channels) is rare for a real person.
+const guildCreateRl = new RateLimiter(20, 60 * 60_000, 'guild-create');
+
+async function consumeOrThrow(rl: RateLimiter, key: bigint): Promise<void> {
+  const r = await rl.consume(key.toString());
+  if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Guild CRUD
 // ═══════════════════════════════════════════════════════════════════════════
@@ -153,6 +223,7 @@ guildsRouter.post('/', validate('json', createGuildSchema), async (c) => {
       supervisionRestricted: 'create_guild',
     });
   }
+  await consumeOrThrow(guildCreateRl, userId);
   const result = await guilds.createGuild({
     ownerId: userId,
     name: body.name,
@@ -311,6 +382,7 @@ guildsRouter.post('/import', validate('json', guildBackupSchema), async (c) => {
       supervisionRestricted: 'create_guild',
     });
   }
+  await consumeOrThrow(guildCreateRl, userId);
 
   // Optional name override (?name=). The create-server flow sends the name
   // the user typed so it wins over the template/backup file's stored name.
@@ -999,7 +1071,9 @@ guildsRouter.get(
 
 const patchMemberSchema = z
   .object({
-    roleIds: z.array(snowflakeSchema).optional(),
+    // The member's whole role set. Capped at the most roles a guild can
+    // hold, so every real set fits.
+    roleIds: boundedArray(z.array(snowflakeSchema), roles.MAX_GUILD_ROLES).optional(),
     /**
      * ISO-8601 timestamp for the member's communication disable. null
      * clears any existing timeout. Maximum 28 days in the future,
@@ -1036,7 +1110,9 @@ guildsRouter.patch(
     if (body.roleIds !== undefined) {
       await assertGuildPermission(guildId, callerId, Permissions.MANAGE_ROLES);
       await assertCanManageMember(guildId, callerId, targetId);
+      await consumeOrThrow(memberRolesRl, callerId);
 
+      // A Set, so a repeated id is looked at once.
       const desired = new Set(body.roleIds.map((s) => BigInt(s)).filter((id) => id !== guildId));
       const current = new Set(
         (await members.getMemberDetailed(guildId, targetId))?.roleIds ?? [],
@@ -1058,27 +1134,31 @@ guildsRouter.patch(
       // current top (no escalation path).
       const isSelfChange = targetId === callerId;
       const rolesToCheck = isSelfChange ? toAdd : [...toAdd, ...toRemove];
-      // Hierarchy checks are independent — each one just reads the
-      // target role's position and compares against the actor's top
-      // role. Running them sequentially with `await` per role meant a
-      // 10-role change paid 10 sequential round-trips (each
-      // assertCanManageRole loads the member's roles + the target
-      // role row). Run in parallel; Promise.all surfaces the first
-      // rejection just like the sequential loop did via its first
-      // throw. Note we explicitly do NOT parallelize the
-      // add/removeMemberRole calls below — those each write an audit
-      // row (so order matters for ordering-by-time) and they touch the
-      // same (guildId, userId) row in member_roles, so concurrent
-      // INSERTs/DELETEs would serialize on the index anyway.
-      await Promise.all(
-        rolesToCheck.map((roleId) => assertCanManageRole(guildId, callerId, roleId)),
-      );
-      for (const roleId of toAdd) {
-        await members.addMemberRole({ guildId, userId: targetId, roleId, actorId: callerId });
+      // The same checks assertCanManageRole makes per role, from one query
+      // for the roles and one look at the actor, so a long list can't fan
+      // out into a few queries per id. An id that isn't one of this guild's
+      // roles is refused here, before anything is written.
+      const positions = await guildRolePositions(guildId, [...toAdd, ...toRemove]);
+      if (toAdd.some((id) => !positions.has(id))) throw errors.notFound('Role');
+      const rank = await actorRoleRank(guildId, callerId);
+      if (!rank.owner) {
+        for (const roleId of rolesToCheck) {
+          const position = positions.get(roleId);
+          if (position === undefined) throw errors.notFound('Role');
+          if (position >= rank.top) {
+            throw errors.forbidden('You cannot manage a role at or above your highest role');
+          }
+        }
       }
-      for (const roleId of toRemove) {
-        await members.removeMemberRole({ guildId, userId: targetId, roleId, actorId: callerId });
-      }
+      // One transaction for the whole diff, with the same audit rows the
+      // per-role add/remove calls wrote.
+      await members.setMemberRoles({
+        guildId,
+        userId: targetId,
+        actorId: callerId,
+        add: toAdd,
+        remove: toRemove,
+      });
 
       // If the role set actually changed, refresh the target's gateway
       // visibility cache. Channel-permission overrides keyed on these
@@ -1355,9 +1435,11 @@ guildsRouter.delete(
 );
 
 const reorderRolesSchema = z.object({
-  positions: z
-    .array(z.object({ id: snowflakeSchema, position: z.number().int().min(1) }))
-    .min(1),
+  // Clients send the roles that moved; never more than a guild can hold.
+  positions: boundedArray(
+    z.array(z.object({ id: snowflakeSchema, position: z.number().int().min(1) })).min(1),
+    roles.MAX_GUILD_ROLES,
+  ),
 });
 
 guildsRouter.patch(
@@ -1368,28 +1450,55 @@ guildsRouter.patch(
     const userId = requireUserId(c);
     const guildId = BigInt(c.req.valid('param').guildId);
     await assertGuildPermission(guildId, userId, Permissions.MANAGE_ROLES);
+    await consumeOrThrow(roleReorderRl, userId);
 
-    const positions = c.req.valid('json').positions.map((p) => ({
-      id: BigInt(p.id),
-      position: p.position,
-    }));
-    // Caller must outrank every role being moved. This is the
-    // existing hierarchy guard ("you can't manage roles at or
-    // above your top"). It checks each role's CURRENT position.
-    for (const { id } of positions) {
-      if (id === guildId) continue;
-      await assertCanManageRole(guildId, userId, id);
+    // One entry per role. The update applies an id's first entry, so a
+    // repeat would only repeat the checks.
+    const positions: Array<{ id: bigint; position: number }> = [];
+    const seen = new Set<bigint>();
+    for (const p of c.req.valid('json').positions) {
+      const id = BigInt(p.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      positions.push({ id, position: p.position });
     }
-    // Caller must ALSO not be able to move any role to a TARGET
-    // position at or above their own top. Without this, a
-    // moderator at position 5 could reorder role X (currently at
-    // position 3 — manageable) to position 7, elevating X above
-    // themselves. After the reorder, members of X outrank the
-    // moderator and every role between 5 and 7, gaining ability
-    // to act on them. Effectively the moderator has promoted X's
-    // members above their own peers via the reorder backdoor.
-    // Owners and ADMINISTRATOR-bit holders have no hierarchy ceiling.
-    await assertTargetPositionsWithinCeiling(guildId, userId, positions);
+    const moved = positions.filter((p) => p.id !== guildId);
+    const rank = await actorRoleRank(guildId, userId);
+    if (!rank.owner) {
+      // Caller must outrank every role being moved: the hierarchy guard
+      // assertCanManageRole applies ("you can't manage roles at or above
+      // your top"), on each role's CURRENT position, from one query.
+      const current = await guildRolePositions(
+        guildId,
+        moved.map((p) => p.id),
+      );
+      for (const { id } of moved) {
+        const position = current.get(id);
+        if (position === undefined) throw errors.notFound('Role');
+        if (position >= rank.top) {
+          throw errors.forbidden('You cannot manage a role at or above your highest role');
+        }
+      }
+      // Caller must ALSO not be able to move any role to a TARGET
+      // position at or above their own top. Without this, a
+      // moderator at position 5 could reorder role X (currently at
+      // position 3 — manageable) to position 7, elevating X above
+      // themselves. After the reorder, members of X outrank the
+      // moderator and every role between 5 and 7, gaining ability
+      // to act on them. Effectively the moderator has promoted X's
+      // members above their own peers via the reorder backdoor.
+      // Owners and ADMINISTRATOR-bit holders have no hierarchy ceiling
+      // (assertTargetPositionsWithinCeiling's rule).
+      if (!rank.admin) {
+        for (const { position } of moved) {
+          if (position >= rank.top) {
+            throw errors.forbidden(
+              'You cannot move a role to a position at or above your highest role',
+            );
+          }
+        }
+      }
+    }
     await roles.reorderRoles(guildId, userId, positions);
     return c.json({ ok: true });
   },
@@ -1603,6 +1712,9 @@ guildsRouter.delete(
 const PATTERN_MAX_LEN = 200;
 const PATTERNS_MAX_COUNT = 100;
 const TIMEOUT_MAX_SECONDS = 28 * 24 * 60 * 60; // 28 days, matches manual
+// Rule creates and edits, per person: each writes the rule and an audit entry.
+// 20 a minute is far more than setting rules up takes.
+const automodRuleWriteRl = new RateLimiter(20, 60_000, 'automod-rule-write');
 
 const patternsSchema = z.array(z.string().min(1).max(PATTERN_MAX_LEN)).max(PATTERNS_MAX_COUNT);
 const ruleTypeSchema = z.enum([
@@ -1660,6 +1772,7 @@ guildsRouter.post(
   validate('json', createRuleSchema),
   async (c) => {
     const userId = requireUserId(c);
+    await consumeOrThrow(automodRuleWriteRl, userId);
     const guildId = BigInt(c.req.valid('param').guildId);
     await assertGuildPermission(guildId, userId, Permissions.MANAGE_GUILD);
     const body = c.req.valid('json');
@@ -1682,6 +1795,7 @@ guildsRouter.post(
       action: body.action,
       timeoutSeconds: body.timeoutSeconds ?? null,
       exemptRoleIds: body.exemptRoleIds,
+      exemptChannelIds: body.exemptChannelIds,
     });
     return c.json({ rule: toAutomodRule(row) }, 201);
   },
@@ -1696,6 +1810,7 @@ guildsRouter.patch(
   validate('json', updateRuleSchema),
   async (c) => {
     const userId = requireUserId(c);
+    await consumeOrThrow(automodRuleWriteRl, userId);
     const { guildId: gid, ruleId: rid } = c.req.valid('param');
     const guildId = BigInt(gid);
     const ruleId = BigInt(rid);
@@ -1713,6 +1828,7 @@ guildsRouter.patch(
       action: body.action,
       timeoutSeconds: body.timeoutSeconds,
       exemptRoleIds: body.exemptRoleIds,
+      exemptChannelIds: body.exemptChannelIds,
     });
     return c.json({ rule: toAutomodRule(row) });
   },
@@ -1935,6 +2051,8 @@ guildsRouter.post(
     if (body.targetType === 'message') {
       if (!body.messageId) throw errors.badRequest('messageId is required to report a message');
       messageId = BigInt(body.messageId);
+      // Only a live message: the report stores a copy of its content, and a
+      // deleted or expired message is one no member can read any more.
       const [msg] = await db
         .select({
           authorId: schema.messages.authorId,
@@ -1942,17 +2060,42 @@ guildsRouter.post(
           content: schema.messages.content,
         })
         .from(schema.messages)
-        .where(eq(schema.messages.id, messageId))
+        .where(
+          and(
+            eq(schema.messages.id, messageId),
+            isNull(schema.messages.deletedAt),
+            messages.notExpired(),
+          ),
+        )
         .limit(1);
       if (!msg) throw errors.notFound('Message');
       // The reported message must live in this guild — otherwise a member
       // could file a report in guild A about a message in guild B.
       const [ch] = await db
-        .select({ guildId: schema.channels.guildId })
+        .select({
+          id: schema.channels.id,
+          guildId: schema.channels.guildId,
+          type: schema.channels.type,
+          parentId: schema.channels.parentId,
+          deletedAt: schema.channels.deletedAt,
+        })
         .from(schema.channels)
         .where(eq(schema.channels.id, msg.channelId))
         .limit(1);
-      if (!ch || ch.guildId !== guildId) throw errors.notFound('Message');
+      if (!ch || ch.guildId !== guildId || ch.deletedAt !== null) {
+        throw errors.notFound('Message');
+      }
+      // And the reporter must be able to read it where it is. Otherwise any
+      // member could copy a message out of a channel hidden from them (ids
+      // are guessable) by reporting it. Same answer as for a missing message,
+      // so the check doesn't tell them what exists there.
+      const perms = await computeMemberChannelPermissions(ch.id, userId, ch);
+      if (
+        !hasPermission(perms, Permissions.VIEW_CHANNEL) ||
+        !hasPermission(perms, Permissions.READ_MESSAGE_HISTORY)
+      ) {
+        throw errors.notFound('Message');
+      }
       targetUserId = msg.authorId;
       channelId = msg.channelId;
       messageContent = msg.content;
@@ -2006,8 +2149,14 @@ guildsRouter.get(
       limit: q.limit,
     });
     const openCount = await reports.countOpenReports(guildId);
+    // A message snapshot goes only to a moderator who can read its channel.
+    const access = rows.some((r) => r.report.messageContent !== null)
+      ? await reports.snapshotAccessFor(guildId, userId)
+      : 'all';
     return c.json({
-      reports: rows.map((r) => toReport(r.report, r.reporter, r.target)),
+      reports: rows.map((r) =>
+        toReport(reports.redactSnapshot(r.report, access), r.reporter, r.target),
+      ),
       openCount,
     });
   },
@@ -2078,15 +2227,40 @@ guildsRouter.patch(
       if (report.targetType !== 'message' || report.messageId === null) {
         throw errors.badRequest('This report is not about a message');
       }
-      await assertGuildPermission(guildId, userId, Permissions.MANAGE_MESSAGES);
-      // The message may already be gone (reported-then-deleted) — deleteMessage
-      // is idempotent and the snapshot in the report preserves the content.
-      await messages.deleteMessage(report.messageId);
-      dispatch.messageDelete({
-        messageId: report.messageId,
-        channelId: report.channelId ?? 0n,
-        guildId,
-      });
+      const messageId = report.messageId;
+      const [msg] = await db
+        .select({ channelId: schema.messages.channelId, deletedAt: schema.messages.deletedAt })
+        .from(schema.messages)
+        .where(eq(schema.messages.id, messageId))
+        .limit(1);
+      // The message's own channel decides, as in the channel's delete route:
+      // a moderator who can't see that channel, or is denied MANAGE_MESSAGES
+      // in it, can't delete there through a report either.
+      const channelId = msg?.channelId ?? report.channelId;
+      if (channelId !== null) {
+        await assertChannelPermission(channelId, userId, [
+          Permissions.VIEW_CHANNEL,
+          Permissions.MANAGE_MESSAGES,
+        ]);
+      } else {
+        await assertGuildPermission(guildId, userId, Permissions.MANAGE_MESSAGES);
+      }
+      // The message may already be gone (reported, then deleted). Nothing is
+      // left to delete, the report still resolves, and its snapshot keeps the
+      // content. deleteMessage answers 404 for a message already deleted, so
+      // a delete that lands between the read above and this one counts too.
+      if (msg && msg.deletedAt === null) {
+        let deleted = true;
+        try {
+          await messages.deleteMessage(messageId);
+        } catch (err) {
+          if (!(err instanceof AppError && err.code === 'NOT_FOUND')) throw err;
+          deleted = false;
+        }
+        if (deleted) {
+          dispatch.messageDelete({ messageId, channelId: msg.channelId, guildId });
+        }
+      }
     }
 
     const row = await reports.handleReport(guildId, reportId, userId, body.action, body.note ?? null);
@@ -2107,7 +2281,9 @@ guildsRouter.patch(
       reason: body.note ?? null,
     });
 
-    return c.json({ report: toReport(row, null, null) });
+    const access =
+      row.messageContent !== null ? await reports.snapshotAccessFor(guildId, userId) : 'all';
+    return c.json({ report: toReport(reports.redactSnapshot(row, access), null, null) });
   },
 );
 
@@ -2341,7 +2517,11 @@ guildsRouter.delete(
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // Read endpoints (list + detail) are open to all guild members —
-// upcoming events are community info, not moderator-private.
+// upcoming events are community info, not moderator-private. An event in
+// a voice channel is the exception: it, its attendees and its broadcasts
+// are only for the members who can see that channel (see the visibility
+// section of services/events.ts). Every per-event route answers 404 for
+// one the caller can't see.
 //
 // Write endpoints (create / update / delete) require MANAGE_EVENTS.
 // In v1 we don't gate RSVPing on a separate permission: any member
@@ -2350,11 +2530,9 @@ guildsRouter.delete(
 // reach the event (voice-channel-located events require CONNECT on
 // the target channel).
 //
-// In v1, mutations don't dispatch realtime gateway broadcasts —
-// connected clients pick up changes on next list-refresh. A future
-// polish can add scheduledEvent{Create,Update,Delete} gateway events
-// for live attendee-list updates and "event starting now" push
-// notifications.
+// Mutations broadcast SCHEDULED_EVENT_{CREATE,UPDATE,DELETE} through
+// services/events.ts (publishEvent*), which picks the audience: the
+// location channel's viewers, or the whole guild for an external event.
 
 const eventNameSchema = z.string().min(1).max(100);
 const eventDescriptionSchema = z
@@ -2422,6 +2600,7 @@ guildsRouter.get(
       status: q.status,
       includeArchived: q.includeArchived ?? false,
       limit: q.limit,
+      channelAccess: await events.eventChannelAccess(guildId, userId),
     });
     // Batch creators + RSVP aggregates + caller's own RSVPs into a CONSTANT
     // number of queries (was 3 per event, an N+1 that scales with events/page).
@@ -2489,8 +2668,7 @@ guildsRouter.get(
     await ensureMember(guildId, userId);
     const events = await import('../services/events');
     const { toScheduledEvent } = await import('../lib/dto');
-    const ev = await events.getEvent(eventId);
-    if (!ev || ev.guildId !== guildId) throw errors.notFound('Event');
+    const ev = await events.getVisibleEvent(guildId, eventId, userId);
     const [creator, rsvpCounts, myRsvp] = await Promise.all([
       ev.creatorId
         ? db
@@ -2540,10 +2718,11 @@ guildsRouter.post(
       events.countRsvpsByStatus(ev.id),
     ]);
     const dto = toScheduledEvent(ev, creator, { rsvpCounts, myRsvp: null });
-    // Broadcast to all guild members. The DTO carries rsvpCounts
-    // (all zeros for a fresh event) but client reducers preserve
-    // their own myRsvp on broadcast apply.
-    dispatch.scheduledEventCreate(dto, guildId);
+    // Broadcast to the members who can see the event (the whole guild
+    // for one with no channel). The DTO carries rsvpCounts (all zeros
+    // for a fresh event) but client reducers preserve their own myRsvp
+    // on broadcast apply.
+    events.publishEventCreate(ev, dto);
     return c.json({ event: dto }, 201);
   },
 );
@@ -2561,6 +2740,7 @@ guildsRouter.patch(
     const body = c.req.valid('json');
     const events = await import('../services/events');
     const { toScheduledEvent } = await import('../lib/dto');
+    const before = await events.getVisibleEvent(guildId, eventId, userId);
     const updated = await events.updateEvent({
       eventId,
       guildId,
@@ -2593,10 +2773,11 @@ guildsRouter.patch(
       events.getUserRsvp(eventId, userId),
     ]);
     const dto = toScheduledEvent(updated, creator, { rsvpCounts, myRsvp });
-    // Broadcast to all members. The reducer on each client side
-    // applies the event shape but preserves their own rsvpCounts/
-    // myRsvp (which the broadcast can't speak to per-recipient).
-    dispatch.scheduledEventUpdate(dto, guildId);
+    // Broadcast to the members who can see the event, with a delete to
+    // those who could see it where it was when it moved. The reducer on
+    // each client side applies the event shape but preserves their own
+    // rsvpCounts/myRsvp (which the broadcast can't speak to per-recipient).
+    events.publishEventUpdate(before, updated, dto);
     return c.json({ event: dto });
   },
 );
@@ -2611,8 +2792,9 @@ guildsRouter.delete(
     const eventId = BigInt(eid);
     await assertGuildPermission(guildId, userId, Permissions.MANAGE_EVENTS);
     const events = await import('../services/events');
-    await events.deleteEvent(eventId, guildId, userId);
-    dispatch.scheduledEventDelete({ eventId, guildId });
+    await events.getVisibleEvent(guildId, eventId, userId);
+    const deleted = await events.deleteEvent(eventId, guildId, userId);
+    events.publishEventDelete(deleted);
     return c.json({ ok: true });
   },
 );
@@ -2637,8 +2819,7 @@ guildsRouter.put(
     const events = await import('../services/events');
     // The service validates the event exists in this guild and
     // isn't terminal.
-    const ev = await events.getEvent(eventId);
-    if (!ev || ev.guildId !== guildId) throw errors.notFound('Event');
+    await events.getVisibleEvent(guildId, eventId, userId);
     await events.setRsvp({ eventId, userId, status: body.status });
     return c.json({ ok: true });
   },
@@ -2654,8 +2835,7 @@ guildsRouter.delete(
     const eventId = BigInt(eid);
     await ensureMember(guildId, userId);
     const events = await import('../services/events');
-    const ev = await events.getEvent(eventId);
-    if (!ev || ev.guildId !== guildId) throw errors.notFound('Event');
+    await events.getVisibleEvent(guildId, eventId, userId);
     await events.removeRsvp({ eventId, userId });
     return c.json({ ok: true });
   },
@@ -2685,11 +2865,9 @@ guildsRouter.get(
     const q = c.req.valid('query');
     const events = await import('../services/events');
     const { toEventRsvp } = await import('../lib/dto');
-    // Validate event belongs to this guild before exposing its
-    // attendee list (defense in depth — service returns null for
-    // missing events but we want the early-return + 404 mapping).
-    const ev = await events.getEvent(eventId);
-    if (!ev || ev.guildId !== guildId) throw errors.notFound('Event');
+    // Validate event belongs to this guild, and that the caller can
+    // see it, before exposing its attendee list.
+    await events.getVisibleEvent(guildId, eventId, userId);
     const rows = await events.listRsvps(eventId, {
       status: q.status,
       limit: q.limit,
@@ -2708,7 +2886,7 @@ guildsRouter.get(
 // New events are created without an image (POST /events accepts
 // imageUrl in the body but typically clients pass null and use this
 // endpoint afterwards from the edit flow). Setting an image here
-// broadcasts scheduledEventUpdate so other clients see the banner
+// broadcasts the event update (events.publishEventUpdate) so other clients see the banner
 // appear live.
 const EVENT_IMAGE_CONTENT_TYPES = new Set([
   'image/png',
@@ -2778,8 +2956,7 @@ guildsRouter.post(
     // transaction, but failing fast on the obvious 404 path saves
     // wasted disk IO.
     const eventsService = await import('../services/events');
-    const existing = await eventsService.getEvent(eventId);
-    if (!existing || existing.guildId !== guildId) throw errors.notFound('Event');
+    await eventsService.getVisibleEvent(guildId, eventId, userId);
 
     const { saveUploadedFile, deleteAttachmentFile, parseCdnAttachmentId } =
       await import('../services/uploads');
@@ -2834,7 +3011,7 @@ guildsRouter.post(
       eventsService.getUserRsvp(eventId, userId),
     ]);
     const dto = toScheduledEventDTO(updated, creator, { rsvpCounts, myRsvp });
-    dispatch.scheduledEventUpdate(dto, guildId);
+    eventsService.publishEventUpdate(null, updated, dto);
     return c.json({ event: dto });
   },
 );

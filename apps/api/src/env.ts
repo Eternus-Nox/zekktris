@@ -303,9 +303,10 @@ export const envSchema = z.object({
    * reconnects a handful of times a minute even in a storm; 120 leaves room
    * for a household or office behind one NAT, each with several tabs, a phone
    * and a desktop app, all reconnecting at once (e.g. a rolling deploy). Keyed
-   * on the TRUST_PROXY-aware client IP, so set TRUST_PROXY behind a reverse
-   * proxy or every client shares the proxy's address. 0 disables. Shared
-   * across replicas when REDIS_URL is set (fails open on Redis errors).
+   * on the TRUST_PROXY-aware client IP (an IPv6 client's /64), so set
+   * TRUST_PROXY behind a reverse proxy or every client shares the proxy's
+   * address. 0 disables. Shared across replicas when REDIS_URL is set (fails
+   * open on Redis errors).
    */
   GATEWAY_CONNECTS_PER_MINUTE_PER_IP: emptyAsUndefined(
     z.coerce.number().int().min(0).default(120),
@@ -480,6 +481,89 @@ export const envSchema = z.object({
 
 export type Env = z.infer<typeof envSchema>;
 
+// ── Placeholder secrets ───────────────────────────────────────────────────
+// `cp .env.example .env` without the "replace these placeholders" step boots
+// on a JWT signing key that anyone can read in the public repo: with it, they
+// can mint an access token for any user id, admins included. install.sh and
+// scripts/generate-secrets.sh write real values; this stops a by-hand setup
+// that skipped that step, the way startup-checks.ts refuses published
+// LiveKit secrets.
+
+/** The secrets as .env.example ships them. */
+const EXAMPLE_SECRETS = {
+  JWT_SECRET: 'replace-with-32-bytes-of-random-hex',
+  JWT_REFRESH_SECRET: 'replace-with-different-32-bytes-of-random-hex',
+  DB_PASSWORD: 'change-me-to-a-long-random-string',
+} as const;
+
+export type PlaceholderSecret = keyof typeof EXAMPLE_SECRETS;
+
+/** How a placeholder reads: "replace-with…", "change-me…", "CHANGE_ME".
+ *  Letters may not touch the phrase on either side, so a real password like
+ *  "exchangemeeting" isn't caught; hex and base64 secrets never match. */
+const PLACEHOLDER_PHRASE = /(?<![a-z])(?:replace[-_ ]?with|change[-_ ]?me)(?![a-z])/i;
+
+/** The password in DATABASE_URL, which is where docker-compose puts
+ *  DB_PASSWORD (the api container never sees DB_PASSWORD itself). */
+function databasePassword(databaseUrl: string): string | null {
+  try {
+    const password = new URL(databaseUrl).password;
+    return password ? decodeURIComponent(password) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Which of JWT_SECRET, JWT_REFRESH_SECRET and DB_PASSWORD are still the
+ *  .env.example value or read like a placeholder. */
+export function placeholderSecrets(
+  e: Pick<Env, 'JWT_SECRET' | 'JWT_REFRESH_SECRET' | 'DATABASE_URL'>,
+): PlaceholderSecret[] {
+  const values: Record<PlaceholderSecret, string | null> = {
+    JWT_SECRET: e.JWT_SECRET,
+    JWT_REFRESH_SECRET: e.JWT_REFRESH_SECRET,
+    DB_PASSWORD: databasePassword(e.DATABASE_URL),
+  };
+  return (Object.keys(EXAMPLE_SECRETS) as PlaceholderSecret[]).filter((name) => {
+    const value = values[name];
+    return value !== null && (value === EXAMPLE_SECRETS[name] || PLACEHOLDER_PHRASE.test(value));
+  });
+}
+
+/** The startup error for placeholderSecrets(): what is wrong, why it matters
+ *  and how to fix it, including the change inside Postgres that editing .env
+ *  alone doesn't make. */
+export function placeholderSecretsMessage(names: PlaceholderSecret[], databaseUrl: string): string {
+  const lines = [`✗ Refusing to start: ${names.join(', ')} still hold placeholder values (see .env.example).`];
+  const jwt = names.filter((n) => n !== 'DB_PASSWORD');
+  if (jwt.length > 0) {
+    lines.push(
+      `  ${jwt.join(' and ')}: the placeholder is public, so anyone could sign in as any`,
+      '  user on this server, admins included. Give each its own random value in .env',
+      '  (they must differ):',
+      '      openssl rand -hex 32',
+      '  Everyone will have to sign in again afterwards.',
+    );
+  }
+  if (names.includes('DB_PASSWORD')) {
+    let user = 'commune';
+    try {
+      user = decodeURIComponent(new URL(databaseUrl).username) || user;
+    } catch {
+      // keep the default user name in the hint
+    }
+    lines.push(
+      '  DB_PASSWORD (the password in DATABASE_URL): set a new one in .env,',
+      '      openssl rand -hex 24',
+      '  and in Postgres too, which keeps the password it was created with. With the',
+      '  bundled database:',
+      `      docker compose exec db psql -U ${user} -d postgres -c "ALTER USER ${user} PASSWORD '<new password>'"`,
+    );
+  }
+  lines.push('  Then restart.');
+  return lines.join('\n');
+}
+
 function loadEnv(): Env {
   const parsed = envSchema.safeParse(process.env);
   if (!parsed.success) {
@@ -492,6 +576,13 @@ function loadEnv(): Env {
   }
   if (parsed.data.JWT_SECRET === parsed.data.JWT_REFRESH_SECRET) {
     console.error('✗ JWT_SECRET and JWT_REFRESH_SECRET must differ.');
+    process.exit(1);
+  }
+  // Not under test: a test run is no deployment, and its database may well
+  // use the example password.
+  const placeholders = parsed.data.NODE_ENV === 'test' ? [] : placeholderSecrets(parsed.data);
+  if (placeholders.length > 0) {
+    console.error(placeholderSecretsMessage(placeholders, parsed.data.DATABASE_URL));
     process.exit(1);
   }
   if (

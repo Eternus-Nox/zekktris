@@ -142,7 +142,8 @@ export async function createAdmin(input: CreateAdminInput): Promise<CreateAdminR
     }
     await db
       .update(schema.users)
-      .set({ isAdmin: true, emailVerified: true, updatedAt: new Date() })
+      // The operator named this address, so it counts as proven too.
+      .set({ isAdmin: true, emailVerified: true, emailProvenAt: new Date(), updatedAt: new Date() })
       .where(eq(schema.users.id, existing.id));
     return {
       outcome: 'promoted',
@@ -176,6 +177,7 @@ export async function createAdmin(input: CreateAdminInput): Promise<CreateAdminR
         id,
         email,
         emailVerified: true,
+        emailProvenAt: new Date(),
         username,
         displayName,
         passwordHash,

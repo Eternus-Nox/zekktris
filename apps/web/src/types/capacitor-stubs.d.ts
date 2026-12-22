@@ -27,6 +27,7 @@ declare module '@capacitor/push-notifications' {
   }
   export const PushNotifications: {
     requestPermissions(): Promise<{ receive: 'granted' | 'denied' | 'prompt' }>;
+    checkPermissions(): Promise<{ receive: 'granted' | 'denied' | 'prompt' }>;
     register(): Promise<void>;
     addListener(
       event: 'registration',

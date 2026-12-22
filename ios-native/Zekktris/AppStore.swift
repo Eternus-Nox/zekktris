@@ -2119,6 +2119,11 @@ final class AppStore: ObservableObject {
         // So do its attachment sends still uploading: stopped, so none can
         // land in (or be shown to) whoever signs in next.
         for job in uploadJobs.values { job.task?.cancel() }
+        // URLCache.shared's disk tier is this account's too: its images, and
+        // any API answer kept there (by an older build, whose API session used
+        // it, or by a request outside APIClient to a server that doesn't send
+        // no-store). Cleared off the main thread: it can hold 512 MB.
+        DispatchQueue.global(qos: .utility).async { URLCache.shared.removeAllCachedResponses() }
         // A share still waiting for a conversation belongs to this account.
         discardPendingShare()
         currentUserId = nil
@@ -3149,8 +3154,11 @@ final class AppStore: ObservableObject {
     /// entire batch and so could only ever reorder inside one group — it could
     /// not express "this channel moved to that category", which is the whole
     /// point of dragging across headings.
-    func applyChannelOrder(_ entries: [[String: Any]]) async {
-        guard let g = selectedGuild else { return }
+    /// Save a dragged channel order. Returns nil once saved, else why the
+    /// server refused it, with `channels` back to what the server has.
+    func applyChannelOrder(_ entries: [[String: Any]]) async -> String? {
+        guard let g = selectedGuild else { return nil }
+        let before = channels
         // Optimistic: the sidebar renders straight off `channels`, so patch it
         // before the round-trip. The CHANNEL_UPDATE echoes that follow re-apply
         // the same values, and a rejection falls back to a refetch below.
@@ -3159,14 +3167,22 @@ final class AppStore: ObservableObject {
                   let position = entry["position"] as? Int,
                   let idx = channels.firstIndex(where: { $0.id == id }) else { continue }
             channels[idx].position = position
-            // NSNull (top level) fails the String cast and lands as nil, which
-            // is exactly the value the sidebar treats as "no category".
-            channels[idx].parentId = entry["parentId"] as? String
+            // Named only by a row the drag moved to another category. NSNull
+            // (top level) fails the String cast and lands as nil, which is
+            // exactly the value the sidebar treats as "no category".
+            if let parent = entry["parentId"] { channels[idx].parentId = parent as? String }
         }
-        do { try await api.reorderChannels(guildId: g.id, channels: entries) }
-        catch {
-            errorText = (error as? APIError)?.message ?? error.localizedDescription
+        do {
+            try await api.reorderChannels(guildId: g.id, channels: entries)
+            return nil
+        } catch {
+            let reason = (error as? APIError)?.message ?? error.localizedDescription
+            guard selectedGuild?.id == g.id else { return reason }
+            // Put the old order back first: the reload fails with the save
+            // when the connection is the reason.
+            channels = before
             await loadChannels(g)
+            return reason
         }
     }
 
@@ -7336,9 +7352,33 @@ final class AppStore: ObservableObject {
         do { let status = try await api.familyRequestParent(email: e); await loadFamily(); return status }
         catch { errorText = (error as? APIError)?.message ?? error.localizedDescription; return nil }
     }
-    func familyAcceptChild(_ user: FamilyUser) async {
-        do { try await api.familyAcceptChildRequest(childId: user.id); await loadFamily() }
-        catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
+    /// What came of accepting a child's request (familyAcceptChild).
+    enum FamilyAcceptOutcome: Equatable {
+        case accepted
+        case needsEmailConfirmation
+        /// The server's reason, for the screen to show.
+        case failed(String)
+    }
+
+    /// Accept a child's request to be supervised. The child asked by email, so
+    /// only the proven owner of the address may accept: until this account
+    /// has confirmed its email the server refuses (403 EMAIL_NOT_VERIFIED),
+    /// which comes back as `.needsEmailConfirmation` so Parental Controls can
+    /// explain it and offer the confirmation link. Other refusals come back
+    /// with the server's words rather than in `errorText`: its toast sits
+    /// under the full-screen Parental Controls page on a phone, unseen.
+    func familyAcceptChild(_ user: FamilyUser) async -> FamilyAcceptOutcome {
+        do {
+            try await api.familyAcceptChildRequest(childId: user.id)
+            await loadFamily()
+            return .accepted
+        } catch let apiError as APIError
+                    where EmailVerification.isNotVerified(status: apiError.status, code: apiError.code,
+                                                          message: apiError.message) {
+            return .needsEmailConfirmation
+        } catch {
+            return .failed((error as? APIError)?.message ?? error.localizedDescription)
+        }
     }
 
     func loadChildRestrictions(_ childId: String) async {
@@ -7865,12 +7905,13 @@ final class AppStore: ObservableObject {
         } catch { return (error as? APIError)?.message ?? error.localizedDescription }
     }
 
-    func editChannel(_ channel: Channel, name: String, topic: String, parentId: String?, rateLimitPerUser: Int? = nil) async -> String? {
+    /// `moves` says the category was changed: `parentId` is only sent then.
+    func editChannel(_ channel: Channel, name: String, topic: String, parentId: String?, moves: Bool, rateLimitPerUser: Int? = nil) async -> String? {
         guard let guild = selectedGuild else { return nil }
         var patch: [String: Any] = ["name": name]
         patch["topic"] = topic.isEmpty ? NSNull() : topic
         if !channel.isCategory {
-            patch["parentId"] = parentId ?? NSNull()
+            if moves { patch["parentId"] = parentId ?? NSNull() }
             if let slow = rateLimitPerUser { patch["rateLimitPerUser"] = slow }
         }
         do {

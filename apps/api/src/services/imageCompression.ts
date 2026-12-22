@@ -25,6 +25,11 @@
  *   - Bounded work per tick: process up to BATCH_LIMIT rows per call.
  *     A backlog of thousands of old files won't block the event loop
  *     for minutes — it'll just drain across many ticks.
+ *   - One writer per file: each row is handled under its file's lock
+ *     (uploads.withStoredFileLock), the one the re-key of older
+ *     attachments (cdnRekey.ts) moves files under. The row is read again
+ *     under that lock, so its url says where the file is, and a re-encode
+ *     can't land at a path the file has just been moved away from.
  *
  * Trigger from index.ts on the operator's preferred cadence (daily
  * is fine — older files don't get older that fast).
@@ -35,6 +40,7 @@ import path from 'node:path';
 import { lt, isNull, and, eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
+import { findStoredFileDir, storedFileDir, withStoredFileLock } from './uploads';
 
 /**
  * Files younger than this are not compression candidates. Recent
@@ -158,6 +164,9 @@ export async function runCompressionSweep(): Promise<{
     .select({
       id: schema.attachments.id,
       filename: schema.attachments.filename,
+      // The file's folder: newer uploads sit under a random key
+      // (UPLOAD_DIR/<id>/<key>/<name>, see uploads.storedFileDir).
+      url: schema.attachments.url,
       contentType: schema.attachments.contentType,
       size: schema.attachments.size,
     })
@@ -178,31 +187,59 @@ export async function runCompressionSweep(): Promise<{
   const now = new Date();
 
   for (const row of rows) {
-    const result = await processOne(sharpFn, row);
-    if (result.compressed) {
-      compressed += 1;
-      bytesSaved += result.bytesSaved;
-    }
-    // Mark the row processed regardless of outcome. A row we
-    // intentionally skipped (non-image, too small, animated GIF)
-    // doesn't need to be re-evaluated tomorrow — its size won't change
-    // just because another day passed.
+    let result: ProcessResult;
     try {
-      await db
-        .update(schema.attachments)
-        .set({
-          compressedAt: now,
-          // Only update size when we actually wrote a smaller file.
-          // Otherwise leave the row alone (the size column still
-          // matches the on-disk file).
-          ...(result.compressed ? { size: result.newSize } : {}),
-        })
-        .where(eq(schema.attachments.id, row.id));
+      result = await withStoredFileLock(row.id, async (tx) => {
+        // Read the row again under the file's lock: the batch above may be
+        // stale, and the url is what says which folder the file is in.
+        const [cur] = await tx
+          .select({
+            id: schema.attachments.id,
+            filename: schema.attachments.filename,
+            url: schema.attachments.url,
+            contentType: schema.attachments.contentType,
+            size: schema.attachments.size,
+            compressedAt: schema.attachments.compressedAt,
+            blobExpiredAt: schema.attachments.blobExpiredAt,
+          })
+          .from(schema.attachments)
+          .where(eq(schema.attachments.id, row.id))
+          .limit(1);
+        // Gone, or finished by someone else meanwhile: nothing to do.
+        if (!cur || cur.compressedAt !== null || cur.blobExpiredAt !== null) {
+          return { compressed: false, newSize: row.size, bytesSaved: 0, stamp: false };
+        }
+        const r = await processOne(sharpFn, cur);
+        // Mark the row processed regardless of outcome. A row we
+        // intentionally skipped (non-image, too small, animated GIF)
+        // doesn't need to be re-evaluated tomorrow — its size won't change
+        // just because another day passed. The one exception is a file
+        // found under a different folder than its row names (see
+        // processOne): it is evaluated once the row catches up.
+        if (r.stamp) {
+          await tx
+            .update(schema.attachments)
+            .set({
+              compressedAt: now,
+              // Only update size when we actually wrote a smaller file.
+              // Otherwise leave the row alone (the size column still
+              // matches the on-disk file).
+              ...(r.compressed ? { size: r.newSize } : {}),
+            })
+            .where(eq(schema.attachments.id, row.id));
+        }
+        return r;
+      });
     } catch {
       // DB hiccup — leave the row's compressed_at null; next tick
       // re-tries from the same place. The file is fine either way
       // (we wrote it atomically), so worst case we re-compress
       // tomorrow which is idempotent.
+      continue;
+    }
+    if (result.compressed) {
+      compressed += 1;
+      bytesSaved += result.bytesSaved;
     }
   }
 
@@ -218,6 +255,9 @@ interface ProcessResult {
   compressed: boolean;
   newSize: number;
   bytesSaved: number;
+  /** Stamp compressed_at. False only when the file is not where its row
+   *  says but is still in its folder: then nothing was evaluated yet. */
+  stamp: boolean;
 }
 
 async function processOne(
@@ -225,11 +265,12 @@ async function processOne(
   row: {
     id: bigint;
     filename: string;
+    url: string;
     contentType: string;
     size: number;
   },
 ): Promise<ProcessResult> {
-  const noop: ProcessResult = { compressed: false, newSize: row.size, bytesSaved: 0 };
+  const noop: ProcessResult = { compressed: false, newSize: row.size, bytesSaved: 0, stamp: true };
 
   // Skip non-image types. We could in principle re-encode videos /
   // audio with ffmpeg too, but that's a separate tool and a separate
@@ -247,7 +288,7 @@ async function processOne(
   // Too small to be worth touching.
   if (row.size < COMPRESS_MIN_BYTES) return noop;
 
-  const dir = path.join(env.UPLOAD_DIR, row.id.toString());
+  const dir = storedFileDir(row.id, row.url);
   const diskPath = path.join(dir, row.filename);
   const tmpPath = path.join(dir, `.${row.filename}.compress.tmp`);
 
@@ -255,7 +296,17 @@ async function processOne(
     // Verify file exists. If the row points at a missing file the
     // sweep shouldn't crash; just mark it processed (the file was
     // already gone, presumably from an earlier admin operation).
-    const stat = await fs.stat(diskPath);
+    // Unless the file is still in its folder, only under another key than
+    // the row names: a re-key that moved it was interrupted before it
+    // rewrote the url (cdnRekey.ts finishes it on its next run). Stamping
+    // then would mark a file compressed that was never looked at.
+    let stat;
+    try {
+      stat = await fs.stat(diskPath);
+    } catch {
+      const elsewhere = await findStoredFileDir(row.id, row.filename);
+      return elsewhere !== null && elsewhere !== dir ? { ...noop, stamp: false } : noop;
+    }
     if (!stat.isFile()) return noop;
 
     let pipeline: SharpInstance;
@@ -310,6 +361,7 @@ async function processOne(
       compressed: true,
       newSize: outBuf.length,
       bytesSaved: row.size - outBuf.length,
+      stamp: true,
     };
   } catch {
     // Last-line catch — file system errors, permission issues, etc.

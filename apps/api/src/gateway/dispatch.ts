@@ -342,32 +342,11 @@ export function stageParticipantsUpdate(payload: {
 
 // ── Scheduled events ───────────────────────────────────────────────────────
 //
-// Each broadcast goes to every member of the owning guild. The
-// payload for create/update is the ScheduledEventDTO; delete is the
-// minimal { eventId, guildId } pair. Per-recipient fields
-// (rsvpCounts, myRsvp) are NOT included in broadcasts — the
-// broadcast crosses recipient boundaries so per-recipient data
-// would be wrong for every receiver. Clients preserve their own
-// rsvpCounts/myRsvp on apply.
-
-export function scheduledEventCreate(eventDTO: unknown, guildId: bigint): void {
-  publish(GatewayEvent.SCHEDULED_EVENT_CREATE, eventDTO, { kind: 'guild', guildId });
-}
-
-export function scheduledEventUpdate(eventDTO: unknown, guildId: bigint): void {
-  publish(GatewayEvent.SCHEDULED_EVENT_UPDATE, eventDTO, { kind: 'guild', guildId });
-}
-
-export function scheduledEventDelete(payload: { eventId: bigint; guildId: bigint }): void {
-  publish(
-    GatewayEvent.SCHEDULED_EVENT_DELETE,
-    {
-      event_id: payload.eventId.toString(),
-      guild_id: payload.guildId.toString(),
-    },
-    { kind: 'guild', guildId: payload.guildId },
-  );
-}
+// No helpers here on purpose: an event held in a voice channel is only for
+// the members who can see that channel, so every SCHEDULED_EVENT_* broadcast
+// goes through services/events.ts (publishEventCreate/Update/Delete), which
+// picks the audience. A guild-wide helper here would leak such an event to
+// the whole guild.
 
 // ── Typing / presence ──────────────────────────────────────────────────────
 

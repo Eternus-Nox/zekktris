@@ -24,11 +24,10 @@
  */
 
 import { Hono } from 'hono';
-import { isIPv6 } from 'node:net';
 import { z } from 'zod';
 import { validate } from '../lib/validate';
 import { RateLimiter } from '../lib/rateLimit';
-import { getClientIp } from '../lib/request';
+import { getClientIp, ipRateLimitKey } from '../lib/request';
 import { errors } from '../errors';
 import { verifyMediaSignature } from '../lib/mediaProxyUrl';
 import { cachedProxyImage, fetchProxyImage, type ProxyResult } from '../services/mediaProxy';
@@ -40,21 +39,10 @@ export const mediaProxyRouter = new Hono();
 // behind one NAT.
 const fetchesByIp = new RateLimiter(300, 60_000, 'media-proxy-ip');
 
-/** The rate-limit key for a client address: an IPv6 address's /64 (one
-    subscriber's allocation, so rotating within it buys nothing), else the
-    address itself. */
-export function rateLimitKey(ip: string | null): string {
-  if (!ip) return 'unknown';
-  if (!isIPv6(ip) || ip.includes('.')) return ip; // v4, or v4-mapped v6
-  const [head = '', tail = ''] = ip.toLowerCase().split('::');
-  const left = head ? head.split(':') : [];
-  const right = ip.includes('::') && tail ? tail.split(':') : [];
-  const groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right];
-  return groups
-    .slice(0, 4)
-    .map((g) => g.replace(/^0+(?=.)/, ''))
-    .join(':') + '::/64';
-}
+/** The per-IP key: an IPv6 client's /64, else the address. It lives in
+    lib/request.ts now, shared by every per-IP limit; exported here under its
+    original name. */
+export const rateLimitKey = ipRateLimitKey;
 
 const query = z.object({
   u: z.string().min(1).max(2048),
@@ -79,7 +67,7 @@ mediaProxyRouter.get('/', validate('query', query), async (c) => {
 
   let result = cachedProxyImage(u);
   if (!result) {
-    const limit = await fetchesByIp.consume(rateLimitKey(getClientIp(c)));
+    const limit = await fetchesByIp.consume(ipRateLimitKey(getClientIp(c)));
     if (!limit.ok) throw errors.rateLimited(Math.ceil(limit.retryAfterMs / 1000));
     result = await fetchProxyImage(u);
   }

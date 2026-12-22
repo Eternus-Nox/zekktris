@@ -32,6 +32,40 @@ export const emailSchema = z
   .email('Must be a valid email address')
   .max(254, 'Email is too long');
 
+/**
+ * Where the server's own placeholder addresses live, which no person may
+ * claim: deleted accounts under deleted.invalid, bots under
+ * bots.zekktris.local (held first, a placeholder's address made the account
+ * deletion or bot creation that writes it fail). .invalid and .localhost
+ * never receive mail (RFC 6761). Not all of .local, .test or .example:
+ * self-hosted instances on an office network, and test setups with a local
+ * mail catcher, use them for real accounts.
+ */
+const RESERVED_EMAIL_TLDS = new Set(['invalid', 'localhost']);
+const RESERVED_EMAIL_DOMAINS = ['bots.zekktris.local'];
+
+export function isReservedEmailDomain(email: string): boolean {
+  let domain = email.slice(email.lastIndexOf('@') + 1).toLowerCase();
+  // A trailing root dot names the same domain. A loop rather than /\.+$/,
+  // which backtracks quadratically on a long run of dots: a refine still
+  // runs on input that failed the length check.
+  let end = domain.length;
+  while (end > 0 && domain.charAt(end - 1) === '.') end--;
+  domain = domain.slice(0, end);
+  if (RESERVED_EMAIL_TLDS.has(domain.slice(domain.lastIndexOf('.') + 1))) return true;
+  return RESERVED_EMAIL_DOMAINS.some((d) => domain === d || domain.endsWith(`.${d}`));
+}
+
+/**
+ * For an address being SET on an account (signup, email change, staff change).
+ * Lookups — login, forgot-password — keep emailSchema, so an account that
+ * already holds such an address can still sign in.
+ */
+export const newEmailSchema = emailSchema.refine(
+  (email) => !isReservedEmailDomain(email),
+  'That email domain can’t receive mail — use a real address',
+);
+
 export const usernameSchema = z
   .string()
   .trim()
@@ -43,7 +77,8 @@ export const usernameSchema = z
 /**
  * Strip characters that look invisible or that visually corrupt
  * surrounding text. Applied to free-form text fields rendered into
- * the UI (display name, nickname, bio, custom status). React already
+ * the UI (bio, custom status, server description, channel topic);
+ * single-line names get the stricter cleanNameText below. React already
  * escapes HTML so we're not defending against XSS — these are
  * impersonation, list-break, and RTL-override vectors:
  *
@@ -67,6 +102,146 @@ function stripUnsafeChars(s: string): string {
     .replace(/[\u202A-\u202E\u2066-\u2069]/g, ''); // bidi overrides
 }
 
+/**
+ * Invisible characters in a single-line name. A name made only of them shows
+ * as a blank author, and one hidden inside a word gets it past the word
+ * filter while it still reads as the word. Matches the controls (minus tab,
+ * newline and CR, which the name schemas reject instead), every format
+ * character (\p{Cf}: bidi marks, overrides and isolates, soft hyphen, word
+ * joiner and the invisible operators, BOM, …), every default-ignorable code
+ * point (Hangul fillers, combining grapheme joiner, Khmer inherent vowels, …)
+ * and the blank braille cell U+2800, which renders as a space.
+ *
+ * The first group captures an emoji tag sequence (black flag + tag letters +
+ * cancel tag: the Scotland, England and Wales flags) so it survives whole;
+ * tag characters anywhere else are hidden text and go.
+ */
+// eslint-disable-next-line no-control-regex
+const NAME_INVISIBLE = /(\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F})|[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u{2800}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+/** Matched by NAME_INVISIBLE but kept: ZWNJ/ZWJ (Persian, Indic scripts,
+ *  emoji ZWJ sequences such as the family emoji) and the variation selectors
+ *  (emoji vs text presentation, CJK and Mongolian variants). */
+const NAME_KEEP = /^[\u{200C}\u{200D}\p{Variation_Selector}]$/u;
+
+/** Single-line names reject these rather than silently joining the lines. */
+const NAME_LINE_BREAK = /[\t\n\r\u{2028}\u{2029}]/u;
+
+/** Characters that draw nothing by themselves: whitespace, combining marks
+ *  with no letter under them (variation selectors are marks too), and every
+ *  character NAME_INVISIBLE matches, including the joiners and flag tag
+ *  characters cleanNameText keeps. So the answer is the same for raw text. */
+// eslint-disable-next-line no-control-regex
+const NO_INK = /[\s\p{M}\x00-\x1F\x7F-\x9F\u{2800}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+/** One UTF-16 unit of whitespace (every \s character is in the BMP). */
+const SPACE_UNIT = /^\s$/;
+const MARK = /^\p{M}$/u;
+/** ZWNJ (U+200C) or ZWJ (U+200D). */
+const isJoinerUnit = (unit: string) => unit === '\u200C' || unit === '\u200D';
+
+/** Whether the code point that ends at index `i` is a combining mark. */
+function markEndsAt(s: string, i: number): boolean {
+  let from = i - 1;
+  const unit = s.charCodeAt(from);
+  if (unit >= 0xdc00 && unit <= 0xdfff && from > 0) {
+    const high = s.charCodeAt(from - 1);
+    if (high >= 0xd800 && high <= 0xdbff) from--;
+  }
+  return from >= 0 && MARK.test(s.slice(from, i));
+}
+
+/**
+ * Trim whitespace, and joiners that join nothing, from both ends of a name.
+ * A joiner straight after a combining mark stays even at the end: virama +
+ * ZWJ spells a letter (the older Malayalam chillu spelling, U+0D28 U+0D4D
+ * U+200D, ends many names). A loop, not an anchored regex: `\s+$` backtracks
+ * quadratically over a long run of spaces.
+ */
+function trimNameEdges(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && (SPACE_UNIT.test(s.charAt(start)) || isJoinerUnit(s.charAt(start)))) {
+    start++;
+  }
+  while (end > start) {
+    const unit = s.charAt(end - 1);
+    if (SPACE_UNIT.test(unit) || (isJoinerUnit(unit) && !markEndsAt(s, end - 1))) end--;
+    else break;
+  }
+  return s.slice(start, end);
+}
+
+/**
+ * Clean a single-line name: drop invisible characters (NAME_INVISIBLE, minus
+ * NAME_KEEP), then trim the ends (trimNameEdges). Line breaks and tabs inside
+ * the name are left for the schema to reject.
+ */
+export function cleanNameText(s: string): string {
+  return trimNameEdges(
+    s.replace(NAME_INVISIBLE, (ch: string, flag: string | undefined) =>
+      flag ?? (NAME_KEEP.test(ch) ? ch : ''),
+    ),
+  );
+}
+
+/** True when the name draws at least one visible character. Letters aren't
+ *  required: an emoji-only server or channel name is fine. */
+export function hasVisibleChar(s: string): boolean {
+  return s.replace(NO_INK, '').length > 0;
+}
+
+/** For fields where empty means "clear it": a blank-but-not-empty value
+ *  becomes '' so the caller's existing empty handling takes over. */
+function blankToEmpty(s: string): string {
+  return hasVisibleChar(s) ? s : '';
+}
+
+const noLineBreak = (s: string) => !NAME_LINE_BREAK.test(s);
+
+/**
+ * The raw string a name field takes in, before cleaning. The cap sits far
+ * above any real name, with room for whatever invisible characters a paste
+ * brings along. It keeps the clean-up from working through a body of several
+ * megabytes, since zod skips the transform once this check fails. Over the
+ * cap, the field reports the message it gives for a name over its real limit.
+ */
+const RAW_NAME_MAX = 1024;
+const rawName = (tooLong: string) => z.string().max(RAW_NAME_MAX, tooLong);
+/** zod's own wording for .max(n), for fields that keep its default messages. */
+const zodTooLong = (max: number) => `String must contain at most ${max} character(s)`;
+
+/**
+ * Schema for a required single-line name. Keeps zod's default min/max
+ * messages, which these fields already returned.
+ */
+function singleLineNameSchema(what: string, min: number, max: number) {
+  return rawName(zodTooLong(max))
+    .transform(cleanNameText)
+    .pipe(
+      z
+        .string()
+        .min(min)
+        .max(max)
+        .refine(noLineBreak, `${what} cannot contain line breaks or tabs`)
+        // Empty is already reported by min().
+        .refine((s) => s.length === 0 || hasVisibleChar(s), `${what} cannot be blank`),
+    );
+}
+
+/**
+ * The form of `text` the word filter matches against, alongside the text
+ * itself: every invisible character removed (the joiners and variation
+ * selectors names keep included), then NFKC, which folds fullwidth letters,
+ * ligatures and styled math letters to plain ones. Stripped again afterwards
+ * because NFKC maps the halfwidth Hangul filler onto another invisible one.
+ */
+// eslint-disable-next-line no-control-regex
+const MATCH_INVISIBLE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u{2800}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+export function foldForWordMatch(text: string): string {
+  return text.replace(MATCH_INVISIBLE, '').normalize('NFKC').replace(MATCH_INVISIBLE, '');
+}
+
 /** Capitalize the first character of a display name ("john" → "John").
  *  No-op when the first char isn't a lowercase letter (digit, symbol, emoji,
  *  or already capital), and surrogate-safe so an emoji-first name isn't
@@ -82,28 +257,37 @@ function capitalizeFirst(s: string): string {
  *  flag pairs (🇺🇸). Used to keep display names text-only. */
 const EMOJI_REGEX = /[\p{Extended_Pictographic}\p{Regional_Indicator}]/u;
 
-export const displayNameSchema = z
-  .string()
-  .transform(stripUnsafeChars)
+export const displayNameSchema = rawName(
+  `Display name must be at most ${DISPLAY_NAME_MAX_LENGTH} characters`,
+)
+  .transform(cleanNameText)
   .pipe(
     z
       .string()
-      .trim()
       .min(1, 'Display name cannot be empty')
       .max(DISPLAY_NAME_MAX_LENGTH, `Display name must be at most ${DISPLAY_NAME_MAX_LENGTH} characters`)
+      .refine(noLineBreak, 'Display name cannot contain line breaks or tabs')
+      .refine((s) => s.length === 0 || hasVisibleChar(s), 'Display name cannot be blank')
       .refine((s) => !EMOJI_REGEX.test(s), 'Display name cannot contain emoji'),
   )
   .transform(capitalizeFirst);
 
 /**
- * Nickname schema — same hygiene as display name, applied per-guild.
- * Exported here rather than inlined in routes/guilds.ts so the
- * sanitization stays in one place.
+ * Nickname schema (the private per-DM nickname) — same hygiene as a display
+ * name. Empty is allowed here and left to the route ("enter a nickname, or
+ * remove it"); a value that is blank once cleaned counts as empty.
  */
-export const nicknameSchema = z
-  .string()
-  .transform(stripUnsafeChars)
-  .pipe(z.string().trim().max(32));
+export const nicknameSchema = rawName(zodTooLong(32))
+  .transform((s) => blankToEmpty(cleanNameText(s)))
+  .pipe(z.string().max(32).refine(noLineBreak, 'Nickname cannot contain line breaks or tabs'));
+
+/**
+ * Name tag ("clan tag") label, up to 4 characters, with the name hygiene above.
+ * A blank label comes back as '', which PATCH /users/@me turns into "no tag".
+ */
+export const tagLabelSchema = rawName(zodTooLong(4))
+  .transform((s) => blankToEmpty(cleanNameText(s)))
+  .pipe(z.string().max(4).refine(noLineBreak, 'Name tag cannot contain line breaks or tabs'));
 
 export const passwordSchema = z
   .string()
@@ -147,16 +331,11 @@ import {
   INVITE_MAX_TTL_SECONDS,
 } from '@zekktris/shared/constants';
 
-export const guildNameSchema = z
-  .string()
-  .transform(stripUnsafeChars)
-  .pipe(
-    z
-      .string()
-      .trim()
-      .min(GUILD_NAME_MIN_LENGTH)
-      .max(GUILD_NAME_MAX_LENGTH),
-  );
+export const guildNameSchema = singleLineNameSchema(
+  'Server name',
+  GUILD_NAME_MIN_LENGTH,
+  GUILD_NAME_MAX_LENGTH,
+);
 
 export const guildDescriptionSchema = z
   .string()
@@ -164,16 +343,7 @@ export const guildDescriptionSchema = z
   .pipe(z.string().max(GUILD_DESCRIPTION_MAX_LENGTH))
   .nullable();
 
-export const roleNameSchema = z
-  .string()
-  .transform(stripUnsafeChars)
-  .pipe(
-    z
-      .string()
-      .trim()
-      .min(ROLE_NAME_MIN_LENGTH)
-      .max(ROLE_NAME_MAX_LENGTH),
-  );
+export const roleNameSchema = singleLineNameSchema('Role name', ROLE_NAME_MIN_LENGTH, ROLE_NAME_MAX_LENGTH);
 
 /** RGB packed as integer 0..0xFFFFFF. */
 export const colorSchema = z.number().int().min(0).max(0xffffff);
@@ -182,12 +352,10 @@ export const colorSchema = z.number().int().min(0).max(0xffffff);
  * Webhook username override — the per-message persona name that
  * renders as the author label in chat. Same hygiene as user names:
  * stripping invisible/bidi chars prevents a webhook from impersonating
- * actual users via lookalike strings (e.g. "admin\u200B").
+ * actual users via lookalike strings (e.g. "admin\u200B") or posting
+ * under a blank name.
  */
-export const webhookUsernameSchema = z
-  .string()
-  .transform(stripUnsafeChars)
-  .pipe(z.string().trim().min(1).max(80));
+export const webhookUsernameSchema = singleLineNameSchema('Username', 1, 80);
 
 /**
  * Permission bitfields are bigint on the server but JSON-encoded as decimal
@@ -197,16 +365,11 @@ export const permissionsSchema = z
   .union([z.string().regex(/^\d{1,20}$/), z.number().int().nonnegative()])
   .transform((v): bigint => (typeof v === 'string' ? BigInt(v) : BigInt(v)));
 
-export const channelNameSchema = z
-  .string()
-  .transform(stripUnsafeChars)
-  .pipe(
-    z
-      .string()
-      .trim()
-      .min(CHANNEL_NAME_MIN_LENGTH)
-      .max(CHANNEL_NAME_MAX_LENGTH),
-  );
+export const channelNameSchema = singleLineNameSchema(
+  'Channel name',
+  CHANNEL_NAME_MIN_LENGTH,
+  CHANNEL_NAME_MAX_LENGTH,
+);
 
 export const channelTopicSchema = z
   .string()

@@ -25,12 +25,14 @@ import {
   requireUserId,
   requireSessionId,
   requireHumanSession,
+  assertSessionLive,
 } from '../auth/middleware';
 import { hashPassword, verifyPassword } from '../auth/passwords';
 import { consumeStepUp, assertStepUpPassword } from '../auth/stepUp';
 import { registry } from '../gateway/registry';
 import { clearRefreshCookie } from '../auth/cookies';
 import {
+  cancelWhatSessionsLeft,
   listUserSessions,
   getSession,
   revokeSession,
@@ -39,6 +41,7 @@ import {
 import { toSelfUser, toPublicUser, toSession, toReadState } from '../lib/dto';
 import { clientHasNoAutomaticAway } from '../lib/legacyClients';
 import { dateOfBirthSchema } from '../lib/age';
+import { isSnowflake } from '@zekktris/shared/snowflake';
 import * as readStates from '../services/readStates';
 import * as supervision from '../services/supervision';
 import * as messages from '../services/messages';
@@ -48,11 +51,12 @@ import {
   cdnPathOrNullSchema,
   customStatusSchema,
   displayNameSchema,
-  emailSchema,
+  newEmailSchema,
   nicknameSchema,
   passwordSchema,
   settableStatusSchema,
   snowflakeSchema,
+  tagLabelSchema,
   usernameSchema,
 } from '../lib/validation';
 
@@ -256,9 +260,11 @@ const patchMeSchema = z
       ])
       .optional(),
     /** Custom name tag ("clan tag"), label-only. Both optional +
-        independently clearable with null. tagLabel is capped at 4 chars;
-        tagColor must be a #rrggbb hex. */
-    tagLabel: z.union([z.string().max(4), z.null()]).optional(),
+        independently clearable with null. tagLabel is up to 4 characters
+        with the name hygiene (tagLabelSchema: invisible and text-corrupting
+        characters out; a blank one arrives as ''); tagColor must be a
+        #rrggbb hex. */
+    tagLabel: z.union([tagLabelSchema, z.null()]).optional(),
     tagColor: z
       .union([z.string().regex(/^#[0-9a-fA-F]{6}$/), z.null()])
       .optional(),
@@ -909,6 +915,8 @@ const passwordChangeSchema = z.object({
   newPassword: passwordSchema,
   /** Default true — almost always what the user actually wants after a password change. */
   revokeOtherSessions: z.boolean().default(true),
+  /** See revokeAllUserSessions. */
+  registersPushAgain: z.boolean().default(false),
 });
 
 usersRouter.post(
@@ -937,13 +945,30 @@ usersRouter.post(
     }
 
     const newHash = await hashPassword(body.newPassword);
-    await db
-      .update(schema.users)
-      .set({ passwordHash: newHash, updatedAt: new Date() })
-      .where(eq(schema.users.id, userId));
+    const { cancelEmailChanges } = await import('../services/accountChanges');
+    await db.transaction(async (tx) => {
+      // Only over the password that was checked. Another change or a reset
+      // that got in while this one was hashing wins: the owner locking an
+      // intruder out must not be overwritten by the intruder's own change.
+      const changed = await tx
+        .update(schema.users)
+        .set({ passwordHash: newHash, updatedAt: new Date() })
+        .where(
+          and(eq(schema.users.id, userId), eq(schema.users.passwordHash, user.passwordHash)),
+        )
+        .returning({ id: schema.users.id });
+      if (changed.length === 0) throw errors.invalidCredentials();
+      // One asked for with the old password goes with it, as in a reset.
+      await cancelEmailChanges(tx, userId);
+    });
 
     if (body.revokeOtherSessions) {
-      await revokeAllUserSessions(userId, sessionId);
+      // Also drops the push registrations, so a push target planted from a
+      // stolen session stops with it, and voids a pending quick-login code.
+      await revokeAllUserSessions(userId, {
+        sessionId,
+        registersPushAgain: body.registersPushAgain,
+      });
       // Close any live gateway WebSockets too. Session revocation
       // alone leaves them readable up to the access-token TTL
       // (~15min); for the user changing their password (often
@@ -1061,13 +1086,29 @@ usersRouter.get('/@me/events', requireAuth, async (c) => {
 
   if (rows.length === 0) return c.json({ events: [] });
 
-  // Batch-load creators in a single IN-clause query. Aggregates +
-  // own-rsvp resolution happen in parallel per event below.
   const events = await import('../services/events');
   const { toScheduledEvent } = await import('../lib/dto');
+
+  // An RSVP doesn't keep an event in view: one held in a voice channel the
+  // member can no longer see drops out, as everywhere else (services/events.ts,
+  // Visibility). One access lookup per guild.
+  const access = new Map<bigint, Awaited<ReturnType<typeof events.eventChannelAccess>>>();
+  for (const guildId of new Set(rows.map((r) => r.event.guildId))) {
+    access.set(guildId, await events.eventChannelAccess(guildId, userId));
+  }
+  const visible = rows.filter((r) => {
+    const channelId = r.event.locationChannelId;
+    if (channelId === null) return true;
+    const a = access.get(r.event.guildId);
+    return a === 'all' || (a !== undefined && a.includes(channelId));
+  });
+  if (visible.length === 0) return c.json({ events: [] });
+
+  // Batch-load creators in a single IN-clause query. Aggregates +
+  // own-rsvp resolution happen in parallel per event below.
   const creatorIds = Array.from(
     new Set(
-      rows
+      visible
         .map((r) => r.event.creatorId)
         .filter((id): id is bigint => id !== null),
     ),
@@ -1082,7 +1123,7 @@ usersRouter.get('/@me/events', requireAuth, async (c) => {
   }
 
   const enriched = await Promise.all(
-    rows.map(async (row) => {
+    visible.map(async (row) => {
       const ev = row.event;
       const creator = ev.creatorId ? creatorMap.get(ev.creatorId) ?? null : null;
       // rsvpCounts via the shared service helper; myRsvp comes
@@ -1196,7 +1237,12 @@ usersRouter.get('/@me/totp', requireAuth, async (c) => {
 usersRouter.delete('/@me/sessions', requireAuth, async (c) => {
   const userId = requireUserId(c);
   const sessionId = requireSessionId(c);
-  await revokeAllUserSessions(userId, sessionId);
+  // Also drops their push registrations (a Web Push endpoint or APNs/FCM
+  // token added from a device being logged out would keep receiving message
+  // previews), and a pending quick-login code one of those sessions could
+  // have minted. The logged-out devices register again when they sign back in.
+  const registersPushAgain = c.req.query('registersPushAgain') === 'true';
+  await revokeAllUserSessions(userId, { sessionId, registersPushAgain });
   // The gateway only re-checks session revocation at IDENTIFY/RESUME, so
   // already-open sockets belonging to now-revoked sessions would keep
   // streaming live events indefinitely. Force-close the user's sockets
@@ -1224,7 +1270,9 @@ usersRouter.delete(
       // 404 to avoid leaking session ids belonging to other users.
       throw errors.notFound('Session');
     }
+    // Takes the push registrations that session made with it.
     await revokeSession(targetSessionId);
+    await cancelWhatSessionsLeft(userId);
     // The gateway never re-checks revocation on the live dispatch path, so the
     // revoked device's open socket would keep streaming events until it drops.
     // Force-close the user's sockets cluster-wide (the connection can't be
@@ -1395,39 +1443,97 @@ usersRouter.get('/push/public-key', async (c) => {
   return c.json({ key: getVapidPublicKey(), enabled: true });
 });
 
+// Registrations per session, Web Push and native tokens counted apart. Apps
+// register at start and when a token changes, so this is far above any
+// device's use. Counted by session, so a stolen one can't use up the owner's.
+const pushSubscribeRl = new RateLimiter(60, 10 * 60_000, 'push-subscribe');
+const deviceTokenRl = new RateLimiter(60, 10 * 60_000, 'device-token');
+
 const subscribeSchema = z.object({
-  endpoint: z.string().url(),
+  // Real endpoints are a few hundred characters.
+  endpoint: z.string().url().max(2048),
   keys: z.object({
-    p256dh: z.string().min(1),
-    auth: z.string().min(1),
+    p256dh: z.string().min(1).max(256),
+    auth: z.string().min(1).max(256),
   }),
   /** Optional, user-set device label; surfaces in the manage-devices list. */
   label: z.string().max(120).optional(),
 });
 
 /**
+ * Keep a push registration only if the session that wrote it is still live.
+ * A registration is bound to the session that wrote it, and revoking a session
+ * revokes it first and then deletes its registrations (auth/sessions.ts); one
+ * written while that runs could land after the delete and outlive it. So the
+ * session is checked again AFTER the write, in the database rather than the
+ * revocation blacklist (which fails open): a revoke that committed first fails
+ * the check and the row goes; one that commits later is followed by its
+ * delete, which finds the row.
+ */
+async function keepIfSessionLive(
+  userId: bigint,
+  sessionId: bigint,
+  undo: () => Promise<unknown>,
+): Promise<void> {
+  try {
+    await assertSessionLive(userId, sessionId);
+  } catch (err) {
+    await undo();
+    throw err;
+  }
+}
+
+/**
  * Register a push subscription for the current user. Idempotent — same
  * endpoint upserts the row so a browser refresh that re-subscribes
- * doesn't create duplicates. Returns 503 if push isn't configured.
+ * doesn't create duplicates. The row is bound to the caller's session (a
+ * repeat rebinds it), so signing that session out deletes it. Returns 503 if
+ * push isn't configured.
  */
 usersRouter.post(
   '/@me/push-subscriptions',
   requireAuth,
+  requireHumanSession,
   validate('json', subscribeSchema),
   async (c) => {
     const userId = requireUserId(c);
-    const { isPushConfigured, upsertSubscription } = await import('../services/push');
+    const sessionId = requireSessionId(c);
+    const {
+      isPushConfigured,
+      upsertSubscription,
+      forgetDroppedWhileRegistered,
+      dropSubscriptionOfEndedSession,
+      trimSubscriptions,
+    } = await import('../services/push');
     if (!isPushConfigured()) {
       throw errors.serviceUnavailable('Push notifications are not configured on this server');
     }
+    const rl = await pushSubscribeRl.consume(sessionId.toString());
+    if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
     const body = c.req.valid('json');
     const sub = await upsertSubscription({
       userId,
+      sessionId,
       endpoint: body.endpoint,
       p256dh: body.keys.p256dh,
       auth: body.keys.auth,
       label: body.label,
     });
+    // Registered (by this account or any other): no account's earlier claim to
+    // take it back stands any more. Only while the row is still there: a reset
+    // or sign-out that deleted it in the meantime left an entry to keep. One
+    // that ended this session first is recorded by the undo, like the revoke
+    // itself would have.
+    await forgetDroppedWhileRegistered(sub.id, body.endpoint);
+    await keepIfSessionLive(userId, sessionId, () =>
+      dropSubscriptionOfEndedSession({
+        userId,
+        sessionId,
+        id: sub.id,
+        endpoint: body.endpoint,
+      }),
+    );
+    await trimSubscriptions(userId, sessionId);
     return c.json({
       subscription: {
         id: sub.id.toString(),
@@ -1445,19 +1551,29 @@ usersRouter.post(
  * `endpointHash` (hex SHA-256 of the push endpoint URL) lets a browser
  * find ITS OWN row — it hashes its PushSubscription.endpoint the same
  * way — without the list handing out every device's endpoint capability.
+ * `droppedEndpointHashes` names, the same way, this account's Web Push
+ * endpoints whose rows a sign-out deleted lately, so a browser can tell that
+ * from a Remove and take its subscription back at its next sign-in or app
+ * start (services/push.ts, "Dropped Web Push endpoints").
  */
 usersRouter.get('/@me/push-subscriptions', requireAuth, async (c) => {
   const userId = requireUserId(c);
-  const { listSubscriptions } = await import('../services/push');
-  const list = await listSubscriptions(userId);
+  const { listSubscriptions, listDroppedEndpointHashes, pushEndpointHash } = await import(
+    '../services/push'
+  );
+  const [list, droppedEndpointHashes] = await Promise.all([
+    listSubscriptions(userId),
+    listDroppedEndpointHashes(userId),
+  ]);
   return c.json({
     subscriptions: list.map((s) => ({
       id: s.id.toString(),
       label: s.label,
       createdAt: s.createdAt.toISOString(),
       lastUsedAt: s.lastUsedAt.toISOString(),
-      endpointHash: createHash('sha256').update(s.endpoint).digest('hex'),
+      endpointHash: pushEndpointHash(s.endpoint),
     })),
+    droppedEndpointHashes,
   });
 });
 
@@ -1498,15 +1614,19 @@ const deviceTokenSchema = z.object({
 /**
  * Register (upsert) a native push token for the current user's device — an
  * APNs token (platform 'ios'/'ios_voip') or an FCM token (platform 'android').
- * Idempotent on token. Returns 503 if the matching transport isn't configured
- * server-side so the client can fail quietly rather than retry forever.
+ * Idempotent on token. The row is bound to the caller's session (a repeat
+ * rebinds it), so signing that session out deletes it. Returns 503 if the
+ * matching transport isn't configured server-side so the client can fail
+ * quietly rather than retry forever.
  */
 usersRouter.post(
   '/@me/device-tokens',
   requireAuth,
+  requireHumanSession,
   validate('json', deviceTokenSchema),
   async (c) => {
     const userId = requireUserId(c);
+    const sessionId = requireSessionId(c);
     const body = c.req.valid('json');
 
     // Guard against a token filed under the wrong transport. `platform`
@@ -1535,7 +1655,9 @@ usersRouter.post(
       );
     }
 
-    const { upsertDeviceToken } = await import('../services/apns');
+    const { upsertDeviceToken, deleteDeviceTokenById, trimDeviceTokens } = await import(
+      '../services/push'
+    );
     if (body.platform === 'android') {
       const { initFcm } = await import('../services/fcm');
       if (!(await initFcm())) {
@@ -1558,12 +1680,17 @@ usersRouter.post(
         );
       }
     }
+    const rl = await deviceTokenRl.consume(sessionId.toString());
+    if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
     const row = await upsertDeviceToken({
       userId,
+      sessionId,
       token: body.token,
       platform: body.platform,
       label: body.label,
     });
+    await keepIfSessionLive(userId, sessionId, () => deleteDeviceTokenById(userId, row.id));
+    await trimDeviceTokens(userId, sessionId);
     return c.json({
       deviceToken: {
         id: row.id.toString(),
@@ -1576,9 +1703,36 @@ usersRouter.post(
 );
 
 /**
- * Unregister an APNs device token (e.g. on logout). Idempotent — deleting a
- * token that doesn't exist is a no-op success. Token is passed in the path,
- * matching the push-subscription delete style.
+ * List the current user's native push registrations (APNs alert and VoIP
+ * tokens, FCM tokens) so the owner can see and remove them: they were
+ * otherwise invisible, and removable only with the raw token. The token
+ * itself is never returned (it is a send address for this account's
+ * notifications); `tokenHash` (hex SHA-256 of the token) lets an app find its
+ * own row, as `endpointHash` does for Web Push.
+ */
+usersRouter.get('/@me/device-tokens', requireAuth, async (c) => {
+  const userId = requireUserId(c);
+  const { listDeviceTokens } = await import('../services/push');
+  const rows = await listDeviceTokens(userId);
+  return c.json({
+    deviceTokens: rows.map((t) => ({
+      id: t.id.toString(),
+      platform: t.platform,
+      label: t.label,
+      createdAt: t.createdAt.toISOString(),
+      lastUsedAt: t.lastUsedAt.toISOString(),
+      tokenHash: createHash('sha256').update(t.token).digest('hex'),
+    })),
+  });
+});
+
+/**
+ * Unregister a native push token, by the token itself (an app on logout) or
+ * by its row id from GET /@me/device-tokens (a device list). A row id is
+ * always a snowflake, which no real token is: an APNs token is 64 hex
+ * characters and an FCM token contains ':'. Idempotent — deleting a token or
+ * id the caller doesn't have is a no-op success, and never touches another
+ * user's row.
  */
 usersRouter.delete(
   '/@me/device-tokens/:token',
@@ -1586,8 +1740,13 @@ usersRouter.delete(
   validate('param', z.object({ token: z.string().min(1).max(256) })),
   async (c) => {
     const userId = requireUserId(c);
+    const value = c.req.valid('param').token;
+    if (isSnowflake(value)) {
+      const { deleteDeviceTokenById } = await import('../services/push');
+      if (await deleteDeviceTokenById(userId, BigInt(value))) return c.json({ ok: true });
+    }
     const { deleteDeviceTokenValue } = await import('../services/apns');
-    await deleteDeviceTokenValue(c.req.valid('param').token, userId);
+    await deleteDeviceTokenValue(value, userId);
     return c.json({ ok: true });
   },
 );
@@ -2461,7 +2620,7 @@ usersRouter.get('/@me/username-change-eligibility', requireAuth, async (c) => {
 });
 
 const requestEmailChangeBody = z.object({
-  newEmail: emailSchema,
+  newEmail: newEmailSchema,
   currentPassword: z.string().min(1).max(200),
 });
 
@@ -2483,34 +2642,15 @@ usersRouter.post(
       );
     }
 
-    const { token, expiresInMinutes, newEmail } = await accountSvc.requestEmailChange({
+    // The service mails the link itself, detached, and answers the same
+    // whether or not the address is already taken (no enumeration, by reply
+    // or by timing).
+    const { expiresInMinutes } = await accountSvc.requestEmailChange({
       userId,
+      sessionId: requireSessionId(c),
       currentPassword: body.currentPassword,
       newEmail: body.newEmail,
     });
-
-    // token === null → the target email is already registered. Anti-enumeration:
-    // respond identically to the success case and send nothing. Only send when
-    // we actually have a token.
-    if (token) {
-      // Build the verification URL. PUBLIC_URL is the user-visible base for the
-      // web app; appending /confirm-email?token=... is the convention the web
-      // client handles on mount.
-      const publicUrl = process.env.PUBLIC_URL ?? '';
-      const confirmUrl = `${publicUrl.replace(/\/$/, '')}/confirm-email?token=${encodeURIComponent(token)}`;
-      try {
-        await emailSvc.sendEmailChangeVerification({
-          to: newEmail,
-          confirmUrl,
-          expiresInMinutes,
-        });
-      } catch (err) {
-        // Don't leak SMTP errors to the user — generic message keeps the
-        // security posture clean (an attacker probing the endpoint for whether
-        // an email exists shouldn't be able to detect SMTP failures either).
-        throw errors.internal('Could not send verification email.');
-      }
-    }
 
     return c.json({ ok: true, expiresInMinutes });
   },
@@ -2528,6 +2668,9 @@ usersRouter.post(
 //   POST   /@me/bots/:id/token        regenerate token → { token }
 //   PATCH  /@me/bots/:id              update bot profile → { bot }
 //   DELETE /@me/bots/:id              delete bot
+//
+// For people only: a bot can't make or run bots (services/bots.ts
+// resolveBotByToken says what came of it when it could).
 
 const createBotBody = z.object({
   username: usernameSchema,
@@ -2548,6 +2691,7 @@ function toBotDTO(bot: typeof schema.users.$inferSelect) {
 usersRouter.post(
   '/@me/bots',
   requireAuth,
+  requireHumanSession,
   validate('json', createBotBody),
   async (c) => {
     const ownerId = requireUserId(c);
@@ -2562,7 +2706,7 @@ usersRouter.post(
   },
 );
 
-usersRouter.get('/@me/bots', requireAuth, async (c) => {
+usersRouter.get('/@me/bots', requireAuth, requireHumanSession, async (c) => {
   const ownerId = requireUserId(c);
   const bots = await import('../services/bots');
   const rows = await bots.listBotsForOwner(ownerId);
@@ -2572,6 +2716,7 @@ usersRouter.get('/@me/bots', requireAuth, async (c) => {
 usersRouter.post(
   '/@me/bots/:id/token',
   requireAuth,
+  requireHumanSession,
   validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
   async (c) => {
     const ownerId = requireUserId(c);
@@ -2591,6 +2736,7 @@ const updateBotBody = z.object({
 usersRouter.patch(
   '/@me/bots/:id',
   requireAuth,
+  requireHumanSession,
   validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
   validate('json', updateBotBody),
   async (c) => {
@@ -2606,6 +2752,7 @@ usersRouter.patch(
 usersRouter.delete(
   '/@me/bots/:id',
   requireAuth,
+  requireHumanSession,
   validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
   async (c) => {
     const ownerId = requireUserId(c);
@@ -2625,6 +2772,7 @@ const botEventConfigBody = z.object({
 usersRouter.put(
   '/@me/bots/:id/event-config',
   requireAuth,
+  requireHumanSession,
   validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
   validate('json', botEventConfigBody),
   async (c) => {
@@ -2670,6 +2818,7 @@ const registerCommandBody = z.object({
 usersRouter.post(
   '/@me/bots/:id/commands',
   requireAuth,
+  requireHumanSession,
   validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
   validate('json', registerCommandBody),
   async (c) => {
@@ -2691,6 +2840,7 @@ usersRouter.post(
 usersRouter.get(
   '/@me/bots/:id/commands',
   requireAuth,
+  requireHumanSession,
   validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
   async (c) => {
     const ownerId = requireUserId(c);
@@ -2704,6 +2854,7 @@ usersRouter.get(
 usersRouter.delete(
   '/@me/bots/:id/commands/:commandId',
   requireAuth,
+  requireHumanSession,
   validate('param', z.object({ id: z.string().regex(/^\d+$/), commandId: z.string().regex(/^\d+$/) })),
   async (c) => {
     const ownerId = requireUserId(c);
@@ -2737,8 +2888,9 @@ usersRouter.delete(
 // reasoning that already guards passkey enrolment and 2FA changes.
 const deleteAccountBody = z.object({
   password: z.string().min(1),
-  // Required only when the account has TOTP armed.
-  totpCode: z.string().trim().min(6).max(10).optional(),
+  // Required only when the account has TOTP armed. A TOTP code or a recovery
+  // code, which is 11 characters with its dash ("abcde-fghij").
+  totpCode: z.string().trim().min(6).max(32).optional(),
 });
 
 usersRouter.delete(

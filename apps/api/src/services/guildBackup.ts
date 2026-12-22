@@ -137,9 +137,12 @@ async function readImage(url: string | null): Promise<BackupImage | null> {
   const id = parseCdnAttachmentId(url);
   if (id === null) return null;
   const m = url.match(/^\/cdn\/\d+\/(.+)$/);
-  const filename = m && m[1] ? decodeURIComponent(m[1]) : 'image';
-  const opened = await openAttachmentForRead(id, filename);
+  // A newer file's stored name is "<key>/<name>" (uploads.cdnUrlFor): opened
+  // with its key, kept in the backup by its name alone.
+  const stored = m && m[1] ? decodeURIComponent(m[1]) : 'image';
+  const opened = await openAttachmentForRead(id, stored);
   if (!opened) return null;
+  const filename = stored.slice(stored.lastIndexOf('/') + 1) || 'image';
   const chunks: Buffer[] = [];
   for await (const chunk of opened.stream) {
     chunks.push(Buffer.from(chunk as Buffer));

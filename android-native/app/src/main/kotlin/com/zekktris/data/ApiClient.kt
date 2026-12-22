@@ -1296,7 +1296,7 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         expectOk(
             authorized(HttpMethod.Post, "/users/@me/password") {
                 contentType(ContentType.Application.Json)
-                setBody(com.zekktris.data.model.ChangePasswordBody(currentPassword, newPassword))
+                setBody(com.zekktris.data.model.ChangePasswordBody(currentPassword, newPassword, registersPushAgain = true))
             },
         )
     }
@@ -1315,6 +1315,30 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
                 setBody(com.zekktris.data.model.ChangeEmailBody(newEmail, currentPassword))
             },
         )
+    }
+
+    /**
+     * Mail a fresh confirmation link to the signed-in account's address.
+     * Throws the server's refusal: 429 when asked too often, 400 when the
+     * address is already confirmed or the server can't send mail.
+     */
+    suspend fun resendVerificationEmail() {
+        val resp = authorized(HttpMethod.Post, "/auth/resend-verification") {}
+        if (!resp.status.isSuccess()) throw resp.apiError(EmailVerification.SEND_FAILED)
+    }
+
+    /**
+     * Whether this server asks accounts to confirm their email address (it
+     * does when it can send mail). Null when it didn't say: an older server
+     * without the route, or no usable answer.
+     */
+    suspend fun emailVerificationRequired(): Boolean? {
+        val resp = send(HttpMethod.Get, "/auth/email-verification-required", null) {}
+        if (!resp.status.isSuccess()) return null
+        return runCatching {
+            (Json.parseToJsonElement(resp.bodyAsText()).jsonObject["required"] as? JsonPrimitive)
+                ?.takeIf { !it.isString }?.content?.toBooleanStrictOrNull()
+        }.getOrNull()
     }
 
     suspend fun totpStatus(): com.zekktris.data.model.TwoFactorStatus =
@@ -1589,7 +1613,7 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
     }
 
     suspend fun deleteChannel(channelId: String) {
-        authorized(HttpMethod.Delete, "/channels/$channelId") {}
+        expectOk(authorized(HttpMethod.Delete, "/channels/$channelId") {})
     }
 
     // ---- threads + forums ----------------------------------------------------
@@ -1743,7 +1767,9 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
     }
 
     /** Reorder channels/categories. Each entry is {id, position, parentId?};
-        pass an explicit null parentId to drag a channel out of a category. */
+        pass an explicit null parentId to drag a channel out of a category.
+        Throws the server's refusal: it turns the whole order down when one
+        move in it needs a permission the member lacks. */
     suspend fun reorderChannels(guildId: String, entries: List<Triple<String, Int, JsonElement?>>) {
         val body = buildJsonObject {
             put("channels", buildJsonArray {
@@ -1755,9 +1781,11 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
                 }
             })
         }
-        authorized(HttpMethod.Patch, "/guilds/$guildId/channels/positions") {
-            contentType(ContentType.Application.Json); setBody(body.toString())
-        }
+        expectOk(
+            authorized(HttpMethod.Patch, "/guilds/$guildId/channels/positions") {
+                contentType(ContentType.Application.Json); setBody(body.toString())
+            },
+        )
     }
 
     // ---- profile + preferences ---------------------------------------------
@@ -1917,13 +1945,15 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         val body = buildJsonObject {
             put("type", JsonPrimitive(type)); put("allow", JsonPrimitive(allow)); put("deny", JsonPrimitive(deny))
         }
-        authorized(HttpMethod.Put, "/channels/$channelId/permissions/$targetId") {
-            contentType(ContentType.Application.Json); setBody(body.toString())
-        }
+        expectOk(
+            authorized(HttpMethod.Put, "/channels/$channelId/permissions/$targetId") {
+                contentType(ContentType.Application.Json); setBody(body.toString())
+            },
+        )
     }
 
     suspend fun deleteChannelPermission(channelId: String, targetId: String, type: String) {
-        authorized(HttpMethod.Delete, "/channels/$channelId/permissions/$targetId?type=$type") {}
+        expectOk(authorized(HttpMethod.Delete, "/channels/$channelId/permissions/$targetId?type=$type") {})
     }
 
     // ---- pinned messages -----------------------------------------------------
@@ -2074,28 +2104,39 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
     suspend fun familyMe(): FamilySummary =
         authorized(HttpMethod.Get, "/family/me").decodeOrThrow()
 
+    /**
+     * Throw the server's refusal of a family write. The client is built with
+     * expectSuccess=false, so without this a refused request, accept or remove
+     * came back as an ordinary response and Parental Controls never heard why
+     * (the accept that needs a confirmed email address among them).
+     */
+    private suspend fun HttpResponse.familyOk() {
+        if (!status.isSuccess()) throw apiError(FamilyOutcome.FAILED)
+    }
+
     suspend fun familyRequestLink(username: String) {
         authorized(HttpMethod.Post, "/family/links") {
             contentType(ContentType.Application.Json); setBody(FamilyLinkBody(username))
-        }
+        }.familyOk()
     }
 
     suspend fun familyRemoveLink(otherId: String) {
-        authorized(HttpMethod.Delete, "/family/links/$otherId") {}
+        authorized(HttpMethod.Delete, "/family/links/$otherId") {}.familyOk()
     }
 
     suspend fun familyAcceptLink(parentId: String) {
-        authorized(HttpMethod.Post, "/family/links/$parentId/accept") {}
+        authorized(HttpMethod.Post, "/family/links/$parentId/accept") {}.familyOk()
     }
 
     suspend fun familyRequestParent(email: String) {
         authorized(HttpMethod.Post, "/family/request-parent") {
             contentType(ContentType.Application.Json); setBody(RequestParentBody(email))
-        }
+        }.familyOk()
     }
 
+    /** 403 EMAIL_NOT_VERIFIED until this account's address is confirmed (see [EmailVerification]). */
     suspend fun familyAcceptChild(childId: String) {
-        authorized(HttpMethod.Post, "/family/child-requests/$childId/accept") {}
+        authorized(HttpMethod.Post, "/family/child-requests/$childId/accept") {}.familyOk()
     }
 
     suspend fun childRestrictions(childId: String): ChildRestrictions =

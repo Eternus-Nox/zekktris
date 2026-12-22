@@ -739,6 +739,12 @@ targets:
       # uniqueness tiers). Foundation only; compiled into both watch Siri
       # extensions too.
       - path: ZekktrisWatch/WatchSiriNames.swift
+      # Confirming the account's email: which refusal means "confirm it
+      # first", when Settings says "Not confirmed", the resend failure text.
+      - path: Zekktris/EmailVerification.swift
+      # When the alert token is sent to the server again, including after a
+      # password change dropped this device's registration.
+      - path: Zekktris/PushRegistrationLatch.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zekktris.native.tests

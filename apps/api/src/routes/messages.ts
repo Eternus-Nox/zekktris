@@ -86,6 +86,11 @@ const reactionNotifyLimiter = new RateLimiter(1, 15_000, 'reaction-notify');
 // server-side rate limit, so a scripted client could flood a 1:1/group DM.
 // Per author+channel, generous enough for real chat (~2/s); fail-open on Redis.
 const dmSendLimiter = new RateLimiter(20, 10_000, 'dm-send');
+// Edit throttle, per user, for everyone. Each edit of guild text runs the
+// content checks (banned words + every automod rule) again, and nothing else
+// limits edits: a MANAGE_MESSAGES holder may edit their own messages at any
+// age. 30 edits in 10 s is far past what a person does; fail-open on Redis.
+const messageEditLimiter = new RateLimiter(30, 10_000, 'message-edit');
 
 export const messagesRouter = new Hono();
 messagesRouter.use('*', requireAuth);
@@ -2225,6 +2230,9 @@ messagesRouter.patch(
   validate('json', editMessageSchema),
   async (c) => {
     const userId = requireUserId(c);
+    // Before any other work, so refused edits count too.
+    const editRl = await messageEditLimiter.consume(userId.toString());
+    if (!editRl.ok) throw errors.rateLimited(Math.ceil(editRl.retryAfterMs / 1000));
     // Instance mute (staff action): no edit while muted. See services/instanceMutes.
     await assertNotInstanceMuted(userId);
     const { channelId: cid, messageId: mid } = c.req.valid('param');
@@ -3079,9 +3087,12 @@ function groupBy<T, V>(rows: T[], key: (r: T) => bigint, value: (r: T) => V): Ma
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * List all pinned messages in a channel. Anyone who can VIEW_CHANNEL can
- * read the pin set — pinning is a public moderator action, not a hidden
- * one. Capped at 50 (the underlying service caps at the same number).
+ * List all pinned messages in a channel. Pinning is a public moderator
+ * action, but pins are still channel history: a guild member also needs
+ * READ_MESSAGE_HISTORY, like the message list, search and single-message
+ * reads. Without it they get an empty list (Discord's behavior, and the
+ * same shape every client already renders as "no pins") rather than an
+ * error. Capped at 50 (the underlying service caps at the same number).
  */
 messagesRouter.get(
   '/:channelId/pins',
@@ -3093,6 +3104,9 @@ messagesRouter.get(
     if (!ctx.isDM && ctx.channelPerms !== null) {
       if (!hasPermission(ctx.channelPerms, Permissions.VIEW_CHANNEL)) {
         throw errors.notFound('Channel');
+      }
+      if (!hasPermission(ctx.channelPerms, Permissions.READ_MESSAGE_HISTORY)) {
+        return c.json({ messages: [] });
       }
     }
     const rows = await messages.listPinned(channelId);

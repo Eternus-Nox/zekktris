@@ -22,6 +22,8 @@ import { db, schema } from '../db';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { encryptField, decryptField } from '../lib/fieldCrypto';
+import { postPublic } from '../lib/publicPost';
+import { botInOrder, botOwner, ownerMayAct } from './botOwner';
 import { isCurrentlyBanned } from './instanceBans';
 
 const TOKEN_PREFIX = 'zkbot_';
@@ -205,30 +207,12 @@ export async function resolveBotByToken(
     )
     .limit(1);
   if (!bot) return null;
-  // A banned or deleted bot must not authenticate — and neither may a
-  // bot whose OWNER is missing, banned, or soft-deleted. Banning a bad
-  // actor has to cut off their bot tokens too, or the ban leaves them a
-  // fully-functional API backchannel (the bot keeps reading messages and
-  // exercising its role grants). Mirrors the owner-status guard on
-  // webhook execution in services/webhooks.ts. All failure modes return
-  // null so a revoked credential is indistinguishable from a wrong one.
-  // isCurrentlyBanned (not raw bannedAt): an EXPIRED timed ban no longer
-  // blocks, matching REST login and the gateway.
+  // A banned or deleted bot must not authenticate, nor one without a person
+  // behind it who may. All failure modes return null so a revoked credential
+  // is indistinguishable from a wrong one.
   if (isCurrentlyBanned(bot) || bot.deletedAt !== null) return null;
-  if (!bot.botOwnerId) return null;
-  const [owner] = await db
-    .select({
-      bannedAt: schema.users.bannedAt,
-      bannedUntil: schema.users.bannedUntil,
-      deletedAt: schema.users.deletedAt,
-    })
-    .from(schema.users)
-    .where(eq(schema.users.id, bot.botOwnerId))
-    .limit(1);
-  if (!owner || isCurrentlyBanned(owner) || owner.deletedAt !== null) return null;
-  return bot;
+  return (await ownerMayAct(bot)) ? bot : null;
 }
-
 
 /**
  * Add a bot to a guild as a member. The actor must have MANAGE_GUILD
@@ -349,85 +333,26 @@ export async function setBotEventConfig(
 }
 
 /**
- * SSRF-guarded signed POST of an event payload to a single bot URL.
- * Mirrors the embeds fetcher's defense: resolve the hostname, reject
- * private IPs, pin the validated IP at connect time. Fire-and-forget;
- * never throws.
+ * Signed POST of an event to a bot's callback. The owner chose the address, so
+ * it goes through postPublic (lib/publicPost.ts): public hosts over https only,
+ * and never past a redirect. A bot callback has no reason to redirect; a 3xx
+ * is a failed delivery like any non-2xx. Returns whether the bot accepted the
+ * event; callers treat delivery as best-effort. Never throws. Exported for
+ * tests.
  */
-async function postEventToBot(
+export async function postEventToBot(
   url: string,
   secret: string,
   body: { type: string } & Record<string, unknown>,
-): Promise<void> {
-  const { isPrivateIp } = await import('./embeds');
-  const { Agent, fetch: undiciFetch } = await import('undici');
-  const { promises: dns } = await import('node:dns');
-
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return;
-  }
-  if (parsed.protocol !== 'https:') return;
-
-  // Resolve + SSRF-check.
-  let pinned: { ip: string; family: 4 | 6 } | null = null;
-  try {
-    const records = await dns.lookup(parsed.hostname, { all: true, verbatim: false });
-    const ordered = [
-      ...records.filter((r) => r.family === 4),
-      ...records.filter((r) => r.family === 6),
-    ];
-    for (const r of ordered) {
-      if (!isPrivateIp(r.address)) {
-        pinned = { ip: r.address, family: r.family as 4 | 6 };
-        break;
-      }
-    }
-  } catch {
-    return;
-  }
-  if (!pinned) return;
-
+): Promise<boolean> {
   const payload = JSON.stringify(body);
   // True HMAC-SHA256, not a bare hash of secret‖payload: SHA-256 is a
   // Merkle–Damgård construction, so hash(secret.payload) is forgeable via
   // length-extension by anyone who has seen one valid (payload, signature)
   // pair. HMAC is immune by design.
   const signature = createHmac('sha256', secret).update(payload).digest('hex');
-
-  const pinnedIp = pinned.ip;
-  const pinnedFamily = pinned.family;
-  const agent = new Agent({
-    connect: {
-      // Same pinning hook as the embeds fetcher (services/embeds.ts), and
-      // for the same reason: undici's connector calls this with
-      // { all: true } (autoSelectFamily, on by default since Node 20) and
-      // expects an ARRAY of { address, family }. The legacy 3-arg form,
-      // callback(null, ip, family), makes it throw ERR_INVALID_IP_ADDRESS
-      // before connecting, which silently dropped every bot event.
-      lookup: (_hostname, opts, callback) => {
-        if (opts?.all) {
-          (
-            callback as unknown as (
-              err: null,
-              addresses: Array<{ address: string; family: number }>,
-            ) => void
-          )(null, [{ address: pinnedIp, family: pinnedFamily }]);
-        } else {
-          callback(null, pinnedIp, pinnedFamily);
-        }
-      },
-    },
-  });
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), EVENT_FETCH_TIMEOUT_MS);
   try {
-    await undiciFetch(parsed.href, {
-      method: 'POST',
-      signal: controller.signal,
-      dispatcher: agent,
+    const status = await postPublic(url, {
       headers: {
         'content-type': 'application/json',
         'user-agent': 'Zekktris-BotEvents/1.0',
@@ -438,12 +363,12 @@ async function postEventToBot(
         'x-zekktris-signature': signature,
       },
       body: payload,
+      timeoutMs: EVENT_FETCH_TIMEOUT_MS,
     });
+    return status >= 200 && status < 300;
   } catch {
     // Best-effort — a bot with a dead callback URL just misses events.
-  } finally {
-    clearTimeout(timer);
-    void agent.destroy().catch(() => undefined);
+    return false;
   }
 }
 
@@ -479,6 +404,7 @@ export async function deliverMessageEventToBots(args: {
     })
     .from(schema.guildMembers)
     .innerJoin(schema.users, eqOp(schema.guildMembers.userId, schema.users.id))
+    .innerJoin(botOwner, botInOrder())
     .where(
       andOp(
         eqOp(schema.guildMembers.guildId, args.guildId),
@@ -684,6 +610,7 @@ export async function invokeBotCommand(args: {
     })
     .from(schema.botCommands)
     .innerJoin(schema.users, eqOp(schema.botCommands.botId, schema.users.id))
+    .innerJoin(botOwner, botInOrder())
     .innerJoin(
       schema.guildMembers,
       andOp(

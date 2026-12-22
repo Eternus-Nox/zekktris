@@ -24,6 +24,10 @@ vi.mock('../src/services/embeds', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/services/embeds')>()),
   isPrivateIp: () => false,
 }));
+// The tests' name for this machine, which no DNS server need know.
+vi.mock('../src/lib/resolveHost', () => ({
+  resolveHost: async () => [{ address: '127.0.0.1', family: 4 }],
+}));
 
 const dbReady = await probeDb();
 if (!dbReady) {

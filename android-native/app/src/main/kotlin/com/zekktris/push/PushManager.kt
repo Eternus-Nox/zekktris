@@ -16,9 +16,11 @@ import kotlin.coroutines.resume
  * table with iOS/APNs but the server never cross-ships).
  *
  * Registration is best-effort and needs a valid session, so we (re)register
- * right after auth ([com.zekktris.AppStore] `enterReady`) and whenever FCM
- * rotates the token ([ZekMessagingService.onNewToken]). Until the server has
- * its `FCM_*` env vars set, the register call 503s and is silently ignored.
+ * right after auth ([com.zekktris.AppStore] `enterReady`), whenever FCM
+ * rotates the token ([ZekMessagingService.onNewToken]), and after a password
+ * change, which can take this device's registration with the sessions it
+ * signs out ([com.zekktris.data.PasswordChange]). Until the server has its
+ * `FCM_*` env vars set, the register call 503s and is silently ignored.
  */
 class PushManager(
     private val appContext: Context,

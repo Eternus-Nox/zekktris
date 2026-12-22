@@ -165,6 +165,15 @@ export interface DeviceLoginStartResult {
   interval: number;
 }
 
+/** Who approved: the account, and the session it approved from. The grant is
+    collected only while that session is still live (routes/auth.ts
+    /device-login/poll), so a password reset or log out everywhere between
+    approval and collection voids it, as it voids the session. */
+export interface DeviceLoginApprover {
+  userId: string;
+  sessionId: string;
+}
+
 /** Outcome of approve/deny. `already` means someone got there first. */
 export type DeviceLoginDecision =
   | { result: 'claimed'; request: DeviceLoginRequest }
@@ -174,7 +183,12 @@ export type DeviceLoginDecision =
 export type DeviceLoginPollResult =
   | { status: 'pending'; interval: number }
   | { status: 'slow_down'; interval: number }
-  | { status: 'approved'; userId: string }
+  | {
+      status: 'approved';
+      userId: string;
+      /** null only for a grant written before approvals carried a session. */
+      approverSessionId: string | null;
+    }
   | { status: 'denied' }
   | { status: 'expired' };
 
@@ -357,11 +371,21 @@ interface DeviceLoginStore {
   /** Read a pending request by its PUBLIC code. Never returns the deviceCode
       (the store doesn't hold it — only its hash). */
   findByUserCode(userCode: string): Promise<DeviceLoginRequest | null>;
-  /** Atomically make the request terminal. First caller wins. */
-  decide(userCode: string, userId: string | null): Promise<DeviceLoginDecision>;
+  /** Atomically make the request terminal. First caller wins. null denies. */
+  decide(userCode: string, approver: DeviceLoginApprover | null): Promise<DeviceLoginDecision>;
   /** The new device asks for its outcome, presenting the deviceCode. The
       approved branch is single-use. */
   poll(deviceCode: string): Promise<DeviceLoginPollResult>;
+}
+
+/** A terminal record's value: 'd' (denied) or `a:<userId>:<sessionId>`. */
+function terminalValue(approver: DeviceLoginApprover | null): string {
+  return approver === null ? 'd' : `a:${approver.userId}:${approver.sessionId}`;
+}
+
+function approvedResult(value: string): DeviceLoginPollResult {
+  const [userId = '', sessionId] = value.slice(2).split(':');
+  return { status: 'approved', userId, approverSessionId: sessionId || null };
 }
 
 function nextIntervalFor(current: number): number {
@@ -442,7 +466,7 @@ class MemoryDeviceLoginStore implements DeviceLoginStore {
     return rec;
   }
 
-  async decide(userCode: string, userId: string | null): Promise<DeviceLoginDecision> {
+  async decide(userCode: string, approver: DeviceLoginApprover | null): Promise<DeviceLoginDecision> {
     const hash = this.byUserCode.get(userCode);
     if (!hash) return { result: 'gone' };
     const now = Date.now();
@@ -456,7 +480,7 @@ class MemoryDeviceLoginStore implements DeviceLoginStore {
     const rec = this.byHash.get(hash);
     if (!rec || rec.expiresAt <= now) return { result: 'gone' };
     this.terminal.set(hash, {
-      value: userId === null ? 'd' : `a:${userId}`,
+      value: terminalValue(approver),
       exp: now + TERMINAL_TTL_SECONDS * 1000,
     });
     // Drop the pending state so the code can't be looked up or decided twice.
@@ -478,9 +502,7 @@ class MemoryDeviceLoginStore implements DeviceLoginStore {
       this.terminal.delete(hash); // single-use
       this.throttle.delete(hash);
       if (term.exp <= now) return { status: 'expired' };
-      return term.value === 'd'
-        ? { status: 'denied' }
-        : { status: 'approved', userId: term.value.slice(2) };
+      return term.value === 'd' ? { status: 'denied' } : approvedResult(term.value);
     }
     const rec = this.byHash.get(hash);
     if (!rec || rec.expiresAt <= now) return { status: 'expired' };
@@ -555,7 +577,7 @@ class RedisDeviceLoginStore implements DeviceLoginStore {
     return this.readRequest(hash);
   }
 
-  async decide(userCode: string, userId: string | null): Promise<DeviceLoginDecision> {
+  async decide(userCode: string, approver: DeviceLoginApprover | null): Promise<DeviceLoginDecision> {
     const hash = await this.redis.get(UC_PREFIX + userCode);
     if (!hash) return { result: 'gone' };
     const request = await this.readRequest(hash);
@@ -570,7 +592,7 @@ class RedisDeviceLoginStore implements DeviceLoginStore {
     // THE atomic step: exactly one caller may make this request terminal. If
     // two approvals (or an approve and a deny) race, NX picks one winner and
     // the loser is told `already` — there is never a second grant to steal.
-    const value = userId === null ? 'd' : `a:${userId}`;
+    const value = terminalValue(approver);
     const ok = await this.redis.set(
       TERM_PREFIX + hash,
       value,
@@ -596,9 +618,7 @@ class RedisDeviceLoginStore implements DeviceLoginStore {
     const term = (await this.redis.getdel(TERM_PREFIX + hash)) ?? null;
     if (term) {
       await this.redis.del(POLL_PREFIX + hash);
-      return term === 'd'
-        ? { status: 'denied' }
-        : { status: 'approved', userId: term.slice(2) };
+      return term === 'd' ? { status: 'denied' } : approvedResult(term);
     }
     const rec = await this.readRequest(hash);
     if (!rec) return { status: 'expired' };

@@ -15,6 +15,7 @@ import { passkeysAvailable } from '../lib/passkeyAvailable';
 import { Eye, EyeOff, Key, QrCode } from '../lib/icons';
 import { qrEncode, qrToSvg } from '../lib/qr';
 import { localDeviceLabel } from '../lib/deviceInfo';
+import { tokenRejected, useOneTimeUrlToken } from '../lib/urlToken';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError } from '@zekktris/client';
 import { useAuth } from './AuthContext';
@@ -1120,8 +1121,11 @@ export function ForgotPasswordPage() {
 
 /**
  * Step 2 of the password-reset flow. Reads the token from the URL
- * query string (set by the link in the reset email), accepts a new
- * password (entered twice for confirmation), POSTs to the server.
+ * query string (set by the link in the reset email) and takes it off
+ * the address bar, keeping it for this tab until the server has taken
+ * or refused it, so a reload or Back doesn't lose it (see lib/urlToken).
+ * Accepts a new password (entered twice for confirmation), POSTs to the
+ * server.
  *
  * On success: the server has rotated the password AND revoked all
  * sessions, so we redirect to login rather than auto-authenticating
@@ -1131,8 +1135,7 @@ export function ForgotPasswordPage() {
 export function ResetPasswordPage() {
   const nav = useNavigate();
   const { rest, token: authToken, hydrating } = useAuth();
-  const [searchParams] = useSearchParams();
-  const resetToken = searchParams.get('token') ?? '';
+  const { token: resetToken, forget: forgetResetToken } = useOneTimeUrlToken();
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [pending, setPending] = useState(false);
@@ -1178,12 +1181,17 @@ export function ResetPasswordPage() {
     }
     try {
       await rest.resetPassword({ token: resetToken, newPassword: password });
+      // The link is used: stop keeping it for this tab before leaving.
+      forgetResetToken();
       // Redirect to login. If the user was already signed in on this
       // device, their session was revoked server-side as part of the
       // reset; the next REST call would 401. Easier to just send
       // them to login now.
       nav('/login?reset=ok', { replace: true });
     } catch (e) {
+      // A dead link stays dead on a reload; a weak password, a rate limit
+      // or no connection leaves it good for another try.
+      if (tokenRejected(e)) forgetResetToken();
       setErr(e instanceof ApiError ? e.message : 'Something went wrong');
     } finally {
       setPending(false);

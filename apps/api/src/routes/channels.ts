@@ -32,6 +32,7 @@ import * as channels from '../services/channels';
 import * as invites from '../services/invites';
 import * as dms from '../services/dms';
 import * as voice from '../services/voice';
+import { getMember } from '../services/members';
 import * as dispatch from '../gateway/dispatch';
 import {
   Permissions,
@@ -40,9 +41,10 @@ import {
   assertChannelPermission,
   assertCanManageRole,
   assertCanManageMember,
-  computeMemberGuildPermissions,
   computeMemberChannelPermissions,
+  computeMemberGuildChannelAccess,
   hasPermission,
+  type GuildChannelAccess,
 } from '../services/permissions';
 
 export const channelsRouter = new Hono();
@@ -189,14 +191,27 @@ channelsRouter.patch(
       throw errors.badRequest('voiceDisabled is only valid for voice channels');
     }
 
+    const parentId =
+      body.parentId === undefined ? undefined : body.parentId === null ? null : BigInt(body.parentId);
+    // The mobile edit screens send the current parent with every save, so
+    // only an actual move is a re-parent. Nothing else writes the parent: a
+    // save that merely names it would undo a move made since it was loaded.
+    const moves = parentId !== undefined && parentId !== existing.parentId;
+    if (moves) {
+      const { guildId } = existing;
+      const access = await computeMemberGuildChannelAccess(guildId, userId);
+      await assertCanReparent(access, existing, parentId, () =>
+        channels.canEditEveryoneOverride(guildId, userId),
+      );
+    }
+
     const updated = await channels.updateChannel({
       channelId,
       actorId: userId,
       name: body.name,
       topic: body.topic,
       position: body.position,
-      parentId:
-        body.parentId === undefined ? undefined : body.parentId === null ? null : BigInt(body.parentId),
+      ...(moves ? { parentId, fromParentId: existing.parentId } : {}),
       nsfw: body.nsfw,
       rateLimitPerUser: body.rateLimitPerUser,
       voiceDisabled: body.voiceDisabled,
@@ -233,8 +248,21 @@ channelsRouter.delete(
     // Channel-level MANAGE_CHANNELS. Without this, a moderator
     // denied VIEW_CHANNEL on a hidden channel can DELETE it —
     // catastrophic data loss on a channel they can't see. Same
-    // family as #104.
+    // family as #104. (The resolver gives a member who can't view a
+    // channel no permissions in it, so this covers VIEW too.)
     await assertChannelPermission(channelId, userId, [Permissions.MANAGE_CHANNELS], existing);
+    // Deleting a category deletes the channels in it as well, so it needs
+    // the same right over each of them: otherwise managing the category
+    // alone would let a moderator wipe out a private channel inside it
+    // that they can't see.
+    if (existing.type === 'guild_category') {
+      const access = await computeMemberGuildChannelAccess(existing.guildId, userId);
+      for (const childId of await channels.listChildChannelIds(channelId)) {
+        if (!accessAllows(access, childId, Permissions.VIEW_CHANNEL | Permissions.MANAGE_CHANNELS)) {
+          throw errors.forbidden('This category has channels in it that you cannot manage');
+        }
+      }
+    }
     const { cascadedChildIds } = await channels.deleteChannel(channelId, userId);
 
     // Voice / stage eviction. Without this, anyone currently in the
@@ -315,6 +343,8 @@ channelsRouter.get(
     // ACL structure even when they can't see the channel itself.
     // See PUT/DELETE below for the deeper bypass these guards
     // close (deleting the @everyone-deny that hid the channel).
+    // This rests on the resolver's implicit deny: a member who can't
+    // view the channel holds no permissions in it, MANAGE_ROLES included.
     await assertChannelPermission(channelId, userId, [Permissions.MANAGE_ROLES], channel);
 
     const list = await channels.listOverrides(channelId);
@@ -345,11 +375,9 @@ channelsRouter.put(
     // a moderator with guild-wide MANAGE_ROLES who is denied
     // VIEW_CHANNEL on a hidden channel could still manipulate
     // its overrides — including granting themselves a member
-    // override allowing VIEW_CHANNEL. The grant-what-you-have
-    // check below would technically catch that specific case
-    // (they don't have VIEW_CHANNEL on the channel) but the
-    // channel-level gate is the cleaner primary defense and
-    // matches Discord's semantics.
+    // override allowing VIEW_CHANNEL. The resolver gives a member
+    // who can't view the channel no permissions in it, so they fail
+    // here; the grant check below is the second line.
     await assertChannelPermission(channelId, userId, [Permissions.MANAGE_ROLES], channel);
 
     const body = c.req.valid('json');
@@ -383,9 +411,30 @@ channelsRouter.put(
     } else {
       await assertCanManageMember(channel.guildId, userId, targetId);
     }
+    // Checked against what the caller holds IN THIS CHANNEL, not guild-wide:
+    // a deny here on a role they hold but can't manage (their top role, or
+    // one above it) must stop them handing that bit out, to themselves
+    // above all. The @everyone overrides' denies are left out for a caller
+    // who could edit the @everyone override themselves
+    // (computeOverrideGrantPermissions says why): letting one role post in
+    // a channel that is read-only for everyone is what channel overrides
+    // are for. They still bind a caller whose MANAGE_ROLES comes only from
+    // an override on this channel or its category, who can't lift them. And
+    // a bit the caller has only through a role or member override here isn't
+    // theirs to give at all: they need it across the server, or for
+    // @everyone here.
+    // Only the bits this request adds count: every client resends the
+    // override's whole allow set on each save, and keeping a bit that is
+    // already there grants nothing new.
     if (body.allow !== undefined && body.allow !== 0n) {
-      const callerPerms = await computeMemberGuildPermissions(channel.guildId, userId);
-      if (!hasPermission(callerPerms, body.allow)) {
+      const current = (await channels.listOverrides(channelId)).find(
+        (o) => o.targetType === body.type && o.targetId === targetId,
+      );
+      const added = body.allow & ~(current?.allow ?? 0n);
+      if (
+        added !== 0n &&
+        !hasPermission(await channels.computeOverrideGrantPermissions(channel, userId), added)
+      ) {
         throw errors.forbidden('You cannot grant permissions you do not have yourself');
       }
     }
@@ -435,20 +484,12 @@ channelsRouter.delete(
     // Without this, a moderator denied VIEW_CHANNEL could delete
     // the @everyone-deny override that's the only thing hiding
     // the channel, unhiding it for themselves AND everyone else
-    // simultaneously.
+    // simultaneously. (The resolver's implicit deny is what makes a
+    // VIEW-denied moderator fail this gate.)
     await assertChannelPermission(channelId, userId, [Permissions.MANAGE_ROLES], channel);
 
     const targetId = BigInt(tid);
-    // Same hierarchy / member-management guards as PUT. Removing
-    // an override for a role HIGHER than the actor's top would
-    // unsuppress that role from the channel — equivalent to
-    // granting them access. Removing a member-override on someone
-    // outranking the actor is similarly out of their lane.
-    if (type === 'role') {
-      await assertCanManageRole(channel.guildId, userId, targetId);
-    } else {
-      await assertCanManageMember(channel.guildId, userId, targetId);
-    }
+    await assertCanRemoveOverride(channel.guildId, userId, type, targetId);
 
     await channels.deleteOverride({
       channelId,
@@ -460,6 +501,69 @@ channelsRouter.delete(
     return c.json({ ok: true });
   },
 );
+
+// DELETE /:channelId/permissions — every override on the channel at once
+// (web's "Sync to category"). Removing them one request at a time could cut
+// the caller off halfway: once their role's VIEW allow is gone while the
+// @everyone VIEW deny is still there, they can't see the channel, hold no
+// permissions in it, and the rest of the run fails, leaving the channel
+// hidden from them and from that role until an admin repairs it. Here every
+// check runs on the channel as it is before anything is removed, and either
+// every override goes or none does.
+channelsRouter.delete(
+  '/:channelId/permissions',
+  validate('param', z.object({ channelId: snowflakeSchema })),
+  async (c) => {
+    const userId = requireUserId(c);
+    const channelId = BigInt(c.req.valid('param').channelId);
+    const channel = await channels.getChannel(channelId);
+    if (!channel || !channel.guildId) throw errors.notFound('Channel');
+    // The single DELETE's gates, for each override: MANAGE_ROLES in the
+    // channel, then the hierarchy check on the override's target. The
+    // first one that fails refuses the request with that DELETE's error.
+    await assertChannelPermission(channelId, userId, [Permissions.MANAGE_ROLES], channel);
+    const existing = await channels.listOverrides(channelId);
+    for (const ov of existing) {
+      await assertCanRemoveOverride(channel.guildId, userId, ov.targetType, ov.targetId);
+    }
+
+    const removed = await channels.deleteOverrides({
+      channelId,
+      guildId: channel.guildId,
+      actorId: userId,
+      targets: existing,
+    });
+    if (removed > 0) await dispatch.applyGuildPermissionChange({ guildId: channel.guildId });
+    return c.json({ ok: true, removed });
+  },
+);
+
+/**
+ * The hierarchy guard on removing an override, shared by both DELETE routes
+ * (PUT makes the same check). Removing an override for a role at or above
+ * the actor's highest would change what that role can do here, possibly
+ * opening the channel to it; removing a member override on someone who
+ * outranks the actor is out of their lane in the same way.
+ */
+async function assertCanRemoveOverride(
+  guildId: bigint,
+  userId: bigint,
+  targetType: 'role' | 'member',
+  targetId: bigint,
+): Promise<void> {
+  if (targetType === 'role') {
+    await assertCanManageRole(guildId, userId, targetId);
+  } else {
+    // An override left behind by someone no longer in the server (account
+    // purge, the inactivity sweep and bot deletion end the membership but
+    // keep its overrides) applies to nobody, and the hierarchy check has no
+    // member to compare: anyone who may edit this channel's overrides may
+    // clear it. Without this only the owner could, and Sync to category,
+    // which removes all or nothing, would refuse the whole channel.
+    if (targetId !== userId && !(await getMember(guildId, targetId))) return;
+    await assertCanManageMember(guildId, userId, targetId);
+  }
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Per-channel invite creation
@@ -685,10 +789,22 @@ guildChannelsRouter.patch(
         row.parentId === undefined ? undefined : row.parentId === null ? null : BigInt(row.parentId),
     }));
 
+    // The guild-level bit above is not enough on its own: an override can
+    // take MANAGE_CHANNELS away in one channel, and a channel the caller
+    // can't see must stay out of reach (moving it out of its category drops
+    // that category's overrides, which can open a private channel to the
+    // whole server). Checked per row by authorizeReorder.
+    const access = await computeMemberGuildChannelAccess(guildId, userId);
     const changed = await channels.reorderChannels({
       guildId,
       actorId: userId,
       updates,
+      authorize: (rows) =>
+        authorizeReorder(
+          access,
+          rows,
+          once(() => channels.canEditEveryoneOverride(guildId, userId)),
+        ),
     });
 
     // Dispatch a CHANNEL_UPDATE for each row that actually changed —
@@ -721,9 +837,149 @@ guildChannelsRouter.patch(
       await dispatch.applyGuildPermissionChange({ guildId });
     }
 
-    return c.json({ channels: changed.map((ch) => toChannel(ch)) });
+    // Only channels the caller can still see: a move out of a category can
+    // take away the view that category was giving them. Positions alone
+    // change no permissions, so the pre-move resolve still holds then.
+    const after = anyReparented ? await computeMemberGuildChannelAccess(guildId, userId) : access;
+    return c.json({
+      channels: changed
+        .filter((ch) => accessAllows(after, ch.id, Permissions.VIEW_CHANNEL))
+        .map((ch) => toChannel(ch)),
+    });
   },
 );
+
+/** True when `access` holds every bit of `bits` in the channel. */
+function accessAllows(access: GuildChannelAccess, channelId: bigint, bits: bigint): boolean {
+  return hasPermission(access.perms.get(channelId) ?? 0n, bits);
+}
+
+/**
+ * Moving a channel to another category swaps which category's overrides
+ * apply to it. It needs VIEW_CHANNEL + MANAGE_CHANNELS on the category it
+ * leaves and on the one it joins; otherwise a moderator could pull a channel
+ * out of a private category (opening it to the whole server) or drop it into
+ * a category whose overrides they can't see.
+ *
+ * Between categories that have no overrides it changes nobody's permissions,
+ * and that is all it needs. With overrides on either side it is a permission
+ * change as much as a layout one, so on top of that:
+ *  - MANAGE_ROLES on the channel, and what editing an @everyone override needs
+ *    (services/channels canEditEveryoneOverride). The category's @everyone
+ *    override goes with the move, so a member whose MANAGE_ROLES comes only
+ *    from a channel or category override, who can't lift that deny where it
+ *    is, can't lift it by moving the channel either.
+ *  - Its role and member overrides go too, so the move may not hand the mover
+ *    a permission in the channel that an override denies them now (a category
+ *    read-only for moderators, say), nor one with power over others that they
+ *    don't have there: the joined category may allow their role, or one below
+ *    it that they could give themselves, MANAGE_MESSAGES or @everyone mentions.
+ *    Plain participation (PARTICIPATION_PERMISSIONS) may differ from one
+ *    category to the next, as it does in servers where each category lets its
+ *    own roles in. See GuildChannelAccess.moveGains.
+ */
+async function assertCanReparent(
+  access: GuildChannelAccess,
+  channel: ReparentedChannel,
+  to: bigint | null,
+  canEditEveryone: () => Promise<boolean>,
+): Promise<void> {
+  // A thread has its channel's permissions. Under a category or at the top
+  // level it would resolve by itself, without that channel's denies.
+  if (channel.type === 'public_thread') throw errors.badRequest('A thread stays in its channel');
+  const sides: bigint[] = [];
+  for (const parentId of [channel.parentId, to]) {
+    if (parentId === null) continue;
+    sides.push(parentId);
+    // The category it leaves was deleted while the channel was on its way in:
+    // whoever manages the channel may take it out again. (`listed` still names
+    // it, as the parent of a channel they see; `perms` has live ones only.)
+    if (
+      parentId === channel.parentId &&
+      !access.perms.has(parentId) &&
+      !(await channels.getChannel(parentId))
+    ) {
+      continue;
+    }
+    if (!access.listed.has(parentId)) {
+      // A category missing from the caller's channel list answers like one
+      // that doesn't exist.
+      throw errors.notFound('Parent channel');
+    }
+    if (!accessAllows(access, parentId, Permissions.VIEW_CHANNEL | Permissions.MANAGE_CHANNELS)) {
+      throw errors.missingPermissions(['MANAGE_CHANNELS']);
+    }
+  }
+  if (!sides.some((id) => access.overridden.has(id))) return;
+
+  if (
+    !accessAllows(access, channel.id, Permissions.MANAGE_ROLES) ||
+    !(await canEditEveryone())
+  ) {
+    throw errors.missingPermissions(['MANAGE_ROLES']);
+  }
+  if (access.moveGains(channel.id, channel.parentId, to) !== 0n) {
+    throw errors.forbidden(
+      'Moving this channel there would give you permissions in it that you do not have',
+    );
+  }
+}
+
+/** Ask at most once per request, and only when something needs the answer. */
+function once<T>(ask: () => Promise<T>): () => Promise<T> {
+  let answer: Promise<T> | undefined;
+  return () => (answer ??= ask());
+}
+
+type ReparentedChannel = {
+  id: bigint;
+  guildId: bigint | null;
+  type: string;
+  parentId: bigint | null;
+};
+
+/**
+ * Per-row gates for the bulk reorder; returns the ids of rows to leave out.
+ *
+ * The mobile apps send their whole channel list, unchanged rows included, so
+ * a row only has to name a channel the caller's list shows (any other answers
+ * like a missing channel). A move to another category needs VIEW_CHANNEL +
+ * MANAGE_CHANNELS on the channel, as PATCH /channels/:id does, and goes
+ * through assertCanReparent; failing either refuses the whole batch.
+ *
+ * A position change on a channel the caller can't manage is left out
+ * instead, and the channel keeps its stored position. The phones renumber
+ * every group 0..n-1 on each drag, while stored positions keep gaps and
+ * share one sequence between categories and top-level channels, so they
+ * send a new position for rows nobody touched: a category heading shown
+ * only because a channel in it is visible (the caller holds nothing in the
+ * heading itself) would otherwise refuse every reorder in that server.
+ * Leaving the row out still keeps the caller from moving that channel, which
+ * is what the check is for.
+ */
+async function authorizeReorder(
+  access: GuildChannelAccess,
+  rows: readonly channels.ReorderRow[],
+  canEditEveryone: () => Promise<boolean>,
+): Promise<Set<bigint>> {
+  const leaveAsIs = new Set<bigint>();
+  for (const row of rows) {
+    if (!access.listed.has(row.channel.id)) throw errors.notFound('Channel');
+    if (!row.moves) continue;
+    const canManage = accessAllows(
+      access,
+      row.channel.id,
+      Permissions.VIEW_CHANNEL | Permissions.MANAGE_CHANNELS,
+    );
+    if (row.reparents) {
+      if (!canManage) throw errors.missingPermissions(['MANAGE_CHANNELS']);
+      await assertCanReparent(access, row.channel, row.parentId, canEditEveryone);
+    } else if (!canManage) {
+      leaveAsIs.add(row.channel.id);
+    }
+  }
+  return leaveAsIs;
+}
 
 // ───────────────────────────────────────────────────────────────────────────
 // Thread archive / unarchive

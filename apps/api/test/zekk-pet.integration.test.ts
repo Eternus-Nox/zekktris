@@ -1958,7 +1958,7 @@ describe.runIf(dbReady)('Zekk Pet (integration)', () => {
     const purging = purgeAccount(r.a).finally(() => {
       purged = true;
     });
-    await waitFor(async () => purged || (await backendWaitingOn('update "users" set %"deleted_at" = %')));
+    await waitFor(async () => purged || (await backendWaitingOn('select "id" from "users" where % for update%')));
     letGo();
     await inviting;
     await purging;

@@ -11,6 +11,7 @@
 import { and, asc, eq, gt, inArray, isNull } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
+import { nextSnowflake } from '../snowflake';
 import { writeAudit } from './audit';
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -396,6 +397,98 @@ export async function removeMemberRole(input: {
       changes: { roleId: input.roleId.toString() },
     });
   }
+}
+
+/**
+ * Apply a member's role diff in one transaction: one insert for the roles
+ * added, one delete for the roles removed, and one audit row per role that
+ * actually changed, as addMemberRole / removeMemberRole write them. The
+ * member-roles PATCH sends a client-sized list; a transaction and an audit
+ * write per role let one request queue thousands of queries. @everyone is
+ * implicit and skipped either way. Permission and hierarchy checks are the
+ * caller's.
+ */
+export async function setMemberRoles(input: {
+  guildId: bigint;
+  userId: bigint;
+  actorId: bigint;
+  add: bigint[];
+  remove: bigint[];
+}): Promise<{ added: bigint[]; removed: bigint[] }> {
+  const add = [...new Set(input.add)].filter((id) => id !== input.guildId);
+  const remove = [...new Set(input.remove)].filter((id) => id !== input.guildId);
+  if (add.length === 0 && remove.length === 0) return { added: [], removed: [] };
+
+  return db.transaction(async (tx) => {
+    // Row lock on the membership, as in addMemberRole: a kick/leave/ban
+    // committing meanwhile can't leave orphaned member_roles rows behind.
+    const m = await tx
+      .select({ userId: schema.guildMembers.userId })
+      .from(schema.guildMembers)
+      .where(
+        and(
+          eq(schema.guildMembers.guildId, input.guildId),
+          eq(schema.guildMembers.userId, input.userId),
+        ),
+      )
+      .limit(1)
+      .for('update');
+    if (!m[0]) throw errors.notFound('Member');
+
+    let added: bigint[] = [];
+    if (add.length > 0) {
+      // Every added role must be one of this guild's. KEY SHARE holds off a
+      // concurrent delete of one of them until this commits.
+      const found = await tx
+        .select({ id: schema.roles.id })
+        .from(schema.roles)
+        .where(and(eq(schema.roles.guildId, input.guildId), inArray(schema.roles.id, add)))
+        .for('key share');
+      if (found.length !== add.length) throw errors.notFound('Role');
+      const rows = await tx
+        .insert(schema.memberRoles)
+        .values(add.map((roleId) => ({ guildId: input.guildId, userId: input.userId, roleId })))
+        .onConflictDoNothing()
+        .returning({ roleId: schema.memberRoles.roleId });
+      added = rows.map((r) => r.roleId);
+    }
+
+    let removed: bigint[] = [];
+    if (remove.length > 0) {
+      const rows = await tx
+        .delete(schema.memberRoles)
+        .where(
+          and(
+            eq(schema.memberRoles.guildId, input.guildId),
+            eq(schema.memberRoles.userId, input.userId),
+            inArray(schema.memberRoles.roleId, remove),
+          ),
+        )
+        .returning({ roleId: schema.memberRoles.roleId });
+      removed = rows.map((r) => r.roleId);
+    }
+
+    const changes = [
+      ...added.map((roleId) => ({ action: 'member.role_add', roleId })),
+      ...removed.map((roleId) => ({ action: 'member.role_remove', roleId })),
+    ];
+    if (changes.length > 0) {
+      // One insert for all of them; same rows writeAudit would write.
+      await tx.insert(schema.auditLogEntries).values(
+        changes.map((c) => ({
+          id: nextSnowflake(),
+          guildId: input.guildId,
+          actorId: input.actorId,
+          action: c.action,
+          targetType: 'member' as const,
+          targetId: input.userId,
+          changes: { roleId: c.roleId.toString() },
+          reason: null,
+        })),
+      );
+    }
+    return { added, removed };
+  });
 }
 
 /** Remove a member from the guild, clearing their role assignments. */

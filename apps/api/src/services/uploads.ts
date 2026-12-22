@@ -4,21 +4,140 @@
  * Helpers for saving user-uploaded files to disk and producing the
  * NewAttachmentInput records the message-create flow expects.
  *
- * Storage layout: ${UPLOAD_DIR}/<attachmentId>/<sanitized-filename>
+ * Storage layout: ${UPLOAD_DIR}/<attachmentId>/<key>/<sanitized-filename>
  *
  *   The per-attachment directory means filenames can repeat without
  *   collision, and lets us nuke an attachment + its file with one rm -rf.
  *
- * The URL stored on the attachment row is /cdn/<attachmentId>/<filename>.
+ *   <key> is random (see newStorageKey) and is the only part of the URL
+ *   nobody can guess: the id is mostly an upload timestamp and many names
+ *   are fixed ("photo.jpg", "image.png", our own "thumb.webp"). The CDN is
+ *   public-read, so without it a private image could be fetched by trying
+ *   timestamps. Public files saved before the key existed (avatars, banners,
+ *   emoji, stickers, server images) sit directly in <attachmentId>/ and keep
+ *   working at their old URLs. Message attachments saved then are moved under
+ *   a fresh key once, after boot (services/cdnRekey.ts).
+ *
+ *   Anything that moves or rewrites a stored file holds that file's lock
+ *   (withStoredFileLock), so a move never interleaves with a rewrite.
+ *
+ * The URL stored on the attachment row is /cdn/<attachmentId>/<key>/<filename>.
  * In production Caddy serves /cdn/* directly off the volume; in dev the
  * routes/cdn.ts handler streams from disk.
  */
 
-import { promises as fs } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { promises as fs, type Dirent } from 'node:fs';
 import path from 'node:path';
+import { sql } from 'drizzle-orm';
 import { env } from '../env';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
+
+/** A storage key: 16 CSPRNG bytes as base64url (22 characters). */
+export const STORAGE_KEY_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+
+/** A fresh key for one stored file. 128 random bits: not guessable. */
+export function newStorageKey(): string {
+  return randomBytes(16).toString('base64url');
+}
+
+export function isStorageKey(s: string): boolean {
+  return STORAGE_KEY_PATTERN.test(s);
+}
+
+/**
+ * The public URL of a stored file. `key` is null only for files saved before
+ * keys existed (their URL is /cdn/<id>/<name>).
+ */
+export function cdnUrlFor(attachmentId: bigint, key: string | null, filename: string): string {
+  const name = encodeURIComponent(filename);
+  return key ? `/cdn/${attachmentId}/${key}/${name}` : `/cdn/${attachmentId}/${name}`;
+}
+
+/** The storage key in a stored /cdn/<id>/<key>/<name> URL, or null for an
+ *  older /cdn/<id>/<name> URL (or anything else). */
+export function storageKeyOfCdnUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const m = /^\/cdn\/\d+\/([A-Za-z0-9_-]{22})\/[^/]+$/.exec(url);
+  return m ? m[1]! : null;
+}
+
+/**
+ * The directory that holds an attachment's file, given the URL stored with
+ * it: <UPLOAD_DIR>/<id>/<key>, or <UPLOAD_DIR>/<id> for an older keyless URL.
+ * For code that opens a file from an attachments row (row.filename is the
+ * name inside this directory).
+ */
+export function storedFileDir(attachmentId: bigint, url: string | null | undefined): string {
+  const key = storageKeyOfCdnUrl(url);
+  const dir = path.join(env.UPLOAD_DIR, attachmentId.toString());
+  return key ? path.join(dir, key) : dir;
+}
+
+/**
+ * Where `filename` actually sits in an attachment's folder, whatever its row
+ * says: <UPLOAD_DIR>/<id> for an older file, <UPLOAD_DIR>/<id>/<key> for a
+ * keyed one, or null when it is in neither. Lets a caller that finds no file
+ * at the row's location tell a file that is gone from one that a move left
+ * under a key the row doesn't name yet (an interrupted re-key, cdnRekey.ts).
+ */
+export async function findStoredFileDir(
+  attachmentId: bigint,
+  filename: string,
+): Promise<string | null> {
+  const idDir = path.join(env.UPLOAD_DIR, attachmentId.toString());
+  let entries: Dirent[];
+  try {
+    entries = await fs.readdir(idDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  if (entries.some((e) => !e.isDirectory() && e.name === filename)) return idDir;
+  for (const e of entries) {
+    if (!e.isDirectory() || !isStorageKey(e.name)) continue;
+    try {
+      if ((await fs.stat(path.join(idDir, e.name, filename))).isFile()) {
+        return path.join(idDir, e.name);
+      }
+    } catch {
+      // not in this one
+    }
+  }
+  return null;
+}
+
+type Db = typeof import('../db').db;
+/** A transaction from db.transaction (what withStoredFileLock hands over). */
+export type StoredFileTx = Parameters<Parameters<Db['transaction']>[0]>[0];
+
+/**
+ * Run `fn` holding the lock of one stored file (everything under
+ * <UPLOAD_DIR>/<attachmentId>/), inside a transaction it can use.
+ *
+ * Everything that moves a stored file or rewrites it in place takes this
+ * lock: the re-key that moves older attachments under a key (cdnRekey.ts),
+ * the compression sweep (imageCompression.ts) and admin compress (below).
+ * Without it a compress that read the file at its old path could write the
+ * result back there after the re-key had moved it, putting a copy at the
+ * guessable URL again, or stamp the row compressed for a file it never found.
+ *
+ * It is a transaction-scoped Postgres advisory lock, so every API replica
+ * agrees on it and a crash releases it. Callers must keep `fn` short: it
+ * holds a pooled connection for as long as it runs.
+ */
+export async function withStoredFileLock<T>(
+  attachmentId: bigint,
+  fn: (tx: StoredFileTx) => Promise<T>,
+): Promise<T> {
+  const { db } = await import('../db');
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${'cdnfile:' + attachmentId.toString()}, 0))`,
+    );
+    return fn(tx);
+  });
+}
 
 export interface SavedFile {
   /** Snowflake id assigned to this attachment. Use as the row id. */
@@ -187,6 +306,8 @@ export async function saveUploadedFile(
   }
 
   const attachmentId = nextSnowflake();
+  // Its own key, so the URL can't be guessed from the id (header comment).
+  const storageKey = newStorageKey();
 
   // Read the bytes up front. For files <100MB this is fine in one shot;
   // very large uploads would benefit from a real stream but Hono gives us
@@ -209,7 +330,7 @@ export async function saveUploadedFile(
     await assertImageWithinPixelLimit(buf);
   }
 
-  const dir = path.join(env.UPLOAD_DIR, attachmentId.toString());
+  const dir = path.join(env.UPLOAD_DIR, attachmentId.toString(), storageKey);
   await fs.mkdir(dir, { recursive: true });
 
   // Server-side WebP backstop. Clients are expected to compress + convert
@@ -264,7 +385,9 @@ export async function saveUploadedFile(
   //  • E2EE: the client already made + encrypted a thumbnail (.zke) — save it
   //    verbatim (it's octet-stream, so the recursive save skips image work).
   //  • non-E2EE image: generate a ~480px webp from the bytes we already have.
-  // Either way it's saved via a nested saveUploadedFile (no further nesting).
+  // Either way it's saved via a nested saveUploadedFile (no further nesting),
+  // which gives it its own id AND its own random key: "thumb.webp" is the
+  // same name every time, so the key is what keeps its URL unguessable.
   let thumbnail: SavedFile | null = null;
   if (opts.encryptedThumb) {
     thumbnail = await saveUploadedFile(opts.encryptedThumb);
@@ -283,7 +406,7 @@ export async function saveUploadedFile(
     diskPath,
     contentType,
     size: buf.length,
-    url: `/cdn/${attachmentId}/${encodeURIComponent(safeName)}`,
+    url: cdnUrlFor(attachmentId, storageKey, safeName),
     width,
     height,
     thumbnail,
@@ -312,17 +435,23 @@ export function sanitizeFilename(input: string): string {
 /**
  * Open an attachment for streaming back to a client. Returns null if the
  * file is missing on disk (e.g. row exists but file was nuked manually).
+ * `key` is the storage key from the URL (null for an older keyless file);
+ * `filename` may also be given as "<key>/<name>", relative to the
+ * attachment's directory.
  */
 export async function openAttachmentForRead(
   attachmentId: bigint,
   filename: string,
+  key: string | null = null,
 ): Promise<{ stream: NodeJS.ReadableStream; size: number } | null> {
-  const diskPath = path.join(env.UPLOAD_DIR, attachmentId.toString(), filename);
+  if (key !== null && !isStorageKey(key)) return null;
+  const idDir = path.resolve(env.UPLOAD_DIR, attachmentId.toString());
+  const diskPath = key ? path.resolve(idDir, key, filename) : path.resolve(idDir, filename);
   // Defense-in-depth: filenames are sanitized at upload and callers validate
-  // against DB-stored values, but refuse any resolved path that escapes the
-  // upload root regardless — guards against a future unsanitized DB write.
-  const root = path.resolve(env.UPLOAD_DIR);
-  if (!path.resolve(diskPath).startsWith(root + path.sep)) return null;
+  // against DB-stored values, but refuse any resolved path that escapes this
+  // attachment's own directory regardless — guards against a future
+  // unsanitized DB write.
+  if (!diskPath.startsWith(idDir + path.sep)) return null;
   try {
     const stat = await fs.stat(diskPath);
     if (!stat.isFile()) return null;
@@ -346,7 +475,8 @@ export async function deleteAttachmentFile(attachmentId: bigint): Promise<void> 
 }
 
 /**
- * Extract the attachment id from a `/cdn/<id>/<filename>` URL. Returns
+ * Extract the attachment id from a `/cdn/<id>/<key>/<filename>` (or older
+ * `/cdn/<id>/<filename>`) URL. Returns
  * null if the URL doesn't match the expected shape. Used by replace-
  * style endpoints (avatar/banner/guild-icon/guild-banner) so the old
  * file on disk can be cleaned up after the row's URL column rotates
@@ -380,9 +510,9 @@ export function parseCdnAttachmentId(url: string | null | undefined): bigint | n
  *   - Any future "upload-then-attach" flow where the attach step
  *     fails or is skipped.
  *
- * The on-disk layout is `${UPLOAD_DIR}/<snowflake>/<filename>`. Every
- * referenced URL is `/cdn/<snowflake>/<filename>`, so the snowflake
- * is the canonical id we cross-reference.
+ * The on-disk layout is `${UPLOAD_DIR}/<snowflake>/<key>/<filename>` (older
+ * files: `${UPLOAD_DIR}/<snowflake>/<filename>`). Every referenced URL starts
+ * `/cdn/<snowflake>/`, so the snowflake is the canonical id we cross-reference.
  *
  * Grace period (1 hour) protects in-flight uploads — a user might
  * upload, fill out a form for 10 minutes, then submit. Without the
@@ -531,7 +661,7 @@ async function buildAttachmentGuildMap(): Promise<Map<string, string>> {
   return m;
 }
 
-async function dirSizeBytes(dirPath: string): Promise<number> {
+async function dirSizeBytes(dirPath: string, depth = 1): Promise<number> {
   const fs = await import('node:fs/promises');
   const path = await import('node:path');
   let total = 0;
@@ -545,11 +675,43 @@ async function dirSizeBytes(dirPath: string): Promise<number> {
     try {
       const st = await fs.stat(path.join(dirPath, name));
       if (st.isFile()) total += st.size;
+      // Keyed files sit one directory down (<id>/<key>/<name>).
+      else if (st.isDirectory() && depth > 0) {
+        total += await dirSizeBytes(path.join(dirPath, name), depth - 1);
+      }
     } catch {
       // skip
     }
   }
   return total;
+}
+
+/**
+ * The file stored in an attachment directory, as a path relative to it:
+ * "<key>/<name>", or "<name>" for a file saved before keys. Null when there
+ * is none. Skips dotfiles (a compress temp file); saved names never start
+ * with a dot.
+ */
+async function storedFileRelPath(dirPath: string): Promise<string | null> {
+  let entries: Dirent[];
+  try {
+    entries = await fs.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const legacy = entries.find((e) => e.isFile() && !e.name.startsWith('.'));
+  if (legacy) return legacy.name;
+  for (const e of entries) {
+    if (!e.isDirectory() || !isStorageKey(e.name)) continue;
+    try {
+      const inner = await fs.readdir(path.join(dirPath, e.name), { withFileTypes: true });
+      const file = inner.find((x) => x.isFile() && !x.name.startsWith('.'));
+      if (file) return `${e.name}/${file.name}`;
+    } catch {
+      // unreadable — try the next one
+    }
+  }
+  return null;
 }
 
 /**
@@ -571,7 +733,9 @@ const PAGE_SIZE = 50;
 export interface StorageItem {
   /** Attachment snowflake id (string — may exceed JS safe int). */
   id: string;
-  /** First filename inside the attachment dir, for display. */
+  /** The stored file, relative to the attachment dir: "<key>/<name>", or
+   *  "<name>" for a file saved before keys. Admin clients build the preview
+   *  URL as /cdn/<id>/<filename>, which is why the key stays in it. */
   filename: string | null;
   /** Lowercased file extension (no dot), or null. */
   format: string | null;
@@ -679,13 +843,7 @@ async function scanStorage(): Promise<StorageScan> {
     if (!stat.isDirectory()) continue;
 
     const sizeBytes = await dirSizeBytes(dirPath);
-    let filename: string | null = null;
-    try {
-      const inner = await fs.readdir(dirPath);
-      filename = inner[0] ?? null;
-    } catch {
-      // leave null
-    }
+    const filename = await storedFileRelPath(dirPath);
     const cat: StorageCategory = refMap.get(entry) ?? 'unused';
     const isReferenced = cat !== 'unused';
     const dot = filename ? filename.lastIndexOf('.') : -1;
@@ -924,29 +1082,43 @@ async function encodeWebp(
   }
 }
 
+/** `s` as a LIKE pattern that matches only itself (escapes \, % and _). */
+function likeLiteral(s: string): string {
+  return s.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 /**
  * After converting a stored file to a new (WebP) filename, repoint every
  * DB reference from the old CDN URL to the new one. Matched by the file's
- * unique `/cdn/<id>/` directory prefix, so it's correct regardless of how
- * the filename was encoded. Covers the attachments row (chat files, where
- * we also fix filename/content-type/size) plus every URL-bearing column.
+ * unique directory prefix, so it's correct regardless of how the filename
+ * was encoded. Covers the attachments row (chat files, where we also fix
+ * filename/content-type/size) plus every URL-bearing column.
+ * `key` is the file's storage key (null for an older keyless file); the new
+ * URL keeps it, since the file stays in the same directory.
+ *
+ * For a keyed file the prefix includes the key. The URL columns below are
+ * public and anyone can set their own avatar or banner to any /cdn/ path
+ * (lib/validation cdnPathOrNullSchema), so matching on `/cdn/<id>/` alone
+ * would copy the key into the avatar of someone who only guessed the id.
  */
 async function rewriteFileReferences(
+  tx: StoredFileTx,
   id: bigint,
+  key: string | null,
   newName: string,
   newSize: number,
   width: number | null,
   height: number | null,
 ): Promise<void> {
-  const { db, schema } = await import('../db');
+  const { schema } = await import('../db');
   const { eq, like } = await import('drizzle-orm');
   const idStr = id.toString();
-  const newUrl = `/cdn/${idStr}/${encodeURIComponent(newName)}`;
-  const prefix = `/cdn/${idStr}/%`;
+  const newUrl = cdnUrlFor(id, key, newName);
+  const prefix = `${likeLiteral(key ? `/cdn/${idStr}/${key}/` : `/cdn/${idStr}/`)}%`;
 
   // Chat attachment row — fix the descriptive columns too, and stamp
   // compressed_at so the periodic same-format sweep skips it.
-  await db
+  await tx
     .update(schema.attachments)
     .set({
       url: newUrl,
@@ -960,16 +1132,16 @@ async function rewriteFileReferences(
     .where(eq(schema.attachments.id, id));
 
   // URL-bearing columns — same set the referenced-map scanner reads.
-  await db.update(schema.users).set({ avatarUrl: newUrl }).where(like(schema.users.avatarUrl, prefix));
-  await db.update(schema.users).set({ bannerUrl: newUrl }).where(like(schema.users.bannerUrl, prefix));
-  await db.update(schema.guilds).set({ iconUrl: newUrl }).where(like(schema.guilds.iconUrl, prefix));
-  await db.update(schema.guilds).set({ bannerUrl: newUrl }).where(like(schema.guilds.bannerUrl, prefix));
-  await db.update(schema.guildMembers).set({ avatarUrl: newUrl }).where(like(schema.guildMembers.avatarUrl, prefix));
-  await db.update(schema.scheduledEvents).set({ imageUrl: newUrl }).where(like(schema.scheduledEvents.imageUrl, prefix));
-  await db.update(schema.guildEmojis).set({ url: newUrl }).where(like(schema.guildEmojis.url, prefix));
-  await db.update(schema.stickers).set({ url: newUrl }).where(like(schema.stickers.url, prefix));
-  await db.update(schema.webhooks).set({ avatarUrl: newUrl }).where(like(schema.webhooks.avatarUrl, prefix));
-  await db.update(schema.channels).set({ dmIconUrl: newUrl }).where(like(schema.channels.dmIconUrl, prefix));
+  await tx.update(schema.users).set({ avatarUrl: newUrl }).where(like(schema.users.avatarUrl, prefix));
+  await tx.update(schema.users).set({ bannerUrl: newUrl }).where(like(schema.users.bannerUrl, prefix));
+  await tx.update(schema.guilds).set({ iconUrl: newUrl }).where(like(schema.guilds.iconUrl, prefix));
+  await tx.update(schema.guilds).set({ bannerUrl: newUrl }).where(like(schema.guilds.bannerUrl, prefix));
+  await tx.update(schema.guildMembers).set({ avatarUrl: newUrl }).where(like(schema.guildMembers.avatarUrl, prefix));
+  await tx.update(schema.scheduledEvents).set({ imageUrl: newUrl }).where(like(schema.scheduledEvents.imageUrl, prefix));
+  await tx.update(schema.guildEmojis).set({ url: newUrl }).where(like(schema.guildEmojis.url, prefix));
+  await tx.update(schema.stickers).set({ url: newUrl }).where(like(schema.stickers.url, prefix));
+  await tx.update(schema.webhooks).set({ avatarUrl: newUrl }).where(like(schema.webhooks.avatarUrl, prefix));
+  await tx.update(schema.channels).set({ dmIconUrl: newUrl }).where(like(schema.channels.dmIconUrl, prefix));
 }
 
 /**
@@ -980,23 +1152,36 @@ async function rewriteFileReferences(
  * that bypassed client-side compression. `sharp` is loaded lazily; if
  * it's missing the action fails with a clear message and nothing else is
  * affected. Writes atomically (tmp + rename) and only commits if smaller.
+ *
+ * Runs under the file's lock (withStoredFileLock) from the moment it looks
+ * for the file until the references are rewritten: the one-time re-key
+ * (cdnRekey.ts) could otherwise move an older file under a key while this
+ * re-encodes it, and the result would be written back to the old, guessable
+ * path and its URL set back to it.
  */
 export async function compressStorageItem(
   attachmentId: bigint,
   opts?: { maxDimension?: number; quality?: number },
 ): Promise<{ changed: boolean; beforeBytes: number; afterBytes: number }> {
+  return withStoredFileLock(attachmentId, (tx) => compressStorageItemLocked(tx, attachmentId, opts));
+}
+
+async function compressStorageItemLocked(
+  tx: StoredFileTx,
+  attachmentId: bigint,
+  opts?: { maxDimension?: number; quality?: number },
+): Promise<{ changed: boolean; beforeBytes: number; afterBytes: number }> {
   const fs = await import('node:fs/promises');
   const path = await import('node:path');
-  const dir = path.join(env.UPLOAD_DIR, attachmentId.toString());
+  const idDir = path.join(env.UPLOAD_DIR, attachmentId.toString());
 
-  let names: string[];
-  try {
-    names = await fs.readdir(dir);
-  } catch {
-    throw new Error('File not found');
-  }
-  const name = names[0];
-  if (!name) throw new Error('File not found');
+  const rel = await storedFileRelPath(idDir);
+  if (!rel) throw new Error('File not found');
+  // "<key>/<name>" for a keyed file; the converted file stays next to it.
+  const slash = rel.indexOf('/');
+  const key = slash === -1 ? null : rel.slice(0, slash);
+  const name = slash === -1 ? rel : rel.slice(slash + 1);
+  const dir = key ? path.join(idDir, key) : idDir;
 
   const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
   const SUPPORTED = ['png', 'jpg', 'jpeg', 'webp', 'tiff', 'tif'];
@@ -1034,7 +1219,7 @@ export async function compressStorageItem(
     await fs.unlink(filePath).catch(() => {});
   }
 
-  await rewriteFileReferences(attachmentId, newName, webp.data.length, webp.width, webp.height);
+  await rewriteFileReferences(tx, attachmentId, key, newName, webp.data.length, webp.width, webp.height);
   invalidateStorageScan();
 
   return { changed: true, beforeBytes: before, afterBytes: webp.data.length };

@@ -31,6 +31,7 @@ import { AvatarImage } from '../lib/AvatarImage';
 import { Users, ChevronLeft, ChevronRight } from '../lib/icons';
 import { ExpiredBadge, ExpiredMediaCard, EXPIRED_TITLE } from '../lib/mediaRetention';
 import { useNavigate } from 'react-router-dom';
+import { isEmailNotVerified, resendFailureText } from '../lib/emailVerification';
 
 /** Mirrors the server cap (supervision.MAX_CHILDREN_PER_PARENT). */
 const MAX_CHILDREN = 6;
@@ -71,10 +72,14 @@ function PersonRow({
   user,
   children,
   onClick,
+  hideHandle,
 }: {
   user: FamilyUser;
   children?: React.ReactNode;
   onClick?: () => void;
+  /** No @handle line: a guardian invite shows only the address the child
+      typed (the server never names the account before it accepts). */
+  hideHandle?: boolean;
 }) {
   const name = user.displayName || user.username;
   return (
@@ -105,7 +110,7 @@ function PersonRow({
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm text-ink-1">{name}</span>
-        <span className="block truncate text-xs text-ink-3">@{user.username}</span>
+        {!hideHandle && <span className="block truncate text-xs text-ink-3">@{user.username}</span>}
       </span>
       {children}
     </li>
@@ -239,7 +244,13 @@ export function FamilySettings() {
     }
   };
 
-  async function run(key: string, fn: () => Promise<unknown>, ok?: string) {
+  async function run(
+    key: string,
+    fn: () => Promise<unknown>,
+    ok?: string,
+    /** Handles a refusal itself (returns true) instead of the error toast. */
+    refused?: (e: unknown) => boolean,
+  ) {
     setBusy(key);
     try {
       await fn();
@@ -250,9 +261,45 @@ export function FamilySettings() {
       void loadDMs().catch(() => undefined);
       if (ok) toasts.push(ok, 'success');
     } catch (e) {
+      if (refused?.(e)) return;
       toasts.push(e instanceof ApiError ? e.message : 'Something went wrong', 'error');
     } finally {
       setBusy(null);
+    }
+  }
+
+  // Accepting a child's request needs this account's email proven (it was
+  // addressed to that email); until then the server refuses with
+  // EMAIL_NOT_VERIFIED and this offers the link, as the phone apps do.
+  const [needsEmailProof, setNeedsEmailProof] = useState(false);
+  const [proofSending, setProofSending] = useState(false);
+  const [proofNote, setProofNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const acceptChild = (id: string) =>
+    void run(
+      `accchild-${id}`,
+      async () => {
+        await rest.familyAcceptChildRequest(id);
+        setNeedsEmailProof(false);
+      },
+      'Now supervising',
+      (e) => {
+        if (!isEmailNotVerified(e)) return false;
+        setNeedsEmailProof(true);
+        setProofNote(null);
+        return true;
+      },
+    );
+  async function sendProofLink() {
+    if (proofSending) return;
+    setProofSending(true);
+    setProofNote(null);
+    try {
+      await rest.resendVerification();
+      setProofNote({ ok: true, text: 'Sent. Check your inbox (and spam).' });
+    } catch (e) {
+      setProofNote({ ok: false, text: resendFailureText(e) });
+    } finally {
+      setProofSending(false);
     }
   }
 
@@ -399,8 +446,9 @@ export function FamilySettings() {
         <section className="space-y-2">
           <h4 className={SECTION_LABEL}>Link a guardian</h4>
           <p className="text-xs text-ink-3 leading-relaxed">
-            Enter a parent or guardian&apos;s email. If they have an account they&apos;ll get a
-            request to approve; otherwise we&apos;ll email them an invite to create one.
+            Enter a parent or guardian&apos;s email and we&apos;ll ask them to supervise your
+            account. Or ask them to send a request to your username from their own account
+            (Parental Controls → Supervise a child account).
           </p>
           <div className="flex gap-2">
             <input
@@ -424,7 +472,7 @@ export function FamilySettings() {
           {(sup.outgoingParentRequests?.length ?? 0) > 0 && (
             <ul className="space-y-1.5 pt-1">
               {sup.outgoingParentRequests!.map((u) => (
-                <PersonRow key={u.id} user={u}>
+                <PersonRow key={u.id} user={u} hideHandle>
                   <span className="flex items-center gap-2 shrink-0">
                     <span className="text-xs text-ink-3">Pending</span>
                     <button
@@ -484,9 +532,7 @@ export function FamilySettings() {
                   <button
                     type="button"
                     disabled={busy !== null}
-                    onClick={() =>
-                      void run(`accchild-${u.id}`, () => rest.familyAcceptChildRequest(u.id), 'Now supervising')
-                    }
+                    onClick={() => acceptChild(u.id)}
                     className="text-xs font-medium px-2.5 py-1 text-emerald-400 hover:text-emerald-300 disabled:opacity-40"
                   >
                     Accept
@@ -506,6 +552,30 @@ export function FamilySettings() {
               </PersonRow>
             ))}
           </ul>
+          {needsEmailProof && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2.5">
+              <p className="text-sm text-ink-1 leading-relaxed">
+                Confirm your email address first: we'll send you a link. Open it, sign in, and come
+                back to accept.
+              </p>
+              <button
+                type="button"
+                disabled={proofSending}
+                onClick={() => void sendProofLink()}
+                className="text-sm px-3 py-2 rounded-md border border-accent/40 bg-accent/15 text-ink-1 hover:bg-accent/25 disabled:opacity-40"
+              >
+                {proofSending ? 'Sending…' : 'Resend verification email'}
+              </button>
+              {proofNote && (
+                <p
+                  role="status"
+                  className={`text-xs leading-snug ${proofNote.ok ? 'text-emerald-400' : 'text-red-400'}`}
+                >
+                  {proofNote.text}
+                </p>
+              )}
+            </div>
+          )}
         </section>
       )}
 

@@ -116,6 +116,21 @@ export async function requestNotificationPermission(): Promise<
 }
 
 /**
+ * Send this device's push token to the server again (through onPushToken) if
+ * notifications are allowed. Never asks. Does nothing on the web.
+ */
+export async function registerNativePushAgain(): Promise<void> {
+  if (!isNative()) return;
+  try {
+    const { PushNotifications } = await import('@capacitor/push-notifications');
+    const { receive } = await PushNotifications.checkPermissions();
+    if (receive === 'granted') await PushNotifications.register();
+  } catch {
+    // No push in this build.
+  }
+}
+
+/**
  * Subscribe to the APNs token registration event. The callback
  * fires once per app launch (after register succeeds). The
  * token is the value the server sends to APNs to deliver pushes.

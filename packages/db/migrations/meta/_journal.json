@@ -974,6 +974,34 @@
       "when": 1785896330000,
       "tag": "0139_message_client_nonce",
       "breakpoints": true
+    },
+    {
+      "idx": 139,
+      "version": "7",
+      "when": 1785982730000,
+      "tag": "0140_automod_rule_types",
+      "breakpoints": true
+    },
+    {
+      "idx": 140,
+      "version": "7",
+      "when": 1786069130000,
+      "tag": "0141_push_session_binding",
+      "breakpoints": true
+    },
+    {
+      "idx": 141,
+      "version": "7",
+      "when": 1786155530000,
+      "tag": "0142_email_proven_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 142,
+      "version": "7",
+      "when": 1786241930000,
+      "tag": "0143_dropped_push_endpoints",
+      "breakpoints": true
     }
   ]
 }

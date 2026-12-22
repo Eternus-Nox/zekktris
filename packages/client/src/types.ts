@@ -1028,17 +1028,16 @@ export interface GuildBan {
 /**
  * Per-guild automoderation rule. Configured by admins (MANAGE_GUILD)
  * via the guild settings UI; the message-send path checks each
- * enabled rule against incoming content and either blocks the
- * message or block-and-timeouts the sender.
+ * enabled rule against incoming content and blocks the message, blocks it
+ * and times the sender out, or only logs it (`action` below).
  *
- * Three rule types are reserved by the schema, but only the first is
- * enforced in v1:
- *   - word_blocklist: reject messages containing any listed phrase
+ *   - word_blocklist: messages containing any listed phrase
  *     (case-insensitive, word-boundary matched).
- *   - repeat_message: reject when a user sends N identical messages
- *     within windowSeconds. Reserved; not enforced yet.
- *   - mention_spam: reject when a single message contains too many
- *     user/role mentions. Reserved; not enforced yet.
+ *   - link_filter: links to a listed domain, or Zekktris invites.
+ *   - repeat_message: the same user sending N identical messages
+ *     within windowSeconds.
+ *   - mention_spam: a single message with too many user/role mentions.
+ *   - regex_pattern: not available yet.
  */
 export interface AutomodRule {
   id: string;
@@ -1054,7 +1053,7 @@ export interface AutomodRule {
   /** Strings to match against message content. Interpretation
       depends on ruleType:
        - word_blocklist: word-boundary, case-insensitive substring
-       - regex_pattern:  raw case-insensitive regex
+       - regex_pattern:  not available yet: the server refuses it
        - link_filter:    domain blocklist; the special token
                          'zk:invite' blocks Zekktris invite links
       Cap of 100 patterns per rule, 200 chars per pattern. */

@@ -24,6 +24,15 @@
 # Safe to run against a live stack: pg_dump takes a consistent snapshot without
 # locking writers.
 #
+# Once, after upgrading to the build that moves older attachments under random
+# keys (the API logs "cdn re-key: moving older message attachments…" at start
+# and "cdn re-key finished" at the end): while that runs, files move between
+# folders and their URLs change in the database, so a bundle taken meanwhile
+# can hold an attachment twice or not at all. Take a full backup (not
+# --no-uploads) after the "finished" line. Across that upgrade, a database and
+# an uploads folder that aren't from the same side of it don't fit together:
+# the attachments moved in between would 404 (docs/SELF-HOSTING.md section 6).
+#
 # Usage:
 #   ./scripts/backup.sh [output-dir]        full bundle (default $APPDATA_PATH/backups)
 #   ./scripts/backup.sh --no-uploads        database + config only
@@ -65,7 +74,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-uploads) WITH_UPLOADS=0; shift ;;
         --keep) KEEP="${2:-7}"; shift 2 ;;
-        -h|--help) sed -n '27,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '/^# Usage:/,/^# ─/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 0 ;;
         *) OUT_DIR="$1"; shift ;;
     esac
 done

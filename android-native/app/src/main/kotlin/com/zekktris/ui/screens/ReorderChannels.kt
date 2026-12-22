@@ -45,9 +45,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.ChannelOrderEntry
 import com.zekktris.data.model.Channel
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
+import com.zekktris.ui.theme.ZkStatus
 import com.zekktris.ui.theme.ZkTheme
 import kotlin.math.roundToInt
 
@@ -87,6 +89,7 @@ fun ReorderChannelsSheet(
     var rows by remember(guildId) { mutableStateOf(flattenTree(source)) }
     var draggingId by remember(guildId) { mutableStateOf<String?>(null) }
     var dragOffset by remember(guildId) { mutableStateOf(0f) }
+    var error by remember(guildId) { mutableStateOf<String?>(null) }
     val rowPx = with(LocalDensity.current) { ROW_HEIGHT.toPx() }
     val haptics = LocalHapticFeedback.current
 
@@ -143,25 +146,34 @@ fun ReorderChannelsSheet(
         var topLevelIndex = 0
         var currentCategory: String? = null
         val childIndex = mutableMapOf<String, Int>()
-        val entries = mutableListOf<Triple<String, Int, String?>>()
+        // A row names its category only when a drag here changed it: the rows
+        // are as old as this sheet, and naming the category of one nobody
+        // dragged would undo a move made elsewhere since (out of a private
+        // category, say).
+        val entries = mutableListOf<ChannelOrderEntry>()
         rows.forEach { ch ->
             if (ch.isCategory) {
                 currentCategory = ch.id
-                entries += Triple(ch.id, categoryIndex, null)
+                entries += ChannelOrderEntry(ch.id, categoryIndex)
                 categoryIndex += 1
             } else {
                 val parent = currentCategory
-                if (parent == null) {
-                    entries += Triple(ch.id, topLevelIndex, null)
-                    topLevelIndex += 1
-                } else {
-                    val i = childIndex[parent] ?: 0
-                    entries += Triple(ch.id, i, parent)
-                    childIndex[parent] = i + 1
-                }
+                val position = if (parent == null) topLevelIndex++ else childIndex[parent] ?: 0
+                if (parent != null) childIndex[parent] = position + 1
+                entries += ChannelOrderEntry(ch.id, position, parent, moved = parent != ch.parentId)
             }
         }
-        store.applyChannelOrder(guildId, entries)
+        val moved = entries.filter { it.moved }.associateBy { it.id }
+        rows = rows.map { ch -> moved[ch.id]?.let { ch.copy(parentId = it.parentId) } ?: ch }
+        error = null
+        store.applyChannelOrder(guildId, entries) { reason ->
+            // Back to what the server has. Left as dragged, every later drag
+            // here would send the refused move again and be refused with it.
+            draggingId = null
+            dragOffset = 0f
+            rows = flattenTree(store.state.value.channelsByGuild[guildId] ?: emptyList())
+            error = reason
+        }
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
@@ -171,6 +183,13 @@ fun ReorderChannelsSheet(
                 color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
             )
+            error?.let {
+                Text(
+                    it,
+                    color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 13.sp,
+                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
+                )
+            }
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
             ) {

@@ -51,10 +51,9 @@ const { db, client, schema, closeDb } = await import('../src/db');
 const { probeDb } = await import('./db-available');
 const { env } = await import('../src/env');
 const { runBootstrapAdmin, promoteIfBootstrapAdmin } = await import('../src/bootstrap-admin');
-const { createAdmin, hasAdmin, usernameFromEmail, CreateAdminError } = await import(
-  '../src/admin/createAdmin'
-);
-const { verifyPassword } = await import('../src/auth/passwords');
+const { createAdmin, hasAdmin, usernameFromEmail, CreateAdminError } =
+  await import('../src/admin/createAdmin');
+const { hashPassword, verifyPassword } = await import('../src/auth/passwords');
 const { nextSnowflake } = await import('../src/snowflake');
 const { createSession } = await import('../src/auth/sessions');
 const { signAccessToken } = await import('../src/auth/tokens');
@@ -134,7 +133,9 @@ describe.runIf(dbReady)('first admin', () => {
   });
 
   beforeEach(async () => {
-    await db.execute(sql.raw(`TRUNCATE "${ISO}".users, "${ISO}".sessions, "${ISO}".email_verifications`));
+    await db.execute(
+      sql.raw(`TRUNCATE "${ISO}".users, "${ISO}".sessions, "${ISO}".email_verifications`),
+    );
     env.BOOTSTRAP_ADMIN_EMAIL = BOOT;
     mail.configured = false;
     mail.sent = [];
@@ -181,12 +182,17 @@ describe.runIf(dbReady)('first admin', () => {
 
     it('an unverified account that moves to the address via /change-unverified-email gets nothing', async () => {
       const id = await addUser('typo@example.test', { verified: false });
+      // The change asks for the current password (step-up).
+      await db
+        .update(schema.users)
+        .set({ passwordHash: await hashPassword('typo-owner-password') })
+        .where(eq(schema.users.id, id));
       const { session } = await createSession({ userId: id, userAgent: null, ipAddress: null });
       const token = await signAccessToken({ userId: id, sessionId: session.id });
       const res = await app.request('/auth/change-unverified-email', {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-        body: JSON.stringify({ email: BOOT }),
+        body: JSON.stringify({ email: BOOT, currentPassword: 'typo-owner-password' }),
       });
       expect(res.status).toBe(200);
       expect((await row(id)).email).toBe(BOOT);
@@ -220,10 +226,11 @@ describe.runIf(dbReady)('first admin', () => {
       await client.begin(async (tx) => {
         const [me] = await tx<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
         await tx`SELECT 1 FROM users WHERE id = ${id.toString()}::bigint FOR UPDATE`;
+        // From the account's own session, as /verify-email requires.
         verify = Promise.resolve(
           app.request('/auth/verify-email', {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${access}` },
             body: JSON.stringify({ token }),
           }),
         );
@@ -295,7 +302,10 @@ describe.runIf(dbReady)('first admin', () => {
       mail.configured = true;
       const res = await register(BOOT, 'owner');
       expect(res.status).toBe(201);
-      const body = (await res.json()) as { user: { id: string; isAdmin?: boolean } };
+      const body = (await res.json()) as {
+        user: { id: string; isAdmin?: boolean };
+        accessToken: string;
+      };
       expect(body.user.isAdmin).not.toBe(true);
       const id = BigInt(body.user.id);
       expect((await row(id)).emailVerified).toBe(false);
@@ -305,14 +315,19 @@ describe.runIf(dbReady)('first admin', () => {
 
       await vi.waitFor(() => expect(mail.sent).toHaveLength(1));
       const token = new URL(mail.sent[0]!.verifyUrl).searchParams.get('token')!;
+      // Verifying takes the account's own session (signup signed it in).
       const v = await app.request('/auth/verify-email', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${body.accessToken}`,
+        },
         body: JSON.stringify({ token }),
       });
       expect(v.status).toBe(200);
       const after = await row(id);
       expect(after.emailVerified).toBe(true);
+      expect(after.emailProvenAt).toBeInstanceOf(Date);
       expect(after.isAdmin).toBe(true);
     });
   });
@@ -325,7 +340,12 @@ describe.runIf(dbReady)('first admin', () => {
       expect(res.status).toBe(201);
       const body = (await res.json()) as { user: { id: string; isAdmin?: boolean } };
       expect(body.user.isAdmin).toBe(true);
-      expect((await row(BigInt(body.user.id))).emailVerified).toBe(true);
+      const u = await row(BigInt(body.user.id));
+      expect(u.emailVerified).toBe(true);
+      // Nothing proved the address, so what needs proof (guardian requests
+      // by email, a reset's reclaim) still treats it as unproven if the
+      // server gets mail later.
+      expect(u.emailProvenAt).toBeNull();
     });
 
     it('nobody is promoted once the installer created the admin', async () => {
@@ -356,7 +376,10 @@ describe.runIf(dbReady)('first admin', () => {
   describe('createAdmin (install.sh / scripts/create-admin.ts)', () => {
     it('creates a verified admin that can sign in with the given password', async () => {
       env.BOOTSTRAP_ADMIN_EMAIL = undefined;
-      const r = await createAdmin({ email: ' Jordan.Reyes+chat@Example.test ', password: 'operator-chosen-pw' });
+      const r = await createAdmin({
+        email: ' Jordan.Reyes+chat@Example.test ',
+        password: 'operator-chosen-pw',
+      });
       expect(r.outcome).toBe('created');
       expect(r.email).toBe('jordan.reyes+chat@example.test');
       expect(r.username).toBe('jordan.reyes_chat');
@@ -364,6 +387,7 @@ describe.runIf(dbReady)('first admin', () => {
       const u = await row(r.userId);
       expect(u.isAdmin).toBe(true);
       expect(u.emailVerified).toBe(true);
+      expect(u.emailProvenAt).toBeInstanceOf(Date); // the operator named it
       expect(u.displayName).toBe('Jordan.reyes_chat');
       expect(u.achievementsSeeded).toBe(true);
       expect(u.achievementsCatalog).toBe(ACHIEVEMENT_CATALOG);
@@ -375,7 +399,10 @@ describe.runIf(dbReady)('first admin', () => {
       const login = await app.request('/auth/login', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ email: 'jordan.reyes+chat@example.test', password: 'operator-chosen-pw' }),
+        body: JSON.stringify({
+          email: 'jordan.reyes+chat@example.test',
+          password: 'operator-chosen-pw',
+        }),
       });
       expect(login.status).toBe(200);
       const lb = (await login.json()) as { user: { isAdmin?: boolean } };
@@ -389,6 +416,7 @@ describe.runIf(dbReady)('first admin', () => {
       expect(r).toMatchObject({ outcome: 'promoted', wasAdmin: false, banned: false });
       const u = await row(id);
       expect(u.isAdmin).toBe(true); // even with another admin present
+      expect(u.emailProvenAt).toBeInstanceOf(Date);
       expect(u.passwordHash).toBe('scrypt-v1$00$00');
       expect((await row(other)).isAdmin).toBe(true);
 
@@ -454,15 +482,21 @@ describe.runIf(dbReady)('first admin', () => {
     });
 
     it('rejects bad input with a readable error and creates nothing', async () => {
-      await expect(createAdmin({ email: 'nope', password: 'operator-chosen-pw' })).rejects.toBeInstanceOf(
-        CreateAdminError,
-      );
+      await expect(
+        createAdmin({ email: 'nope', password: 'operator-chosen-pw' }),
+      ).rejects.toBeInstanceOf(CreateAdminError);
       await expect(createAdmin({ email: 'a@example.test', password: 'short' })).rejects.toThrow(
         /Password: Password must be at least 8 characters/,
       );
-      await expect(createAdmin({ email: 'a@example.test' })).rejects.toThrow(/password is required/);
+      await expect(createAdmin({ email: 'a@example.test' })).rejects.toThrow(
+        /password is required/,
+      );
       await expect(
-        createAdmin({ email: 'a@example.test', password: 'operator-chosen-pw', username: 'bad name' }),
+        createAdmin({
+          email: 'a@example.test',
+          password: 'operator-chosen-pw',
+          username: 'bad name',
+        }),
       ).rejects.toThrow(/Username/);
       expect(await adminCount()).toBe(0);
     });
@@ -472,6 +506,183 @@ describe.runIf(dbReady)('first admin', () => {
       await expect(createAdmin({ email: BOOT, password: 'operator-chosen-pw' })).rejects.toThrow(
         /deleted account/,
       );
+    });
+  });
+
+  describe('migration 0142 (email_proven_at) backfill', () => {
+    /** The migration's statement that starts with `verb`. */
+    async function statement(verb: string): Promise<string> {
+      const { readFileSync } = await import('node:fs');
+      const file = new URL(
+        '../../../packages/db/migrations/0142_email_proven_at.sql',
+        import.meta.url,
+      );
+      const found = readFileSync(file, 'utf8')
+        .split('--> statement-breakpoint')
+        .map((part) => part.trim())
+        .filter((part) => part.startsWith(verb));
+      expect(found).toHaveLength(1);
+      return found[0]!;
+    }
+
+    it('drops only waiting invites by email whose guardian has moved to another address since', async () => {
+      const day = 24 * 3600_000;
+      const invitedAt = new Date(Date.now() - 2 * day);
+      const mk = (tag: string) => addUser(`${tag}-${nextSnowflake()}@example.test`, { verified: true });
+      const child = await mk('child');
+      const link = async (
+        guardian: bigint,
+        over: Partial<typeof schema.parentChildLinks.$inferInsert> = {},
+      ) => {
+        await db.insert(schema.parentChildLinks).values({
+          parentId: guardian,
+          childId: child,
+          status: 'pending',
+          initiatedBy: 'child',
+          createdAt: invitedAt,
+          ...over,
+        });
+        return guardian;
+      };
+      const confirmedChange = async (userId: bigint, usedAt: Date, newEmail?: string) =>
+        db.insert(schema.emailChangeRequests).values({
+          id: nextSnowflake(),
+          userId,
+          tokenHash: `t-${nextSnowflake()}`,
+          newEmail: newEmail ?? (await row(userId)).email,
+          expiresAt: new Date(Date.now() + day),
+          usedAt,
+        });
+      const after = new Date(invitedAt.getTime() + day);
+      const before = new Date(invitedAt.getTime() - day);
+
+      const movedSince = await link(await mk('moved'));
+      await confirmedChange(movedSince, after);
+      const movedByStaff = await link(await mk('staffed'));
+      await db.insert(schema.securityEvents).values({
+        id: nextSnowflake(),
+        kind: 'staff_email_change',
+        userId: movedByStaff,
+        detail: 'seed',
+        createdAt: after,
+      });
+      // Kept: never moved, moved before the invite, only asked to move, an
+      // invite they sent themselves, and one they accepted.
+      const stayed = await link(await mk('stayed'));
+      const movedBefore = await link(await mk('earlier'));
+      await confirmedChange(movedBefore, before);
+      const cancelled = await link(await mk('cancelled'));
+      await confirmedChange(cancelled, after, 'somewhere-else@example.test');
+      const theirOwn = await link(await mk('own'), { initiatedBy: 'parent' });
+      await confirmedChange(theirOwn, after);
+      const accepted = await link(await mk('accepted'), { status: 'active', acceptedAt: after });
+      await confirmedChange(accepted, after);
+
+      await db.execute(sql.raw(await statement('DELETE')));
+
+      const left = await db
+        .select({ parentId: schema.parentChildLinks.parentId })
+        .from(schema.parentChildLinks)
+        .where(eq(schema.parentChildLinks.childId, child));
+      const ids = (list: bigint[]) => list.map(String).sort();
+      expect(ids(left.map((l) => l.parentId))).toEqual(
+        ids([stayed, movedBefore, cancelled, theirOwn, accepted]),
+      );
+    });
+
+    it('counts an address proven only where a link proved it, staff set it, or for an admin', async () => {
+      const update = await statement('UPDATE');
+
+      const past = new Date(Date.now() - 3600_000);
+      const later = new Date(Date.now() + 3600_000);
+      const addressOf = new Map<bigint, string>();
+      const mk = async (tag: string, opts: { verified?: boolean; admin?: boolean } = {}) => {
+        const email = `${tag}-${nextSnowflake()}@example.test`;
+        const id = await addUser(email, opts);
+        addressOf.set(id, email);
+        return id;
+      };
+      const verifiedByLink = await mk('link', { verified: true });
+      const reset = await mk('reset', { verified: true });
+      const changed = await mk('changed', { verified: true });
+      const staffChanged = await mk('staff', { verified: true });
+      const admin = await mk('admin', { verified: true, admin: true });
+      const autoVerified = await mk('auto', { verified: true });
+      const unusedLink = await mk('unused', { verified: true });
+      // Asked to move to other addresses, then asked again (or reset): each
+      // earlier request is marked used without ever being confirmed.
+      const superseded = await mk('superseded', { verified: true });
+      const otherStaffAction = await mk('muted', { verified: true });
+      const unverified = await mk('unverified');
+      const already = await mk('already', { verified: true });
+      await db
+        .update(schema.users)
+        .set({ emailProvenAt: past })
+        .where(eq(schema.users.id, already));
+
+      const token = () => `t-${nextSnowflake()}`;
+      await db.insert(schema.emailVerifications).values([
+        { id: nextSnowflake(), userId: verifiedByLink, tokenHash: token(), expiresAt: later, usedAt: past },
+        { id: nextSnowflake(), userId: unusedLink, tokenHash: token(), expiresAt: later },
+        { id: nextSnowflake(), userId: unverified, tokenHash: token(), expiresAt: later, usedAt: past },
+      ]);
+      await db.insert(schema.passwordResets).values({
+        id: nextSnowflake(),
+        userId: reset,
+        tokenHash: token(),
+        expiresAt: later,
+        usedAt: past,
+      });
+      await db.insert(schema.emailChangeRequests).values([
+        // Confirmed: the account has the address it asked for.
+        {
+          id: nextSnowflake(),
+          userId: changed,
+          tokenHash: token(),
+          newEmail: addressOf.get(changed)!,
+          expiresAt: later,
+          usedAt: past,
+        },
+        {
+          id: nextSnowflake(),
+          userId: superseded,
+          tokenHash: token(),
+          newEmail: `first-${superseded}@example.test`,
+          expiresAt: later,
+          usedAt: past,
+        },
+        {
+          id: nextSnowflake(),
+          userId: superseded,
+          tokenHash: token(),
+          newEmail: `second-${superseded}@example.test`,
+          expiresAt: later,
+          usedAt: past,
+        },
+      ]);
+      const event = (userId: bigint, kind: string) => ({
+        id: nextSnowflake(),
+        kind,
+        userId,
+        actorId: admin,
+        guildId: null,
+        channelId: null,
+        detail: 'seed',
+      });
+      await db
+        .insert(schema.securityEvents)
+        .values([event(staffChanged, 'staff_email_change'), event(otherStaffAction, 'staff_mute')]);
+
+      await db.execute(sql.raw(update));
+
+      const proven = async (id: bigint) => (await row(id)).emailProvenAt;
+      for (const id of [verifiedByLink, reset, changed, staffChanged, admin]) {
+        expect(await proven(id)).toBeInstanceOf(Date);
+      }
+      for (const id of [autoVerified, unusedLink, superseded, otherStaffAction, unverified]) {
+        expect(await proven(id)).toBeNull();
+      }
+      expect((await proven(already))?.getTime()).toBe(past.getTime());
     });
   });
 

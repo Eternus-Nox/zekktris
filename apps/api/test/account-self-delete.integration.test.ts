@@ -95,6 +95,31 @@ describe.runIf(dbReady)('DELETE /users/@me', () => {
     expect(attackerToken).toBeTruthy();
   });
 
+  it('leaves no push endpoint behind, not even one remembered as dropped', async () => {
+    const uid = await userWithPassword();
+    const token = await tokenFor(uid);
+    // A browser registered before rows were bound to a session: signing every
+    // session out (the first step of a deletion) remembers it as dropped.
+    await db.insert(schema.pushSubscriptions).values({
+      id: nextSnowflake(),
+      userId: uid,
+      endpoint: `https://push.example/deleted-${uid}`,
+      p256dh: 'p',
+      auth: 'a',
+    });
+    expect((await del(token, { password: PASSWORD })).status).toBe(200);
+    const subs = await db
+      .select({ id: schema.pushSubscriptions.id })
+      .from(schema.pushSubscriptions)
+      .where(eq(schema.pushSubscriptions.userId, uid));
+    const dropped = await db
+      .select({ hash: schema.droppedPushEndpoints.endpointHash })
+      .from(schema.droppedPushEndpoints)
+      .where(eq(schema.droppedPushEndpoints.userId, uid));
+    expect(subs).toEqual([]);
+    expect(dropped).toEqual([]);
+  });
+
   it('refuses a wrong password and leaves the account intact', async () => {
     const uid = await userWithPassword();
     const res = await del(await tokenFor(uid), { password: 'not-the-password' });
@@ -178,5 +203,25 @@ describe.runIf(dbReady)('DELETE /users/@me', () => {
     const badCode = await del(await tokenFor(uid), { password: PASSWORD, totpCode: '000000' });
     expect(badCode.status).toBe(401);
     expect(await exists(uid)).toBe(true);
+  });
+
+  it('takes a recovery code, dash and all, as the second factor', async () => {
+    const uid = await userWithPassword();
+    const { generateSecret, generateRecoveryCodes, persistRecoveryCodes } = await import(
+      '../src/services/twoFactor'
+    );
+    const { encryptField } = await import('../src/lib/fieldCrypto');
+    await db
+      .update(schema.users)
+      .set({ totpEnabled: true, totpSecret: encryptField(generateSecret()) })
+      .where(eq(schema.users.id, uid));
+    const [code] = generateRecoveryCodes();
+    await persistRecoveryCodes(uid, [code!]);
+    // "abcde-fghij": 11 characters, past the old 10-character cap.
+    expect(code!).toMatch(/^.{5}-.{5}$/);
+
+    const res = await del(await tokenFor(uid), { password: PASSWORD, totpCode: code! });
+    expect(res.status).toBe(200);
+    expect(await exists(uid)).toBe(false);
   });
 });

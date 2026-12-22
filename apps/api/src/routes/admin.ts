@@ -34,9 +34,10 @@ import { alias } from 'drizzle-orm/pg-core';
 import { db, isUniqueViolation, schema } from '../db';
 import { env } from '../env';
 import { nextSnowflake } from '../snowflake';
-import { emailSchema, usernameSchema, queryBooleanSchema } from '../lib/validation';
+import { newEmailSchema, usernameSchema, queryBooleanSchema } from '../lib/validation';
 import { dateOfBirthSchema } from '../lib/age';
 import { errors } from '../errors';
+import { log } from '../log';
 import { validate } from '../lib/validate';
 import { requireAuth, requireStaff, requireUserId, staffIsAdmin } from '../auth/middleware';
 import { revokeAllUserSessions } from '../auth/sessions';
@@ -662,16 +663,19 @@ adminRouter.post(
   // in voice, this is a no-op. The LiveKit RemoveParticipant call is
   // best-effort inside the helper so a SFU outage doesn't prevent
   // the ban from landing.
-  const priorVoice = await voice.evictFromAllVoice(targetId);
-  if (priorVoice) {
+  // Their bots go along: with the owner banned they can't act any more.
+  const bots = await db
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .where(eq(schema.users.botOwnerId, targetId));
+  for (const userId of [targetId, ...bots.map((b) => b.id)]) {
+    const priorVoice = await voice.evictFromAllVoice(userId);
+    if (!priorVoice) continue;
+    const { guildId, channelId } = priorVoice;
     dispatch.voiceStateUpdate({
-      guildId: priorVoice.guildId,
-      channelId: priorVoice.channelId,
-      voiceState: leftVoiceStateDTO({
-        userId: targetId,
-        guildId: priorVoice.guildId,
-        channelId: priorVoice.channelId,
-      }),
+      guildId,
+      channelId,
+      voiceState: leftVoiceStateDTO({ userId, guildId, channelId }),
     });
   }
 
@@ -1081,36 +1085,52 @@ adminRouter.patch(
 );
 
 // PATCH /admin/users/:id/email (ADMIN ONLY). Set directly and marked verified
-// — staff act on the owner's request, usually because the old address is lost,
+// and proven (users.email_proven_at): staff vouch for the address, acting on
+// the owner's request, usually because the old address is lost,
 // so a verification round-trip to the old address would defeat the point. The
 // OLD address always gets a notice: an unrequested change is what a takeover
 // looks like, and it's the one party who'd know.
 adminRouter.patch(
   '/users/:id/email',
   validate('param', userIdParam),
-  validate('json', z.object({ email: emailSchema })),
+  validate('json', z.object({ email: newEmailSchema })),
   async (c) => {
     const targetId = BigInt(c.req.valid('param').id);
     const { email } = c.req.valid('json');
     const u = await loadTargetUser(targetId);
     if (u.email === email) throw errors.badRequest('That is already their email.');
+    // What belonged to the old address goes with it, in the same transaction:
+    // reset links its inbox still holds and any pending change someone else
+    // asked for (voidMailedLinks), and the guardian invites children sent it,
+    // or their Family view would show the new one (dropGuardianInvitesTo).
+    const { voidMailedLinks } = await import('../services/accountChanges');
+    const { dropGuardianInvitesTo } = await import('../services/supervision');
     try {
-      await db
-        .update(schema.users)
-        .set({ email, emailVerified: true, updatedAt: new Date() })
-        .where(eq(schema.users.id, targetId));
+      await db.transaction(async (tx) => {
+        const moved = await tx
+          .update(schema.users)
+          .set({ email, emailVerified: true, emailProvenAt: new Date(), updatedAt: new Date() })
+          .where(and(eq(schema.users.id, targetId), isNull(schema.users.deletedAt)))
+          .returning({ id: schema.users.id });
+        // Deleted while this waited: its address is a tombstone now.
+        if (moved.length === 0) throw errors.notFound('User');
+        await voidMailedLinks(tx, targetId);
+        await dropGuardianInvitesTo(tx, targetId);
+      });
     } catch (e) {
       if (isUniqueViolation(e)) throw errors.badRequest('That email is already in use.');
       throw e;
     }
-    const { isEmailConfigured, sendEmailChangedByStaffNotice } = await import('../services/email');
+    const { isEmailConfigured, mailErrorForLog, sendEmailChangedByStaffNotice } =
+      await import('../services/email');
     let oldAddressNotified = false;
     if (isEmailConfigured()) {
       try {
         await sendEmailChangedByStaffNotice({ to: u.email, newEmail: email });
         oldAddressNotified = true;
       } catch (err) {
-        console.error('[admin] email-changed notice failed:', err);
+        // The error's kind only: an SMTP error message can quote the address.
+        console.error('[admin] email-changed notice failed:', mailErrorForLog(err));
       }
     }
     // No addresses in the audit row — moderators can read the log.
@@ -1148,14 +1168,24 @@ adminRouter.patch(
 adminRouter.post('/users/:id/password-reset', validate('param', userIdParam), async (c) => {
   const targetId = BigInt(c.req.valid('param').id);
   const u = await loadTargetUser(targetId);
-  const { isEmailConfigured } = await import('../services/email');
+  const { isEmailConfigured, mailErrorForLog } = await import('../services/email');
   if (!isEmailConfigured()) {
     throw errors.serviceUnavailable(
       'Email is not configured on this server, so a reset link cannot be sent.',
     );
   }
+  // First, or a change an intruder asked for could be confirmed while the
+  // link is being mailed, and void it. Signing out cancels them again.
+  const { cancelEmailChangesOf } = await import('../services/accountChanges');
+  await cancelEmailChangesOf(targetId);
   const { issuePasswordReset } = await import('../services/passwordReset');
-  await issuePasswordReset({ id: u.id, email: u.email });
+  try {
+    await issuePasswordReset({ id: u.id, email: u.email });
+  } catch (err) {
+    // The mail server's refusal quotes the address.
+    log.warn('staff password reset send failed', mailErrorForLog(err));
+    throw errors.internal('Could not send the reset email');
+  }
   await revokeAllUserSessions(targetId);
   dispatch.forceDisconnectUser(targetId);
   await auditStaff(c, 'staff_password_reset', 'Sent password reset and signed out', {

@@ -2,7 +2,8 @@
  * ConfirmEmailPage
  * ----------------
  * Landing page for the verification link in the email-change
- * email. Reads ?token=... from the URL, POSTs it to the public
+ * email. Reads ?token=... from the URL (and takes it off the
+ * address bar, see lib/urlToken), POSTs it to the public
  * /auth/confirm-email-change endpoint, and shows success or
  * error state.
  *
@@ -12,13 +13,17 @@
  *
  * On success, if the user IS signed in here, we refresh their
  * auth context so the new email shows up immediately in settings.
+ *
+ * The token waits in this tab's sessionStorage until the server has
+ * answered (lib/urlToken), so a reload doesn't lose it.
  */
 
-import { useEffect, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { ApiError } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { Shield } from '../lib/icons';
+import { tokenRejected, useOneTimeUrlToken } from '../lib/urlToken';
 
 type Status =
   | { kind: 'pending' }
@@ -26,33 +31,47 @@ type Status =
   | { kind: 'error'; message: string };
 
 export function ConfirmEmailPage() {
-  const [params] = useSearchParams();
-  const token = params.get('token') ?? '';
+  const { token, forget } = useOneTimeUrlToken();
   const nav = useNavigate();
-  const { user, rest, updateUser } = useAuth();
+  const { user, token: authToken, rest, updateUser } = useAuth();
 
   const [status, setStatus] = useState<Status>({ kind: 'pending' });
+  // The link is single-use, so it is sent once per visit. A ref, not a
+  // cancelled flag: the effect used to re-run when `user` changed (which the
+  // success path's own updateUser did, and so did hydration finishing), and
+  // StrictMode remounts once; every re-run sent the used link again and
+  // showed its "invalid" error over the success.
+  const sent = useRef(false);
 
   useEffect(() => {
     if (!token) {
       setStatus({ kind: 'error', message: 'No verification token in URL.' });
       return;
     }
-    let cancelled = false;
+    if (sent.current) return;
+    sent.current = true;
     void (async () => {
       try {
         const r = await rest.confirmEmailChange(token);
-        if (cancelled) return;
+        forget();
         setStatus({ kind: 'success', newEmail: r.newEmail });
-        // If the user IS logged in on this device, patch the local
-        // auth snapshot so the email shown in settings is current.
-        // Other sessions get the update via the USER_UPDATE gateway
+        // Signed in on this device: refresh its own account so settings show
+        // the current address. Not by patching in the answer's address: the
+        // link may have been for another account than the one signed in
+        // here. Other sessions get the update via the USER_UPDATE gateway
         // event the server dispatches on confirm.
-        if (user) {
-          updateUser({ email: r.newEmail });
+        if (authToken) {
+          try {
+            const me = await rest.getMe();
+            updateUser(me.user);
+          } catch {
+            /* non-fatal */
+          }
         }
       } catch (e) {
-        if (cancelled) return;
+        // A link the server turned down won't work on a reload either; one
+        // that never got an answer (offline) still might.
+        if (tokenRejected(e)) forget();
         setStatus({
           kind: 'error',
           message:
@@ -62,10 +81,7 @@ export function ConfirmEmailPage() {
         });
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [token, rest, user, updateUser]);
+  }, [token, forget, rest, authToken, updateUser]);
 
   return (
     <div className="zk-min-screen bg-bg-1 text-ink-1 flex items-center justify-center p-4">

@@ -9,8 +9,8 @@ import { pgTable, bigint, text, integer, boolean, jsonb, timestamp, index } from
  * Rule types reserved by the union below:
  *   - word_blocklist : pattern array → reject if message contains
  *                      any pattern (case-insensitive, word-boundary)
- *   - regex_pattern  : pattern array → reject if any pattern (raw
- *                      regex) matches the message
+ *   - regex_pattern  : not available yet, and never stored: see
+ *                      assertRuleTypeAvailable in services/automod.ts
  *   - link_filter    : block links matching the configured domain
  *                      blocklist; the special pattern 'zk:invite'
  *                      blocks Zekktris/Discord invite links

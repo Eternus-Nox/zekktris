@@ -44,10 +44,11 @@ position, channel-level overrides for roles and individual members, evaluated
 per-channel both server-side (source of truth) and client-side (UI gating).
 Self-assignable roles and reaction roles.
 
-**Moderation & safety** — bans/kicks, audit log, AutoMod (keyword/regex rules),
-raid protection, a reports queue, and an instance security log. **Parental
-controls / family supervision**: link a child account, restrict guild/DM/voice
-access, block guilds, watch-words, and a flagged-message feed.
+**Moderation & safety** — bans/kicks, audit log, AutoMod (word, link,
+repeat and mention rules), raid protection, a reports queue, and an instance
+security log. **Parental controls / family supervision**: link a child
+account, restrict guild/DM/voice access, block guilds, watch-words, and a
+flagged-message feed.
 
 **Accounts & auth** — email + password, JWT access tokens + rotating refresh
 tokens, session list/revoke, password change, password reset (SMTP), email

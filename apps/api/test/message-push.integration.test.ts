@@ -117,7 +117,8 @@ describe.runIf(dbReady)('message push payloads through the send route (integrati
     const r = await sendForm(a, dm, form({ content: 'look' }, { 'files[0]': new File([PNG], 'dot.png', { type: 'image/png' }) }));
     expect(r.status).toBe(201);
     const att = r.json.message.attachments[0];
-    expect(att.thumbnailUrl).toMatch(/^\/cdn\/\d+\/thumb\.webp$/);
+    // Under its own id and random storage key (uploads.saveUploadedFile).
+    expect(att.thumbnailUrl).toMatch(/^\/cdn\/\d+\/[A-Za-z0-9_-]{22}\/thumb\.webp$/);
     const p = await pushFor(b);
     expect(p).toMatchObject({
       title: 'Ari',

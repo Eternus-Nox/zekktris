@@ -9,11 +9,13 @@
  *   1. Browser calls `pushManager.subscribe()` with our VAPID public key.
  *   2. Browser returns `{ endpoint, keys: { p256dh, auth } }`.
  *   3. Client POSTs that to `/users/@me/push-subscriptions`.
- *   4. Server stores it (upsert by endpoint).
+ *   4. Server stores it (upsert by endpoint), bound to the caller's session.
  *   5. When something pushable happens (mention, DM, friend request),
  *      we look up subscriptions and send via `webpush.sendNotification`.
  *   6. If the gateway returns 410 Gone (subscription expired or
- *      browser revoked), we delete the row.
+ *      browser revoked), we delete the row. Revoking the session it is
+ *      bound to deletes it too (auth/sessions.ts); native APNs/FCM tokens
+ *      follow the same rule.
  *
  * VAPID keys: `npx web-push generate-vapid-keys` produces a one-time
  * pair. Both pieces go in `.env` (`VAPID_PUBLIC_KEY` + `VAPID_PRIVATE_KEY`)
@@ -26,13 +28,19 @@
  * to the user — push is best-effort by design.
  */
 
+import { createHash } from 'node:crypto';
 import webpush from 'web-push';
-import { eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, exists, gt, inArray, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { errors } from '../errors';
+import { log } from '../log';
 import { nextSnowflake } from '../snowflake';
 import { runBounded, PUSH_FANOUT_CONCURRENCY } from '../lib/concurrency';
+import { postPublic } from '../lib/publicPost';
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 let configured = false;
 
@@ -66,8 +74,28 @@ export function getVapidPublicKey(): string | null {
 
 // ── CRUD ───────────────────────────────────────────────────────────────────
 
+/**
+ * The most registrations one session keeps of each kind, Web Push and native.
+ * A browser has one subscription and an app two or three tokens, plus the odd
+ * stale one the push service hasn't reported gone yet. Without a cap one
+ * session, a stolen one say, could register tens of thousands, and every
+ * message to the account would go out to each of them.
+ */
+export const PUSH_REGISTRATIONS_PER_SESSION = 10;
+
+/**
+ * And the most an account keeps of each kind over all of its sessions: signing
+ * in again and again, ten at a time, came to thousands, and one message to
+ * that account then held up the server for seconds. Far above
+ * PUSH_REGISTRATIONS_PER_SESSION, so one stolen session can't push the owner's
+ * devices out.
+ */
+export const PUSH_REGISTRATIONS_PER_ACCOUNT = 100;
+
 interface CreateSubscriptionInput {
   userId: bigint;
+  /** The session registering it. Revoking that session deletes the row. */
+  sessionId: bigint;
   endpoint: string;
   p256dh: string;
   auth: string;
@@ -79,6 +107,9 @@ interface CreateSubscriptionInput {
  * device that re-subscribes (browser refreshed its keys) overwrites the
  * existing row instead of creating duplicates. We don't validate the
  * endpoint shape — the gateway will reject malformed ones at send time.
+ * A re-subscribe also moves the row to the caller's session, in the same
+ * statement, so the row is never left bound to a session it no longer
+ * belongs to, nor unbound.
  */
 export async function upsertSubscription(input: CreateSubscriptionInput) {
   const id = nextSnowflake();
@@ -87,6 +118,7 @@ export async function upsertSubscription(input: CreateSubscriptionInput) {
     .values({
       id,
       userId: input.userId,
+      sessionId: input.sessionId,
       endpoint: input.endpoint,
       p256dh: input.p256dh,
       auth: input.auth,
@@ -96,6 +128,7 @@ export async function upsertSubscription(input: CreateSubscriptionInput) {
       target: schema.pushSubscriptions.endpoint,
       set: {
         userId: input.userId,
+        sessionId: input.sessionId,
         p256dh: input.p256dh,
         auth: input.auth,
         label: input.label ?? null,
@@ -110,7 +143,45 @@ export async function upsertSubscription(input: CreateSubscriptionInput) {
     })
     .returning();
   if (!row) throw errors.conflict('Push subscription is registered to another account');
+  // The caller forgets the endpoint's dropped entries
+  // (forgetDroppedWhileRegistered) and undoes a registration whose session
+  // turned out ended (dropSubscriptionOfEndedSession).
   return row;
+}
+
+/** Keep the `limit` most recently used of the rows matching `whose`, and delete
+    the rest. */
+async function trimTo(
+  t: typeof schema.pushSubscriptions | typeof schema.apnsDeviceTokens,
+  whose: SQL,
+  limit: number,
+): Promise<void> {
+  const kept = db
+    .select({ id: t.id })
+    .from(t)
+    .where(whose)
+    .orderBy(desc(t.lastUsedAt), desc(t.id))
+    .limit(limit);
+  await db.delete(t).where(and(whose, notInArray(t.id, kept)));
+}
+
+/**
+ * Delete the Web Push subscriptions past what the session, and then the
+ * account, may keep. Run after each registration. The session's own go first,
+ * so it can't push out another device's, and none is remembered as dropped: no
+ * sign-out took them.
+ */
+export async function trimSubscriptions(userId: bigint, sessionId: bigint): Promise<void> {
+  const t = schema.pushSubscriptions;
+  await trimTo(t, eq(t.sessionId, sessionId), PUSH_REGISTRATIONS_PER_SESSION);
+  await trimTo(t, eq(t.userId, userId), PUSH_REGISTRATIONS_PER_ACCOUNT);
+}
+
+/** trimSubscriptions for the native tokens. */
+export async function trimDeviceTokens(userId: bigint, sessionId: bigint): Promise<void> {
+  const t = schema.apnsDeviceTokens;
+  await trimTo(t, eq(t.sessionId, sessionId), PUSH_REGISTRATIONS_PER_SESSION);
+  await trimTo(t, eq(t.userId, userId), PUSH_REGISTRATIONS_PER_ACCOUNT);
 }
 
 /**
@@ -126,14 +197,15 @@ export async function listSubscriptions(userId: bigint) {
 }
 
 /**
- * Delete a subscription by its endpoint. Used both by the user-initiated
- * unsubscribe flow and by the send path when the gateway reports the
- * subscription is gone (410).
+ * Delete a subscription by its endpoint. Used by the send path when the push
+ * service reports the subscription gone (404/410): dead for every account, so
+ * no account takes it back either.
  */
 export async function deleteByEndpoint(endpoint: string): Promise<void> {
   await db
     .delete(schema.pushSubscriptions)
     .where(eq(schema.pushSubscriptions.endpoint, endpoint));
+  await forgetDroppedEndpoint(endpoint);
 }
 
 /**
@@ -142,14 +214,300 @@ export async function deleteByEndpoint(endpoint: string): Promise<void> {
  * endpoints (those are URLs); it works in terms of the row id.
  */
 export async function deleteSubscription(userId: bigint, id: bigint): Promise<void> {
-  await db
+  const gone = await db
     .delete(schema.pushSubscriptions)
-    .where(eq(schema.pushSubscriptions.id, id));
+    .where(eq(schema.pushSubscriptions.id, id))
+    .returning({ endpoint: schema.pushSubscriptions.endpoint });
   // Note: not constraining on userId in the WHERE clause is fine because
   // the route handler already loaded the row to verify ownership before
   // calling this; we don't want a redundant filter that complicates the
-  // index plan.
-  void userId;
+  // index plan. A removed device is not one to take back at sign-in, should
+  // an entry have been left for it (a registration racing a sign-out).
+  for (const row of gone) await forgetDroppedEndpoint(row.endpoint);
+}
+
+/**
+ * Undo a registration whose session turned out ended (the POST route's
+ * re-check, routes/users.ts keepIfSessionLive): delete the row, unless another
+ * session has registered the endpoint since (it is that one's then), and
+ * remember the endpoint as dropped for the account, as that session's revoke
+ * does for the rows it finds. The revoke may have run before the row was
+ * written, so the entry is written whether or not the row is still there.
+ */
+export async function dropSubscriptionOfEndedSession(reg: {
+  userId: bigint;
+  sessionId: bigint;
+  id: bigint;
+  endpoint: string;
+}): Promise<void> {
+  const subs = schema.pushSubscriptions;
+  const t = schema.droppedPushEndpoints;
+  const now = new Date();
+  await db.transaction(async (tx) => {
+    // Gone meanwhile: nobody to remember it for (its rows went with it).
+    if (!(await holdAccount(tx, reg.userId))) return;
+    await tx.delete(subs).where(and(eq(subs.id, reg.id), eq(subs.sessionId, reg.sessionId)));
+    await tx
+      .insert(t)
+      .values({ userId: reg.userId, endpointHash: pushEndpointHash(reg.endpoint), droppedAt: now })
+      .onConflictDoUpdate({ target: [t.userId, t.endpointHash], set: { droppedAt: now } });
+    await trimDroppedEndpoints(tx, reg.userId);
+  });
+}
+
+interface UpsertDeviceTokenInput {
+  userId: bigint;
+  /** The session registering it. Revoking that session deletes the row. */
+  sessionId: bigint;
+  token: string;
+  platform: string;
+  label?: string | null;
+}
+
+/**
+ * Register a native push token (APNs alert or VoIP, FCM) for the caller's
+ * session. The token is unique server-wide, so a device registering again
+ * (a reissued token, a new sign-in) updates its row and moves it to the
+ * caller's session in the same statement, never leaving it unbound for a
+ * moment. A token registered to a DIFFERENT user is left alone (no ownership
+ * transfer) and answers 409: a device moving accounts deletes its old token
+ * first. The sends are in ./apns and ./fcm.
+ */
+export async function upsertDeviceToken(input: UpsertDeviceTokenInput) {
+  const [row] = await db
+    .insert(schema.apnsDeviceTokens)
+    .values({
+      id: nextSnowflake(),
+      userId: input.userId,
+      sessionId: input.sessionId,
+      token: input.token,
+      platform: input.platform,
+      label: input.label ?? null,
+    })
+    .onConflictDoUpdate({
+      target: schema.apnsDeviceTokens.token,
+      set: {
+        userId: input.userId,
+        sessionId: input.sessionId,
+        platform: input.platform,
+        label: input.label ?? null,
+        lastUsedAt: new Date(),
+      },
+      setWhere: eq(schema.apnsDeviceTokens.userId, input.userId),
+    })
+    .returning();
+  if (!row) throw errors.conflict('Device token is registered to another account');
+  return row;
+}
+
+/**
+ * The user's native push tokens (APNs alert and VoIP, FCM), oldest first, for
+ * the owner's device list. The rows live in `apns_device_tokens`.
+ */
+export async function listDeviceTokens(userId: bigint) {
+  return db
+    .select()
+    .from(schema.apnsDeviceTokens)
+    .where(eq(schema.apnsDeviceTokens.userId, userId))
+    .orderBy(asc(schema.apnsDeviceTokens.createdAt));
+}
+
+/** Delete one of the user's native push tokens by row id. False when the user
+ *  has no row with that id (someone else's id deletes nothing). */
+export async function deleteDeviceTokenById(userId: bigint, id: bigint): Promise<boolean> {
+  const rows = await db
+    .delete(schema.apnsDeviceTokens)
+    .where(and(eq(schema.apnsDeviceTokens.id, id), eq(schema.apnsDeviceTokens.userId, userId)))
+    .returning({ id: schema.apnsDeviceTokens.id });
+  return rows.length > 0;
+}
+
+/**
+ * Delete every push registration the user has: Web Push subscriptions and
+ * native tokens on every transport, whichever session registered them. Used
+ * by a password reset, which proves control of the inbox and of no session,
+ * so it keeps nothing.
+ */
+export async function deleteAllPushRegistrations(tx: Tx, userId: bigint): Promise<void> {
+  await dropSubscriptions(tx, userId, eq(schema.pushSubscriptions.userId, userId));
+  await tx.delete(schema.apnsDeviceTokens).where(eq(schema.apnsDeviceTokens.userId, userId));
+}
+
+/**
+ * Delete the push registrations a session made, on every transport. Run when
+ * that session is revoked (auth/sessions.ts revokeSession), so a Web Push
+ * endpoint or APNs/FCM token registered from a stolen session stops receiving
+ * the account's notifications (sender, message preview) with it.
+ */
+export async function deleteSessionPushRegistrations(sessionId: bigint): Promise<void> {
+  await db.transaction(async (tx) => {
+    const [session] = await tx
+      .select({ userId: schema.sessions.userId })
+      .from(schema.sessions)
+      .where(eq(schema.sessions.id, sessionId));
+    // Purged since: its registrations were unbound with it.
+    if (!session) return;
+    await holdAccount(tx, session.userId);
+    await dropSubscriptions(tx, session.userId, eq(schema.pushSubscriptions.sessionId, sessionId));
+    await tx
+      .delete(schema.apnsDeviceTokens)
+      .where(eq(schema.apnsDeviceTokens.sessionId, sessionId));
+  });
+}
+
+/**
+ * The same by itself, for when every other session is revoked (auth/sessions.ts
+ * revokeAllUserSessions). The registrations of `keptSessionId` stay, and only
+ * those: one from before they were bound to sessions could be anybody's.
+ */
+export async function deleteAccountPushRegistrations(
+  userId: bigint,
+  keptSessionId?: bigint,
+): Promise<void> {
+  const notKept = (sessionId: AnyPgColumn) =>
+    keptSessionId === undefined ? undefined : sql`${sessionId} IS DISTINCT FROM ${keptSessionId}`;
+  const [subs, tokens] = [schema.pushSubscriptions, schema.apnsDeviceTokens];
+  await db.transaction(async (tx) => {
+    await holdAccount(tx, userId);
+    await dropSubscriptions(tx, userId, and(eq(subs.userId, userId), notKept(subs.sessionId))!);
+    await tx.delete(tokens).where(and(eq(tokens.userId, userId), notKept(tokens.sessionId)));
+  });
+}
+
+// ── Dropped Web Push endpoints ─────────────────────────────────────────────
+//
+// A browser takes its Web Push subscription back after a sign-out deleted its
+// row (apps/web/src/lib/pushResync.ts) when it holds the marker the web app
+// writes on turning push on, or when the server still lists its endpoint. One
+// whose push was turned on before the marker existed has neither once its row
+// is gone, so the deletes that end sessions (revoking one, signing the others
+// out, a reset) remember each Web Push endpoint they drop, as a hash, for
+// DROPPED_PUSH_ENDPOINT_TTL_MS. The device list hands those hashes back to the
+// same account only, and that browser re-registers (pushResync.ts says when).
+// A Remove from the device list or the push service reporting the subscription
+// gone are not remembered, and they, like any account registering the endpoint
+// again (the newest registration wins over older claims), forget it.
+
+/** How long a dropped endpoint may be taken back. */
+export const DROPPED_PUSH_ENDPOINT_TTL_MS = 60 * 24 * 60 * 60_000;
+
+/** Hex SHA-256 of a Web Push endpoint: how the device list names one
+    (`endpointHash`, `droppedEndpointHashes`) without handing it out. */
+export function pushEndpointHash(endpoint: string): string {
+  return createHash('sha256').update(endpoint).digest('hex');
+}
+
+/** The most endpoints remembered for an account, and so the most the device
+    list hands back: far more browsers than anyone turns push on in. */
+export const DROPPED_PUSH_ENDPOINTS_MAX = 200;
+
+/** Take the account's row before its push rows, the order a password reset
+    takes them in: remembering an endpoint checks the account exists, which
+    waits for a reset that holds it, and the two could each have waited for the
+    other. False when there is no such account. */
+async function holdAccount(tx: Tx, userId: bigint): Promise<boolean> {
+  const [held] = await tx
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .where(eq(schema.users.id, userId))
+    .for('key share');
+  return held !== undefined;
+}
+
+/**
+ * Delete the Web Push subscriptions matching `where` because their session, or
+ * every session, is ending, and remember their endpoints (the newest
+ * DROPPED_PUSH_ENDPOINTS_MAX; ids grow with time). One statement, hashed by
+ * the database, so it doesn't matter how many there are: written out as an
+ * INSERT of every row, 21,845 of them passed Postgres's limit on parameters,
+ * and the sign-out, reset or ban failed and rolled back with it.
+ *
+ * Remembering only spares a browser a visit to its settings, while the delete
+ * is what cuts a stolen session, a banned account or an old password off from
+ * the account's notifications. So should the two fail together, the delete
+ * runs by itself.
+ */
+async function dropSubscriptions(tx: Tx, userId: bigint, where: SQL): Promise<void> {
+  const subs = schema.pushSubscriptions;
+  const t = schema.droppedPushEndpoints;
+  try {
+    await tx.transaction(async (sp) => {
+      await sp.execute(sql`
+        WITH gone AS (
+          DELETE FROM ${subs} WHERE ${where}
+          RETURNING ${subs.id} AS id, ${subs.userId} AS user_id, ${subs.endpoint} AS endpoint
+        )
+        INSERT INTO ${t} (user_id, endpoint_hash, dropped_at)
+        SELECT user_id, encode(sha256(convert_to(endpoint, 'UTF8')), 'hex'), now()
+        FROM gone ORDER BY id DESC LIMIT ${DROPPED_PUSH_ENDPOINTS_MAX}
+        ON CONFLICT (user_id, endpoint_hash) DO UPDATE SET dropped_at = excluded.dropped_at`);
+      await trimDroppedEndpoints(sp, userId);
+    });
+  } catch (err) {
+    log.warn('push: could not remember the endpoints a sign-out dropped', {
+      code: (err as { code?: string }).code ?? 'unknown',
+    });
+    await tx.delete(subs).where(where);
+  }
+}
+
+/** Keep the account's DROPPED_PUSH_ENDPOINTS_MAX latest entries. */
+async function trimDroppedEndpoints(tx: Tx, userId: bigint): Promise<void> {
+  const t = schema.droppedPushEndpoints;
+  const kept = tx
+    .select({ endpointHash: t.endpointHash })
+    .from(t)
+    .where(eq(t.userId, userId))
+    .orderBy(desc(t.droppedAt), asc(t.endpointHash))
+    .limit(DROPPED_PUSH_ENDPOINTS_MAX);
+  await tx.delete(t).where(and(eq(t.userId, userId), notInArray(t.endpointHash, kept)));
+}
+
+/** Forget the endpoint's dropped entries, every account's: it was removed or
+    reported gone. */
+async function forgetDroppedEndpoint(endpoint: string): Promise<void> {
+  const t = schema.droppedPushEndpoints;
+  await db.delete(t).where(eq(t.endpointHash, pushEndpointHash(endpoint)));
+}
+
+/** Forget them because the endpoint was registered again (by whichever
+    account), as the subscription row `id`, if that row is still there: a
+    sign-out that deleted it since wrote an entry of its own. The row is locked
+    for the check, so a delete still on its way is waited for, not missed. */
+export async function forgetDroppedWhileRegistered(id: bigint, endpoint: string): Promise<void> {
+  const t = schema.droppedPushEndpoints;
+  const subs = schema.pushSubscriptions;
+  await db.delete(t).where(
+    and(
+      eq(t.endpointHash, pushEndpointHash(endpoint)),
+      exists(db.select({ id: subs.id }).from(subs).where(eq(subs.id, id)).for('share')),
+    ),
+  );
+}
+
+/** The account's Web Push endpoints dropped within the TTL, as hashes: the
+    latest DROPPED_PUSH_ENDPOINTS_MAX. */
+export async function listDroppedEndpointHashes(userId: bigint): Promise<string[]> {
+  const t = schema.droppedPushEndpoints;
+  const rows = await db
+    .select({ endpointHash: t.endpointHash })
+    .from(t)
+    .where(
+      and(eq(t.userId, userId), gt(t.droppedAt, new Date(Date.now() - DROPPED_PUSH_ENDPOINT_TTL_MS))),
+    )
+    .orderBy(desc(t.droppedAt), asc(t.endpointHash))
+    .limit(DROPPED_PUSH_ENDPOINTS_MAX);
+  return rows.map((r) => r.endpointHash);
+}
+
+/** Delete the dropped endpoints past the TTL (the session purge runs this). */
+export async function purgeDroppedPushEndpoints(): Promise<number> {
+  const t = schema.droppedPushEndpoints;
+  const gone = await db
+    .delete(t)
+    .where(lt(t.droppedAt, new Date(Date.now() - DROPPED_PUSH_ENDPOINT_TTL_MS)))
+    .returning({ userId: t.userId });
+  return gone.length;
 }
 
 // ── Send ───────────────────────────────────────────────────────────────────
@@ -240,33 +598,122 @@ export function webPushBody(payload: PushPayload): string {
   return JSON.stringify({ ...payload, data: kept });
 }
 
+/** How long one Web Push may take from start to finish. Push services answer in
+    well under a second. */
+const WEB_PUSH_TIMEOUT_MS = 10_000;
+
+/** After this many slow moments in a row, sends that took longer than
+    WEB_PUSH_SLOW_MS, answered or not, an endpoint is passed over for
+    WEB_PUSH_REST_MS. A send holds one of a fan-out's places while it lasts,
+    and anyone can register endpoints that take their time. (Less than a name
+    that is never answered takes, more than Docker's name server needs while
+    the first of the host's own is down: see lib/resolveHost.ts.) */
+const WEB_PUSH_SLOW_MS = 4_700;
+const WEB_PUSH_SLOW_MOMENTS = 3;
+const WEB_PUSH_REST_MS = 5 * 60_000;
+/** Where the browsers' own push services are. Those answer: when they seem
+    slow it is our own line, and a rest would only lose notifications. */
+const PUSH_SERVICES =
+  /^https:\/\/(fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|web\.push\.apple\.com|[a-z0-9-]+\.notify\.windows\.com)\//;
+const slow = new Map<string, { inARow: number; at: number }>();
+const SLOW_MAX = 10_000;
+
+/** `started` and `ended` as performance.now() has them. */
+function noteSendTook(sub: WebPushSub, started: number, ended: number): void {
+  if (PUSH_SERVICES.test(sub.endpoint)) return;
+  if (ended - started <= WEB_PUSH_SLOW_MS) {
+    slow.delete(sub.endpoint);
+    return;
+  }
+  const before = slow.get(sub.endpoint);
+  // Several sends at once run into the same slow moment. It counts once.
+  if (before && started < before.at) return;
+  const inARow = (before?.inARow ?? 0) + 1;
+  if (slow.size >= SLOW_MAX) slow.clear();
+  slow.set(sub.endpoint, { inARow, at: ended });
+  if (inARow === WEB_PUSH_SLOW_MOMENTS) {
+    log.warn('push: an endpoint keeps being slow, passing it over for a while', {
+      id: sub.id.toString(),
+    });
+  }
+}
+
+function resting(endpoint: string): boolean {
+  const s = slow.get(endpoint);
+  if (!s || s.inARow < WEB_PUSH_SLOW_MOMENTS) return false;
+  if (performance.now() - s.at < WEB_PUSH_REST_MS) return true;
+  // One more try; another slow one puts it back to rest.
+  s.inARow = WEB_PUSH_SLOW_MOMENTS - 1;
+  return false;
+}
+
 /**
  * Deliver one Web Push to one subscription. Returns true on success. Prunes
  * the row on 404/410 (subscription gone) and bumps lastUsedAt on success
  * (fire-and-forget). Shared by the single-user and bulk fan-out paths so the
- * prune/bump semantics can't drift between them.
+ * prune/bump semantics can't drift between them. Never throws.
+ *
+ * The endpoint is whatever the subscriber sent, so it goes through postPublic
+ * (lib/publicPost.ts) rather than web-push's own request, which had no time
+ * limit and would connect to an internal address.
  */
 async function sendWebPushOne(sub: WebPushSub, body: string): Promise<boolean> {
+  if (resting(sub.endpoint)) return false;
+  let status: number | null = null;
+  let problem = 'unknown';
+  const started = performance.now();
   try {
-    await webpush.sendNotification(
+    const request = webpush.generateRequestDetails(
       { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
       body,
     );
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(request.headers)) {
+      // fetch works the length out itself.
+      if (name.toLowerCase() !== 'content-length') headers[name] = String(value);
+    }
+    status = await postPublic(request.endpoint, {
+      headers,
+      body: request.body,
+      timeoutMs: WEB_PUSH_TIMEOUT_MS,
+    });
+  } catch (err) {
+    problem = err instanceof Error ? err.name : 'unknown';
+  }
+  noteSendTook(sub, started, performance.now());
+  if (status !== null && status >= 200 && status < 300) {
     void db
       .update(schema.pushSubscriptions)
       .set({ lastUsedAt: new Date() })
       .where(eq(schema.pushSubscriptions.endpoint, sub.endpoint))
       .catch(() => undefined);
     return true;
+  }
+  // 404 / 410 = subscription gone (uninstalled, expired, revoked).
+  if (status === 404 || status === 410) {
+    void deleteByEndpoint(sub.endpoint).catch(() => undefined);
+  }
+  // The row, not the endpoint: that address is all it takes to reach the
+  // browser's push service about it.
+  log.warn('push: a web push was not delivered', { id: sub.id.toString(), status: status ?? problem });
+  return false;
+}
+
+/** Send to these subscriptions, a bounded number at a time. How many got it.
+    Never throws. */
+async function sendWebPushes(
+  sends: () => Promise<Array<{ sub: WebPushSub; body: string }>>,
+): Promise<number> {
+  try {
+    let delivered = 0;
+    const tasks = (await sends()).map(({ sub, body }) => async () => {
+      if (await sendWebPushOne(sub, body)) delivered++;
+    });
+    await runBounded(tasks, PUSH_FANOUT_CONCURRENCY);
+    return delivered;
   } catch (err) {
-    const status = (err as { statusCode?: number }).statusCode;
-    // 404 / 410 = subscription gone (uninstalled, expired, revoked).
-    if (status === 404 || status === 410) {
-      void deleteByEndpoint(sub.endpoint).catch(() => undefined);
-    }
-    // eslint-disable-next-line no-console
-    console.warn(`push send failed (status ${status ?? 'unknown'}):`, sub.endpoint);
-    return false;
+    log.warn('push: the web push leg failed', { err: (err as Error).message });
+    return 0;
   }
 }
 
@@ -331,19 +778,15 @@ export async function sendToUser(
   }
 
   let delivered = 0;
-  // Web Push runs only when VAPID is configured; if not, subs is empty and
-  // the loop below is a no-op, leaving the APNs leg to do the work.
-  const subs = configured ? await listSubscriptions(userId) : [];
-
-  const body = webPushBody(payload);
-
-  // Run in parallel — each push is an outbound HTTPS request; serializing
-  // would add 100s of ms per device for a user with multiple subscriptions.
-  await Promise.all(
-    subs.map(async (sub) => {
-      if (await sendWebPushOne(sub, body)) delivered++;
-    }),
-  );
+  // Web Push runs only when VAPID is configured. Alongside the native legs
+  // below, never before them: waited for first, one endpoint that didn't
+  // answer kept every phone from being notified.
+  const web = configured
+    ? sendWebPushes(async () => {
+        const body = webPushBody(payload);
+        return (await listSubscriptions(userId)).map((sub) => ({ sub, body }));
+      })
+    : Promise.resolve(0);
 
   // Native iOS (APNs) — independent of Web Push config/subscriptions, so a
   // server with no VAPID keys still delivers to iOS devices, and vice versa.
@@ -367,7 +810,7 @@ export async function sendToUser(
     // FCM module/init failure is non-fatal.
   }
 
-  return delivered;
+  return delivered + (await web);
 }
 
 /**
@@ -394,25 +837,19 @@ export async function sendToUsers(
 
   let delivered = 0;
 
-  // Web Push — one query, grouped, bounded send. Skipped when VAPID isn't set
-  // (the native legs below still run, mirroring sendToUser).
-  if (configured) {
-    const byUser = await listSubscriptionsForUsers(userIds);
-    if (byUser.size > 0) {
-      const tasks: Array<() => Promise<void>> = [];
-      for (const uid of userIds) {
-        const subs = byUser.get(uid.toString());
-        if (!subs || subs.length === 0) continue;
-        const body = webPushBody(payloadFor(uid));
-        for (const sub of subs) {
-          tasks.push(async () => {
-            if (await sendWebPushOne(sub, body)) delivered++;
-          });
-        }
-      }
-      await runBounded(tasks, PUSH_FANOUT_CONCURRENCY);
-    }
-  }
+  // Web Push — one query, grouped, bounded send, alongside the native legs
+  // below and never before them (see sendToUser). Skipped when VAPID isn't set.
+  const web = configured
+    ? sendWebPushes(async () => {
+        const byUser = await listSubscriptionsForUsers(userIds);
+        return userIds.flatMap((uid) => {
+          const subs = byUser.get(uid.toString());
+          if (!subs || subs.length === 0) return [];
+          const body = webPushBody(payloadFor(uid));
+          return subs.map((sub) => ({ sub, body }));
+        });
+      })
+    : Promise.resolve(0);
 
   if (!opts?.skipApns) {
     try {
@@ -430,5 +867,5 @@ export async function sendToUsers(
     // FCM module/init failure is non-fatal.
   }
 
-  return delivered;
+  return delivered + (await web);
 }

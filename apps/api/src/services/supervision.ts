@@ -13,11 +13,17 @@
  * Later phases layer monitoring, watch-word flagging, and restriction
  * enforcement on top of these primitives; this module is the foundation.
  */
+import { createHash, createHmac } from 'node:crypto';
 import { and, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
+import { env } from '../env';
+import { log } from '../log';
 import { nextSnowflake } from '../snowflake';
-import { errors } from '../errors';
+import { AppError, errors } from '../errors';
+import { RateLimiter } from '../lib/rateLimit';
 import { ageOnDate, adultCutoffDob, isMinorDob, ADULT_AGE, MINOR_GRACE_DAYS } from '../lib/age';
+import { isCurrentlyBanned } from './instanceBans';
+import type { EmailVerificationLink } from './emailVerification';
 import * as dispatch from '../gateway/dispatch';
 
 /**
@@ -48,6 +54,121 @@ const userSummary = {
   status: schema.users.status,
   customStatus: schema.users.customStatus,
 };
+
+/** A userSummary row for the wire. Invisible reads as offline to the other
+ *  side of a link, as it does everywhere else. */
+function summaryUser<U extends { id: bigint; status: string; customStatus: string | null }>(u: U) {
+  const hidden = u.status === 'invisible';
+  return {
+    ...u,
+    id: String(u.id),
+    status: hidden ? 'offline' : u.status,
+    customStatus: hidden ? null : u.customStatus,
+  };
+}
+
+// ── Guardian invites by email ────────────────────────────────────────────
+//
+// The child-initiated path takes an email address, so it must not become a
+// way to learn who owns an address, or to mail strangers from the instance:
+// only an unlinked minor can use it, the answer is the same whether or not
+// the address has an account, and these caps bound both mail and probing.
+
+const DAY_MS = 24 * 60 * 60_000;
+/** Guardian invites one child can send per day. */
+export const PARENT_INVITES_PER_DAY = 3;
+const parentInvitesByChild = new RateLimiter(
+  PARENT_INVITES_PER_DAY,
+  DAY_MS,
+  'family-parent-invite-child',
+);
+/** At most one invitation email of each kind per address per day, however many
+ *  accounts ask: one that asks its owner to sign up, and one with the link
+ *  that confirms the address once an account has it. Counted apart, or a
+ *  parent who signs up after the first, in a phone app that doesn't insist on
+ *  confirming, would get no link until the next day. Both per-address limiters
+ *  key on a hash, never the address itself. */
+const parentInviteMailByAddress = new RateLimiter(1, DAY_MS, 'family-parent-invite-mail');
+/** New requests landing on one guardian's account per day. Not one, like the
+ *  mail: siblings often ask the same parent on the same evening. A guardian
+ *  can't take on more children than this anyway. */
+const parentRequestsByAddress = new RateLimiter(
+  MAX_CHILDREN_PER_PARENT,
+  DAY_MS,
+  'family-parent-invite-request',
+);
+
+let inviteHandleKey: Buffer | undefined;
+
+/**
+ * The id a child's own /family/me shows for a guardian they invited, until
+ * that guardian accepts. It stands in for the guardian's user id, which would
+ * say whose account the typed address belongs to. The child's id is part of
+ * the input, so two children's handles for one guardian differ. 62 bits keeps
+ * it a valid snowflake for DELETE /family/links/:otherId, which is how every
+ * client cancels the invite.
+ */
+export function guardianInviteHandle(childId: bigint, parentId: bigint): string {
+  inviteHandleKey ??= createHmac('sha256', env.JWT_SECRET)
+    .update('zekktris/guardian-invite-handle/v1')
+    .digest();
+  const mac = createHmac('sha256', inviteHandleKey).update(`${childId}:${parentId}`).digest();
+  return (mac.readBigUInt64BE(0) >> 2n).toString();
+}
+
+/** How the child sees a guardian invite that hasn't been accepted: the address
+ *  they typed (the account's email IS that address: the lookup matched it
+ *  exactly, and an address change drops the invite, see dropGuardianInvitesTo;
+ *  migration 0142 dropped the invites from before that)
+ *  under the handle, in the FamilyUser shape every client decodes. No name,
+ *  avatar or presence of the account behind it. */
+function pendingGuardianInvite(childId: bigint, parentId: bigint, email: string) {
+  return {
+    id: guardianInviteHandle(childId, parentId),
+    username: email,
+    displayName: email,
+    avatarUrl: null,
+    status: 'offline',
+    customStatus: null,
+  };
+}
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Drop the guardian invites that children sent this account by email and it
+ * hasn't answered. Run in the transaction that changes the account's address
+ * (confirmEmailChange, /auth/change-unverified-email, the staff change): the
+ * child typed the old address, and their /family/me shows the account's
+ * current one under the invite (pendingGuardianInvite), so a kept invite
+ * would hand them the new address. A child who knows it can invite it again.
+ * Nothing to push to the child: a pending invite never changed what they may
+ * do.
+ */
+export async function dropGuardianInvitesTo(tx: Tx, parentId: bigint): Promise<void> {
+  await tx
+    .delete(schema.parentChildLinks)
+    .where(
+      and(
+        eq(schema.parentChildLinks.parentId, parentId),
+        eq(schema.parentChildLinks.status, 'pending'),
+        eq(schema.parentChildLinks.initiatedBy, 'child'),
+      ),
+    );
+}
+
+/**
+ * The 403 for accepting a child's request by email before confirming the
+ * address (acceptChildInitiatedLink). Its own class so the accept route can
+ * answer with the EMAIL_NOT_VERIFIED code, which the apps key a "Resend
+ * verification email" button on; anywhere else it is a plain FORBIDDEN with
+ * the same message, which older apps match on.
+ */
+export class EmailNotVerifiedError extends AppError {
+  constructor() {
+    super('FORBIDDEN', 'Verify your email address first, then accept the request.');
+  }
+}
 
 /** Parent sends a supervision request to a child account (by username). */
 /** True if this user is a supervised-age minor (13–17) — a minor can only be
@@ -180,81 +301,168 @@ export async function acceptLink(childId: bigint, parentId: bigint) {
 
 /**
  * Child invites a parent to supervise them, BY EMAIL (the reverse of
- * requestLink). If the email already has an account, create a pending
- * child-initiated link the PARENT must accept; otherwise email an invite to
- * sign up. We never create a dangling link row for a non-existent account.
+ * requestLink). If a live account has PROVEN that address, create a pending
+ * child-initiated link the PARENT must accept; otherwise email the address:
+ * a link that proves it when an account has it unproven, an invite to sign up
+ * when none has it. We never create a dangling link row for a non-existent
+ * account.
+ *
+ * The answer is `pending` whichever way it went, so it can't tell the caller
+ * whether the address has an account; the child's /family/me shows the
+ * address, not the account behind it (pendingGuardianInvite).
  */
 export async function requestParentByEmail(
   childId: bigint,
   rawEmail: string,
-): Promise<{ status: 'pending' | 'awaiting_signup' }> {
+): Promise<{ status: 'pending' }> {
   const email = rawEmail.trim().toLowerCase(); // emails are stored lowercased
-  const parent = await db.query.users.findFirst({
-    where: and(eq(schema.users.email, email), eq(schema.users.isBot, false)),
-    columns: { id: true },
-  });
 
-  if (parent) {
-    if (parent.id === childId) throw errors.badRequest("You can't supervise your own account");
-    // Reject a duplicate (pending or active) link in either direction.
+  // Only a minor with no guardian yet needs this. A supervised child gets a
+  // second guardian the other way round (that guardian requests them by
+  // username), and an adult has no use for it at all.
+  const [me] = await db
+    .select({
+      email: schema.users.email,
+      dateOfBirth: schema.users.dateOfBirth,
+      username: schema.users.username,
+      displayName: schema.users.displayName,
+    })
+    .from(schema.users)
+    .where(eq(schema.users.id, childId))
+    .limit(1);
+  if (!me || !isMinorDob(me.dateOfBirth, new Date())) {
+    throw errors.forbidden('Only accounts for people under 18 can invite a guardian.');
+  }
+  if ((await getActiveParentIds(childId)).length > 0) {
+    throw errors.forbidden(
+      'Your account already has a guardian. Another parent or guardian can send you a request from their own account.',
+    );
+  }
+
+  // Without mail the server proves no address (every signup is auto-verified
+  // there), so an account "having" the typed address would mean nothing.
+  const { isEmailConfigured, mailErrorForLog, sendParentLinkInvitationEmail } =
+    await import('./email');
+  if (!isEmailConfigured()) {
+    throw errors.badRequest(
+      "This server can't send email, so guardians can't be invited by email. Ask your parent or guardian to send a request to your username from their own account (Parental Controls → Supervise a child account).",
+    );
+  }
+  if (email === me.email.toLowerCase()) {
+    throw errors.badRequest("That's your own email. Enter your parent or guardian's email.");
+  }
+
+  // Counted before the lookup, so every address costs the same.
+  const rl = await parentInvitesByChild.consume(childId.toString());
+  if (!rl.ok) {
+    throw new AppError(
+      'RATE_LIMITED',
+      `You can send up to ${PARENT_INVITES_PER_DAY} guardian invites a day. Try again tomorrow.`,
+      { retryAfterSeconds: Math.ceil(rl.retryAfterMs / 1000) },
+    );
+  }
+
+  const holder = await db.query.users.findFirst({
+    where: eq(schema.users.email, email),
+    columns: {
+      id: true,
+      emailProvenAt: true,
+      deletedAt: true,
+      isBot: true,
+      bannedAt: true,
+      bannedUntil: true,
+    },
+  });
+  const liveHuman =
+    !!holder && holder.deletedAt === null && !holder.isBot && !isCurrentlyBanned(holder);
+  // Both per-address caps skip silently, so hitting one answers like anything else.
+  const addressKey = createHash('sha256').update(email).digest('hex');
+
+  if (holder && liveHuman && holder.emailProvenAt) {
+    // The proven owner of the address gets the request. Any other account only
+    // CLAIMS the address (anyone can sign up with it, or move an unverified
+    // account onto it, and one verified while the server had no mail proved
+    // nothing), so it never matches here.
     const existing = await db
       .select({ status: schema.parentChildLinks.status })
       .from(schema.parentChildLinks)
       .where(
         or(
           and(
-            eq(schema.parentChildLinks.parentId, parent.id),
+            eq(schema.parentChildLinks.parentId, holder.id),
             eq(schema.parentChildLinks.childId, childId),
           ),
           and(
             eq(schema.parentChildLinks.parentId, childId),
-            eq(schema.parentChildLinks.childId, parent.id),
+            eq(schema.parentChildLinks.childId, holder.id),
           ),
         ),
       );
-    if (existing.some((r) => r.status !== 'revoked')) {
-      throw errors.conflict('A supervision link with this account already exists');
-    }
-    const [activeParents, activeChildren] = await Promise.all([
-      getActiveParentIds(childId),
-      getActiveChildIds(parent.id),
-    ]);
-    if (activeParents.length >= MAX_PARENTS_PER_CHILD) {
-      throw errors.badRequest(`You already have the maximum of ${MAX_PARENTS_PER_CHILD} guardians`);
-    }
-    if (activeChildren.length >= MAX_CHILDREN_PER_PARENT) {
-      throw errors.badRequest(
-        `That guardian is already supervising the maximum of ${MAX_CHILDREN_PER_PARENT} accounts`,
-      );
-    }
-    await db
-      .insert(schema.parentChildLinks)
-      .values({ parentId: parent.id, childId, status: 'pending', initiatedBy: 'child' })
-      .onConflictDoUpdate({
-        target: [schema.parentChildLinks.parentId, schema.parentChildLinks.childId],
-        set: {
-          status: 'pending',
-          initiatedBy: 'child',
-          createdAt: new Date(),
-          acceptedAt: null,
-          revokedAt: null,
-        },
+    // Already asked or linked: nothing to add, and no different answer. The
+    // guardian's own cap is enforced when they accept.
+    if (
+      !existing.some((r) => r.status !== 'revoked') &&
+      (await parentRequestsByAddress.consume(addressKey)).ok
+    ) {
+      await db.transaction(async (tx) => {
+        // Only while the account still has the typed address, checked under
+        // its row lock: an address change (which drops these invites, see
+        // dropGuardianInvitesTo) that lands after the lookup above would
+        // otherwise leave an invite showing the child the new address.
+        const [still] = await tx
+          .select({ id: schema.users.id })
+          .from(schema.users)
+          .where(and(eq(schema.users.id, holder.id), eq(schema.users.email, email)))
+          .for('update');
+        if (!still) return;
+        await tx
+          .insert(schema.parentChildLinks)
+          .values({ parentId: holder.id, childId, status: 'pending', initiatedBy: 'child' })
+          .onConflictDoUpdate({
+            target: [schema.parentChildLinks.parentId, schema.parentChildLinks.childId],
+            set: {
+              status: 'pending',
+              initiatedBy: 'child',
+              createdAt: new Date(),
+              acceptedAt: null,
+              revokedAt: null,
+            },
+          });
       });
-    return { status: 'pending' };
+    }
+  } else if (!holder || liveHuman) {
+    // No account, or one that hasn't proven this address: mail the address,
+    // whose owner is the person the child means.
+    const kind = holder ? 'confirm' : 'signup';
+    if ((await parentInviteMailByAddress.consume(`${kind}:${addressKey}`)).ok) {
+      const childName = me.displayName || me.username;
+      const unprovenHolderId = holder ? holder.id : null;
+      // Not awaited: an SMTP round trip takes long enough to tell this branch
+      // from the one above, and from a banned or bot account's. (The one above
+      // still takes a few ms more for its writes. That gives nothing away: the
+      // child's /family/me lists the invite once it has reached an account.)
+      void (async () => {
+        let confirm: EmailVerificationLink | null = null;
+        if (unprovenHolderId !== null) {
+          // The account on the address gets a link that proves it, inside the
+          // invite: the apps offer one only on a refused accept, and there is
+          // no request to accept yet. Opened by anyone but that account's
+          // holder, it proves nothing (/auth/verify-email needs its session).
+          const { createEmailVerificationLink } = await import('./emailVerification');
+          confirm = await createEmailVerificationLink(unprovenHolderId, email);
+          // Proven or moved since the lookup, or an address that receives no
+          // mail: there is no link to send.
+          if (!confirm) return;
+        }
+        await sendParentLinkInvitationEmail({ to: email, childName, confirm });
+      })().catch((err) => {
+        // The error's kind only: an SMTP error message can quote the address.
+        log.warn('guardian invite email failed', mailErrorForLog(err));
+      });
+    }
   }
-
-  // No account with that email → invite them to sign up (needs email config).
-  const { isEmailConfigured, sendParentLinkInvitationEmail } = await import('./email');
-  if (!isEmailConfigured()) {
-    throw errors.badRequest(
-      "This server hasn't set up email, so a guardian who doesn't already have an account can't be invited by email. Ask them to create an account first.",
-    );
-  }
-  const childName = await displayNameFor(childId);
-  await sendParentLinkInvitationEmail({ to: email, childName }).catch(() => {
-    // Never leak SMTP details; the child still sees a generic "sent" state.
-  });
-  return { status: 'awaiting_signup' };
+  // Otherwise a deleted, banned or bot account holds the address: nothing to do.
+  return { status: 'pending' };
 }
 
 /** Parent accepts a CHILD-initiated supervision request, activating it. */
@@ -263,6 +471,24 @@ export async function acceptChildInitiatedLink(parentId: bigint, childId: bigint
   if (await isMinorUser(parentId)) {
     throw errors.forbidden('Minors cannot supervise other accounts');
   }
+  // These requests are addressed by email, so only the proven owner of the
+  // address may accept one. That also covers requests made before the lookup
+  // required a verified address, which may sit on an account that only claims it.
+  const { isEmailConfigured } = await import('./email');
+  if (!isEmailConfigured()) {
+    throw errors.badRequest(
+      "This server can't send email, so a request made by email can't be accepted. Send them a request from Supervise a child account instead.",
+    );
+  }
+  // Proven, not just verified: an account verified while the server had no
+  // mail proved nothing (users.email_proven_at). Its owner can prove it with
+  // the link the apps offer on this refusal (/auth/resend-verification).
+  const [acceptor] = await db
+    .select({ emailProvenAt: schema.users.emailProvenAt })
+    .from(schema.users)
+    .where(eq(schema.users.id, parentId))
+    .limit(1);
+  if (!acceptor?.emailProvenAt) throw new EmailNotVerifiedError();
   await db.transaction(async (tx) => {
     // Serialize concurrent accepts (same rationale + deadlock-free lock order
     // as acceptLink) so the cap re-check and activation UPDATE are atomic.
@@ -316,6 +542,7 @@ export async function removeLinkBetween(actorId: bigint, otherId: bigint) {
       parentId: schema.parentChildLinks.parentId,
       childId: schema.parentChildLinks.childId,
       status: schema.parentChildLinks.status,
+      initiatedBy: schema.parentChildLinks.initiatedBy,
     })
     .from(schema.parentChildLinks)
     .where(
@@ -331,9 +558,18 @@ export async function removeLinkBetween(actorId: bigint, otherId: bigint) {
       ),
     )
     .limit(1);
-  if (!link) return; // nothing to remove (idempotent)
+  if (!link) {
+    // Not a user this account is linked with: maybe the handle /family/me
+    // shows for one of its own guardian invites.
+    await cancelGuardianInvite(actorId, otherId);
+    return; // otherwise nothing to remove (idempotent)
+  }
 
   const actorIsChild = link.childId === actorId;
+  // The child is never shown the account behind a guardian invite before it's
+  // accepted, so a raw user id here can only be a guess at it. Ignore it, or
+  // "did my invite disappear?" would confirm the guess. The handle cancels it.
+  if (actorIsChild && link.status === 'pending' && link.initiatedBy === 'child') return;
   if (actorIsChild && link.status === 'active') {
     throw errors.forbidden('Only a guardian can remove parental supervision');
   }
@@ -354,6 +590,34 @@ export async function removeLinkBetween(actorId: bigint, otherId: bigint) {
   // subject of the state that changed); the removing parent already has the
   // result in their own response.
   await notifySupervisionChanged(link.childId);
+}
+
+/** The child withdrawing a pending guardian invite by its handle. Nothing to
+ *  push afterwards: a pending invite never changed what the child may do. */
+async function cancelGuardianInvite(childId: bigint, handle: bigint) {
+  const invites = await db
+    .select({ parentId: schema.parentChildLinks.parentId })
+    .from(schema.parentChildLinks)
+    .where(
+      and(
+        eq(schema.parentChildLinks.childId, childId),
+        eq(schema.parentChildLinks.status, 'pending'),
+        eq(schema.parentChildLinks.initiatedBy, 'child'),
+      ),
+    );
+  const wanted = handle.toString();
+  const invite = invites.find((r) => guardianInviteHandle(childId, r.parentId) === wanted);
+  if (!invite) return;
+  await db
+    .delete(schema.parentChildLinks)
+    .where(
+      and(
+        eq(schema.parentChildLinks.parentId, invite.parentId),
+        eq(schema.parentChildLinks.childId, childId),
+        eq(schema.parentChildLinks.status, 'pending'),
+        eq(schema.parentChildLinks.initiatedBy, 'child'),
+      ),
+    );
 }
 
 export async function ensureRestrictions(childId: bigint) {
@@ -502,6 +766,8 @@ export async function supervisionSummary(userId: bigint) {
       initiatedBy: schema.parentChildLinks.initiatedBy,
       createdAt: schema.parentChildLinks.createdAt,
       parent: userSummary,
+      // Only for my own guardian invites, which show the address instead.
+      parentEmail: schema.users.email,
     })
     .from(schema.parentChildLinks)
     .innerJoin(schema.users, eq(schema.users.id, schema.parentChildLinks.parentId))
@@ -544,25 +810,26 @@ export async function supervisionSummary(userId: bigint) {
     // Children I supervise (active) + requests I sent that await the child.
     children: asParent
       .filter((r) => r.status === 'active')
-      .map((r) => ({ ...r.child, id: String(r.child.id), since: r.createdAt })),
+      .map((r) => ({ ...summaryUser(r.child), since: r.createdAt })),
     outgoingRequests: asParent
       .filter((r) => r.status === 'pending' && r.initiatedBy === 'parent')
-      .map((r) => ({ ...r.child, id: String(r.child.id) })),
+      .map((r) => summaryUser(r.child)),
     // Child-initiated requests awaiting MY (the parent's) acceptance.
     incomingChildRequests: asParent
       .filter((r) => r.status === 'pending' && r.initiatedBy === 'child')
-      .map((r) => ({ ...r.child, id: String(r.child.id) })),
+      .map((r) => summaryUser(r.child)),
     // Parents supervising me (active) + parent-initiated requests awaiting me.
     supervisedBy: asChild
       .filter((r) => r.status === 'active')
-      .map((r) => ({ ...r.parent, id: String(r.parent.id), since: r.createdAt })),
+      .map((r) => ({ ...summaryUser(r.parent), since: r.createdAt })),
     incomingRequests: asChild
       .filter((r) => r.status === 'pending' && r.initiatedBy === 'parent')
-      .map((r) => ({ ...r.parent, id: String(r.parent.id) })),
-    // Parent invites I (the child) sent that await the parent's acceptance.
+      .map((r) => summaryUser(r.parent)),
+    // Parent invites I (the child) sent that await the parent's acceptance:
+    // the address I typed, never the account behind it until they accept.
     outgoingParentRequests: asChild
       .filter((r) => r.status === 'pending' && r.initiatedBy === 'child')
-      .map((r) => ({ ...r.parent, id: String(r.parent.id) })),
+      .map((r) => pendingGuardianInvite(userId, r.parent.id, r.parentEmail)),
   };
 }
 

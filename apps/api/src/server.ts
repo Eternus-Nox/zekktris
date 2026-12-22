@@ -9,12 +9,10 @@
  * versioned — health probes outlive API versions.
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
-import { bodyLimit } from 'hono/body-limit';
 import { timingSafeEqual } from 'node:crypto';
-import { errors } from './errors';
 import { healthRouter } from './routes/health';
 import { authRouter } from './routes/auth';
 import { usersRouter } from './routes/users';
@@ -38,7 +36,35 @@ import { voiceRouter } from './routes/voice';
 import { callDeclineRouter } from './routes/callDecline';
 import { requestId, accessLog, errorHandler } from './middleware';
 import { multipartCompat } from './middleware/multipartCompat';
+import { limitBody, bodyOverflowed, bodyTooLarge } from './middleware/bodyLimit';
+import { noStoreByDefault } from './middleware/noStore';
 import { env, isDev } from './env';
+
+/**
+ * The routes that take file uploads (multipart bodies read with
+ * parseFormBody), matched like INTENT_ROUTES in auth/middleware.ts: anchored,
+ * against c.req.path, the decoded path the router dispatches on. Only these
+ * get the upload ceiling below. A new upload route has to be added here, or
+ * its uploads stop at 8 MB (test/body-limit.test.ts fails until it is).
+ */
+export const UPLOAD_ROUTES: readonly RegExp[] = [
+  /^\/api\/v1\/channels\/\d+\/messages$/, // message attachments
+  /^\/api\/v1\/users\/@me\/(?:avatar|banner)$/,
+  /^\/api\/v1\/guilds\/\d+\/(?:icon|banner|emojis|stickers|event-image-uploads)$/,
+  /^\/api\/v1\/guilds\/\d+\/events\/\d+\/image$/,
+  /^\/api\/v1\/webhooks\/\d+\/avatar$/,
+];
+
+/** A multipart POST to an upload route. The content-type test is the one the
+ *  multipart parsers use, so no other spelling gets the upload ceiling and
+ *  then gets read as JSON. */
+function isUpload(c: Context): boolean {
+  return (
+    c.req.method === 'POST' &&
+    (c.req.header('content-type') ?? '').startsWith('multipart/form-data') &&
+    UPLOAD_ROUTES.some((route) => route.test(c.req.path))
+  );
+}
 
 export function createApp() {
   const app = new Hono();
@@ -47,34 +73,30 @@ export function createApp() {
   app.use('*', requestId);
   app.use('*', accessLog);
   app.use('*', secureHeaders());
+  // Keep API responses out of client disk caches unless the route says
+  // otherwise. See middleware/noStore.ts.
+  app.use('/api/*', noStoreByDefault);
 
   // ── Request body size limit ────────────────────────────────────────────
-  // Bound how many bytes any single request can stream in, so a malicious or
-  // buggy client can't exhaust memory with an unbounded body. Two ceilings,
-  // dispatched by content-type because file uploads legitimately dwarf JSON:
-  //   • multipart/form-data → the upload ceiling (per-file cap × max files,
-  //     plus framing overhead). Per-file / per-message caps are still
-  //     enforced downstream in the upload service; this is the outer bound.
-  //   • everything else (JSON / urlencoded / text) → 8 MB,
-  //     comfortably above the largest legit JSON body (a guild-backup import:
-  //     ≤1000 roles + channels, low single-digit MB) while rejecting bombs.
-  // bodyLimit measures ACTUAL streamed bytes, so a spoofed/absent
-  // Content-Length can't slip past it.
+  // Bound how many bytes any single request body may carry, so a malicious
+  // or buggy client can't exhaust memory with an unbounded body. Two
+  // ceilings, because file uploads legitimately dwarf JSON:
+  //   • a multipart POST to one of UPLOAD_ROUTES → the upload ceiling
+  //     (per-file cap × max files, plus framing overhead). Per-file /
+  //     per-message caps are still enforced downstream in the upload
+  //     service; this is the outer bound.
+  //   • everything else, multipart or not → 8 MB, comfortably above the
+  //     largest legit JSON body (a guild-backup import: ≤1000 roles +
+  //     channels, low single-digit MB) while rejecting bombs.
+  // The limit counts bytes as the route reads them and never buffers them
+  // (middleware/bodyLimit.ts): an upload is only taken in once the route's
+  // auth and permission checks pass, and a body nobody reads costs nothing.
+  // A spoofed or absent Content-Length can't slip past it.
   const JSON_BODY_LIMIT = 8 * 1024 * 1024;
   const UPLOAD_BODY_LIMIT =
     env.MAX_UPLOAD_SIZE_MB * 1024 * 1024 * env.MAX_FILES_PER_MESSAGE +
     4 * 1024 * 1024; // multipart framing + payload_json overhead
-  const onBodyTooLarge = () => {
-    throw errors.payloadTooLarge('Request body too large');
-  };
-  const jsonBodyLimit = bodyLimit({ maxSize: JSON_BODY_LIMIT, onError: onBodyTooLarge });
-  const uploadBodyLimit = bodyLimit({ maxSize: UPLOAD_BODY_LIMIT, onError: onBodyTooLarge });
-  app.use('*', (c, next) => {
-    const ct = c.req.header('content-type') ?? '';
-    return ct.includes('multipart/form-data')
-      ? uploadBodyLimit(c, next)
-      : jsonBodyLimit(c, next);
-  });
+  app.use('*', limitBody((c) => (isUpload(c) ? UPLOAD_BODY_LIMIT : JSON_BODY_LIMIT)));
 
   // Multipart bodies from installed Android builds (bare `name=payload_json`
   // part names, which Node's form parser rejects) and a 400 instead of a 500
@@ -179,7 +201,10 @@ export function createApp() {
   app.notFound((c) => c.json({ error: { code: 'NOT_FOUND', message: 'Not found' } }, 404));
 
   // ── Error handler — must be last ───────────────────────────────────────
-  app.onError(errorHandler);
+  // A route that read past its body cap fails however its body reader
+  // reports that (Hono's JSON validator throws a generic error, a 500 here),
+  // so any error on such a request is answered as the 413 it is.
+  app.onError((err, c) => errorHandler(bodyOverflowed(c) ? bodyTooLarge() : err, c));
 
   return app;
 }

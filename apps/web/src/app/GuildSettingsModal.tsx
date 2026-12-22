@@ -2076,10 +2076,8 @@ function BanRow({
 // server enforces; the adminOnly tab gate keeps non-admins from even
 // seeing the panel.
 //
-// v1 enforces word_blocklist only. repeat_message and mention_spam can
-// be CREATED through the UI (server stores them fine) but the
-// enforcement is a no-op; we label them "Coming soon" so admins know
-// not to rely on them yet.
+// Every type below runs but regex_pattern, which the server refuses for now;
+// it is labelled "Coming soon".
 
 const TIMEOUT_PRESETS: { label: string; seconds: number }[] = [
   { label: '60s', seconds: 60 },
@@ -2101,9 +2099,9 @@ const RULE_TYPE_META: Record<
   },
   regex_pattern: {
     label: 'Regex pattern',
-    description:
-      'Reject messages matching any of the supplied regular expressions. Patterns are case-insensitive by default; use inline flags like (?-i) to override. Invalid regex is silently skipped.',
-    enforced: true,
+    description: 'Reject messages matching a regular expression. Not available yet.',
+    // The server refuses these for now (services/automod.ts).
+    enforced: false,
   },
   link_filter: {
     label: 'Link filter',
@@ -2205,10 +2203,9 @@ function AutomodTab({ guild }: { guild: Guild }) {
   return (
     <div className="space-y-3">
       <p className="text-xs text-ink-3 leading-relaxed">
-        AutoMod rules run on every message sent in this server. Matching messages are blocked,
-        and the sender can optionally be timed out automatically. Members with an exempt role
-        bypass the rule. Only word-blocklist rules are currently enforced — repeat-message and
-        mention-spam are coming soon.
+        AutoMod rules run on every message sent in this server. Matching messages are blocked
+        or only logged, and the sender can optionally be timed out automatically. Members with
+        an exempt role bypass the rule.
       </p>
 
       {rules.length === 0 && !editing && (
@@ -2500,7 +2497,9 @@ function AutomodRuleRow({
             )}
             {rule.action === 'block_and_timeout' && rule.timeoutSeconds
               ? ` · block + ${formatDurationSeconds(rule.timeoutSeconds)} timeout`
-              : ' · block'}
+              : rule.action === 'log_only'
+                ? ' · log only'
+                : ' · block'}
           </div>
         </div>
         {!isEditing && (
@@ -2693,9 +2692,9 @@ function AutomodRuleForm({
 
   const isEdit = !!rule;
   const ruleTypeLocked = isEdit;
-  // All three pattern-based rule types need the Patterns input. Previously only
-  // word_blocklist showed it, so regex_pattern and link_filter — both ENFORCED
-  // — were unconfigurable (you could only ever save an empty, no-op rule).
+  // Every pattern-based rule type needs the Patterns input, or it could only
+  // ever be saved empty, a rule that does nothing. (regex_pattern can't be
+  // picked while the server refuses it.)
   const showPatterns =
     ruleType === 'word_blocklist' || ruleType === 'regex_pattern' || ruleType === 'link_filter';
   const patternsCopy =
@@ -2729,14 +2728,14 @@ function AutomodRuleForm({
                 key={t}
                 className={`flex items-start gap-2 px-2 py-1.5 rounded cursor-pointer ${
                   ruleType === t ? 'bg-bg-3' : 'hover:bg-bg-3/50'
-                } ${ruleTypeLocked && ruleType !== t ? 'opacity-50 cursor-not-allowed' : ''}`}
+                } ${(ruleTypeLocked && ruleType !== t) || !m.enforced ? 'opacity-50 cursor-not-allowed' : ''}`}
               >
                 <input
                   type="radio"
                   name="ruleType"
                   value={t}
                   checked={ruleType === t}
-                  disabled={ruleTypeLocked}
+                  disabled={ruleTypeLocked || !m.enforced}
                   onChange={() => setRuleType(t)}
                   className="mt-1"
                 />

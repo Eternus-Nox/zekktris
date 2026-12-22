@@ -1504,7 +1504,7 @@ export interface AutomodRuleDTO {
   /** Strings to match against message content. Interpretation
    *  depends on ruleType:
    *   - word_blocklist: word-boundary, case-insensitive substring match
-   *   - regex_pattern:  raw case-insensitive regex
+   *   - regex_pattern:  not available yet, and never stored
    *   - link_filter:    domain blocklist + 'zk:invite' special token
    */
   patterns: string[];

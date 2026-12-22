@@ -35,6 +35,11 @@ import {
   heartbeatAckFrame,
 } from './types';
 import { ResumeBuffer } from './resume';
+import { OUTBOUND_BUFFER_CAP_BYTES } from './frameBudget';
+import { log } from '../log';
+
+/** Every HEARTBEAT_ACK is the same frame; serialize it once. */
+const HEARTBEAT_ACK_JSON = JSON.stringify(heartbeatAckFrame());
 
 export class Connection {
   /** Stable id for this connection. Surfaced to the client as `session_id`. */
@@ -148,6 +153,19 @@ export class Connection {
   /** Set when this connection has successfully IDENTIFY'd. */
   private authenticated = false;
 
+  /** An IDENTIFY or RESUME is being handled on this socket (beginHandshake). */
+  private handshaking = false;
+
+  /** Bytes of the READY sent on this socket: allowed on top of the outbound
+   *  cap, so a big account's READY still draining on a slow link never
+   *  counts as a stalled reader (see outboundStalled). */
+  private readyBytes = 0;
+
+  /** A HEARTBEAT_ACK / pong that ws has queued but not yet handed to the OS.
+   *  One such frame answers every heartbeat or ping that arrives meanwhile. */
+  private ackQueued = false;
+  private pongQueued = false;
+
   /** When true, no further sends are attempted. Set by close()/disconnect. */
   private closed = false;
 
@@ -192,12 +210,36 @@ export class Connection {
     }, HEARTBEAT_GRACE_MS);
   }
 
+  /**
+   * Claim this socket's one handshake. False while another IDENTIFY or RESUME
+   * is still being handled here, or once one has succeeded. Both handlers
+   * await the database before the socket counts as authenticated, so without
+   * this a second one sent right behind the first ran alongside it: the
+   * socket was indexed under both identities, and only the last was ever
+   * cleaned up.
+   */
+  beginHandshake(): boolean {
+    if (this.authenticated || this.handshaking) return false;
+    this.handshaking = true;
+    return true;
+  }
+
+  /** The IDENTIFY/RESUME handler finished, authenticated or not (a refused
+   *  RESUME leaves the socket open for IDENTIFY). */
+  endHandshake(): void {
+    this.handshaking = false;
+  }
+
   markAuthenticated(
     userId: bigint,
     guildIds: Iterable<bigint>,
     dmChannelIds: Iterable<bigint>,
     viewableChannels: Iterable<{ channelId: bigint; guildId: bigint }>,
   ): void {
+    // One identity per socket: overwriting it would orphan the registry
+    // entries indexed under the first (beginHandshake keeps this from
+    // happening; this is the backstop).
+    if (this.authenticated) throw new Error('gateway connection is already authenticated');
     this.authenticated = true;
     this.userId = userId;
     this.guildIds = new Set(guildIds);
@@ -237,6 +279,7 @@ export class Connection {
    * then replays the buffered suffix and re-indexes this connection live.
    */
   adoptResumedSession(prev: Connection): void {
+    if (this.authenticated) throw new Error('gateway connection is already authenticated');
     this.authenticated = true;
     this.userId = prev.userId;
     this.sessionId = prev.sessionId;
@@ -392,8 +435,9 @@ export class Connection {
       const json = JSON.stringify(outgoing, jsonReplacer);
       this.resumeBuffer?.append(this.seq, json, Date.now());
       if (this.detached) return; // no live socket; buffered for replay only
-      if (this.closed) return;
-      if (this.ws.readyState !== this.ws.OPEN) return;
+      if (!this.canWrite()) return;
+      // READY grows with the account; it's allowed on top of the outbound cap.
+      if (frame.t === 'READY') this.readyBytes = Buffer.byteLength(json);
       try {
         this.ws.send(json);
       } catch {
@@ -402,8 +446,7 @@ export class Connection {
       return;
     }
     // Non-DISPATCH control frame: no seq, not buffered, never to a dead socket.
-    if (this.closed) return;
-    if (this.ws.readyState !== this.ws.OPEN) return;
+    if (!this.canWrite()) return;
     try {
       this.ws.send(JSON.stringify(frame, jsonReplacer));
     } catch {
@@ -418,8 +461,7 @@ export class Connection {
    * preserving the original sequence numbers and permission-filtered bytes.
    */
   sendRaw(json: string): void {
-    if (this.closed) return;
-    if (this.ws.readyState !== this.ws.OPEN) return;
+    if (!this.canWrite()) return;
     try {
       this.ws.send(json);
     } catch {
@@ -453,8 +495,7 @@ export class Connection {
     const final = partialJson.slice(0, -1) + ',"s":' + this.seq + '}';
     this.resumeBuffer?.append(this.seq, final, Date.now());
     if (this.detached) return; // no live socket; buffered for replay only
-    if (this.closed) return;
-    if (this.ws.readyState !== this.ws.OPEN) return;
+    if (!this.canWrite()) return;
     try {
       this.ws.send(final);
     } catch {
@@ -462,9 +503,73 @@ export class Connection {
     }
   }
 
-  /** Convenience: build & send a HEARTBEAT_ACK in one call. */
+  /**
+   * Answer a HEARTBEAT. Acks carry nothing, so one still waiting in the write
+   * buffer answers every heartbeat that arrives before it goes out (each
+   * app's ack watchdog takes any ack that arrives after its heartbeat). A
+   * client that heartbeats without reading would otherwise pile up one ack
+   * per frame in server memory.
+   *
+   * `ackQueued` clears when ws hands the ack to the OS; an empty write buffer
+   * means it went out too, so a lost callback can't silence acks for good.
+   */
   ackHeartbeat(): void {
-    this.send(heartbeatAckFrame());
+    if (this.ackQueued && this.ws.bufferedAmount > 0) return;
+    if (!this.canWrite()) return;
+    this.ackQueued = true;
+    try {
+      this.ws.send(HEARTBEAT_ACK_JSON, () => {
+        this.ackQueued = false;
+      });
+    } catch {
+      this.ackQueued = false;
+      this.close(CloseCode.PROTOCOL_ERROR, 'send failed');
+    }
+  }
+
+  /**
+   * Answer a WebSocket ping (ws's automatic pong is off — server.ts). Same
+   * rule as acks: while a pong is still queued, later pings share it
+   * (RFC 6455 lets an endpoint answer only the latest of several pings).
+   */
+  pong(data: Buffer): void {
+    if (this.pongQueued && this.ws.bufferedAmount > 0) return;
+    if (!this.canWrite()) return;
+    this.pongQueued = true;
+    try {
+      this.ws.pong(data, false, () => {
+        this.pongQueued = false;
+      });
+    } catch {
+      this.pongQueued = false;
+      this.close(CloseCode.PROTOCOL_ERROR, 'send failed');
+    }
+  }
+
+  /** Open, not closed by us, and not backed up past the outbound cap. */
+  private canWrite(): boolean {
+    if (this.closed) return false;
+    if (this.ws.readyState !== this.ws.OPEN) return false;
+    return !this.outboundStalled();
+  }
+
+  /**
+   * True — after dropping the socket — when more than the outbound cap is
+   * already waiting to be written to it: the peer has stopped reading, or is
+   * too slow to ever catch up, and everything queued for it stays in server
+   * memory until it does. Checked before each send, so one large frame (a big
+   * READY) never trips it by itself. Test doubles without bufferedAmount
+   * never trip it.
+   */
+  private outboundStalled(): boolean {
+    if (!(this.ws.bufferedAmount > OUTBOUND_BUFFER_CAP_BYTES + this.readyBytes)) return false;
+    log.warn('gateway: dropping a socket that stopped reading', {
+      sessionId: this.id,
+      userId: this.userId?.toString(),
+      buffered: this.ws.bufferedAmount,
+    });
+    this.terminate();
+    return true;
   }
 
   // ── Closing ──────────────────────────────────────────────────────────────
@@ -472,27 +577,44 @@ export class Connection {
   close(code: number, reason: string): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-    if (this.identifyTimer) clearTimeout(this.identifyTimer);
-    if (this.presenceTimer) clearTimeout(this.presenceTimer);
+    this.clearTimers();
     try {
       this.ws.close(code, reason);
     } catch {
       // ws may be in CLOSING already; best-effort.
     }
-    if (this.onCleanup) {
-      this.onCleanup();
-      this.onCleanup = null;
+    this.runCleanup();
+  }
+
+  /** Drop the socket at once, without a close handshake: a close frame would
+   *  only queue behind the backlog that got it here. */
+  private terminate(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearTimers();
+    try {
+      this.ws.terminate();
+    } catch {
+      // Already gone; best-effort.
     }
+    this.runCleanup();
   }
 
   /** Called from the WebSocket 'close' event — when the peer disconnects. */
   handlePeerClosed(): void {
     if (this.closed) return;
     this.closed = true;
+    this.clearTimers();
+    this.runCleanup();
+  }
+
+  private clearTimers(): void {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.identifyTimer) clearTimeout(this.identifyTimer);
     if (this.presenceTimer) clearTimeout(this.presenceTimer);
+  }
+
+  private runCleanup(): void {
     if (this.onCleanup) {
       this.onCleanup();
       this.onCleanup = null;

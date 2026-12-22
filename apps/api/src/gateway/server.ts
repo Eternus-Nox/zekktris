@@ -42,6 +42,7 @@ import { db, schema } from '../db';
 import { eq, inArray } from 'drizzle-orm';
 import { log } from '../log';
 import { Connection } from './connection';
+import { FrameBudget, rawFrameBytes } from './frameBudget';
 import { initInternalDispatchBus } from './dispatch';
 import { registry } from './registry';
 import { RESUME_WINDOW_MS } from './resume';
@@ -116,6 +117,9 @@ export function attachGateway(httpServer: HttpServer, opts: GatewayOptions = {})
     // exhaust memory before our parser had a chance to reject. 64KB
     // is comfortable headroom for legitimate use.
     maxPayload: 64 * 1024,
+    // Pings are answered by Connection.pong instead: it charges them to the
+    // socket's frame budget and lets one queued pong answer a burst of pings.
+    autoPong: false,
   });
   registry.init();
   // Consume internal cross-node viewability-invalidation signals so a
@@ -431,7 +435,25 @@ export function attachGateway(httpServer: HttpServer, opts: GatewayOptions = {})
 
     log.debug('gateway: new connection', { sessionId: conn.id, ip: req.socket.remoteAddress });
 
+    // Frames, pings and pongs all draw on one budget per socket
+    // (frameBudget.ts). Over it, the socket closes with 4008 and the app
+    // reconnects through its usual backoff.
+    const budget = new FrameBudget();
+    const overBudget = (bytes: number): boolean => {
+      if (budget.take(bytes)) return false;
+      log.warn('gateway: closing a socket over its frame budget', {
+        sessionId: conn.id,
+        userId: conn.userId?.toString(),
+      });
+      conn.close(CloseCode.RATE_LIMITED, 'rate limited');
+      return true;
+    };
+
     ws.on('message', (raw) => {
+      // ws still delivers what a peer sends after we close (until its close
+      // timeout); none of it is worth parsing.
+      if (conn.isClosed()) return;
+      if (overBudget(rawFrameBytes(raw))) return;
       // A rejection here (e.g. a transient DB error inside the IDENTIFY
       // handler's queries) would otherwise surface as an unhandled
       // rejection, which the process-level handler in index.ts treats
@@ -444,6 +466,18 @@ export function attachGateway(httpServer: HttpServer, opts: GatewayOptions = {})
         });
         conn.close(CloseCode.PROTOCOL_ERROR, 'internal error');
       });
+    });
+
+    ws.on('ping', (data) => {
+      if (conn.isClosed() || overBudget(data.length)) return;
+      conn.pong(data);
+    });
+
+    // The server never pings, so pongs are unsolicited keepalives: allowed,
+    // but not free.
+    ws.on('pong', (data) => {
+      if (conn.isClosed()) return;
+      overBudget(data.length);
     });
 
     ws.on('close', () => {
@@ -492,13 +526,28 @@ async function handleClientFrame(conn: Connection, raw: string): Promise<void> {
 
   switch (frame.op) {
     case GatewayOp.IDENTIFY:
-      await handleIdentify(conn, frame.d as IdentifyPayload | undefined);
+    case GatewayOp.RESUME: {
+      // One handshake per socket at a time (Connection.beginHandshake). A
+      // second IDENTIFY/RESUME while the first still awaits the database is
+      // refused the same way as one after it succeeded. A refused RESUME
+      // releases the slot before the app's follow-up IDENTIFY can arrive.
+      if (!conn.beginHandshake()) {
+        conn.close(CloseCode.ALREADY_AUTHENTICATED, 'already authenticated');
+        return;
+      }
+      try {
+        if (frame.op === GatewayOp.IDENTIFY) {
+          await handleIdentify(conn, frame.d as IdentifyPayload | undefined);
+        } else {
+          await handleResume(conn, frame.d as ResumePayload | undefined);
+        }
+      } finally {
+        conn.endHandshake();
+      }
       return;
+    }
     case GatewayOp.HEARTBEAT:
       handleHeartbeat(conn, frame.d as HeartbeatPayload | undefined);
-      return;
-    case GatewayOp.RESUME:
-      await handleResume(conn, frame.d as ResumePayload | undefined);
       return;
     case GatewayOp.PRESENCE_UPDATE:
       handlePresenceUpdate(conn, frame.d as PresenceUpdatePayload | undefined);
@@ -996,6 +1045,13 @@ function handlePresenceUpdate(conn: Connection, payload: PresenceUpdatePayload |
 
 // ── HEARTBEAT ──────────────────────────────────────────────────────────────
 
+/**
+ * Acked even before IDENTIFY: an app's first heartbeat can go out while its
+ * IDENTIFY is still loading (the web app sends it within 2 s of HELLO), and
+ * the web app also probes with one whenever its window regains focus. Every
+ * app drops a socket whose ack takes over 10 s, so ignoring these would loop
+ * reconnects. Floods are bounded by the frame budget and ack coalescing.
+ */
 function handleHeartbeat(conn: Connection, _payload: HeartbeatPayload | undefined): void {
   conn.noteHeartbeat();
   conn.ackHeartbeat();

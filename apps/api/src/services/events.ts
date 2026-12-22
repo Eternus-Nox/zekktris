@@ -19,11 +19,21 @@
  *   moderation-relevant and the audit log would get noisy.
  */
 
-import { and, desc, eq, gte, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { GatewayEvent } from '@zekktris/shared/events';
+import { Permissions, hasPermission } from '@zekktris/shared/permissions';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
 import { errors } from '../errors';
+import { eventBus } from '../gateway/bus';
+import type { Audience } from '../gateway/types';
 import { writeAudit } from './audit';
+import {
+  computeMemberChannelPermissions,
+  computeMemberGuildPermissions,
+  listViewableGuildChannelIds,
+  listViewableGuildChannelIdsForUsers,
+} from './permissions';
 
 export type EventStatus = 'scheduled' | 'active' | 'completed' | 'canceled';
 export type EventLocationKind = 'voice_channel' | 'external';
@@ -61,6 +71,129 @@ function validateLocationPair(args: {
     if (!args.locationText || args.locationText.trim().length === 0) {
       throw errors.badRequest('external events require a locationText');
     }
+  }
+}
+
+// ── Visibility ──────────────────────────────────────────────────────────────
+//
+// An event held in a voice channel belongs to that channel: its name,
+// description, time and attendees are for the members who can see the
+// channel, as the channel itself is. An event with no channel (external) is
+// for the whole guild. Reads, RSVPs, edits, broadcasts and start pushes all
+// go by this.
+
+/** Channels whose events a member may see: 'all' for owners and admins
+ *  (who see every channel, deleted ones included), else the channels they
+ *  can view. */
+export type EventChannelAccess = 'all' | bigint[];
+
+export async function eventChannelAccess(
+  guildId: bigint,
+  userId: bigint,
+): Promise<EventChannelAccess> {
+  const perms = await computeMemberGuildPermissions(guildId, userId);
+  if (hasPermission(perms, Permissions.ADMINISTRATOR)) return 'all';
+  return listViewableGuildChannelIds(guildId, userId);
+}
+
+type LocatedEvent = Pick<schema.ScheduledEvent, 'guildId' | 'locationChannelId'>;
+
+/** Whether this member may see this event. */
+export async function canSeeEvent(ev: LocatedEvent, userId: bigint): Promise<boolean> {
+  if (ev.locationChannelId === null) return true;
+  const [ch] = await db
+    .select({
+      id: schema.channels.id,
+      guildId: schema.channels.guildId,
+      type: schema.channels.type,
+      parentId: schema.channels.parentId,
+      deletedAt: schema.channels.deletedAt,
+    })
+    .from(schema.channels)
+    .where(eq(schema.channels.id, ev.locationChannelId))
+    .limit(1);
+  if (!ch || ch.guildId !== ev.guildId || ch.deletedAt !== null) {
+    // The channel is gone: only those who see every channel see the event,
+    // so an admin can still move or delete it.
+    const perms = await computeMemberGuildPermissions(ev.guildId, userId);
+    return hasPermission(perms, Permissions.ADMINISTRATOR);
+  }
+  const perms = await computeMemberChannelPermissions(ch.id, userId, ch);
+  return hasPermission(perms, Permissions.VIEW_CHANNEL);
+}
+
+/**
+ * The event, if it is in this guild and this member may see it; 404
+ * otherwise, the same answer as for an event that doesn't exist.
+ */
+export async function getVisibleEvent(
+  guildId: bigint,
+  eventId: bigint,
+  userId: bigint,
+): Promise<schema.ScheduledEvent> {
+  const ev = await getEvent(eventId);
+  if (!ev || ev.guildId !== guildId || !(await canSeeEvent(ev, userId))) {
+    throw errors.notFound('Event');
+  }
+  return ev;
+}
+
+/** Who hears about an event: the members who can see its channel, or the
+ *  whole guild for an event with no channel. */
+export function eventAudience(ev: LocatedEvent): Audience {
+  return ev.locationChannelId !== null
+    ? { kind: 'channel', channelId: ev.locationChannelId, guildId: ev.guildId }
+    : { kind: 'guild', guildId: ev.guildId };
+}
+
+export function publishEventCreate(ev: LocatedEvent, eventDTO: unknown): void {
+  eventBus().publish({
+    t: GatewayEvent.SCHEDULED_EVENT_CREATE,
+    d: eventDTO,
+    audience: eventAudience(ev),
+  });
+}
+
+/**
+ * Broadcast an update. `before` is the event as it was: when the update moved
+ * it to another channel (or between a channel and the whole guild), everyone
+ * who could see it there gets a delete first, so it leaves the lists of the
+ * members who can't see it now. Those who still can get the update right
+ * after it and have it back.
+ */
+export function publishEventUpdate(
+  before: LocatedEvent | null,
+  ev: LocatedEvent & { id: bigint },
+  eventDTO: unknown,
+): void {
+  if (before && before.locationChannelId !== ev.locationChannelId) {
+    publishEventDelete({ ...before, id: ev.id });
+  }
+  eventBus().publish({
+    t: GatewayEvent.SCHEDULED_EVENT_UPDATE,
+    d: eventDTO,
+    audience: eventAudience(ev),
+  });
+}
+
+export function publishEventDelete(ev: LocatedEvent & { id: bigint }): void {
+  eventBus().publish({
+    t: GatewayEvent.SCHEDULED_EVENT_DELETE,
+    d: { event_id: ev.id.toString(), guild_id: ev.guildId.toString() },
+    audience: eventAudience(ev),
+  });
+}
+
+/** The creator or editor has to see the channel they put an event in: the
+ *  event is shown to that channel's viewers, and a hidden channel gets the
+ *  same answer as one that isn't in the guild. */
+async function assertActorSeesChannel(
+  ch: { id: bigint; guildId: bigint | null; type: string; parentId: bigint | null },
+  actorId: bigint,
+): Promise<void> {
+  const perms = await computeMemberChannelPermissions(ch.id, actorId, ch);
+  if (!hasPermission(perms, Permissions.VIEW_CHANNEL)) {
+    throw errors.badRequest('locationChannelId must be a channel in this guild');
   }
 }
 
@@ -106,13 +239,16 @@ export async function createEvent(input: CreateEventInput): Promise<schema.Sched
         id: schema.channels.id,
         guildId: schema.channels.guildId,
         type: schema.channels.type,
+        parentId: schema.channels.parentId,
+        deletedAt: schema.channels.deletedAt,
       })
       .from(schema.channels)
       .where(eq(schema.channels.id, input.locationChannelId))
       .limit(1);
-    if (!ch || ch.guildId !== input.guildId) {
+    if (!ch || ch.guildId !== input.guildId || ch.deletedAt !== null) {
       throw errors.badRequest('locationChannelId must be a channel in this guild');
     }
+    await assertActorSeesChannel(ch, input.creatorId);
     if (ch.type !== 'guild_voice' && ch.type !== 'guild_stage') {
       throw errors.badRequest('locationChannelId must reference a voice or stage channel');
     }
@@ -162,6 +298,9 @@ export interface ListEventsOptions {
   /** Whether to include completed/canceled. Default true.
    *  Set false from "show upcoming" UI. */
   includeArchived?: boolean;
+  /** Only events with no channel or in one of these channels (from
+   *  eventChannelAccess). Filtered in the query, so a page stays full. */
+  channelAccess?: EventChannelAccess;
 }
 
 /**
@@ -183,6 +322,14 @@ export async function listGuildEvents(
   } else if (opts.includeArchived === false) {
     // Default exclusion of terminal states for the "upcoming" view.
     conds.push(inArray(schema.scheduledEvents.status, ['scheduled', 'active'] as EventStatus[]));
+  }
+  if (opts.channelAccess !== undefined && opts.channelAccess !== 'all') {
+    const noChannel = isNull(schema.scheduledEvents.locationChannelId);
+    conds.push(
+      opts.channelAccess.length > 0
+        ? or(noChannel, inArray(schema.scheduledEvents.locationChannelId, opts.channelAccess))!
+        : noChannel,
+    );
   }
 
   return db
@@ -264,14 +411,26 @@ export async function updateEvent(input: UpdateEventInput): Promise<schema.Sched
     if (effKind === 'voice_channel' && effChannelId) {
       const [ch] = await db
         .select({
+          id: schema.channels.id,
           guildId: schema.channels.guildId,
           type: schema.channels.type,
+          parentId: schema.channels.parentId,
+          deletedAt: schema.channels.deletedAt,
         })
         .from(schema.channels)
         .where(eq(schema.channels.id, effChannelId))
         .limit(1);
       if (!ch || ch.guildId !== input.guildId) {
         throw errors.badRequest('locationChannelId must be a channel in this guild');
+      }
+      // Moving the event to a channel needs that channel to be live and
+      // visible to the editor. Leaving it where it is stays allowed, so an
+      // edit to the name of an event whose channel was deleted still works.
+      if (effChannelId !== existing.locationChannelId) {
+        if (ch.deletedAt !== null) {
+          throw errors.badRequest('locationChannelId must be a channel in this guild');
+        }
+        await assertActorSeesChannel(ch, input.actorId);
       }
       if (ch.type !== 'guild_voice' && ch.type !== 'guild_stage') {
         throw errors.badRequest('locationChannelId must reference a voice or stage channel');
@@ -351,7 +510,12 @@ function resolveUpdateAuditAction(input: UpdateEventInput): string {
   return 'event.update';
 }
 
-export async function deleteEvent(eventId: bigint, guildId: bigint, actorId: bigint): Promise<void> {
+/** Delete an event. Returns where it was, for the delete broadcast. */
+export async function deleteEvent(
+  eventId: bigint,
+  guildId: bigint,
+  actorId: bigint,
+): Promise<{ id: bigint; guildId: bigint; locationChannelId: bigint | null }> {
   const result = await db
     .delete(schema.scheduledEvents)
     .where(
@@ -360,8 +524,13 @@ export async function deleteEvent(eventId: bigint, guildId: bigint, actorId: big
         eq(schema.scheduledEvents.guildId, guildId),
       ),
     )
-    .returning({ id: schema.scheduledEvents.id });
-  if (result.length === 0) throw errors.notFound('Event');
+    .returning({
+      id: schema.scheduledEvents.id,
+      guildId: schema.scheduledEvents.guildId,
+      locationChannelId: schema.scheduledEvents.locationChannelId,
+    });
+  const deleted = result[0];
+  if (!deleted) throw errors.notFound('Event');
   await writeAudit({
     guildId,
     actorId,
@@ -369,6 +538,7 @@ export async function deleteEvent(eventId: bigint, guildId: bigint, actorId: big
     targetType: 'scheduled_event',
     targetId: eventId,
   });
+  return deleted;
 }
 
 // ── RSVPs ───────────────────────────────────────────────────────────────────
@@ -501,8 +671,8 @@ export async function getUserRsvp(eventId: bigint, userId: bigint): Promise<Rsvp
  * mark them complete manually. The matching WHERE clause excludes
  * them via `end_at IS NOT NULL`.
  *
- * After the bulk UPDATEs, we fan out scheduledEventUpdate broadcasts
- * to each affected guild so connected clients see the status flip
+ * After the bulk UPDATEs, we fan out publishEventUpdate broadcasts
+ * (each to its event's audience) so connected clients see the status flip
  * in real time. We batch-load creators with a single IN-clause
  * query rather than one per event, keeping the sweep cheap even
  * when many events transition at once. RSVP counts/myRsvp are NOT
@@ -562,11 +732,10 @@ export async function runEventStatusSweep(): Promise<{
       creatorMap = new Map(rows.map((u) => [u.id, u]));
     }
     const { toScheduledEvent } = await import('../lib/dto');
-    const dispatch = await import('../gateway/dispatch');
     for (const ev of all) {
       const creator = ev.creatorId ? creatorMap.get(ev.creatorId) ?? null : null;
       const dto = toScheduledEvent(ev, creator);
-      dispatch.scheduledEventUpdate(dto, ev.guildId);
+      publishEventUpdate(null, ev, dto);
     }
   }
 
@@ -626,6 +795,29 @@ async function sendEventStartPushes(activated: schema.ScheduledEvent[]): Promise
         );
       if (rsvps.length === 0) continue;
 
+      // Only RSVPers who may still see the event: members of the guild and,
+      // for an event in a channel, those who can view that channel. The push
+      // carries the event's name.
+      const rsvperIds = rsvps.map((r) => r.userId);
+      let recipients: bigint[];
+      if (ev.locationChannelId !== null) {
+        const channelId = ev.locationChannelId;
+        const viewable = await listViewableGuildChannelIdsForUsers(ev.guildId, rsvperIds);
+        recipients = rsvperIds.filter((id) => viewable.get(id)?.has(channelId));
+      } else {
+        const memberRows = await db
+          .select({ userId: schema.guildMembers.userId })
+          .from(schema.guildMembers)
+          .where(
+            and(
+              eq(schema.guildMembers.guildId, ev.guildId),
+              inArray(schema.guildMembers.userId, rsvperIds),
+            ),
+          );
+        recipients = memberRows.map((m) => m.userId);
+      }
+      if (recipients.length === 0) continue;
+
       const guildName = guildNameMap.get(ev.guildId) ?? 'a server';
       const title = `${guildName}: Event starting now`;
       const body =
@@ -646,10 +838,7 @@ async function sendEventStartPushes(activated: schema.ScheduledEvent[]): Promise
       // Bulk fan-out across recipients of THIS event: one token query per
       // transport + a bounded send burst, instead of 3×N token queries and an
       // unbounded burst. The payload is identical for every RSVPer.
-      await sendToUsers(
-        rsvps.map((r) => r.userId),
-        () => payload,
-      ).catch(() => {
+      await sendToUsers(recipients, () => payload).catch(() => {
         // Best-effort; sendToUsers isolates per-subscription failures.
       });
     } catch {

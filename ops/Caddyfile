@@ -29,13 +29,23 @@
 	#   :5550             → plain HTTP on any host (LAN / behind a tunnel)
 
 	# Caddy's own log (stderr, JSON). A failed proxied request (a 502 while
-	# the api restarts, say) is logged here with its full URI, so the webhook
-	# token is masked the same way as in the access log at the bottom.
+	# the api restarts, say) is logged here with its full URI and headers, so
+	# the same secrets are masked as in the access log at the bottom (see the
+	# note there).
 	log default {
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp ^(/api/webhooks/[^/?]+/)[^/?]+ ${1}REDACTED
+				request>uri multi_regexp {
+					regexp ^(/api/webhooks/[^/?]+/)[^/?]+ ${1}REDACTED
+					regexp ^(/cdn/[0-9]+/)[A-Za-z0-9_-]{22}/ ${1}REDACTED/
+					regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+				}
+				request>headers>Referer multi_regexp {
+					regexp (/cdn/[0-9]+/)[A-Za-z0-9_-]{22}/ ${1}REDACTED/
+					regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+				}
+				resp_headers>Location regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
 			}
 		}
 	}
@@ -145,10 +155,19 @@
 	# /gateway its own block so the websocket upgrade is explicit.
 
 	# ── CDN media (served directly by Caddy) ───────────────────────────
-	# Uploaded files are content-addressed (/cdn/<id>/<file>) and
-	# immutable, so Caddy can serve them straight off the upload volume —
-	# taking all media bandwidth OFF the Node API (Caddy's file_server is
-	# far more efficient: sendfile, range requests, no event-loop cost).
+	# Uploaded files never change at a given URL (/cdn/<id>/<key>/<file>;
+	# older files /cdn/<id>/<file>), so Caddy can serve them straight off
+	# the upload volume — taking all media bandwidth OFF the Node API
+	# (Caddy's file_server is far more efficient: sendfile, range requests,
+	# no event-loop cost). <key> is random (services/uploads.ts): the URL
+	# is the only thing guarding a private file, and the key is the part of
+	# it that can't be guessed.
+	#
+	# CACHING is `private`: browsers keep a file for a year, shared caches
+	# (Cloudflare in front of zekktris.com) keep nothing. With `public`, a
+	# deleted or moderated attachment kept being served from the edge for
+	# up to a year; now it stops once it is gone from disk. routes/cdn.ts
+	# sends the same header for files the API serves.
 	#
 	# SAFETY: the upload volume is mounted read-only at /srv/cdn (see
 	# docker-compose). The global `nosniff` header above already applies.
@@ -166,7 +185,7 @@
 		root * /srv
 		@cdnfile file
 		handle @cdnfile {
-			header Cache-Control "public, max-age=31536000, immutable"
+			header Cache-Control "private, max-age=31536000, immutable"
 			# DEFAULT-DENY, mirroring the API's INLINE_SAFE_MIME allow-list in
 			# routes/cdn.ts. This was previously a deny-list of dangerous
 			# extensions, which had two holes the Node handler does not:
@@ -318,12 +337,29 @@
 	# in the path, Discord-style, so the token segment is masked before the
 	# line is written: anyone who can read the logs could otherwise post as
 	# that webhook. (Caddy already redacts Authorization and Cookie headers.)
+	#
+	# Reset-password, verify-email and confirm-email links carry theirs as
+	# ?token= (a reset token is a 60-minute account takeover), and LiveKit's
+	# signaling socket as ?access_token=. Those are masked in the URI, in the
+	# Referer header (the reset page keeps the token in its address, so every
+	# same-origin request it makes repeats it as the Referer; a photo opened in
+	# its own tab does the same with the key in its address) and in Location
+	# (the automatic http->https redirect echoes the whole URI back).
 	log {
 		output stdout
 		format filter {
 			wrap console
 			fields {
-				request>uri regexp ^(/api/webhooks/[^/?]+/)[^/?]+ ${1}REDACTED
+				request>uri multi_regexp {
+					regexp ^(/api/webhooks/[^/?]+/)[^/?]+ ${1}REDACTED
+					regexp ^(/cdn/[0-9]+/)[A-Za-z0-9_-]{22}/ ${1}REDACTED/
+					regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+				}
+				request>headers>Referer multi_regexp {
+					regexp (/cdn/[0-9]+/)[A-Za-z0-9_-]{22}/ ${1}REDACTED/
+					regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+				}
+				resp_headers>Location regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
 			}
 		}
 	}

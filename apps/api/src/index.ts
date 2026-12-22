@@ -27,6 +27,7 @@ import { sweepPets } from './services/pets';
 import { pruneDeadInvites } from './services/invites';
 import { sweepParentLinksByAge } from './services/supervisionAgeSweep';
 import { refreshDiscoverableMemberCounts } from './services/discovery';
+import { startCdnRekey } from './services/cdnRekey';
 import { initClusterIdentity, startLeaderElection, releaseCluster } from './cluster';
 import { leaderInterval, leaderTimeout } from './lib/leaderTimers';
 
@@ -131,12 +132,20 @@ async function main(): Promise<void> {
   // deletion (INACTIVITY_TTL_DAYS=0) must not also lose session cleanup.
   // Same error-isolation pattern: a purge failure logs and continues.
   const sweepIntervalMs = env.INACTIVITY_SWEEP_INTERVAL_HOURS * 60 * 60 * 1000;
-  const runSessionPurge = () =>
+  const runSessionPurge = () => {
     void purgeExpiredSessions()
       .then((n) => {
         if (n > 0) log.info('expired sessions purged', { count: n });
       })
       .catch((err) => log.error('session purge failed', { err }));
+    // Web Push endpoints a sign-out dropped, once too old to take back.
+    void import('./services/push')
+      .then(({ purgeDroppedPushEndpoints }) => purgeDroppedPushEndpoints())
+      .then((n) => {
+        if (n > 0) log.info('dropped push endpoints purged', { count: n });
+      })
+      .catch((err) => log.error('dropped push endpoint purge failed', { err }));
+  };
   leaderTimeout(runSessionPurge, 5 * 60 * 1000);
   const sessionPurgeTimer = leaderInterval(runSessionPurge, sweepIntervalMs);
 
@@ -509,6 +518,7 @@ async function main(): Promise<void> {
         if (due.length === 0) return;
         let sent = 0;
         let failed = 0;
+        let postponed = 0;
 
         // Load each due row's channel once per tick so we can pass
         // guildId to createMessage. We don't batch the lookup
@@ -546,7 +556,8 @@ async function main(): Promise<void> {
             // have been banned, kicked, muted, timed out or blocked since
             // scheduling), then creates + broadcasts the message. A
             // failure lands in the catch below: attempts bump + lastError
-            // surfaces to the user's scheduled-messages list.
+            // surfaces to the user's scheduled-messages list (unless the
+            // server was just too busy to check it: then it waits a poll).
             await scheduledSvc.fireScheduled({
               row,
               channel,
@@ -556,18 +567,18 @@ async function main(): Promise<void> {
             await scheduledSvc.completeScheduled(row.id);
             sent++;
           } catch (err) {
-            const msg =
-              err instanceof Error ? err.message : 'Unknown send error';
-            await scheduledSvc
-              .failScheduled(row.id, msg)
-              .catch(() => undefined);
-            failed++;
+            const outcome = await scheduledSvc
+              .recordFireFailure(row.id, err)
+              .catch(() => 'failed' as const);
+            if (outcome === 'postponed') postponed++;
+            else failed++;
           }
         }
         log.info('scheduled message sweep', {
           due: due.length,
           sent,
           failed,
+          postponed,
         });
       } catch (err) {
         log.error('scheduled message sweep failed', { err });
@@ -700,6 +711,16 @@ async function main(): Promise<void> {
     log.info('attachment retention sweep disabled (ATTACHMENT_RETENTION_DAYS=0)');
   }
 
+  // ── Re-key of older message attachments ────────────────────────────────
+  //
+  // Moves message attachments saved before storage keys existed under a
+  // random key, so none is left at a guessable /cdn/<id>/<name> URL (see
+  // services/cdnRekey.ts). Starts 30s after boot in the background and never
+  // holds up startup or health checks. One replica works at a time under a
+  // Postgres lock of its own rather than the Redis leader lease, so a Redis
+  // outage doesn't hold back a security fix.
+  const cdnRekey = startCdnRekey();
+
   // ── Graceful shutdown ──────────────────────────────────────────────────
 
   let shuttingDown = false;
@@ -737,6 +758,9 @@ async function main(): Promise<void> {
     clearInterval(threadArchiveSweepTimer);
     if (attachmentGcTimer) clearInterval(attachmentGcTimer);
     if (retentionTimer) clearInterval(retentionTimer);
+    // Stops the re-key between two attachments; awaited before the database
+    // closes, below, so the one in hand finishes.
+    const cdnRekeyStopped = cdnRekey.stop();
 
     // Close all gateway connections first; they're the long-lived ones.
     detachGateway();
@@ -775,6 +799,8 @@ async function main(): Promise<void> {
       server.close(() => resolve());
       (server as unknown as { closeIdleConnections?: () => void }).closeIdleConnections?.();
     });
+
+    await cdnRekeyStopped;
 
     try {
       await closeDb();

@@ -174,6 +174,9 @@ private fun PermOverrideSheet(store: AppStore, channelId: String, role: Role, gu
     var allow by remember { mutableStateOf(Permissions.parse(existing?.allow)) }
     var deny by remember { mutableStateOf(Permissions.parse(existing?.deny)) }
     var busy by remember { mutableStateOf(false) }
+    // Why the server refused, shown above the buttons; the sheet stays open.
+    var error by remember { mutableStateOf<String?>(null) }
+    val finish: (String?) -> Unit = { reason -> busy = false; error = reason; if (reason == null) onDone() }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -196,13 +199,19 @@ private fun PermOverrideSheet(store: AppStore, channelId: String, role: Role, gu
                     }
                 }
             }
+            error?.let { Text(it, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 13.sp) }
             PrimaryButton(if (busy) "Saving…" else "Save override", enabled = !busy) {
                 busy = true
-                store.setChannelPermission(channelId, role.id, "role", Permissions.serialize(allow), Permissions.serialize(deny)) { onDone() }
+                error = null
+                store.setChannelPermission(channelId, role.id, "role", Permissions.serialize(allow), Permissions.serialize(deny), finish)
             }
             if (existing != null) {
                 Text("Remove override", color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(ZkStatus.dangerSoft.copy(alpha = 0.12f)).clickable { store.clearChannelPermission(channelId, role.id, "role") { onDone() } }.padding(vertical = 11.dp))
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(ZkStatus.dangerSoft.copy(alpha = 0.12f)).clickable(enabled = !busy) {
+                        busy = true
+                        error = null
+                        store.clearChannelPermission(channelId, role.id, "role", finish)
+                    }.padding(vertical = 11.dp))
             }
         }
     }

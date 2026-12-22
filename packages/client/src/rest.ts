@@ -522,8 +522,15 @@ export class RestClient {
       // auth and we never had one), try to refresh and replay the
       // request with the new token. /auth/refresh itself is exempt
       // — refreshing a refresh would be silly and would loop.
+      // Not for a wrong password on a step-up route (INVALID_CREDENTIALS):
+      // the token was fine, and a replay would spend a second of the
+      // account's few step-up tries on the same wrong answer.
+      const credentialsRefused =
+        (parsed as { error?: { code?: string } } | undefined)?.error?.code ===
+        'INVALID_CREDENTIALS';
       if (
         res.status === 401 &&
+        !credentialsRefused &&
         !isRetry &&
         token !== null &&
         !path.startsWith('/auth/refresh') &&
@@ -717,7 +724,10 @@ export class RestClient {
     return this.request('GET', '/auth/email-verification-required');
   }
 
-  /** Consume a signup verification token (from the emailed link). */
+  /** Consume a signup verification token (from the emailed link). Only the
+      account's own session can: signed out the server answers 401
+      SIGN_IN_TO_VERIFY, signed in as another account 403 WRONG_ACCOUNT, and
+      neither uses the link up. */
   verifyEmail(token: string): Promise<{ ok: boolean }> {
     return this.request('POST', '/auth/verify-email', { token });
   }
@@ -729,9 +739,15 @@ export class RestClient {
 
   /** Correct the email on a NOT-YET-VERIFIED account (escape hatch for a
       typo at signup) and re-send the verification link. Verified accounts
-      must use the password-gated change-email flow instead. */
-  changeUnverifiedEmail(email: string): Promise<{ ok: boolean; email: string }> {
-    return this.request('POST', '/auth/change-unverified-email', { email });
+      must use the password-gated change-email flow instead. Needs the
+      current password, and with 2FA on a TOTP or recovery code: without one
+      the server answers 400 with `details.requires2FA`. */
+  changeUnverifiedEmail(input: {
+    email: string;
+    currentPassword: string;
+    code?: string;
+  }): Promise<{ ok: boolean; email: string }> {
+    return this.request('POST', '/auth/change-unverified-email', input);
   }
 
   // ── Users ───────────────────────────────────────────────────────────────
@@ -876,12 +892,14 @@ export class RestClient {
    * same complexity rules as signup). `revokeOtherSessions` defaults
    * true server-side — strongly recommended after a password change
    * since old sessions might be on devices the user no longer
-   * controls.
+   * controls. `registersPushAgain`: the caller sends this device's push
+   * registration again afterwards, so the server may drop it with the others'.
    */
   changePassword(input: {
     currentPassword: string;
     newPassword: string;
     revokeOtherSessions?: boolean;
+    registersPushAgain?: boolean;
   }): Promise<{ ok: boolean; revokedSessions?: number }> {
     return this.request('POST', '/users/@me/password', input);
   }
@@ -921,9 +939,11 @@ export class RestClient {
     return this.request('DELETE', `/users/@me/sessions/${id}`);
   }
 
-  /** Revoke every session except the current one. */
-  revokeOtherSessions(): Promise<{ ok: boolean }> {
-    return this.request('DELETE', '/users/@me/sessions');
+  /** Revoke every session except the current one. `registersPushAgain` as in
+      changePassword. */
+  revokeOtherSessions(input: { registersPushAgain?: boolean } = {}): Promise<{ ok: boolean }> {
+    const query = input.registersPushAgain ? '?registersPushAgain=true' : '';
+    return this.request('DELETE', `/users/@me/sessions${query}`);
   }
 
   // ── Bots ──────────────────────────────────────────────────────────────
@@ -1368,6 +1388,11 @@ export class RestClient {
           browser's own PushSubscription.endpoint to find its row. */
       endpointHash: string;
     }>;
+    /** Hex SHA-256 of this account's Web Push endpoints whose rows a sign-out
+        deleted lately: a browser that finds its own here registers it again
+        (at its next sign-in or app start, or after signing the others out; see
+        the web app's pushResync). Absent from older servers. */
+    droppedEndpointHashes?: string[];
   }> {
     return this.request('GET', '/users/@me/push-subscriptions');
   }
@@ -2395,9 +2420,10 @@ export class RestClient {
 
   /**
    * List per-channel overrides. Requires MANAGE_ROLES on the guild.
-   * Returned overrides are NOT sorted — the resolver applies them in
-   * a specific order (everyone → roles by ascending position → member),
-   * but for editing purposes we display them grouped by target type.
+   * Returned roles first (@everyone leading, its id being the guild's,
+   * the smallest), then members, each by id. That is not the order the
+   * resolver applies them in (everyone → roles by ascending position →
+   * member); for editing we display them grouped by target type.
    */
   listChannelOverrides(channelId: string): Promise<{ overrides: PermissionOverride[] }> {
     return this.request('GET', `/channels/${channelId}/permissions`);
@@ -2423,6 +2449,16 @@ export class RestClient {
     type: 'role' | 'member',
   ): Promise<{ ok: boolean }> {
     return this.request('DELETE', `/channels/${channelId}/permissions/${targetId}?type=${type}`);
+  }
+
+  /**
+   * Remove every override on a channel in one request, so it inherits its
+   * category's permissions ("Sync to category"). All or nothing: if the
+   * caller may not remove one of them, none is removed and the error is
+   * the one deleting that override alone would give.
+   */
+  syncChannelPermissionsToCategory(channelId: string): Promise<{ ok: boolean; removed: number }> {
+    return this.request('DELETE', `/channels/${channelId}/permissions`);
   }
 
   // ── Voice ───────────────────────────────────────────────────────────────
