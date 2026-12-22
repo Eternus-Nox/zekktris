@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { ResumeBuffer } from '../src/gateway/resume';
+import { ResumeBuffer, withSeq } from '../src/gateway/resume';
 
 describe('ResumeBuffer', () => {
   it('returns frames strictly after a seq, in order', () => {
@@ -24,6 +24,17 @@ describe('ResumeBuffer', () => {
     expect(b.canResume(4, connSeq)).toBe(true); // exactly firstSeq-1
     expect(b.canResume(3, connSeq)).toBe(false); // before firstSeq-1 → gap too large
     expect(b.canResume(8, connSeq)).toBe(false); // client ahead of server → bogus
+  });
+
+  it('holds an event many got once, and gives it back with each one’s own number', () => {
+    const [a, b] = [new ResumeBuffer(), new ResumeBuffer()];
+    const event = '{"op":0,"t":"MESSAGE_CREATE","d":{"content":"}\\"s\\":1"}}';
+    a.appendShared(7, event, 1000);
+    b.append(1, '{"op":0,"t":"X","d":1,"s":1}', 1000);
+    b.appendShared(2, event, 1000);
+    expect(a.framesAfter(6)).toEqual([withSeq(event, 7)]);
+    expect(b.framesAfter(0)).toEqual(['{"op":0,"t":"X","d":1,"s":1}', withSeq(event, 2)]);
+    expect(JSON.parse(withSeq(event, 7))).toEqual({ op: 0, t: 'MESSAGE_CREATE', d: { content: '}"s":1' }, s: 7 });
   });
 
   it('empty buffer can only resume a fully-caught-up client', () => {

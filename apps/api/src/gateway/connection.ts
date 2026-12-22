@@ -34,7 +34,7 @@ import {
   helloFrame,
   heartbeatAckFrame,
 } from './types';
-import { ResumeBuffer } from './resume';
+import { ResumeBuffer, withSeq } from './resume';
 import { OUTBOUND_BUFFER_CAP_BYTES } from './frameBudget';
 import { log } from '../log';
 
@@ -433,7 +433,9 @@ export class Connection {
       this.seq++;
       const outgoing = { ...frame, s: this.seq };
       const json = JSON.stringify(outgoing, jsonReplacer);
-      this.resumeBuffer?.append(this.seq, json, Date.now());
+      // Not READY: a client that didn't get it doesn't know the session it
+      // would ask for, and it can be a megabyte.
+      if (frame.t !== 'READY') this.resumeBuffer?.append(this.seq, json, Date.now());
       if (this.detached) return; // no live socket; buffered for replay only
       if (!this.canWrite()) return;
       // READY grows with the account; it's allowed on top of the outbound cap.
@@ -490,14 +492,11 @@ export class Connection {
     // detached — that's exactly how events occurring DURING a disconnect gap
     // get captured for replay on RESUME.
     this.seq++;
-    // partialJson is guaranteed to end with `}` (it's a JSON object).
-    // Splice the seq just before the close brace.
-    const final = partialJson.slice(0, -1) + ',"s":' + this.seq + '}';
-    this.resumeBuffer?.append(this.seq, final, Date.now());
+    this.resumeBuffer?.appendShared(this.seq, partialJson, Date.now());
     if (this.detached) return; // no live socket; buffered for replay only
     if (!this.canWrite()) return;
     try {
-      this.ws.send(final);
+      this.ws.send(withSeq(partialJson, this.seq));
     } catch {
       this.close(CloseCode.PROTOCOL_ERROR, 'send failed');
     }

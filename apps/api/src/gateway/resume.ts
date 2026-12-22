@@ -3,8 +3,11 @@
  * ----------------------
  * Per-session replay buffer + the bounds that make it safe.
  *
- * The buffer holds the exact JSON of DISPATCH frames we sent (or would have
- * sent) to one connection, each tagged with its sequence number. Because we
+ * The buffer holds the JSON of DISPATCH frames we sent (or would have sent) to
+ * one connection, each tagged with its sequence number. An event that went to
+ * many is held once: every buffer points to the same text, without the number,
+ * which is put in again on replay. (A copy each made a thousand people cost
+ * half a gigabyte after ten minutes of chat.) Because we
  * buffer what was ALREADY permission-filtered for that connection at fan-out
  * time, replay is inherently visibility-correct — we never re-filter, we just
  * re-send the same bytes in order.
@@ -33,11 +36,11 @@ export const RESUME_MAX_FRAMES = 1024;
 export const RESUME_MAX_AGE_MS = 3 * 60 * 1000;
 
 /** Per-buffer byte budget. The frame-count cap alone leaves worst-case
- *  memory unbudgeted — each entry is a fully-materialized, per-connection-
- *  unique JSON string that can be multi-KB (long messages, embeds), so
- *  under a mass disconnect 20k retained sessions × 1024 frames had no byte
- *  ceiling. Exceeding the budget drops oldest-first, exactly like the
- *  count overflow (that prefix simply becomes un-resumable). */
+ *  memory unbudgeted — an entry can be multi-KB (long messages, embeds), and
+ *  events for one person alone are held by nobody else, so under a mass
+ *  disconnect 20k retained sessions × 1024 frames had no byte ceiling.
+ *  Exceeding the budget drops oldest-first, exactly like the count overflow
+ *  (that prefix simply becomes un-resumable). */
 export const RESUME_MAX_BYTES = 256 * 1024;
 
 /** How long the registry keeps a detached session around for a possible
@@ -52,8 +55,16 @@ export const RESUME_MAX_DETACHED_SESSIONS = 20_000;
 
 interface BufferedFrame {
   seq: number;
+  /** The whole frame, or with `shared` the frame without its number. */
   json: string;
+  shared: boolean;
   at: number;
+}
+
+/** The frame that carries `partialJson` as number `seq`. `partialJson` is a
+ *  DISPATCH frame without its `s`, so it ends with the frame's `}`. */
+export function withSeq(partialJson: string, seq: number): string {
+  return partialJson.slice(0, -1) + ',"s":' + seq + '}';
 }
 
 export class ResumeBuffer {
@@ -71,8 +82,17 @@ export class ResumeBuffer {
   /** Record a frame we sent (or buffered while detached). `now` is injected
    *  so tests are deterministic. Prunes by age, count, and bytes. */
   append(seq: number, json: string, now: number): void {
-    this.frames.push({ seq, json, at: now });
-    this.bytes += json.length;
+    this.push({ seq, json, shared: false, at: now }, now);
+  }
+
+  /** The same for a frame many got, as one text without a number (`withSeq`). */
+  appendShared(seq: number, partialJson: string, now: number): void {
+    this.push({ seq, json: partialJson, shared: true, at: now }, now);
+  }
+
+  private push(frame: BufferedFrame, now: number): void {
+    this.frames.push(frame);
+    this.bytes += frame.json.length;
     // Prune by age from the front (frames are append-only ascending in time).
     const cutoff = now - this.maxAgeMs;
     let drop = 0;
@@ -134,7 +154,7 @@ export class ResumeBuffer {
   framesAfter(afterSeq: number): string[] {
     const out: string[] = [];
     for (const f of this.frames) {
-      if (f.seq > afterSeq) out.push(f.json);
+      if (f.seq > afterSeq) out.push(f.shared ? withSeq(f.json, f.seq) : f.json);
     }
     return out;
   }
