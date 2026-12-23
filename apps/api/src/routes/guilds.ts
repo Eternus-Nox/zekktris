@@ -1292,7 +1292,7 @@ const patchRoleSchema = z
     permissions: permissionsSchema.optional(),
     hoist: z.boolean().optional(),
     mentionable: z.boolean().optional(),
-    position: z.number().int().min(1).optional(),
+    position: int32().min(1).optional(),
     /** Toggle whether members can grant/revoke this role themselves
      *  via the self-assign endpoint. @everyone and managed roles are
      *  blocked at the service layer. */

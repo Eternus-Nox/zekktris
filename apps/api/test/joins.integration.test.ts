@@ -4,15 +4,18 @@
  */
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db, schema } from '../src/db';
 import { env } from '../src/env';
 import { eventBus, setEventBus } from '../src/gateway/bus';
+import { banMember, isBanned } from '../src/services/bans';
+import { addBotToGuild } from '../src/services/bots';
 import { joinPublic } from '../src/services/discovery';
+import { leaveGuild, transferGuildOwnership } from '../src/services/guilds';
 import { acceptInvite, joinGuildByApproval } from '../src/services/invites';
 import { announceJoin, announceLeave } from '../src/services/joins';
-import { kickMember } from '../src/services/members';
+import { getMember, kickMember } from '../src/services/members';
 import * as permissions from '../src/services/permissions';
 import * as voice from '../src/services/voice';
 import { addMember, cleanupAll, createChannel, createGuild, createUser } from './seed';
@@ -70,6 +73,72 @@ describe.runIf(dbReady)('joining and leaving', () => {
     }
     const [invite] = await db.select().from(schema.invites).where(eq(schema.invites.code, code));
     expect(invite!.uses).toBe(1);
+  });
+
+  /** Everyone may walk in. */
+  const open = (guildId: bigint, more: Partial<typeof schema.guilds.$inferInsert> = {}) =>
+    db.update(schema.guilds).set({ discoverable: true, ...more }).where(eq(schema.guilds.id, guildId));
+
+  it('who is banned while they join is out', async () => {
+    const { owner, guildId } = await server();
+    await open(guildId);
+    const [code, channelId] = [`banned-${guildId}`, await createChannel(guildId)];
+    await db.insert(schema.invites).values({ code, guildId, channelId, inviterId: owner });
+    const ways: Array<(userId: bigint) => Promise<unknown>> = [
+      (userId) => acceptInvite(code, userId),
+      (userId) => joinPublic({ guildId, userId }),
+      (userId) => joinGuildByApproval(guildId, userId),
+    ];
+    for (let n = 0; n < 60; n++) {
+      const person = await createUser();
+      const ban = async () => {
+        await new Promise((resolve) => setTimeout(resolve, n % 7));
+        await banMember({ guildId, userId: person, actorId: owner });
+      };
+      await Promise.allSettled([ways[n % ways.length]!(person), ban()]);
+      expect([await isBanned(guildId, person), await getMember(guildId, person)], `round ${n}`).toEqual([true, null]);
+    }
+  });
+
+  it('a server has its owner in it, whatever happens while it is handed over', async () => {
+    for (let n = 0; n < 30; n++) {
+      const { owner, person, guildId } = await server();
+      const out = [
+        () => leaveGuild(guildId, person),
+        () => kickMember({ guildId, userId: person, actorId: owner }),
+        () => banMember({ guildId, userId: person, actorId: owner }),
+      ][n % 3]!;
+      await Promise.allSettled([transferGuildOwnership(guildId, owner, person), out()]);
+      const [guild] = await db.select().from(schema.guilds).where(eq(schema.guilds.id, guildId));
+      expect(await getMember(guildId, guild!.ownerId), `round ${n}`).not.toBeNull();
+    }
+  });
+
+  it('a server that too many join in a short time closes itself', async () => {
+    const { guildId } = await server();
+    // Two are in already.
+    await open(guildId, { joinRateLimitCount: 5, joinRateLimitSeconds: 60 });
+    const people = await Promise.all(Array.from({ length: 9 }, () => createUser()));
+    const taps = await Promise.allSettled(people.map((userId) => joinPublic({ guildId, userId })));
+    expect(taps.filter((tap) => tap.status === 'fulfilled')).toHaveLength(3);
+    const reasons = taps.flatMap((tap) => (tap.status === 'rejected' ? [tap.reason.details?.raidBlocked] : []));
+    expect(reasons.toSorted()).toEqual([...Array(5).fill('raid_mode'), 'raid_rate']);
+    const [guild] = await db.select().from(schema.guilds).where(eq(schema.guilds.id, guildId));
+    expect(guild!.raidModeEnabled).toBe(true);
+    expect(told.filter((t) => t === 'GUILD_UPDATE')).toHaveLength(1);
+    const noted = await db.select().from(schema.auditLogEntries).where(and(eq(schema.auditLogEntries.guildId, guildId), eq(schema.auditLogEntries.action, 'guild.update')));
+    expect(noted.map(({ actorId, changes }) => ({ actorId, changes }))).toEqual([{ actorId: null, changes: { raidModeEnabled: true } }]);
+  });
+
+  it('a bot that was banned stays out until the ban is lifted', async () => {
+    const { owner, guildId } = await server();
+    const bot = await createUser();
+    await db.update(schema.users).set({ isBot: true, botOwnerId: owner }).where(eq(schema.users.id, bot));
+    const add = () => addBotToGuild({ botId: bot, guildId, actorId: owner });
+    await add();
+    await banMember({ guildId, userId: bot, actorId: owner });
+    await expect(add()).rejects.toMatchObject({ status: 403 });
+    expect(await getMember(guildId, bot)).toBeNull();
   });
 
   it('who joins gets the server and its events', async () => {

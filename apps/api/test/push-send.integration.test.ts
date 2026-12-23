@@ -195,11 +195,14 @@ describe.runIf(dbReady)('sending push notifications', () => {
     const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
     try {
       // Answered or not makes no difference: it held its place all the same.
-      const slowly = (url: string) => {
-        if (url === endpoint) now += 9_000;
-        return url === endpoint && h.posts.length % 2 === 0
-          ? Promise.reject(new DOMException('late', 'TimeoutError'))
-          : Promise.resolve(201);
+      const slowly = async (url: string) => {
+        if (url !== endpoint) return 201;
+        const late = h.posts.length % 2 === 0;
+        // Once the quick one is done, whichever began first: they share a clock.
+        await new Promise((resolve) => setImmediate(resolve));
+        now += 9_000;
+        if (late) throw new DOMException('late', 'TimeoutError');
+        return 201;
       };
       h.answer = slowly;
       const rounds = async (n: number) => {

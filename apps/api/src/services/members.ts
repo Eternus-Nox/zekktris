@@ -8,7 +8,7 @@
  * by creation time, but we order by joinedAt; ties broken by userId).
  */
 
-import { and, asc, eq, gt, inArray, isNull } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
@@ -29,6 +29,13 @@ export async function purgeMemberGuildState(
   guildId: bigint,
   userId: bigint,
 ): Promise<void> {
+  // It may have been handed to them a moment ago, and a server has its owner
+  // in it.
+  const [guild] = await tx
+    .select({ ownerId: schema.guilds.ownerId })
+    .from(schema.guilds)
+    .where(eq(schema.guilds.id, guildId));
+  if (guild?.ownerId === userId) throw errors.forbidden('Cannot act on the guild owner');
   await tx
     .delete(schema.memberRoles)
     .where(
@@ -51,6 +58,17 @@ export async function purgeMemberGuildState(
         ),
       ),
     );
+}
+
+/**
+ * For whoever lets this person into the server or bans them from it: one
+ * after the other, until the end of the transaction. At the same moment each
+ * would miss what the other does, and someone banned would be a member.
+ */
+export async function holdMembership(tx: Tx, guildId: bigint, userId: bigint): Promise<void> {
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended(${`member:${guildId}:${userId}`}, 0))`,
+  );
 }
 
 export async function getMember(guildId: bigint, userId: bigint) {
