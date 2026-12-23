@@ -225,7 +225,7 @@ export async function acceptInvite(
     if (!opts?.skipSupervisionCheck) {
       // Blanket capability gate: an unlinked minor (or a linked child whose
       // guardian disabled joining) can't join servers at all.
-      const restr = await supervision.getEffectiveRestrictions(userId);
+      const restr = await supervision.getEffectiveRestrictions(userId, tx);
       if (restr && !restr.allowJoinGuilds) {
         throw new AppError(
           'FORBIDDEN',
@@ -234,7 +234,7 @@ export async function acceptInvite(
         );
       }
       // Per-guild blocklist the guardian set for this specific server.
-      const blocked = await supervision.isGuildBlockedForChild(userId, invite.guildId);
+      const blocked = await supervision.isGuildBlockedForChild(userId, invite.guildId, tx);
       if (blocked) {
         throw new AppError('FORBIDDEN', 'This server is restricted by your parent', {
           supervisionRestricted: 'guild',

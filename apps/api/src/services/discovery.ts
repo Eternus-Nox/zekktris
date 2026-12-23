@@ -343,7 +343,7 @@ export async function joinPublic(args: {
     // join servers, and a guardian's per-server block applies here too —
     // same gates as invite-accept.
     const { getEffectiveRestrictions, isGuildBlockedForChild } = await import('./supervision');
-    const restr = await getEffectiveRestrictions(args.userId);
+    const restr = await getEffectiveRestrictions(args.userId, tx);
     if (restr && !restr.allowJoinGuilds) {
       throw new AppError(
         'FORBIDDEN',
@@ -351,7 +351,7 @@ export async function joinPublic(args: {
         { supervisionRestricted: 'join_guild', guildId: args.guildId.toString() },
       );
     }
-    if (await isGuildBlockedForChild(args.userId, args.guildId)) {
+    if (await isGuildBlockedForChild(args.userId, args.guildId, tx)) {
       throw new AppError('FORBIDDEN', 'This server is restricted by your parent', {
         supervisionRestricted: 'guild',
         guildId: args.guildId.toString(),
