@@ -25,7 +25,8 @@ struct Envelope<'a> {
     t: Cow<'a, str>,
     #[serde(borrow, default)]
     d: Option<&'a RawValue>,
-    a: Audience,
+    #[serde(borrow, default)]
+    a: Option<&'a RawValue>,
     #[serde(default)]
     n: Option<u64>,
 }
@@ -45,7 +46,8 @@ pub struct Message {
 pub enum Body {
     Event(Event),
     Signal(Signal),
-    /// A signal of a version after this one.
+    /// From a version after this one: another signal, or an event for people
+    /// this one doesn't know how to find.
     Unknown,
 }
 
@@ -207,15 +209,27 @@ pub fn parse(text: String) -> Result<Message, serde_json::Error> {
     let e: Envelope<'_> = serde_json::from_str(&text)?;
     let (from, count) = (e.i.into_owned(), e.n);
     let data = e.d.map(RawValue::get);
+    let audience = serde_json::from_str(e.a.map_or("null", RawValue::get));
     let body = match e.t.strip_prefix(SIGNAL_PREFIX) {
-        Some(name) => signal(name, data)?.map_or(Body::Unknown, Body::Signal),
-        None => {
-            // Where in `text` the payload is.
-            let start = data.map(|d| d.as_ptr() as usize - text.as_ptr() as usize);
-            let data = start.zip(data).map(|(at, d)| at..at + d.len());
-            let (name, audience) = (e.t.into(), e.a);
-            Body::Event(Event { name, audience, text, data })
+        Some(name) => {
+            audience?;
+            signal(name, data)?.map_or(Body::Unknown, Body::Signal)
         }
+        None => match audience {
+            Ok(audience) => {
+                // Where in `text` the payload is.
+                let start = data.map(|d| d.as_ptr() as usize - text.as_ptr() as usize);
+                let data = start.zip(data).map(|(at, d)| at..at + d.len());
+                let name = e.t.into();
+                Body::Event(Event { name, audience, text, data })
+            }
+            // Not an error: that isn't counted, and what seems to be missing
+            // makes everyone load everything again.
+            Err(e) => {
+                log!(Error, "gateway: an event's audience can't be read", err = e.to_string());
+                Body::Unknown
+            }
+        },
     };
     Ok(Message { from, count, body })
 }
@@ -263,13 +277,15 @@ mod tests {
             "",
             "not json",
             "null",
-            r#"{"i":"X","t":"A","d":{}}"#,
-            r#"{"i":"X","t":"A","d":{},"a":{"kind":"room"}}"#,
-            r#"{"i":"X","t":"A","d":{},"a":{"kind":"user","userId":101}}"#,
             r#"{"i":"X","t":"_zk.internal.session_disconnect","d":{"userId":"1"},"a":{"kind":"user","userId":"1"}}"#,
             r#"{"i":"X","t":"_zk.internal.membership","d":{"op":"guild_add"},"a":{"kind":"user","userId":"1"}}"#,
+            r#"{"i":"X","t":"_zk.internal.force_disconnect","d":{"userId":"1"}}"#,
         ] {
             assert!(parse(raw.into()).is_err(), "{raw}");
+        }
+        for audience in ["null", r#"{"kind":"room"}"#, r#"{"kind":"user","userId":101}"#] {
+            let m = parse(format!(r#"{{"i":"X","t":"A","d":{{}},"a":{audience},"n":7}}"#)).unwrap();
+            assert!(matches!(m, Message { count: Some(7), body: Body::Unknown, .. }), "{m:?}");
         }
     }
 

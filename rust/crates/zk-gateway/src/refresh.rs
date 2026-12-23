@@ -20,6 +20,7 @@ use zk_core::id::Id;
 use crate::common::Comes;
 use zk_core::db::{Db, Failed, Params, Query};
 use crate::hub::{Keep, SessionId};
+use crate::person::with_roles;
 use zk_core::json::Object;
 use crate::shard::Shard;
 use zk_core::time::{iso, ticks_ms};
@@ -146,7 +147,7 @@ impl Shard {
         let whom: Params<'_> = &[(&guild, Type::INT8), (&users, Type::INT8_ARRAY)];
         let guilds = [guild];
         let (members, mut read) = tokio::try_join!(db.rows(&MEMBERS, whom), self.all.guilds.get(&guilds))?;
-        let roles: AHashMap<i64, Vec<i64>> = members.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let roles: AHashMap<i64, Vec<i64>> = with_roles(&members)?;
         let knows_all = |read: &crate::guilds::Read| {
             let mut held = roles.values();
             read.guild.as_ref().is_none_or(|g| {
@@ -191,7 +192,8 @@ impl Shard {
         }
         let new: Vec<i64> = new.into_iter().collect();
         let rows = if new.is_empty() { Vec::new() } else { db.rows(&CHANNELS, &[(&new, Type::INT8_ARRAY)]).await? };
-        let created: Vec<(i64, String)> = rows.iter().map(|r| (r.get(0), channel(r))).collect();
+        let created = rows.iter().map(|r| Ok((r.try_get(0)?, channel(r)?)));
+        let created: Vec<(i64, String)> = created.collect::<Result<_, Failed>>()?;
         let kind_of = |channel: i64| {
             let kind = read.guild.as_ref().and_then(|g| g.lock().expect("never poisoned").kind(channel));
             kind.unwrap_or(Kind::Text)
@@ -279,8 +281,8 @@ impl Shard {
         all.sort_unstable();
         all.dedup();
         for block in all.chunks(1000) {
-            let ended = match self.all.db.rows(&ENDED, &[(&block, Type::INT8_ARRAY)]).await {
-                Ok(rows) => rows.iter().map(|r| r.get(0)).collect::<AHashSet<i64>>(),
+            let ended = match self.all.db.ids::<AHashSet<i64>>(&ENDED, &[(&block, Type::INT8_ARRAY)]).await {
+                Ok(ended) => ended,
                 Err(e) => return log!(Warn, "gateway: checking sign-ins failed", err = e.to_string()),
             };
             let theirs: Vec<SessionId> =
@@ -304,28 +306,28 @@ struct Frames {
 }
 
 /// A channel as the apps get it (the API's `toChannel`, lib/dto.ts).
-fn channel(r: &Row) -> String {
-    let time = |i: usize| r.get::<_, Option<zk_core::db::Millis>>(i).map(|t| iso(t.0));
+fn channel(r: &Row) -> Result<String, Failed> {
+    let time = |i: usize| Ok::<_, Failed>(r.try_get::<_, Option<zk_core::db::Millis>>(i)?.map(|t| iso(t.0)));
     let mut out = String::with_capacity(500);
     let mut o = Object::new(&mut out);
-    o.id("id", r.get(0))
-        .text("type", r.get(1))
-        .maybe_id("guildId", r.get(2))
-        .maybe_id("parentId", r.get(3))
-        .maybe_text("name", r.get(4))
-        .maybe_text("topic", r.get(5))
-        .raw("position", r.get::<_, i32>(6))
-        .raw("nsfw", r.get::<_, bool>(7))
-        .raw("rateLimitPerUser", r.get::<_, i32>(8))
-        .raw("voiceDisabled", r.get::<_, bool>(9))
-        .maybe_id("lastMessageId", r.get(10))
-        .maybe_id("parentMessageId", r.get(11))
-        .maybe_text("threadArchivedAt", time(12).as_deref())
-        .maybe_text("threadLastActivityAt", time(13).as_deref())
-        .maybe("threadAutoArchiveMinutes", r.get::<_, Option<i32>>(14), |o, m| _ = o.raw("threadAutoArchiveMinutes", m))
-        .maybe_text("threadResolvedAt", time(15).as_deref())
-        .maybe_text("linkUrl", r.get(16))
-        .text("createdAt", &time(17).unwrap_or_default());
+    o.id("id", r.try_get(0)?)
+        .text("type", r.try_get(1)?)
+        .maybe_id("guildId", r.try_get(2)?)
+        .maybe_id("parentId", r.try_get(3)?)
+        .maybe_text("name", r.try_get(4)?)
+        .maybe_text("topic", r.try_get(5)?)
+        .raw("position", r.try_get::<_, i32>(6)?)
+        .raw("nsfw", r.try_get::<_, bool>(7)?)
+        .raw("rateLimitPerUser", r.try_get::<_, i32>(8)?)
+        .raw("voiceDisabled", r.try_get::<_, bool>(9)?)
+        .maybe_id("lastMessageId", r.try_get(10)?)
+        .maybe_id("parentMessageId", r.try_get(11)?)
+        .maybe_text("threadArchivedAt", time(12)?.as_deref())
+        .maybe_text("threadLastActivityAt", time(13)?.as_deref())
+        .maybe("threadAutoArchiveMinutes", r.try_get::<_, Option<i32>>(14)?, |o, m| _ = o.raw("threadAutoArchiveMinutes", m))
+        .maybe_text("threadResolvedAt", time(15)?.as_deref())
+        .maybe_text("linkUrl", r.try_get(16)?)
+        .text("createdAt", &time(17)?.unwrap_or_default());
     o.end();
-    out
+    Ok(out)
 }

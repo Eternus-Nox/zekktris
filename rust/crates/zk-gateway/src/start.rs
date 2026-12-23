@@ -276,8 +276,8 @@ async fn start_up(all: &Arc<Common>, redis_address: Address) -> bool {
 /// Asks until there is an answer: nobody would look for these people later.
 async fn all_ids(db: &Db, query: &Query) -> Arc<[i64]> {
     loop {
-        if let Ok(rows) = db.rows(query, &[]).await {
-            return rows.iter().map(|r| r.get(0)).collect();
+        if let Ok(ids) = db.ids(query, &[]).await {
+            return ids;
         }
         sleep(Duration::from_secs(1)).await;
     }
@@ -301,6 +301,9 @@ async fn background(all: Arc<Common>) {
     let mut second = interval(Duration::from_secs(1));
     second.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut n = 0u64;
+    // Not in the first minute: the people this one's predecessor had are still
+    // on their way back.
+    let mut look_at = all.timing.boot_grace_ms;
     loop {
         second.tick().await;
         n += 1;
@@ -311,9 +314,8 @@ async fn background(all: Arc<Common>) {
             let write = Commands::one(&["HSET", STATS, &all.me, &stats]).and(&["PEXPIRE", STATS, "90000"]);
             drop(all.redis.send(write, Duration::ZERO));
         }
-        // Not in the first minute: the people this one's predecessor had are
-        // still on their way back.
-        if n.is_multiple_of(30) && ticks_ms() >= all.timing.boot_grace_ms {
+        if ticks_ms() >= look_at {
+            look_at = ticks_ms() + 30_000;
             tokio::spawn(find_present(all.clone()));
         }
         if n.is_multiple_of(60) {
@@ -333,8 +335,7 @@ async fn background(all: Arc<Common>) {
 async fn find_present(all: Arc<Common>) {
     let mut after = 0i64;
     loop {
-        let Ok(rows) = all.db.rows(&PRESENT, &[(&after, Type::INT8)]).await else { return };
-        let people: Arc<[i64]> = rows.iter().map(|r| r.get(0)).collect();
+        let Ok(people) = all.db.ids::<Arc<[i64]>>(&PRESENT, &[(&after, Type::INT8)]).await else { return };
         let Some(last) = people.last() else { return };
         after = *last;
         all.to_all(|| ToShard::Sweep(people.clone()));

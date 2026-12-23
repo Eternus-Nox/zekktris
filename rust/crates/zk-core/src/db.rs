@@ -17,11 +17,12 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, duplex};
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{FromSql, IsNull, ToSql};
 use tokio_postgres::{Client, NoTls, Statement};
@@ -30,6 +31,12 @@ pub use tokio_postgres::{Config, Error, Row, types::Type};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(10);
+/// An update of the API changes tables while we go on reading them. Whoever
+/// waits a second for a lock looks for a deadlock, and gives up if it is in
+/// one. So that this never hits the update, we let go of everything before it
+/// looks, and ask again.
+const LET_GO: &str = "SET lock_timeout = '200ms'";
+const ASK_AGAIN: Duration = Duration::from_millis(200);
 
 pub type Param<'a> = (&'a (dyn ToSql + Sync), Type);
 pub type Params<'a> = &'a [Param<'a>];
@@ -52,6 +59,14 @@ impl Failed {
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.query, self.code)
+    }
+}
+
+/// A row that doesn't hold what we expect: read rows with `try_get`. `get`
+/// panics, and one changed column would take everyone offline.
+impl From<Error> for Failed {
+    fn from(e: Error) -> Failed {
+        Failed { query: "reading a row", code: reason(&e) }
     }
 }
 
@@ -102,6 +117,8 @@ macro_rules! row {
 /// An open connection.
 struct Line {
     client: Client,
+    /// It is only for them. They wait for their locks as long as it takes.
+    in_transactions: bool,
     /// Postgres itself is at the other end.
     direct: OnceCell<bool>,
     ready: Mutex<HashMap<&'static str, Statement>>,
@@ -109,7 +126,8 @@ struct Line {
 
 impl Line {
     async fn run(&self, query: &Query, params: Params<'_>, anew: bool) -> Result<Vec<Row>, Error> {
-        if anew || !*self.direct.get_or_try_init(|| direct(&self.client)).await? {
+        let direct = *self.direct.get_or_try_init(|| self.begin()).await?;
+        if anew || !direct {
             return self.client.query_typed(query.sql, params).await;
         }
         let ready = || self.ready.lock().expect("never poisoned");
@@ -130,6 +148,14 @@ impl Line {
             ready().remove(query.sql);
         }
         rows
+    }
+
+    async fn begin(&self) -> Result<bool, Error> {
+        let direct = direct(&self.client).await?;
+        if direct && !self.in_transactions {
+            self.client.batch_execute(LET_GO).await?;
+        }
+        Ok(direct)
     }
 }
 
@@ -241,16 +267,20 @@ pub fn address(url: &str, name: &str) -> Result<Config, &'static str> {
 impl Db {
     /// Keeps `size` connections open from here on, on the current runtime.
     pub fn start(config: &Config, size: usize) -> Db {
+        Db::open(config, size, false)
+    }
+
+    fn open(config: &Config, size: usize, in_transactions: bool) -> Db {
         let db = Db { slots: (0..size).map(|_| Slot::default()).collect(), connected: Arc::default(), transactions: None };
         for at in 0..size {
-            tokio::spawn(db.clone().keep(config.clone(), at));
+            tokio::spawn(db.clone().keep(config.clone(), at, in_transactions));
         }
         db
     }
 
     /// And so many at a time.
     pub fn with_transactions(self, config: &Config, at_a_time: usize) -> Db {
-        let transactions = Transactions { db: Arc::new(Db::start(config, at_a_time)), free: Arc::new(Semaphore::new(at_a_time)) };
+        let transactions = Transactions { db: Arc::new(Db::open(config, at_a_time, true)), free: Arc::new(Semaphore::new(at_a_time)) };
         Db { transactions: Some(transactions), ..self }
     }
 
@@ -264,7 +294,7 @@ impl Db {
         Ok(Transaction { connection: Some(connection), free: Some(free) })
     }
 
-    async fn keep(self, config: Config, at: usize) {
+    async fn keep(self, config: Config, at: usize, in_transactions: bool) {
         let slot = &self.slots[at];
         let mut told = false;
         let mut wait = Duration::from_millis(100);
@@ -272,7 +302,7 @@ impl Db {
             match timeout(CONNECT, config.connect(NoTls)).await {
                 Ok(Ok((client, connection))) => {
                     (told, wait) = (false, Duration::from_millis(100));
-                    let line = Line { client, direct: OnceCell::new(), ready: Mutex::default() };
+                    let line = Line { client, in_transactions, direct: OnceCell::new(), ready: Mutex::default() };
                     *slot.line.lock().expect("never poisoned") = Some(Arc::new(line));
                     self.connected.notify_waiters();
                     let why = tokio::select! {
@@ -340,6 +370,10 @@ impl Db {
         self.connection().await?.rows(query, params).await
     }
 
+    pub async fn ids<T: FromIterator<i64>>(&self, query: &Query, params: Params<'_>) -> Result<T, Failed> {
+        self.connection().await?.ids(query, params).await
+    }
+
     pub async fn all<R: FromRow, const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<Vec<R>, Failed> {
         self.connection().await?.all(query, params).await
     }
@@ -397,21 +431,36 @@ impl Connection {
         self.ask(query, params, false).await
     }
 
+    /// For a statement that answers with ids.
+    pub async fn ids<T: FromIterator<i64>>(&self, query: &Query, params: Params<'_>) -> Result<T, Failed> {
+        Ok(self.rows(query, params).await?.iter().map(|r| r.try_get(0)).collect::<Result<_, _>>()?)
+    }
+
     async fn ask(&self, query: &Query, params: Params<'_>, anew: bool) -> Result<Vec<Row>, Failed> {
         let failed = |code: String| {
             self.failed.store(true, Ordering::Relaxed);
             Failed { query: query.name, code }
         };
-        match timeout(PATIENCE, self.line.run(query, params, anew)).await {
-            Ok(Ok(rows)) => Ok(rows),
-            Ok(Err(e)) => Err(failed(reason(&e))),
-            Err(_) => {
+        let begun = Instant::now();
+        let mut statement_is_new = false;
+        loop {
+            let Ok(rows) = timeout(PATIENCE, self.line.run(query, params, anew)).await else {
                 // Whatever holds it up holds up every query behind it too:
                 // give the connection up, and stop the query at the server.
                 let cancel = self.line.client.cancel_token();
                 self.slots[self.at].broken.notify_one();
                 tokio::spawn(async move { timeout(CONNECT, cancel.cancel_query(NoTls)).await });
-                Err(failed("no answer".into()))
+                return Err(failed("no answer".into()));
+            };
+            // In a transaction nothing goes on after an error.
+            let why = rows.as_ref().err().and_then(Error::code).filter(|_| !self.line.in_transactions);
+            match why {
+                // A table is being changed. Others use the connection meanwhile.
+                Some(&SqlState::LOCK_NOT_AVAILABLE) if begun.elapsed() < PATIENCE => sleep(ASK_AGAIN).await,
+                // It was, and a column has another type now: the statement
+                // we kept ready doesn't fit any more.
+                Some(&SqlState::FEATURE_NOT_SUPPORTED) if !statement_is_new => statement_is_new = true,
+                _ => return rows.map_err(|e| failed(reason(&e))),
             }
         }
     }
@@ -579,6 +628,59 @@ mod tests {
         assert_eq!(db.slots[0].busy.load(Ordering::Relaxed), 0);
     }
 
+    /// The API changes the tables while we read them.
+    #[tokio::test]
+    async fn a_migration_and_our_queries_leave_each_other_alone() {
+        let Some(config) = for_tests() else { return };
+        const READ: Query = Query { name: "read", sql: "SELECT a.id FROM zk_test_a a JOIN zk_test_b b USING (id)" };
+        let (api, connection) = config.connect(NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let run = async |sql: &str| api.batch_execute(sql).await.unwrap();
+        run("SET deadlock_timeout = '3s'").await; // a busy machine can stand still for two
+        run("DROP TABLE IF EXISTS zk_test_a, zk_test_b").await;
+        run("CREATE TABLE zk_test_a AS SELECT 7 AS id; CREATE TABLE zk_test_b AS SELECT 7 AS id").await;
+        let db = Db::start(&config, 1);
+        let read = || {
+            let db = db.clone();
+            tokio::spawn(async move { db.rows(&READ, &[]).await.unwrap().remove(0) })
+        };
+        assert_eq!(read().await.unwrap().get::<_, i32>(0), 7);
+        run("ALTER TABLE zk_test_a ALTER COLUMN id TYPE int8").await;
+        assert_eq!(read().await.unwrap().get::<_, i64>(0), 7);
+        // The tables in the opposite order, and a second's work in between.
+        run("BEGIN; ALTER TABLE zk_test_b ADD COLUMN x int").await;
+        let waits = read();
+        sleep(Duration::from_millis(1200)).await;
+        run("ALTER TABLE zk_test_a ADD COLUMN x int; COMMIT").await;
+        assert_eq!(waits.await.unwrap().get::<_, i64>(0), 7);
+        run("DROP TABLE zk_test_a, zk_test_b").await;
+    }
+
+    #[tokio::test]
+    async fn a_transaction_waits_for_its_locks_and_a_question_holds_nobody_up() {
+        let Some(config) = for_tests() else { return };
+        const LOCK: Query = Query { name: "lock", sql: "SELECT pg_advisory_xact_lock(7110)" };
+        const ONE: Query = Query { name: "one", sql: "SELECT 1" };
+        let db = Db::start(&config, 1).with_transactions(&config, 2);
+        let first = db.begin().await.unwrap();
+        first.run(&LOCK, []).await.unwrap();
+        let [another, question] = [db.clone(), db.clone()];
+        let another = tokio::spawn(async move {
+            let another = another.begin().await.unwrap();
+            another.run(&LOCK, []).await.unwrap();
+            another.commit().await.unwrap();
+        });
+        let question = tokio::spawn(async move { question.run(&LOCK, []).await });
+        sleep(Duration::from_millis(700)).await;
+        let begun = Instant::now();
+        assert!(db.any(&ONE, []).await.unwrap());
+        assert!(begun.elapsed() < Duration::from_millis(500));
+        assert!(!another.is_finished() && !question.is_finished());
+        first.commit().await.unwrap();
+        another.await.unwrap();
+        question.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_transaction_is_all_or_nothing() {
         let Some(config) = for_tests() else { return };
@@ -690,6 +792,17 @@ mod tests {
         for time in times {
             let rows = db.rows(&Query { name: "back", sql: "SELECT $1" }, &[(&time, Type::TIMESTAMPTZ)]).await.unwrap();
             assert_eq!(rows[0].get::<_, Millis>(0), time);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_that_does_not_fit_is_an_error() {
+        let Some(config) = for_tests() else { return };
+        let db = Db::start(&config, 1);
+        let ids = async |sql| db.ids::<Vec<i64>>(&Query { name: "ids", sql }, &[]).await.map_err(|e| e.query);
+        assert_eq!(ids("SELECT * FROM generate_series(1::int8, 3)").await, Ok(vec![1, 2, 3]));
+        for sql in ["SELECT 1::int4", "SELECT NULL::int8"] {
+            assert_eq!(ids(sql).await, Err("reading a row"), "{sql}");
         }
     }
 
