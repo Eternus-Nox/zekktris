@@ -1,8 +1,9 @@
 /**
- * Loaded into a server before its own code: whoever it wants to reach on port
- * 443 is the post office (post-office.ts), and a name in `.test` says itself
- * which addresses it has: `push.203-0-113-7.test`, `push.fd00--1.test`.
- * zk-server does the same by itself when it finds ZK_STAND_IN.
+ * Loaded into a server before its own code: whoever it wants to reach
+ * elsewhere, or on port 443, is the post office (post-office.ts), and a name in
+ * `.test` says itself which addresses it has: `push.203-0-113-7.test`,
+ * `push.fd00--1.test`. zk-server does the same by itself when it was built for
+ * it (the feature `stand-in`).
  */
 import { Resolver } from 'node:dns/promises';
 import { isIP, Socket, type SocketConnectOpts } from 'node:net';
@@ -13,7 +14,8 @@ const connect = Socket.prototype.connect as (this: Socket, ...args: unknown[]) =
 Socket.prototype.connect = function (this: Socket, ...args: unknown[]) {
   // net.connect() hands over a list: the options, and whom to tell.
   const [options, done] = (Array.isArray(args[0]) ? args[0] : args) as [SocketConnectOpts & { port?: number | string }, unknown];
-  if (typeof options !== 'object' || Number(options.port) !== 443) return connect.apply(this, args);
+  const here = typeof options !== 'object' || [undefined, 'localhost', '127.0.0.1'].includes(options.host);
+  if (here && Number(options?.port) !== 443) return connect.apply(this, args);
   return connect.call(this, { ...options, host, port: Number(port), lookup: undefined }, done);
 } as typeof Socket.prototype.connect;
 

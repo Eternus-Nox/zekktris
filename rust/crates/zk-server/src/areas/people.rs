@@ -1,5 +1,6 @@
 //! Whoever asks, and the people they know (apps/api/src/routes/users.ts).
 
+mod devices;
 mod nicknames;
 mod settings;
 
@@ -8,7 +9,7 @@ use crate::perks;
 use crate::refusal::{not_found, unauthenticated};
 use crate::request::{Answer, Cx, ok_with};
 use crate::routes::{Route, routes};
-use crate::signin::person;
+use crate::signin::{anyone, person, sign_in};
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::try_join;
@@ -28,6 +29,13 @@ pub const ROUTES: &[Route] = routes![
     GET "/api/v1/users/@me/dm-nicknames" => person(nicknames::all),
     PUT "/api/v1/users/@me/dm-nicknames/:targetId" => person(nicknames::give),
     DELETE "/api/v1/users/@me/dm-nicknames/:targetId" => person(nicknames::take_back),
+    GET "/api/v1/users/push/public-key" => anyone(devices::public_key),
+    GET "/api/v1/users/@me/push-subscriptions" => person(devices::browsers),
+    POST "/api/v1/users/@me/push-subscriptions" => sign_in(devices::add_browser),
+    DELETE "/api/v1/users/@me/push-subscriptions/:id" => person(devices::remove_browser),
+    GET "/api/v1/users/@me/device-tokens" => person(devices::phones),
+    POST "/api/v1/users/@me/device-tokens" => sign_in(devices::add_phone),
+    DELETE "/api/v1/users/@me/device-tokens/*token" => person(devices::remove_phone),
     GET "/api/v1/users/:id" => person(show),
 ];
 

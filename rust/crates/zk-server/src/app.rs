@@ -6,6 +6,7 @@ use crate::config::AppConfig;
 use crate::family::Handles;
 use crate::ids::Ids;
 use crate::pictures::Pictures;
+use crate::push::Push;
 use crate::request::LARGEST_BODY;
 use crate::routes::{Route, Table};
 use crate::upload::Upload;
@@ -40,6 +41,7 @@ pub struct App {
     pub pictures: Pictures,
     pub handles: Handles,
     pub about: About,
+    pub push: Push,
     pub tasks: Tasks,
     routes: Table,
     development: bool,
@@ -59,6 +61,7 @@ impl App {
             pictures: Pictures::new(&config.jwt_secret, &config.public_url),
             handles: Handles::new(&config.jwt_secret),
             about: About::new(config.public_url, config.registration, config.source_code),
+            push: Push::new(config.push),
             tasks: Tasks::default(),
             routes: Table::new(areas::named(areas)),
             development: config.development,
@@ -106,6 +109,7 @@ impl App {
             source_code: String::new(),
             development: false,
             nodes_number: None,
+            push: crate::push::Settings::read(&zk_core::settings::Settings::new(|_| None)),
         };
         Some(Arc::new(App::start(config, &[])))
     }

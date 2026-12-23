@@ -1,6 +1,7 @@
 //! Settings, from the environment. Node starts this program and hands on its
 //! own; the names are the same, and Node has looked at the values.
 
+use crate::push;
 use std::net::SocketAddr;
 use zk_core::log::Level;
 use zk_core::settings::Settings;
@@ -31,6 +32,7 @@ pub struct AppConfig {
     pub development: bool,
     /// The one its ids have, if whoever runs it chose that.
     pub nodes_number: Option<u64>,
+    pub push: push::Settings,
 }
 
 /// Secrets stay out of whatever prints this.
@@ -71,6 +73,7 @@ impl AppConfig {
             source_code: s.text("SOURCE_CODE_URL").unwrap_or("https://github.com/Eternus-Nox/zekktris".into()),
             development: s.text("NODE_ENV").is_none_or(|v| v == "development"),
             nodes_number: s.text("WORKER_ID").and_then(|v| v.parse().ok()),
+            push: push::Settings::read(s),
             database: database?,
             redis: redis?,
         })

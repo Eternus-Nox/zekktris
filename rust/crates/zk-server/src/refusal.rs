@@ -26,6 +26,11 @@ impl Refusal {
         Refusal { status, code, message: message.into(), details: None, wait: None, fault: None }
     }
 
+    /// With something for the apps to go by.
+    pub fn with(self, details: serde_json::Value) -> Refusal {
+        Refusal { details: Some(details.to_string()), ..self }
+    }
+
     pub fn body(&self) -> String {
         let mut out = String::new();
         let mut whole = Object::new(&mut out);
@@ -87,6 +92,11 @@ pub fn conflict(message: &str) -> Refusal {
 /// For a statement that fails when there is something of that name already.
 pub fn taken(message: String) -> impl FnOnce(Failed) -> Refusal {
     move |failed| if failed.is_taken() { conflict(&message) } else { failed.into() }
+}
+
+/// Whoever runs this server has to set it up first.
+pub fn unavailable(message: &str) -> Refusal {
+    Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", message)
 }
 
 /// `Channel` becomes "Channel not found".

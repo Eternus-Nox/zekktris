@@ -40,6 +40,8 @@ export class Comparison {
   /** For each place with a time: how often it had no more than milliseconds in
    *  one of them alone, and how often it had more in both. */
   private readonly coarse = new Map<string, { a: number; b: number; neither: number }>();
+  /** The rows of one statement have one time between them, which counts once. */
+  private readonly timed = new Set<string>();
 
   /** Ids and times from here on were made by the servers. */
   private readonly since: number;
@@ -145,9 +147,13 @@ export class Comparison {
     const place = path.replace(/\[\d+\]/g, '');
     const times = this.coarse.get(place) ?? { a: 0, b: 0, neither: 0 };
     this.coarse.set(place, times);
-    if (!isCoarse(a) && !isCoarse(b)) times.neither++;
+    const both = `${place} ${a} ${b}`;
+    if (this.timed.has(both)) {
+      // Counted already.
+    } else if (!isCoarse(a) && !isCoarse(b)) times.neither++;
     else if (!isCoarse(b)) times.a++;
     else if (!isCoarse(a)) times.b++;
+    this.timed.add(both);
     return Math.abs(ta - this.sentAt.a - (tb - this.sentAt.b)) < SLOW_MS;
   }
 
