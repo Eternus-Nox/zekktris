@@ -1,0 +1,83 @@
+/** The two servers as a story sees them: one, that is asked once. */
+import type { Comparison } from './compare';
+import type { Json } from './json';
+import { shake } from './shake';
+import type { Answer, Request, Side, Upload } from './side';
+import type { Person, Town, World } from './world';
+
+export interface Story {
+  name: string;
+  tell(twin: Twin): Promise<void>;
+}
+
+export interface Options {
+  headers?: Record<string, string>;
+  /** Try the request with something wrong in it before it is made. */
+  shaken?: boolean;
+  /** Sent in place of a body. */
+  upload?: Upload;
+}
+
+export class Twin {
+  requests = 0;
+  readonly found: string[] = [];
+  readonly world: World;
+  readonly town: Town;
+  private readonly sides: { a: Side; b: Side };
+  private readonly comparison: Comparison;
+
+  constructor(sides: { a: Side; b: Side }, comparison: Comparison, world: World, town: Town) {
+    this.sides = sides;
+    this.comparison = comparison;
+    this.world = world;
+    this.town = town;
+  }
+
+  get = (who: Person | null, path: string, options?: Options) => this.call(who, 'GET', path, undefined, options);
+  post = (who: Person | null, path: string, body?: Json, options?: Options) => this.call(who, 'POST', path, body, options);
+  put = (who: Person | null, path: string, body?: Json, options?: Options) => this.call(who, 'PUT', path, body, options);
+  patch = (who: Person | null, path: string, body?: Json, options?: Options) => this.call(who, 'PATCH', path, body, options);
+  delete = (who: Person | null, path: string, body?: Json, options?: Options) => this.call(who, 'DELETE', path, body, options);
+
+  /** Asks both, compares all that comes of it, and returns what A said. */
+  async call(who: Person | null, method: string, path: string, body?: Json, options: Options = {}): Promise<Answer> {
+    const request: Request = {
+      method,
+      path: `/api/v1${path}`,
+      headers: {
+        // Each world its own address, so that limits start anew.
+        'x-forwarded-for': `10.9.${this.world.number >> 8}.${this.world.number & 255}`,
+        ...(who ? { authorization: `Bearer ${who.token}` } : {}),
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...options.headers,
+      },
+      body: options.upload ?? (body === undefined ? null : Buffer.from(JSON.stringify(body))),
+    };
+    const name = `${who?.name ?? 'nobody'}: ${method} ${path}`;
+    if (options.shaken) for (const wrong of shake(request)) await this.send(wrong.request, `${name} (${wrong.what})`);
+    return this.send(request, name);
+  }
+
+  private async send(request: Request, name: string): Promise<Answer> {
+    this.requests++;
+    const forB: Request = {
+      method: request.method,
+      path: this.comparison.forB(request.path),
+      headers: Object.fromEntries(Object.entries(request.headers).map(([key, value]) => [key, this.comparison.forB(value)])),
+      // Byte for byte: some bodies are no text on purpose.
+      body: Buffer.isBuffer(request.body)
+        ? Buffer.from(this.comparison.forB(request.body.toString('latin1')), 'latin1')
+        : request.body,
+    };
+    const { a: sideA, b: sideB } = this.sides;
+    const now = Date.now();
+    const [a, b] = await Promise.all([sideA.send(request), sideB.send(forB)]);
+    const differences = this.comparison.answers(a, b, { a: now, b: now });
+    const wrote = request.method !== 'GET' && a.status < 300;
+    await Promise.all([sideA.settle(wrote), sideB.settle(wrote)]);
+    const [effectsA, effectsB] = await Promise.all([sideA.takeEffects(), sideB.takeEffects()]);
+    differences.push(...this.comparison.effects(effectsA, effectsB));
+    for (const difference of differences) this.found.push(`${name}\n    ${difference}`);
+    return a;
+  }
+}

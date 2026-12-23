@@ -1,0 +1,383 @@
+/**
+ * One of the two servers of a twin run, and everything it can touch: a database
+ * of its own, a stand-in for Redis, a folder for files, the process itself.
+ */
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { Agent, request as httpRequest, type ClientRequest } from 'node:http';
+import { createServer, type AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import postgres from 'postgres';
+import { FakeRedis } from '../test/helpers/fakeRedis';
+import { parse, type Json } from './json';
+
+export interface Program {
+  /** The folder of an API (apps/api), of this version or another. */
+  dir: string;
+  /** Only for this side, e.g. to have the Rust server in front. */
+  env: Record<string, string>;
+}
+
+export interface Request {
+  method: string;
+  path: string;
+  headers: Record<string, string>;
+  body: Buffer | Upload | null;
+}
+
+/** A body that is made while it is sent. */
+export interface Upload {
+  /** What the header says. Null: nothing, it comes in chunks. */
+  length: number | null;
+  parts: () => AsyncIterable<Buffer>;
+  /** At the end of the parts the client hangs up. */
+  givesUp?: boolean;
+}
+
+export interface Answer {
+  /** 0: there was none, and the body says why. */
+  status: number;
+  /** In lower case, one entry per name. */
+  headers: Record<string, string>;
+  body: Buffer;
+  /** What the body says, if it is JSON. */
+  json: Json | undefined;
+  /** How long it took to come. */
+  ms: number;
+}
+
+export interface RowChange {
+  table: string;
+  /** Values of the primary key, in its order. */
+  key: string[];
+  /** Null: it is gone. */
+  row: Record<string, Json> | null;
+  /** The columns that are not what they were. */
+  changed: string[];
+}
+
+export interface Effects {
+  events: Json[];
+  rows: RowChange[];
+  redis: Map<string, { value: string | string[]; msLeft: number | null } | null>;
+  /** What is in the new ones, in short. */
+  files: string[];
+  complaints: string[];
+}
+
+/** Rows as they are inserted: bigints and dates as text. */
+export type Row = Record<string, unknown>;
+
+const HEARTBEAT = '_zk.internal.tick';
+/** Leases and the like, which each process renews when it is time. */
+const HOUSEKEEPING = /^zekktris:(cluster|gateway):/;
+
+export class Side {
+  private process: ChildProcess | null = null;
+  private port = 0;
+  private readonly agent = new Agent({ keepAlive: true });
+  private readonly output: string[] = [];
+  private outputRead = 0;
+  private heardRead = 0;
+  private redisBefore: ReturnType<FakeRedis['contents']> = new Map();
+  private filesBefore = new Set<string>();
+  private readonly primaryKeys = new Map<string, string[]>();
+
+  readonly name: 'A' | 'B';
+  readonly uploads: string;
+  private readonly program: Program;
+  private readonly databaseUrl: string;
+  private readonly sql: postgres.Sql;
+  private readonly redis: FakeRedis;
+  private readonly dropDatabase: () => Promise<void>;
+
+  private constructor(
+    name: 'A' | 'B',
+    program: Program,
+    uploads: string,
+    databaseUrl: string,
+    redis: FakeRedis,
+    dropDatabase: () => Promise<void>,
+  ) {
+    this.name = name;
+    this.program = program;
+    this.uploads = uploads;
+    this.databaseUrl = databaseUrl;
+    this.sql = postgres(databaseUrl, { max: 1, onnotice: () => undefined });
+    this.redis = redis;
+    this.dropDatabase = dropDatabase;
+  }
+
+  /** `admin`: a connection that may create databases. `template`: the name of an
+   *  empty one of the current version. */
+  static async create(
+    name: 'A' | 'B',
+    program: Program,
+    folder: string,
+    { admin, template }: { admin: URL; template: string },
+  ): Promise<Side> {
+    const url = new URL(admin);
+    url.pathname = `/zk_twin_${name.toLowerCase()}_${process.pid}`;
+    const root = postgres(admin.href, { max: 1, onnotice: () => undefined });
+    await root.unsafe(`CREATE DATABASE ${url.pathname.slice(1)} TEMPLATE ${template}`);
+    const drop = async () => {
+      await root.unsafe(`DROP DATABASE ${url.pathname.slice(1)} WITH (FORCE)`);
+      await root.end();
+    };
+    const side = new Side(name, program, join(folder, `uploads-${name}`), url.href, await FakeRedis.start(), drop);
+    await mkdir(side.uploads, { recursive: true });
+    await side.keepLog();
+    return side;
+  }
+
+  // ── The process ────────────────────────────────────────────────────────
+
+  /** `coverage`: a folder that gets, at the end, what was carried out. */
+  async start(env: Record<string, string>, coverage?: string): Promise<void> {
+    this.port ||= await freePort();
+    // Nobody leads, so no job writes in the middle of a story.
+    this.redis.call('SET', 'zekktris:cluster:leader', 'the twin run');
+    const child = spawn(process.execPath, ['--import', '@zekktris/tsconfig/run', 'src/index.ts'], {
+      cwd: this.program.dir,
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        HOST: '127.0.0.1',
+        PORT: String(this.port),
+        DATABASE_URL: this.databaseUrl,
+        REDIS_URL: this.redis.url,
+        UPLOAD_DIR: this.uploads,
+        ...env,
+        ...this.program.env,
+        ...(coverage ? { NODE_V8_COVERAGE: coverage } : {}),
+      },
+    });
+    this.process = child;
+    for (const stream of [child.stdout, child.stderr]) {
+      let rest = '';
+      stream.setEncoding('utf8').on('data', (text: string) => {
+        const lines = (rest + text).split('\n');
+        rest = lines.pop()!;
+        this.output.push(...lines);
+      });
+    }
+    const until = Date.now() + 10_000;
+    while (!(await this.isUp())) {
+      if (child.exitCode !== null || Date.now() > until) {
+        throw new Error(`${this.name} did not start:\n${this.output.slice(-30).join('\n')}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    await this.settle();
+    await this.takeEffects();
+  }
+
+  async stop(): Promise<void> {
+    const child = this.process;
+    this.process = null;
+    if (child && child.exitCode === null) {
+      child.kill('SIGTERM');
+      await once(child, 'exit');
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.stop();
+    this.agent.destroy();
+    await this.sql.end();
+    await this.dropDatabase();
+    await this.redis.stop();
+    await rm(this.uploads, { recursive: true, force: true });
+  }
+
+  private async isUp(): Promise<boolean> {
+    return this.send({ method: 'GET', path: '/health', headers: {}, body: null }).then(
+      (answer) => answer.status === 200,
+      () => false,
+    );
+  }
+
+  // ── Asking ─────────────────────────────────────────────────────────────
+
+  send({ method, path, headers, body }: Request): Promise<Answer> {
+    const began = performance.now();
+    return new Promise((resolve) => {
+      const nothing = (error: NodeJS.ErrnoException) =>
+        resolve({ status: 0, headers: {}, body: Buffer.from(error.code ?? error.message), json: undefined, ms: performance.now() - began });
+      const request = httpRequest(
+        { host: '127.0.0.1', port: this.port, agent: this.agent, method, path, headers },
+        (response) => {
+          const parts: Buffer[] = [];
+          response.on('data', (part: Buffer) => parts.push(part));
+          response.on('error', nothing);
+          response.on('end', () => {
+            // An answer can come before all is sent.
+            if (!request.writableFinished) request.destroy();
+            const bytes = Buffer.concat(parts);
+            const type = response.headers['content-type'] ?? '';
+            resolve({
+              status: response.statusCode!,
+              headers: Object.fromEntries(
+                Object.entries(response.headers).map(([name, value]) => [name, [value].flat().join('\n')]),
+              ),
+              body: bytes,
+              json: type.startsWith('application/json') && bytes.length ? parse(bytes.toString()) : undefined,
+              ms: performance.now() - began,
+            });
+          });
+        },
+      );
+      request.on('error', nothing);
+      if (body && body.length !== null) request.setHeader('content-length', body.length);
+      if (body && 'parts' in body) void sendParts(request, body);
+      else request.end(body);
+    });
+  }
+
+  /** Wait for what goes on after the answer: nothing new asked of the database
+   *  or Redis while the process had a few turns. `long`: it may first have to
+   *  load what it needs for that, or read a file. */
+  async settle(long = false): Promise<void> {
+    for (let before = await this.busy(); ; ) {
+      for (let turn = 0; turn < 3; turn++) {
+        if (long) await new Promise((resolve) => setTimeout(resolve, 20));
+        await this.isUp();
+      }
+      const now = await this.busy();
+      if (now === before && now.startsWith('0 ')) return;
+      before = now;
+    }
+  }
+
+  private async busy(): Promise<string> {
+    const [row] = await this.sql<[{ busy: string }]>`
+      SELECT count(*) FILTER (WHERE state <> 'idle') || ' ' || coalesce(max(query_start)::text, '') AS busy
+      FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`;
+    return `${row.busy} ${this.redis.heard.length}`;
+  }
+
+  // ── What came of it ────────────────────────────────────────────────────
+
+  /** Everything since the last time. */
+  async takeEffects(): Promise<Effects> {
+    const rows = await this.takeRows();
+    const heard = this.redis.heard.slice(this.heardRead);
+    this.heardRead = this.redis.heard.length;
+    const events = heard
+      .filter(([name, channel]) => name === 'PUBLISH' && channel === 'zekktris:gateway')
+      .map(([, , message]) => parse(message!) as Record<string, Json>)
+      .filter((event) => event.t !== HEARTBEAT)
+      .map(({ t, d, a }) => ({ t, d, a }) as Json);
+    const contents = this.redis.contents();
+    const redis: Effects['redis'] = new Map();
+    for (const key of new Set([...this.redisBefore.keys(), ...contents.keys()])) {
+      if (HOUSEKEEPING.test(key)) continue;
+      const [before, now] = [this.redisBefore.get(key), contents.get(key)];
+      if (String(before?.value) !== String(now?.value)) redis.set(key, now ?? null);
+    }
+    this.redisBefore = contents;
+    const files = new Set(await readdir(this.uploads, { recursive: true }));
+    const newFiles: string[] = [];
+    for (const file of files) if (!this.filesBefore.has(file)) newFiles.push(await inShort(join(this.uploads, file)));
+    this.filesBefore = files;
+    const complaints = this.output.slice(this.outputRead).filter((line) => /"level":"error"|^\S*Error:/.test(line));
+    this.outputRead = this.output.length;
+    return { events, rows, redis, files: newFiles.sort(), complaints };
+  }
+
+  /** Insert what a story needs, unseen by the log and without checks. */
+  async insert(tables: Map<string, Row[]>): Promise<void> {
+    await this.unseen(async (tx) => {
+      for (const [table, rows] of tables) {
+        // Whoever leaves a column out gets its default, so by columns.
+        for (const group of Map.groupBy(rows, (row) => Object.keys(row).join()).values()) {
+          const columns = Object.keys(group[0]!).map((column) => `"${column}"`).join();
+          await tx.unsafe(
+            `INSERT INTO "${table}" (${columns}) SELECT ${columns} FROM jsonb_populate_recordset(NULL::"${table}", $1::text::jsonb)`,
+            [JSON.stringify(group, (_key, value) => (typeof value === 'bigint' ? String(value) : value))],
+          );
+        }
+      }
+    });
+  }
+
+  async unseen(change: (tx: postgres.TransactionSql) => Promise<unknown>): Promise<void> {
+    await this.sql.begin(async (tx) => {
+      await tx`SET LOCAL session_replication_role = replica`;
+      await change(tx);
+    });
+  }
+
+  private async keepLog(): Promise<void> {
+    await this.sql.unsafe(`
+      CREATE SCHEMA zk_twin;
+      CREATE TABLE zk_twin.log (n bigserial, "table" text, old jsonb, new jsonb);
+      CREATE FUNCTION zk_twin.note() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO zk_twin.log ("table", old, new) VALUES (
+          TG_TABLE_NAME,
+          CASE WHEN TG_OP <> 'INSERT' THEN to_jsonb(OLD) END,
+          CASE WHEN TG_OP <> 'DELETE' THEN to_jsonb(NEW) END);
+        RETURN NULL;
+      END $$;`);
+    const keys = await this.sql<Array<{ table: string; columns: string[] }>>`
+      SELECT c.relname AS "table", array_agg(a.attname::text ORDER BY array_position(i.indkey::int2[], a.attnum)) AS columns
+      FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
+      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY (i.indkey)
+      WHERE i.indisprimary AND c.relnamespace = 'public'::regnamespace GROUP BY c.relname`;
+    for (const { table, columns } of keys) {
+      this.primaryKeys.set(table, columns);
+      await this.sql.unsafe(`
+        CREATE TRIGGER zk_twin AFTER INSERT OR UPDATE OR DELETE ON "${table}"
+        FOR EACH ROW EXECUTE FUNCTION zk_twin.note()`);
+    }
+  }
+
+  private async takeRows(): Promise<RowChange[]> {
+    const log = await this.sql<Array<{ table: string; old: string | null; new: string | null }>>`
+      WITH taken AS (DELETE FROM zk_twin.log RETURNING *)
+      SELECT "table", old::text, new::text FROM taken ORDER BY n`;
+    const rows = new Map<string, { table: string; key: string[]; before: Record<string, Json> | null; row: RowChange['row'] }>();
+    for (const { table, ...entry } of log) {
+      const [old, row] = [entry.old, entry.new].map((text) => text && (parse(text) as Record<string, Json>)) as [RowChange['row'], RowChange['row']];
+      const key = this.primaryKeys.get(table)!.map((column) => String((row ?? old)![column]));
+      const name = JSON.stringify([table, ...key]);
+      rows.set(name, { table, key, before: rows.has(name) ? rows.get(name)!.before : old, row });
+    }
+    const same = (a: Json | undefined, b: Json | undefined) => JSON.stringify(a) === JSON.stringify(b);
+    return [...rows.values()].flatMap(({ table, key, before, row }) => {
+      const changed = Object.keys(row ?? before!).filter((column) => !same(before?.[column], row?.[column]));
+      return changed.length ? [{ table, key, row, changed }] : [];
+    });
+  }
+}
+
+/** As fast as it is taken. */
+async function sendParts(request: ClientRequest, { parts, givesUp }: Upload): Promise<void> {
+  const over = once(request, 'close');
+  for await (const part of parts()) {
+    if (request.destroyed) return;
+    if (!request.write(part)) await Promise.race([once(request, 'drain'), over]);
+  }
+  if (givesUp) request.destroy();
+  else request.end();
+}
+
+async function inShort(file: string): Promise<string> {
+  const bytes = await readFile(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'EISDIR') return null;
+    throw error;
+  });
+  return bytes ? `${bytes.length} bytes, ${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}` : 'a folder';
+}
+
+async function freePort(): Promise<number> {
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address() as AddressInfo;
+  server.close();
+  await once(server, 'close');
+  return port;
+}
