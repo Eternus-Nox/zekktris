@@ -2,12 +2,14 @@
 
 use crate::app::App;
 use crate::audit::Deed;
+use crate::names::name;
 use crate::refusal::{Refusal, bad_request, not_found};
 use crate::request::{Answer, Cx, With, created, ok_with};
 use crate::rights::{MANAGE_WEBHOOKS, place};
 use crate::routes::{Route, routes};
 use crate::rules::{or_null, text};
 use crate::signin::person;
+use crate::words::must_be_decent;
 use serde::Serialize;
 use serde_json::json;
 use zk_core::db::{Connection, Millis, Query, Type};
@@ -83,13 +85,14 @@ RETURNING id, channel_id, guild_id, name, avatar_url, token, created_by, created
 async fn make(cx: &Cx, me: Id) -> Answer {
     let channel = cx.path_id("channelId")?;
     let mut body = cx.body().await?;
-    let name = body.text("name", 1..=80);
+    let name = body.must("name", name("Webhook name", 1..=80));
     let avatar = body.maybe("avatarUrl", or_null(text(0..=1024))).flatten();
     body.done()?;
 
     let db = cx.db.connection().await?;
     let guild = server_of(&db, channel, me).await?;
-    let name = fitting_name(&name)?;
+    must_fit(&name)?;
+    must_be_decent(&db, &name, "That webhook name contains a word that isn’t allowed.").await?;
     let avatar = avatar.as_deref().map(fitting_avatar).transpose()?.flatten();
     let id = cx.ids.next();
     let tx = cx.db.begin().await?;
@@ -109,19 +112,16 @@ async fn make(cx: &Cx, me: Id) -> Answer {
     created(&With("webhook", &made.map(|w| Webhook::new(cx, w))))
 }
 
-/// Not one that could be taken for a mention.
-fn fitting_name(name: &str) -> Result<&str, Refusal> {
-    let name = js::trim(name);
-    if !(1..=80).contains(&js::len16(name)) {
+/// Not too long as JavaScript measures it, nor one that could be taken for a
+/// mention.
+fn must_fit(name: &str) -> Result<(), Refusal> {
+    if js::len16(name) > 80 {
         return Err(bad_request("Webhook name must be 1-80 chars"));
-    }
-    if name.contains(|c| c < ' ') {
-        return Err(bad_request("Webhook name cannot contain control characters"));
     }
     if name == "everyone" || name == "here" || name.starts_with('@') {
         return Err(bad_request("Webhook name conflicts with reserved mention syntax"));
     }
-    Ok(name)
+    Ok(())
 }
 
 /// Not whether there is a picture: whoever sees it will notice.

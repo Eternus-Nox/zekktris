@@ -19,10 +19,16 @@ function justNow(world: World, channel: string, by: Person | null, more: { [colu
 
 const typing: Story = {
   name: 'small changes: everyone types everywhere',
-  async tell({ post, town }) {
-    for (const who of everyone(town)) for (const channel of places(town)) await post(who, `/channels/${channel}/typing`);
+  async tell({ post, again, town }) {
+    for (const who of everyone(town)) {
+      for (const channel of places(town)) await post(who, `/channels/${channel}/typing`);
+      again('typing'); // It counts for ten seconds only, and they'd be over in the middle of another request.
+    }
     await post(town.nora, `/channels/${town.channels.general}/typing`, undefined, { shaken: true });
     await post(town.nora, `/channels/${town.dms.open}/typing`, {}, { shaken: true });
+    again('typing');
+    for (let n = 0; n < 12; n++) await post(town.nick, `/channels/${town.channels.general}/typing`);
+    again('typing');
   },
 };
 

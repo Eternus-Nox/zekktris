@@ -73,7 +73,7 @@ describe.runIf(dbReady)('more at once than the pool has connections', () => {
     await db.insert(schema.pollOptions).values({ id: optionId, pollId, text: 'now', position: 0 });
     await allAtOnce('a vote', users, (userId) => vote({ channelId, pollId, optionId, userId }));
     expect(await db.$count(schema.pollVotes, eq(schema.pollVotes.pollId, pollId))).toBe(AT_ONCE);
-    await allAtOnce('the end of a poll', users, (user) => endPoll(pollId, user));
+    await allAtOnce('the end of a poll', users, (userId) => endPoll({ channelId, pollId, userId }));
 
     await db.update(schema.users).set({ emailProvenAt: new Date() }).where(inArray(schema.users.id, users));
     for (const initiatedBy of ['parent', 'child'] as const) {

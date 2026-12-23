@@ -2025,7 +2025,8 @@ usersRouter.put(
   async (c) => {
     const userId = requireUserId(c);
     const { targetType, targetId, level } = c.req.valid('json');
-    const { setOverride } = await import('../services/notifications');
+    const { ensureTheirs, setOverride } = await import('../services/notifications');
+    if (level !== null) await ensureTheirs(userId, targetType, BigInt(targetId));
     await setOverride(userId, targetType, BigInt(targetId), level);
     return c.json({ ok: true });
   },
@@ -2497,6 +2498,12 @@ usersRouter.post(
   async (c) => {
     const ownerId = requireUserId(c);
     const body = c.req.valid('json');
+    if (await containsListedWord(body.username)) {
+      throw errors.badRequest('That username contains a word that isn’t allowed.');
+    }
+    if (await containsListedWord(body.displayName)) {
+      throw errors.badRequest('That display name contains a word that isn’t allowed.');
+    }
     const bots = await import('../services/bots');
     const { bot, token } = await bots.createBot({
       ownerId,
@@ -2544,6 +2551,9 @@ usersRouter.patch(
     const ownerId = requireUserId(c);
     const { id } = c.req.valid('param');
     const body = c.req.valid('json');
+    if (await containsListedWord(body.displayName)) {
+      throw errors.badRequest('That display name contains a word that isn’t allowed.');
+    }
     const bots = await import('../services/bots');
     const updated = await bots.updateBotProfile(BigInt(id), ownerId, body);
     return c.json({ bot: toBotDTO(updated) });

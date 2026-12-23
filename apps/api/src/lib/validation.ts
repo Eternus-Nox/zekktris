@@ -360,6 +360,8 @@ export const colorSchema = z.number().int().min(0).max(0xffffff);
  */
 export const webhookUsernameSchema = singleLineNameSchema('Username', 1, 80);
 
+export const webhookNameSchema = singleLineNameSchema('Webhook name', 1, 80);
+
 /**
  * Permission bitfields are bigint on the server but JSON-encoded as decimal
  * strings on the wire. Accept either a string of digits or a regular number.

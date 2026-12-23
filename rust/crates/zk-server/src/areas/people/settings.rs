@@ -3,6 +3,7 @@
 use crate::changes::Changes;
 use crate::refusal::Refusal;
 use crate::request::{Answer, Cx, With, just_ok, ok_with};
+use crate::rights::{must_belong, seen};
 use crate::rules::{Fields, Given, Notes, list, list_or, object, one_of, or_null, pattern, record, text_as};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -92,17 +93,24 @@ const AS_USUAL: Query = Query {
     sql: "DELETE FROM notification_overrides WHERE user_id = $1 AND target_type = $2::notification_target AND target_id = $3",
 };
 
-/// Null is what is usual there.
+/// Null is what is usual there. More or less only where they are: a row for
+/// each id that somebody makes up would be without end.
 pub async fn set_notifications(cx: &Cx, me: Id) -> Answer {
     let mut body = cx.body().await?;
     let kind = body.must("targetType", one_of(&["guild", "channel"]));
     let target = body.id("targetId");
     let level = body.must("level", or_null(one_of(&["all", "mentions", "nothing"])));
     body.done()?;
+    let db = cx.db.connection().await?;
+    match (level, kind) {
+        (None, _) => {}
+        (Some(_), "guild") => must_belong(&db, target, me).await?,
+        (Some(_), _) => seen(&db, target, me).await.map(drop)?,
+    }
     let (me, kind, target) = ((&me as _, Type::INT8), (&kind as _, Type::TEXT), (&target as _, Type::INT8));
     match level {
-        Some(level) => cx.db.run(&SET_NOTIFICATIONS, [me, kind, target, (&level, Type::TEXT), (&Millis::now(), Type::TIMESTAMPTZ)]).await?,
-        None => cx.db.run(&AS_USUAL, [me, kind, target]).await?,
+        Some(level) => db.run(&SET_NOTIFICATIONS, [me, kind, target, (&level, Type::TEXT), (&Millis::now(), Type::TIMESTAMPTZ)]).await?,
+        None => db.run(&AS_USUAL, [me, kind, target]).await?,
     }
     just_ok()
 }

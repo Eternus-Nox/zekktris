@@ -21,7 +21,7 @@ import { errors } from '../errors';
 import { requireAuth, requireUserId } from '../auth/middleware';
 import { validate } from '../lib/validate';
 import { parseFormBody } from '../middleware/multipartCompat';
-import { snowflakeSchema, webhookUsernameSchema } from '../lib/validation';
+import { snowflakeSchema, webhookNameSchema, webhookUsernameSchema } from '../lib/validation';
 import { toWebhook } from '../lib/dto';
 import { RateLimiter } from '../lib/rateLimit';
 import { cutText } from '../lib/text';
@@ -60,12 +60,12 @@ export const webhooksAdminRouter = new Hono();
 // 401). Gating each route keeps auth scoped to this router only.
 
 const createSchema = z.object({
-  name: z.string().min(1).max(80),
+  name: webhookNameSchema,
   avatarUrl: z.string().max(1024).nullish(),
 });
 
 const patchSchema = z.object({
-  name: z.string().min(1).max(80).optional(),
+  name: webhookNameSchema.optional(),
   avatarUrl: z.string().max(1024).nullish(),
 });
 

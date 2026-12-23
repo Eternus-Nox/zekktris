@@ -75,6 +75,26 @@ export async function enforceGuildParticipationGates(guildId: bigint, userId: bi
 }
 
 /**
+ * The same for a 1:1 DM: a vote or a reaction reaches the other person like a
+ * message does (a reaction even their phone), so it stops where a message
+ * stops. A block answers "no such channel", so it isn't told who blocked whom.
+ */
+export async function enforceDmParticipationGates(channelId: bigint, userId: bigint): Promise<void> {
+  const { getOtherRecipient } = await import('./dms');
+  const other = await getOtherRecipient(channelId, userId);
+  if (other === null) return;
+  const { isBlockedEitherWay } = await import('./relationships');
+  if (await isBlockedEitherWay(userId, other)) throw errors.notFound('Channel');
+  if (await supervision.dmBlockedBySupervision(userId, other)) {
+    throw new AppError(
+      'FORBIDDEN',
+      'Direct messages are restricted — connect a guardian to continue',
+      { supervisionRestricted: 'dm' },
+    );
+  }
+}
+
+/**
  * Content moderation for GUILD plaintext: banned-words filter + automod rules
  * (block / block-and-timeout / log_only, with the trigger audit + member-update
  * dispatch on timeout). Throws on a blocking violation. Shared by the send AND

@@ -35,13 +35,16 @@ row! {
     struct Agreed { first: bool }
 }
 
-/// Again too: the rules may have changed since.
+/// Again only if the rules have changed since: each time the whole server
+/// hears of it.
 const AGREE: Query = Query {
     name: "agree to the rules",
     sql: "
 WITH before AS (SELECT membership_state FROM guild_members WHERE guild_id = $1 AND user_id = $2 FOR UPDATE)
-UPDATE guild_members m SET membership_state = 'active', rules_acknowledged_at = $3 FROM before
-WHERE m.guild_id = $1 AND m.user_id = $2 RETURNING before.membership_state = 'pending' AS first",
+UPDATE guild_members m SET membership_state = 'active', rules_acknowledged_at = $3 FROM before, guilds g
+WHERE m.guild_id = $1 AND m.user_id = $2 AND g.id = m.guild_id
+  AND (before.membership_state = 'pending' OR m.rules_acknowledged_at IS NULL OR m.rules_acknowledged_at <= g.rules_updated_at)
+RETURNING before.membership_state = 'pending' AS first",
 };
 
 pub async fn agree(cx: &Cx, me: Id) -> Answer {

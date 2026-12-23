@@ -54,7 +54,7 @@ const hooks: Story = {
     const keeper = clerk(town, 'manage_webhooks');
     for (const channel of [...Object.values(channels), area, thread, ...Object.values(threads), ...Object.values(dms), '7']) for (const who of [olga, keeper]) await post(who, `/channels/${channel}/webhooks`, { name: 'there' });
     const all = `/channels/${channels.general}/webhooks`;
-    for (const name of [' é "x" ', ' ', '', 'x'.repeat(80), 'x'.repeat(81), '🌷'.repeat(40), '🌷'.repeat(41), 'a\u0007b', 'a\nb', ' \n', 'a\u007fb', 'everyone', 'Everyone', 'here', ' here ', '@x', 'x@', 5, null]) await post(keeper, all, { name });
+    for (const name of [' é "x" ', ' ', '', 'x'.repeat(80), 'x'.repeat(81), '🌷'.repeat(40), '🌷'.repeat(41), 'a\u0007b', 'a\nb', ' \n', 'a\u007fb', 'everyone', 'Everyone', 'here', ' here ', '@x', 'x@', 'a\u200bb', 'a\u202eb', '\u200b\u2060', '\u3164', 'weeds', 'some weeds here', 'a\u0301\u0302', 5, null]) await post(keeper, all, { name });
     for (const avatarUrl of [null, '', ' ', 'https://example.test/a.png', ' HTTP://example.test/é.png ', 'ftp://x', '/cdn/1/a.png', '/CDN/x', '//cdn/x', 'https:/x', 'javascript:1', '/\\evil.test/x', 'x'.repeat(1024), 'x'.repeat(1025), `https://${'x'.repeat(1016)}`, `/cdn/${'🌷'.repeat(515)}`, 5]) await post(keeper, all, { name: 'pictured', avatarUrl });
     await post(keeper, all, { name: 'shaken', avatarUrl: 'https://example.test/a.png' }, { shaken: true });
     for (const who of [keeper, nick]) await get(who, all);

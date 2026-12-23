@@ -31,13 +31,14 @@
 import { and, eq, isNull } from 'drizzle-orm';
 import { randomBytes } from 'node:crypto';
 import { db, schema } from '../db';
-import { errors } from '../errors';
+import { AppError, errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { writeAudit } from './audit';
 import { log } from '../log';
 import { createMessage } from './messages';
 import { isCurrentlyBanned } from './instanceBans';
 import { ownerMayAct } from './botOwner';
+import { containsListedWord } from './security';
 import * as dispatch from '../gateway/dispatch';
 import { toMessage } from '../lib/dto';
 import { computeMemberChannelPermissions, Permissions, hasPermission } from './permissions';
@@ -67,7 +68,7 @@ const MIN_NAME_LEN = 1;
 const MAX_NAME_LEN = 80;
 const MAX_AVATAR_URL_LEN = 1024;
 
-function validateName(name: string): string {
+async function validateName(name: string): Promise<string> {
   const trimmed = name.trim();
   if (trimmed.length < MIN_NAME_LEN || trimmed.length > MAX_NAME_LEN) {
     throw errors.badRequest(`Webhook name must be ${MIN_NAME_LEN}-${MAX_NAME_LEN} chars`);
@@ -80,6 +81,10 @@ function validateName(name: string): string {
   }
   if (trimmed === 'everyone' || trimmed === 'here' || trimmed.startsWith('@')) {
     throw errors.badRequest('Webhook name conflicts with reserved mention syntax');
+  }
+  // It stands there as an author's name does.
+  if (await containsListedWord(trimmed)) {
+    throw errors.badRequest('That webhook name contains a word that isn’t allowed.');
   }
   return trimmed;
 }
@@ -145,7 +150,7 @@ export interface CreateWebhookInput {
 
 export async function createWebhook(input: CreateWebhookInput): Promise<schema.Webhook> {
   const { guildId } = await assertManageWebhooks(input.channelId, input.actorId);
-  const name = validateName(input.name);
+  const name = await validateName(input.name);
   const avatarUrl = validateAvatarUrl(input.avatarUrl);
   const id = nextSnowflake();
   const token = generateToken();
@@ -248,7 +253,7 @@ export async function patchWebhook(input: PatchWebhookInput): Promise<schema.Web
   await assertManageWebhooks(wh.channelId, input.actorId);
 
   const update: Partial<schema.NewWebhook> = {};
-  if (input.name !== undefined) update.name = validateName(input.name);
+  if (input.name !== undefined) update.name = await validateName(input.name);
   if (input.avatarUrl !== undefined) update.avatarUrl = validateAvatarUrl(input.avatarUrl);
 
   if (Object.keys(update).length === 0) return wh;
@@ -362,7 +367,7 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
   // than silently dropping back to the stored default.
   const personaName =
     input.username !== undefined && input.username !== null
-      ? validateName(input.username)
+      ? await validateName(input.username)
       : wh.name;
   const personaAvatar =
     input.avatarUrl !== undefined
@@ -415,6 +420,13 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
       });
     }
     throw errors.instanceMuted(mute.until);
+  }
+  // Nor past a guardian who doesn't let whoever made it write.
+  const { getEffectiveRestrictions } = await import('./supervision');
+  if ((await getEffectiveRestrictions(wh.createdBy))?.allowMessaging === false) {
+    throw new AppError('FORBIDDEN', 'Messaging is restricted — connect a guardian to continue', {
+      supervisionRestricted: 'messaging',
+    });
   }
 
   // Guild content moderation: the same banned-words + automod gate as every

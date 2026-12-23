@@ -122,6 +122,7 @@ const bots: Story = {
     for (const username of [`nick_${world.number}`, `NICK_${world.number}`, 'a', 'x'.repeat(32), 'x'.repeat(33), 'a.b', 'a..b', '.', 'a b', 'a-b', 'é', 'admin', '', 5]) await post(mona, mine, { username, displayName: 'Bot' });
     for (const [n, displayName] of NAMES.entries()) await post(n % 2 ? olga : mona, mine, { username: `name${n}_${world.number}`, displayName });
     await get(mona, mine);
+    for (const username of ['weeds', `weeds_${world.number}`]) await post(olga, mine, { username, displayName: 'Bot' });
     await post(nora, mine, { username: `shaken_${world.number}`, displayName: 'Shaken' }, { shaken: true });
 
     const { bot } = (await post(nick, mine, { username: `well_${world.number}`, displayName: 'Well' })).json as { bot: { id: string } };

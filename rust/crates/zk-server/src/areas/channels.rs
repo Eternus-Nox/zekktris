@@ -2,16 +2,19 @@
 //! for the threads).
 
 use crate::channels::{Channel, channel};
-use crate::refusal::{forbidden, not_found};
+use crate::mutes::must_not_be_muted;
+use crate::refusal::{forbidden, not_found, too_often};
 use crate::request::{Answer, Cx, just_ok, ok_with};
-use crate::rights::{MANAGE_ROLES, SEND_MESSAGES, VIEW_CHANNEL, place, seen, view};
+use crate::rights::{MANAGE_ROLES, SEND_MESSAGES, VIEW_CHANNEL, must_be_free_to_talk, place, seen, view};
 use crate::routes::{Route, routes};
 use crate::signin::person;
 use crate::channels;
 use serde::Serialize;
+use std::time::Duration;
 use tokio::try_join;
 use zk_core::db::{Query, Type};
 use zk_core::id::Id;
+use zk_core::limits::Limit;
 use zk_core::{row, time};
 
 pub const ROUTES: &[Route] = routes![
@@ -104,6 +107,9 @@ SELECT 1 FROM users u WHERE u.id = $2 AND u.status <> 'invisible' AND NOT EXISTS
 )",
 };
 
+/// The apps say it every three or four seconds at most.
+const TYPED: Limit = Limit { name: "typing", most: 10, within: Duration::from_secs(10) };
+
 async fn typing(cx: &Cx, me: Id) -> Answer {
     #[derive(Serialize)]
     struct TypingStart {
@@ -115,10 +121,15 @@ async fn typing(cx: &Cx, me: Id) -> Answer {
     }
     let id = cx.path_id("channelId")?;
     let db = cx.db.connection().await?;
+    must_not_be_muted(&db, me).await?;
     let (place, shown) = try_join!(place(&db, id, me), db.any(&SHOWN, [(&id, Type::INT8), (&me, Type::INT8)]))?;
     let place = place.filter(|p| p.guild_id.is_some() || p.is_dm() && p.belongs).ok_or_else(|| not_found("Channel"))?;
     place.rights.must(SEND_MESSAGES)?;
+    if let Some(guild) = place.guild_id {
+        must_be_free_to_talk(&db, guild, me).await?;
+    }
     if shown {
+        TYPED.count(&cx.redis, &format!("{me}:{id}")).await.map_err(too_often)?;
         let event = TypingStart { channel_id: id, guild_id: place.guild_id, user_id: me, timestamp: time::unix_ms() / 1000 };
         cx.publish("TYPING_START", &place.audience(), &event);
     }

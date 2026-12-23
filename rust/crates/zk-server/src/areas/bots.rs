@@ -10,6 +10,7 @@ use crate::request::{Answer, Cx, With, created, just_ok, ok, ok_with};
 use crate::routes::{Route, routes};
 use crate::rules::{or_null, pattern, trimmed};
 use crate::signin::person;
+use crate::words::must_be_decent;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
@@ -67,6 +68,8 @@ async fn mine(cx: &Cx, me: Id) -> Answer {
 /// For one person.
 const MOST_BOTS: usize = 25;
 
+const NOT_THAT_NAME: &str = "That display name contains a word that isn’t allowed.";
+
 /// Nobody signs in as a bot with a password: no password has that for its hash.
 const MAKE: Query = Query {
     name: "make a bot",
@@ -85,6 +88,9 @@ async fn make(cx: &Cx, me: Id) -> Answer {
     let mut body = cx.body().await?;
     let (username, display_name) = (body.must("username", username), body.must("displayName", display_name));
     body.done()?;
+    let db = cx.db.connection().await?;
+    must_be_decent(&db, &username, "That username contains a word that isn’t allowed.").await?;
+    must_be_decent(&db, &display_name, NOT_THAT_NAME).await?;
 
     let tx = cx.db.begin().await?;
     // One at a time: two at once would both count 24.
@@ -137,13 +143,15 @@ async fn change(cx: &Cx, me: Id) -> Answer {
     let mut body = cx.body().await?;
     let mut changes = Changes::default();
     let uploaded = pattern(0..=2048, |url| url.starts_with("/cdn/"), "Must be a /cdn/ path produced by the upload flow");
-    changes.set("displayName", body.maybe("displayName", display_name));
+    let name = body.maybe("displayName", display_name);
     changes.set("avatarUrl", body.maybe("avatarUrl", or_null(uploaded)));
     changes.set("bio", body.maybe("bio", or_null(about(200))));
     body.done()?;
 
     let db = cx.db.connection().await?;
+    must_be_decent(&db, name.as_deref().unwrap_or_default(), NOT_THAT_NAME).await?;
     must_be_mine(&db, bot, me).await?;
+    changes.set("displayName", name);
     let changed = db.all(&CHANGE, [(&bot, Type::INT8), (&changes.columns(), Type::JSONB), (&Millis::now(), Type::TIMESTAMPTZ)]).await?;
     ok_with("bot", as_people(&db, changed).await?.first().ok_or_else(|| not_found("Bot"))?)
 }

@@ -1,10 +1,12 @@
 //! Taking a message back, or away.
 
+use crate::audit::Deed;
 use crate::refusal::{forbidden, not_found};
 use crate::request::{Answer, Cx, just_ok};
 use crate::rights::{MANAGE_MESSAGES, seen};
 use crate::there;
 use serde::Serialize;
+use serde_json::json;
 use zk_core::db::{Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
@@ -43,6 +45,7 @@ pub async fn delete(cx: &Cx, me: Id) -> Answer {
         "system_pet" => return Err(forbidden("Zekk Pet notices can't be deleted")),
         _ => {}
     }
+    let mut deed = None;
     if found.author_id == Some(me) {
         if Millis::now().0 - found.created_at.0 > TAKE_BACK {
             return Err(forbidden("Messages can only be deleted within a minute of posting"));
@@ -51,8 +54,10 @@ pub async fn delete(cx: &Cx, me: Id) -> Answer {
         return Err(forbidden("You can only delete your own messages in a DM"));
     } else {
         place.rights.must(MANAGE_MESSAGES)?;
+        let changes = json!({ "channelId": channel, "authorId": found.author_id });
+        deed = place.guild_id.map(|guild| Deed { guild, by: me, what: "message.delete", to: ("message", Some(message)), changes });
     }
-    if !delete_one(cx, channel, message).await? {
+    if !delete_one(cx, channel, message, deed).await? {
         return Err(not_found("Message"));
     }
     cx.publish("MESSAGE_DELETE", &place.audience(), &MessageDelete { id: message, channel_id: channel, guild_id: place.guild_id });
@@ -82,8 +87,9 @@ WHERE id = $1",
 /// The lock comes first. A message sent before this one may still be on its
 /// way into the database, and has to be seen by the search for the last one.
 ///
-/// `false`: somebody else was faster.
-async fn delete_one(cx: &Cx, channel: Id, message: Id) -> Result<bool, zk_core::db::Failed> {
+/// `deed`: of a moderator, for the audit log. `false`: somebody else was
+/// faster.
+async fn delete_one(cx: &Cx, channel: Id, message: Id, deed: Option<Deed>) -> Result<bool, zk_core::db::Failed> {
     let tx = cx.db.begin().await?;
     let last: Option<Channel> = tx.one(&LOCK, [(&channel, Type::INT8)]).await?;
     if !tx.any(&DELETE, [(&message, Type::INT8), (&Millis::now(), Type::TIMESTAMPTZ)]).await? {
@@ -91,6 +97,9 @@ async fn delete_one(cx: &Cx, channel: Id, message: Id) -> Result<bool, zk_core::
     }
     if last.is_some_and(|c| c.last_message_id == Some(message)) {
         tx.run(&STEP_BACK, [(&channel, Type::INT8)]).await?;
+    }
+    if let Some(deed) = deed {
+        deed.note(cx, &tx).await?;
     }
     tx.commit().await?;
     Ok(true)

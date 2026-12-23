@@ -1,47 +1,47 @@
 //! Polls in messages.
 
 use crate::badges::look_over_once_a_minute;
+use crate::dms::{mine, must_be_let_write};
 use crate::locks::lock;
 use crate::messages::tell_how_it_looks;
 use crate::mutes::must_not_be_muted;
 use crate::refusal::{bad_request, not_found};
 use crate::request::{Answer, Cx, nothing};
-use crate::rights::{MANAGE_MESSAGES, SEND_MESSAGES, any_place, must_be_free_to_talk, seen};
+use crate::rights::{MANAGE_MESSAGES, SEND_MESSAGES, must_be_free_to_talk, seen};
 use zk_core::db::{Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
 row! {
-    struct Poll { message_id: Id, channel_id: Id, author_id: Option<Id>, open: bool }
+    struct Poll { message_id: Id, author_id: Option<Id> }
 }
 
 const POLL: Query = Query {
     name: "poll to end",
     sql: "
-SELECT m.id AS message_id, m.channel_id, m.author_id, p.closed_at IS NULL AS open
-FROM polls p JOIN messages m ON m.id = p.message_id WHERE p.id = $1 AND m.deleted_at IS NULL",
+SELECT m.id AS message_id, m.author_id
+FROM polls p JOIN messages m ON m.id = p.message_id WHERE p.id = $1 AND m.channel_id = $2 AND m.deleted_at IS NULL",
 };
 
-const CLOSE: Query = Query { name: "end a poll", sql: "UPDATE polls SET closed_at = $2 WHERE id = $1 AND closed_at IS NULL" };
+const CLOSE: Query = Query { name: "end a poll", sql: "UPDATE polls SET closed_at = $2 WHERE id = $1 AND closed_at IS NULL RETURNING id" };
 
-/// Before its time. Again and again is fine.
+/// Before its time. Again and again is fine. Whoever has left, or can't see
+/// the channel any more, doesn't end their own either.
 pub async fn end(cx: &Cx, me: Id) -> Answer {
     let mut path = cx.path();
-    // Where it is follows from the poll.
-    let (_, poll) = (path.id("channelId"), path.id("pollId"));
+    let (channel, poll) = (path.id("channelId"), path.id("pollId"));
     path.done()?;
 
     let db = cx.db.connection().await?;
-    let found: Option<Poll> = db.one(&POLL, [(&poll, Type::INT8)]).await?;
+    let place = seen(&db, channel, me).await?;
+    let found: Option<Poll> = db.one(&POLL, [(&poll, Type::INT8), (&channel, Type::INT8)]).await?;
     let found = found.ok_or_else(|| not_found("Poll"))?;
-    let place = any_place(&db, found.channel_id, me).await?.filter(|p| p.belongs || !p.is_dm()).ok_or_else(|| not_found("Poll"))?;
     if found.author_id != Some(me) {
         place.rights.must(MANAGE_MESSAGES)?;
     }
-    if found.open {
-        db.run(&CLOSE, [(&poll, Type::INT8), (&Millis::now(), Type::TIMESTAMPTZ)]).await?;
+    if db.any(&CLOSE, [(&poll, Type::INT8), (&Millis::now(), Type::TIMESTAMPTZ)]).await? {
+        tell_how_it_looks(cx, &db, &place, found.message_id).await?;
     }
-    tell_how_it_looks(cx, &db, &place, found.message_id).await?;
     nothing()
 }
 
@@ -75,6 +75,8 @@ pub async fn vote(cx: &Cx, me: Id) -> Answer {
     let place = seen(&db, channel, me).await?;
     if let Some(guild) = place.guild_id {
         must_be_free_to_talk(&db, guild, me).await?;
+    } else if let Some(other) = mine(&db, channel, me).await?.other {
+        must_be_let_write(&db, me, other).await?;
     }
     let tx = cx.db.begin().await?;
     // Two taps at once: the second one wouldn't find what it has to take back.

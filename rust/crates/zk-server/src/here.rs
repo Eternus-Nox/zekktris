@@ -75,6 +75,16 @@ async fn run(route: &Route, cx: &Arc<Cx>) -> Result<Reply, String> {
     }
 }
 
+/// The code of an invite lets anyone in, and with the address of a phone go
+/// its notifications.
+const WITH_A_SECRET: [&str; 2] = ["/api/v1/invites/", "/api/v1/users/@me/device-tokens/"];
+
+/// A path for the log.
+fn without_secrets(path: &str) -> String {
+    let start = WITH_A_SECRET.into_iter().find(|start| path.len() > start.len() && path.starts_with(start));
+    start.map_or_else(|| path.into(), |start| format!("{start}[redacted]"))
+}
+
 fn finished(cx: &Cx, started: Instant, Reply { status, body, wait }: Reply) -> Answer {
     let empty = body.is_empty();
     let mut answer = Response::new(Full::new(body.into()));
@@ -99,11 +109,10 @@ fn finished(cx: &Cx, started: Instant, Reply { status, body, wait }: Reply) -> A
     };
     if log::enabled(level) {
         let ms = started.elapsed().as_millis() as u64;
-        // No path of ours has a secret in it (as those of webhooks do).
         let line = log::line(level, "http", &[
             ("requestId", &cx.id()),
             ("method", &cx.head.method.as_str()),
-            ("path", &cx.head.uri.path()),
+            ("path", &without_secrets(cx.head.uri.path())),
             ("status", &status.as_u16()),
             ("durationMs", &ms),
             ("userId", &cx.signed_in.get()),
@@ -143,5 +152,17 @@ mod tests {
         sleep(Duration::from_millis(20)).await;
         let next = timeout(Duration::from_secs(1), app.db.rows(&QUICK, &[])).await;
         assert!(next.expect("on another connection").is_ok());
+    }
+
+    #[test]
+    fn a_path_in_the_log_opens_nothing() {
+        for (path, logged) in [
+            ("/api/v1/invites/aBcD1234", "/api/v1/invites/[redacted]"),
+            ("/api/v1/users/@me/device-tokens/a1b2c3", "/api/v1/users/@me/device-tokens/[redacted]"),
+            ("/api/v1/users/@me/device-tokens", "/api/v1/users/@me/device-tokens"),
+            ("/api/v1/channels/5/invites", "/api/v1/channels/5/invites"),
+        ] {
+            assert_eq!(without_secrets(path), logged);
+        }
     }
 }

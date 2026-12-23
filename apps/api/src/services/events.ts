@@ -27,6 +27,7 @@ import { nextSnowflake } from '../snowflake';
 import { errors } from '../errors';
 import { eventBus } from '../gateway/bus';
 import type { Audience } from '../gateway/types';
+import type { ScheduledEventDTO } from '../lib/dto';
 import { writeAudit } from './audit';
 import {
   computeMemberChannelPermissions,
@@ -164,14 +165,16 @@ export function publishEventCreate(ev: LocatedEvent, eventDTO: unknown): void {
 export function publishEventUpdate(
   before: LocatedEvent | null,
   ev: LocatedEvent & { id: bigint },
-  eventDTO: unknown,
+  eventDTO: ScheduledEventDTO,
 ): void {
   if (before && before.locationChannelId !== ev.locationChannelId) {
     publishEventDelete({ ...before, id: ev.id });
   }
   eventBus().publish({
     t: GatewayEvent.SCHEDULED_EVENT_UPDATE,
-    d: eventDTO,
+    // Whoever changed it may have answered it: each client would take that for
+    // the answer of its own person.
+    d: { ...eventDTO, myRsvp: undefined },
     audience: eventAudience(ev),
   });
 }

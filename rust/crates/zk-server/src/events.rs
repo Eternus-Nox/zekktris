@@ -4,6 +4,7 @@ use crate::app::App;
 use crate::lists::distinct;
 use crate::people::{PublicUser, people};
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use zk_core::db::{Connection, Failed, Millis};
 use zk_core::id::Id;
@@ -70,6 +71,16 @@ pub struct Event {
     creator: Option<Arc<PublicUser>>,
     image_url: Option<String>,
     rsvp_counts: Answers,
+}
+
+impl Event {
+    /// Without what whoever asked has answered: each app would take that for
+    /// the answer of its own person.
+    pub fn for_all(&self) -> Value {
+        let mut event = json!(self);
+        event.as_object_mut().and_then(|fields| fields.remove("myRsvp"));
+        event
+    }
 }
 
 #[derive(Debug, Serialize)]

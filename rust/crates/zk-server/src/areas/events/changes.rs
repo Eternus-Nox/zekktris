@@ -239,7 +239,7 @@ pub async fn change(cx: &Cx, me: Id) -> Answer {
     if now != before.location_channel_id {
         tell_gone(cx, guild, id, before.location_channel_id);
     }
-    cx.publish("SCHEDULED_EVENT_UPDATE", &audience(guild, now), event);
+    cx.publish("SCHEDULED_EVENT_UPDATE", &audience(guild, now), &event.for_all());
     ok_with("event", event)
 }
 

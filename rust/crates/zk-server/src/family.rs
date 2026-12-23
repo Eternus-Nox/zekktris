@@ -46,20 +46,20 @@ row! {
 }
 
 /// Whoever hasn't said when they were born counts as grown up, unless they
-/// have a guardian.
+/// have a guardian. A bot is held to what its owner is.
 const LIMITS: Query = Query {
     name: "limits",
     sql: concat!(
         "
-SELECT u.id AS whose, guarded AND coalesce(l.can_add_friends, true) AS can_add_friends, guarded AND coalesce(l.can_remove_friends, true) AS can_remove_friends,
+SELECT who.id AS whose, guarded AND coalesce(l.can_add_friends, true) AS can_add_friends, guarded AND coalesce(l.can_remove_friends, true) AS can_remove_friends,
   guarded AND coalesce(l.allow_voice, true) AS allow_voice, guarded AND coalesce(l.allow_video, true) AS allow_video,
   guarded AND coalesce(l.allow_stream, true) AS allow_stream, guarded AND coalesce(l.allow_create_guild, true) AS allow_create_guild,
   guarded AND coalesce(l.allow_join_guilds, true) AS allow_join_guilds, guarded AND coalesce(l.allow_messaging, true) AS allow_messaging,
   CASE WHEN guarded THEN coalesce(l.dm_policy, 'friends') ELSE 'none' END AS dm_policy, NOT guarded OR coalesce(l.filter_profanity, true) AS filter_profanity
-FROM users u
+FROM users who JOIN users u ON u.id = coalesce(who.bot_owner_id, who.id)
 CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM parent_child_links WHERE child_id = u.id AND status = 'active') AS guarded) x
 LEFT JOIN child_restrictions l ON l.child_id = u.id
-WHERE u.id = ANY($1) AND ",
+WHERE who.id = ANY($1) AND ",
         grown_up!("u"),
         " IS NOT TRUE AND (guarded OR u.date_of_birth IS NOT NULL)"
     ),

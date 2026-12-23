@@ -16,6 +16,10 @@
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
+import { errors } from '../errors';
+import { getChannel } from './channels';
+import { ensureRecipient } from './dms';
+import { Permissions, computeMemberChannelPermissions, ensureMember, hasPermission } from './permissions';
 
 export type NotificationLevel = 'all' | 'mentions' | 'nothing';
 
@@ -24,6 +28,20 @@ export type NotificationOverrideDTO = {
   targetId: string;
   level: NotificationLevel;
 };
+
+/** A server they are in, or a channel they see. A row for each id that somebody
+ *  makes up would be without end. */
+export async function ensureTheirs(
+  userId: bigint,
+  targetType: 'guild' | 'channel',
+  targetId: bigint,
+): Promise<void> {
+  if (targetType === 'guild') return void (await ensureMember(targetId, userId));
+  const channel = await getChannel(targetId);
+  if (!channel?.guildId) return void (await ensureRecipient(targetId, userId));
+  const perms = await computeMemberChannelPermissions(targetId, userId, channel);
+  if (!hasPermission(perms, Permissions.VIEW_CHANNEL)) throw errors.notFound('Channel');
+}
 
 /**
  * Set or clear a per-target override. Passing `null` deletes the row
