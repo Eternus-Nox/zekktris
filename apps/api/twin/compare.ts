@@ -74,6 +74,7 @@ export class Comparison {
     this.rows(a.rows, b.rows);
     this.redis(a.redis, b.redis);
     this.compare(a.files, b.files, 'files');
+    this.compare(a.letters, b.letters, 'letters');
     if (a.complaints.length !== b.complaints.length) {
       this.differ('errors in the log', a.complaints.join('\n'), b.complaints.join('\n'));
     }

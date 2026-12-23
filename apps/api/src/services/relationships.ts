@@ -16,9 +16,8 @@
  *     "remembers" the block in the row store. The blocked user just
  *     finds their actions silently failing.
  *
- * All write operations are transactional so partial states are
- * impossible — there's no point during a request/accept where one side
- * sees a stale relationship row.
+ * Every change is one transaction, and changes between the same two people
+ * wait for each other (`between`).
  */
 
 import { and, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
@@ -26,24 +25,50 @@ import { db, schema } from '../db';
 import { errors, AppError } from '../errors';
 
 type RelType = 'outgoing_request' | 'incoming_request' | 'friend' | 'blocked';
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+const rel = schema.relationships;
+const row = (userId: bigint, targetId: bigint) => and(eq(rel.userId, userId), eq(rel.targetId, targetId));
 
 /**
- * Look up a single relationship row by (user, target). Used as a
- * pre-check before mutations — most flows need to know whether a row
- * already exists with a specific type.
+ * Change what is between two people. For each two of them one change at a time:
+ * two who ask each other at once become friends, and nothing overtakes a block.
+ * `change` gets the two rows as they are now, and must write the person's own
+ * before the other's: the deletion of an account relies on that order
+ * (purge.ts dropTies).
  */
-async function getRow(userId: bigint, targetId: bigint) {
-  const r = await db
-    .select()
-    .from(schema.relationships)
-    .where(
-      and(
-        eq(schema.relationships.userId, userId),
-        eq(schema.relationships.targetId, targetId),
-      ),
-    )
-    .limit(1);
-  return r[0] ?? null;
+async function between<T>(
+  userId: bigint,
+  targetId: bigint,
+  change: (tx: Tx, mine: RelType | undefined, theirs: RelType | undefined) => Promise<T>,
+): Promise<T> {
+  const pair = userId < targetId ? `${userId}:${targetId}` : `${targetId}:${userId}`;
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`friends:${pair}`}, 0))`);
+    const rows = await tx.select().from(rel).where(or(row(userId, targetId), row(targetId, userId)));
+    const of = (id: bigint) => rows.find((r) => r.userId === id)?.type;
+    return change(tx, of(userId), of(targetId));
+  });
+}
+
+/** Both of them have to have said so: one asked, the other was asked. */
+async function befriend(
+  tx: Tx,
+  userId: bigint,
+  targetId: bigint,
+  mine: RelType | undefined,
+  theirs: RelType | undefined,
+): Promise<void> {
+  if (mine !== 'incoming_request' || theirs !== 'outgoing_request') throw errors.notFound('Friend request');
+  await tx.update(rel).set({ type: 'friend' }).where(row(userId, targetId));
+  await tx.update(rel).set({ type: 'friend' }).where(row(targetId, userId));
+}
+
+/** Either may have reached a social_circle tier. */
+function syncBadges(...userIds: bigint[]): void {
+  void import('./achievements')
+    .then((m) => userIds.forEach(m.syncAndNotifyAchievementsThrottled))
+    .catch(() => {});
 }
 
 /**
@@ -63,7 +88,7 @@ export async function listAcceptedFriendIds(userId: bigint): Promise<bigint[]> {
 }
 
 /** A push to whoever got a friend request. Never fails: nothing depends on it. */
-export async function notifyFriendRequest(senderId: bigint, targetId: bigint): Promise<void> {
+async function notifyFriendRequest(senderId: bigint, targetId: bigint): Promise<void> {
   try {
     const [sender] = await db
       .select({ displayName: schema.users.displayName, username: schema.users.username })
@@ -86,30 +111,18 @@ export async function notifyFriendRequest(senderId: bigint, targetId: bigint): P
 }
 
 /**
- * Send a friend request from `userId` to `targetId`. Idempotent — if
- * a row already exists, we resolve the conflict cleanly:
- *   - existing 'outgoing_request' → no-op (return existing)
- *   - existing 'incoming_request' → upgrade BOTH rows to 'friend' (the
- *     other side already requested us; this counts as accepting)
- *   - existing 'friend' → no-op
- *   - existing 'blocked' → reject (you can't friend someone you blocked)
- *   - inverse-side 'blocked' (target blocked you) → reject (you can't
- *     friend someone who blocked you)
- *
- * Cannot self-friend (returns BAD_REQUEST).
+ * Send a friend request from `userId` to `targetId`, and a push with it if it
+ * is a new one: asking again is not. If they asked first, this accepts. What
+ * is between the two afterwards.
  */
 export async function sendFriendRequest(userId: bigint, targetId: bigint): Promise<RelType> {
   if (userId === targetId) {
     throw errors.badRequest('Cannot friend yourself');
   }
 
-  // Verify target exists AND isn't banned/deleted. Without the
-  // banned/deleted filters, a request would persist in the
-  // relationships table targeting a user who can no longer accept
-  // it — clutter that the sender's outgoing-requests list would
-  // surface indefinitely. NOT_FOUND fails closed cleanly without
-  // leaking whether the user was banned vs. simply nonexistent.
-  const targetRow = await db
+  // Someone banned or deleted could never answer: the request would stay in
+  // the sender's list for good. The answer doesn't say which it was.
+  const [target] = await db
     .select({ id: schema.users.id })
     .from(schema.users)
     .where(
@@ -120,118 +133,35 @@ export async function sendFriendRequest(userId: bigint, targetId: bigint): Promi
       ),
     )
     .limit(1);
-  if (!targetRow[0]) throw errors.notFound('User');
+  if (!target) throw errors.notFound('User');
 
-  // Independent point reads on the same table — fetch both directions
-  // concurrently instead of one round-trip after the other.
-  const [existing, inverse] = await Promise.all([
-    getRow(userId, targetId),
-    getRow(targetId, userId),
-  ]);
-
-  if (existing?.type === 'blocked') {
-    throw errors.forbidden('Unblock this user before sending a friend request');
-  }
-  if (inverse?.type === 'blocked') {
-    // Don't leak the block to the requester — pretend the user just
-    // doesn't accept requests right now.
-    throw errors.forbidden('This user is not accepting friend requests');
-  }
-  if (existing?.type === 'friend') return 'friend';
-  if (existing?.type === 'outgoing_request') return 'outgoing_request';
-
-  // The "you have an incoming request, sending one back accepts it" path.
-  if (existing?.type === 'incoming_request') {
-    await db.transaction(async (tx) => {
-      // Same race-defense as acceptFriendRequest: the `type`
-      // predicate prevents a concurrent block (which inserts
-      // (target, self, 'blocked') in the opposite direction)
-      // from being silently rewritten to 'friend' by this
-      // transaction's second UPDATE.
-      const updatedA = await tx
-        .update(schema.relationships)
-        .set({ type: 'friend' })
-        .where(
-          and(
-            eq(schema.relationships.userId, userId),
-            eq(schema.relationships.targetId, targetId),
-            eq(schema.relationships.type, 'incoming_request'),
-          ),
-        )
-        .returning({ userId: schema.relationships.userId });
-      const updatedB = await tx
-        .update(schema.relationships)
-        .set({ type: 'friend' })
-        .where(
-          and(
-            eq(schema.relationships.userId, targetId),
-            eq(schema.relationships.targetId, userId),
-            eq(schema.relationships.type, 'outgoing_request'),
-          ),
-        )
-        .returning({ userId: schema.relationships.userId });
-      if (updatedA.length === 0 || updatedB.length === 0) {
-        throw errors.notFound('Friend request');
-      }
-    });
-    return 'friend';
-  }
-
-  // Fresh request — insert the two-sided row pair atomically.
-  try {
-    await db.transaction(async (tx) => {
-      await tx
-        .insert(schema.relationships)
-        .values({ userId, targetId, type: 'outgoing_request' });
-      await tx
-        .insert(schema.relationships)
-        .values({ userId: targetId, targetId: userId, type: 'incoming_request' });
-    });
-  } catch (err: unknown) {
-    // Concurrent path: target user also sent a friend request to us
-    // between our two SELECTs and our two INSERTs. The first INSERT
-    // collides with their existing (target, self) row (or vice versa),
-    // Postgres raises 23505, and the transaction rolls back. Re-read
-    // the relationship and resolve the same way we'd handle the
-    // "incoming request already exists" branch above: flip both
-    // rows to 'friend'. If anything else is going on (block, FK
-    // violation), bubble the error.
-    if (
-      typeof err === 'object' &&
-      err !== null &&
-      'code' in err &&
-      (err as { code: unknown }).code === '23505'
-    ) {
-      const replay = await getRow(userId, targetId);
-      if (replay?.type === 'incoming_request') {
-        await db.transaction(async (tx) => {
-          await tx
-            .update(schema.relationships)
-            .set({ type: 'friend' })
-            .where(
-              and(
-                eq(schema.relationships.userId, userId),
-                eq(schema.relationships.targetId, targetId),
-              ),
-            );
-          await tx
-            .update(schema.relationships)
-            .set({ type: 'friend' })
-            .where(
-              and(
-                eq(schema.relationships.userId, targetId),
-                eq(schema.relationships.targetId, userId),
-              ),
-            );
-        });
-        return 'friend';
-      }
-      if (replay?.type === 'friend') return 'friend';
-      if (replay?.type === 'outgoing_request') return 'outgoing_request';
+  const [before, now] = await between(userId, targetId, async (tx, mine, theirs) => {
+    if (mine === 'blocked') {
+      throw errors.forbidden('Unblock this user before sending a friend request');
     }
-    throw err;
-  }
-  return 'outgoing_request';
+    if (theirs === 'blocked') {
+      // Don't leak the block to the requester — pretend the user just
+      // doesn't accept requests right now.
+      throw errors.forbidden('This user is not accepting friend requests');
+    }
+    if (mine === 'incoming_request') {
+      await befriend(tx, userId, targetId, mine, theirs);
+      return [mine, 'friend'] as const;
+    }
+    if (mine) return [mine, mine] as const;
+    const ask = (from: bigint, to: bigint, type: RelType) =>
+      tx
+        .insert(rel)
+        .values({ userId: from, targetId: to, type })
+        // Left over from something that was undone on one side only.
+        .onConflictDoUpdate({ target: [rel.userId, rel.targetId], set: { type } });
+    await ask(userId, targetId, 'outgoing_request');
+    await ask(targetId, userId, 'incoming_request');
+    return [undefined, 'outgoing_request'] as const;
+  });
+  if (!before) void notifyFriendRequest(userId, targetId);
+  if (before === 'incoming_request') syncBadges(userId, targetId);
+  return now;
 }
 
 /**
@@ -239,8 +169,8 @@ export async function sendFriendRequest(userId: bigint, targetId: bigint): Promi
  * `incoming_request` row; flips both sides to 'friend'.
  */
 export async function acceptFriendRequest(userId: bigint, targetId: bigint): Promise<void> {
-  const existing = await getRow(userId, targetId);
-  if (!existing || existing.type !== 'incoming_request') {
+  const [existing] = await db.select().from(rel).where(row(userId, targetId)).limit(1);
+  if (existing?.type !== 'incoming_request') {
     throw errors.notFound('Friend request');
   }
   // Parental controls. The SEND path (routes/users.ts) enforced
@@ -257,63 +187,9 @@ export async function acceptFriendRequest(userId: bigint, targetId: bigint): Pro
       targetUserId: String(targetId),
     });
   }
-  await db.transaction(async (tx) => {
-    // CRITICAL: the UPDATEs include a `type` predicate so we don't
-    // overwrite a 'blocked' row that landed between our initial
-    // SELECT and the transaction starting. Trace of the race we
-    // defend against:
-    //
-    //   1. user A reads (A, B, 'incoming_request') — OK to accept
-    //   2. user B calls blockUser(B, A)
-    //      - deletes (B, A) row (B's outgoing_request to A)
-    //      - deletes (A, B) row (A's incoming_request) — per #76
-    //        only non-blocked types in the reverse direction are
-    //        cleared, but request types ARE non-blocked
-    //      - inserts (B, A, 'blocked')
-    //   3. user A's transaction UPDATEs:
-    //      - (A, B) → 0 rows (already deleted)
-    //      - (B, A) → without the type filter, would rewrite the
-    //        freshly-inserted 'blocked' row to 'friend'. With the
-    //        filter, 0 rows because type='blocked' != 'outgoing_request'.
-    //
-    // If both UPDATEs no-op, the request is effectively gone (either
-    // a block landed OR the requester revoked) — surface notFound so
-    // the caller sees a clean failure instead of "success" with no
-    // friendship to show for it.
-    const updatedA = await tx
-      .update(schema.relationships)
-      .set({ type: 'friend' })
-      .where(
-        and(
-          eq(schema.relationships.userId, userId),
-          eq(schema.relationships.targetId, targetId),
-          eq(schema.relationships.type, 'incoming_request'),
-        ),
-      )
-      .returning({ userId: schema.relationships.userId });
-    const updatedB = await tx
-      .update(schema.relationships)
-      .set({ type: 'friend' })
-      .where(
-        and(
-          eq(schema.relationships.userId, targetId),
-          eq(schema.relationships.targetId, userId),
-          eq(schema.relationships.type, 'outgoing_request'),
-        ),
-      )
-      .returning({ userId: schema.relationships.userId });
-    if (updatedA.length === 0 || updatedB.length === 0) {
-      throw errors.notFound('Friend request');
-    }
-  });
-  // Both sides are now 'friend' — either may cross a social_circle tier.
-  // Throttled + best-effort, for both users.
-  void import('./achievements')
-    .then((m) => {
-      m.syncAndNotifyAchievementsThrottled(userId);
-      m.syncAndNotifyAchievementsThrottled(targetId);
-    })
-    .catch(() => {});
+  // Taken back or blocked in the meantime: not found, then.
+  await between(userId, targetId, (tx, mine, theirs) => befriend(tx, userId, targetId, mine, theirs));
+  syncBadges(userId, targetId);
 }
 
 /**
@@ -327,44 +203,16 @@ export async function acceptFriendRequest(userId: bigint, targetId: bigint): Pro
  * UI.
  */
 export async function removeFriendOrRequest(userId: bigint, targetId: bigint): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx
-      .delete(schema.relationships)
-      .where(
-        and(
-          eq(schema.relationships.userId, userId),
-          eq(schema.relationships.targetId, targetId),
-          inArray(schema.relationships.type, [
-            'outgoing_request',
-            'incoming_request',
-            'friend',
-          ]),
-        ),
-      );
-    await tx
-      .delete(schema.relationships)
-      .where(
-        and(
-          eq(schema.relationships.userId, targetId),
-          eq(schema.relationships.targetId, userId),
-          inArray(schema.relationships.type, [
-            'outgoing_request',
-            'incoming_request',
-            'friend',
-          ]),
-        ),
-      );
+  await between(userId, targetId, async (tx) => {
+    await tx.delete(rel).where(and(row(userId, targetId), ne(rel.type, 'blocked')));
+    await tx.delete(rel).where(and(row(targetId, userId), ne(rel.type, 'blocked')));
   });
 }
 
 /**
- * Block a user. Atomically:
- *   - Delete any existing relationship rows in either direction (friend,
- *     pending request — nothing should remain that grants the blocked
- *     user any social signal).
- *   - Insert (userId, targetId, 'blocked').
- *
- * Idempotent — already-blocked is a no-op.
+ * Block a user: whatever else was between the two is over, except a block of
+ * theirs, which is their own choice. Someone blocked already stays so, since
+ * when they were.
  */
 export async function blockUser(userId: bigint, targetId: bigint): Promise<void> {
   if (userId === targetId) {
@@ -377,36 +225,16 @@ export async function blockUser(userId: bigint, targetId: bigint): Promise<void>
     .limit(1);
   if (!targetRow[0]) throw errors.notFound('User');
 
-  await db.transaction(async (tx) => {
-    // Wipe our own prior state with this target — any type, since
-    // we're about to insert a fresh 'blocked' row in the same slot.
+  await between(userId, targetId, async (tx) => {
     await tx
-      .delete(schema.relationships)
-      .where(
-        and(
-          eq(schema.relationships.userId, userId),
-          eq(schema.relationships.targetId, targetId),
-        ),
-      );
-    // Wipe the target's reverse-direction state — but ONLY for
-    // non-blocked types (friendship halves, pending requests, etc).
-    // We must NOT delete (targetId, userId, 'blocked') because that
-    // row is the OTHER party's protective choice; us blocking them
-    // doesn't invalidate their independent block of us. Wiping it
-    // would silently strip their privacy decision (e.g. A blocked
-    // B for harassment → B then blocks A → A's block disappears).
-    await tx
-      .delete(schema.relationships)
-      .where(
-        and(
-          eq(schema.relationships.userId, targetId),
-          eq(schema.relationships.targetId, userId),
-          ne(schema.relationships.type, 'blocked'),
-        ),
-      );
-    await tx
-      .insert(schema.relationships)
-      .values({ userId, targetId, type: 'blocked' });
+      .insert(rel)
+      .values({ userId, targetId, type: 'blocked' })
+      .onConflictDoUpdate({
+        target: [rel.userId, rel.targetId],
+        set: { type: 'blocked', createdAt: sql`now()` },
+        setWhere: ne(rel.type, 'blocked'),
+      });
+    await tx.delete(rel).where(and(row(targetId, userId), ne(rel.type, 'blocked')));
   });
 
   // A block answers every poke either of them sent the other: the pending
@@ -428,15 +256,7 @@ export async function blockUser(userId: bigint, targetId: bigint): Promise<void>
  * want to reconnect.
  */
 export async function unblockUser(userId: bigint, targetId: bigint): Promise<void> {
-  await db
-    .delete(schema.relationships)
-    .where(
-      and(
-        eq(schema.relationships.userId, userId),
-        eq(schema.relationships.targetId, targetId),
-        eq(schema.relationships.type, 'blocked'),
-      ),
-    );
+  await db.delete(rel).where(and(row(userId, targetId), eq(rel.type, 'blocked')));
 }
 
 /**

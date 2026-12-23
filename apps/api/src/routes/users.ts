@@ -1904,16 +1904,8 @@ usersRouter.post(
         targetUserId: String(targetId),
       });
     }
-    const { sendFriendRequest, notifyFriendRequest } = await import('../services/relationships');
-    const newType = await sendFriendRequest(userId, targetId);
-
-    // Only fires for fresh requests — when the call resulted in a direct
-    // friendship (because the target had ALREADY sent us a request, and this
-    // call auto-accepted it), no notification: both parties already
-    // know each other intended this.
-    if (newType === 'outgoing_request') void notifyFriendRequest(userId, targetId);
-
-    return c.json({ type: newType });
+    const { sendFriendRequest } = await import('../services/relationships');
+    return c.json({ type: await sendFriendRequest(userId, targetId) });
   },
 );
 

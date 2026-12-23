@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { Permissions as P, DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
 import { SNOWFLAKE_EPOCH_MS, TIMESTAMP_SHIFT, WORKER_SHIFT } from '@zekktris/shared/snowflake';
 import { signHs256 } from '../src/lib/jwt';
+import { subscriber } from './post-office';
 import type { Row } from './side';
 
 export interface Person {
@@ -137,6 +138,20 @@ export class World {
     for (const { id: user_id } of people) {
       this.add('reactions', { message_id: message, user_id, emoji, created_at: this.at(this.tick()) });
     }
+  }
+
+  /** Somewhere they get notifications. How the token begins says how that ends:
+   *  see `APPLE_SAYS` and `GOOGLE_SAYS` in post-office.ts. */
+  phone(who: Person, platform: 'ios' | 'ios_voip' | 'android', token: string, more: Row = {}): string {
+    const row = { id: this.id(), user_id: who.id, session_id: who.session, platform, token: `${token}${this.number}`, label: platform, created_at: this.at(-HOUR), last_used_at: this.at(-HOUR) };
+    return this.add('apns_device_tokens', { ...row, ...more }).id;
+  }
+
+  /** The same for a browser. `says` is what its push service answers. */
+  browser(who: Person, says: string, more: Row = {}, host = 'push.203-0-113-7.test'): string {
+    const id = this.id();
+    const row = { id, user_id: who.id, session_id: who.session, ...subscriber, endpoint: `https://${host}/${says}/${id}`, label: 'Browser', created_at: this.at(-HOUR), last_used_at: this.at(-HOUR) };
+    return this.add('push_subscriptions', { ...row, ...more }).id;
   }
 
   /** The rows of `table` in the opposite order. An answer that lists them as
@@ -281,6 +296,33 @@ export function town(world: World) {
   ] as const) {
     w.add('subscriptions', { user_id: who.id, tier, source, expires_at });
   }
+
+  // ── Where they get notifications ─────────────────────────────────────
+  w.phone(nick, 'ios', 'a1b2');
+  w.phone(nick, 'ios_voip', 'c3d4');
+  w.phone(nick, 'android', 'nick:a');
+  w.browser(nick, '201');
+  w.phone(nora, 'android', 'nora:a');
+  w.phone(nora, 'android', 'gone:n');
+  w.browser(nora, '201');
+  w.browser(nora, '410');
+  w.phone(bea, 'ios', 'dead');
+  w.phone(bea, 'ios', 'beef');
+  w.browser(bea, '201', {}, 'push.10-0-0-7.test');
+  w.phone(otto, 'ios', 'bad0');
+  w.phone(otto, 'ios', 'bad1');
+  w.phone(otto, 'android', 'gone2:o');
+  w.browser(otto, '404');
+  w.phone(mona, 'ios', 'bad2');
+  w.phone(mona, 'android', 'bad0:m');
+  w.browser(mona, '302');
+  w.phone(olga, 'ios', 'bad3');
+  w.phone(olga, 'android', 'bad1:o');
+  w.browser(olga, '500');
+  w.phone(timo, 'android', 'bad2:t');
+  w.phone(timo, 'android', 'bad3:t');
+  w.phone(kid, 'ios', 'f00d', { session_id: null });
+  for (const who of [pete, pam, dan, ban, mute, family.gus, family.unsaid]) w.phone(who, 'ios', `0${who.id}`);
 
   // ── The server ───────────────────────────────────────────────────────
   const garden = w.guild('Garden', olga, { description: 'Flowers "and" more', icon_url: '/cdn/icons/garden.webp' });
@@ -739,7 +781,7 @@ export function town(world: World) {
     'reactions', 'message_user_mentions', 'poll_votes', 'poll_options', 'attachments', 'voice_states', 'stage_participants', 'guild_members', 'member_roles',
     'roles', 'permission_overrides', 'bans', 'automod_rules', 'reaction_roles', 'invites', 'webhooks', 'bot_commands', 'scheduled_events', 'event_rsvps',
     'guild_emojis', 'stickers', 'relationships', 'dm_recipients', 'parent_child_links', 'subscriptions', 'pokes', 'dm_nicknames', 'notification_overrides', 'users',
-    'saved_messages', 'read_states', 'scheduled_messages', 'messages', 'channels',
+    'saved_messages', 'read_states', 'scheduled_messages', 'messages', 'channels', 'push_subscriptions', 'apns_device_tokens',
   ]) {
     w.turn(table);
   }

@@ -48,6 +48,11 @@ export class Twin {
   patch = (who: Person | null, path: string, body?: Json, options?: Options) => this.call(who, 'PATCH', path, body, options);
   delete = (who: Person | null, path: string, body?: Json, options?: Options) => this.call(who, 'DELETE', path, body, options);
 
+  /** As if the time of these limits were over. */
+  again = (...limits: string[]): void => {
+    for (const side of Object.values(this.sides)) side.forget(new RegExp(`^zekktris:ratelimit:(${limits.join('|')}):`));
+  };
+
   /** Asks both, compares all that comes of it, and returns what A said. */
   async call(who: Person | null, method: string, path: string, body?: Json, options: Options = {}): Promise<Answer> {
     const request: Request = {

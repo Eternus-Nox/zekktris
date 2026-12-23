@@ -5,13 +5,15 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { Agent, request as httpRequest, type ClientRequest } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import postgres from 'postgres';
 import { FakeRedis } from '../test/helpers/fakeRedis';
 import { parse, type Json } from './json';
+import { authority, PostOffice, settings } from './post-office';
 
 export interface Program {
   /** The folder of an API (apps/api), of this version or another. */
@@ -67,6 +69,8 @@ export interface Effects {
   redis: Map<string, { value: string | string[]; msLeft: number | null } | null>;
   /** What is in the new ones, in short. */
   files: string[];
+  /** Notifications, as Apple, Google and the browsers got them. */
+  letters: Json[];
   complaints: string[];
 }
 
@@ -84,6 +88,7 @@ export class Side {
   private readonly output: string[] = [];
   private outputRead = 0;
   private heardRead = 0;
+  private lettersRead = 0;
   private redisBefore: ReturnType<FakeRedis['contents']> = new Map();
   private filesBefore = new Set<string>();
   private readonly primaryKeys = new Map<string, string[]>();
@@ -94,6 +99,7 @@ export class Side {
   private readonly databaseUrl: string;
   private readonly sql: postgres.Sql;
   private readonly redis: FakeRedis;
+  private readonly office: PostOffice;
   private readonly dropDatabase: () => Promise<void>;
 
   private constructor(
@@ -102,6 +108,7 @@ export class Side {
     uploads: string,
     databaseUrl: string,
     redis: FakeRedis,
+    office: PostOffice,
     dropDatabase: () => Promise<void>,
   ) {
     this.name = name;
@@ -110,6 +117,7 @@ export class Side {
     this.databaseUrl = databaseUrl;
     this.sql = postgres(databaseUrl, { max: 1, onnotice: () => undefined });
     this.redis = redis;
+    this.office = office;
     this.dropDatabase = dropDatabase;
   }
 
@@ -129,13 +137,19 @@ export class Side {
       await root.unsafe(`DROP DATABASE ${url.pathname.slice(1)} WITH (FORCE)`);
       await root.end();
     };
-    const side = new Side(name, program, join(folder, `uploads-${name}`), url.href, await FakeRedis.start(), drop);
+    const side = new Side(name, program, join(folder, `uploads-${name}`), url.href, await FakeRedis.start(), await PostOffice.open(), drop);
     await mkdir(side.uploads, { recursive: true });
+    await writeFile(side.trusted, authority.cert);
     // Old attachments have their keys (services/cdnRekey.ts): that job would
     // begin in the middle of a story.
     await side.sql`INSERT INTO instance_settings (key, value) VALUES ('cdn.attachment_rekey_v1.covered_below', ${'9223372036854775807'})`;
     await side.keepLog();
     return side;
+  }
+
+  /** Who vouches for the post office. */
+  private get trusted(): string {
+    return `${this.uploads}.pem`;
   }
 
   // ── The process ────────────────────────────────────────────────────────
@@ -145,7 +159,8 @@ export class Side {
     this.port ||= await freePorts();
     // Nobody leads, so no job writes in the middle of a story.
     this.redis.call('SET', 'zekktris:cluster:leader', 'the twin run');
-    const child = spawn(process.execPath, ['--import', '@zekktris/tsconfig/run', 'src/index.ts'], {
+    const astray = pathToFileURL(join(import.meta.dirname, 'lead-astray.ts')).href;
+    const child = spawn(process.execPath, ['--import', '@zekktris/tsconfig/run', '--import', astray, 'src/index.ts'], {
       cwd: this.program.dir,
       env: {
         PATH: process.env.PATH,
@@ -155,6 +170,9 @@ export class Side {
         DATABASE_URL: this.databaseUrl,
         REDIS_URL: this.redis.url,
         UPLOAD_DIR: this.uploads,
+        ZK_STAND_IN: this.office.address,
+        NODE_EXTRA_CA_CERTS: this.trusted,
+        ...settings,
         ...env,
         ...this.program.env,
         ...(coverage ? { NODE_V8_COVERAGE: coverage } : {}),
@@ -200,6 +218,7 @@ export class Side {
     await this.sql.end();
     await this.dropDatabase();
     await this.redis.stop();
+    await this.office.close();
     await rm(this.uploads, { recursive: true, force: true });
   }
 
@@ -255,8 +274,8 @@ export class Side {
     });
   }
 
-  /** Wait for what goes on after the answer: nothing new asked of the database
-   *  or Redis while the process had a few turns. `long`: it may first have to
+  /** Wait for what goes on after the answer: nothing new asked of the database,
+   *  Redis or the post office while the process had a few turns. `long`: it may first have to
    *  load what it needs for that, or read a file. */
   async settle(long = false): Promise<void> {
     for (let before = await this.busy(); ; ) {
@@ -265,7 +284,7 @@ export class Side {
         await this.isUp();
       }
       const now = await this.busy();
-      if (now === before && now.startsWith('0 ')) return;
+      if (now === before && now.startsWith('0 ') && !this.office.underWay) return;
       before = now;
     }
   }
@@ -274,7 +293,7 @@ export class Side {
     const [row] = await this.sql<[{ busy: string }]>`
       SELECT count(*) FILTER (WHERE state <> 'idle') || ' ' || coalesce(max(query_start)::text, '') AS busy
       FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`;
-    return `${row.busy} ${this.redis.heard.length}`;
+    return `${row.busy} ${this.redis.heard.length} ${this.office.activity}`;
   }
 
   // ── What came of it ────────────────────────────────────────────────────
@@ -301,9 +320,13 @@ export class Side {
     const newFiles: string[] = [];
     for (const file of files) if (!this.filesBefore.has(file)) newFiles.push(await inShort(join(this.uploads, file)));
     this.filesBefore = files;
+    // Many are written to at once, so by whom each one is for.
+    const whom = ({ to, path, device }: PostOffice['letters'][number]) => `${to}${path}${device ?? ''}`;
+    const letters = this.office.letters.slice(this.lettersRead).sort((a, b) => whom(a).localeCompare(whom(b)));
+    this.lettersRead = this.office.letters.length;
     const complaints = this.output.slice(this.outputRead).filter((line) => /"level":"error"|^\S*Error:/.test(line));
     this.outputRead = this.output.length;
-    return { events, rows, redis, files: newFiles.sort(), complaints };
+    return { events, rows, redis, files: newFiles.sort(), letters, complaints };
   }
 
   /** Insert what a story needs, unseen by the log and without checks. */
@@ -322,6 +345,12 @@ export class Side {
         }
       }
     });
+  }
+
+  /** What Redis keeps under such names is gone: a limit begins anew. */
+  forget(names: RegExp): void {
+    for (const key of this.redis.contents().keys()) if (names.test(key)) this.redis.call('DEL', key);
+    this.redisBefore = this.redis.contents();
   }
 
   async unseen(change: (tx: postgres.TransactionSql) => Promise<unknown>): Promise<void> {
