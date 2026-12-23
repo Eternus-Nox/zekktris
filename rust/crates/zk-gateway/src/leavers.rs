@@ -343,7 +343,7 @@ mod tests {
             g.sockets.iter().for_each(|u| _ = self.closed.insert(*u, self.now));
         }
 
-        // The API's part, rule by rule (spec 05, 3.6).
+        // The API's part, rule by rule (apps/api/src/services/gatewayJobs.ts).
         fn apis_turn(&mut self) {
             let now = self.now;
             if self.without != Without::WaitingForRedis && now - self.ready_since < 20_000 {

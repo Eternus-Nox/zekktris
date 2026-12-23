@@ -656,7 +656,7 @@ if ! wait_for_api 180 "The server is handing its uploads folder to its unprivile
     $COMPOSE logs --tail=60 api || true
     fail "Fix the problem above, then run ./install.sh again."
 fi
-$COMPOSE up -d || fail "The server is running, but the rest of Zekktris didn't start. Fix the problem above, then run: $COMPOSE up -d"
+start_the_rest || fail "The server is running, but the rest of Zekktris didn't start. Fix the problem above, then run: $COMPOSE up -d"
 ok "Server is running"
 # This code now runs healthy, which finishes any update.sh run that stopped
 # halfway; left marked, its next run would roll back past it on a failure.

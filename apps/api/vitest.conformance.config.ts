@@ -13,7 +13,7 @@ export default defineConfig({
     // A process per file, and as many at a time as Postgres has room for: see
     // SEATS in rig/databases.ts.
     pool: 'forks',
-    poolOptions: { forks: { minForks: 1, maxForks: 4 } },
+    maxWorkers: 4,
     maxConcurrency: 20,
     testTimeout: 30_000,
     hookTimeout: 60_000,

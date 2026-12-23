@@ -143,7 +143,7 @@ restart_stack() {
     if [[ -n "$gitdir" && -f "$gitdir/zekktris-update-unfinished" ]]; then
         git -C "$ROOT" rev-parse HEAD > "$gitdir/zekktris-update-unfinished"
     fi
-    $COMPOSE up -d || return 1
+    start_the_rest || return 1
     [[ -n "$gitdir" ]] && rm -f "$gitdir/zekktris-update-unfinished"
     return 0
 }

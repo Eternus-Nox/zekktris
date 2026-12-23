@@ -315,7 +315,7 @@ if ! wait_for_api 90 "the api is handing the restored uploads to its unprivilege
     fail "Once the api is healthy, run: $COMPOSE up -d"
 fi
 step "Starting the rest of the stack"
-$COMPOSE up -d || fail "the restore is complete and the api is healthy, but the rest of the stack did not start.
+start_the_rest || fail "the restore is complete and the api is healthy, but the rest of the stack did not start.
     Fix the error above, then run: $COMPOSE up -d"
 
 echo

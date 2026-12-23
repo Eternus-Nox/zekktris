@@ -30,7 +30,7 @@ const env: Record<string, string> = {
   LOG_LEVEL: 'warn',
   TRUST_PROXY: 'true',
   // Events leave through Redis, where they can be seen.
-  GATEWAY: 'rust-gateway',
+  GATEWAY: 'gateway',
   JWT_SECRET: secret,
   JWT_REFRESH_SECRET: randomBytes(32).toString('hex'),
   FIELD_ENCRYPTION_KEY: randomBytes(32).toString('hex'),

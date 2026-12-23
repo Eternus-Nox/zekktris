@@ -58,7 +58,7 @@ set_profiles() {
     rm -f "$tmp"
 }
 # The list without the gateway's two names.
-without() { profiles | tr ',' '\n' | grep -vxE 'rust-gateway|rust-canary|' | paste -sd, - || true; }
+without() { profiles | tr ',' '\n' | grep -vxE 'gateway|gateway-canary|' | paste -sd, - || true; }
 
 gateway_state() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' zekktris-gateway 2>/dev/null || echo absent; }
 wait_for_gateway() {
@@ -77,9 +77,9 @@ status() {
     want="$(profiles)"
     caddy="$(in_proxy printenv GATEWAY_PROFILE | tr -d '\r' || true)"
     api="$($COMPOSE exec -T api printenv GATEWAY 2>/dev/null | tr -d '\r' || true)"
-    if [[ ",$caddy," == *",rust-gateway,"* ]]; then
+    if [[ ",$caddy," == *",gateway,"* ]]; then
         ok "the Rust gateway holds the live connections ($(gateway_state))"
-    elif [[ ",$caddy," == *",rust-canary,"* ]]; then
+    elif [[ ",$caddy," == *",gateway-canary,"* ]]; then
         ok "the api holds them, except for the addresses in GATEWAY_CANARY_IPS (gateway: $(gateway_state))"
     else
         ok "the api holds the live connections"
@@ -87,7 +87,7 @@ status() {
     # .env may have changed with only some of them restarted.
     [[ "$caddy" == "$want" ]] || warn "the proxy still runs with COMPOSE_PROFILES='$caddy', .env says '$want': $COMPOSE up -d"
     [[ "$api" == "$want" ]] || warn "the api still runs with COMPOSE_PROFILES='$api', .env says '$want': $COMPOSE up -d"
-    if [[ ",$caddy," == *",rust-gateway,"* && "$(gateway_state)" != healthy ]]; then
+    if [[ ",$caddy," == *",gateway,"* && "$(gateway_state)" != healthy ]]; then
         warn "the gateway isn't healthy, so the apps get no live updates. Go back with: $0 node"
         docker logs --tail 5 zekktris-gateway 2>&1 | sed 's/^/      /'
         return 1
@@ -110,10 +110,10 @@ to_rust() {
     in_proxy grep -q GATEWAY_PROFILE /etc/caddy/Caddyfile \
         || fail "this proxy was built before the option existed. Run ./scripts/update.sh first. Nothing was changed."
     step "Building the gateway (some minutes, the first time)"
-    COMPOSE_PROFILES=rust-gateway $COMPOSE build gateway || fail "the build failed. Nothing was changed."
+    COMPOSE_PROFILES=gateway $COMPOSE build gateway || fail "the build failed. Nothing was changed."
     local before; before="$(profiles)"
     local rest; rest="$(without)"
-    set_profiles "${rest:+$rest,}rust-gateway"
+    set_profiles "${rest:+$rest,}gateway"
     step "Starting it"
     if ! { $COMPOSE up -d --no-deps gateway && wait_for_gateway; }; then
         docker logs --tail 15 zekktris-gateway 2>&1 | sed 's/^/      /' || true
@@ -133,11 +133,12 @@ to_rust() {
     ok "the Rust gateway holds them now"
 }
 
-# After an update (scripts/update.sh).
+# After an update or any other start of everything (scripts/lib/start-stack.sh).
 verify() {
-    [[ ",$(profiles)," == *",rust-gateway,"* ]] || return 0
+    [[ ",$(profiles)," == *",gateway,"* ]] || return 0
     step "Waiting for the gateway"
-    if wait_for_gateway; then ok "it is healthy"; return 0; fi
+    # Started once more by itself: something else may have kept it from starting.
+    if $COMPOSE up -d --no-deps gateway && wait_for_gateway; then ok "it is healthy"; return 0; fi
     warn "the Rust gateway did not come up:"
     docker logs --tail 15 zekktris-gateway 2>&1 | sed 's/^/      /' || true
     to_node

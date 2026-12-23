@@ -53,7 +53,7 @@ const isCategory = ({ type }: Channel) => type === 'guild_category';
  *  view of those who see a channel left behind in it. Rust doesn't. */
 const isSilent = (channel: Channel) => isCategory(channel) && channel.isDeleted;
 
-/** The channels somebody can see: spec 03, section 6.2. */
+/** The channels somebody can see. Written anew on purpose, not taken from either gateway. */
 function viewOf({ id, owner, roles, members, channels }: Server, user: bigint): Set<bigint> {
   const live = channels.filter(({ isDeleted }) => !isDeleted);
   const held = members.get(user);

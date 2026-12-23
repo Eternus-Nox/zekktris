@@ -2095,16 +2095,17 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         authorized(HttpMethod.Get, "/users/$userId").decodeOrThrow<com.zekktris.data.model.PublicUserWrap>().user
 
     /** Report a user to a guild's moderators. */
-    suspend fun reportUser(guildId: String, targetId: String, reason: String, details: String) {
+    suspend fun reportUser(guildId: String, userId: String, reason: String, details: String) {
         val body = buildJsonObject {
             put("targetType", JsonPrimitive("user"))
-            put("targetId", JsonPrimitive(targetId))
+            put("targetUserId", JsonPrimitive(userId))
             put("reason", JsonPrimitive(reason))
             if (details.isNotBlank()) put("details", JsonPrimitive(details))
         }
-        authorized(HttpMethod.Post, "/guilds/$guildId/reports") {
+        val resp = authorized(HttpMethod.Post, "/guilds/$guildId/reports") {
             contentType(ContentType.Application.Json); setBody(body.toString())
         }
+        if (!resp.status.isSuccess()) throw resp.apiError()
     }
 
     // ---- family / parental controls -----------------------------------------

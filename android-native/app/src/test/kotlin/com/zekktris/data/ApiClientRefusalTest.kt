@@ -189,6 +189,17 @@ class ApiClientRefusalTest {
         }
     }
 
+    @Test fun aReportNamesThePersonAndSaysWhenItIsRefused() = runBlocking {
+        CannedServer(201, """{"report":{}}""").use { server ->
+            clientFor(server).reportUser("5", "42", "spam", "Sends links")
+            assertEquals("POST /api/v1/guilds/5/reports", server.requests.single())
+            assertEquals("""{"targetType":"user","targetUserId":"42","reason":"spam","details":"Sends links"}""", server.bodies.single())
+        }
+        CannedServer(429, envelope("RATE_LIMITED", "Too many requests")).use { server ->
+            assertEquals("Too many requests", refusal { clientFor(server).reportUser("5", "42", "spam", "") }.message)
+        }
+    }
+
     @Test fun aRefusedChannelOrderSaysSo() = runBlocking {
         val order = listOf(Triple("7", 0, null as kotlinx.serialization.json.JsonElement?))
         CannedServer(403, envelope("MISSING_PERMISSIONS", "Missing required permissions")).use { server ->

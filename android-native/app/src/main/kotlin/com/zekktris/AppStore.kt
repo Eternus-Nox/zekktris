@@ -5178,9 +5178,10 @@ class AppStore(
         }
     }
 
-    fun reportUser(guildId: String, targetId: String, reason: String, details: String, onDone: () -> Unit = {}) {
-        scope.launch { runCatching { api.reportUser(guildId, targetId, reason, details) }; onDone() }
-    }
+    /** Null once the moderators have it, else why they don't. */
+    suspend fun reportUser(guildId: String, userId: String, reason: String, details: String): String? =
+        runCatching { api.reportUser(guildId, userId, reason, details) }.exceptionOrNull()
+            ?.let { (it as? com.zekktris.data.ApiException)?.message ?: "Couldn't send the report. Check your connection." }
 
     /**
      * Refetch the friend/blocked list. Returns true only when the fetch actually

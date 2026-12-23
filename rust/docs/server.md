@@ -2,9 +2,9 @@
 
 How the API (`apps/api`, about 69,000 lines of TypeScript, 323 routes) moves to
 Rust, one step at a time, while people use it. Pictures (`crates/zk-media`) are
-done. The gateway (`crates/zk-gateway`) is written. So are the frame
-(`crates/zk-server`) and the four routes of step 1: the twin run finds no
-difference, whether they are answered there or passed on.
+done. The gateway (`crates/zk-gateway`) is written, and so are the frame
+(`crates/zk-server`) and steps 1 and 2, which are the 57 routes that only read:
+the twin run finds no difference, whether they are answered there or passed on.
 
 Three documents belong to this plan. Whoever ports something reads the parts that
 concern it first:
@@ -96,7 +96,7 @@ the update script, the health check and the way back stay as they are.
 As few as possible, and none for what is a page of code. What stays somebody
 else's, because getting it wrong is dangerous and others have been attacked for
 years: `tokio`, `hyper` (HTTP/1.1; HTTP/2 only as a client, for Apple's push
-service), `rustls` and `ring` (TLS, signatures, AES-GCM, hashes), `scrypt`,
+service), `rustls` and `aws-lc-rs` (TLS, signatures, AES-GCM, hashes), `scrypt`,
 `tokio-postgres`, `serde`/`serde_json`, `url` with `idna` (the check against
 private addresses hangs on it), `regex` (linear time, so AutoMod's patterns can
 come back; one that it can't read is shown to the owner as not working). Unicode's

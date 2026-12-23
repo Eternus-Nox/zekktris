@@ -1,4 +1,4 @@
-/** What gets lost on the bus (spec 02, 12.3), and takes 15 s or a minute to notice. */
+/** What gets lost on the bus (rust/docs/gateway.md), and takes 15 s or a minute to notice. */
 import { describe, expect, it } from 'vitest';
 import {
   type Client,

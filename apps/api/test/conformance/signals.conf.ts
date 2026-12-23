@@ -437,7 +437,7 @@ describe('F8 a channel is shown and hidden again at once', () => {
   });
 });
 
-describe('the order of the bus holds across signals (spec 02, section 14)', () => {
+describe('the order of the bus holds across signals', () => {
   itFailsOnNode('2. the first message in a new channel comes behind the channel', async () => {
     const { G1, B } = await createCast();
     const b = await world.connect(B);

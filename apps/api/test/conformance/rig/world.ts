@@ -103,7 +103,7 @@ export class World {
         ...this.environment(port),
         WORKER_ID: String(settings.WORKER_ID.api),
         // Beside Rust it leaves all connections to the gateway (src/env.ts).
-        GATEWAY: settings.TARGET === 'rust' ? 'rust-gateway' : '',
+        GATEWAY: settings.TARGET === 'rust' ? 'gateway' : '',
       };
       this.api = new ServerProcess('the API', port, { ...nodeProgram('src/index.ts'), env });
     }
