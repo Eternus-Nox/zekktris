@@ -22,6 +22,8 @@ const RANDOM: Record<string, RegExp> = {
 };
 /** Numbers that depend on when a request came in, and by how much. */
 const RUNNING: Record<string, number> = { iat: 3, nbf: 3, exp: 3, uptimeSeconds: 60, retryAfterMs: 3000, 'retry-after': 3, timestamp: 3 };
+/** Lists whose order means nothing, and which the servers don't put in any. */
+const SETS = /\.viewableChannelIds$/;
 /** Headers that say something about the connection, or the moment. */
 const NOT_COMPARED = new Set(['date', 'connection', 'keep-alive', 'content-length', 'transfer-encoding', 'x-request-id']);
 /** Whether there is one has to be the same. */
@@ -101,7 +103,8 @@ export class Comparison {
   private compare(a: Json | undefined, b: Json | undefined, path: string): void {
     if (Array.isArray(a) && Array.isArray(b)) {
       if (a.length !== b.length) return this.differ(path, a, b);
-      a.forEach((value, i) => this.compare(value, b[i], `${path}[${i}]`));
+      const [these, those] = SETS.test(path) ? [a.toSorted(), b.toSorted()] : [a, b];
+      these.forEach((value, i) => this.compare(value, those[i], `${path}[${i}]`));
     } else if (isObject(a) && isObject(b)) {
       for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) this.compare(a[key], b[key], `${path}.${key}`);
     } else this.leaf(a, b, path);

@@ -81,16 +81,22 @@ const HEARTBEAT = '_zk.internal.tick';
 /** Leases and the like, which each process renews when it is time. */
 const HOUSEKEEPING = /^zekktris:(cluster|gateway):/;
 
-/** Which of two people heard something first, nobody can tell. So whatever goes
- *  to one person, right after what goes to another, is put in the order of the
- *  people. */
+/** Which of two people heard something first, nobody can tell, nor who of
+ *  several was the first to be taken out of a call. So whatever is for or about
+ *  one person, right after the same kind of thing for or about another, is put
+ *  in the order of the people. */
 function byPerson(events: Json[]): Json[] {
-  const whose = (event: Json) => ((event as { a?: { kind?: string; userId?: string } }).a?.kind === 'user' ? (event as { a: { userId: string } }).a.userId : null);
+  const whose = (event: Json): [kind: string, person: string] | null => {
+    const { t, d, a } = event as { t: string; d: { userId?: string } | null; a?: { kind?: string; userId?: string } };
+    if (a?.kind === 'user') return ['for', a.userId!];
+    return t === 'VOICE_STATE_UPDATE' ? ['about', d!.userId!] : null;
+  };
   const sorted: Json[] = [];
   for (let at = 0; at < events.length; ) {
+    const kind = whose(events[at]!)?.[0];
     let end = at + 1;
-    if (whose(events[at]!) !== null) while (end < events.length && whose(events[end]!) !== null) end++;
-    sorted.push(...events.slice(at, end).sort((a, b) => (whose(a) ?? '').localeCompare(whose(b) ?? '')));
+    if (kind) while (end < events.length && whose(events[end]!)?.[0] === kind) end++;
+    sorted.push(...events.slice(at, end).sort((a, b) => (whose(a)?.[1] ?? '').localeCompare(whose(b)?.[1] ?? '')));
     at = end;
   }
   return sorted;

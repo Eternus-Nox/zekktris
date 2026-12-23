@@ -3,9 +3,9 @@ import type { Story } from '../twin';
 import type { Person, Town, World } from '../world';
 
 /** Those who may the least go first: what they are refused is still there for the rest. */
-const everyone = (town: Town) => [...town.everyone, ...Object.values(town.family)].toReversed();
-const made = (world: World, table: string, column: string, of: string) => world.tables.get(table)!.filter((row) => row[column] === of).map((row) => row.id as string);
-const clerk = (town: Town, right: string) => town.clerks.find((one) => one.name === right)!;
+export const everyone = (town: Town) => [...town.everyone, ...Object.values(town.family)].toReversed();
+export const made = (world: World, table: string, column: string, of: string) => world.tables.get(table)!.filter((row) => row[column] === of).map((row) => row.id as string);
+export const clerk = (town: Town, right: string) => town.clerks.find((one) => one.name === right)!;
 /** From now, not from when the run began. */
 const soon = (ms: number) => new Date(Date.now() + ms).toISOString();
 const MINUTE = 60_000;
