@@ -793,6 +793,7 @@ describe.runIf(process.env.ZK_CONFORM_SLOW).concurrent('presence, with the real 
     const { user, friend } = await withFriend(world);
     const mac = await world.connect(user, { active: false });
     const phone = await world.connect(user);
+    await expectSoon(() => dots(friend, user), 'idle online');
     const phoneLeft = Date.now();
     phone.close();
     await expectSoon(() => dots(friend, user), 'idle online idle');

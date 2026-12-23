@@ -61,8 +61,20 @@ pub struct ReadState {
     mentions: i32,
 }
 
-fn first_column(rows: &[Row]) -> Vec<i64> {
-    rows.iter().map(|r| r.get(0)).collect()
+impl ReadState {
+    fn read(r: &Row) -> Result<ReadState, Failed> {
+        Ok(ReadState {
+            guild: r.try_get(0)?,
+            channel: r.try_get(1)?,
+            last_message: r.try_get(2)?,
+            mentions: r.try_get(3)?,
+        })
+    }
+}
+
+/// Ids, and the roles that go with each.
+pub fn with_roles<T: FromIterator<(i64, Vec<i64>)>>(rows: &[Row]) -> Result<T, Failed> {
+    rows.iter().map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).collect()
 }
 
 /// Everything about the person, in one round trip.
@@ -74,29 +86,26 @@ pub async fn load(db: &Db, who: Claims, now_ms: i64) -> Result<Result<Person, Re
         c.rows(&SIGN_IN, sign_in),
         c.rows(&ACCOUNT, user),
         c.rows(&MEMBERSHIPS, user),
-        c.rows(&DMS, user),
+        c.ids(&DMS, user),
         c.rows(&READ_STATES, user),
-        c.rows(&FRIENDS, user),
+        c.ids(&FRIENDS, user),
     )?;
-    if sign_in.first().is_none_or(|r| r.get(0)) {
+    if sign_in.first().map_or(Ok(true), |r| r.try_get(0))? {
         return Ok(Err(REVOKED));
     }
     let Some(account) = account.first() else {
         return Ok(Err(NO_ACCOUNT));
     };
-    let account = Account::read(account).map_err(|e| Failed { query: ACCOUNT.name, code: e.to_string() })?;
+    let account = Account::read(account)?;
     if account.standing.refused(now_ms) {
         return Ok(Err(UNAVAILABLE));
     }
     Ok(Ok(Person {
         account,
-        guilds: guilds.iter().map(|r| (r.get(0), r.get(1))).collect(),
-        dms: first_column(&dms),
-        read_states: read_states
-            .iter()
-            .map(|r| ReadState { guild: r.get(0), channel: r.get(1), last_message: r.get(2), mentions: r.get(3) })
-            .collect(),
-        friends: first_column(&friends),
+        guilds: with_roles(&guilds)?,
+        dms,
+        read_states: read_states.iter().map(ReadState::read).collect::<Result<_, _>>()?,
+        friends,
     }))
 }
 
@@ -114,24 +123,23 @@ pub async fn may_return(db: &Db, who: Claims, now_ms: i64) -> Result<Result<(), 
     let Some(r) = rows.first() else {
         return Ok(Err(REVOKED));
     };
-    if r.get(0) {
+    if r.try_get(0)? {
         return Ok(Err(REVOKED));
     }
-    if !r.get::<_, bool>(1) {
+    if !r.try_get::<_, bool>(1)? {
         return Ok(Err(NO_ACCOUNT));
     }
-    let standing = Standing { banned_at: r.get(2), banned_until: r.get(3), deleted: r.get(4) };
+    let standing = Standing { banned_at: r.try_get(2)?, banned_until: r.try_get(3)?, deleted: r.try_get(4)? };
     Ok(if standing.refused(now_ms) { Err(UNAVAILABLE) } else { Ok(()) })
 }
 
 /// The servers someone is in, with the roles held in each.
 pub async fn memberships(db: &Db, user: i64) -> Result<Vec<(i64, Vec<i64>)>, Failed> {
-    let rows = db.rows(&MEMBERSHIPS, &[(&user, Type::INT8)]).await?;
-    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    with_roles(&db.rows(&MEMBERSHIPS, &[(&user, Type::INT8)]).await?)
 }
 
 pub async fn friends(db: &Db, user: i64) -> Result<Vec<i64>, Failed> {
-    Ok(first_column(&db.rows(&FRIENDS, &[(&user, Type::INT8)]).await?))
+    db.ids(&FRIENDS, &[(&user, Type::INT8)]).await
 }
 
 /// Someone in a call or a voice channel.
@@ -151,15 +159,17 @@ pub async fn voice(db: &Db, guilds: &[i64], dms: &[i64]) -> Result<Vec<Voice>, F
         return Ok(Vec::new());
     }
     let rows = db.rows(&VOICE, &[(&guilds, Type::INT8_ARRAY), (&dms, Type::INT8_ARRAY)]).await?;
-    let one = |r: &Row| Voice {
-        user: r.get(0),
-        channel: r.get(1),
-        guild: r.get(2),
-        session: r.get(3),
-        self_mute: r.get(4),
-        self_deaf: r.get(5),
+    let one = |r: &Row| {
+        Ok(Voice {
+            user: r.try_get(0)?,
+            channel: r.try_get(1)?,
+            guild: r.try_get(2)?,
+            session: r.try_get(3)?,
+            self_mute: r.try_get(4)?,
+            self_deaf: r.try_get(5)?,
+        })
     };
-    Ok(rows.iter().map(one).collect())
+    rows.iter().map(one).collect()
 }
 
 /// What this server can do that older ones couldn't. Three of the four are
@@ -207,4 +217,28 @@ pub fn ready<'a>(
     o.raw("read_state", if too_long { "[]" } else { &markers }).raw("voice_states", in_voice).raw("features", FEATURES);
     o.end();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As between a migration and the gateway that goes with it. A panic would
+    /// take everyone offline.
+    #[tokio::test]
+    async fn a_column_that_changed_is_an_error() {
+        let Some(mut config) = zk_core::db::for_tests() else { return };
+        config.options("-c search_path=zk_test_changed");
+        let db = Db::start(&config, 1);
+        let run = async |sql| drop(db.rows(&Query { name: "test", sql }, &[]).await.unwrap());
+        run("DROP SCHEMA IF EXISTS zk_test_changed CASCADE").await;
+        run("CREATE SCHEMA zk_test_changed").await;
+        run("CREATE TABLE voice_states AS SELECT 1::int8 user_id, 2::int8 channel_id, 3::int8 guild_id, \
+             'a' session_id, false self_mute, false self_deaf")
+        .await;
+        assert_eq!(voice(&db, &[3], &[]).await.unwrap().len(), 1);
+        run("UPDATE voice_states SET session_id = NULL").await;
+        assert!(voice(&db, &[3], &[]).await.is_err());
+        run("DROP SCHEMA zk_test_changed CASCADE").await;
+    }
 }

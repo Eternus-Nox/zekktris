@@ -831,8 +831,8 @@ and write buffer sizes by hand, 4 KiB, and measure.
 7. Only now accept `/gateway` and say `ready`.
 
 A rule for the future: the gateway may be older than the database for some minutes during every update, because the API migrates first and
-the old container goes on. So name every column (never `SELECT *`), and a migration may not drop or rename a column the gateway reads in the
-same release that stops reading it.
+the old container goes on. So name every column (never `SELECT *`), and a migration may not drop, rename or change the type of a column
+the gateway reads in the same release that stops reading it.
 
 ### 11.2 Stop
 

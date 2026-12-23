@@ -186,9 +186,10 @@ describe.runIf(SLOW).concurrent('real time, with a database that hangs', () => {
     async () => {
       const { token } = await signIn(await createUser());
       const client = await world.open();
+      await seconds(9);
       world.postgres.pause();
       client.identify(token);
-      await seconds(16);
+      await seconds(8); // after ten without an answer it gives up
       expect(client.closed).toBeNull();
       world.postgres.resume();
       await client.event('READY');

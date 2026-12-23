@@ -299,21 +299,27 @@ impl Inner {
         }
         let mut rows: AHashMap<i64, Rows> = AHashMap::new();
         for r in &channels {
-            let channel = Channel { id: r.get(1), parent: r.get(2), kind: Kind::from_db(r.get(3)) };
-            rows.entry(r.get(0)).or_default().channels.push(channel);
+            let channel = Channel { id: r.try_get(1)?, parent: r.try_get(2)?, kind: Kind::from_db(r.try_get(3)?) };
+            rows.entry(r.try_get(0)?).or_default().channels.push(channel);
         }
         for r in &roles {
-            rows.entry(r.get(0)).or_default().roles.push((r.get(1), r.get(2)));
+            rows.entry(r.try_get(0)?).or_default().roles.push((r.try_get(1)?, r.try_get(2)?));
         }
         for r in &overrides {
-            let o = Override { channel: r.get(1), role: r.get(2), target: r.get(3), allow: r.get(4), deny: r.get(5) };
-            rows.entry(r.get(0)).or_default().overrides.push(o);
+            let o = Override {
+                channel: r.try_get(1)?,
+                role: r.try_get(2)?,
+                target: r.try_get(3)?,
+                allow: r.try_get(4)?,
+                deny: r.try_get(5)?,
+            };
+            rows.entry(r.try_get(0)?).or_default().overrides.push(o);
         }
         let mut read: AHashMap<i64, Read> = ids.iter().map(|id| (*id, Read { guild: None, as_of: read_at })).collect();
         for r in &owners {
-            let id = r.get(0);
+            let id = r.try_get(0)?;
             let own = rows.remove(&id).unwrap_or_default();
-            let guild = Guild::new(id, r.get(1), own.roles, own.channels, own.overrides);
+            let guild = Guild::new(id, r.try_get(1)?, own.roles, own.channels, own.overrides);
             read.get_mut(&id).expect("asked for").guild = Some(Arc::new(Mutex::new(guild)));
         }
         self.hold(&read, read_at, at_ms);

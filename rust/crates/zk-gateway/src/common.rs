@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::sleep;
 
 pub enum ToShard {
@@ -102,6 +102,10 @@ pub struct Common {
     pub guilds: Guilds,
     pub position: Arc<Position>,
     pub gate: Gate,
+    /// To work out someone's status takes a turn. Ten thousand people can leave
+    /// in the same moment: if all of them were written at once, everybody else's
+    /// questions to the database would wait behind them until they are given up.
+    pub status_turns: Semaphore,
     pub counters: Counters,
     pub health: Health,
     pub stopping: AtomicBool,
@@ -126,6 +130,7 @@ impl Common {
             bus: Publisher::start(redis.clone(), me.clone()),
             verifier: Verifier::new(&config.jwt_secret),
             gate: Gate::new(config.ready_per_second),
+            status_turns: Semaphore::new(32),
             timing,
             me,
             db,

@@ -4,7 +4,7 @@
 
 use crate::bus::{Audience, Event};
 use zk_core::id::Id;
-use zk_core::db::{Db, Failed, Query};
+use zk_core::db::{Db, Failed, Query, Row};
 use crate::hub::{Keep, SessionId};
 use zk_core::json::{Object, write_list};
 use crate::shard::Shard;
@@ -64,7 +64,7 @@ impl Shard {
 
     async fn wants_receipts(&self, user: i64) -> Result<bool, Failed> {
         let rows = self.all.db.rows(&WANTS_RECEIPTS, &[(&user, Type::INT8)]).await?;
-        Ok(rows.first().is_none_or(|r| r.get(0)))
+        Ok(rows.first().map_or(Ok(true), |r| r.try_get(0))?)
     }
 
     /// Someone is back: whatever waited for them has arrived. It is noted even
@@ -76,9 +76,10 @@ impl Shard {
             return;
         }
         let mut by_author: AHashMap<(i64, i64), Vec<i64>> = AHashMap::new();
-        for r in &rows {
-            if let Some(author) = r.get::<_, Option<i64>>(2) {
-                by_author.entry((author, r.get(1))).or_default().push(r.get(0));
+        let read = |r: &Row| Ok::<_, Failed>((r.try_get(0)?, r.try_get(1)?, r.try_get::<_, Option<i64>>(2)?));
+        for (message, channel, author) in rows.iter().flat_map(read) {
+            if let Some(author) = author {
+                by_author.entry((author, channel)).or_default().push(message);
             }
         }
         for ((author, channel), messages) in by_author {
@@ -109,12 +110,12 @@ impl Shard {
             return;
         }
         let Ok(rows) = self.all.db.rows(&STATUSES, &[(&friends, Type::INT8_ARRAY)]).await else { return };
-        for r in &rows {
+        let read = |r: &Row| Ok::<_, Failed>((r.try_get::<_, i64>(0)?, Status::parse(r.try_get(1)?)));
+        for (friend, status) in rows.iter().flat_map(read) {
             if self.hub.borrow().get(id).is_none_or(|s| s.user != user) {
                 return;
             }
-            let friend: i64 = r.get(0);
-            let status = Status::parse(r.get(1)).unwrap_or(Status::Offline).to_others();
+            let status = status.unwrap_or(Status::Offline).to_others();
             let data = format!(r#"{{"user_id":"{friend}","status":"{}","guild_id":null}}"#, status.name());
             self.tell(id, "PRESENCE_UPDATE", &data, Keep::No);
         }
