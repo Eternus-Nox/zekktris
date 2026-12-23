@@ -742,7 +742,7 @@ usersRouter.patch(
 // MessageItem component without special-casing.
 
 const mentionsListQuery = z.object({
-  before: z.string().refine(isSnowflake, 'before must be a numeric snowflake').optional(),
+  before: snowflakeSchema.optional(),
   limit: z.coerce.number().int().min(1).max(50).optional(),
 });
 
@@ -811,10 +811,11 @@ usersRouter.get(
     }
     const resolved = enriched.map((m) => {
       const content = (m as { content?: string | null }).content ?? '';
-      const pretty = content
-        .replace(/<@!?(\d+)>/g, (_full, id: string) => `@${nameById.get(id) ?? 'user'}`)
-        .replace(/<@&\d+>/g, '@role')
-        .replace(/<#\d+>/g, '#channel');
+      // All at once: what a name contains is no mention.
+      const pretty = content.replace(/<(@!?|@&|#)(\d+)>/g, (_full, sign: string, id: string) => {
+        if (sign === '@&') return '@role';
+        return sign === '#' ? '#channel' : `@${nameById.get(id) ?? 'user'}`;
+      });
       return { ...(m as object), content: pretty };
     });
 
@@ -1060,7 +1061,7 @@ usersRouter.get('/@me/events', requireAuth, async (c) => {
         isNull(schema.guilds.deletedAt),
       ),
     )
-    .orderBy(schema.scheduledEvents.startAt)
+    .orderBy(schema.scheduledEvents.startAt, schema.scheduledEvents.id)
     .limit(50);
 
   if (rows.length === 0) return c.json({ events: [] });
@@ -2204,8 +2205,11 @@ const savedListQuery = z.object({
     .optional()
     .superRefine((v, ctx) => {
       if (v === undefined) return;
-      const [iso, mid] = v.split("_");
-      if (Number.isNaN(new Date(iso!).getTime()) || (mid !== undefined && !isSnowflake(mid))) {
+      // Only what listSavedMessages gives out, and that without the id.
+      const [iso, mid, ...more] = v.split("_");
+      const at = new Date(iso!);
+      const real = !Number.isNaN(at.getTime()) && at.toISOString() === iso;
+      if (!real || (mid !== undefined && !isSnowflake(mid)) || more.length > 0) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid cursor" });
       }
     }),

@@ -1,0 +1,99 @@
+//! What the routes share.
+
+use crate::about::About;
+use crate::areas;
+use crate::config::AppConfig;
+use crate::family::Handles;
+use crate::pictures::Pictures;
+use crate::routes::{Route, Table};
+use hyper::header;
+use hyper::http::request::Parts;
+use serde::Serialize;
+use std::sync::Arc;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use zk_core::bus::{Audience, Publisher};
+use zk_core::db::Db;
+use zk_core::redis::Redis;
+use zk_core::token::Verifier;
+
+/// Queries of many requests share a connection, so this is plenty.
+const DATABASE_CONNECTIONS: usize = 4;
+
+pub struct App {
+    pub db: Db,
+    pub redis: Redis,
+    pub bus: Arc<Publisher>,
+    pub verifier: Verifier,
+    pub pictures: Pictures,
+    pub handles: Handles,
+    pub about: About,
+    pub tasks: Tasks,
+    routes: Table,
+    development: bool,
+}
+
+impl App {
+    /// Connects to everything from here on, on the current runtime.
+    pub fn start(config: AppConfig, areas: &[String]) -> App {
+        let redis = Redis::start(config.redis);
+        App {
+            db: Db::start(&config.database, DATABASE_CONNECTIONS),
+            bus: Publisher::start(redis.clone()),
+            redis,
+            verifier: Verifier::new(&config.jwt_secret),
+            pictures: Pictures::new(&config.jwt_secret, &config.public_url),
+            handles: Handles::new(&config.jwt_secret),
+            about: About::new(config.public_url, config.registration, config.source_code),
+            tasks: Tasks::default(),
+            routes: Table::new(areas::named(areas)),
+            development: config.development,
+        }
+    }
+
+    /// Tells the apps. After the commit, if it is about something written.
+    pub fn publish(&self, event: &str, to: &Audience, data: &impl Serialize) {
+        match serde_json::to_string(data) {
+            Ok(data) => self.bus.publish(event, to, &data),
+            Err(e) => log!(Error, "cannot write an event", event = event, err = e.to_string()),
+        }
+    }
+
+    /// The route for a request, and what stands in its path for the names. In
+    /// doubt there is none, and Node answers.
+    pub fn route(&self, head: &Parts) -> Option<(&'static Route, Vec<(&'static str, String)>)> {
+        let mut tokens = head.headers.get_all(header::AUTHORIZATION).iter();
+        let token = tokens.next().map_or(Ok(""), |v| v.to_str()).ok()?;
+        // Bots and widgets have tokens that Node alone knows. And while the
+        // web app is worked on it comes from another address, which Node allows.
+        let for_node = token.starts_with("Bot ")
+            || token.starts_with("Intent ")
+            || tokens.next().is_some()
+            || self.development && head.headers.contains_key(header::ORIGIN);
+        if for_node { None } else { self.routes.find(&head.method, head.uri.path()) }
+    }
+}
+
+/// Work that goes on to its end, whatever becomes of who asked for it. The
+/// program waits for it before it stops.
+pub struct Tasks(watch::Sender<()>);
+
+impl Default for Tasks {
+    fn default() -> Tasks {
+        Tasks(watch::Sender::new(()))
+    }
+}
+
+impl Tasks {
+    pub fn run<T: Send + 'static>(&self, work: impl Future<Output = T> + Send + 'static) -> JoinHandle<T> {
+        let running = self.0.subscribe();
+        tokio::spawn(async move {
+            let _running = running;
+            work.await
+        })
+    }
+
+    pub async fn ended(&self) {
+        self.0.closed().await;
+    }
+}

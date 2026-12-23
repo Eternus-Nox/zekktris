@@ -338,7 +338,8 @@ export async function listMy(userId: bigint): Promise<ReadStateRow[]> {
       mentionCount: schema.readStates.mentionCount,
     })
     .from(schema.readStates)
-    .where(eq(schema.readStates.userId, userId));
+    .where(eq(schema.readStates.userId, userId))
+    .orderBy(schema.readStates.channelId);
   return rows;
 }
 

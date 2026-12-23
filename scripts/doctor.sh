@@ -335,10 +335,27 @@ if [[ -n "$COMPOSE" ]]; then
             bad "$svc is NOT running"
         fi
     done
+    # The Rust gateway, where it is switched on, and whether proxy, api and .env
+    # agree on who holds the live connections.
+    if GATEWAY_SAYS="$(bash scripts/gateway.sh status 2>&1)" && ! grep -q '!' <<<"$GATEWAY_SAYS"; then
+        ok "$(sed -n 's/^ *[^a-zA-Z]*//p' <<<"$GATEWAY_SAYS" | head -1)"
+    else
+        bad "live connections (scripts/gateway.sh status):"
+        sed 's/^/      /' <<<"$GATEWAY_SAYS"
+    fi
     if $COMPOSE exec -T api wget -qO- http://127.0.0.1:3000/health >/dev/null 2>&1; then
         ok "api health check passes"
     else
         bad "api is not answering /health"
+    fi
+    # The Rust server in front of it, where RUST_AREAS asks for one. If it keeps
+    # failing the api goes on without it, and nobody would notice.
+    if [[ -n "$(env_val RUST_AREAS)" ]]; then
+        if $COMPOSE exec -T api wget -qO- http://127.0.0.1:3000/health/rust >/dev/null 2>&1; then
+            ok "the Rust server answers (RUST_AREAS=$(env_val RUST_AREAS))"
+        else
+            warn "RUST_AREAS is set, but the Rust server is not in front of the api: it needs the Rust gateway (scripts/gateway.sh status), or it kept failing (docker compose logs api | grep zk-server)"
+        fi
     fi
 
     # The bug that hid for months: set in .env, never passed to the process.

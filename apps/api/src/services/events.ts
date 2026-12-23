@@ -336,7 +336,7 @@ export async function listGuildEvents(
     .select()
     .from(schema.scheduledEvents)
     .where(and(...conds))
-    .orderBy(schema.scheduledEvents.startAt)
+    .orderBy(schema.scheduledEvents.startAt, schema.scheduledEvents.id)
     .limit(limit);
 }
 
@@ -607,7 +607,7 @@ export async function listRsvps(
     .from(schema.eventRsvps)
     .innerJoin(schema.users, eq(schema.users.id, schema.eventRsvps.userId))
     .where(and(...conds))
-    .orderBy(schema.eventRsvps.createdAt)
+    .orderBy(schema.eventRsvps.createdAt, schema.eventRsvps.userId)
     .limit(limit);
   return rows;
 }

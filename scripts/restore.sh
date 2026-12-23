@@ -234,6 +234,8 @@ ok "config in place"
 # The api must not write into the database while it is replaced (and its open
 # connections would hold the locks that emptying it needs).
 $COMPOSE stop api >/dev/null 2>&1 || warn "could not stop the api before restoring"
+# So does the Rust gateway, where it is switched on.
+$COMPOSE stop gateway >/dev/null 2>&1 || true
 
 # The role's password is fixed when a volume is first initialised and pg_dump
 # does not carry it. On a volume another .env initialised (a host freshly set up

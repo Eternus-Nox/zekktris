@@ -50,3 +50,8 @@ export function isUniqueViolation(err: unknown): boolean {
     (err as { code: unknown }).code === '23505'
   );
 }
+
+/** A text with a zero byte in it, which Postgres can't hold. */
+export function isUnstorableText(err: unknown): boolean {
+  return ['22021', '22P05'].includes((err as { code?: string }).code ?? '');
+}

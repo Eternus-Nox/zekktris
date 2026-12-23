@@ -162,11 +162,14 @@ impl Shard {
         let read = &read[&guild];
         let read_at = read.as_of.min(members_read_at);
         let nothing = View::new(Vec::new());
-        let views: Vec<(i64, View)> = {
+        let views: Vec<(i64, Option<View>)> = {
             let mut g = read.guild.as_ref().map(|g| g.lock().expect("never poisoned"));
             let of = |user: &i64| match (&mut g, roles.get(user)) {
-                (Some(g), Some(held)) => g.view(*user, held),
-                _ => nothing.clone(), // not a member, or no such server
+                (Some(g), Some(held)) => Some(g.view(*user, held)),
+                (Some(_), None) => None, // not a member
+                // No such server any more. They keep their seats for the
+                // message that says so.
+                (None, _) => Some(nothing.clone()),
             };
             users.iter().map(of).zip(users).map(|(v, u)| (*u, v)).collect()
         };
@@ -177,6 +180,7 @@ impl Shard {
             let hub = self.hub.borrow();
             let mut compared: AHashSet<(View, View)> = AHashSet::new();
             for (user, view) in &views {
+                let Some(view) = view else { continue };
                 for (_, s) in hub.sessions_of(*user) {
                     let Some(seat) = s.snapshot().guilds.get(&guild) else { continue };
                     if seat.view != *view && compared.insert((seat.view.clone(), view.clone())) {
@@ -195,7 +199,8 @@ impl Shard {
         let now = ticks_ms();
         let mut frames = Frames::default();
         for (user, view) in &views {
-            let changed = self.hub.borrow_mut().see(*user, guild, view, read_at);
+            let changed = self.hub.borrow_mut().see(*user, guild, view.as_ref(), read_at);
+            let view = view.as_ref().unwrap_or(&nothing);
             for (id, before) in changed {
                 self.tell_difference(id, guild, &before, view, &created, &kind_of, &mut frames, now);
             }
@@ -245,12 +250,7 @@ impl Shard {
     /// apps take a second READY as "reload your lists".
     pub async fn repair(self: Rc<Self>, number: u64) {
         self.sign_ins_start_over();
-        // Nobody goes on across the hole.
-        let ghosts: Vec<SessionId> =
-            self.hub.borrow().all().filter(|(_, s)| s.link.is_none()).map(|(id, _)| id).collect();
-        for id in ghosts {
-            self.hub.borrow_mut().remove(id);
-        }
+        self.hub.borrow_mut().missed();
         self.check_sign_ins().await;
         let live: Vec<(SessionId, Claims)> = {
             let hub = self.hub.borrow();

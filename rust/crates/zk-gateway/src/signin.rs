@@ -46,6 +46,18 @@ pub struct Pending {
     gap: Cell<bool>,
 }
 
+impl Pending {
+    /// If messages were missed, what was kept is not all there was: everything
+    /// has to be read from here on. That someone was cut off still counts.
+    fn start_over(&self) -> bool {
+        let missed = self.gap.take();
+        if missed {
+            self.kept.borrow_mut().retain(|(_, s)| matches!(s, Signal::ForceDisconnect { .. }));
+        }
+        missed
+    }
+}
+
 /// Takes a sign-in off the list again, however it ends.
 struct Registered {
     shard: Rc<Shard>,
@@ -94,6 +106,8 @@ enum Standing {
     Current,
     /// These servers have to be read again.
     Behind(Vec<i64>),
+    /// Everything has.
+    Missed,
     Disconnected,
 }
 
@@ -183,8 +197,8 @@ impl Shard {
         self.all.counters.waiting.fetch_sub(1, Relaxed);
         still_there()?;
 
-        let mut roles_read_at = self.all.position.now();
-        let mut person = person::load(&self.all.db, who, unix_ms() as i64).await?.map_err(End::Refused)?;
+        let (mut person, mut snapshot) = self.read_person(pending).await?.map_err(End::Refused)?;
+        // Not once we are stopping: this would undo what was left behind.
         still_there()?;
         let device = Device {
             active: ask.active.unwrap_or(true),
@@ -193,11 +207,6 @@ impl Shard {
             phone: matches!(ask.device.as_deref(), Some("ios" | "android")),
             ios: ask.device.as_deref() == Some("ios"),
         };
-        let mut snapshot = Snapshot { guilds: AHashMap::new(), dms: person.dms.iter().copied().collect() };
-        let all: Vec<i64> = person.guilds.iter().map(|(guild, _)| *guild).collect();
-        self.read_seats(&person, &all, roles_read_at, &mut snapshot).await?;
-        // Not once we are stopping: this would undo what was left behind.
-        still_there()?;
         let mut arrival = self.device_arriving(who.user, device).await;
         for round in 0.. {
             // Last, and never from memory: someone in a call whose iPhone finds
@@ -209,8 +218,12 @@ impl Shard {
             still_there()?;
             match self.bring_up_to_date(pending, &mut snapshot) {
                 Standing::Disconnected => return Err(End::Disconnected),
+                Standing::Missed => {
+                    (person, snapshot) = self.read_person(pending).await?.map_err(End::Refused)?;
+                    continue;
+                }
                 Standing::Behind(guilds) if round < ROUNDS => {
-                    roles_read_at = self.all.position.now();
+                    let roles_read_at = self.all.position.now();
                     person.guilds = person::memberships(&self.all.db, who.user).await?;
                     self.read_seats(&person, &guilds, roles_read_at, &mut snapshot).await?;
                     continue;
@@ -243,28 +256,21 @@ impl Shard {
     /// do the same with its lists.
     pub async fn load_again(self: &Rc<Self>, id: SessionId, who: Claims) -> Result<(), Failed> {
         let registered = self.register(who);
-        let mut read_at = self.all.position.now();
-        let person = match person::load(&self.all.db, who, unix_ms() as i64).await? {
-            Ok(person) => person,
-            Err(_) => {
-                self.close_devices(who.user, |sign_in| sign_in == who.sign_in, 4004, "account disabled");
-                return Ok(());
-            }
+        let Ok((mut person, mut snapshot)) = self.read_person(&registered.pending).await? else {
+            self.close_devices(who.user, |sign_in| sign_in == who.sign_in, 4004, "account disabled");
+            return Ok(());
         };
-        let mut person = person;
-        let mut snapshot = Snapshot { guilds: AHashMap::new(), dms: person.dms.iter().copied().collect() };
-        let all: Vec<i64> = person.guilds.iter().map(|(guild, _)| *guild).collect();
-        self.read_seats(&person, &all, read_at, &mut snapshot).await?;
         for round in 0.. {
             let guilds: Vec<i64> = snapshot.guilds.keys().copied().collect();
             let dms: Vec<i64> = snapshot.dms.iter().copied().collect();
             let calls = self.calls.so_far();
             let voice = person::voice(&self.all.db, &guilds, &dms).await?;
             match self.bring_up_to_date(&registered.pending, &mut snapshot) {
+                Standing::Missed => return Ok(()), // the repair that follows does this again
                 Standing::Behind(guilds) if round < ROUNDS => {
-                    read_at = self.all.position.now();
+                    let roles_read_at = self.all.position.now();
                     person.guilds = person::memberships(&self.all.db, who.user).await?;
-                    self.read_seats(&person, &guilds, read_at, &mut snapshot).await?;
+                    self.read_seats(&person, &guilds, roles_read_at, &mut snapshot).await?;
                     continue;
                 }
                 // A sign-out meanwhile has closed the connection already.
@@ -352,6 +358,20 @@ impl Shard {
         });
     }
 
+    /// Who someone is, and what they may see.
+    async fn read_person(&self, pending: &Pending) -> Result<Result<(Person, Snapshot), Refusal>, Failed> {
+        pending.start_over();
+        let roles_read_at = self.all.position.now();
+        let person = match person::load(&self.all.db, pending.who, unix_ms() as i64).await? {
+            Ok(person) => person,
+            Err(why) => return Ok(Err(why)),
+        };
+        let mut snapshot = Snapshot { guilds: AHashMap::new(), dms: person.dms.iter().copied().collect() };
+        let guilds: Vec<i64> = person.guilds.iter().map(|(guild, _)| *guild).collect();
+        self.read_seats(&person, &guilds, roles_read_at, &mut snapshot).await?;
+        Ok(Ok((person, snapshot)))
+    }
+
     /// Read the person's views of these servers. One they have left meanwhile
     /// goes.
     async fn read_seats(
@@ -393,18 +413,15 @@ impl Shard {
 
     /// Apply what was signalled since the snapshot was read.
     fn bring_up_to_date(&self, pending: &Pending, snapshot: &mut Snapshot) -> Standing {
-        if pending.gap.take() {
-            for seat in snapshot.guilds.values_mut() {
-                seat.needs = seat.needs.max(self.all.position.now());
-            }
+        if pending.start_over() {
+            return Standing::Missed;
         }
         for (number, signal) in pending.kept.take() {
             match signal {
                 Signal::ForceDisconnect { .. } => return Standing::Disconnected,
                 Signal::GuildAdd { guild, channels, .. } => {
                     snapshot.guilds.entry(guild).or_insert_with(|| {
-                        let doubtful = self.all.guilds.last_change(guild, 60_000) > 0;
-                        let needs = if doubtful { number } else { 0 };
+                        let needs = if self.all.guilds.is_doubtful(guild) { number } else { 0 };
                         Seat { view: View::new(channels), read_at: number - 1, needs }
                     });
                 }
@@ -429,11 +446,7 @@ impl Shard {
     // ── Back to a session ───────────────────────────────────────────────────
 
     async fn resume(self: &Rc<Self>, conn: &Rc<Conn>, who: Claims, ask: &Resume) -> Result<(), End> {
-        let find = || {
-            let hub = self.hub.borrow();
-            let found = hub.sessions_of(who.user).find(|(_, s)| *s.name == *ask.session);
-            found.map(|(id, _)| id)
-        };
+        let find = || self.hub.borrow().find(who.user, &ask.session);
         self.limit_sign_ins(who.user).await?;
         // After a restart nobody's session is here. The client signs in anew
         // in a moment, and is checked then.
@@ -507,5 +520,21 @@ impl Shard {
             self.hub.borrow_mut().tell_status(id, event, now);
         }
         self.end_lost();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_a_gap_only_being_cut_off_still_counts() {
+        let who = Claims { user: 1, sign_in: 2 };
+        let kept = vec![(3, Signal::DmAdd { users: vec![1], channel: 9 }), (4, Signal::ForceDisconnect { user: 1 })];
+        let pending = Pending { who, kept: RefCell::new(kept), gap: Cell::new(false) };
+        assert!(!pending.start_over() && pending.kept.borrow().len() == 2);
+        pending.gap.set(true);
+        assert!(pending.start_over() && !pending.start_over());
+        assert!(matches!(pending.kept.borrow()[..], [(4, Signal::ForceDisconnect { .. })]));
     }
 }

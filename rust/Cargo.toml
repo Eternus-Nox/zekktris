@@ -15,6 +15,11 @@ codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
 
+# zk-server: a fault in one request must not end the others.
+[profile.server]
+inherits = "release"
+panic = "unwind"
+
 # Tests and local runs: quick to build, small on disk.
 [profile.dev]
 debug = "line-tables-only"

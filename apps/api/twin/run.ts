@@ -18,6 +18,7 @@ const { values: options } = parseArgs({
     only: { type: 'string', default: '' },
     cover: { type: 'string', multiple: true, default: [] },
     show: { type: 'string', default: '20' },
+    first: { type: 'boolean', default: false },
   },
 });
 
@@ -38,7 +39,7 @@ const admin = new URL(process.env.DATABASE_URL ?? 'postgres://test:test@127.0.0.
 Object.assign(process.env, env, { DATABASE_URL: admin.href, GATEWAY: '' });
 const { Comparison } = await import('./compare');
 const { Side } = await import('./side');
-const { Twin } = await import('./twin');
+const { Enough, Twin } = await import('./twin');
 const { World, town } = await import('./world');
 
 const stories: Story[] = [];
@@ -63,15 +64,19 @@ try {
   await Promise.all([a.start(env, options.cover.length ? covered : undefined), b.start(env)]);
   for (const [i, story] of stories.entries()) {
     const world = new World(now, i + 1, secret);
-    const twin = new Twin({ a, b }, comparison, world, town(world));
-    await Promise.all([a.insert(world.tables), b.insert(world.tables)]);
+    const twin = new Twin({ a, b }, comparison, world, town(world), options.first);
+    story.more?.(world);
+    await Promise.all([a.insert(world), b.insert(world)]);
     const began = Date.now();
-    await story.tell(twin);
+    await story.tell(twin).catch((why: unknown) => {
+      if (!(why instanceof Enough)) throw why;
+    });
     const { found, requests } = twin;
     failed += found.length;
     console.log(`${found.length ? 'DIFFERENT' : 'the same '} ${story.name}: ${requests} requests, ${Date.now() - began} ms`);
     for (const one of found.slice(0, Number(options.show))) console.log(`  ${one}`);
     if (found.length > Number(options.show)) console.log(`  … and ${found.length - Number(options.show)} more`);
+    if (options.first && failed) break;
   }
   for (const column of comparison.clocks()) {
     failed++;

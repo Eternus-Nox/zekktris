@@ -286,9 +286,9 @@ impl Shard {
         match signal {
             Signal::GuildAdd { user, guild, channels } => {
                 // The API read this list before it sent the signal. If who
-                // sees what changed at about the same time, the list may be
-                // from before that.
-                let doubtful = self.all.guilds.last_change(*guild, 60_000) > 0;
+                // sees what changed at about the same time, or someone left,
+                // the list may be from before that.
+                let doubtful = self.all.guilds.is_doubtful(*guild);
                 let needs = if doubtful { number } else { 0 };
                 let seat = Seat { view: View::new(channels.clone()), read_at: number - 1, needs };
                 self.hub.borrow_mut().guild_add(*user, *guild, &seat);

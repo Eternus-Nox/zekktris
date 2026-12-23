@@ -45,6 +45,7 @@ import {
 import * as guilds from '../services/guilds';
 import * as supervision from '../services/supervision';
 import * as roles from '../services/roles';
+import { announceLeave } from '../services/joins';
 import * as members from '../services/members';
 import * as bans from '../services/bans';
 import * as reactionRolesSvc from '../services/reactionRoles';
@@ -948,22 +949,7 @@ guildsRouter.post(
     const guildId = BigInt(c.req.valid('param').guildId);
     await guilds.leaveGuild(guildId, userId);
 
-    // Symmetric voice eviction with kick/ban. Without this, a user
-    // who's mid-voice-call and then leaves the guild keeps their
-    // LiveKit token (valid up to 1 hour) and continues to talk and
-    // listen in a guild they're no longer a member of. The helper
-    // also calls LiveKit's RoomServiceClient.removeParticipant on
-    // a best-effort basis so their audio stream actually stops.
-    const priorVS = await voice.evictFromVoiceInGuild(userId, guildId);
-    if (priorVS) {
-      dispatch.voiceStateUpdate({
-        guildId,
-        channelId: priorVS.channelId,
-        voiceState: leftVoiceStateDTO({ userId, guildId, channelId: priorVS.channelId }),
-      });
-    }
-
-    dispatch.userLeftGuild({ userId, guildId });
+    await announceLeave(guildId, userId);
     return c.json({ ok: true });
   },
 );
@@ -1234,23 +1220,7 @@ guildsRouter.delete(
     await assertCanManageMember(guildId, callerId, targetId);
     await members.kickMember({ guildId, userId: targetId, actorId: callerId });
 
-    // If the kicked user is currently in a voice channel within this
-    // guild, evict them. Without this, the user keeps their LiveKit
-    // token (valid up to 1 hour) and can keep talking + listening in
-    // a guild they're no longer a member of. The helper also calls
-    // LiveKit's RoomServiceClient.removeParticipant to drop them at
-    // the SFU level — best-effort, so a LiveKit outage doesn't
-    // prevent the kick.
-    const priorVS = await voice.evictFromVoiceInGuild(targetId, guildId);
-    if (priorVS) {
-      dispatch.voiceStateUpdate({
-        guildId,
-        channelId: priorVS.channelId,
-        voiceState: leftVoiceStateDTO({ userId: targetId, guildId, channelId: priorVS.channelId }),
-      });
-    }
-
-    dispatch.userLeftGuild({ userId: targetId, guildId });
+    await announceLeave(guildId, targetId);
     return c.json({ ok: true });
   },
 );
@@ -1512,7 +1482,7 @@ guildsRouter.get(
     const guildId = BigInt(c.req.valid('param').guildId);
     await assertGuildPermission(guildId, userId, Permissions.BAN_MEMBERS);
 
-    const list = await bans.listBans(guildId);
+    const list = await bans.listBans(guildId, { limit: 1000 });
     return c.json({ bans: list.map((b) => toBan(b.ban, b.user)) });
   },
 );
@@ -1544,21 +1514,7 @@ guildsRouter.put(
       reason: body.reason ?? null,
     });
 
-    // Same voice eviction as kick — see comment on the DELETE
-    // /members/:userId path above. Banning a member should at minimum
-    // be at least as restrictive as kicking, so the audio stream gets
-    // shut down here too.
-    const priorVS = await voice.evictFromVoiceInGuild(targetId, guildId);
-    if (priorVS) {
-      dispatch.voiceStateUpdate({
-        guildId,
-        channelId: priorVS.channelId,
-        voiceState: leftVoiceStateDTO({ userId: targetId, guildId, channelId: priorVS.channelId }),
-      });
-    }
-
-    // Banning is a stricter kick — same membership-side effects.
-    dispatch.userLeftGuild({ userId: targetId, guildId });
+    await announceLeave(guildId, targetId);
     return c.json({ ok: true });
   },
 );
@@ -2209,16 +2165,7 @@ guildsRouter.patch(
         actorId: userId,
         reason: body.note ?? `Report ${reportId.toString()}`,
       });
-      // Mirror the ban route's voice + membership side effects.
-      const priorVS = await voice.evictFromVoiceInGuild(targetId, guildId);
-      if (priorVS) {
-        dispatch.voiceStateUpdate({
-          guildId,
-          channelId: priorVS.channelId,
-          voiceState: leftVoiceStateDTO({ userId: targetId, guildId, channelId: priorVS.channelId }),
-        });
-      }
-      dispatch.userLeftGuild({ userId: targetId, guildId });
+      await announceLeave(guildId, targetId);
     } else if (moderation === 'delete_message') {
       if (report.targetType !== 'message' || report.messageId === null) {
         throw errors.badRequest('This report is not about a message');

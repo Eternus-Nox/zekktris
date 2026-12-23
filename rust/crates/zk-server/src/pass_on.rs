@@ -7,7 +7,8 @@ use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1::{SendRequest, handshake};
-use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::header::{self, HeaderMap, HeaderName};
+use hyper::http::request::Parts;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
@@ -56,14 +57,13 @@ impl Node {
 
     /// Node's answer. An error if there is none; whether Node has begun to do
     /// what was asked is unknown then, so nobody may ask again.
-    pub async fn ask(&self, request: Request<Incoming>) -> Result<Response<Incoming>, Missing> {
-        let mut request = request.map(|body| Upload(Some(body)));
+    pub async fn ask(&self, head: Parts, body: Incoming) -> Result<Response<Incoming>, Missing> {
+        let mut request = Request::from_parts(head, Upload(Some(body)));
         // Node wants the path alone, whatever way it was asked for.
         *request.uri_mut() = request.uri().path_and_query().map_or_else(Default::default, |p| p.clone().into());
         for_this_connection_only(request.headers_mut());
         // Answered here already: the body is being asked for.
         request.headers_mut().remove(header::EXPECT);
-        give_id(request.headers_mut());
         while let Some(mut node) = self.kept() {
             match node.try_send_request(request).await {
                 Ok(answer) => return Ok(self.answered(node, answer)),
@@ -113,21 +113,6 @@ fn for_this_connection_only(headers: &mut HeaderMap) {
     }
     for name in ["connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"] {
         headers.remove(name);
-    }
-}
-
-/// One id for a request in both logs. Caddy's if it sent one that Node takes
-/// (apps/api/src/middleware/index.ts).
-fn give_id(headers: &mut HeaderMap) {
-    const NAME: HeaderName = HeaderName::from_static("x-request-id");
-    let fine = |v: &HeaderValue| {
-        (1..=64).contains(&v.len()) && v.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(b))
-    };
-    if !headers.get(&NAME).is_some_and(fine) {
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).expect("random numbers");
-        let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        headers.insert(NAME, HeaderValue::from_str(&id).expect("hex"));
     }
 }
 

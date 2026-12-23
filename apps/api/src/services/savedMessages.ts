@@ -37,6 +37,7 @@ async function canViewChannelRow(
   userId: bigint,
   channel: typeof schema.channels.$inferSelect,
 ): Promise<boolean> {
+  if (channel.deletedAt) return false;
   if (channel.guildId) {
     const perms = await computeMemberChannelPermissions(channel.id, userId, channel);
     return hasPermission(perms, Permissions.VIEW_CHANNEL);
@@ -156,7 +157,8 @@ export async function listSavedAmong(
         eq(schema.savedMessages.userId, userId),
         inArray(schema.savedMessages.messageId, messageIds),
       ),
-    );
+    )
+    .orderBy(schema.savedMessages.messageId);
   return new Set(rows.map((r) => r.messageId));
 }
 
@@ -184,21 +186,13 @@ export async function listSavedMessages(
     isNull(schema.messages.deletedAt),
     notExpired(),
   ];
+  // saved_at is a NOW()-stamped microsecond timestamptz, and the cursor knows
+  // only milliseconds. Compared and sorted by milliseconds, or a page boundary
+  // between two saves of the same one would skip the second.
+  const savedAt = sql`date_trunc('milliseconds', ${schema.savedMessages.savedAt})`;
   if (opts?.before) {
-    // saved_at is a NOW()-stamped microsecond timestamptz, but the cursor came
-    // back through a JS Date (millisecond precision), so a bare eq() on the
-    // full-precision column would never match the truncated cursor and drop
-    // same-millisecond saves at the page boundary. Truncate BOTH comparison
-    // arms to ms so they align (same fix class as the DM call-record columns).
-    conditions.push(
-      or(
-        sql`date_trunc('milliseconds', ${schema.savedMessages.savedAt}) < date_trunc('milliseconds', ${opts.before.savedAt.toISOString()}::timestamptz)`,
-        and(
-          sql`date_trunc('milliseconds', ${schema.savedMessages.savedAt}) = date_trunc('milliseconds', ${opts.before.savedAt.toISOString()}::timestamptz)`,
-          lt(schema.savedMessages.messageId, opts.before.messageId),
-        ),
-      )!,
-    );
+    const at = sql`${opts.before.savedAt.toISOString()}::timestamptz`;
+    conditions.push(or(sql`${savedAt} < ${at}`, and(sql`${savedAt} = ${at}`, lt(schema.savedMessages.messageId, opts.before.messageId)))!);
   }
 
   const rows = await db
@@ -217,7 +211,7 @@ export async function listSavedMessages(
       eq(schema.channels.id, schema.messages.channelId),
     )
     .where(and(...conditions))
-    .orderBy(desc(schema.savedMessages.savedAt), desc(schema.savedMessages.messageId))
+    .orderBy(desc(savedAt), desc(schema.savedMessages.messageId))
     .limit(limit + 1);
 
   const hasMore = rows.length > limit;

@@ -9,9 +9,26 @@
 #[macro_use(log)]
 extern crate zk_core;
 
+mod about;
+mod app;
+mod areas;
+mod channels;
 mod config;
+mod dms;
+mod events;
+mod family;
 mod front;
+mod here;
+mod lists;
+mod messages;
 mod pass_on;
+mod people;
+mod pictures;
+mod refusal;
+mod request;
+mod rights;
+mod routes;
+mod signin;
 mod start;
 
 #[global_allocator]

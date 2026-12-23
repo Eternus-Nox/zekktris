@@ -214,7 +214,7 @@ export async function listChannelWebhooks(
     .select()
     .from(schema.webhooks)
     .where(eq(schema.webhooks.channelId, channelId))
-    .orderBy(schema.webhooks.createdAt);
+    .orderBy(schema.webhooks.createdAt, schema.webhooks.id);
 }
 
 export async function deleteWebhook(webhookId: bigint, actorId: bigint): Promise<void> {

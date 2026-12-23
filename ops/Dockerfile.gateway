@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1.7
+#
+# Zekktris gateway (rust/crates/zk-gateway): optional, see docs/GATEWAY.md
+#
+# No commit id in here: an image that is the same byte for byte is not replaced
+# by an update, and nobody loses their connection.
+
+FROM rust:1.100-alpine AS build
+WORKDIR /src
+# First the packages it uses, in a layer that stays until one of them changes.
+# Of our own programs only the names have to be there for that.
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/crates/zk-core/Cargo.toml crates/zk-core/
+COPY rust/crates/zk-gateway/Cargo.toml crates/zk-gateway/
+COPY rust/crates/zk-load/Cargo.toml crates/zk-load/
+COPY rust/crates/zk-media/Cargo.toml crates/zk-media/
+COPY rust/crates/zk-server/Cargo.toml crates/zk-server/
+RUN for c in crates/*; do mkdir $c/src && echo 'fn main() {}' > $c/src/main.rs; done \
+    && mv crates/zk-core/src/main.rs crates/zk-core/src/lib.rs \
+    && cargo build --release --locked -p zk-gateway
+COPY rust/crates/zk-core crates/zk-core
+COPY rust/crates/zk-gateway crates/zk-gateway
+# touch: cargo goes by the time of a file, and these may be older than that layer.
+RUN touch crates/zk-core/src/lib.rs crates/zk-gateway/src/main.rs \
+    && cargo build --release --locked -p zk-gateway && cp target/release/zk-gateway /zekktris-gateway
+
+# The program is linked statically, so nothing else has to be in here: no shell,
+# no tools, nothing that ever needs an update of its own.
+FROM scratch
+COPY --from=build /zekktris-gateway /zekktris-gateway
+USER 1000
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=4000 GATEWAY_EXTRA_PORTS=4001,4002,4003
+EXPOSE 4000 4001 4002 4003
+# Ready means that it reaches the database and hears the events of the api.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=60s --retries=3 CMD ["/zekktris-gateway", "healthcheck"]
+CMD ["/zekktris-gateway"]

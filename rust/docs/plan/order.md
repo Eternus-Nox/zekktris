@@ -225,8 +225,8 @@ The frame fits the usual route well. It lacks, or gets wrong:
 
 Not a problem: server-sent events, redirects, conditional answers (ETag, 304) and
 ranges. No route uses them; files on disk are served by Caddy.
-Statements are not prepared by name in the gateway (`query_typed`, db.rs:155,
-because of pgBouncer); the areas have to do the same.
+Statements are prepared once per connection, unless a pooler is in between
+(zk-core, db.rs).
 
 ## 6. Passing on: inside zk-server, but not as drawn
 
@@ -255,7 +255,8 @@ tried here, there is no Caddy on this Mac):
 - After a restart of the machine `zk-server` may answer before Node has brought
   the database up to date (`depends_on` counts only at `up`).
 
-**Instead: one container, two programs.** The api image has a Rust stage already
+**Instead: one container, two programs** (built like this, but with one address
+for Caddy, and Node starts `zk-server`: [server.md](../server.md)). The api image has a Rust stage already
 (`zk-media`). The entrypoint starts Node on port 3001 and, once Node is ready,
 `zk-server` on 3000. If Node ends, the container ends, as today; if `zk-server`
 ends, it is started again. Then:

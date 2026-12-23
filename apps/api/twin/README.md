@@ -9,9 +9,10 @@ on both sides it finds nothing; that is its own test.
 cd apps/api            # needs a Postgres with an empty database of the current version (zk_tpl)
 node --import @zekktris/tsconfig/run twin/run.ts                     # this server against itself
 node --import @zekktris/tsconfig/run twin/run.ts --b ../../../old/apps/api      # against another version
-node --import @zekktris/tsconfig/run twin/run.ts --b-env RUST_SERVER=…          # with Rust in front of B
+node --import @zekktris/tsconfig/run twin/run.ts --b-env RUST_AREAS=none         # with Rust in front of B
   --only messages      # the stories with that in their name
   --cover routes/messages.ts   # then also: which lines of it no story has reached
+  --first              # stop at the first difference
 ```
 
 | File | |

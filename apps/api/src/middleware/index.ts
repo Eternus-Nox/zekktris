@@ -13,6 +13,7 @@ import type { Context, MiddlewareHandler } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { ZodError } from 'zod';
 import { AppError, errors as e } from '../errors';
+import { isUnstorableText } from '../db';
 import { randomId } from '../lib/ids';
 import { log } from '../log';
 import { isProd } from '../env';
@@ -117,6 +118,8 @@ export function errorHandler(err: Error, c: Context): Response {
     if (typeof wait === 'number') c.header('Retry-After', String(Math.max(1, Math.ceil(wait))));
     return c.json(err.toResponseBody(), err.status as 400);
   }
+
+  if (isUnstorableText(err)) return c.json(e.badRequest('This text cannot be stored').toResponseBody(), 400);
 
   // Anything else is a bug. Log full detail; expose generic message in prod.
   log.error('unhandled error', { requestId: c.get('requestId'), err });

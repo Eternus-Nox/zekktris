@@ -2,8 +2,9 @@
 
 How the API (`apps/api`, about 69,000 lines of TypeScript, 323 routes) moves to
 Rust, one step at a time, while people use it. Pictures (`crates/zk-media`) are
-done. The gateway (`crates/zk-gateway`) is written. The frame (`crates/zk-server`)
-passes everything on, and the twin run finds no difference with it in front.
+done. The gateway (`crates/zk-gateway`) is written. So are the frame
+(`crates/zk-server`) and the four routes of step 1: the twin run finds no
+difference, whether they are answered there or passed on.
 
 Three documents belong to this plan. Whoever ports something reads the parts that
 concern it first:
@@ -39,7 +40,7 @@ programs run.
              ┌─────────── the api container ────────────┐
 apps ─► Caddy ─► zk-server :3000 ─► Node :3001          │
              │         (what hasn't moved yet)          │
-             └───── Node :3001, if zk-server is away ───┘
+             └──────────────────────────────────────────┘
      └► zk-gateway (live connections)
 ```
 
@@ -48,31 +49,35 @@ to Node unchanged, bodies streamed in both directions, `X-Real-IP` and
 `X-Request-Id` as they came. Both programs are in one image and one container:
 the update script, the health check and the way back stay as they are.
 
-- **Node starts zk-server** once its own start checks and the migrations are done,
-  starts it again when it ends, and stops it before it stops itself. zk-server
-  compares the newest migration with the one it was made for; if they differ, it
-  passes everything on.
-- **One setting**, `RUST_AREAS`, says what Rust answers. Empty: Node alone, on
-  `PORT`, as before. Otherwise Node listens on the next port and gives `PORT` to
-  zk-server. Its standard input is a pipe from Node: when that closes, for
-  whatever reason, zk-server stops. It gives what is under way 8 seconds, Node
-  gives itself 10.
-- **Whose address it is**: with a proxy in front, `X-Real-IP` comes from there.
-  Without one, zk-server sets it to who is connected, and Node believes that one.
+- **Node starts zk-server** once its own start checks and the migrations are done
+  (`apps/api/src/zkServer.ts`), starts it again when it ends or no longer answers,
+  and stops it before it stops itself. If it isn't there, or ends five times
+  within ten minutes, Node takes `PORT` and answers everything.
+- **One setting**, `RUST_AREAS`, says what Rust answers: names of areas, `all`, or
+  `none` for passing on alone. Empty: Node alone, on `PORT`, as before. Otherwise
+  Node listens on the next port, on 127.0.0.1 only, and gives `PORT` to zk-server.
+  It needs the Rust gateway: a Node that holds the connections would miss the
+  changes of rights that another program makes.
+- **The end**: zk-server's standard input is a pipe from Node. When that closes,
+  for whatever reason, zk-server stops. It gives what is under way 8 seconds, Node
+  gives itself 10, Docker gives both 15.
+- **Whose address it is**: zk-server works it out by Node's rules and always says
+  so in `X-Real-IP`. Node believes that on the port only zk-server can reach.
 - **Quiet connections**: Caddy ends one after 2 minutes, zk-server after 2.5, so
   that nobody sends on a line that is just being closed. To Node it uses one for
   4 seconds at most, because Node ends them after 5.
 - **An upload that Node refuses early** is read on for half a second or 64 MB, as
   Node does, or the phone would never hear why.
-- **Caddy** has both addresses, first the one, then the other, with a retry and a
-  memory of what was down (`lb_policy first`, `lb_try_duration`,
-  `fail_duration`). A write is never sent twice once a connection was made. A
-  read that fails in Rust, or takes longer than five seconds, is asked again at
-  Node and logged.
+- **Caddy** knows one address, as before. A connection that is refused is tried
+  again for two seconds (`lb_try_duration`): by then zk-server is back, or Node
+  has the port. A write is never sent twice once a connection was made. A read
+  that fails in Rust, or takes longer than five seconds, is asked again at Node
+  and logged.
 - **Ids**: Node makes them with worker numbers 0 to 511, Rust with 512 to 1023.
 - **Events**: one queue and one Redis connection for all of zk-server, own sender
-  id, own counter, a tick every five seconds, as the gateway expects of a sender.
-  An event is handed over right after the commit and before the answer is built.
+  id, own counter, a tick every five seconds and a last word when it stops, as the
+  gateway expects of a sender. An event is handed over right after the commit and
+  before the answer is built.
 - **Redis is a must** while two programs run. Neither starts without it then.
 - **Jobs**: one key in Redis says which process runs them. Rust never takes it.
   When jobs move, one setting names those Rust runs, and Node leaves out exactly
@@ -142,10 +147,11 @@ async fn add(cx: &Cx, me: Caller) -> Answer {
 - **SQL is written out**, one `const` with a name per statement, close to where
   it is used. Where the fields that were sent decide what is changed, one small
   helper joins `column = $n` from names in the code. Nothing that comes from
-  outside is ever part of a statement. Only `query_typed`: nothing else in
-  `tokio-postgres` works without a name for the statement (pgBouncer), and like in
-  Node the plan is made with the real values. `TimeZone=UTC` on every connection.
-  A test runs every one of them against the migrated database.
+  outside is ever part of a statement. Each connection prepares a statement once:
+  for a short one that saves more than half of the time. That doesn't work through
+  a pooler (pgBouncer). A connection notices one by itself when it is opened, and
+  then sends every statement whole. `TimeZone=UTC` on every connection. A test runs
+  every one of them against the migrated database.
 - **Rows**: a small struct per statement. Whole rows only from structs generated
   from the migrated database (`tables.rs`), and never a whole user: the row holds
   the password hash.

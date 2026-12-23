@@ -77,6 +77,15 @@ export const envSchema = z.object({
     .default('')
     .transform((v) => (v.split(',').includes('rust-gateway') ? ('external' as const) : ('node' as const))),
 
+  /**
+   * What the Rust server answers instead of this process: names of areas with
+   * commas between them, or `none` to have it in front without an answer of its
+   * own (rust/docs/server.md). Empty, the default: it isn't started. It needs
+   * the Rust gateway (GATEWAY) and is left out without it: this process, holding
+   * the connections, would miss what follows a change made by another.
+   */
+  RUST_AREAS: z.string().default(''),
+
   // ── Observability ──────────────────────────────────────────────────────
   /**
    * Opt-in bearer token for the Prometheus scrape endpoint GET /metrics.
@@ -618,3 +627,5 @@ export const env: Env = loadEnv();
 export const isProd = env.NODE_ENV === 'production';
 export const isDev = env.NODE_ENV === 'development';
 export const isTest = env.NODE_ENV === 'test';
+/** zk-server has PORT and passes on to this process (zkServer.ts). */
+export const behindZkServer = env.GATEWAY === 'external' && env.RUST_AREAS.trim() !== '';

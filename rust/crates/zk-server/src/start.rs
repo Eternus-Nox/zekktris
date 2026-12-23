@@ -1,8 +1,10 @@
 //! Starting and stopping.
 
+use crate::app::App;
 use crate::config::Config;
-use crate::front;
+use crate::front::{self, Door};
 use crate::pass_on::Node;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpListener;
@@ -22,6 +24,10 @@ pub fn run() -> i32 {
         }
     };
     log::set_level(config.log_level);
+    // Where, and not what: that may quote someone's message.
+    std::panic::set_hook(Box::new(|panic| {
+        log!(Error, "panicked", at = panic.location().map(ToString::to_string));
+    }));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().expect("a runtime");
     let code = runtime.block_on(serve(config));
@@ -31,18 +37,23 @@ pub fn run() -> i32 {
 }
 
 async fn serve(config: Config) -> i32 {
-    let listener = match TcpListener::bind(config.listen).await {
+    let listener = match TcpListener::bind(config.listen.clone()).await {
         Ok(listener) => listener,
         Err(e) => {
             log!(Error, "cannot listen", err = e.to_string());
             return 1;
         }
     };
-    log!(Info, "zk-server listening", address = config.listen.to_string(), node = config.node.to_string());
-    let done = front::serve(listener, Node::new(config.node), stop_signal(), PATIENCE).await;
+    log!(Info, "zk-server listening", host = config.listen.0, port = config.listen.1, node = config.node.to_string(), areas = config.areas.join(","));
+    let app = config.app.map(|app| Arc::new(App::start(app, &config.areas)));
+    let door = Door { node: Node::new(config.node), behind_proxy: config.behind_proxy, app: app.clone() };
+    let done = front::serve(listener, door, stop_signal(), PATIENCE).await;
     if !done {
         log!(Error, "zk-server: some requests didn't end in time");
         return 1;
+    }
+    if let Some(app) = app {
+        app.bus.goodbye().await;
     }
     log!(Info, "zk-server stopped");
     0

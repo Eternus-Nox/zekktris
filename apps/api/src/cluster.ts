@@ -31,7 +31,8 @@ import { Redis } from './lib/redis';
 import { log } from './log';
 
 const KEY_PREFIX = 'zekktris:cluster';
-const MAX_WORKERS = 1024;
+/** Half of what an id has room for: the programs in rust/ take 512 to 1023. */
+const MAX_WORKERS = 512;
 
 /** How long a lease survives without renewal. Long enough to ride out a
  *  garbage-collection pause or a brief Redis blip, short enough that a dead

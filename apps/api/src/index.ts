@@ -11,7 +11,7 @@
  */
 
 import { serve, type ServerType } from '@hono/node-server';
-import { env } from './env';
+import { behindZkServer, env } from './env';
 import { log } from './log';
 import { createApp } from './server';
 import { closeDb } from './db';
@@ -31,6 +31,7 @@ import { startCdnRekey } from './services/cdnRekey';
 import { startGatewayJobs } from './services/gatewayJobs';
 import { initClusterIdentity, startLeaderElection, releaseCluster } from './cluster';
 import { leaderInterval, leaderTimeout } from './lib/leaderTimers';
+import { OWN_PORT, startZkServer, stopZkServer } from './zkServer';
 
 /** node:http requestTimeout: how long one request may take to arrive in
  *  full, body included. See the serve() call below. */
@@ -108,10 +109,9 @@ async function main(): Promise<void> {
 
   const app = createApp();
 
-  const server: ServerType = serve({
-    fetch: app.fetch,
-    hostname: env.HOST,
-    port: env.PORT,
+  const listen = (address: { hostname: string; port: number }, fetch = app.fetch): ServerType => serve({
+    fetch,
+    ...address,
     // node:http answers 408 and destroys the socket for any request whose
     // body is still arriving 300 s after it started (Node 18+'s default
     // requestTimeout). That capped one upload at about 5 minutes whatever
@@ -123,6 +123,14 @@ async function main(): Promise<void> {
     // headersTimeout (60 s).
     serverOptions: { requestTimeout: UPLOAD_REQUEST_TIMEOUT_MS },
   });
+  const open = { hostname: env.HOST, port: env.PORT };
+  // With zk-server in front only that gets here. It says whose request it is
+  // (lib/request.ts).
+  const servers = [
+    behindZkServer
+      ? listen({ hostname: '127.0.0.1', port: OWN_PORT }, (request, own) => app.fetch(request, { ...(own as object), fromZkServer: true }))
+      : listen(open),
+  ];
 
   // Attach the WebSocket gateway to the same HTTP listener. The gateway
   // handles its own /gateway path via `upgrade` events; Hono never sees
@@ -130,8 +138,11 @@ async function main(): Promise<void> {
   // process holds no connections, and leaves the beat, the sweep and the boot
   // reset of everyone's status to it.
   if (external) log.info('gateway: external, this process holds no connections');
-  else attachGateway(server as unknown as import('node:http').Server);
+  else attachGateway(servers[0] as unknown as import('node:http').Server);
   const stopGatewayJobs = startGatewayJobs();
+  // The migrations have run by now, and this process can answer.
+  if (behindZkServer) startZkServer(() => servers.push(listen(open)));
+  else if (env.RUST_AREAS.trim()) log.warn('RUST_AREAS is left out: it needs the Rust gateway (docs/GATEWAY.md)');
 
   log.info('server listening', {
     host: env.HOST,
@@ -781,6 +792,9 @@ async function main(): Promise<void> {
     // closes, below, so the one in hand finishes.
     const cdnRekeyStopped = cdnRekey.stop();
 
+    // What came in through zk-server is still answered below.
+    await stopZkServer();
+
     // Close all gateway connections first; they're the long-lived ones.
     detachGateway();
 
@@ -809,10 +823,10 @@ async function main(): Promise<void> {
     // Stop accepting new connections; finish in-flight ones. Idle
     // keep-alive sockets would hold close() open indefinitely — drop
     // them (in-flight requests on those sockets are unaffected).
-    await new Promise<void>((resolve) => {
+    await Promise.all(servers.map((server) => new Promise<void>((resolve) => {
       server.close(() => resolve());
       (server as unknown as { closeIdleConnections?: () => void }).closeIdleConnections?.();
-    });
+    })));
 
     // Release the event bus's resources (Redis connections, when enabled).
     // Only now: other processes hold connections too, and what the last

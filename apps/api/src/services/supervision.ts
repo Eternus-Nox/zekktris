@@ -648,7 +648,8 @@ export async function getActiveParentIds(childId: bigint): Promise<bigint[]> {
         eq(schema.parentChildLinks.status, 'active'),
         or(isNull(schema.users.dateOfBirth), gt(schema.users.dateOfBirth, cutoff)),
       ),
-    );
+    )
+    .orderBy(schema.parentChildLinks.parentId);
   return rows.map((r) => r.parentId);
 }
 
@@ -759,7 +760,8 @@ export async function supervisionSummary(userId: bigint) {
         eq(schema.parentChildLinks.parentId, userId),
         inArray(schema.parentChildLinks.status, ['pending', 'active']),
       ),
-    );
+    )
+    .orderBy(schema.parentChildLinks.createdAt, schema.parentChildLinks.childId);
 
   const asChild = await db
     .select({
@@ -777,7 +779,8 @@ export async function supervisionSummary(userId: bigint) {
         eq(schema.parentChildLinks.childId, userId),
         inArray(schema.parentChildLinks.status, ['pending', 'active']),
       ),
-    );
+    )
+    .orderBy(schema.parentChildLinks.createdAt, schema.parentChildLinks.parentId);
 
   // Age-driven minor state (server-computed so the client does no clock math).
   const now = new Date();

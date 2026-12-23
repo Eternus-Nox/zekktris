@@ -96,7 +96,7 @@ export async function listGuildInvites(guildId: bigint) {
     .select()
     .from(schema.invites)
     .where(eq(schema.invites.guildId, guildId))
-    .orderBy(asc(schema.invites.createdAt));
+    .orderBy(asc(schema.invites.createdAt), asc(schema.invites.code));
 }
 
 /**

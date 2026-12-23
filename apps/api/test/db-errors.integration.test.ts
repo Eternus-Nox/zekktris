@@ -4,6 +4,7 @@ import { db, schema, isUniqueViolation } from '../src/db';
 import { nextSnowflake } from '../src/snowflake';
 import { cleanupAll, createUser } from './seed';
 import { closeDb, probeDb } from './db-available';
+import { createApp } from '../src/server';
 
 const dbReady = await probeDb();
 
@@ -43,5 +44,11 @@ describe.runIf(dbReady)('an error from the database', () => {
       expect(err.code).toBe('22P02');
       expect(String(err.stack)).not.toMatch(/params/);
     }
+  });
+
+  it('is a bad request if a text has a zero byte in it', async () => {
+    const answer = await createApp().request('/api/v1/invites/a%00b');
+    expect(answer.status).toBe(400);
+    expect(await answer.json()).toEqual({ error: { code: 'BAD_REQUEST', message: 'This text cannot be stored' } });
   });
 });

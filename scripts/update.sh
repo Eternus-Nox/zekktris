@@ -250,8 +250,13 @@ if [[ "$DEPLOY_ONLY" == "0" ]]; then
     git merge --ff-only origin/master || fail "cannot fast-forward — the working tree has diverged; resolve it by hand"
 fi
 
+# What to build: the Rust gateway too, where it is switched on (docs/GATEWAY.md).
+# Asked again after a rollback, whose code may not know it.
+services() { echo api proxy; $COMPOSE config --services 2>/dev/null | grep -x gateway || true; }
+
 step "Rebuilding"
-if ! $COMPOSE build api proxy; then
+# shellcheck disable=SC2046  # several words on purpose
+if ! $COMPOSE build $(services); then
     # Nothing has been restarted, so the previous build is still what runs.
     echo
     if [[ "$DEPLOY_ONLY" == "1" ]]; then
@@ -270,7 +275,8 @@ if ! $COMPOSE build api proxy; then
     # with the new code, and the next plain `up -d` would start it. Build the
     # previous code again (from cache, mostly) so the tags match what runs.
     step "Restoring the previous images (from the build cache, mostly)"
-    $COMPOSE build api proxy >/dev/null 2>&1 \
+    # shellcheck disable=SC2046
+    $COMPOSE build $(services) >/dev/null 2>&1 \
         || warn "could not rebuild the previous images; do not run '$COMPOSE up -d' by hand before the next update"
     fail "Update failed: the build did not complete. Nothing was restarted and the code is back
     at $(git rev-parse --short HEAD). Fix the error above (a network failure, a full disk, or a
@@ -297,6 +303,9 @@ if [[ "$HEALTHY" == "1" ]]; then
     $COMPOSE up -d || fail "the api is healthy on the new code, but the rest of the stack did not start.
     Fix the error above, then run the update again (it only starts the rest)."
     rm -f "$UNFINISHED"
+    # An update must not end with a site that looks fine and gets no live
+    # events: if the new gateway doesn't come up, the api takes over.
+    if [[ "$(services)" == *gateway* ]]; then bash "$SCRIPT_DIR/gateway.sh" verify || true; fi
     echo
     ok "${BOLD}Updated to $(git rev-parse --short HEAD) and healthy.${RESET}"
     [[ -z "$EDGE_WARNING" ]] || warn "$EDGE_WARNING"
@@ -334,7 +343,8 @@ warn "rolling the code back to $CURRENT"
 git reset --keep "$CURRENT" >/dev/null || fail "could not roll the code back (git reset --keep $CURRENT failed).
     The code is still at $TARGET. Check 'git status', then roll back by hand."
 rm -f "$UNFINISHED"
-if ! { $COMPOSE build api proxy && $COMPOSE up -d api && wait_for_api 90 && $COMPOSE up -d; }; then
+# shellcheck disable=SC2046
+if ! { $COMPOSE build $(services) && $COMPOSE up -d api && wait_for_api 90 && $COMPOSE up -d; }; then
     echo
     fail "Update failed. The code is back at $(git rev-parse --short HEAD), but the previous build did not come up
     healthy either. Check: $COMPOSE logs api --tail 80

@@ -277,7 +277,7 @@ export async function listMyDMs(userId: bigint) {
     .from(schema.dmRecipients)
     .innerJoin(schema.channels, eq(schema.channels.id, schema.dmRecipients.channelId))
     .where(eq(schema.dmRecipients.userId, userId))
-    .orderBy(desc(schema.channels.lastMessageId))
+    .orderBy(desc(schema.channels.lastMessageId), schema.channels.id)
     .then((rows) => rows.map((r) => r.channel));
 }
 
@@ -1007,7 +1007,8 @@ export async function getNicknameMap(ownerId: bigint): Promise<Record<string, st
   const rows = await db
     .select({ targetId: schema.dmNicknames.targetId, nickname: schema.dmNicknames.nickname })
     .from(schema.dmNicknames)
-    .where(eq(schema.dmNicknames.ownerId, ownerId));
+    .where(eq(schema.dmNicknames.ownerId, ownerId))
+    .orderBy(schema.dmNicknames.targetId);
   const out: Record<string, string> = {};
   for (const r of rows) out[r.targetId.toString()] = r.nickname;
   return out;
@@ -1060,6 +1061,12 @@ export async function getDmNotificationPrefsForChannel(
   for (const r of rows) out.set(r.userId, r.showContent);
   return out;
 }
+
+/** Those whose author is still there, the oldest first: an UPDATE returns them in any order. */
+const withAuthor = (rows: Array<{ id: bigint; authorId: bigint | null }>) =>
+  rows
+    .flatMap(({ id, authorId }) => (authorId === null ? [] : [{ messageId: id, authorId }]))
+    .sort((a, b) => (a.messageId < b.messageId ? -1 : 1));
 
 /**
  * Stamp `viewed_at = now()` on every message in `messageIds` that:
@@ -1124,10 +1131,7 @@ export async function markMessagesViewed(
       id: schema.messages.id,
       authorId: schema.messages.authorId,
     });
-  const stamped = updated
-    .filter((r): r is { id: bigint; authorId: bigint } => r.authorId !== null)
-    .map((r) => ({ messageId: r.id, authorId: r.authorId }));
-  return { stamped, viewedAt, viewerReceiptsEnabled };
+  return { stamped: withAuthor(updated), viewedAt, viewerReceiptsEnabled };
 }
 
 /**
@@ -1187,10 +1191,7 @@ export async function markMessagesViewedUpTo(
       id: schema.messages.id,
       authorId: schema.messages.authorId,
     });
-  const stamped = updated
-    .filter((r): r is { id: bigint; authorId: bigint } => r.authorId !== null)
-    .map((r) => ({ messageId: r.id, authorId: r.authorId }));
-  return { stamped, viewedAt, viewerReceiptsEnabled };
+  return { stamped: withAuthor(updated), viewedAt, viewerReceiptsEnabled };
 }
 
 /**
@@ -1564,7 +1565,8 @@ export async function backfillPendingDeliveries(
       LIMIT 500
     )
     UPDATE messages SET delivered_at = now()
-    WHERE id IN (SELECT id FROM pending)
+    -- Asked again: another device that signs in at the same moment may have been first.
+    WHERE id IN (SELECT id FROM pending) AND delivered_at IS NULL
     RETURNING id, channel_id, author_id
   `);
   // Adapter normalization (postgres-js vs node-postgres) — same

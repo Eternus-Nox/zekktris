@@ -7,8 +7,13 @@ import type { Person, Town, World } from './world';
 
 export interface Story {
   name: string;
+  /** What else there is, for this one alone. */
+  more?(world: World): void;
   tell(twin: Twin): Promise<void>;
 }
+
+/** A story ends here when the first difference is all that was asked for. */
+export class Enough extends Error {}
 
 export interface Options {
   headers?: Record<string, string>;
@@ -23,14 +28,16 @@ export class Twin {
   readonly found: string[] = [];
   readonly world: World;
   readonly town: Town;
+  private readonly first: boolean;
   private readonly sides: { a: Side; b: Side };
   private readonly comparison: Comparison;
 
-  constructor(sides: { a: Side; b: Side }, comparison: Comparison, world: World, town: Town) {
+  constructor(sides: { a: Side; b: Side }, comparison: Comparison, world: World, town: Town, first = false) {
     this.sides = sides;
     this.comparison = comparison;
     this.world = world;
     this.town = town;
+    this.first = first;
   }
 
   get = (who: Person | null, path: string, options?: Options) => this.call(who, 'GET', path, undefined, options);
@@ -47,7 +54,7 @@ export class Twin {
       headers: {
         // Each world its own address, so that limits start anew.
         'x-forwarded-for': `10.9.${this.world.number >> 8}.${this.world.number & 255}`,
-        ...(who ? { authorization: `Bearer ${who.token}` } : {}),
+        ...(who ? { authorization: who.token } : {}),
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         ...options.headers,
       },
@@ -63,7 +70,12 @@ export class Twin {
     const forB: Request = {
       method: request.method,
       path: this.comparison.forB(request.path),
-      headers: Object.fromEntries(Object.entries(request.headers).map(([key, value]) => [key, this.comparison.forB(value)])),
+      headers: Object.fromEntries(
+        Object.entries(request.headers).map(([key, value]) => [
+          key,
+          Array.isArray(value) ? value.map((one) => this.comparison.forB(one)) : this.comparison.forB(value),
+        ]),
+      ),
       // Byte for byte: some bodies are no text on purpose.
       body: Buffer.isBuffer(request.body)
         ? Buffer.from(this.comparison.forB(request.body.toString('latin1')), 'latin1')
@@ -78,6 +90,7 @@ export class Twin {
     const [effectsA, effectsB] = await Promise.all([sideA.takeEffects(), sideB.takeEffects()]);
     differences.push(...this.comparison.effects(effectsA, effectsB));
     for (const difference of differences) this.found.push(`${name}\n    ${difference}`);
+    if (this.first && differences.length) throw new Enough();
     return a;
   }
 }

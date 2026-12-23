@@ -29,8 +29,8 @@ instanceRouter.get('/info', (c) => {
     publicUrl: env.PUBLIC_URL,
     registration: env.ALLOW_REGISTRATION,
     // WebAuthn needs a domain name for its relying-party id; a server reached
-    // by bare IP can't offer passkeys.
-    passkeys: isIP(host) === 0,
+    // by bare IP can't offer passkeys. (An IPv6 address comes in brackets.)
+    passkeys: isIP(host) === 0 && !host.startsWith('['),
     // AGPL-3.0 §13: where users of this server can get its source.
     sourceCode: env.SOURCE_CODE_URL,
   });

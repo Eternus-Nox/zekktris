@@ -142,8 +142,15 @@ impl Guilds {
 
     /// The last such message about `guild` within `ms`, or 0.
     pub fn last_change(&self, guild: i64, within_ms: u64) -> u64 {
-        let recent = |(number, at): &(u64, u64)| (*at + within_ms > ticks_ms()).then_some(*number);
-        self.inner.state().changes.get(&guild).and_then(recent).unwrap_or(0)
+        recent(&self.inner.state().changes, guild, within_ms)
+    }
+
+    /// Whether the list of channels that comes with a new member may be wrong.
+    /// The API read it a moment before it sent it: who sees what may have
+    /// changed since, or they may have left again.
+    pub fn is_doubtful(&self, guild: i64) -> bool {
+        let s = self.inner.state();
+        recent(&s.changes, guild, 60_000).max(recent(&s.leavers, guild, 60_000)) > 0
     }
 
     /// These have to be read again.
@@ -172,6 +179,10 @@ impl Guilds {
         s.held.clear();
         s.gap
     }
+}
+
+fn recent(of: &AHashMap<i64, (u64, u64)>, guild: i64, within_ms: u64) -> u64 {
+    of.get(&guild).filter(|(_, at)| *at + within_ms > ticks_ms()).map_or(0, |(number, _)| *number)
 }
 
 fn note(of: &mut AHashMap<i64, (u64, u64)>, guild: i64, number: u64) {
@@ -315,6 +326,7 @@ mod tests {
         let n = g.inner.position.advance();
         g.changed(1, n);
         assert_eq!((g.last_change(1, 60_000), g.last_change(7, 60_000)), (n, 0));
+        assert_eq!((g.is_doubtful(1), g.is_doubtful(7)), (true, false));
         assert_eq!(g.get(&[1]).await.unwrap()[&1].as_of, n);
         assert_eq!(reads(), Some(n));
         // Someone leaves: that changes what nobody else sees, but the copy may
@@ -324,6 +336,9 @@ mod tests {
         assert_eq!(g.last_change(1, 60_000), n - 1);
         g.get(&[1]).await.unwrap();
         assert_eq!(reads(), Some(n));
+        // Were they the one who comes next, and the list with them is old?
+        g.left(7, n);
+        assert_eq!((g.last_change(7, 60_000), g.is_doubtful(7)), (0, true));
     }
 
     /// A change is noted before its number can be seen. If it were the other
