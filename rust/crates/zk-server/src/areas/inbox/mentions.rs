@@ -1,7 +1,7 @@
 //! Where someone was mentioned.
 
 use super::read_marks::ReadState;
-use crate::lists::distinct;
+use crate::lists::{distinct, unless_none};
 use crate::messages::{Message, Stored, messages};
 use crate::request::{Answer, Cx, just_ok, ok_with};
 use crate::rights::views;
@@ -56,13 +56,14 @@ pub async fn mentions(cx: &Cx, me: Id) -> Answer {
     let limit = query.maybe_number("limit", 1..=50).unwrap_or(25);
     query.done()?;
 
-    let db = cx.db.connection().await?;
+    // For someone who has left where they were mentioned it looks through all mentions.
+    let db = cx.searches.connection().await?;
     let mut rows: Vec<(Stored, Spot)> = db.all(&MENTIONS, [(&me, Type::INT8), (&before, Type::INT8), (&limit, Type::INT8)]).await?;
-    let views = views(&db, &distinct(rows.iter().map(|(_, spot)| spot.guild_id)), me).await?;
+    let views = views(&db, &distinct(rows.iter().map(|(_, spot)| spot.guild_id)), me, None).await?;
     rows.retain(|(m, spot)| spot.guild_id.is_none_or(|guild| views.get(&guild).is_some_and(|v| v.channels.contains(&m.channel_id))));
 
     let ids = distinct(rows.iter().flat_map(|(m, _)| pieces(&m.content)).map(|piece| if let Piece::Person(id) = piece { Id::parse(id) } else { None }));
-    let names: Vec<Name> = if ids.is_empty() { Vec::new() } else { db.all(&NAMES, [(&ids, Type::INT8_ARRAY)]).await? };
+    let names: Vec<Name> = unless_none(&ids, db.all(&NAMES, [(&ids, Type::INT8_ARRAY)])).await?;
     let names: HashMap<String, String> = names.into_iter().map(|n| (n.id.to_string(), n.display_name)).collect();
     for (m, _) in &mut rows {
         m.content = in_words(&m.content, &names);

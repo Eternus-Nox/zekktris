@@ -148,7 +148,8 @@ async fn gallery(cx: &Cx, me: Id) -> Answer {
     let kind = query.maybe_one_of("kind", &["media", "files"]);
     query.done()?;
 
-    let db = cx.db.connection().await?;
+    // Where there are few files it looks through those of all channels.
+    let db = cx.searches.connection().await?;
     readable(&db, channel, me).await?;
     let files: Vec<(Attachment, Sent)> =
         db.all_anew(&GALLERY, [(&channel, Type::INT8), (&before, Type::INT8), (&kind, Type::TEXT), (&limit, Type::INT8)]).await?;

@@ -8,7 +8,7 @@ mod answers;
 mod changes;
 
 use crate::events::{Event, StoredEvent, events};
-use crate::lists::distinct;
+use crate::lists::{distinct, unless_none};
 use crate::refusal::{Refusal, not_found};
 use crate::request::{Answer, Cx, ok_with};
 use crate::rights::{ADMINISTRATOR, Rights, VIEW_CHANNEL, in_server, place, view, views};
@@ -138,12 +138,12 @@ async fn mine(cx: &Cx, me: Id) -> Answer {
     let db = cx.db.connection().await?;
     let mut stored: Vec<StoredEvent> = db.all(&MINE, [(&me, Type::INT8)]).await?;
     let guilds = distinct(stored.iter().map(|e| Some(e.guild_id)));
-    let views = views(&db, &guilds, me).await?;
+    let views = views(&db, &guilds, me, None).await?;
     stored.retain(|e| {
         let shown = |channel| views.get(&e.guild_id).is_some_and(|v| v.rights.may(ADMINISTRATOR) || v.channels.contains(&channel));
         e.location_channel_id.is_none_or(shown)
     });
-    let hosts: Vec<Host> = db.all(&HOSTS, [(&guilds, Type::INT8_ARRAY)]).await?;
+    let hosts: Vec<Host> = unless_none(&guilds, db.all(&HOSTS, [(&guilds, Type::INT8_ARRAY)])).await?;
     let hosts: HashMap<Id, Host> = hosts.into_iter().map(|h| (h.id, h)).collect();
     let of: Vec<Id> = stored.iter().map(|e| e.guild_id).collect();
     let planned = events(cx, &db, stored).await?.into_iter().zip(of).filter_map(|(event, guild)| {

@@ -26,7 +26,7 @@ pub const ROUTES: &[Route] = routes![
 const CHANNELS: Query = Query {
     name: "channel list",
     sql: channels!(
-        "EXISTS (SELECT 1 FROM permission_overrides WHERE channel_id = c.id OR channel_id = around.id)",
+        "EXISTS (SELECT 1 FROM permission_overrides WHERE channel_id IN (c.id, around.id))",
         "LEFT JOIN channels around ON around.id = c.parent_id AND around.guild_id = c.guild_id AND around.deleted_at IS NULL
 WHERE c.guild_id = $1 AND c.deleted_at IS NULL ORDER BY c.position, c.id"
     ),

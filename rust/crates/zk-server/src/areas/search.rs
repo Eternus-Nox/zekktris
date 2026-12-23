@@ -42,7 +42,7 @@ macro_rules! search {
 
 const IN_A_CHANNEL: Query = Query { name: "search a channel", sql: search!("channel_id = $1") };
 const IN_CHANNELS: Query = Query { name: "search channels", sql: search!("channel_id = ANY($1)") };
-const IN_DMS: Query = Query { name: "search dms", sql: search!("channel_id IN (SELECT channel_id FROM dm_recipients WHERE user_id = $1)") };
+const IN_DMS: Query = Query { name: "search dms", sql: search!("channel_id = ANY(ARRAY(SELECT channel_id FROM dm_recipients WHERE user_id = $1))") };
 
 struct Wanted {
     words: String,
@@ -66,7 +66,7 @@ impl Wanted {
         };
         query.done()?;
         let nothing = wanted.words.is_empty() && wanted.by.or(wanted.before).or(wanted.after).is_none();
-        Ok(Some(wanted).filter(|_| !nothing))
+        Ok((!nothing).then_some(wanted))
     }
 
     async fn find(&self, cx: &Cx, db: &Connection, query: &Query, place: Param<'_>, me: Id) -> Answer {

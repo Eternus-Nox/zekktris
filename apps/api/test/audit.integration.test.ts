@@ -83,6 +83,27 @@ describe.runIf(dbReady)('audit log (integration)', () => {
     await writeAudit({ guildId: g, actorId: actor, action: 'x.one', targetType: 'guild' });
     await writeAudit({ guildId: g, actorId: actor, action: 'x.two', targetType: 'guild' });
     const ex = await listAuditEntriesForExport(g);
-    expect(ex.map((e) => e.entry.action)).toEqual(['x.one', 'x.two']);
+    expect(ex.rows.map((e) => e.entry.action)).toEqual(['x.one', 'x.two']);
+    expect(ex.truncated).toBe(false);
+  });
+
+  it('listAuditEntriesForExport keeps to the newest if there are too many, or too much in them, and says so', async () => {
+    const actor = await createUser();
+    const g = await createGuild(actor, 0n);
+    // {"text": "…"} is 100 characters.
+    for (const text of ['a', 'b', 'c', null]) {
+      const changes = text === null ? undefined : { text: text.repeat(88) };
+      await writeAudit({ guildId: g, actorId: actor, action: `x.${text}`, targetType: 'guild', changes });
+    }
+    const upTo = async (maxRows: number, maxBytes: number) => {
+      const { rows, truncated } = await listAuditEntriesForExport(g, maxRows, maxBytes);
+      return `${truncated ? '… ' : ''}${rows.map((r) => r.entry.action.slice(2)).join(' ')}`;
+    };
+    expect(await upTo(4, 300)).toBe('a b c null');
+    expect(await upTo(3, 300)).toBe('… b c null');
+    expect(await upTo(4, 299)).toBe('… b c null');
+    expect(await upTo(4, 99)).toBe('… null');
+    const empty = await createGuild(actor, 0n);
+    expect(await listAuditEntriesForExport(empty)).toEqual({ rows: [], truncated: false });
   });
 });

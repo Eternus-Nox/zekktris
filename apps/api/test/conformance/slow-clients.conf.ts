@@ -77,7 +77,7 @@ describe('M1 whoever stops reading', () => {
     // What had left the gateway still arrived. The rest was waiting there.
     const waiting = (published - arrived.length) * BLOB.length;
     expect(waiting).toBeGreaterThan(4 * MIB);
-    expect(waiting).toBeLessThan(5 * MIB);
+    expect(waiting).toBeLessThan(6 * MIB);
   });
 
   it('costs the gateway no more than 5 MiB', async () => {

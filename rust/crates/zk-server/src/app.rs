@@ -29,7 +29,8 @@ const DATABASE_CONNECTIONS: usize = 4;
 /// Each of these has a connection to itself.
 const TRANSACTIONS: usize = 4;
 /// A search can take a second or more, and what comes after it on its
-/// connection waits. On these they hold up only each other.
+/// connection waits. On these they hold up only each other, and the few other
+/// lists that may read a lot.
 const FOR_SEARCHES: usize = 2;
 
 pub struct App {

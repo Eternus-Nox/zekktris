@@ -5,6 +5,7 @@ import { RoomServiceClient } from '../../src/lib/livekit';
 import { Redis } from '../../src/lib/redis';
 import {
   ACK,
+  addMember,
   type Cast,
   createCast,
   createMessage,
@@ -75,9 +76,11 @@ describe('the bus', () => {
     const [b, x] = [await world.connect(B), await world.connect(X)];
 
     await setView(general, 'role', G1, 'deny');
+    await setView(general, 'member', X, 'allow');
     world.bus.viewabilityChanged(G1);
     await b.event('CHANNEL_DELETE', { id: general });
 
+    await addMember(G1, X);
     world.bus.membership({
       op: 'guild_add',
       userId: X,
@@ -109,13 +112,15 @@ describe('the bus', () => {
   });
 
   it('shows what the servers say, and under which id', async () => {
-    const client = await world.connect(cast.A);
+    // Someone new: about people who were online already there is nothing to say.
+    const { A } = await createCast();
+    const client = await world.connect(A);
     const { i, a } = await eventually('the status on the bus', () =>
-      world.bus.sent('PRESENCE_UPDATE').find(({ d }) => d.user_id === String(cast.A)),
+      world.bus.sent('PRESENCE_UPDATE').find(({ d }) => d.user_id === String(A)),
     );
     expect(a.kind).toBe('presence');
     // Under its own id a server takes a message for its echo.
-    world.bus.publish('SOMETHING', {}, to.user(cast.A), { i });
+    world.bus.publish('SOMETHING', {}, to.user(A), { i });
     await world.fence(client);
     expect(client.events('SOMETHING')).toEqual([]);
   });

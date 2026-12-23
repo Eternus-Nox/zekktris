@@ -17,16 +17,17 @@ row! {
     struct Kept { saved_at: Millis }
 }
 
+/// Put in order first, so that it looks up a page of messages, not all they kept.
 const SAVED: Query = Query {
     name: "saved messages",
     sql: stored_messages!(
         concat!(
-            "SELECT messages.*, date_trunc('milliseconds', s.saved_at) AS saved_at
-  FROM saved_messages s JOIN messages ON messages.id = s.message_id
-  WHERE s.user_id = $1 AND ",
+            "SELECT messages.*, s.saved_at
+  FROM (SELECT message_id, date_trunc('milliseconds', saved_at) AS saved_at FROM saved_messages WHERE user_id = $1 ORDER BY 2 DESC, 1 DESC) s
+  JOIN messages ON messages.id = s.message_id
+  WHERE ($2::timestamptz IS NULL OR (s.saved_at, s.message_id) < ($2, $3)) AND ",
             there!("messages"),
-            " AND ($2::timestamptz IS NULL OR (date_trunc('milliseconds', s.saved_at), messages.id) < ($2, $3))
-  ORDER BY date_trunc('milliseconds', s.saved_at) DESC, messages.id DESC LIMIT $4"
+            " ORDER BY s.saved_at DESC, s.message_id DESC LIMIT $4"
         ),
         "m.saved_at DESC, m.id DESC",
         ", m.saved_at"
@@ -94,6 +95,7 @@ row! {
     struct SavedId { id: Id }
 }
 
+/// Planned anew each time: a plan for all cases reads everything they kept.
 const SAVED_AMONG: Query = Query {
     name: "saved among them",
     sql: "SELECT message_id AS id FROM saved_messages WHERE user_id = $1 AND message_id = ANY($2) ORDER BY message_id",
@@ -105,7 +107,7 @@ pub async fn saved_among(cx: &Cx, me: Id) -> Answer {
     let ids = query.text("ids", 1..=2000);
     query.done()?;
     let ids: Vec<Id> = ids.split(',').map(js::trim).filter_map(Id::parse).collect();
-    let saved: Vec<SavedId> = cx.db.all(&SAVED_AMONG, [(&me, Type::INT8), (&ids, Type::INT8_ARRAY)]).await?;
+    let saved: Vec<SavedId> = cx.db.connection().await?.all_anew(&SAVED_AMONG, [(&me, Type::INT8), (&ids, Type::INT8_ARRAY)]).await?;
     ok_with("savedIds", &saved.iter().map(|s| s.id).collect::<Vec<_>>())
 }
 

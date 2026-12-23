@@ -13,7 +13,7 @@
  */
 
 import type { Database } from '@zekktris/db';
-import { and, desc, eq, like, lt } from 'drizzle-orm';
+import { and, desc, eq, like, lt, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
 
@@ -141,22 +141,39 @@ export async function listAuditEntries(
 
 /**
  * Fetch a guild's full audit log for download, oldest-first (chronological,
- * the natural order for a log file). Capped at `max` rows so an enormous
- * history can't blow up memory — the cap defaults high enough that almost
- * every real guild exports completely. The route surfaces the cap as a
- * "truncated" flag when it's hit so the operator knows to narrow the range.
+ * the natural order for a log file). Capped so an enormous history can't
+ * blow up memory: the newest `maxRows`, with no more than `maxBytes` of
+ * changes, for one entry can hold all the patterns of an automod rule. The
+ * caps default high enough that almost every real guild exports completely.
+ * `truncated`: there are older ones.
  */
 export async function listAuditEntriesForExport(
   guildId: bigint,
-  max = 10_000,
-): Promise<AuditEntryWithActor[]> {
-  const limit = Math.max(1, Math.min(50_000, max));
+  maxRows = 10_000,
+  maxBytes = 32 * 1024 * 1024,
+): Promise<{ rows: AuditEntryWithActor[]; truncated: boolean }> {
+  const ofGuild = eq(schema.auditLogEntries.guildId, guildId);
   const rows = await db
     .select({ entry: schema.auditLogEntries, actor: schema.users })
     .from(schema.auditLogEntries)
     .leftJoin(schema.users, eq(schema.users.id, schema.auditLogEntries.actorId))
-    .where(eq(schema.auditLogEntries.guildId, guildId))
-    .orderBy(schema.auditLogEntries.id)
-    .limit(limit);
-  return rows.map((r) => ({ entry: r.entry, actor: r.actor }));
+    .where(
+      and(
+        ofGuild,
+        sql`${schema.auditLogEntries.id} >= (
+          SELECT min(id) FROM (
+            SELECT id, sum(octet_length(changes::text)) OVER (ORDER BY id DESC) AS size
+            FROM audit_log_entries WHERE guild_id = ${guildId} ORDER BY id DESC LIMIT ${maxRows}
+          ) log WHERE coalesce(size, 0) <= ${maxBytes}
+        )`,
+      ),
+    )
+    .orderBy(schema.auditLogEntries.id);
+  const [older] = await db
+    .select({ id: schema.auditLogEntries.id })
+    .from(schema.auditLogEntries)
+    .where(and(ofGuild, rows[0] && lt(schema.auditLogEntries.id, rows[0].entry.id)))
+    .orderBy(desc(schema.auditLogEntries.id))
+    .limit(1);
+  return { rows, truncated: older !== undefined };
 }

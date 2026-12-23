@@ -33,7 +33,7 @@ FROM read_states r JOIN channels c ON c.id = r.channel_id WHERE r.user_id = $1 O
 pub async fn read_states(cx: &Cx, me: Id) -> Answer {
     let db = cx.db.connection().await?;
     let states: Vec<(Server, ReadState)> = db.all(&READ_STATES, [(&me, Type::INT8)]).await?;
-    let views = views(&db, &distinct(states.iter().map(|(server, _)| server.guild_id)), me).await?;
+    let views = views(&db, &distinct(states.iter().map(|(server, _)| server.guild_id)), me, None).await?;
     let sees = |server: &Server, channel: Id| server.guild_id.is_none_or(|guild| views.get(&guild).is_some_and(|v| v.channels.contains(&channel)));
     ok_with("readStates", &states.iter().filter(|(server, state)| sees(server, state.channel_id)).map(|(_, state)| state).collect::<Vec<_>>())
 }

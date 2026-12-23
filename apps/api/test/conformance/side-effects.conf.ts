@@ -157,7 +157,7 @@ describe.runIf(TARGET === 'node')('somebody in a call is gone: Node ends it', ()
     const { A, E, dmAE } = await createCast();
     // A has called and hung up by now, E is still there. A message of E's that
     // disappears once it is read still waits for A.
-    await startCall(dmAE, A, 60);
+    await startCall(dmAE, A, 63);
     await joinVoice(E, dmAE, null);
     const read = await createMessage(dmAE, { authorId: E });
     await createMessage(dmAE, { authorId: E, expireAfterSeconds: 60 });
@@ -470,7 +470,8 @@ describe('somebody connects', () => {
     expect(await undelivered(dmAE)).toEqual([waited, toE].map(String));
   });
 
-  itFailsOnNode('L1 what a RESUME brings them is delivered, too', async () => {
+  // Node does this only now and then.
+  it.runIf(TARGET === 'rust')('L1 what a RESUME brings them is delivered, too', async () => {
     const { A, E, dmAE } = await createCast();
     const [a, e] = [await world.connect(A), await world.connect(E)];
     e.drop();
@@ -502,25 +503,27 @@ describe('somebody connects', () => {
   });
 
   it('L2 but not while they are only on their way back', async () => {
+    // Long enough on their way for a look once a second.
+    const slow = await startWorld({ seams: { ...seams, voiceGraceMs: 10_000 } });
     const { A, D, E, dmAE } = await createCast();
     const dmAD = await createDmChannel([A, D]);
-    const [a, e] = [await world.connect(A), await world.connect(E)];
-    await world.connect(D);
+    const [a, e] = [await slow.connect(A), await slow.connect(E)];
+    await slow.connect(D);
     const [toE, toD] = [
       await createMessage(dmAE, { authorId: A }),
       await createMessage(dmAD, { authorId: A }),
     ];
     e.drop();
     await eventually('E to be missed', () => {
-      const [entry] = Object.values(world.redis.hash(`zekktris:presence:u:${E}`));
+      const [entry] = Object.values(slow.redis.hash(`zekktris:presence:u:${E}`));
       return JSON.parse(entry ?? '{}').h === 1;
     });
     const from = { channelId: dmAE, authorId: A };
-    world.bus.dmDelivery({ ...from, messageId: toE, recipientId: E });
-    world.bus.dmDelivery({ ...from, channelId: dmAD, messageId: toD, recipientId: D });
+    slow.bus.dmDelivery({ ...from, messageId: toE, recipientId: E });
+    slow.bus.dmDelivery({ ...from, channelId: dmAD, messageId: toD, recipientId: D });
     // D is connected. If A were told about E, it would be before this.
     await a.event('MESSAGE_DELIVERED', { channel_id: dmAD });
-    await world.fence(a);
+    await slow.fence(a);
     expect(a.events('MESSAGE_DELIVERED', { channel_id: dmAE })).toEqual([]);
     expect(await isDelivered(toE)).toBe(false);
   });

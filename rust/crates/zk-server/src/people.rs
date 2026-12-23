@@ -1,5 +1,6 @@
 //! People, as others see them.
 
+use crate::lists::unless_none;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,7 +62,8 @@ WHERE id = ANY($1)",
 };
 
 /// The perks someone `u` of `users` has: their own, or the best that a guardian
-/// passes on to them (apps/api/src/services/subscriptions.ts).
+/// passes on to them (apps/api/src/services/subscriptions.ts). In one list of
+/// owners, because for an OR Postgres reads the subscriptions of everybody.
 #[macro_export]
 macro_rules! perks {
     () => {
@@ -69,9 +71,9 @@ macro_rules! perks {
             "LEFT JOIN LATERAL (
   SELECT tier, expires_at, user_id <> u.id AS inherited, source <> 'founder' AS titled, source FROM subscriptions
   WHERE (expires_at IS NULL OR expires_at > now())
-    AND (user_id = u.id OR ",
+    AND user_id = ANY(u.id || ARRAY(SELECT parent_id FROM parent_child_links WHERE child_id = u.id AND status = 'active' AND ",
             $crate::grown_up!("u"),
-            " IS NOT TRUE AND user_id IN (SELECT parent_id FROM parent_child_links WHERE child_id = u.id AND status = 'active'))
+            " IS NOT TRUE))
   ORDER BY inherited, array_position(ARRAY['legend', 'guardian', 'scout'], tier), user_id LIMIT 1
 ) perks ON true"
         )
@@ -80,6 +82,6 @@ macro_rules! perks {
 
 /// Deleted ones too: they are called that in the database already.
 pub async fn people(db: &Connection, ids: &[Id]) -> Result<HashMap<Id, Arc<PublicUser>>, Failed> {
-    let found: Vec<PublicUser> = db.all(&PEOPLE, [(&ids, Type::INT8_ARRAY)]).await?;
+    let found: Vec<PublicUser> = unless_none(ids, db.all(&PEOPLE, [(&ids, Type::INT8_ARRAY)])).await?;
     Ok(found.into_iter().map(|p| (p.id, Arc::new(p))).collect())
 }

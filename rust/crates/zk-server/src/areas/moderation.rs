@@ -156,7 +156,23 @@ async fn audit_log(cx: &Cx, me: Id) -> Answer {
 }
 
 const MOST_ENTRIES: i64 = 10_000;
-const ALL_ENTRIES: Query = Query { name: "whole audit log", sql: entries_of!("ORDER BY id LIMIT $2") };
+/// Of changes. One entry can hold all the patterns of an AutoMod rule, and
+/// 10,000 of those would fill the memory.
+const MOST_BYTES: i64 = 32 << 20;
+/// Or the newest of them, as many as that allows.
+const ALL_ENTRIES: Query = Query {
+    name: "whole audit log",
+    sql: entries_of!(
+        "AND id >= (
+  SELECT min(id) FROM (
+    SELECT id, sum(octet_length(changes::text)) OVER (ORDER BY id DESC) AS size
+    FROM audit_log_entries WHERE guild_id = $1 ORDER BY id DESC LIMIT $2
+  ) log WHERE coalesce(size, 0) <= $3
+) ORDER BY id"
+    ),
+};
+const EARLIER: Query =
+    Query { name: "earlier entries", sql: "SELECT 1 FROM audit_log_entries WHERE guild_id = $1 AND id < $2 ORDER BY id DESC LIMIT 1" };
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,9 +185,11 @@ struct WholeLog {
 
 /// To keep as a file: the oldest first.
 async fn whole_audit_log(cx: &Cx, me: Id) -> Answer {
-    let (db, guild_id) = server_for(cx, me, &[VIEW_AUDIT_LOG]).await?;
-    let stored: Vec<StoredEntry> = db.all(&ALL_ENTRIES, [(&guild_id, Type::INT8), (&MOST_ENTRIES, Type::INT8)]).await?;
-    let truncated = stored.len() as i64 >= MOST_ENTRIES;
+    let (_, guild_id) = server_for(cx, me, &[VIEW_AUDIT_LOG]).await?;
+    let db = cx.searches.connection().await?;
+    let stored: Vec<StoredEntry> = db.all(&ALL_ENTRIES, [(&guild_id, Type::INT8), (&MOST_ENTRIES, Type::INT8), (&MOST_BYTES, Type::INT8)]).await?;
+    let first = stored.first().map_or(Id(i64::MAX), |e| e.id);
+    let truncated = !db.rows(&EARLIER, &[(&guild_id, Type::INT8), (&first, Type::INT8)]).await?.is_empty();
     ok(&WholeLog { exported_at: Millis::now(), guild_id, truncated, entries: entries(&db, guild_id, me, stored).await? })
 }
 
@@ -192,4 +210,27 @@ async fn reaction_roles(cx: &Cx, me: Id) -> Answer {
     let (db, guild) = server_for(cx, me, &[MANAGE_ROLES]).await?;
     let items: Vec<ReactionRole> = db.all(&REACTION_ROLES, [(&guild, Type::INT8)]).await?;
     ok_with("items", &items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zk_core::db::{Db, for_tests};
+
+    #[tokio::test]
+    async fn of_a_log_that_would_fill_the_memory_there_are_the_newest() {
+        let Some(config) = for_tests() else { return };
+        let db = Db::start(&config, 1).connection().await.unwrap();
+        let run = async |sql| db.rows(&Query { name: "test", sql }, &[]).await.unwrap();
+        run("CREATE TEMP TABLE audit_log_entries (LIKE public.audit_log_entries INCLUDING DEFAULTS INCLUDING INDEXES)").await;
+        run(r#"INSERT INTO audit_log_entries (id, guild_id, action, target_type, changes)
+SELECT n, 1, 'a', 'guild', CASE WHEN n < 4 THEN jsonb_build_object('text', repeat('x', 88)) END FROM generate_series(1, 4) n"#).await;
+        // {"text": "xxx"} is 100 letters, and the last has none.
+        for (entries, bytes, first) in [(4i64, 300i64, 1), (3, 300, 2), (4, 299, 2), (4, 99, 4)] {
+            let found: Vec<StoredEntry> = db.all(&ALL_ENTRIES, [(&1i64, Type::INT8), (&entries, Type::INT8), (&bytes, Type::INT8)]).await.unwrap();
+            assert_eq!(found.iter().map(|e| e.id.0).collect::<Vec<_>>(), (first..=4).collect::<Vec<_>>(), "{entries} {bytes}");
+            let earlier = db.rows(&EARLIER, &[(&1i64, Type::INT8), (&first, Type::INT8)]).await.unwrap();
+            assert_eq!(earlier.is_empty(), first == 1);
+        }
+    }
 }

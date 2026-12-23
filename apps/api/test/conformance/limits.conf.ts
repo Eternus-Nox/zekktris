@@ -80,12 +80,20 @@ describe('A10 connects per address', () => {
     expect(await status('2001:db8:1:3::1')).toBe(101);
   });
 
+  /** Rust counts an address that only wraps an IPv4 one as that one. */
+  const WRAPPED: Record<string, string> = {
+    '::ffff:203.0.113.7': '203.0.113.7',
+    '::FFFF:203.0.113.7': '203.0.113.7',
+    '::ffff:cb00:7107': '203.0.113.7',
+    '0:0:0:0:0:ffff:cb00:7108': '203.0.113.8',
+    '64:ff9b::203.0.113.7': '203.0.113.7',
+  };
   it.each(limitKeys)('counts $ip', async ({ ip, key }) => {
     world.redis.flush();
     await status(ip);
     // Rust may take the peer for what isn't a plain address.
-    const isPlain = isIP(ip) && !ip.includes('%');
-    expect(count(key) + (isPlain ? 0 : count(connectsOf(PEER)))).toBe(1);
+    const other = isIP(ip) && !ip.includes('%') ? WRAPPED[ip] : PEER;
+    expect(count(key) + (other ? count(connectsOf(other)) : 0)).toBe(1);
   });
 
   it.each(clientIp)('takes $ip from the headers $headers', async ({ peer, headers, ip }) => {
