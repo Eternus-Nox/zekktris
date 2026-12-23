@@ -1308,9 +1308,7 @@ export interface ForwardSourceDTO {
   /** Source author. Null if hard-deleted, OR if we couldn't read them
       (rare; users only get hard-deleted on account purge). */
   author: PublicUserDTO | null;
-  /** Verbatim source content at fetch time. Edits to the source
-      propagate to forwards (we don't snapshot at forward-time — the
-      cost would be storage duplication for every share). */
+  /** What the source said when it was forwarded. */
   content: string;
   /** Source attachments. Forwarded so an image-only original still
       renders. URLs are the original CDN URLs — no copy-on-forward. */
@@ -1318,113 +1316,45 @@ export interface ForwardSourceDTO {
   /** Original timestamp. Preserved so the forward chip can show
       "Forwarded from #x · 3 days ago" rather than the forwarder's now. */
   createdAt: string;
-  /** True when the source message has been soft-deleted. The renderer
-      should grey out the content (or show "[deleted]") rather than
-      pretending it's live. */
+  /** The source was deleted, or is gone with the account that wrote it. */
   deleted: boolean;
 }
 
+/** What forwards point at: messages and their attachments by message id,
+ *  authors and channels by their own (services/messages.ts loadForwardSources). */
+export interface ForwardSources {
+  messages: Map<bigint, Message>;
+  authors: Map<bigint, User>;
+  channels: Map<bigint, Channel>;
+  attachments: Map<bigint, Attachment[]>;
+}
+
 /**
- * Build a ForwardSourceDTO from the source row + its dependencies.
- * Caller passes whatever it loaded via loadForwardSources(). When the
- * source row is missing (hard-deleted), pass `sourceMessage: null` and
- * the helper returns a tombstone DTO with empty content + deleted=true.
+ * What `forward` passes on; null if it isn't a forward.
+ *
+ * Its text is the copy taken when it was forwarded. Whoever reads the forward
+ * may have no right to read the source, so what is written there later is not
+ * for them. Its files are the source's: an edit can't change those. Who wrote
+ * it, and where, is read live: the line above the quote is there to say that.
+ * Of a source that was deleted, has disappeared, or is gone with its account,
+ * nothing is shown.
  */
-export function toForwardSource(args: {
-  /** The original source message id — preserved across deletion. */
-  sourceMessageId: bigint;
-  sourceMessage: Message | null;
-  sourceAuthor: User | null;
-  sourceChannel: Channel | null;
-  sourceAttachments: Attachment[];
-  /**
-   * The frozen copy taken at forward time, off the FORWARD's own row.
-   *
-   * When present it supplies every content-bearing field, and the live source
-   * is used only for the things that are not content: the channel id (so
-   * "jump to original" still works) and whether the source has since been
-   * deleted. That is what closes the access hole — the reader's view of the
-   * text no longer depends on a source they may have no right to read.
-   *
-   * Deletion still redacts, deliberately. The pre-existing rule that a forward
-   * must not be a backdoor past an author deleting their message is a product
-   * decision, and snapshotting is not a reason to quietly reverse it.
-   */
-  snapshot?: {
-    content: string | null;
-    authorName: string | null;
-    authorAvatar: string | null;
-    channelName: string | null;
-    createdAt: Date | null;
-    attachments: unknown;
-  } | null;
-}): ForwardSourceDTO {
-  const m = args.sourceMessage;
-  const snap = args.snapshot ?? null;
-  if (snap && snap.createdAt) {
-    const deleted = !!m?.deletedAt;
-    const snapAttachments = Array.isArray(snap.attachments)
-      ? (snap.attachments as unknown as AttachmentDTO[])
-      : [];
-    return {
-      messageId: args.sourceMessageId.toString(),
-      // Author and channel still come from the LIVE rows. Attribution — who
-      // sent it, which channel — is what the forward chip is FOR and was never
-      // the leak; the leak was the content. Keeping them live also keeps the
-      // author id real, so profile links and "jump to original" keep working,
-      // rather than inventing a synthetic user with a fake id.
-      channel: args.sourceChannel
-        ? {
-            id: args.sourceChannel.id.toString(),
-            name: args.sourceChannel.name,
-            type: args.sourceChannel.type,
-          }
-        : null,
-      author: args.sourceAuthor ? toPublicUser(args.sourceAuthor) : null,
-      // The frozen fields: everything a reader could not otherwise be entitled
-      // to see. Deletion still redacts — a forward must not be a backdoor past
-      // an author deleting their message, and snapshotting is not a reason to
-      // quietly reverse that.
-      content: deleted ? '' : snap.content ?? '',
-      attachments: deleted ? [] : snapAttachments,
-      createdAt: snap.createdAt.toISOString(),
-      deleted,
-    };
-  }
-  if (!m) {
-    return {
-      messageId: args.sourceMessageId.toString(),
-      channel: args.sourceChannel
-        ? {
-            id: args.sourceChannel.id.toString(),
-            name: args.sourceChannel.name,
-            type: args.sourceChannel.type,
-          }
-        : null,
-      author: null,
-      content: '',
-      attachments: [],
-      createdAt: new Date().toISOString(),
-      deleted: true,
-    };
-  }
+export function toForwardSource(forward: Message, sources: ForwardSources): ForwardSourceDTO | null {
+  const id = forward.forwardedFromMessageId;
+  if (id === null) return null;
+  const source = sources.messages.get(id);
+  const channel = source && sources.channels.get(source.channelId);
+  const author = source?.authorId ? sources.authors.get(source.authorId) : undefined;
+  // One whose time is up is gone as well, before the sweep has got to it.
+  const live = source && source.deletedAt === null && !(source.expiresAt && source.expiresAt.getTime() <= Date.now()) ? source : null;
   return {
-    messageId: m.id.toString(),
-    channel: args.sourceChannel
-      ? {
-          id: args.sourceChannel.id.toString(),
-          name: args.sourceChannel.name,
-          type: args.sourceChannel.type,
-        }
-      : null,
-    author: args.sourceAuthor ? toPublicUser(args.sourceAuthor) : null,
-    // Redact a soft-deleted source: the `deleted` flag already tells the client
-    // to render "[deleted]", but shipping the original content/attachments would
-    // leak data the author deleted (a forward shouldn't be a backdoor past it).
-    content: m.deletedAt ? '' : m.content,
-    attachments: m.deletedAt ? [] : args.sourceAttachments.map(toAttachment),
-    createdAt: isoDate(m.createdAt) ?? new Date().toISOString(),
-    deleted: !!m.deletedAt,
+    messageId: id.toString(),
+    channel: channel ? { id: channel.id.toString(), name: channel.name, type: channel.type } : null,
+    author: author ? toPublicUser(author) : null,
+    content: live ? (forward.forwardedContent ?? live.content) : '',
+    attachments: live ? (sources.attachments.get(id) ?? []).map(toAttachment) : [],
+    createdAt: isoDate(forward.forwardedCreatedAt ?? source?.createdAt ?? forward.createdAt),
+    deleted: !live,
   };
 }
 

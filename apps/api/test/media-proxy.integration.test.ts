@@ -203,6 +203,15 @@ describe('media proxy URLs', () => {
     expect(proxiedImageUrl('')).toBeNull();
   });
 
+  it('never gives a path that a browser takes for another host', () => {
+    const own = new URL(env.PUBLIC_URL).origin;
+    for (const path of ['//evil.example/a.png', '/\\evil.example/a.png', '/\t/evil.example/a.png', '/\r\n\\evil.example/a.png', '///evil.example/a.png']) {
+      expect(proxiedImageUrl(path), path).toBeNull();
+      expect(new URL(proxiedImageUrl(own + path)!, own).origin, path).toBe(own);
+    }
+    expect(proxiedImageUrl('/a\tb.png')).toBe('/a\tb.png');
+  });
+
   it('rejects a signature for a different URL, a tampered one, or none', () => {
     const sig = signMediaUrl('https://a.example/x.png');
     expect(verifyMediaSignature('https://a.example/x.png', sig)).toBe(true);

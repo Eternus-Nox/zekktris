@@ -25,7 +25,7 @@ import {
   messagePageLimitSchema,
   emojiSchema,
 } from '../lib/validation';
-import { toMessage, toPublicUser, toReadState, toChannel, toPoll, toForwardSource, toSticker, toAttachment, type PollDTO, type ForwardSourceDTO, type StickerDTO } from '../lib/dto';
+import { toMessage, toPublicUser, toReadState, toChannel, toPoll, toForwardSource, toSticker, toAttachment, type PollDTO, type StickerDTO } from '../lib/dto';
 import * as messages from '../services/messages';
 import * as polls from '../services/polls';
 import * as embeds from '../services/embeds';
@@ -61,7 +61,7 @@ import {
 } from '../services/permissions';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
-import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { env } from '../env';
 import type { User } from '@zekktris/db';
 import { POKE_VARIANTS } from '@zekktris/db';
@@ -785,7 +785,7 @@ messagesRouter.post(
       // The iPhone app keeps such an answer when the try was cancelled: it
       // was delivered before this try began, not this try's to take back.
       return c.json(
-        { message: { ...(dto as Record<string, unknown>), nonce: clientNonce, repeated: true } },
+        { message: { ...dto, nonce: clientNonce, repeated: true } },
         201,
       );
     };
@@ -1366,33 +1366,10 @@ messagesRouter.post(
       let stickerDTO: StickerDTO | null = null;
       if (stickerRow) stickerDTO = toSticker(stickerRow);
 
-      // Load the forward source if this message is a forward. Same lookup
-      // shape as the list-messages path uses; we batch with a single id
-      // here since this is a single send.
-      let forwardSourceDTO: ForwardSourceDTO | null = null;
-      if (forwardedFromMessageId) {
-        const sources = await messages.loadForwardSources([forwardedFromMessageId]);
-        const sm = sources.messages.get(forwardedFromMessageId) ?? null;
-        forwardSourceDTO = toForwardSource({
-          sourceMessageId: forwardedFromMessageId,
-          sourceMessage: sm,
-          sourceAuthor: sm?.authorId ? sources.authors.get(sm.authorId) ?? null : null,
-          sourceChannel: sm ? sources.channels.get(sm.channelId) ?? null : null,
-          sourceAttachments: sources.attachments.get(forwardedFromMessageId) ?? [],
-          // The frozen copy on THIS forward's own row. Present for every forward
-          // from 0123 onward (the migration backfilled the existing ones), so
-          // the live source below is consulted only for attribution and the
-          // deleted flag — never for content the reader may not be entitled to.
-          snapshot: {
-            content: result.message.forwardedContent,
-            authorName: result.message.forwardedAuthorName,
-            authorAvatar: result.message.forwardedAuthorAvatar,
-            channelName: result.message.forwardedChannelName,
-            createdAt: result.message.forwardedCreatedAt,
-            attachments: result.message.forwardedAttachments,
-          },
-        });
-      }
+      const forwardedFrom = toForwardSource(
+        result.message,
+        await messages.loadForwardSources(forwardedFromMessageId ? [forwardedFromMessageId] : []),
+      );
 
       messageDTO = toMessage({
         message: result.message,
@@ -1403,7 +1380,7 @@ messagesRouter.post(
         mentionedRoleIds: result.mentionedRoleIds,
         poll: pollDTO,
         sticker: stickerDTO,
-        forwardedFrom: forwardSourceDTO,
+        forwardedFrom,
         selfId: userId,
       });
     } catch (err) {
@@ -1873,222 +1850,36 @@ messagesRouter.get(
       limit: q.limit ?? 50,
     });
 
-    // DM viewed-at stamping. Stamps `viewed_at` on each non-self
-    // message in the page that's still NULL, then dispatches
-    // MESSAGE_VIEWED to the message author so their UI flips
-    // "Delivered" → "Read" (1:1 DMs only; group DMs skip). It does
-    // NOT start disappearing-message timers: a page fetch isn't a
-    // read (background sync, scroll-back) — only the read ack is.
-    //
-    // Constraints:
-    //   - Channel must be a DM (guild messages never carry these
-    //     receipts).
-    //   - For receipts, the channel type must be 'dm' specifically;
-    //     'group_dm' is excluded since "read by whom" is ambiguous
-    //     with > 2 recipients.
-    //   - The viewer's dmReadReceiptsEnabled toggle gates the
-    //     MESSAGE_VIEWED dispatch (not the stamp itself).
-    //
-    // Fire-and-forget: a failed stamp doesn't block the list
-    // response. The next list call retries whatever's still NULL.
-    if (ctx.isDM && rows.length > 0) {
-      void (async () => {
-        try {
-          const idsForCallerNotAuthor = rows
-            .filter((m) => m.authorId !== userId && m.viewedAt === null)
-            .map((m) => m.id);
-          if (idsForCallerNotAuthor.length === 0) return;
-          const { stamped, viewedAt, viewerReceiptsEnabled } = await dms.markMessagesViewed(
-            channelId,
-            userId,
-            idsForCallerNotAuthor,
-          );
-          if (stamped.length === 0) return;
-          // Dispatch MESSAGE_VIEWED only if the viewer has receipts
-          // on. The stamp on viewed_at always lands but the
-          // visible-to-sender effect is gated. Group DMs are skipped
-          // entirely — the receipt model only makes sense for 1:1.
-          if (viewerReceiptsEnabled && ctx.channel.type === 'dm') {
-            const byAuthor = new Map<bigint, bigint[]>();
-            for (const s of stamped) {
-              const list = byAuthor.get(s.authorId);
-              if (list) list.push(s.messageId);
-              else byAuthor.set(s.authorId, [s.messageId]);
-            }
-            for (const [authorId, messageIds] of byAuthor) {
-              dispatch.messageViewed({
-                authorId,
-                channelId,
-                messageIds,
-                viewedAt,
-              });
-            }
-          }
-        } catch {
-          // Best-effort. A failed viewed_at stamp doesn't break the
-          // user's read of the messages; the next list call will
-          // retry the stamp on whatever is still NULL.
-        }
-      })();
-    }
+    if (ctx.isDM) void markViewed(ctx.channel, rows, userId);
 
-    if (rows.length === 0) {
-      return c.json({ messages: [] });
-    }
-
-    // Bulk hydrate authors, attachments, mentions, reactions, forwards.
-    const authorIds = Array.from(new Set(rows.map((m) => m.authorId).filter((x): x is bigint => x !== null)));
-    const messageIds = rows.map((m) => m.id);
-    // Source ids for any forwarded messages in this page. Distinct so
-    // we don't refetch the same source twice if it was forwarded into
-    // the same channel multiple times.
-    const forwardSourceIds = Array.from(
-      new Set(
-        rows
-          .map((m) => m.forwardedFromMessageId)
-          .filter((x): x is bigint => x !== null),
-      ),
-    );
-    // Distinct sticker ids referenced by this page.
-    const stickerIds = Array.from(
-      new Set(rows.map((m) => m.stickerId).filter((x): x is bigint => x !== null)),
-    );
-
-    const [authors, attachmentMap, userMentionRows, roleMentionRows, reactionRows, pollMap, forwardSources, stickerMap] = await Promise.all([
-      authorIds.length === 0
-        ? Promise.resolve<User[]>([])
-        : db.select().from(schema.users).where(inArray(schema.users.id, authorIds)),
-      messages.loadAttachments(messageIds),
-      db
-        .select()
-        .from(schema.messageUserMentions)
-        .where(inArray(schema.messageUserMentions.messageId, messageIds))
-        .orderBy(asc(schema.messageUserMentions.userId)),
-      db
-        .select()
-        .from(schema.messageRoleMentions)
-        .where(inArray(schema.messageRoleMentions.messageId, messageIds))
-        .orderBy(asc(schema.messageRoleMentions.roleId)),
-      db
-        .select()
-        .from(schema.reactions)
-        .where(inArray(schema.reactions.messageId, messageIds))
-        .orderBy(asc(schema.reactions.createdAt), asc(schema.reactions.userId)),
-      polls.loadPollsForMessages(messageIds, userId),
-      messages.loadForwardSources(forwardSourceIds),
-      messages.loadStickersForMessages(stickerIds),
-    ]);
-
-    const authorMap = new Map(authors.map((u) => [u.id, u]));
-    const userMentionMap = groupBy(userMentionRows, (r) => r.messageId, (r) => r.userId);
-    const roleMentionMap = groupBy(roleMentionRows, (r) => r.messageId, (r) => r.roleId);
-
-    // Aggregate reactions by message → emoji → users.
-    const reactionsByMessage = new Map<bigint, Array<{ emoji: string; count: number; userIds: bigint[] }>>();
-    for (const r of reactionRows) {
-      let perMessage = reactionsByMessage.get(r.messageId);
-      if (!perMessage) {
-        perMessage = [];
-        reactionsByMessage.set(r.messageId, perMessage);
-      }
-      const existing = perMessage.find((x) => x.emoji === r.emoji);
-      if (existing) {
-        existing.count++;
-        existing.userIds.push(r.userId);
-      } else {
-        perMessage.push({ emoji: r.emoji, count: 1, userIds: [r.userId] });
-      }
-    }
-
-    // For 1:1 DMs, load both recipients' receipt toggles so we can
-    // gate the DTO surface per-message. The timestamps stay in the
-    // DB regardless but a viewer who has receipts off has their reads
-    // stripped from outgoing responses. For each message in the page,
-    // the gating user is the non-author (whose view the timestamp
-    // represents).
-    let receiptsByUser: Map<bigint, boolean> | null = null;
-    if (ctx.isDM && ctx.channel.type === 'dm') {
-      const recipients = await dms.listAllRecipients(channelId);
-      if (recipients.length > 0) {
-        const toggleRows = await db
-          .select({
-            id: schema.users.id,
-            enabled: schema.users.dmReadReceiptsEnabled,
-          })
-          .from(schema.users)
-          .where(inArray(schema.users.id, recipients));
-        receiptsByUser = new Map(toggleRows.map((r) => [r.id, r.enabled]));
-      }
-    }
-
-    // Disappearing messages: may the requester see expiresAt on their OWN
-    // messages? Only in a 1:1 DM whose other recipient has read receipts on —
-    // expiresAt minus the timer is that recipient's read time. (Separate from
-    // the viewedAt strip below: that one also blanks the reader's own reads,
-    // and the reader needs expiresAt to hide what they read on time.)
-    let ownExpiryVisible = false;
-    if (receiptsByUser) {
-      const other = Array.from(receiptsByUser.keys()).find((uid) => uid !== userId);
-      ownExpiryVisible = other !== undefined && receiptsByUser.get(other) === true;
-    }
-
+    const ownExpiryVisible = await ownExpiryVisibleInDm(ctx, userId);
+    const hydrated = await messages.hydrateMessages(rows, userId);
     return c.json({
-      messages: rows.map((m) => {
-        const pollEntry = pollMap.get(m.id);
-        // Build the forward snapshot if this message is a forward. The
-        // batched loader has the source row + author + channel +
-        // attachments already; we just thread them into the DTO helper.
-        let forwardedFrom = null as ForwardSourceDTO | null;
-        if (m.forwardedFromMessageId) {
-          const sm = forwardSources.messages.get(m.forwardedFromMessageId) ?? null;
-          forwardedFrom = toForwardSource({
-            sourceMessageId: m.forwardedFromMessageId,
-            sourceMessage: sm,
-            sourceAuthor: sm?.authorId ? forwardSources.authors.get(sm.authorId) ?? null : null,
-            sourceChannel: sm ? forwardSources.channels.get(sm.channelId) ?? null : null,
-            sourceAttachments: forwardSources.attachments.get(m.forwardedFromMessageId) ?? [],
-          });
-        }
-        // Per-message receipt gate. The "viewer" for receipt purposes
-        // is the non-author of this message — their toggle controls
-        // whether their read activity is surfaced. If they have
-        // receipts off, blank out both timestamps in the DTO.
-        let messageRow = m;
-        if (receiptsByUser && m.authorId !== null) {
-          const viewerCandidates = Array.from(receiptsByUser.keys()).filter(
-            (uid) => uid !== m.authorId,
-          );
-          // 1:1 DM: exactly one non-author. If they have receipts off,
-          // strip the stamps before serialization.
-          const viewer = viewerCandidates[0];
-          if (viewer !== undefined && receiptsByUser.get(viewer) === false) {
-            messageRow = { ...m, deliveredAt: null, viewedAt: null };
-          }
-        }
-        return withExpiresAt(
-          toMessage({
-            message: messageRow,
-            author: m.authorId ? authorMap.get(m.authorId) ?? null : null,
-            attachments: attachmentMap.get(m.id) ?? [],
-            reactions: reactionsByMessage.get(m.id) ?? [],
-            mentionedUserIds: userMentionMap.get(m.id) ?? [],
-            mentionedRoleIds: roleMentionMap.get(m.id) ?? [],
-            poll: pollEntry ? toPoll(pollEntry) : null,
-            sticker: m.stickerId ? (() => {
-              const sr = stickerMap.get(m.stickerId);
-              return sr ? toSticker(sr) : null;
-            })() : null,
-            forwardedFrom,
-            selfId: userId,
-          }),
-          m,
-          userId,
-          ownExpiryVisible,
-        );
-      }),
+      messages: hydrated.map((dto, i) => withExpiresAt(dto, rows[i]!, userId, ownExpiryVisible)),
     });
   },
 );
+
+/**
+ * What of a DM was just loaded has been seen: stamp it, and tell those who
+ * wrote it. In the background; the next page tries again what failed. The
+ * timers of disappearing messages don't start here: a page is also loaded to
+ * sync or to scroll back. Only the read ack starts them.
+ */
+async function markViewed(channel: schema.Channel, rows: schema.Message[], userId: bigint): Promise<void> {
+  const unseen = rows.filter((m) => m.authorId !== userId && m.viewedAt === null).map((m) => m.id);
+  if (unseen.length === 0) return;
+  try {
+    const { stamped, viewedAt, viewerReceiptsEnabled } = await dms.markMessagesViewed(channel.id, userId, unseen);
+    // Read by whom is only clear between two, and only told by who lets it be.
+    if (!viewerReceiptsEnabled || channel.type !== 'dm') return;
+    for (const [authorId, theirs] of Map.groupBy(stamped, (s) => s.authorId)) {
+      dispatch.messageViewed({ authorId, channelId: channel.id, messageIds: theirs.map((s) => s.messageId), viewedAt });
+    }
+  } catch (err) {
+    log.warn('messages: marking as viewed failed', { channelId: channel.id.toString(), err });
+  }
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // GET /:channelId/messages/search
@@ -2176,30 +1967,10 @@ messagesRouter.get(
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
 
-    // These three hydration queries are independent — run them in parallel
-    // instead of serially (3 round-trips → 1).
-    const [author, attachmentMap, reactionAgg, ownExpiryVisible] = await Promise.all([
-      m.authorId ? loadUser(m.authorId) : Promise.resolve(null),
-      messages.loadAttachments([m.id]),
-      reactions.aggregateReactions(m.id),
-      // Only consulted for the requester's own message (see withExpiresAt).
-      m.authorId === userId ? ownExpiryVisibleInDm(ctx, userId) : Promise.resolve(false),
-    ]);
-
-    return c.json({
-      message: withExpiresAt(
-        toMessage({
-          message: m,
-          author,
-          attachments: attachmentMap.get(m.id) ?? [],
-          reactions: reactionAgg,
-          selfId: userId,
-        }),
-        m,
-        userId,
-        ownExpiryVisible,
-      ),
-    });
+    // Asked for only where it is needed (see withExpiresAt).
+    const ownExpiryVisible = m.authorId === userId && (await ownExpiryVisibleInDm(ctx, userId));
+    const [dto] = await messages.hydrateMessages([m], userId);
+    return c.json({ message: withExpiresAt(dto!, m, userId, ownExpiryVisible) });
   },
 );
 
@@ -2299,67 +2070,13 @@ messagesRouter.patch(
       allowEveryoneMention: allowEveryone,
     });
 
-    const author = await loadUser(userId);
-    const attachmentMap = await messages.loadAttachments([result.message.id]);
-    // Re-resolve any attached sticker so the edit broadcast carries
-    // the same sticker the original create did. The author can edit
-    // text without affecting the sticker; the DTO needs to keep it
-    // visible. (Edits don't currently allow swapping stickers — the
-    // route enforces content-only edits.)
-    let editStickerDTO: StickerDTO | null = null;
-    if (result.message.stickerId) {
-      const sr = await stickers.getSticker(result.message.stickerId);
-      if (sr) editStickerDTO = toSticker(sr);
-    }
-
-    // Same story for poll + forward-source: edits are content-only,
-    // so the poll attached to this message (if any) and the forward
-    // source it points at don't change. But the MESSAGE_UPDATE wire
-    // shape REPLACES the whole bubble on the client side, so omitting
-    // these fields would null them out in the client's state and
-    // erase the poll / forward UI. Re-hydrate both for the broadcast.
-    let editPollDTO: PollDTO | null = null;
-    const pollMap = await polls.loadPollsForMessages([result.message.id], userId);
-    const pollEntry = pollMap.get(result.message.id);
-    if (pollEntry) editPollDTO = toPoll(pollEntry);
-
-    let editForwardDTO: ForwardSourceDTO | null = null;
-    if (result.message.forwardedFromMessageId) {
-      const sources = await messages.loadForwardSources([
-        result.message.forwardedFromMessageId,
-      ]);
-      const sm = sources.messages.get(result.message.forwardedFromMessageId) ?? null;
-      editForwardDTO = toForwardSource({
-        sourceMessageId: result.message.forwardedFromMessageId,
-        sourceMessage: sm,
-        sourceAuthor: sm?.authorId ? sources.authors.get(sm.authorId) ?? null : null,
-        sourceChannel: sm ? sources.channels.get(sm.channelId) ?? null : null,
-        sourceAttachments:
-          sources.attachments.get(result.message.forwardedFromMessageId) ?? [],
-      });
-    }
-
-    const editReactionAgg = await reactions.aggregateReactions(result.message.id);
-    const editBaseArgs = {
-      message: result.message,
-      author,
-      attachments: attachmentMap.get(result.message.id) ?? [],
-      reactions: editReactionAgg,
-      mentionedUserIds: result.mentionedUserIds,
-      mentionedRoleIds: result.mentionedRoleIds,
-      sticker: editStickerDTO,
-      forwardedFrom: editForwardDTO,
-    };
-    // The HTTP response is for the EDITOR, so it carries their own
-    // myVotes / reactions[].me. The gateway broadcast goes to every
-    // channel member and must carry NO per-recipient state — sending
-    // the editor's ballot/highlights as everyone's would both corrupt
-    // each recipient's UI and reveal the editor's poll votes.
-    const messageDTO = toMessage({ ...editBaseArgs, poll: editPollDTO, selfId: userId });
-    const broadcastDTO = toMessage({
-      ...editBaseArgs,
-      poll: editPollDTO ? { ...editPollDTO, myVotes: [] } : null,
-    });
+    // The answer is for whoever edits, with their own votes and reactions
+    // marked. What goes out to the channel can't have those: it would mark
+    // them as everyone's, and tell how the editor voted.
+    const [[messageDTO], [broadcastDTO]] = await Promise.all([
+      messages.hydrateMessages([result.message], userId),
+      messages.hydrateMessages([result.message], 0n),
+    ]);
 
     dispatch.messageUpdate({
       messageDTO: broadcastDTO,
@@ -3060,18 +2777,6 @@ async function loadUser(userId: bigint): Promise<User | null> {
   return r[0] ?? null;
 }
 
-function groupBy<T, V>(rows: T[], key: (r: T) => bigint, value: (r: T) => V): Map<bigint, V[]> {
-  const map = new Map<bigint, V[]>();
-  for (const r of rows) {
-    const k = key(r);
-    const v = value(r);
-    const list = map.get(k);
-    if (list) list.push(v);
-    else map.set(k, [v]);
-  }
-  return map;
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 // Pinned messages
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3475,45 +3180,13 @@ async function broadcastPollUpdate(channelId: bigint, messageId: bigint) {
     .limit(1);
   const m = messageRows[0];
   if (!m) return;
-  // All the hydration below is independent — run it in parallel (this DTO fans
-  // out to every channel member, so trimming ~7 sequential round-trips to one
-  // batch matters). selfId is deliberately NOT passed to the poll loader: per-
-  // recipient vote state can't live in one fan-out payload, so passing the
-  // acting user would broadcast THEIR ballot as everyone's `myVotes`. Clients
-  // keep their own selection locally; the broadcast only refreshes shared
-  // tallies. Reaction aggregation uses the shared O(n) helper (was an O(n²) loop).
-  const [author, attachmentMap, pollMap, reactionAgg, um, rm, channelRows] = await Promise.all([
-    m.authorId ? loadUser(m.authorId) : Promise.resolve(null),
-    messages.loadAttachments([messageId]),
-    polls.loadPollsForMessages([messageId], null),
-    reactions.aggregateReactions(messageId),
-    db.select().from(schema.messageUserMentions).where(eq(schema.messageUserMentions.messageId, messageId)),
-    db.select().from(schema.messageRoleMentions).where(eq(schema.messageRoleMentions.messageId, messageId)),
-    db
-      .select({ guildId: schema.channels.guildId })
-      .from(schema.channels)
-      .where(eq(schema.channels.id, channelId))
-      .limit(1),
+  // For everybody: no one's own votes or reactions are marked. Clients keep
+  // their own; what is new is the count.
+  const [[messageDTO], [channel]] = await Promise.all([
+    messages.hydrateMessages([m], 0n),
+    db.select({ guildId: schema.channels.guildId }).from(schema.channels).where(eq(schema.channels.id, channelId)).limit(1),
   ]);
-  const pollEntry = pollMap.get(messageId);
-  const guildId = channelRows[0]?.guildId ?? null;
-
-  const messageDTO = toMessage({
-    message: m,
-    author,
-    attachments: attachmentMap.get(messageId) ?? [],
-    reactions: reactionAgg,
-    mentionedUserIds: um.map((x) => x.userId),
-    mentionedRoleIds: rm.map((x) => x.roleId),
-    poll: pollEntry ? toPoll(pollEntry) : null,
-    sticker: m.stickerId ? (await (async () => {
-      const sr = await stickers.getSticker(m.stickerId!);
-      return sr ? toSticker(sr) : null;
-    })()) : null,
-    // No selfId: reactions[].me must be false in a fan-out DTO for the
-    // same reason myVotes must be empty — it's one payload for everyone.
-  });
-  dispatch.messageUpdate({ messageDTO, channelId, guildId });
+  dispatch.messageUpdate({ messageDTO, channelId, guildId: channel?.guildId ?? null });
 }
 
 messagesRouter.post(

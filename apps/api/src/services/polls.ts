@@ -205,6 +205,7 @@ export async function loadPollsForMessages(
               inArray(schema.pollVotes.pollId, pollIds),
             ),
           )
+          .orderBy(schema.pollVotes.optionId)
       : Promise.resolve([]),
   ]);
 

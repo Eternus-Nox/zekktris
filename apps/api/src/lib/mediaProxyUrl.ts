@@ -68,6 +68,10 @@ function ownOrigin(): string | null {
   return publicOrigin;
 }
 
+/** A path on this server. What follows a second slash is a host to a browser,
+ *  which takes a backslash for one too, and leaves tabs and line breaks out. */
+const OWN_PATH = /^\/(?![\t\n\r]*[/\\])/;
+
 /**
  * The URL a client should load for an embed image.
  *   - null/empty, or anything that isn't http(s) → null (no image)
@@ -77,7 +81,7 @@ function ownOrigin(): string | null {
  */
 export function proxiedImageUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  if (raw.startsWith('/') && !raw.startsWith('//')) return raw;
+  if (OWN_PATH.test(raw)) return raw;
   if (raw.length > MAX_PROXIED_URL_CHARS) return null;
   let u: URL;
   try {
@@ -86,7 +90,7 @@ export function proxiedImageUrl(raw: string | null | undefined): string | null {
     return null;
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-  if (u.origin === ownOrigin()) return u.pathname + u.search;
+  if (u.origin === ownOrigin()) return u.pathname.replace(/^\/+/, '/') + u.search;
   return `${MEDIA_PROXY_PATH}?u=${encodeURIComponent(raw)}&s=${signMediaUrl(raw)}`;
 }
 

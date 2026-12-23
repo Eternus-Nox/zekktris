@@ -24,6 +24,7 @@ import { parseMentions, resolveMentions, writeMessageMentions } from './mentions
 import { listViewableGuildChannelIdsByGuild } from './permissions';
 import { deleteStorageItem } from './uploads';
 import type { Database, MessageEmbedJson } from '@zekktris/db';
+import type { ForwardSources, MessageDTO } from '../lib/dto';
 import type { CreatedPoll, PreparedPoll } from './polls';
 
 export type DbHandle = Omit<Database, '$client'>;
@@ -1112,28 +1113,8 @@ export async function loadStickersForMessages(stickerIds: bigint[]) {
   return map;
 }
 
-/**
- * Load source messages for a batch of forwards.
- *
- * Given a list of message ids that have non-null `forwardedFromMessageId`,
- * fetches the source messages plus their authors, attachments, and
- * source-channel info. Returns a map keyed by the SOURCE message id —
- * callers index by the forwarder's `forwardedFromMessageId` field.
- *
- * The source row may be missing (deleted, or never existed if the id is
- * stale) — those forwards render as "[unavailable]" client-side. We
- * intentionally don't filter `deletedAt` server-side: if a source was
- * soft-deleted, the forward should still show what was forwarded
- * (Discord behaves the same way) — preservation of historical context
- * over cleanliness of state. Hard-deleted rows are simply absent.
- *
- * Source-side attachments are included so an image-only forward shows
- * the image. Polls are NOT preserved (forwarding a poll into another
- * channel doesn't transfer the votes; sharing the question + options
- * via plain content is the cleaner semantic).
- */
 /** A forward's source, frozen at the moment the forwarder's access to it was
- *  verified. Read back instead of dereferencing the live source. */
+ *  verified. What readers get of its text (lib/dto.ts toForwardSource). */
 export interface ForwardSnapshot {
   content: string;
   authorName: string | null;
@@ -1174,7 +1155,11 @@ export async function snapshotForwardSource(sourceId: bigint): Promise<ForwardSn
   };
 }
 
-export async function loadForwardSources(sourceMessageIds: bigint[]) {
+/**
+ * What forwards point at, with its authors, channels and attachments, deleted
+ * sources included. Polls aren't: forwarding one doesn't take its votes along.
+ */
+export async function loadForwardSources(sourceMessageIds: bigint[]): Promise<ForwardSources> {
   if (sourceMessageIds.length === 0) {
     return {
       messages: new Map<bigint, schema.Message>(),
@@ -1651,146 +1636,106 @@ export async function searchDirectMessages(
 // ── Hydration helper (shared between list / pins / search routes) ─────────
 
 /**
- * Take a batch of raw message rows and return them as fully-hydrated
- * MessageDTOs. Bulk-loads authors, attachments, mentions, and reactions
- * in parallel — same shape as the inline block in the GET messages route,
- * but reusable by pins and search.
- *
- * `selfId` is used by the DTO to mark `mentioned: true` on messages that
- * @mentioned the requesting user.
+ * Messages as the apps get them. `selfId` is who asks: their reactions and
+ * votes are marked. 0 for what goes out to everybody.
  */
-export async function hydrateMessages(
-  rows: Array<typeof schema.messages.$inferSelect>,
-  selfId: bigint,
-): Promise<unknown[]> {
-  if (rows.length === 0) return [];
-
-  const authorIds = Array.from(
-    new Set(rows.map((m) => m.authorId).filter((x): x is bigint => x !== null)),
-  );
+export async function hydrateMessages(messages: schema.Message[], selfId: bigint): Promise<MessageDTO[]> {
+  if (messages.length === 0) return [];
+  const rows = await withoutHiddenReceipts(messages);
   const messageIds = rows.map((m) => m.id);
-  const stickerIds = Array.from(
-    new Set(rows.map((m) => m.stickerId).filter((x): x is bigint => x !== null)),
-  );
-  const forwardSourceIds = Array.from(
-    new Set(
-      rows.map((m) => m.forwardedFromMessageId).filter((x): x is bigint => x !== null),
-    ),
-  );
-  // Lazy import to keep the polls↔messages module edge one-directional.
+  const distinct = (pick: (m: schema.Message) => bigint | null): bigint[] => [
+    ...new Set(rows.map(pick).filter((id): id is bigint => id !== null)),
+  ];
+  const authorIds = distinct((m) => m.authorId);
+  // Lazy imports: both of these import from this module.
   const polls = await import('./polls');
+  const { toMessage, toPoll, toSticker, toForwardSource } = await import('../lib/dto');
 
-  const [
-    authors,
-    attachmentMap,
-    userMentionRows,
-    roleMentionRows,
-    reactionRows,
-    pollMap,
-    stickerMap,
-    forwardSources,
-  ] = await Promise.all([
-    authorIds.length === 0
-      ? Promise.resolve<Array<typeof schema.users.$inferSelect>>([])
-      : db.select().from(schema.users).where(inArray(schema.users.id, authorIds)),
-    loadAttachments(messageIds),
-    db
-      .select()
-      .from(schema.messageUserMentions)
-      .where(inArray(schema.messageUserMentions.messageId, messageIds)),
-    db
-      .select()
-      .from(schema.messageRoleMentions)
-      .where(inArray(schema.messageRoleMentions.messageId, messageIds)),
-    db
-      .select()
-      .from(schema.reactions)
-      .where(inArray(schema.reactions.messageId, messageIds)),
-    // Polls / stickers / forward-sources were missing from this hydrator,
-    // so every consumer (pins, search, saved, mentions inbox) rendered
-    // "[unavailable]" placeholders for them while the channel list route
-    // ran its own complete hydration. Same batched loaders, one shot each.
-    polls.loadPollsForMessages(messageIds, selfId ?? null),
-    loadStickersForMessages(stickerIds),
-    loadForwardSources(forwardSourceIds),
-  ]);
+  // Whatever is a list in the answer needs an order, or it changes from one
+  // request to the next. Emojis stand in the order they were first used.
+  const [authors, attachments, userMentions, roleMentions, reactions, pollMap, stickers, forwardSources] =
+    await Promise.all([
+      authorIds.length === 0
+        ? Promise.resolve<schema.User[]>([])
+        : db.select().from(schema.users).where(inArray(schema.users.id, authorIds)),
+      loadAttachments(messageIds),
+      db
+        .select()
+        .from(schema.messageUserMentions)
+        .where(inArray(schema.messageUserMentions.messageId, messageIds))
+        .orderBy(asc(schema.messageUserMentions.userId)),
+      db
+        .select()
+        .from(schema.messageRoleMentions)
+        .where(inArray(schema.messageRoleMentions.messageId, messageIds))
+        .orderBy(asc(schema.messageRoleMentions.roleId)),
+      db
+        .select({
+          messageId: schema.reactions.messageId,
+          emoji: schema.reactions.emoji,
+          count: sql<number>`count(*)::int`,
+          mine: sql<boolean>`bool_or(${schema.reactions.userId} = ${selfId})`,
+        })
+        .from(schema.reactions)
+        .where(inArray(schema.reactions.messageId, messageIds))
+        .groupBy(schema.reactions.messageId, schema.reactions.emoji)
+        .orderBy(
+          sql`min(${schema.reactions.createdAt})`,
+          sql`(array_agg(${schema.reactions.userId} ORDER BY ${schema.reactions.createdAt}, ${schema.reactions.userId}))[1]`,
+          asc(schema.reactions.emoji),
+        ),
+      polls.loadPollsForMessages(messageIds, selfId),
+      loadStickersForMessages(distinct((m) => m.stickerId)),
+      loadForwardSources(distinct((m) => m.forwardedFromMessageId)),
+    ]);
 
   const authorMap = new Map(authors.map((u) => [u.id, u]));
-  const userMentionMap = new Map<bigint, bigint[]>();
-  for (const r of userMentionRows) {
-    const list = userMentionMap.get(r.messageId);
-    if (list) list.push(r.userId);
-    else userMentionMap.set(r.messageId, [r.userId]);
-  }
-  const roleMentionMap = new Map<bigint, bigint[]>();
-  for (const r of roleMentionRows) {
-    const list = roleMentionMap.get(r.messageId);
-    if (list) list.push(r.roleId);
-    else roleMentionMap.set(r.messageId, [r.roleId]);
-  }
-
-  // Aggregate reactions by message → emoji → users.
-  const reactionsByMessage = new Map<
-    bigint,
-    Array<{ emoji: string; count: number; userIds: bigint[] }>
-  >();
-  for (const r of reactionRows) {
-    let perMessage = reactionsByMessage.get(r.messageId);
-    if (!perMessage) {
-      perMessage = [];
-      reactionsByMessage.set(r.messageId, perMessage);
-    }
-    const existing = perMessage.find((x) => x.emoji === r.emoji);
-    if (existing) {
-      existing.count++;
-      existing.userIds.push(r.userId);
-    } else {
-      perMessage.push({ emoji: r.emoji, count: 1, userIds: [r.userId] });
-    }
-  }
-
-  // Imported lazily to avoid a circular import (dto imports back from
-  // schema, which would loop through this module otherwise).
-  const { toMessage, toPoll, toSticker, toForwardSource } = await import('../lib/dto');
+  const [usersOf, rolesOf, reactionsOf] = [
+    Map.groupBy(userMentions, (r) => r.messageId),
+    Map.groupBy(roleMentions, (r) => r.messageId),
+    Map.groupBy(reactions, (r) => r.messageId),
+  ];
   return rows.map((m) => {
-    const pollEntry = pollMap.get(m.id);
-    const stickerRow = m.stickerId ? stickerMap.get(m.stickerId) : undefined;
-    let forwardedFrom = null;
-    if (m.forwardedFromMessageId) {
-      const sm = forwardSources.messages.get(m.forwardedFromMessageId) ?? null;
-      forwardedFrom = toForwardSource({
-        sourceMessageId: m.forwardedFromMessageId,
-        sourceMessage: sm,
-        sourceAuthor: sm?.authorId ? forwardSources.authors.get(sm.authorId) ?? null : null,
-        sourceChannel: sm ? forwardSources.channels.get(sm.channelId) ?? null : null,
-        sourceAttachments: forwardSources.attachments.get(m.forwardedFromMessageId) ?? [],
-        // The frozen copy on THIS forward's own row. Present for every forward
-        // from 0123 onward (the migration backfilled the existing ones), so
-        // the live source below is consulted only for attribution and the
-        // deleted flag — never for content the reader may not be entitled to.
-        snapshot: {
-          content: m.forwardedContent,
-          authorName: m.forwardedAuthorName,
-          authorAvatar: m.forwardedAuthorAvatar,
-          channelName: m.forwardedChannelName,
-          createdAt: m.forwardedCreatedAt,
-          attachments: m.forwardedAttachments,
-        },
-      });
-    }
+    const poll = pollMap.get(m.id);
+    const sticker = m.stickerId ? stickers.get(m.stickerId) : undefined;
     return toMessage({
       message: m,
-      author: m.authorId ? authorMap.get(m.authorId) ?? null : null,
-      attachments: attachmentMap.get(m.id) ?? [],
-      reactions: reactionsByMessage.get(m.id) ?? [],
-      mentionedUserIds: userMentionMap.get(m.id) ?? [],
-      mentionedRoleIds: roleMentionMap.get(m.id) ?? [],
-      poll: pollEntry ? toPoll(pollEntry) : null,
-      sticker: stickerRow ? toSticker(stickerRow) : null,
-      forwardedFrom,
+      author: m.authorId ? (authorMap.get(m.authorId) ?? null) : null,
+      attachments: attachments.get(m.id) ?? [],
+      reactions: (reactionsOf.get(m.id) ?? []).map(({ emoji, count, mine }) => ({ emoji, count, userIds: mine ? [selfId] : [] })),
+      mentionedUserIds: (usersOf.get(m.id) ?? []).map((r) => r.userId),
+      mentionedRoleIds: (rolesOf.get(m.id) ?? []).map((r) => r.roleId),
+      poll: poll ? toPoll(poll) : null,
+      sticker: sticker ? toSticker(sticker) : null,
+      forwardedFrom: toForwardSource(m, forwardSources),
       selfId,
     });
   });
+}
+
+/**
+ * When a message in a DM was delivered and read is what its reader did. They
+ * may keep that to themselves (dmReadReceiptsEnabled). Whoever closed the
+ * conversation can't be asked any more: nothing is told then. In a group
+ * nobody could say whose time it is, so it is never told there.
+ */
+async function withoutHiddenReceipts(rows: schema.Message[]): Promise<schema.Message[]> {
+  const channelIds = [...new Set(rows.filter((m) => m.deliveredAt || m.viewedAt).map((m) => m.channelId))];
+  if (channelIds.length === 0) return rows;
+  const open = await db
+    .select({ channelId: schema.dmRecipients.channelId, userId: schema.dmRecipients.userId })
+    .from(schema.dmRecipients)
+    .innerJoin(schema.channels, eq(schema.channels.id, schema.dmRecipients.channelId))
+    .innerJoin(schema.users, eq(schema.users.id, schema.dmRecipients.userId))
+    .where(
+      and(
+        inArray(schema.dmRecipients.channelId, channelIds),
+        eq(schema.channels.type, 'dm'),
+        eq(schema.users.dmReadReceiptsEnabled, true),
+      ),
+    );
+  const told = (m: schema.Message) => open.some((reader) => reader.channelId === m.channelId && reader.userId !== m.authorId);
+  return rows.map((m) => (told(m) ? m : { ...m, deliveredAt: null, viewedAt: null }));
 }
 
 // ── User mentions inbox ───────────────────────────────────────────────────

@@ -111,33 +111,6 @@ export async function clearAll(messageId: bigint): Promise<void> {
   await db.delete(schema.reactions).where(eq(schema.reactions.messageId, messageId));
 }
 
-/** Aggregated reaction list for one message: per-emoji count + which users reacted. */
-export interface ReactionAggregate {
-  emoji: string;
-  count: number;
-  userIds: bigint[];
-}
-
-export async function aggregateReactions(messageId: bigint): Promise<ReactionAggregate[]> {
-  const rows = await db
-    .select()
-    .from(schema.reactions)
-    .where(eq(schema.reactions.messageId, messageId))
-    .orderBy(asc(schema.reactions.createdAt));
-
-  const byEmoji = new Map<string, ReactionAggregate>();
-  for (const r of rows) {
-    const existing = byEmoji.get(r.emoji);
-    if (existing) {
-      existing.count++;
-      existing.userIds.push(r.userId);
-    } else {
-      byEmoji.set(r.emoji, { emoji: r.emoji, count: 1, userIds: [r.userId] });
-    }
-  }
-  return Array.from(byEmoji.values());
-}
-
 /** Users who reacted to a message with a specific emoji, paginated by user id. */
 export async function listReactingUsers(
   messageId: bigint,

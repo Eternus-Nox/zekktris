@@ -1130,7 +1130,8 @@ export async function listVoiceStatesForReady(args: {
       db
         .select()
         .from(schema.voiceStates)
-        .where(inArray(schema.voiceStates.channelId, viewableChannelIds)),
+        .where(inArray(schema.voiceStates.channelId, viewableChannelIds))
+        .orderBy(asc(schema.voiceStates.joinedAt), asc(schema.voiceStates.userId)),
     );
   }
   if (dmChannelIds.length > 0) {
@@ -1138,7 +1139,8 @@ export async function listVoiceStatesForReady(args: {
       db
         .select()
         .from(schema.voiceStates)
-        .where(inArray(schema.voiceStates.channelId, dmChannelIds)),
+        .where(inArray(schema.voiceStates.channelId, dmChannelIds))
+        .orderBy(asc(schema.voiceStates.joinedAt), asc(schema.voiceStates.userId)),
     );
   }
   const results = await Promise.all(queries);

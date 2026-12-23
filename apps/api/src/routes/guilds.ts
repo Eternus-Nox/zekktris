@@ -40,7 +40,6 @@ import {
   toBan,
   toPublicUser,
   toReport,
-  toMessage,
   toReadState,
 } from '../lib/dto';
 import * as guilds from '../services/guilds';
@@ -2320,11 +2319,7 @@ guildsRouter.get(
       after: q.after ? BigInt(q.after) : undefined,
       limit: q.limit,
     });
-    return c.json({
-      messages: rows.map((r) =>
-        toMessage({ message: r.message, author: r.author, selfId: userId }),
-      ),
-    });
+    return c.json({ messages: await messages.hydrateMessages(rows.map((r) => r.message), userId) });
   },
 );
 

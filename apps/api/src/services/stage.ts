@@ -26,7 +26,7 @@
  * break the DB-side state change.
  */
 
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { TrackSource } from '../lib/livekit';
@@ -66,7 +66,8 @@ export async function listParticipants(channelId: bigint) {
   return db
     .select()
     .from(schema.stageParticipants)
-    .where(eq(schema.stageParticipants.channelId, channelId));
+    .where(eq(schema.stageParticipants.channelId, channelId))
+    .orderBy(asc(schema.stageParticipants.joinedAt), asc(schema.stageParticipants.userId));
 }
 
 export async function getParticipant(channelId: bigint, userId: bigint) {

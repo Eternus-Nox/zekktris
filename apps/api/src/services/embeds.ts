@@ -48,6 +48,7 @@ import { cutText } from '../lib/text';
 import type { MessageEmbedJson } from '@zekktris/db/schema';
 import { cachedResolveEmbed } from './embedCache';
 import { parseHtmlMeta, type HtmlMeta } from './htmlMeta';
+import { hydrateMessages } from './messages';
 
 // ── Tunables ───────────────────────────────────────────────────────────────
 
@@ -633,117 +634,12 @@ export async function resolveAndPersistEmbeds(args: {
     return;
   }
 
-  // Broadcast a MESSAGE_UPDATE so clients see the embed appear. We
-  // don't have a cheap "patch" event — we send the full message DTO,
-  // which is what every other message update does. This duplicates
-  // a small portion of the route-layer DTO rebuild; promoting it to a
-  // shared helper is a fine future cleanup.
+  // The whole message goes out again: that is what an update is.
   try {
-    const { eq: eqOp, and: andOp, isNull: isNullOp } = await import('drizzle-orm');
-    const { toMessage, toForwardSource, toPoll } = await import('../lib/dto');
-    const messages = await import('./messages');
-    const polls = await import('./polls');
-
-    // Re-checked here too: the row may have been deleted or have expired
-    // between the persist and this reload.
-    const rows = await db
-      .select()
-      .from(schema.messages)
-      .where(live())
-      .limit(1);
-    const m = rows[0];
+    // Looked at once more: it may have been deleted, or have expired, since.
+    const [m] = await db.select().from(schema.messages).where(live()).limit(1);
     if (!m) return;
-
-    // Parallelize every per-message lookup. They're independent and
-    // touch different tables; the previous sequential `await`s here
-    // serialized 7+ round-trips, which on a busy channel with many
-    // link-bearing messages added several hundred ms of unnecessary
-    // wait between the embed save and the gateway broadcast clients
-    // actually see. Each promise carries its own narrow shape so the
-    // destructuring lines stay readable.
-    const [
-      authorRows,
-      attachmentMap,
-      reactionRows,
-      umRows,
-      rmRows,
-      pollMap,
-      forwardSources,
-    ] = await Promise.all([
-      m.authorId !== null
-        ? db
-            .select()
-            .from(schema.users)
-            .where(andOp(eqOp(schema.users.id, m.authorId), isNullOp(schema.users.deletedAt)))
-            .limit(1)
-        : Promise.resolve([]),
-      messages.loadAttachments([m.id]),
-      db.select().from(schema.reactions).where(eqOp(schema.reactions.messageId, m.id)),
-      db
-        .select()
-        .from(schema.messageUserMentions)
-        .where(eqOp(schema.messageUserMentions.messageId, m.id)),
-      db
-        .select()
-        .from(schema.messageRoleMentions)
-        .where(eqOp(schema.messageRoleMentions.messageId, m.id)),
-      polls.loadPollsForMessages([m.id], null),
-      m.forwardedFromMessageId
-        ? messages.loadForwardSources([m.forwardedFromMessageId])
-        : Promise.resolve(null),
-    ]);
-
-    const author = authorRows[0] ?? null;
-    const reactionAgg: Array<{ emoji: string; count: number; userIds: bigint[] }> = [];
-    for (const r of reactionRows) {
-      const ex = reactionAgg.find((x) => x.emoji === r.emoji);
-      if (ex) {
-        ex.count++;
-        ex.userIds.push(r.userId);
-      } else reactionAgg.push({ emoji: r.emoji, count: 1, userIds: [r.userId] });
-    }
-
-    const pollEntry = pollMap.get(m.id);
-
-    let forwardedFrom = null;
-    if (m.forwardedFromMessageId && forwardSources) {
-      const sm = forwardSources.messages.get(m.forwardedFromMessageId) ?? null;
-      forwardedFrom = toForwardSource({
-        sourceMessageId: m.forwardedFromMessageId,
-        sourceMessage: sm,
-        sourceAuthor: sm?.authorId ? forwardSources.authors.get(sm.authorId) ?? null : null,
-        sourceChannel: sm ? forwardSources.channels.get(sm.channelId) ?? null : null,
-        sourceAttachments: forwardSources.attachments.get(m.forwardedFromMessageId) ?? [],
-      });
-    }
-
-    // Sticker snapshot. Same lazy-import pattern as the rest of this
-    // dispatch path; only loaded when the message actually has one.
-    // Kept out of the parallel block above because it dynamic-imports
-    // the stickers module, and the import dance dominates the latency
-    // for messages without a sticker — we'd be wasting the cost on
-    // most paths. For messages with stickers it's one extra round-trip
-    // after the parallel block resolves; the typical Discord-style
-    // link-preview message has no sticker.
-    let sticker = null;
-    if (m.stickerId) {
-      const stickers = await import('./stickers');
-      const { toSticker } = await import('../lib/dto');
-      const sr = await stickers.getSticker(m.stickerId);
-      if (sr) sticker = toSticker(sr);
-    }
-
-    const dto = toMessage({
-      message: m,
-      author,
-      attachments: attachmentMap.get(m.id) ?? [],
-      reactions: reactionAgg,
-      mentionedUserIds: umRows.map((x) => x.userId),
-      mentionedRoleIds: rmRows.map((x) => x.roleId),
-      poll: pollEntry ? toPoll(pollEntry) : null,
-      sticker,
-      forwardedFrom,
-    });
+    const [dto] = await hydrateMessages([m], 0n);
     dispatch.messageUpdate({
       messageDTO: dto,
       channelId: args.channelId,
