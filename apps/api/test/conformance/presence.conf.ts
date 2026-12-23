@@ -433,6 +433,15 @@ describe.concurrent('presence', () => {
       expect(await lastSeenIsUntouched(A)).toBe(true);
     });
 
+    it('J5 whoever turns Invisible was last seen at that moment, like whoever leaves', async () => {
+      const user = await createUser();
+      const app = await world.connect(user);
+      const before = new Date().toISOString();
+      await pick(app, 'invisible');
+      const seen = sql`SELECT 1 FROM users WHERE id = ${user} AND last_seen_at >= ${before}`;
+      expect(await seen).toHaveLength(1);
+    });
+
     it.each([
       ['Away', OFFLINE, { status: 'offline', pick: 'idle', auto: false }],
       ['Invisible', OFFLINE, INVISIBLE],

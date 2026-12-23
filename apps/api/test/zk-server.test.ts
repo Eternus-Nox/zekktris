@@ -15,8 +15,8 @@ if (what === 'end') process.exit(3);
 require('node:http').createServer((request, answer) => {
   say('asked ' + request.url);
   if (what !== 'hang') answer.end('ok');
-}).listen(process.env.PORT, '127.0.0.1');
-process.stdin.on('end', () => setTimeout(() => { say('stopped'); process.exit(); }, 100)).resume();
+}).listen(process.env.PORT, process.env.HOST.startsWith('::') ? '::1' : '127.0.0.1');
+if (what !== 'stay') process.stdin.on('end', () => setTimeout(() => { say('stopped'); process.exit(); }, 100)).resume();
 `;
 
 let folder: string;
@@ -65,6 +65,23 @@ describe('zk-server as a child of the api', () => {
     expect(said().at(-1)).toBe('stopped');
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(starts()).toHaveLength(1);
+  });
+
+  it.each(['', 'localhost', '::', '::1'])('is asked where it listens: HOST=%s', async (host) => {
+    vi.stubEnv('HOST', host);
+    vi.resetModules();
+    zk = await import('../src/zkServer');
+    zk.startZkServer(takeOver, 300);
+    await vi.waitFor(() => expect(said()).toContain('asked /health/rust'), 5_000);
+  });
+
+  it('is not waited for when it hangs', async () => {
+    does('stay');
+    zk.startZkServer(takeOver, 300);
+    await vi.waitFor(() => expect(said()).toContain('asked /health/rust'), 5_000);
+    await zk.stopZkServer(300);
+    const pid = Number(starts()[0]!.split(' ')[2]);
+    expect(() => process.kill(pid, 0)).toThrow(); // it is gone
   });
 
   it('is started again when it ends', async () => {

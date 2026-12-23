@@ -134,6 +134,7 @@ async fn direct(client: &Client) -> Result<bool, Error> {
     Ok(told.ok() == Some(rows[0].try_get(0)?))
 }
 
+#[derive(Default)]
 struct Slot {
     line: Mutex<Option<Arc<Line>>>,
     busy: AtomicUsize,
@@ -163,6 +164,9 @@ impl Drop for Connection {
 
 /// Where the database is, and as what it knows us.
 pub fn address(url: &str, name: &str) -> Result<Config, &'static str> {
+    // Node takes a password with an @ in it as it is, the library only as %40.
+    let login = url.split(['/', '?']).nth(2).and_then(|place| place.rsplit_once('@')).map_or("", |(login, _)| login);
+    let url = url.replacen(login, &login.replace('@', "%40"), 1);
     let mut config: Config = url.parse().map_err(|_| "not a Postgres address")?;
     if config.get_ssl_mode() == SslMode::Require {
         return Err("a connection over TLS (sslmode=require) is not supported yet");
@@ -174,8 +178,7 @@ pub fn address(url: &str, name: &str) -> Result<Config, &'static str> {
 impl Db {
     /// Keeps `size` connections open from here on, on the current runtime.
     pub fn start(config: &Config, size: usize) -> Db {
-        let slot = || Slot { line: Mutex::default(), busy: AtomicUsize::new(0), broken: Notify::new() };
-        let db = Db { slots: (0..size).map(|_| slot()).collect(), connected: Arc::default() };
+        let db = Db { slots: (0..size).map(|_| Slot::default()).collect(), connected: Arc::default() };
         for at in 0..size {
             tokio::spawn(db.clone().keep(config.clone(), at));
         }
@@ -397,6 +400,11 @@ mod tests {
         assert!(address("postgres://u:p@db/d?sslmode=disable", "x").is_ok());
         assert!(address("postgres://u:p@db/d?sslmode=require", "x").unwrap_err().contains("TLS"));
         assert!(address("mysql://x", "x").is_err());
+        for (url, password) in [("postgres://u:p@ss@db/d", "p@ss"), ("postgres://u:%40@@db:5432", "@@"), ("postgres://u:p@db/d?application_name=a@b", "p")] {
+            let config = address(url, "x").unwrap();
+            assert_eq!(config.get_password(), Some(password.as_bytes()));
+            assert_eq!(config.get_hosts(), [tokio_postgres::config::Host::Tcp("db".into())]);
+        }
     }
 
     #[tokio::test]
@@ -412,6 +420,10 @@ mod tests {
         assert_eq!((a, b, c), (2, 3, 4));
         let bad = db.rows(&Query { name: "bad", sql: "SELECT * FROM nowhere WHERE x = 'secret'" }, &[]).await;
         assert_eq!(bad.unwrap_err(), Failed { query: "bad", code: "42P01".into() });
+        // One that breaks off after two rows leaves none of them to the next.
+        let off = db.rows(&Query { name: "off", sql: "SELECT 10 / (3 - n) FROM generate_series(1, 5) n" }, &[]).await;
+        assert_eq!(off.unwrap_err(), Failed { query: "off", code: "22012".into() });
+        assert_eq!(one(5).await, 6);
 
         let c = db.connection().await.unwrap();
         c.slots[0].broken.notify_one(); // as after a query that hung

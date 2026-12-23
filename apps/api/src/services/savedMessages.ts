@@ -23,24 +23,25 @@ import { computeMemberChannelPermissions } from './permissions';
 const PAGE_SIZE = 25;
 
 /**
- * Can `userId` actually see the channel a message lives in? Mirrors the
- * message-route viewability gate (loadChannelContext): a GUILD channel
- * requires VIEW_CHANNEL; a DM/group-DM requires recipient membership.
- * Anything else (deleted/unknown channel type) is not viewable.
+ * Can `userId` read what is in the channel a message lives in? Mirrors the
+ * gate on listing messages: a GUILD channel requires VIEW_CHANNEL and
+ * READ_MESSAGE_HISTORY (the channel list tells the id of the last message to
+ * whoever sees the channel); a DM/group-DM requires recipient membership.
+ * Anything else (deleted/unknown channel type) is not readable.
  *
  * Used both to gate saving (you may only bookmark a message you can read)
  * and to filter the saved list (access can be revoked AFTER a save — kicked
  * from the guild, channel made private, removed from a group DM — and a
  * bookmark must never become a back door to content you've lost access to).
  */
-async function canViewChannelRow(
+async function canReadChannelRow(
   userId: bigint,
   channel: typeof schema.channels.$inferSelect,
 ): Promise<boolean> {
   if (channel.deletedAt) return false;
   if (channel.guildId) {
     const perms = await computeMemberChannelPermissions(channel.id, userId, channel);
-    return hasPermission(perms, Permissions.VIEW_CHANNEL);
+    return hasPermission(perms, Permissions.VIEW_CHANNEL | Permissions.READ_MESSAGE_HISTORY);
   }
   if (channel.type === 'dm' || channel.type === 'group_dm') {
     const r = await db
@@ -87,7 +88,7 @@ export async function saveMessage(
   )[0];
   if (!msgRow || msgRow.deletedAt || msgRow.expired) throw errors.notFound('Message');
   const channel = await channels.getChannel(msgRow.channelId);
-  if (!channel || !(await canViewChannelRow(userId, channel))) {
+  if (!channel || !(await canReadChannelRow(userId, channel))) {
     throw errors.notFound('Message');
   }
 
@@ -236,7 +237,7 @@ export async function listSavedMessages(
   // preserves the exact rows, order, and DTO shape.
   const oks = await Promise.all(
     windowRows.map((r) =>
-      r.channel ? canViewChannelRow(userId, r.channel) : Promise.resolve(false),
+      r.channel ? canReadChannelRow(userId, r.channel) : Promise.resolve(false),
     ),
   );
   const items: SavedListItem[] = windowRows

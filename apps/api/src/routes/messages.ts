@@ -24,6 +24,7 @@ import {
   messageContentSchema,
   messagePageLimitSchema,
   emojiSchema,
+  timeSchema,
 } from '../lib/validation';
 import { toMessage, toPublicUser, toReadState, toChannel, toPoll, toForwardSource, toSticker, toAttachment, type PollDTO, type StickerDTO } from '../lib/dto';
 import * as messages from '../services/messages';
@@ -2593,7 +2594,10 @@ messagesRouter.get(
     const q = c.req.valid('query');
     const channelId = BigInt(cid);
     const messageId = BigInt(mid);
-    await loadChannelContext(channelId, callerId);
+    const ctx = await loadChannelContext(channelId, callerId);
+    if (ctx.channelPerms !== null && !hasPermission(ctx.channelPerms, Permissions.READ_MESSAGE_HISTORY)) {
+      throw errors.missingPermissions(['READ_MESSAGE_HISTORY']);
+    }
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
 
@@ -3292,7 +3296,7 @@ messagesRouter.post(
 
 const scheduleMessageBody = z.object({
   content: z.string().min(1).max(4000),
-  scheduledFor: z.string().datetime(),
+  scheduledFor: timeSchema,
   replyToMessageId: snowflakeSchema.optional().nullable(),
 });
 

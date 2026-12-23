@@ -266,8 +266,12 @@ export function toSelfUser(
   };
 }
 
+/** Whether others see someone as offline. Then they see no custom status
+ *  either: missing from the invisible alone, it would tell who they are. */
+export const looksOffline = (status: string) => status === 'offline' || status === 'invisible';
+
 export function toPublicUser(user: User): PublicUserDTO {
-  const hideStatus = user.status === 'invisible';
+  const away = looksOffline(user.status);
   return {
     id: bigintStr(user.id),
     username: user.username,
@@ -277,12 +281,10 @@ export function toPublicUser(user: User): PublicUserDTO {
     bio: user.bio,
     avatarDecoration: user.avatarDecoration ?? null,
     // 'invisible' is shown as 'offline' to others.
-    status: hideStatus ? 'offline' : user.status,
-    customStatus: hideStatus ? null : user.customStatus,
-    customStatusEmoji: hideStatus ? null : (user.customStatusEmoji ?? null),
-    customStatusExpiresAt: hideStatus
-      ? null
-      : isoDate(user.customStatusExpiresAt),
+    status: away ? 'offline' : user.status,
+    customStatus: away ? null : user.customStatus,
+    customStatusEmoji: away ? null : (user.customStatusEmoji ?? null),
+    customStatusExpiresAt: away ? null : isoDate(user.customStatusExpiresAt),
     publicKey: user.publicKey ?? null,
     createdAt: isoDate(user.createdAt),
     isBot: user.isBot,

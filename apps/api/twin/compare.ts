@@ -16,7 +16,7 @@ const RANDOM: Record<string, RegExp> = {
   requestId: /^[\w-]{8,}$/,
 };
 /** Numbers that depend on when a request came in, and by how much. */
-const RUNNING: Record<string, number> = { iat: 3, exp: 3, uptimeSeconds: 60, retryAfterMs: 3000, 'retry-after': 3 };
+const RUNNING: Record<string, number> = { iat: 3, exp: 3, uptimeSeconds: 60, retryAfterMs: 3000, 'retry-after': 3, timestamp: 3 };
 /** Headers that say something about the connection, or the moment. */
 const NOT_COMPARED = new Set(['date', 'connection', 'keep-alive', 'content-length', 'transfer-encoding', 'x-request-id']);
 /** Whether there is one has to be the same. */
@@ -140,8 +140,11 @@ export class Comparison {
     return Math.abs(ta - this.sentAt.a - (tb - this.sentAt.b)) < SLOW_MS;
   }
 
+  /** Made since the run began. (From later than now is none of theirs: a
+   *  number that stands for something else.) */
   private isNew(id: string): boolean {
-    return Number(BigInt(id) >> TIMESTAMP_SHIFT) + SNOWFLAKE_EPOCH_MS >= this.since;
+    const at = Number(BigInt(id) >> TIMESTAMP_SHIFT) + SNOWFLAKE_EPOCH_MS;
+    return at >= this.since && at < Date.now() + SLOW_MS;
   }
 
   private bind(a: string, b: string): boolean {

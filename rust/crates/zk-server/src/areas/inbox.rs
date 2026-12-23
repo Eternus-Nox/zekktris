@@ -4,7 +4,7 @@
 use crate::lists::distinct;
 use crate::messages::{Message, Stored, messages};
 use crate::request::{Answer, Cx, ok, ok_with};
-use crate::rights::{VIEW_CHANNEL, places, views};
+use crate::rights::{READ_MESSAGE_HISTORY, places, views};
 use crate::routes::{Route, routes};
 use crate::signin::person;
 use crate::{stored_messages, there};
@@ -136,14 +136,25 @@ row! {
     struct ReadState { channel_id: Id, last_message_id: Option<Id>, mention_count: i32 }
 }
 
+row! {
+    struct Server { guild_id: Option<Id> }
+}
+
 const READ_STATES: Query = Query {
     name: "read states",
-    sql: "SELECT channel_id, last_message_id, mention_count FROM read_states WHERE user_id = $1 ORDER BY channel_id",
+    sql: "
+SELECT c.guild_id, r.channel_id, r.last_message_id, r.mention_count
+FROM read_states r JOIN channels c ON c.id = r.channel_id WHERE r.user_id = $1 ORDER BY r.channel_id",
 };
 
+/// Whoever joins a server gets one for each channel in it. Of those they can't
+/// see they aren't told.
 async fn read_states(cx: &Cx, me: Id) -> Answer {
-    let states: Vec<ReadState> = cx.db.all(&READ_STATES, [(&me, Type::INT8)]).await?;
-    ok_with("readStates", &states)
+    let db = cx.db.connection().await?;
+    let states: Vec<(Server, ReadState)> = db.all(&READ_STATES, [(&me, Type::INT8)]).await?;
+    let views = views(&db, &distinct(states.iter().map(|(server, _)| server.guild_id)), me).await?;
+    let sees = |server: &Server, channel: Id| server.guild_id.is_none_or(|guild| views.get(&guild).is_some_and(|v| v.channels.contains(&channel)));
+    ok_with("readStates", &states.iter().filter(|(server, state)| sees(server, state.channel_id)).map(|(_, state)| state).collect::<Vec<_>>())
 }
 
 // ── What was kept ───────────────────────────────────────────────────────────
@@ -204,9 +215,9 @@ async fn saved(cx: &Cx, me: Id) -> Answer {
     rows.truncate(limit as usize);
     let next_cursor = rows.last().filter(|_| more).map(|(m, kept)| format!("{}_{}", time::iso(kept.saved_at.0), m.id));
 
-    // They may have lost sight of a channel since.
+    // They may no longer be allowed to read what is in a channel.
     let channels = distinct(rows.iter().map(|(m, _)| Some(m.channel_id)));
-    let places = places(&db, &channels, me).await?.into_iter().filter(|p| p.live && p.rights.may(VIEW_CHANNEL));
+    let places = places(&db, &channels, me).await?.into_iter().filter(|p| p.live && p.rights.may(READ_MESSAGE_HISTORY));
     let places: HashMap<Id, _> = places.map(|p| (p.id, p)).collect();
     rows.retain(|(m, _)| places.contains_key(&m.channel_id));
     let homes: Vec<Home> = rows
@@ -299,7 +310,7 @@ mod tests {
         let at = Millis(1_797_942_752_776);
         assert_eq!(cursor("2026-12-22T12:32:32.776Z_12"), Some((at, Id(12))));
         assert_eq!(cursor("2026-12-22T12:32:32.776Z"), Some((at, Id(0))));
-        for text in ["", "_", "2026-12-22T12:32:32.776Z_", "2026-12-22T12:32:32.776Z_1_2", "2026-12-22_1", "2026-12-22T12:32:32.776Z_-1"] {
+        for text in ["", "_", "2026-12-22T12:32:32.776Z_", "2026-12-22T12:32:32.776Z_1_2", "2026-12-22_1", "2026-12-22T12:32:32.776Z_-1", "0000-12-22T12:32:32.776Z_1"] {
             assert_eq!(cursor(text), None, "{text}");
         }
     }

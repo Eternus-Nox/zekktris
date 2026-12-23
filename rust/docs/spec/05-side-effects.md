@@ -350,6 +350,7 @@ WITH pending AS (
     FROM messages m
     JOIN dm_recipients dr ON dr.channel_id = m.channel_id AND dr.user_id = $1
     JOIN channels c       ON c.id = m.channel_id AND c.type = 'dm'
+    JOIN users me         ON me.id = $1 AND me.chosen_status <> 'invisible'
    WHERE m.delivered_at IS NULL AND m.deleted_at IS NULL
      AND (m.author_id IS NULL OR m.author_id <> $1)
    ORDER BY m.id DESC LIMIT 500)
@@ -359,6 +360,7 @@ RETURNING id, channel_id, author_id;
 
 1. Rows are stamped even if the person has read receipts off. Then stop: nothing is announced. The setting is
    `users.dm_read_receipts_enabled`; the row READY was built from has it, so Node's extra SELECT isn't needed.
+   Nothing is stamped, here or when a DM arrives, while the person is Invisible: "Delivered" would tell the author that they are there.
 2. Drop rows without an author. Group by author and channel, groups and ids in the order the rows came back. Postgres
    promises no order here and no app needs one.
 3. One event per group to the author's connections, on every replica (audience `user`):

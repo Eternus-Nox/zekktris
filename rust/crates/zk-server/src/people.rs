@@ -43,20 +43,20 @@ pub fn is_false(b: &bool) -> bool {
 }
 
 /// Nobody is told that someone is invisible: they look offline, and say
-/// nothing. Only staff have a colour of their own.
+/// nothing, like everyone who is offline. Only staff have a colour of their own.
 const PEOPLE: Query = Query {
     name: "people",
     sql: "
 SELECT id, username, display_name, avatar_url, banner_url, bio, avatar_decoration,
-  CASE WHEN invisible THEN 'offline' ELSE status::text END AS status,
-  CASE WHEN NOT invisible THEN custom_status END AS custom_status,
-  CASE WHEN NOT invisible THEN custom_status_emoji END AS custom_status_emoji,
-  CASE WHEN NOT invisible THEN custom_status_expires_at END AS custom_status_expires_at,
+  CASE WHEN away THEN 'offline' ELSE status::text END AS status,
+  CASE WHEN NOT away THEN custom_status END AS custom_status,
+  CASE WHEN NOT away THEN custom_status_emoji END AS custom_status_emoji,
+  CASE WHEN NOT away THEN custom_status_expires_at END AS custom_status_expires_at,
   public_key, created_at, is_bot, tag_label, tag_color, is_admin, is_moderator,
   CASE WHEN colored THEN staff_color END AS staff_color,
   colored AND staff_glow AS staff_glow
 FROM users
-CROSS JOIN LATERAL (SELECT status = 'invisible' AS invisible, (is_admin OR is_moderator) AND coalesce(staff_color, '') <> '' AS colored) x
+CROSS JOIN LATERAL (SELECT status IN ('offline', 'invisible') AS away, (is_admin OR is_moderator) AND coalesce(staff_color, '') <> '' AS colored) x
 WHERE id = ANY($1)",
 };
 

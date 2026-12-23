@@ -179,6 +179,31 @@ describe.runIf(dbReady)('reports: message snapshots follow channel access (route
     expect(resolvedBody.report.messageContent).toBeNull();
   });
 
+  it('a moderator neither sees nor handles a report about themselves', async () => {
+    const owner = await createUser();
+    const mod = await createUser();
+    const reporter = await createUser();
+    const g = await createGuild(owner, READ | P.SEND_MESSAGES);
+    for (const u of [owner, mod, reporter]) await addMember(g, u);
+    await assignRole(g, mod, await createRole(g, P.KICK_MEMBERS, 1));
+    const about = (targetUserId: bigint) =>
+      createReport({ guildId: g, reporterId: reporter, targetType: 'user', targetUserId, reason: 'harassment' });
+    const [aboutMod, aboutOwner] = [await about(mod), await about(owner)];
+
+    const queue = async (userId: bigint) => {
+      const res = await send('GET', `/guilds/${g}/reports`, await tokenFor(userId));
+      const body = (await res.json()) as { reports: ReportDTO[]; openCount: number };
+      return { ids: body.reports.map((r) => r.id), open: body.openCount };
+    };
+    expect(await queue(mod)).toEqual({ ids: [String(aboutOwner.id)], open: 1 });
+    expect(await queue(owner)).toEqual({ ids: [String(aboutMod.id)], open: 1 });
+
+    const dismiss = async (id: bigint, userId: bigint) =>
+      (await send('PATCH', `/guilds/${g}/reports/${id}`, await tokenFor(userId), { action: 'dismiss' })).status;
+    expect(await dismiss(aboutMod.id, mod)).toBe(404);
+    expect(await dismiss(aboutMod.id, owner)).toBe(200);
+  });
+
   it('resolve-and-delete needs MANAGE_MESSAGES in the message channel itself', async () => {
     const owner = await createUser();
     const mod = await createUser();

@@ -4,18 +4,19 @@
 //! meanwhile. Someone can be banned, kicked or lose a channel after the
 //! question and before the connection is listed among those that get events,
 //! where the signal about it finds nobody. So a sign-in is registered under
-//! its person as soon as the token names them, signals are kept for it, and
-//! what they change is applied before anything is sent. The Node gateway
-//! missed those signals.
+//! its person as soon as the token names them, signals are kept for it from the
+//! first question on, and what they change is applied before anything is sent.
+//! The Node gateway missed those signals.
 
 use crate::bus::Signal;
 use zk_core::id::Id;
-use crate::common::{Comes, random_text};
+use crate::common::Comes;
 use crate::conn::{Conn, Phase};
 use zk_core::db::Failed;
 use crate::frame::Shared;
 use crate::hub::{Device, Keep, Seat, Session, SessionId, Snapshot};
 use crate::person::{self, Person, Refusal};
+use zk_core::random;
 use zk_core::redis::Commands;
 use crate::request::{Identify, Resume};
 use crate::shard::{INVALID_SESSION, Shard, SignIn, StatusChange};
@@ -27,6 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::task::spawn_local;
 
 /// People the API should check for new achievements.
@@ -41,9 +43,14 @@ const ROUNDS: usize = 3;
 /// A sign-in under way, and what was signalled about its person since.
 pub struct Pending {
     who: Claims,
+    /// Its first question has been asked. What was signalled before shows in
+    /// the answers.
+    begun: Cell<bool>,
     kept: RefCell<Vec<(u64, Signal)>>,
     /// Messages were missed: what was read may be old.
     gap: Cell<bool>,
+    /// Shared by all of its person.
+    one_by_one: Rc<Mutex<()>>,
 }
 
 impl Pending {
@@ -118,8 +125,9 @@ impl Shard {
         if signing.is_empty() {
             return;
         }
+        let cut_off = matches!(signal, Signal::ForceDisconnect { .. });
         let keep = |user: &i64| {
-            for p in signing.get(user).into_iter().flatten() {
+            for p in signing.get(user).into_iter().flatten().filter(|p| p.begun.get() || cut_off) {
                 p.kept.borrow_mut().push((number, signal.clone()));
             }
         };
@@ -133,7 +141,7 @@ impl Shard {
             Signal::GuildDrop { .. } => signing.keys().for_each(keep),
             // Remembered for everyone in one place: Guilds::last_change.
             Signal::Viewability { user: None, .. } => {}
-            Signal::SessionDisconnect { .. } | Signal::DmDelivery { .. } | Signal::Tick => {}
+            Signal::SessionDisconnect { .. } | Signal::DmDelivery { .. } | Signal::Tick { .. } => {}
         }
     }
 
@@ -143,8 +151,17 @@ impl Shard {
     }
 
     fn register(self: &Rc<Self>, who: Claims) -> Registered {
-        let pending = Rc::new(Pending { who, kept: RefCell::default(), gap: Cell::new(false) });
-        self.signing.borrow_mut().entry(who.user).or_default().push(pending.clone());
+        let mut signing = self.signing.borrow_mut();
+        let theirs = signing.entry(who.user).or_default();
+        let one_by_one = theirs.first().map_or_else(Rc::default, |p| p.one_by_one.clone());
+        let pending = Rc::new(Pending {
+            who,
+            begun: Cell::new(false),
+            kept: RefCell::default(),
+            gap: Cell::new(false),
+            one_by_one,
+        });
+        theirs.push(pending.clone());
         Registered { shard: self.clone(), pending }
     }
 
@@ -192,6 +209,9 @@ impl Shard {
         let registered = self.register(who);
         let pending = &registered.pending;
         self.all.counters.waiting.fetch_add(1, Relaxed);
+        // An account in thousands of channels takes long to load. Sixty of
+        // those at once would leave nobody else a turn.
+        let alone = pending.one_by_one.lock().await;
         let comes = if conn.tried_to_resume.get() { Comes::Back } else { Comes::New };
         let turn = self.all.gate.turn(comes).await;
         self.all.counters.waiting.fetch_sub(1, Relaxed);
@@ -235,7 +255,7 @@ impl Shard {
             }
             // One step from here to the end of READY: nothing can happen
             // between what the client is told and its first event.
-            let name = random_text(21);
+            let name = random::text(21);
             let ready = self.ready(&name, &person, &snapshot, &voice, device.ios);
             let behind: Vec<i64> = snapshot.guilds.iter().filter(|(_, s)| s.is_behind()).map(|(g, _)| *g).collect();
             let id = self.begin_session(conn, who, name.into(), device, snapshot, &ready);
@@ -248,7 +268,7 @@ impl Shard {
             self.after_ready(id, conn, &person);
             break;
         }
-        drop((arrival, turn));
+        drop((arrival, turn, alone));
         Ok(())
     }
 
@@ -294,18 +314,24 @@ impl Shard {
             }
             self.flushing.now();
             self.recompute(who.user);
+            // What was missed may have been about messages for them.
+            let shard = self.clone();
+            spawn_local(async move { shard.dms_arrived_after_resume(who.user).await });
             return Ok(());
         }
         Ok(())
     }
 
     fn ready(&self, name: &str, person: &Person, snapshot: &Snapshot, voice: &[person::Voice], on_ios: bool) -> String {
-        let in_view = |v: &&person::Voice| match v.guild {
-            Some(guild) => snapshot.guilds.get(&guild).is_some_and(|s| s.view.holds(v.channel)),
+        let sees = |guild: i64, channel: i64| snapshot.guilds.get(&guild).is_some_and(|s| s.view.holds(channel));
+        // Whoever joins a server gets a marker for each channel in it.
+        let read_states = person.read_states.iter().filter(|r| r.guild.is_none_or(|guild| sees(guild, r.channel)));
+        let voice = voice.iter().filter(|v| match v.guild {
+            Some(guild) => sees(guild, v.channel),
             None => snapshot.dms.contains(&v.channel),
-        };
+        });
         let guilds = snapshot.guilds.keys().copied();
-        person::ready(name, person, guilds, snapshot.dms.iter().copied(), voice.iter().filter(in_view), on_ios)
+        person::ready(name, person, guilds, snapshot.dms.iter().copied(), read_states, voice, on_ios)
     }
 
     fn begin_session(
@@ -344,7 +370,7 @@ impl Shard {
         // long since.
         let since = conn.opened_ms.saturating_sub(JUST_BEFORE_MS);
         self.tell_missed_statuses(id, |c| c.at_ms >= since);
-        let friends = if on_ios && tried_to_resume { person.friends.clone() } else { Vec::new() };
+        let friends = if on_ios { person.friends.clone() } else { Vec::new() };
         let receipts = person.account.dm_read_receipts_enabled;
         let shard = self.clone();
         spawn_local(async move {
@@ -360,6 +386,7 @@ impl Shard {
 
     /// Who someone is, and what they may see.
     async fn read_person(&self, pending: &Pending) -> Result<Result<(Person, Snapshot), Refusal>, Failed> {
+        pending.begun.set(true);
         pending.start_over();
         let roles_read_at = self.all.position.now();
         let person = match person::load(&self.all.db, pending.who, unix_ms() as i64).await? {
@@ -419,9 +446,9 @@ impl Shard {
         for (number, signal) in pending.kept.take() {
             match signal {
                 Signal::ForceDisconnect { .. } => return Standing::Disconnected,
-                Signal::GuildAdd { guild, channels, .. } => {
+                Signal::GuildAdd { user, guild, channels } => {
                     snapshot.guilds.entry(guild).or_insert_with(|| {
-                        let needs = if self.all.guilds.is_doubtful(guild) { number } else { 0 };
+                        let needs = if self.all.guilds.is_doubtful(guild, user) { number } else { 0 };
                         Seat { view: View::new(channels), read_at: number - 1, needs }
                     });
                 }
@@ -526,12 +553,53 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shard::tests::shard;
+    use std::net::{Ipv4Addr, TcpListener};
 
-    #[test]
-    fn after_a_gap_only_being_cut_off_still_counts() {
-        let who = Claims { user: 1, sign_in: 2 };
-        let kept = vec![(3, Signal::DmAdd { users: vec![1], channel: 9 }), (4, Signal::ForceDisconnect { user: 1 })];
-        let pending = Pending { who, kept: RefCell::new(kept), gap: Cell::new(false) };
+    /// Whoever signs in many times at once waits for themselves, and nobody
+    /// else does.
+    #[tokio::test]
+    async fn new_sessions_of_one_person_come_one_by_one() {
+        let begin = async {
+            let shard = shard();
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            for user in [1, 1, 1, 2] {
+                let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let conn = Conn::new(stream, Ipv4Addr::LOCALHOST.into(), false, Rc::default(), 0, u64::MAX);
+                let ask = SignIn::New(Identify { token: None, active: None, device: None });
+                conn.signing();
+                spawn_local(shard.clone().finish_sign_in(conn, Claims { user, sign_in: 1 }, ask));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The database being away, nobody gets any further than their turn.
+            assert_eq!(shard.all.counters.waiting.load(Relaxed), 2);
+        };
+        tokio::task::LocalSet::new().run_until(begin).await;
+    }
+
+    /// Someone may join and leave a server without end while many sign-ins of
+    /// theirs wait for their turn: that would fill the memory.
+    #[tokio::test]
+    async fn what_was_signalled_before_the_first_question_is_not_kept() {
+        let shard = shard();
+        let [waits, begun] = [2, 3].map(|sign_in| shard.register(Claims { user: 1, sign_in }));
+        tokio::select! {
+            biased;
+            _ = shard.read_person(&begun.pending) => panic!("answered without a database"),
+            () = std::future::ready(()) => {}
+        }
+        shard.keep_for_sign_ins(5, &Signal::DmAdd { users: vec![1], channel: 9 });
+        shard.keep_for_sign_ins(6, &Signal::ForceDisconnect { user: 1 });
+        let kept = |r: &Registered| r.pending.kept.borrow().iter().map(|(number, _)| *number).collect::<Vec<u64>>();
+        assert_eq!((kept(&waits), kept(&begun)), (vec![6], vec![5, 6]));
+    }
+
+    #[tokio::test]
+    async fn after_a_gap_only_being_cut_off_still_counts() {
+        let registered = shard().register(Claims { user: 1, sign_in: 2 });
+        let pending = &registered.pending;
+        let kept = [(3, Signal::DmAdd { users: vec![1], channel: 9 }), (4, Signal::ForceDisconnect { user: 1 })];
+        pending.kept.borrow_mut().extend(kept);
         assert!(!pending.start_over() && pending.kept.borrow().len() == 2);
         pending.gap.set(true);
         assert!(pending.start_over() && !pending.start_over());

@@ -82,7 +82,7 @@ const ME: Query = Query {
 SELECT perks.tier AS subscription_tier, perks.expires_at AS subscription_expires_at, coalesce(perks.inherited, false) AS subscription_inherited,
   coalesce(perks.titled, false) AS subscription_titled, perks.source AS subscription_source,
   u.id, u.email, u.email_verified, u.username, u.display_name, u.avatar_url, u.banner_url, u.bio, u.avatar_decoration, u.chosen_status::text AS status,
-  CASE WHEN u.chosen_status = 'idle' AND u.chosen_status_auto THEN 'online' ELSE u.chosen_status::text END AS chosen_status,
+  CASE WHEN u.chosen_status_auto THEN 'online' ELSE u.chosen_status::text END AS chosen_status,
   u.status::text AS effective_status, u.custom_status, u.custom_status_emoji, u.custom_status_expires_at, u.is_admin, u.is_moderator, u.locale,
   u.guild_order, u.guild_folders, u.dm_read_receipts_enabled, u.achievements_public, u.notify_achievements, u.notify_reactions,
   u.allow_dms_from_server_members, u.public_key, u.tag_label, u.tag_color, u.staff_color, u.staff_glow, u.show_subscription_tier,
@@ -202,7 +202,7 @@ const RELATIONSHIPS: Query = Query {
     sql: "
 SELECT r.type::text AS kind, r.created_at AS since, u.id, u.username, u.display_name, u.avatar_url,
   CASE WHEN u.status = 'invisible' THEN 'offline' ELSE u.status::text END AS status,
-  CASE WHEN u.status <> 'invisible' THEN u.custom_status END AS custom_status,
+  CASE WHEN u.status NOT IN ('offline', 'invisible') THEN u.custom_status END AS custom_status,
   CASE WHEN r.type = 'friend' THEN u.last_seen_at END AS last_seen_at
 FROM relationships r JOIN users u ON u.id = r.target_id
 WHERE r.user_id = $1 AND u.deleted_at IS NULL ORDER BY r.created_at DESC, r.target_id",

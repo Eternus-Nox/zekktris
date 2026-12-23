@@ -41,6 +41,7 @@ import {
   assertChannelPermission,
   assertCanManageRole,
   assertCanManageMember,
+  limitPermissionChanges,
   computeMemberChannelPermissions,
   computeMemberGuildChannelAccess,
   hasPermission,
@@ -359,6 +360,7 @@ channelsRouter.put(
   validate('json', overrideSchema),
   async (c) => {
     const userId = requireUserId(c);
+    await limitPermissionChanges(userId);
     const { channelId: cid, targetId: tid } = c.req.valid('param');
     const channelId = BigInt(cid);
     const channel = await channels.getChannel(channelId);
@@ -467,6 +469,7 @@ channelsRouter.delete(
   validate('query', z.object({ type: z.enum(['role', 'member']) })),
   async (c) => {
     const userId = requireUserId(c);
+    await limitPermissionChanges(userId);
     const { channelId: cid, targetId: tid } = c.req.valid('param');
     const { type } = c.req.valid('query');
     const channelId = BigInt(cid);
@@ -507,6 +510,7 @@ channelsRouter.delete(
   validate('param', z.object({ channelId: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
+    await limitPermissionChanges(userId);
     const channelId = BigInt(c.req.valid('param').channelId);
     const channel = await channels.getChannel(channelId);
     if (!channel || !channel.guildId) throw errors.notFound('Channel');

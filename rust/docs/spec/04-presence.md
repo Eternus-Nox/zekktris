@@ -260,12 +260,12 @@ fn decide(row: &Row, v: &View, o: &Options, new_session: bool, boot_grace_over: 
     let status = if auto_away && !over { effective(Online, v.live, v.reported) }
                  else                  { effective(chosen, v.live, v.active) };
     let status_changed = status != row.status;
+    let there = |s: Status| s != Offline && s != Invisible;                     // as others see it
     Decision {
         status, chosen, status_changed,
         auto: row.auto && !over,
         write: status_changed || over,
-        stamp: status_changed && status != Invisible
-               && ((status == Offline && row.status != Invisible) || row.status == Offline),
+        stamp: there(status) != there(row.status),
         shown: if auto_away { Online } else { row.chosen },
         arm_recheck: auto_away && !over && (o.after_server_loss || (o.recheck && v.partial)),
         remember_session: auto_away && v.partial && new_session,
@@ -628,11 +628,12 @@ UPDATE users SET last_seen_at = $1 WHERE id = $2 AND status <> 'invisible';
 
 `$1` is the current time in ms precision (Node sends `new Date().toISOString()`). It is written
 
-- in `recompute` when `stamp` is true: the person came from offline or went offline, visibly;
+- in `recompute` when `stamp` is true: to others the person came from offline or went offline. Whoever turns Invisible has gone, too;
 - at the end of IDENTIFY and of RESUME, changed or not.
 
-The condition belongs in the SQL. If the time moved while someone is invisible, friends could tell that they are there. Going Invisible, and
-dropping Invisible while disconnected, are not stamped.
+The condition belongs in the SQL, for the second of them. If the time moved while someone is invisible, friends could tell that they are there. If
+it did not move as they turn Invisible, they could tell as well: "offline, last seen this morning" about somebody who was just online. Dropping
+Invisible while disconnected is not stamped.
 
 For the gateway, put the stamp into the compare-and-set: `last_seen_at = CASE WHEN $6 THEN $7 ELSE last_seen_at END` (**checked**). Same result, one
 write instead of two, and no moment in between in which the person turns invisible. IDENTIFY then needs no second stamp. Collect the stamps of

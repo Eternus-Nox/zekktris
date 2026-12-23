@@ -449,6 +449,27 @@ describe('somebody connects', () => {
     expect(a.events('MESSAGE_DELIVERED', { channel_id: dmAE })).toEqual([]);
   });
 
+  it('L1, L2 nothing is delivered to whoever is Invisible: it would tell that they are there', async () => {
+    const { A, D, E, dmAE } = await createCast();
+    const dmAD = await createDmChannel([A, D]);
+    await sql`UPDATE users SET status = 'invisible', chosen_status = 'invisible' WHERE id = ${E}`;
+    const [a] = [await world.connect(A), await world.connect(D)];
+    const waited = await createMessage(dmAE, { authorId: A });
+    await world.connect(E);
+    const [toE, toD] = [
+      await createMessage(dmAE, { authorId: A }),
+      await createMessage(dmAD, { authorId: A }),
+    ];
+    const from = { channelId: dmAE, authorId: A };
+    world.bus.dmDelivery({ ...from, messageId: toE, recipientId: E });
+    world.bus.dmDelivery({ ...from, channelId: dmAD, messageId: toD, recipientId: D });
+    // D is there for all to see. If A were told about E, it would be before this.
+    await a.event('MESSAGE_DELIVERED', { channel_id: dmAD });
+    await world.fence(a);
+    expect(a.events('MESSAGE_DELIVERED', { channel_id: dmAE })).toEqual([]);
+    expect(await undelivered(dmAE)).toEqual([waited, toE].map(String));
+  });
+
   itFailsOnNode('L1 what a RESUME brings them is delivered, too', async () => {
     const { A, E, dmAE } = await createCast();
     const [a, e] = [await world.connect(A), await world.connect(E)];

@@ -309,7 +309,7 @@ select "guild_id" from "guild_members" where "guild_members"."user_id" = $1
 -- 4  dm_recipients_user_idx
 select "channel_id" from "dm_recipients" where "dm_recipients"."user_id" = $1
 -- 5  read_states primary key (user_id, channel_id)
-select "channel_id", "last_message_id", "mention_count" from "read_states" where "read_states"."user_id" = $1
+select "read_states"."channel_id", "read_states"."last_message_id", "read_states"."mention_count", "channels"."guild_id" from "read_states" inner join "channels" on "channels"."id" = "read_states"."channel_id" where "read_states"."user_id" = $1
 -- 6  relationships primary key (user_id, target_id), then a filter on type
 select "target_id" from "relationships" where ("relationships"."user_id" = $1 and "relationships"."type" = 'friend')
 
@@ -404,7 +404,8 @@ SELECT gm.guild_id,
 SELECT channel_id FROM dm_recipients WHERE user_id = $1;
 
 -- A5  read markers
-SELECT channel_id, last_message_id, mention_count FROM read_states WHERE user_id = $1;
+SELECT c.guild_id, r.channel_id, r.last_message_id, r.mention_count
+  FROM read_states r JOIN channels c ON c.id = r.channel_id WHERE r.user_id = $1;
 
 -- A6  friends (for the presence announcement)
 SELECT target_id FROM relationships WHERE user_id = $1 AND type = 'friend';
@@ -568,9 +569,9 @@ whose member rows remain is still in it.
 ### 5.4 `read_state`
 
 L/dto.ts:1076-1082. `{"channelId":"…","lastMessageId":"…" or null,"mentionCount":0}`.
-Every `read_states` row of the person, also for channels they can no longer see,
-that were deleted, or in servers they left. Android merges the list into what it
-has, so leave nothing out.
+The `read_states` rows of the person in channels they see, and in DMs. Joining a
+server leaves one for each channel in it, also for the hidden ones: leave those
+out, as `GET /users/@me/read-states` does.
 
 ### 5.5 `voice_states`
 

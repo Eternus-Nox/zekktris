@@ -150,8 +150,9 @@ async fn add(cx: &Cx, me: Caller) -> Answer {
   outside is ever part of a statement. Each connection prepares a statement once:
   for a short one that saves more than half of the time. That doesn't work through
   a pooler (pgBouncer). A connection notices one by itself when it is opened, and
-  then sends every statement whole. `TimeZone=UTC` on every connection. A test runs
-  every one of them against the migrated database.
+  then sends every statement whole. A statement that counts days or hours says
+  `AT TIME ZONE 'UTC'`: what a connection's own time zone is depends on the server.
+  A test runs every one of them against the migrated database.
 - **Rows**: a small struct per statement. Whole rows only from structs generated
   from the migrated database (`tables.rs`), and never a whole user: the row holds
   the password hash.

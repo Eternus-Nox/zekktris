@@ -154,6 +154,7 @@ impl Someone {
             && self.settle_at.get().is_none()
             && self.recheck_at.get().is_none()
             && !self.new_legacy_session.get()
+            && !self.unsure.get()
             && !self.busy.get()
     }
 }
@@ -717,6 +718,9 @@ impl Shard {
                 commands.push(&["HSET", &key(*user), &self.all.me, &entry]);
                 commands.push(&["PEXPIRE", &key(*user), "90000"]);
                 written.push((*user, someone));
+            } else if someone.unsure.take() {
+                // They have left. The row may say so and nobody been told.
+                self.recompute(*user);
             } else {
                 self.forget_if_idle(*user, &someone);
             }
@@ -869,4 +873,67 @@ async fn write_row(db: &Db, user: i64, old: Row, d: &Decision) -> Result<bool, F
 
 fn row(status: &str, picked: &str, automatic: bool) -> Option<Row> {
     Some(Row { status: Status::parse(status)?, picked: Status::parse(picked)?, automatic })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::common::{Common, ToShard};
+    use crate::config::Config;
+    use crate::guilds::Guilds;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::task::LocalSet;
+    use tokio::time::timeout;
+    use zk_core::{db, redis};
+
+    /// A shard with the test database, after these rows are in it, and without
+    /// Redis.
+    pub async fn shard(rows: &'static str) -> Option<(Rc<Shard>, Events)> {
+        let database = Db::start(&db::for_tests()?, 3);
+        database.rows(&Query { name: "test rows", sql: rows }, &[]).await.unwrap();
+        let set = |name: &str| match name {
+            "DATABASE_URL" | "REDIS_URL" => Some("not used".into()),
+            "JWT_SECRET" => Some("0123456789abcdef0123456789abcdef".into()),
+            _ => None,
+        };
+        let cache = redis::Redis::start(redis::Address::parse("redis://127.0.0.1:1").unwrap());
+        let (guilds, config) = (Guilds::start(database.clone(), Arc::default()), Config::read(set).unwrap());
+        let all = Common::new(config, Default::default(), String::new(), database, cache, guilds, Arc::default(), 9);
+        let (inbox, events) = unbounded_channel();
+        all.set_shards(vec![inbox]);
+        Some((Shard::new(0, Arc::new(all)), Events(events)))
+    }
+
+    /// What the shard tells everyone.
+    pub struct Events(UnboundedReceiver<ToShard>);
+
+    impl Events {
+        /// Waits for one with this in it.
+        pub async fn bring(&mut self, text: &str) {
+            let find = async {
+                while let Some(what) = self.0.recv().await {
+                    if matches!(what, ToShard::Event(e) if &*e.name == text || e.data().is_some_and(|d| d.contains(text))) {
+                        return;
+                    }
+                }
+            };
+            timeout(Duration::from_secs(5), find).await.expect(text);
+        }
+    }
+
+    #[tokio::test]
+    async fn others_hear_of_a_leaver_though_writing_it_seemed_to_fail() {
+        let rows = "INSERT INTO users (id, email, username, display_name, password_hash, status) \
+                    VALUES (101, '101', '101', '', '', 'offline') ON CONFLICT (id) DO UPDATE SET status = 'offline'";
+        let Some((shard, mut events)) = shard(rows).await else { return };
+        let someone = shard.people.of(101);
+        someone.told.set(Some((Status::Online, Status::Online)));
+        someone.unsure.set(true); // as after an error
+        shard.forget_if_idle(101, &someone);
+        let beat = async {
+            shard.beat_for(&[101]).await;
+            events.bring(r#"{"user_id":"101","status":"offline"}"#).await;
+        };
+        LocalSet::new().run_until(beat).await;
+    }
 }

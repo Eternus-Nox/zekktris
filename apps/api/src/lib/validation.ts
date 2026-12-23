@@ -25,6 +25,9 @@ export const snowflakeSchema = z
   .string()
   .refine(isSnowflake, { message: 'Invalid snowflake id' });
 
+/** A time in UTC. (Postgres knows no year 0.) */
+export const timeSchema = z.string().datetime({ abort: true }).regex(/^(?!0000)/, 'Invalid ISO datetime');
+
 export const emailSchema = z
   .string()
   .trim()

@@ -3,6 +3,7 @@
  * ---------------
  * - requestId: assigns or honors X-Request-Id; sets it on context and response.
  * - accessLog: one log line per request with status, latency, method, path.
+ * - underWay: remembers the requests being answered, for allAnswered().
  * - errorHandler: turns thrown AppErrors into JSON responses; everything else
  *   becomes a 500 with the message hidden in production.
  *
@@ -86,6 +87,23 @@ export const accessLog: MiddlewareHandler = async (c, next) => {
   else if (status >= 400) log.warn('http', fields);
   else log.info('http', fields);
 };
+
+// ── underWay ───────────────────────────────────────────────────────────────
+
+const answering = new Set<Promise<void>>();
+
+export const underWay: MiddlewareHandler = async (_c, next) => {
+  const work = next().finally(() => answering.delete(work));
+  answering.add(work);
+  await work;
+};
+
+/** Waits for the requests under way. One goes on when its connection ends, and
+ *  may still have to tell what it changed: closing the server waits for the
+ *  connections only. */
+export async function allAnswered(): Promise<void> {
+  await Promise.allSettled(answering);
+}
 
 // ── errorHandler ───────────────────────────────────────────────────────────
 //

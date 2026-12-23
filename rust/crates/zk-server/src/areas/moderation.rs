@@ -26,6 +26,13 @@ pub const ROUTES: &[Route] = routes![
     GET "/api/v1/guilds/:guildId/reports" => person(reports),
 ];
 
+/// What a message said is only for those who can read it where it was written,
+/// also where it is quoted. Whether someone can, by the channel.
+async fn reader(db: &Connection, guild: Id, me: Id) -> Result<impl Fn(Option<Id>) -> bool, Refusal> {
+    let view = view(db, guild, me, Some(READ_MESSAGE_HISTORY)).await?;
+    Ok(move |channel: Option<Id>| view.as_ref().is_some_and(|v| v.rights.may(ADMINISTRATOR) || channel.is_some_and(|c| v.channels.contains(&c))))
+}
+
 /// The server in the path, for someone who may do one of these things in it.
 async fn server_for(cx: &Cx, me: Id, permissions: &[Permission]) -> Result<(Connection, Id), Refusal> {
     let guild = cx.path_id("guildId")?;
@@ -85,6 +92,12 @@ row! {
         changes: Option<Json>,
         reason: Option<String>,
         created_at: Millis,
+        /// The changes without the message that AutoMod quotes in them, and
+        /// where that was written.
+        #[serde(skip)]
+        unquoted: Option<Json>,
+        #[serde(skip)]
+        quoted_from: Option<Id>,
     }
 }
 
@@ -95,7 +108,14 @@ struct Entry {
     actor: Option<Arc<PublicUser>>,
 }
 
-async fn with_actors(db: &Connection, stored: Vec<StoredEntry>) -> Result<Vec<Entry>, Refusal> {
+/// The entries as this reader may see them.
+async fn entries(db: &Connection, guild: Id, me: Id, mut stored: Vec<StoredEntry>) -> Result<Vec<Entry>, Refusal> {
+    if stored.iter().any(|e| e.unquoted.is_some()) {
+        let reads = reader(db, guild, me).await?;
+        for entry in stored.iter_mut().filter(|e| e.unquoted.is_some() && !reads(e.quoted_from)) {
+            entry.changes = entry.unquoted.take();
+        }
+    }
     let people = people(db, &distinct(stored.iter().map(|e| e.actor_id))).await?;
     Ok(stored.into_iter().map(|stored| Entry { actor: stored.actor_id.and_then(|id| people.get(&id).cloned()), stored }).collect())
 }
@@ -103,7 +123,9 @@ async fn with_actors(db: &Connection, stored: Vec<StoredEntry>) -> Result<Vec<En
 macro_rules! entries_of {
     ($rest:literal) => {
         concat!(
-            "SELECT id, guild_id, actor_id, action, target_type::text AS target_type, target_id, changes, reason, created_at
+            "SELECT id, guild_id, actor_id, action, target_type::text AS target_type, target_id, changes, reason, created_at,
+  CASE WHEN changes ? 'snippet' THEN changes - 'snippet' END AS unquoted,
+  CASE WHEN changes ? 'snippet' THEN (changes ->> 'channelId')::int8 END AS quoted_from
 FROM audit_log_entries WHERE guild_id = $1 ",
             $rest
         )
@@ -127,7 +149,7 @@ async fn audit_log(cx: &Cx, me: Id) -> Answer {
     let (db, _) = server_for(cx, me, &[VIEW_AUDIT_LOG]).await?;
     let which = [(&guild as _, Type::INT8), (&before as _, Type::INT8), (&actions as _, Type::TEXT), (&actor as _, Type::INT8), (&limit as _, Type::INT8)];
     let stored = db.all(&ENTRIES, which).await?;
-    ok_with("entries", &with_actors(&db, stored).await?)
+    ok_with("entries", &entries(&db, guild, me, stored).await?)
 }
 
 const MOST_ENTRIES: i64 = 10_000;
@@ -147,7 +169,7 @@ async fn whole_audit_log(cx: &Cx, me: Id) -> Answer {
     let (db, guild_id) = server_for(cx, me, &[VIEW_AUDIT_LOG]).await?;
     let stored: Vec<StoredEntry> = db.all(&ALL_ENTRIES, [(&guild_id, Type::INT8), (&MOST_ENTRIES, Type::INT8)]).await?;
     let truncated = stored.len() as i64 >= MOST_ENTRIES;
-    ok(&WholeLog { exported_at: Millis::now(), guild_id, truncated, entries: with_actors(&db, stored).await? })
+    ok(&WholeLog { exported_at: Millis::now(), guild_id, truncated, entries: entries(&db, guild_id, me, stored).await? })
 }
 
 // ── Rules, and roles for a reaction ─────────────────────────────────────────
@@ -242,6 +264,7 @@ struct Report {
     target_user: Option<Arc<PublicUser>>,
 }
 
+/// Nobody is shown those about themselves, or who filed them.
 const REPORTS: Query = Query {
     name: "reports",
     sql: "
@@ -249,6 +272,7 @@ SELECT id, guild_id, reporter_id, target_type, target_user_id, message_id, chann
   handled_at, resolution_note, created_at
 FROM reports
 WHERE guild_id = $1 AND ($2 = 'all' OR status = $2) AND ($3::text IS NULL OR target_type = $3) AND id < $4
+  AND target_user_id IS DISTINCT FROM $6
 ORDER BY id DESC LIMIT $5",
 };
 
@@ -256,7 +280,10 @@ row! {
     struct Open { reports: i64 }
 }
 
-const OPEN: Query = Query { name: "open reports", sql: "SELECT count(*) AS reports FROM reports WHERE guild_id = $1 AND status = 'open'" };
+const OPEN: Query = Query {
+    name: "open reports",
+    sql: "SELECT count(*) AS reports FROM reports WHERE guild_id = $1 AND status = 'open' AND target_user_id IS DISTINCT FROM $2",
+};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,14 +302,11 @@ async fn reports(cx: &Cx, me: Id) -> Answer {
     query.done()?;
 
     let (db, _) = server_for(cx, me, MODERATORS).await?;
-    let which = [(&guild as _, Type::INT8), (&status as _, Type::TEXT), (&about as _, Type::TEXT), (&before as _, Type::INT8), (&limit as _, Type::INT8)];
-    let (stored, open) = try_join!(db.all(&REPORTS, which), db.one(&OPEN, [(&guild, Type::INT8)]))?;
+    let which = [(&guild as _, Type::INT8), (&status as _, Type::TEXT), (&about as _, Type::TEXT), (&before as _, Type::INT8), (&limit as _, Type::INT8), (&me as _, Type::INT8)];
+    let (stored, open) = try_join!(db.all(&REPORTS, which), db.one(&OPEN, [(&guild, Type::INT8), (&me, Type::INT8)]))?;
     let (mut stored, open): (Vec<StoredReport>, Option<Open>) = (stored, open);
-    // What a reported message said is only for those who can read it where it
-    // was written.
     if stored.iter().any(|r| r.message_content.is_some()) {
-        let view = view(&db, guild, me, Some(READ_MESSAGE_HISTORY)).await?;
-        let reads = |channel: Option<Id>| view.as_ref().is_some_and(|v| v.rights.may(ADMINISTRATOR) || channel.is_some_and(|c| v.channels.contains(&c)));
+        let reads = reader(&db, guild, me).await?;
         for report in &mut stored {
             report.message_content.take_if(|_| !reads(report.channel_id));
         }

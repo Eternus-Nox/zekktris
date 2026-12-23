@@ -14,14 +14,19 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zk_core::bus::{Audience, Publisher};
 use zk_core::db::Db;
+use zk_core::random;
 use zk_core::redis::Redis;
 use zk_core::token::Verifier;
 
 /// Queries of many requests share a connection, so this is plenty.
 const DATABASE_CONNECTIONS: usize = 4;
+/// A search can take a second or more, and what comes after it on its
+/// connection waits. On these they hold up only each other.
+const FOR_SEARCHES: usize = 2;
 
 pub struct App {
     pub db: Db,
+    pub searches: Db,
     pub redis: Redis,
     pub bus: Arc<Publisher>,
     pub verifier: Verifier,
@@ -39,7 +44,8 @@ impl App {
         let redis = Redis::start(config.redis);
         App {
             db: Db::start(&config.database, DATABASE_CONNECTIONS),
-            bus: Publisher::start(redis.clone()),
+            searches: Db::start(&config.database, FOR_SEARCHES),
+            bus: Publisher::start(redis.clone(), random::uuid()),
             redis,
             verifier: Verifier::new(&config.jwt_secret),
             pictures: Pictures::new(&config.jwt_secret, &config.public_url),
@@ -74,6 +80,23 @@ impl App {
     }
 }
 
+#[cfg(test)]
+impl App {
+    /// With the database for tests, when there is one. Nobody is at Redis.
+    pub fn for_tests() -> Option<Arc<App>> {
+        let config = AppConfig {
+            database: zk_core::db::for_tests()?,
+            redis: zk_core::redis::Address::parse("redis://127.0.0.1:1").unwrap(),
+            jwt_secret: "x".into(),
+            public_url: String::new(),
+            registration: String::new(),
+            source_code: String::new(),
+            development: false,
+        };
+        Some(Arc::new(App::start(config, &[])))
+    }
+}
+
 /// Work that goes on to its end, whatever becomes of who asked for it. The
 /// program waits for it before it stops.
 pub struct Tasks(watch::Sender<()>);
@@ -95,5 +118,27 @@ impl Tasks {
 
     pub async fn ended(&self) {
         self.0.closed().await;
+    }
+
+    pub fn have_ended(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn tasks_have_ended_when_the_last_one_has() {
+        let tasks = Tasks::default();
+        assert!(tasks.have_ended());
+        let (go, wait) = oneshot::channel();
+        let work = tasks.run(wait);
+        assert!(!tasks.have_ended());
+        go.send(()).unwrap();
+        work.await.unwrap().unwrap();
+        assert!(tasks.have_ended());
     }
 }

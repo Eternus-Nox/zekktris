@@ -27,7 +27,7 @@ const instance: Story = {
   more(world) {
     for (const [key, value] of [
       ['monetize.stream.p1080', 'legend'], ['monetize.stream.k2', 'none'], ['monetize.stream.k4', 'gold'], ['monetize.stream.fps60', 'guardian'], ['monetize.camera.p1080', 'scout'],
-      ['monetize.camera.fps60', 'legend'], ['upload.cap_mb.free', '25'], ['upload.cap_mb.scout', '0'], ['upload.cap_mb.guardian', ' 1e3 '], ['upload.cap_mb.legend', '2.5'],
+      ['monetize.camera.k4', null], ['monetize.camera.fps60', 'legend'], ['upload.cap_mb.free', '25'], ['upload.cap_mb.scout', '0'], ['upload.cap_mb.guardian', ' 1e3 '], ['upload.cap_mb.legend', '2.5'],
     ] as const) {
       world.add('instance_settings', { key, value });
     }

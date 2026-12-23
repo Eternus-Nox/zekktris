@@ -21,6 +21,14 @@ pub fn uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
+/// `len` characters that are fine in a URL. (The alphabet of nanoid.)
+pub fn text(len: usize) -> String {
+    const ALPHABET: &[u8; 64] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
+    let mut bytes = vec![0; len];
+    getrandom::fill(&mut bytes).expect("the system's random source");
+    bytes.iter().map(|b| char::from(ALPHABET[usize::from(b & 63)])).collect()
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -39,5 +47,12 @@ mod tests {
         }
         assert_ne!(uuid(), uuid());
         assert_eq!(hex().len(), 32);
+    }
+
+    #[test]
+    fn a_text_uses_its_whole_alphabet() {
+        let t = text(10_000);
+        assert!(t.len() == 10_000 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        assert_eq!(t.bytes().collect::<std::collections::BTreeSet<_>>().len(), 64);
     }
 }

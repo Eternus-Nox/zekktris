@@ -5,13 +5,24 @@
  * person's own devices show the server and get its events from the one until
  * the other; everyone who is in it sees them arrive and leave.
  */
+import { errors } from '../errors';
 import * as dispatch from '../gateway/dispatch';
 import { leftVoiceStateDTO, toGuild, toGuildMember } from '../lib/dto';
+import { RateLimiter } from '../lib/rateLimit';
 import * as guilds from './guilds';
 import * as members from './members';
 import * as permissions from './permissions';
 import * as voice from './voice';
 import * as welcome from './welcome';
+
+// Every member hears of each join, and a greeting may be posted for it.
+const joinsByUser = new RateLimiter(30, 10 * 60_000, 'guild-join');
+
+/** Before someone gets into a server by themselves. */
+export async function limitJoins(userId: bigint): Promise<void> {
+  const r = await joinsByUser.consume(userId.toString());
+  if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
+}
 
 /** By an invite, on the discovery page, or with a parent's yes. */
 export async function announceJoin(guildId: bigint, userId: bigint): Promise<void> {

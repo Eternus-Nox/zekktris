@@ -23,7 +23,7 @@ import { RateLimiter } from '../lib/rateLimit';
 import { snowflakeSchema } from '../lib/validation';
 import { toGuild } from '../lib/dto';
 import * as discovery from '../services/discovery';
-import { announceJoin } from '../services/joins';
+import { announceJoin, limitJoins } from '../services/joins';
 import * as guilds from '../services/guilds';
 import { db, schema } from '../db';
 import { and, eq, asc, isNull } from 'drizzle-orm';
@@ -38,7 +38,7 @@ export const discoveryRouter = new Hono();
 // ── List / search ────────────────────────────────────────────────────────
 
 const listQuerySchema = z.object({
-  q: z.string().optional(),
+  q: z.string().max(200).optional(),
   category: z.string().optional(),
   offset: z.coerce.number().int().min(0).optional(),
 });
@@ -88,6 +88,7 @@ discoveryRouter.post(
     const userId = requireUserId(c);
     const guildId = BigInt(c.req.valid('param').guildId);
 
+    await limitJoins(userId);
     const result = await discovery.joinPublic({ guildId, userId });
 
     // Find a channel to land the user on. Pick the first text channel

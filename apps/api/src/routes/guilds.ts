@@ -32,6 +32,7 @@ import {
   nicknameSchema,
   bioSchema,
   cdnPathOrNullSchema,
+  timeSchema,
 } from '../lib/validation';
 import {
   toGuild,
@@ -66,6 +67,7 @@ import {
   assertAnyGuildPermission,
   assertCanManageRole,
   assertCanManageMember,
+  limitPermissionChanges,
   assertChannelPermission,
   computeMemberGuildPermissions,
   computeMemberChannelPermissions,
@@ -1320,6 +1322,7 @@ guildsRouter.patch(
   validate('json', patchRoleSchema),
   async (c) => {
     const userId = requireUserId(c);
+    await limitPermissionChanges(userId);
     const { guildId: gid, roleId: rid } = c.req.valid('param');
     const guildId = BigInt(gid);
     const roleId = BigInt(rid);
@@ -1381,6 +1384,7 @@ guildsRouter.delete(
   ),
   async (c) => {
     const userId = requireUserId(c);
+    await limitPermissionChanges(userId);
     const { guildId: gid, roleId: rid } = c.req.valid('param');
     const guildId = BigInt(gid);
     const roleId = BigInt(rid);
@@ -1839,8 +1843,9 @@ guildsRouter.get(
       actionPrefix: q.actionPrefix,
       actorId: q.actorId ? BigInt(q.actorId) : undefined,
     });
+    const shown = await reports.redactQuotes(guildId, userId, rows);
     return c.json({
-      entries: rows.map((r) => toAuditLogEntry(r.entry, r.actor)),
+      entries: shown.map((r) => toAuditLogEntry(r.entry, r.actor)),
     });
   },
 );
@@ -1861,11 +1866,12 @@ guildsRouter.get(
     const { listAuditEntriesForExport } = await import('../services/audit');
     const { toAuditLogEntry } = await import('../lib/dto');
     const rows = await listAuditEntriesForExport(guildId, cap);
+    const shown = await reports.redactQuotes(guildId, userId, rows);
     return c.json({
       exportedAt: new Date().toISOString(),
       guildId: guildId.toString(),
       truncated: rows.length >= cap,
-      entries: rows.map((r) => toAuditLogEntry(r.entry, r.actor)),
+      entries: shown.map((r) => toAuditLogEntry(r.entry, r.actor)),
     });
   },
 );
@@ -2095,12 +2101,13 @@ guildsRouter.get(
     await assertAnyGuildPermission(guildId, userId, ...MOD_PERMS);
     const q = c.req.valid('query');
     const rows = await reports.listReports(guildId, {
+      viewerId: userId,
       status: q.status ?? 'open',
       targetType: q.targetType,
       before: q.before ? BigInt(q.before) : undefined,
       limit: q.limit,
     });
-    const openCount = await reports.countOpenReports(guildId);
+    const openCount = await reports.countOpenReports(guildId, userId);
     // A message snapshot goes only to a moderator who can read its channel.
     const access = rows.some((r) => r.report.messageContent !== null)
       ? await reports.snapshotAccessFor(guildId, userId)
@@ -2151,12 +2158,11 @@ guildsRouter.patch(
       .from(schema.reports)
       .where(and(eq(schema.reports.guildId, guildId), eq(schema.reports.id, reportId)))
       .limit(1);
-    if (!report) throw errors.notFound('Report');
+    if (!report || report.targetUserId === userId) throw errors.notFound('Report');
 
     if (moderation === 'ban') {
       const targetId = report.targetUserId;
       if (targetId === null) throw errors.badRequest('This report has no user to ban');
-      if (targetId === userId) throw errors.badRequest('You cannot ban yourself');
       await assertGuildPermission(guildId, userId, Permissions.BAN_MEMBERS);
       await assertCanManageMember(guildId, userId, targetId);
       await bans.banMember({
@@ -2487,7 +2493,7 @@ const locationKindSchema = z.enum(['voice_channel', 'external']);
 const eventStatusSchema = z.enum(['scheduled', 'active', 'completed', 'canceled']);
 const rsvpStatusSchema = z.enum(['going', 'maybe', 'declined']);
 // Coerce ISO strings to Date; reject malformed.
-const isoDateSchema = z.string().datetime().transform((s) => new Date(s));
+const isoDateSchema = timeSchema.transform((s) => new Date(s));
 
 const createEventSchema = z.object({
   name: eventNameSchema,

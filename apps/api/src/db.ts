@@ -18,6 +18,13 @@ const { db, client } = createDb(env.DATABASE_URL, {
   prepare: env.DB_PREPARED,
 });
 
+/** For searches: one can take a second or more, and what comes after it on its
+ *  connection waits. On these they hold up only each other. */
+const { db: searchDb, client: searchClient } = createDb(env.DATABASE_URL, {
+  max: 2,
+  prepare: env.DB_PREPARED,
+});
+
 log.info('database client initialized', {
   // The connection string contains credentials; only log the host portion.
   host: safeHost(env.DATABASE_URL),
@@ -32,12 +39,12 @@ function safeHost(url: string): string {
   }
 }
 
-export { db, client };
+export { db, searchDb, client };
 export * as schema from '@zekktris/db/schema';
 
 /** Gracefully close the db connection. Call on SIGTERM / SIGINT. */
 export async function closeDb(): Promise<void> {
-  await client.end({ timeout: 5 });
+  await Promise.all([client.end({ timeout: 5 }), searchClient.end({ timeout: 5 })]);
   log.info('database client closed');
 }
 

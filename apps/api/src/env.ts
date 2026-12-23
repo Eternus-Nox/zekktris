@@ -627,5 +627,6 @@ export const env: Env = loadEnv();
 export const isProd = env.NODE_ENV === 'production';
 export const isDev = env.NODE_ENV === 'development';
 export const isTest = env.NODE_ENV === 'test';
-/** zk-server has PORT and passes on to this process (zkServer.ts). */
-export const behindZkServer = env.GATEWAY === 'external' && env.RUST_AREAS.trim() !== '';
+/** zk-server has PORT and passes on to this process (zkServer.ts). It makes ids
+ *  of its own, with the worker numbers from 512 on (cluster.ts). */
+export const behindZkServer = env.GATEWAY === 'external' && env.RUST_AREAS.trim() !== '' && env.WORKER_ID < 512;

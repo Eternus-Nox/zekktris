@@ -24,7 +24,7 @@ pub fn iso(unix_ms: i64) -> String {
 }
 
 /// The other way round. `None` for a time written in another way, and for one
-/// that there isn't.
+/// that there isn't (nor is there a year 0, for Postgres).
 pub fn from_iso(text: &str) -> Option<i64> {
     let number = |at: std::ops::Range<usize>| text.get(at)?.parse::<u32>().ok().map(i64::from);
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
@@ -33,7 +33,7 @@ pub fn from_iso(text: &str) -> Option<i64> {
     let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
     let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + day - 1 - 719_468;
     let ms = (((days * 24 + number(11..13)?) * 60 + number(14..16)?) * 60 + number(17..19)?) * 1000 + number(20..23)?;
-    (iso(ms) == text).then_some(ms)
+    (year > 0 && iso(ms) == text).then_some(ms)
 }
 
 /// Year, month and day of a day counted from 1970-01-01. (Howard Hinnant's
@@ -73,7 +73,7 @@ mod tests {
     fn reads_only_what_it_writes() {
         for days in -800_000..2_900_000 {
             let ms = days * 86_400_000 + 3_723_004;
-            assert_eq!(from_iso(&iso(ms)), (days >= -719_528).then_some(ms), "{}", iso(ms));
+            assert_eq!(from_iso(&iso(ms)), (days >= -719_162).then_some(ms), "{}", iso(ms));
         }
         for text in [
             "", "2026", "2026-12-22", "2026-12-22T07:05:09Z", "2026-12-22T07:05:09.040+00:00", "2026-12-22 07:05:09.040Z", "2026-02-29T00:00:00.000Z",

@@ -35,8 +35,9 @@ const closely: Story = {
 const pages: Story = {
   name: 'servers: page after page',
   async tell({ get, town }) {
-    const { olga, nick, mona, garden, roles, events } = town;
+    const { olga, nick, mona, garden, meadow, roles, events } = town;
     for (const query of ['limit=2', `after=${nick.id}`, `after=${nick.id}&limit=3`, 'limit=1000', 'limit=1001', 'after=0']) await get(nick, `/guilds/${garden}/members?${query}`);
+    await get(nick, `/guilds/${meadow}/members`);
     const { json } = await get(olga, `/guilds/${garden}/audit-log?limit=2`);
     const last = (json as { entries: Array<{ id: string }> }).entries.at(-1)!.id;
     const prefixes = ['member', 'member.', 'role', '%25', 'member_', 'x', '%5C', ''].map((text) => `actionPrefix=${text}`);
@@ -57,7 +58,7 @@ const pages: Story = {
 const discovery: Story = {
   name: 'servers: to join',
   async tell({ get, town }) {
-    const texts = ['', '%20', 'meadow', 'MEADOW', 'flower', '100%25', '_', 'come_in', '%5C', 'pond', 'nothing', '%20pond%20', '%C3%A9'].map((q) => `q=${q}`);
+    const texts = ['', '%20', 'meadow', 'MEADOW', 'flower', '100%25', '_', 'come_in', '%5C', 'pond', 'nothing', '%20pond%20', '%C3%A9', 'x'.repeat(200), 'x'.repeat(201)].map((q) => `q=${q}`);
     const categories = ['Music', 'music', '%20Music%20', 'Other', 'Gaming', 'Nothing', ''].map((category) => `category=${category}`);
     for (const query of ['', ...texts, ...categories, 'q=meadow&category=Music', 'q=pond&category=Other', 'offset=1', 'offset=24', 'offset=100000', 'offset=9007199254740991']) {
       await get(town.nick, `/discovery?${query}`);

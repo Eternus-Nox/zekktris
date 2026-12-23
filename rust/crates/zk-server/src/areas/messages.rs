@@ -103,7 +103,7 @@ WITH viewed AS (
 )
 SELECT author_id, array_agg(id ORDER BY id) AS message_ids FROM viewed
 WHERE author_id IS NOT NULL AND coalesce((SELECT dm_read_receipts_enabled FROM users WHERE id = $3), true)
-GROUP BY author_id",
+GROUP BY author_id ORDER BY min(id)",
 };
 
 #[derive(Serialize)]
@@ -179,7 +179,7 @@ async fn who_reacted(cx: &Cx, me: Id) -> Answer {
     query.done()?;
 
     let db = cx.db.connection().await?;
-    seen(&db, channel, me).await?;
+    readable(&db, channel, me).await?;
     let asked = [(&channel as _, Type::INT8), (&message as _, Type::INT8), (&emoji as _, Type::TEXT), (&after as _, Type::INT8), (&limit as _, Type::INT8)];
     let reacted: Vec<Reacted> = db.all(&REACTED, asked).await?;
     if reacted.is_empty() {
