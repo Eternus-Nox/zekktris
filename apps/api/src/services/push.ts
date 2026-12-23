@@ -192,7 +192,8 @@ export async function listSubscriptions(userId: bigint) {
   return db
     .select()
     .from(schema.pushSubscriptions)
-    .where(eq(schema.pushSubscriptions.userId, userId));
+    .where(eq(schema.pushSubscriptions.userId, userId))
+    .orderBy(asc(schema.pushSubscriptions.createdAt), asc(schema.pushSubscriptions.id));
 }
 
 /**
@@ -308,7 +309,7 @@ export async function listDeviceTokens(userId: bigint) {
     .select()
     .from(schema.apnsDeviceTokens)
     .where(eq(schema.apnsDeviceTokens.userId, userId))
-    .orderBy(asc(schema.apnsDeviceTokens.createdAt));
+    .orderBy(asc(schema.apnsDeviceTokens.createdAt), asc(schema.apnsDeviceTokens.id));
 }
 
 /** Delete one of the user's native push tokens by row id. False when the user

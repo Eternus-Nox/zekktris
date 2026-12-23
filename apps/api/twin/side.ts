@@ -398,6 +398,7 @@ export class Side {
     }
     const same = (a: Json | undefined, b: Json | undefined) => JSON.stringify(a) === JSON.stringify(b);
     return [...rows.values()].flatMap(({ table, key, before, row }) => {
+      if (!before && !row) return []; // Made and gone again.
       const changed = Object.keys(row ?? before!).filter((column) => !same(before?.[column], row?.[column]));
       return changed.length ? [{ table, key, row, changed, made: before === null }] : [];
     });

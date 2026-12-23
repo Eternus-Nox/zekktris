@@ -3218,6 +3218,7 @@ messagesRouter.post(
       await enforceGuildParticipationGates(ctx.channel.guildId, userId);
     }
     const { channelId, messageId, authorId } = await polls.vote({
+      channelId: ctx.channel.id,
       pollId: BigInt(params.pollId),
       optionId: BigInt(params.optionId),
       userId,
@@ -3248,12 +3249,14 @@ messagesRouter.delete(
   async (c) => {
     const userId = requireUserId(c);
     const params = c.req.valid('param');
-    const { channelId, messageId } = await polls.removeVote({
+    const ctx = await loadChannelContext(BigInt(params.channelId), userId);
+    const { channelId, messageId, removed } = await polls.removeVote({
+      channelId: ctx.channel.id,
       pollId: BigInt(params.pollId),
       optionId: BigInt(params.optionId),
       userId,
     });
-    await broadcastPollUpdate(channelId, messageId);
+    if (removed) await broadcastPollUpdate(channelId, messageId);
     return c.body(null, 204);
   },
 );
