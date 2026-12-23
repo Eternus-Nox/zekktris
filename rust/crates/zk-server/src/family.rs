@@ -31,14 +31,14 @@ row! {
     pub struct Limits {
         #[serde(skip)]
         whose: Id,
-        can_add_friends: bool,
-        can_remove_friends: bool,
+        pub can_add_friends: bool,
+        pub can_remove_friends: bool,
         allow_voice: bool,
         allow_video: bool,
         allow_stream: bool,
         allow_create_guild: bool,
         allow_join_guilds: bool,
-        allow_messaging: bool,
+        pub allow_messaging: bool,
         /// With whom they may write: `all`, `friends` or `none`.
         dm_policy: String,
         filter_profanity: bool,

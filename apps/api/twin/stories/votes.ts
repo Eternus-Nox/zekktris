@@ -3,8 +3,8 @@ import type { Person, Town, World } from '../world';
 
 const HOUR = 3_600_000;
 
-const people = ({ olga, mona, nick, nora, pete, timo, otto, bea, kid, stan, mute, hush, bob, ban, lena, family }: Town) =>
-  [olga, mona, nick, nora, pete, timo, otto, bea, kid, stan, mute, hush, bob, family.kim, ban, lena, null];
+const people = ({ olga, mona, nick, nora, pete, timo, otto, bea, kid, stan, mute, hush, ban, lena, family }: Town) =>
+  [olga, mona, nick, nora, pete, timo, otto, bea, kid, stan, mute, hush, family.kim, ban, lena, null];
 
 /** Asks "What now?", with three things to choose from. */
 function ask(world: World, channel: string, by: Person | null, more = {}, message = {}): string {
@@ -25,23 +25,25 @@ const polls = (world: World) => {
   }));
 };
 
+const manyPolls: Story['more'] = (world, { mona, nick, nora, otto, olga, dan, channels, thread, dms, hook }) => {
+  const several = { multiple_choice: true };
+  for (const channel of [channels.general, channels.club, channels.lobby, channels.link, channels.gone, channels.voice, thread]) ask(world, channel, mona);
+  ask(world, channels.general, nick, { expires_at: world.at(-1000) });
+  ask(world, channels.general, nick, { closed_at: world.at(-1000), ...several });
+  ask(world, channels.general, nick, several, { deleted_at: world.at(-1000) });
+  ask(world, channels.general, otto, several, { expires_at: world.at(-1000), expire_after_seconds: 60 });
+  ask(world, channels.general, null);
+  ask(world, channels.general, olga, {}, { webhook_id: hook });
+  ask(world, dms.open, nick);
+  ask(world, dms.group, nora, several);
+  ask(world, dms.blocked, nora);
+  ask(world, dms.silent, dan);
+  ask(world, dms.child, nick, several);
+};
+
 const everywhere: Story = {
   name: 'votes: everyone in every poll',
-  more(world, { mona, nick, nora, otto, olga, dan, channels, thread, dms, hook }) {
-    const several = { multiple_choice: true };
-    for (const channel of [channels.general, channels.club, channels.lobby, channels.link, channels.gone, channels.voice, thread]) ask(world, channel, mona);
-    ask(world, channels.general, nick, { expires_at: world.at(-1000) });
-    ask(world, channels.general, nick, { closed_at: world.at(-1000), ...several });
-    ask(world, channels.general, nick, several, { deleted_at: world.at(-1000) });
-    ask(world, channels.general, otto, several, { expires_at: world.at(-1000), expire_after_seconds: 60 });
-    ask(world, channels.general, null);
-    ask(world, channels.general, olga, {}, { webhook_id: hook });
-    ask(world, dms.open, nick);
-    ask(world, dms.group, nora, several);
-    ask(world, dms.blocked, nora);
-    ask(world, dms.silent, dan);
-    ask(world, dms.child, nick, several);
-  },
+  more: manyPolls,
   async tell({ get, post, delete: remove, world, town }) {
     for (const { id, channel, options } of polls(world)) {
       const vote = (n: number) => `/channels/${channel}/polls/${id}/options/${options[n]}/vote`;
@@ -53,6 +55,20 @@ const everywhere: Story = {
         if (n % 4 !== 1) await remove(who, vote(n % 3));
       }
       await get(town.olga, `/channels/${channel}/messages?limit=20`);
+    }
+  },
+};
+
+/** By itself: Node answers a bot on either side, and each program looks once a
+ *  minute by its own clock whether somebody has earned a badge. */
+const bot: Story = {
+  name: 'votes: a bot in every poll',
+  more: manyPolls,
+  async tell({ post, delete: remove, world, town: { bob } }) {
+    for (const { id, channel, options } of polls(world)) {
+      const [first, second] = options.map((option) => `/channels/${channel}/polls/${id}/options/${option}/vote`);
+      for (const vote of [first!, first!, second!]) await post(bob, vote);
+      for (const vote of [first!, second!, second!]) await remove(bob, vote);
     }
   },
 };
@@ -113,4 +129,4 @@ const news: Story = {
   },
 };
 
-export default [everywhere, elsewhere, news] satisfies Story[];
+export default [everywhere, bot, elsewhere, news] satisfies Story[];

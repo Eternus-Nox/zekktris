@@ -87,7 +87,7 @@ impl Browsers {
                     (header::ACCEPT, "*/*"),
                     (header::USER_AGENT, "Zekktris/1.0"),
                 ];
-                outside.post_public(&to, &headers, body.into(), PATIENCE).await.map_err(|why| why.as_str())
+                outside.post(&to, &headers, body.into(), PATIENCE).await.map_err(|why| why.as_str())
             }
             Err(why) => Err(why),
         };

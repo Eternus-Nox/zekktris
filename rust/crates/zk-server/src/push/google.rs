@@ -1,6 +1,7 @@
 //! Phones with Android (FCM, apps/api/src/services/fcm.ts).
 
 use super::keys::Key;
+use super::service::Service;
 use super::{Notification, Outcome};
 use crate::outside::Outside;
 use hyper::StatusCode;
@@ -10,11 +11,8 @@ use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use url::Url;
 use zk_core::time::unix_ms;
 
-const PATIENCE: Duration = Duration::from_secs(10);
-const TOKENS: &str = "https://oauth2.googleapis.com/token";
 /// Where there was no token, nobody else has to ask for a moment.
 const PAUSE: Duration = Duration::from_secs(5);
 
@@ -33,16 +31,24 @@ impl Settings {
 pub struct Google {
     email: String,
     key: Key,
-    messages: Url,
+    messages: Service,
+    path: String,
+    tokens: Service,
     /// What Google knows us by, or why there is nothing, and until when.
     access: Mutex<Option<(Result<String, String>, Instant)>>,
 }
 
 impl Google {
     pub fn new(Settings { project, email, key }: Settings) -> Option<Google> {
-        let messages = Url::parse(&format!("https://fcm.googleapis.com/v1/projects/{project}/messages:send"));
-        match Key::rs256(&key).and_then(|key| Ok((key, messages.map_err(|e| e.to_string())?))) {
-            Ok((key, messages)) => Some(Google { email, key, messages, access: Mutex::default() }),
+        match Key::rs256(&key) {
+            Ok(key) => Some(Google {
+                email,
+                key,
+                messages: Service::new("https://fcm.googleapis.com"),
+                path: format!("/v1/projects/{project}/messages:send"),
+                tokens: Service::new("https://oauth2.googleapis.com"),
+                access: Mutex::default(),
+            }),
             Err(why) => {
                 log!(Warn, "push: cannot read the key for Google", err = why);
                 None
@@ -59,7 +65,7 @@ impl Google {
             }
         };
         let headers = [(AUTHORIZATION, authorization.as_str()), (CONTENT_TYPE, "application/json")];
-        let (status, why, gone) = match outside.post(&self.messages, &headers, message(what, device).into(), PATIENCE).await {
+        let (status, why, gone) = match self.messages.post(outside, &self.path, &headers, message(what, device)).await {
             Ok(answer) if answer.status.is_success() => return Outcome::Arrived,
             Ok(answer) => {
                 let refused = serde_json::from_slice::<Refused>(&answer.body).unwrap_or_default().error;
@@ -95,12 +101,11 @@ impl Google {
         }
         let now = unix_ms() / 1000;
         let claims = json!({
-            "scope": "https://www.googleapis.com/auth/firebase.messaging", "iss": self.email, "aud": TOKENS, "iat": now, "exp": now + 3600,
+            "scope": "https://www.googleapis.com/auth/firebase.messaging", "iss": self.email, "aud": "https://oauth2.googleapis.com/token", "iat": now, "exp": now + 3600,
         });
         let form = format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={}", self.key.sign(json!({ "typ": "JWT" }), &claims));
-        let url = Url::parse(TOKENS).expect("an address");
         let headers = [(CONTENT_TYPE, "application/x-www-form-urlencoded")];
-        let answer = outside.post(&url, &headers, form.into(), PATIENCE).await.map_err(|why| why.as_str())?;
+        let answer = self.tokens.post(outside, "/token", &headers, form).await.map_err(|why| why.as_str())?;
         if !answer.status.is_success() {
             return Err(format!("status {}", answer.status.as_u16()));
         }

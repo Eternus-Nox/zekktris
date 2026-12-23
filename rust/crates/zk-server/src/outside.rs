@@ -9,9 +9,10 @@
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper::header::{HOST, HeaderMap, HeaderName, HeaderValue};
-use hyper::{Request, StatusCode};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -77,13 +78,6 @@ pub struct Answered {
     pub body: Bytes,
 }
 
-/// Who chose the address.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Chosen {
-    ByUs,
-    ByThem,
-}
-
 pub type Many = http2::SendRequest<Full<Bytes>>;
 
 pub struct Outside {
@@ -143,40 +137,30 @@ impl Outside {
         }
     }
 
-    /// To a server that we chose. `patience` is for all of it.
+    /// To an address that somebody else chose, if it is one in the internet.
+    /// `patience` is for all of it.
     pub async fn post(&self, to: &Url, headers: &[(HeaderName, &str)], body: Bytes, patience: Duration) -> Result<Answered, Why> {
-        self.exchange(to, Chosen::ByUs, headers, body, patience).await
-    }
-
-    /// To an address that somebody else chose.
-    pub async fn post_public(&self, to: &Url, headers: &[(HeaderName, &str)], body: Bytes, patience: Duration) -> Result<Answered, Why> {
-        self.exchange(to, Chosen::ByThem, headers, body, patience).await
-    }
-
-    async fn exchange(&self, to: &Url, chosen: Chosen, headers: &[(HeaderName, &str)], body: Bytes, patience: Duration) -> Result<Answered, Why> {
         let until = Instant::now() + patience;
         let request = request(to, headers, body).ok_or(Why::NotAllowed)?;
         let origin = to.origin().ascii_serialization();
-        let (line, answer) = timeout_at(until, self.ask(to, chosen, &origin, request)).await.map_err(|_| Why::TooSlow)??;
+        let (line, answer) = timeout_at(until, self.ask(to, &origin, request)).await.map_err(|_| Why::TooSlow)??;
         let status = answer.status();
         let stays = stays_open(answer.headers());
-        let body = timeout_at(until, Limited::new(answer.into_body(), LONGEST_ANSWER).collect()).await;
-        let Ok(Ok(body)) = body else {
+        let Ok(Some(body)) = timeout_at(until, body_of(answer)).await else {
             return Ok(Answered { status, body: Bytes::new() });
         };
         if stays {
             self.keep(Kept { origin, line, since: Instant::now() });
         }
-        Ok(Answered { status, body: body.to_bytes() })
+        Ok(Answered { status, body })
     }
 
     async fn ask(
         &self,
         to: &Url,
-        chosen: Chosen,
         origin: &str,
         mut request: Request<Full<Bytes>>,
-    ) -> Result<(Line, hyper::Response<hyper::body::Incoming>), Why> {
+    ) -> Result<(Line, Response<Incoming>), Why> {
         while let Some(mut line) = self.kept(origin) {
             match line.sender.try_send_request(request).await {
                 Ok(answer) => return Ok((line, answer)),
@@ -184,7 +168,7 @@ impl Outside {
                 Err(mut e) => request = e.take_message().ok_or(Why::Broken)?,
             }
         }
-        let mut line = timeout(CONNECT, self.connect(to, chosen)).await.map_err(|_| Why::TooSlow)??;
+        let mut line = timeout(CONNECT, self.connect(to)).await.map_err(|_| Why::TooSlow)??;
         let answer = line.sender.send_request(request).await.map_err(|_| Why::Broken)?;
         Ok((line, answer))
     }
@@ -211,8 +195,10 @@ impl Outside {
         Some(kept.remove(at).line)
     }
 
-    async fn connect(&self, to: &Url, chosen: Chosen) -> Result<Line, Why> {
-        let stream = self.secure(&self.one_at_a_time, to, chosen).await?;
+    async fn connect(&self, to: &Url) -> Result<Line, Why> {
+        let mut found = self.addresses(to).await?;
+        found.retain(is_public);
+        let stream = self.secure(&self.one_at_a_time, to, found).await?;
         let connecting = http1::Builder::new().max_buf_size(LONGEST_HEAD).handshake(TokioIo::new(stream)).await;
         let (sender, connection) = connecting.map_err(|_| Why::Broken)?;
         // Whoever waits for an answer gets the error.
@@ -223,7 +209,8 @@ impl Outside {
     /// A connection to a server that we chose, for as many requests at once as
     /// one likes (HTTP/2). It closes with the last of its clones.
     pub async fn open(&self, to: &Url) -> Result<Many, Why> {
-        let stream = timeout(CONNECT, self.secure(&self.many_at_once, to, Chosen::ByUs)).await.map_err(|_| Why::TooSlow)??;
+        let secure = async { self.secure(&self.many_at_once, to, self.addresses(to).await?).await };
+        let stream = timeout(CONNECT, secure).await.map_err(|_| Why::TooSlow)??;
         let mut http = http2::Builder::new(TokioExecutor::new());
         // Whoever waits for an answer learns that the line is dead.
         http.timer(TokioTimer::new()).keep_alive_interval(Duration::from_secs(20)).keep_alive_timeout(Duration::from_secs(10));
@@ -232,29 +219,29 @@ impl Outside {
         Ok(sender)
     }
 
-    async fn secure(&self, tls: &TlsConnector, to: &Url, chosen: Chosen) -> Result<TlsStream<TcpStream>, Why> {
+    async fn addresses(&self, of: &Url) -> Result<Vec<IpAddr>, Why> {
+        match of.host().ok_or(Why::NotAllowed)? {
+            #[cfg(any(test, feature = "stand-in"))]
+            Host::Domain(name) if self.stand_in.is_some() => Ok(addresses_in(name)),
+            Host::Domain(name) => Ok(lookup_host((name, 443)).await.map_err(|_| Why::NoAddress)?.map(|a| a.ip()).collect()),
+            Host::Ipv4(ip) => Ok(vec![ip.into()]),
+            Host::Ipv6(ip) => Ok(vec![ip.into()]),
+        }
+    }
+
+    async fn secure(&self, tls: &TlsConnector, to: &Url, found: Vec<IpAddr>) -> Result<TlsStream<TcpStream>, Why> {
         let name = match to.host().ok_or(Why::NotAllowed)? {
             Host::Domain(name) => ServerName::try_from(name.to_owned()).map_err(|_| Why::NotAllowed)?,
             Host::Ipv4(ip) => ServerName::from(IpAddr::V4(ip)),
             Host::Ipv6(ip) => ServerName::from(IpAddr::V6(ip)),
         };
-        tls.connect(name, self.reach(to, chosen).await?).await.map_err(|_| Why::NotTrusted)
+        let line = self.reach(found, to.port().unwrap_or(443)).await?;
+        tls.connect(name, line).await.map_err(|_| Why::NotTrusted)
     }
 
-    async fn reach(&self, to: &Url, chosen: Chosen) -> Result<TcpStream, Why> {
-        let port = to.port_or_known_default().unwrap_or(443);
-        let mut found = match to.host().ok_or(Why::NotAllowed)? {
-            #[cfg(any(test, feature = "stand-in"))]
-            Host::Domain(name) if self.stand_in.is_some() => addresses_in(name),
-            Host::Domain(name) => lookup_host((name, port)).await.map_err(|_| Why::NoAddress)?.map(|a| a.ip()).collect(),
-            Host::Ipv4(ip) => vec![IpAddr::V4(ip)],
-            Host::Ipv6(ip) => vec![IpAddr::V6(ip)],
-        };
-        if chosen == Chosen::ByThem {
-            found.retain(is_public);
-            if found.is_empty() {
-                return Err(Why::NoAddress);
-            }
+    async fn reach(&self, mut found: Vec<IpAddr>, port: u16) -> Result<TcpStream, Why> {
+        if found.is_empty() {
+            return Err(Why::NoAddress);
         }
         #[cfg(any(test, feature = "stand-in"))]
         if let Some(stand_in) = self.stand_in {
@@ -270,6 +257,11 @@ impl Outside {
         }
         Err(Why::Unreachable)
     }
+}
+
+/// `None` if it was too long, or didn't end.
+pub async fn body_of(answer: Response<Incoming>) -> Option<Bytes> {
+    Limited::new(answer.into_body(), LONGEST_ANSWER).collect().await.ok().map(|body| body.to_bytes())
 }
 
 /// `None`: not one to send.
@@ -308,10 +300,12 @@ fn is_public(ip: &IpAddr) -> bool {
 
 /// For the twin run (apps/api/twin/lead-astray.ts) and the tests: whoever is
 /// asked is a server on this computer, and a name in `.test` says itself which
-/// addresses it has: `push.203-0-113-7.test`.
+/// addresses it has: `push.203-0-113-7.test`. Any other is this computer.
 #[cfg(any(test, feature = "stand-in"))]
 fn addresses_in(name: &str) -> Vec<IpAddr> {
-    name.split('.').filter_map(|label| label.replace('-', ".").parse().or_else(|_| label.replace('-', ":").parse()).ok()).collect()
+    let address = |label: &str| label.replace('-', ".").parse().or_else(|_| label.replace('-', ":").parse()).ok();
+    let found: Vec<IpAddr> = name.split('.').filter_map(address).collect();
+    if found.is_empty() { vec![std::net::Ipv4Addr::LOCALHOST.into()] } else { found }
 }
 
 #[cfg(test)]
@@ -369,14 +363,14 @@ mod tests {
     }
 
     async fn status(outside: &Outside, url: &str) -> Result<u16, Why> {
-        let answer = outside.post_public(&Url::parse(url).unwrap(), &[], Bytes::from_static(b"x"), PATIENCE).await?;
+        let answer = outside.post(&Url::parse(url).unwrap(), &[], Bytes::from_static(b"x"), PATIENCE).await?;
         Ok(answer.status.as_u16())
     }
 
     #[tokio::test]
     async fn asks_again_on_the_same_connection_if_that_is_all_right() {
         let (outside, counts) = server(b"HTTP/1.1 201 Created\r\ncontent-length: 2\r\n\r\nok").await;
-        let answer = outside.post_public(&Url::parse(PUBLIC).unwrap(), &[], Bytes::new(), PATIENCE).await.unwrap();
+        let answer = outside.post(&Url::parse(PUBLIC).unwrap(), &[], Bytes::new(), PATIENCE).await.unwrap();
         assert_eq!((answer.status.as_u16(), &answer.body[..]), (201, &b"ok"[..]));
         assert_eq!((status(&outside, PUBLIC).await, so_many(&counts)), (Ok(201), [1, 2]));
         // Not on one that has waited too long.
@@ -397,13 +391,13 @@ mod tests {
         assert_eq!((status(&outside, PUBLIC).await, so_many(&counts)), (Ok(302), [1, 1]));
         let long = format!("HTTP/1.1 200 OK\r\ncontent-length: 20000\r\n\r\n{}", "x".repeat(20_000)).leak().as_bytes();
         let (outside, _) = server(long).await;
-        let answer = outside.post_public(&Url::parse(PUBLIC).unwrap(), &[], Bytes::new(), PATIENCE).await.unwrap();
+        let answer = outside.post(&Url::parse(PUBLIC).unwrap(), &[], Bytes::new(), PATIENCE).await.unwrap();
         assert_eq!((answer.status.as_u16(), answer.body.len()), (200, 0));
         let head = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "x".repeat(20_000)).leak().as_bytes();
         assert_eq!(status(&server(head).await.0, PUBLIC).await, Err(Why::Broken));
         // Without end.
         let began = Instant::now();
-        let answer = server(b"").await.0.post_public(&Url::parse(PUBLIC).unwrap(), &[], Bytes::new(), Duration::from_millis(300)).await.unwrap();
+        let answer = server(b"").await.0.post(&Url::parse(PUBLIC).unwrap(), &[], Bytes::new(), Duration::from_millis(300)).await.unwrap();
         assert_eq!((answer.status.as_u16(), answer.body.len()), (200, 0));
         assert!(began.elapsed() < Duration::from_secs(1));
     }
@@ -421,8 +415,7 @@ mod tests {
         // Its certificate doesn't have that name.
         assert_eq!(status(&outside, "https://93-184-216-35.test/").await, Err(Why::NotTrusted));
         // Where we chose it, one next door is fine.
-        let ours = Url::parse("https://localhost/").unwrap();
-        assert_eq!(outside.post(&ours, &[], Bytes::new(), PATIENCE).await.unwrap().status, StatusCode::OK);
+        assert!(outside.open(&Url::parse("https://localhost/").unwrap()).await.is_ok());
         // Nobody vouches for it.
         let stranger = Outside { stand_in: outside.stand_in, ..Outside::new(None) };
         assert_eq!(status(&stranger, PUBLIC).await, Err(Why::NotTrusted));

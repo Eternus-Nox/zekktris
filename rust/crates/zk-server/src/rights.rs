@@ -1,12 +1,13 @@
 //! What someone may do in a server and its channels, by the rules of
 //! packages/shared/src/permissions.ts and apps/api/src/services/permissions.ts.
 
+use crate::family::limits;
 use crate::lists::grouped;
-use crate::refusal::{Refusal, bad_request, missing_permission, not_found, rules_first};
+use crate::refusal::{Refusal, bad_request, by_guardian, missing_permission, not_found, rules_first, timed_out};
 use std::collections::{HashMap, HashSet};
 use tokio::try_join;
 use zk_core::bus::Audience;
-use zk_core::db::{Connection, Failed, Query, Type};
+use zk_core::db::{Connection, Failed, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::{js, row};
 
@@ -85,25 +86,50 @@ pub async fn must_belong(db: &Connection, guild: Id, user: Id) -> Result<(), Ref
 }
 
 row! {
-    struct Newcomer { pending: bool, rules: Option<String> }
+    struct Standing { pending: bool, rules: Option<String>, silent_until: Option<Millis> }
 }
 
 /// `rules`: those they haven't agreed to, as they read now.
-const NEWCOMER: Query = Query {
-    name: "has a member agreed",
+const STANDING: Query = Query {
+    name: "how a member stands",
     sql: "
 SELECT m.membership_state = 'pending' AS pending, CASE WHEN g.rules_updated_at IS NOT NULL AND (
     m.rules_acknowledged_at IS NULL
     OR date_trunc('milliseconds', m.rules_acknowledged_at) < date_trunc('milliseconds', g.rules_updated_at)
-  ) THEN g.rules_content END AS rules
+  ) THEN g.rules_content END AS rules,
+  CASE WHEN m.communication_disabled_until > now() THEN m.communication_disabled_until END AS silent_until
 FROM guild_members m JOIN guilds g ON g.id = m.guild_id WHERE m.guild_id = $1 AND m.user_id = $2",
 };
 
+impl Standing {
+    async fn of(db: &Connection, guild: Id, user: Id) -> Result<Option<Standing>, Failed> {
+        db.one(&STANDING, [(&guild, Type::INT8), (&user, Type::INT8)]).await
+    }
+
+    fn must_have_agreed(&self) -> Result<(), Refusal> {
+        let rules = self.rules.as_deref().unwrap_or_default();
+        if self.pending || !js::trim(rules).is_empty() { Err(rules_first()) } else { Ok(()) }
+    }
+}
+
 /// Whoever hasn't agreed to the rules of a server can only look around in it.
 pub async fn must_have_agreed(db: &Connection, guild: Id, user: Id) -> Result<(), Refusal> {
-    let member: Option<Newcomer> = db.one(&NEWCOMER, [(&guild, Type::INT8), (&user, Type::INT8)]).await?;
-    let asked = |m: Newcomer| m.pending || m.rules.is_some_and(|rules| !js::trim(&rules).is_empty());
-    if member.is_some_and(asked) { Err(rules_first()) } else { Ok(()) }
+    Standing::of(db, guild, user).await?.map_or(Ok(()), |member| member.must_have_agreed())
+}
+
+/// Before everything someone says in a server, reacts to or votes for: a
+/// moderator may have silenced them for a while, or a guardian keeps them out.
+pub async fn must_be_free_to_talk(db: &Connection, guild: Id, user: Id) -> Result<(), Refusal> {
+    let them = [user];
+    let (member, limits) = try_join!(Standing::of(db, guild, user), limits(db, &them))?;
+    if let Some(member) = member {
+        member.must_have_agreed()?;
+        member.silent_until.map_or(Ok(()), |until| Err(timed_out(until)))?;
+    }
+    if limits.get(&user).is_some_and(|l| !l.allow_messaging) {
+        return Err(by_guardian("Messaging is restricted — connect a guardian to continue", "messaging"));
+    }
+    Ok(())
 }
 
 row! {

@@ -6,6 +6,7 @@ mod apple;
 mod browsers;
 mod google;
 mod keys;
+mod service;
 
 use crate::app::App;
 use crate::lists::grouped;

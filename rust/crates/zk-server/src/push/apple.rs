@@ -1,27 +1,20 @@
 //! iPhones (APNs, apps/api/src/services/apns.ts).
 
 use super::keys::Key;
+use super::service::Service;
 use super::{Notification, Outcome};
-use crate::outside::{Many, Outside, Why};
-use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::{Request, StatusCode, header};
+use crate::outside::Outside;
+use hyper::StatusCode;
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
-use tokio::time::{Instant, timeout};
-use url::Url;
+use std::time::{Duration, Instant};
 use zk_core::time::unix_ms;
 
-const PATIENCE: Duration = Duration::from_secs(10);
 /// Apple takes a token for an hour, and doesn't like new ones all the time.
 const TOKEN_USED_FOR: Duration = Duration::from_secs(45 * 60);
-/// A connection that was quiet for so long may be dead without our knowing.
-const QUIET: Duration = Duration::from_secs(5 * 60);
-/// Where there was no way through, nobody else has to try for a moment.
-const PAUSE: Duration = Duration::from_secs(5);
 
 pub struct Settings {
     key: Option<String>,
@@ -52,7 +45,7 @@ impl Settings {
 pub struct Apple {
     settings: Settings,
     signer: OnceLock<Signer>,
-    line: tokio::sync::Mutex<Line>,
+    service: Service,
 }
 
 struct Signer {
@@ -63,18 +56,9 @@ struct Signer {
     token: Mutex<Option<(Instant, String)>>,
 }
 
-/// The one connection for all.
-#[derive(Default)]
-enum Line {
-    #[default]
-    None,
-    Open(Many, Instant),
-    Closed(Why, Instant),
-}
-
 impl Apple {
     pub fn new(settings: Settings) -> Apple {
-        Apple { settings, signer: OnceLock::new(), line: tokio::sync::Mutex::default() }
+        Apple { service: Service::new(settings.host), signer: OnceLock::new(), settings }
     }
 
     /// Whether there is a key. It is looked for until there is one: the file
@@ -93,65 +77,32 @@ impl Apple {
     }
 
     pub(super) async fn send(&self, outside: &Outside, device: &str, what: &Notification) -> Outcome {
+        #[derive(Default, Deserialize)]
+        struct Refused {
+            reason: String,
+        }
         let Some(signer) = self.signer.get() else { return Outcome::Lost };
-        let answer = timeout(PATIENCE, self.post(outside, signer, device, what)).await.unwrap_or(Err(Why::TooSlow));
-        let (status, reason) = match answer {
-            Ok((StatusCode::OK, _)) => return Outcome::Arrived,
-            Ok((status, reason)) => (status.as_u16(), reason),
-            Err(why) => {
-                if why == Why::TooSlow {
-                    // Perhaps nobody hears us on this one.
-                    *self.line.lock().await = Line::None;
-                }
-                (0, why.as_str().to_owned())
-            }
+        let authorization = format!("bearer {}", signer.token());
+        let mut headers = vec![
+            (AUTHORIZATION, authorization.as_str()),
+            (CONTENT_TYPE, "application/json"),
+            (HeaderName::from_static("apns-topic"), &signer.topic),
+            (HeaderName::from_static("apns-push-type"), "alert"),
+            (HeaderName::from_static("apns-priority"), "10"),
+        ];
+        // With a longer one Apple turns all of it away.
+        if let Some(id) = what.collapse_id.as_ref().filter(|id| id.len() <= 64) {
+            headers.push((HeaderName::from_static("apns-collapse-id"), id));
+        }
+        let (status, reason) = match self.service.post(outside, &format!("/3/device/{device}"), &headers, payload(what)).await {
+            Ok(answer) if answer.status == StatusCode::OK => return Outcome::Arrived,
+            Ok(answer) => (answer.status.as_u16(), serde_json::from_slice(&answer.body).map_or(String::new(), |r: Refused| r.reason)),
+            Err(why) => (0, why.as_str().to_owned()),
         };
         // A wrong APNS_PRODUCTION or APNS_BUNDLE_ID shows nowhere else.
         log!(Warn, "push: Apple didn't take one", status = status, reason = reason);
         let gone = status == 410 || ["BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"].contains(&reason.as_str());
         if gone { Outcome::Gone } else { Outcome::Lost }
-    }
-
-    /// The status, and the reason if there is one.
-    async fn post(&self, outside: &Outside, signer: &Signer, device: &str, what: &Notification) -> Result<(StatusCode, String), Why> {
-        #[derive(Deserialize)]
-        struct Refused {
-            reason: String,
-        }
-        let mut request = Request::post(format!("{}/3/device/{device}", self.settings.host))
-            .header(header::AUTHORIZATION, format!("bearer {}", signer.token()))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("apns-topic", &signer.topic)
-            .header("apns-push-type", "alert")
-            .header("apns-priority", "10");
-        // With a longer one Apple turns all of it away.
-        if let Some(id) = what.collapse_id.as_ref().filter(|id| id.len() <= 64) {
-            request = request.header("apns-collapse-id", id);
-        }
-        let request = request.body(Full::new(Bytes::from(payload(what)))).map_err(|_| Why::NotAllowed)?;
-        let mut line = self.line(outside).await?;
-        let answer = line.send_request(request).await.map_err(|_| Why::Broken)?;
-        let status = answer.status();
-        let body = Limited::new(answer.into_body(), 4096).collect().await.map(|b| b.to_bytes()).unwrap_or_default();
-        Ok((status, serde_json::from_slice(&body).map_or(String::new(), |r: Refused| r.reason)))
-    }
-
-    async fn line(&self, outside: &Outside) -> Result<Many, Why> {
-        let mut line = self.line.lock().await;
-        match &mut *line {
-            Line::Open(many, used) if !many.is_closed() && used.elapsed() < QUIET => {
-                *used = Instant::now();
-                return Ok(many.clone());
-            }
-            Line::Closed(why, since) if since.elapsed() < PAUSE => return Err(*why),
-            _ => {}
-        }
-        let opened = outside.open(&Url::parse(self.settings.host).expect("an address")).await;
-        *line = match &opened {
-            Ok(many) => Line::Open(many.clone(), Instant::now()),
-            Err(why) => Line::Closed(*why, Instant::now()),
-        };
-        opened
     }
 }
 

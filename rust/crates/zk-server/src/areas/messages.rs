@@ -31,6 +31,8 @@ pub const ROUTES: &[Route] = routes![
     GET "/api/v1/channels/:channelId/pins" => person(pins::pins),
     PUT "/api/v1/channels/:channelId/pins/:messageId" => person(pins::pin),
     DELETE "/api/v1/channels/:channelId/pins/:messageId" => person(pins::unpin),
+    POST "/api/v1/channels/:channelId/polls/:pollId/options/:optionId/vote" => person(polls::vote),
+    DELETE "/api/v1/channels/:channelId/polls/:pollId/options/:optionId/vote" => person(polls::take_back),
     POST "/api/v1/channels/:channelId/polls/:pollId/end" => person(polls::end),
     GET "/api/v1/channels/:channelId/attachments" => person(gallery),
 ];

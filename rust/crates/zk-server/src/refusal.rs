@@ -3,6 +3,7 @@
 
 use hyper::StatusCode;
 use serde::Serialize;
+use serde_json::json;
 use std::time::Duration;
 use zk_core::db::{Failed, Millis};
 use zk_core::json::Object;
@@ -78,6 +79,17 @@ pub fn muted(until: Option<Millis>) -> Refusal {
         None => ("You're muted and can't post or talk.".to_owned(), "null".to_owned()),
     };
     Refusal { details: Some(format!(r#"{{"until":{until}}}"#)), ..Refusal::new(StatusCode::FORBIDDEN, "INSTANCE_MUTED", message) }
+}
+
+/// By a moderator, in one server.
+pub fn timed_out(until: Millis) -> Refusal {
+    Refusal::new(StatusCode::FORBIDDEN, "TIMED_OUT", "You have been timed out in this server").with(json!({ "until": until }))
+}
+
+/// For what their guardian keeps them from; without one, a child can do next
+/// to nothing. The apps have a page about each of `what`.
+pub fn by_guardian(message: &str, what: &str) -> Refusal {
+    forbidden(message).with(json!({ "supervisionRestricted": what }))
 }
 
 /// Someone who has yet to agree to the rules of the server.
