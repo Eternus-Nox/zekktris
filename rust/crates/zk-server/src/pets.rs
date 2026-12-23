@@ -479,3 +479,50 @@ pub async fn poked(app: &Arc<App>, dm: Id, who: Id, at: Millis) -> Result<(), Fa
     }
     told
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: i64 = 60 * 60 * 1000;
+
+    /// Fed on the day before.
+    fn pet(today: Day) -> Pet {
+        Pet {
+            channel_id: Id(1),
+            user_a_id: Id(2),
+            user_b_id: Id(3),
+            status: "active".into(),
+            invited_by: None,
+            name: "Zekk".into(),
+            points: 0,
+            level: 0,
+            adopted_at: None,
+            last_fed_day: Some(today.later(-1)),
+            task_day: None,
+            count_a: 0,
+            count_b: 0,
+            tasks_done: 0,
+            created_at: Millis(0),
+            color: None,
+        }
+    }
+
+    #[test]
+    fn how_it_feels_in_the_evening() {
+        let today = Day(20_000);
+        let at = |pet: &Pet, hour: i64, ms: i64| pet.mood(Millis(today.begins().0 + hour * HOUR + ms));
+        let fed_yesterday = pet(today);
+        assert_eq!(at(&fed_yesterday, 0, 0), "hungry");
+        assert_eq!(at(&fed_yesterday, 18, -1), "hungry");
+        assert_eq!(at(&fed_yesterday, 18, 0), "grumpy");
+        assert_eq!(at(&fed_yesterday, 24, -1), "grumpy");
+        let fed_long_ago = Pet { last_fed_day: Some(today.later(-2)), ..pet(today) };
+        assert_eq!(at(&fed_long_ago, 20, 0), "hungry");
+        let one_has_written = Pet { task_day: Some(today), count_b: 1, ..pet(today) };
+        assert_eq!(at(&one_has_written, 20, 0), "lonely");
+        // What was written yesterday doesn't count.
+        assert_eq!(at(&Pet { task_day: Some(today.later(-1)), ..one_has_written }, 20, 0), "grumpy");
+        assert_eq!(at(&Pet { last_fed_day: Some(today), ..pet(today) }, 20, 0), "happy");
+    }
+}

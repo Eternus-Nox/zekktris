@@ -1,6 +1,6 @@
 import type { Story } from '../twin';
 import type { Person, Town, World } from '../world';
-import { inside } from './conversations';
+import { inside, newestOf } from './conversations';
 
 const KINDS = ['poke', 'heart', 'wave', 'like', 'fire'];
 const LIMITS = ['poke-user', 'poke-target', 'dm-pet-invite', 'dm-pet-rename'];
@@ -40,8 +40,19 @@ function pets(world: World, town: Town): void {
 
 const pokes: Story = {
   name: 'pokes: everyone pokes in every conversation',
-  more: pets,
-  async tell({ get, post, again, town }) {
+  more(world, town) {
+    pets(world, town);
+    const { nick, nora, bea, otto, mute, hush, dms } = town;
+    for (const who of [mute, hush]) world.dm([nick, who]);
+    const silence = (who: Person, target_type: 'channel' | 'guild', target_id: string, level = 'nothing') =>
+      world.add('notification_overrides', { user_id: who.id, target_type, target_id, level });
+    silence(nora, 'channel', dms.open);
+    silence(bea, 'channel', dms.shy, 'mentions');
+    // As if it were a server's: it doesn't count.
+    silence(otto, 'guild', dms.secret);
+    silence(nick, 'channel', dms.secret);
+  },
+  async tell({ get, post, again, town, world }) {
     const { nick, nora, mute, hush, olga, bob, channels, dms, thread, garden } = town;
     for (const [i, [dm, people]] of inside(town).entries()) {
       for (const [n, who] of [...people, ...people].entries()) {
@@ -61,7 +72,8 @@ const pokes: Story = {
       await post(nora, `/channels/${dms.open}/poke`, { pokeType: KINDS[n % 5]! });
       again(...LIMITS);
     }
-    for (const who of [mute, hush, olga, bob, null]) await post(who, `/channels/${dms.open}/poke`, { pokeType: 'poke' });
+    for (const who of [mute, hush]) await post(who, `/channels/${newestOf(world, who)}/poke`, { pokeType: 'poke' });
+    for (const who of [olga, bob, null]) await post(who, `/channels/${dms.open}/poke`, { pokeType: 'poke' });
     for (const channel of [channels.general, channels.club, channels.gone, thread, garden]) await post(olga, `/channels/${channel}/poke`, { pokeType: 'poke' });
     await get(nick, `/channels/${dms.open}/pokes`);
     await post(nick, `/channels/${dms.shy}/poke`, { pokeType: 'wave' }, { shaken: true });
@@ -70,9 +82,19 @@ const pokes: Story = {
 
 const looks: Story = {
   name: 'pokes: everyone looks at them, and waves them off',
+  more(world, { nick, nora, bea, dms }) {
+    const poke = (channel_id: string, from: Person, to: Person, more = {}) =>
+      world.add('pokes', { id: world.id(), channel_id, initiator_id: from.id, recipient_id: to.id, poke_type: 'heart', created_at: world.at(-60_000), ...more });
+    // From someone who isn't there any more.
+    poke(dms.alone, nora, nick);
+    poke(dms.shy, bea, nick);
+  },
   async tell({ get, post, town }) {
-    const { olga, nick, dms, channels, thread, garden } = town;
-    for (const [dm, people] of inside(town)) {
+    const { olga, nick, nora, bea, dms, channels, thread, garden } = town;
+    for (const who of [nick, nora, bea]) await get(who, '/users/@me/channels');
+    for (const [i, [dm, people]] of inside(town).entries()) {
+      // Without having looked.
+      if (i % 2) for (const who of people) await post(who, `/channels/${dm}/pokes/dismiss`);
       for (const who of people) for (let n = 0; n < 2; n++) await get(who, `/channels/${dm}/pokes`);
       for (const who of people) for (let n = 0; n < 2; n++) await post(who, `/channels/${dm}/pokes/dismiss`);
       for (const who of people) await get(who, `/channels/${dm}/pokes`);
@@ -102,12 +124,24 @@ const adopting: Story = {
     ] as const) {
       world.streak(dm, others(dm, town), days, last, more);
     }
-    // Asked in vain, long ago.
-    world.pet(dms.home, others(dms.home, town), 'invited', { created_at: world.at(-8 * 24 * 3_600_000), color: 'sunset' });
+    // Asked in vain, long ago and just not too long ago.
+    const [old, fresh] = [{ created_at: world.at(-8 * 24 * 3_600_000), color: 'sunset' }, { created_at: world.at(-6.9 * 24 * 3_600_000) }];
+    world.pet(dms.home, others(dms.home, town), 'invited', old);
+    world.pet(dms.unsaid, others(dms.unsaid, town), 'invited', fresh);
+    const { nick, nora, bea, otto, olga, mona, pete } = town;
+    const [first, second, third] = [[otto, bea], [nora, olga], [pete, mona]].map((two) => world.dm(two)) as [string, string, string];
+    world.streak(first, [otto, bea], 9, today, both);
+    world.pet(first, [otto, bea], 'invited', old);
+    // As if it weren't theirs.
+    world.streak(second, [nora, olga], 9, today, both);
+    world.pet(second, [nick, otto], 'invited');
+    world.pet(third, [pete, mona], 'invited');
   },
-  async tell({ get, post, again, town }) {
-    const { mute, olga, channels, dms } = town;
+  async tell({ get, post, again, town, world }) {
+    const { mute, olga, bea, mona, channels, dms } = town;
     const pet = (dm: string, what = '') => `/users/@me/channels/${dm}/pet${what}`;
+    for (let n = 0; n < 12; n++) await post(bea, pet(newestOf(world, bea), '/invite'));
+    for (const who of [olga, mona]) await post(who, pet(newestOf(world, who), '/accept'));
     for (const [dm, people] of inside(town)) {
       const [first, other = first] = people as [Person, Person?];
       for (const who of people) await get(who, pet(dm));

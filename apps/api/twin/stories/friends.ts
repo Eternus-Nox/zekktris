@@ -22,10 +22,15 @@ const requests: Story = {
 
 const byName: Story = {
   name: 'friends: asking by name',
+  more(world) {
+    // From before names had to be small letters.
+    world.person('Vera');
+  },
   async tell({ get, post, again, town, world }) {
     const { olga, mona, nora, bea, dan, ban, otto, timo, mute } = town;
     const n = world.number;
     const names = [
+      `vera_${n}`,
       `mona_${n}`, `@mona_${n}`, `  @MONA_${n} `, `@ mona_${n}`, `@@mona_${n}`, `dan_${n}`, `ban_${n}`, `olga_${n}`, 'nobody at all', '@', ' ', '%', `m_na_${n}`, `mona_${n}\u0000`, 'x'.repeat(64), 'x'.repeat(65),
       ` ${'x'.repeat(64)} `, `İ_${n}`, `MONA_${n}\u200b`,
     ];
@@ -70,6 +75,11 @@ const blocks: Story = {
   name: 'friends: everyone blocks everyone',
   async tell({ get, post, delete: remove, again, town }) {
     const { nick, nora, bea, otto, timo } = town;
+    // Whoever isn't blocked stays what they are.
+    for (const who of [nick, nora]) {
+      for (const id of asked(town)) await remove(who, `/users/@me/relationships/blocks/${id}`);
+      await get(who, '/users/@me/relationships');
+    }
     for (const who of asking(town)) {
       for (const targetId of asked(town)) await post(who, '/users/@me/relationships/blocks', { targetId });
       await post(who, '/users/@me/relationships/blocks', { targetId: nick.id });

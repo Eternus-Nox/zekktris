@@ -2,6 +2,9 @@ import type { Json } from '../json';
 import type { Story } from '../twin';
 import type { Person, Town, World } from '../world';
 
+/** The newest DM that one of them is in. */
+export const newestOf = (world: World, { id }: Person) => world.tables.get('dm_recipients')!.findLast((row) => row.user_id === id)!.channel_id as string;
+
 /** People in each of them, and sometimes one who isn't. */
 export const inside = ({ nick, nora, otto, bea, kid, pam, timo, mute, dms, family }: Town): Array<[string, Person[]]> => [
   [dms.open, [nick, nora, bea]], [dms.shy, [nick, bea]], [dms.group, [nick, otto, mute]], [dms.secret, [nick, otto]], [dms.alone, [nick]], [dms.child, [nick, kid]], [dms.childOpen, [nora, kid]],
@@ -12,19 +15,21 @@ const everywhere = (town: Town) => inside(town).flatMap(([dm, people]) => people
 
 const beginning: Story = {
   name: 'conversations: everyone begins one with everyone',
-  more(world, { lost }) {
+  more(world, { lost, nick, nora }) {
     // The only server they were both in is gone.
     for (const name of ['here', 'there']) world.member(lost, world.person(name, { allow_dms_from_server_members: true }));
+    // From when one of them had closed the first.
+    world.dm([nick, nora]);
   },
   async tell({ get, post, town, world }) {
-    const { olga, adam, mona, nick, nora, timo, otto, bea, dan, kid, mute, ban, bob, stan, pam, family, garden } = town;
+    const { olga, adam, mona, nick, nora, pete, timo, otto, bea, dan, kid, mute, ban, bob, stan, pam, family, garden } = town;
     const { alone, unsaid, kim, grown, almost, young, gina } = family;
     const [here, there] = ['here', 'there'].map((name) => {
       const { id } = world.tables.get('users')!.find((row) => row.username === `${name}_${world.number}`)!;
       const { id: session } = world.tables.get('sessions')!.find((row) => row.user_id === id)!;
       return { id, name, session, token: `Bearer ${world.token(id as string, session as string)}` } as Person;
     }) as [Person, Person];
-    const targets = [olga, adam, mona, nick, nora, timo, otto, bea, dan, kid, mute, ban, bob, pam, alone, unsaid, kim, grown, almost, young];
+    const targets = [olga, adam, mona, nick, nora, pete, timo, otto, bea, dan, kid, mute, ban, bob, pam, alone, unsaid, kim, grown, almost, young];
     for (const who of [nick, nora, mona, adam, timo, bea, kid, kim, unsaid, alone, grown, gina, mute, bob, stan, null]) {
       for (const { id: recipientId } of targets) await post(who, '/users/@me/channels', { recipientId });
       await get(who, '/users/@me/channels');
@@ -32,6 +37,23 @@ const beginning: Story = {
     for (const [who, whom] of [[here, there], [there, here], [here, adam], [mona, here]] as const) await post(who, '/users/@me/channels', { recipientId: whom.id });
     for (const recipientId of [garden, '1']) await post(olga, '/users/@me/channels', { recipientId });
     await post(olga, '/users/@me/channels', { recipientId: timo.id }, { shaken: true });
+  },
+};
+
+/** Closing one and beginning the next would fill the other one's list. */
+const againAndAgain: Story = {
+  name: 'conversations: one with the same person, again and again',
+  async tell({ get, post, delete: remove, town }) {
+    const { olga, adam, timo } = town;
+    for (let n = 0; n < 12; n++) {
+      const [who, whom] = n % 3 ? [olga, timo] : [timo, olga];
+      const { json } = await post(who, '/users/@me/channels', { recipientId: whom.id });
+      const { channel } = json as { channel?: { id: string } };
+      if (channel) await remove(who, `/users/@me/channels/${channel.id}`);
+    }
+    // With somebody else it goes on.
+    await post(olga, '/users/@me/channels', { recipientId: adam.id });
+    for (const who of [olga, timo]) await get(who, '/users/@me/channels');
   },
 };
 
@@ -50,13 +72,15 @@ const previews: Story = {
 
 const disappearing: Story = {
   name: 'conversations: everyone lets things disappear',
-  more(world) {
+  more(world, { nick, mute, hush, dms }) {
+    for (const who of [mute, hush]) world.dm([nick, who]);
+    for (const channel_id of [dms.group, dms.home]) world.add('dm_settings', { channel_id, ttl_seconds_after_read: 60, updated_at: world.at(-86_400_000) });
     for (const { id } of world.tables.get('channels')!.filter((row) => row.type === 'dm' || row.type === 'group_dm')) {
       const [first, second] = world.tables.get('dm_recipients')!.filter((row) => row.channel_id === id).map((row) => ({ id: row.user_id }) as Person);
       for (const by of [first!, second ?? null, first!, second ?? null]) world.message(id as string, by, 'a timed one', { expire_after_seconds: 60 });
     }
   },
-  async tell({ get, patch, again, town }) {
+  async tell({ get, patch, again, town, world }) {
     const { nick, nora, mute, hush, olga, dms, channels } = town;
     for (const [dm, who] of everywhere(town)) {
       for (const ttlSecondsAfterRead of [null, 30, 30, 2_419_200, null, null, 7200]) await patch(who, `/users/@me/channels/${dm}/settings`, { ttlSecondsAfterRead });
@@ -65,7 +89,10 @@ const disappearing: Story = {
       await get(who, `/channels/${dm}/messages`);
     }
     for (const ttlSecondsAfterRead of [0, 1, 2_419_201, 1.5, -1, 1e21]) await patch(nick, `/users/@me/channels/${dms.shy}/settings`, { ttlSecondsAfterRead });
-    for (const who of [mute, hush, olga]) await patch(who, `/users/@me/channels/${dms.open}/settings`, { ttlSecondsAfterRead: 5 });
+    for (const who of [mute, hush]) {
+      for (const ttlSecondsAfterRead of [null, 5]) await patch(who, `/users/@me/channels/${newestOf(world, who)}/settings`, { ttlSecondsAfterRead });
+    }
+    await patch(olga, `/users/@me/channels/${dms.open}/settings`, { ttlSecondsAfterRead: 5 });
     await patch(olga, `/users/@me/channels/${channels.general}/settings`, { ttlSecondsAfterRead: 5 });
     again('dm-disappearing');
     for (let n = 1; n < 13; n++) await patch(nora, `/users/@me/channels/${dms.open}/settings`, { ttlSecondsAfterRead: n });
@@ -86,9 +113,11 @@ const written = (world: World) => {
     world.message(dm, first!, 'zkE2EE/v1/AAAA');
     world.message(dm, first!, 'zkE2EE/v1/taken back', { deleted_at: world.at(-1000) });
     world.message(dm, second ?? null, 'zkE2EE is what I use');
+    world.message(dm, second ?? null, 'zke2ee/ in small letters');
     world.attachment(world.message(dm, second ?? null, ''), 'photo.ZKE');
     world.attachment(world.message(dm, second ?? null, 'plain'), 'photo.zke.png');
     world.message(dm, first!, 'too late', { expire_after_seconds: 60, expires_at: world.at(-1000) });
+    world.message(dm, first!, 'taken back', { deleted_at: world.at(-1000) });
     world.message(dm, null, 'the pet says zkE2EE/', { type: 'system_pet' });
     world.message(dm, null, 'zkE2EE/ said the pet', { type: 'system_pet' });
     world.message(dm, second ?? null, 'zkE2EE/v1/BBBB');
@@ -138,4 +167,4 @@ const passwordsShaken: Story = {
   },
 };
 
-export default [beginning, previews, disappearing, passwords, passwordsShaken] satisfies Story[];
+export default [beginning, againAndAgain, previews, disappearing, passwords, passwordsShaken] satisfies Story[];
