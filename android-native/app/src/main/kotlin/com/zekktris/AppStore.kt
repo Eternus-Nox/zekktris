@@ -131,6 +131,10 @@ data class PendingShare(
     val uris: List<String> = emptyList(),
 )
 
+/** Where a picture goes: to you, or to the server [guildId]; as the profile
+ *  (server) picture, or as the banner. */
+data class PictureSpot(val guildId: String?, val banner: Boolean)
+
 // A single immutable snapshot the whole UI observes (Compose-friendly).
 data class AppState(
     val phase: Phase = Phase.Loading,
@@ -260,6 +264,8 @@ data class AppState(
     val adminGuilds: List<AdminGuild> = emptyList(),
     val adminStorage: AdminStorage? = null,
     val showSettings: Boolean = false,
+    /** Spots whose new picture is on its way ([AppStore.setPicture]). */
+    val picturesUploading: Set<PictureSpot> = emptySet(),
     /** Non-null ⇒ the full-screen Server Settings overlay for this guild id. */
     val guildSettingsFor: String? = null,
     /** Non-null ⇒ the full-screen channel permission-overrides editor for this channel id. */
@@ -427,7 +433,13 @@ class AppStore(
         // Decode gateway frames off the main thread.
         scope.launch(Dispatchers.Default) { gateway.events.collect { onDispatch(it) } }
         // Mirror LiveKit connection / speaking / mute state into the snapshot.
-        scope.launch { voice.connState.collect { s -> _state.update { it.copy(voiceConn = s) } } }
+        scope.launch {
+            voice.connState.collect { s ->
+                _state.update { it.copy(voiceConn = s) }
+                // Perhaps the server took us off the stage.
+                if (s == com.zekktris.voice.VoiceManager.ConnState.Failed) scope.launch { refreshStage() }
+            }
+        }
         scope.launch {
             var prev = emptySet<String>()
             voice.speaking.collect { s ->
@@ -1546,31 +1558,31 @@ class AppStore(
     }
 
     /** Create a server; on success reloads guilds + navigates in.
-     *  Optional icon/banner are (bytes, mime, filename) triples uploaded to the
-     *  fresh guild BEFORE the reload — mirrors iOS AppStore.createServer, so the
-     *  loaded guild already carries the images. Uploads are best-effort: a
-     *  failed image never fails the create. */
+     *  Optional icon/banner are uploaded to the fresh guild BEFORE the reload —
+     *  mirrors iOS AppStore.createServer, so the loaded guild already carries
+     *  the images. One that is refused doesn't fail the create: the server is
+     *  there, and [onPictureError] gets why the picture isn't. [onDone] gets
+     *  why there is no server, null if there is. */
     fun createGuild(
         name: String,
         description: String?,
-        icon: Triple<ByteArray, String, String>? = null,
-        banner: Triple<ByteArray, String, String>? = null,
-        onDone: (Boolean) -> Unit,
+        icon: ApiClient.UploadFilePart? = null,
+        banner: ApiClient.UploadFilePart? = null,
+        onPictureError: (String) -> Unit,
+        onDone: (String?) -> Unit,
     ) {
         scope.launch {
-            val g = runCatching { api.createGuild(name, description) }.getOrNull()
-            if (g != null) {
-                icon?.let { (bytes, mime, fn) ->
-                    runCatching { api.uploadGuildIcon(g.id, fn, mime, bytes) }
-                }
-                banner?.let { (bytes, mime, fn) ->
-                    runCatching { api.uploadGuildBanner(g.id, fn, mime, bytes) }
-                }
+            val result = runCatching { api.createGuild(name, description) }
+            result.getOrNull()?.let { g ->
+                icon?.let { file -> uploadPicture(PictureSpot(g.id, banner = false)) { file } }?.let(onPictureError)
+                banner?.let { file -> uploadPicture(PictureSpot(g.id, banner = true)) { file } }?.let(onPictureError)
                 val guilds = runCatching { api.listGuilds() }.getOrDefault(_state.value.guilds)
                 _state.update { it.copy(guilds = guilds) }
-                selectGuild(g.id)
+                // A GIF can take the server a while. Whoever has gone
+                // elsewhere meanwhile stays there.
+                if (_state.value.railPage == RailPage.CreateServer) selectGuild(g.id)
             }
-            onDone(g != null)
+            onDone(result.exceptionOrNull()?.let { whyNot(it, "Couldn't create the server. Check your connection and try again.") })
         }
     }
 
@@ -2439,27 +2451,48 @@ class AppStore(
         }
     }
 
-    /** Upload a new avatar/banner image (bytes already read off-main by the caller). */
-    fun uploadAvatar(filename: String, mime: String, bytes: ByteArray) {
+    /** Put the [picked] picture in [spot]. [onError] gets why it isn't there. */
+    fun setPicture(spot: PictureSpot, picked: android.net.Uri, onError: (String) -> Unit) {
         scope.launch {
-            val updated = runCatching { api.uploadMyAvatar(filename, mime, bytes) }.getOrNull()
-            if (updated != null) _state.update { it.copy(me = updated) }
+            _state.update { it.copy(picturesUploading = it.picturesUploading + spot) }
+            val error = uploadPicture(spot) { com.zekktris.media.MediaPrep.readPicture(appContext, picked) }
+            _state.update { it.copy(picturesUploading = it.picturesUploading - spot) }
+            error?.let(onError)
         }
     }
 
-    fun uploadBanner(filename: String, mime: String, bytes: ByteArray) {
-        scope.launch {
-            val updated = runCatching { api.uploadMyBanner(filename, mime, bytes) }.getOrNull()
-            if (updated != null) _state.update { it.copy(me = updated) }
+    /** Null once it is in its [spot], else why it isn't: the server's own
+     *  words, or what is wrong with the file. */
+    private suspend fun uploadPicture(spot: PictureSpot, read: suspend () -> ApiClient.UploadFilePart): String? =
+        try {
+            val file = read()
+            if (spot.guildId == null) {
+                val send = if (spot.banner) api::uploadMyBanner else api::uploadMyAvatar
+                val saved = send(file.filename, file.mime, file.bytes)
+                // One that moves can take a while. The other picture may have
+                // changed since, or somebody else signed in.
+                _state.update { st ->
+                    val me = st.me?.takeIf { it.id == saved.id } ?: return@update st
+                    st.copy(me = if (spot.banner) me.copy(bannerUrl = saved.bannerUrl) else me.copy(avatarUrl = saved.avatarUrl))
+                }
+            } else {
+                val send = if (spot.banner) api::uploadGuildBanner else api::uploadGuildIcon
+                replaceGuild(send(spot.guildId, file.filename, file.mime, file.bytes))
+            }
+            null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            uploadFailureReason(e)
         }
-    }
 
-    /** Save (or clear) the custom status. Blank text clears it. */
-    fun setCustomStatus(text: String, emoji: String, expiresAt: String?, onDone: () -> Unit = {}) {
+    /** Save (or clear) the custom status. Blank text clears it. [onDone] gets
+     *  why it isn't saved, null if it is. */
+    fun setCustomStatus(text: String, emoji: String, expiresAt: String?, onDone: (String?) -> Unit = {}) {
         scope.launch {
-            val updated = runCatching { api.updateCustomStatus(text, emoji, expiresAt) }.getOrNull()
-            if (updated != null) _state.update { it.copy(me = updated) }
-            onDone()
+            val result = runCatching { api.updateCustomStatus(text, emoji, expiresAt) }
+            result.getOrNull()?.let { updated -> _state.update { it.copy(me = updated) } }
+            onDone(result.exceptionOrNull()?.let { whyNot(it, "Couldn't save your status. Check your connection and try again.") })
         }
     }
 
@@ -2549,12 +2582,12 @@ class AppStore(
 
     // ---- profile edit -------------------------------------------------------
 
-    fun updateProfile(displayName: String? = null, bio: String? = null) {
+    /** [onDone] gets why it isn't saved, null if it is. */
+    fun updateProfile(displayName: String?, bio: String?, onDone: (String?) -> Unit) {
         scope.launch {
-            val updated = runCatching {
-                api.updateProfile(com.zekktris.data.model.ProfilePatch(displayName, bio))
-            }.getOrNull()
-            if (updated != null) _state.update { it.copy(me = updated) }
+            val result = runCatching { api.updateProfile(com.zekktris.data.model.ProfilePatch(displayName, bio)) }
+            result.getOrNull()?.let { updated -> _state.update { it.copy(me = updated) } }
+            onDone(result.exceptionOrNull()?.let { whyNot(it, "Couldn't save your profile. Check your connection and try again.") })
         }
     }
 
@@ -3630,7 +3663,8 @@ class AppStore(
         work.onDone(false, null)
     }
 
-    /** What the composer says about a multipart send that didn't go through. */
+    /** What to say about a multipart send that didn't go through: the
+     *  composer's files, or a new profile picture, server picture or banner. */
     private fun uploadFailureReason(e: Exception): String = when (e) {
         // Already a readable sentence from the server's error envelope
         // (`file "clip.mp4" exceeds 100 MB limit`), or "HTTP <status>".
@@ -4165,22 +4199,6 @@ class AppStore(
     fun setGuildDiscovery(guildId: String, discoverable: Boolean, description: String?, category: String?, onDone: (Boolean) -> Unit = {}) {
         scope.launch {
             val g = runCatching { api.setGuildDiscovery(guildId, discoverable, description?.trim()?.ifBlank { null }, category) }.getOrNull()
-            if (g != null) replaceGuild(g)
-            onDone(g != null)
-        }
-    }
-
-    fun uploadGuildIcon(guildId: String, filename: String, mime: String, bytes: ByteArray, onDone: (Boolean) -> Unit = {}) {
-        scope.launch {
-            val g = runCatching { api.uploadGuildIcon(guildId, filename, mime, bytes) }.getOrNull()
-            if (g != null) replaceGuild(g)
-            onDone(g != null)
-        }
-    }
-
-    fun uploadGuildBanner(guildId: String, filename: String, mime: String, bytes: ByteArray, onDone: (Boolean) -> Unit = {}) {
-        scope.launch {
-            val g = runCatching { api.uploadGuildBanner(guildId, filename, mime, bytes) }.getOrNull()
             if (g != null) replaceGuild(g)
             onDone(g != null)
         }
@@ -4851,11 +4869,17 @@ class AppStore(
     }
 
     /** Re-pull the stage roster (gateway push is the fast path; the screen also
-     *  polls this every 4s as a safety net, matching iOS). */
+     *  polls this every 4s as a safety net, matching iOS). Whoever isn't in it
+     *  any more, or may not see it, has been taken off the stage. */
     suspend fun refreshStage() {
         val cid = _state.value.activeStageChannelId ?: return
-        val res = runCatching { api.listStageParticipants(cid) }.getOrNull() ?: return
-        applyStageParticipants(cid, res.participants)
+        val res = runCatching { api.listStageParticipants(cid) }
+        val list = res.getOrNull()?.participants
+        val status = (res.exceptionOrNull() as? com.zekktris.data.ApiException)?.status
+        val meId = _state.value.me?.id ?: return
+        val off = if (list == null) status == 403 || status == 404 else list.none { it.userId == meId }
+        if (!off) applyStageParticipants(cid, list ?: return)
+        else if (_state.value.activeStageChannelId == cid) leaveStage(notifyServer = false)
     }
 
     /** Replace the roster + reconcile our own speaker bit: if a moderator flipped
@@ -4865,7 +4889,12 @@ class AppStore(
         if (_state.value.activeStageChannelId != channelId) return
         _state.update { it.copy(stageParticipants = list) }
         val meId = _state.value.me?.id ?: return
-        val me = list.firstOrNull { it.userId == meId } ?: return
+        val me = list.firstOrNull { it.userId == meId }
+        if (me == null) {
+            // Taken off it, or this list is from before we came: ask.
+            scope.launch { refreshStage() }
+            return
+        }
         if (me.isSpeaker != _state.value.myStageSpeaker) {
             // Behind the SAME single-flight as joinStage: a promotion reconnect is
             // a re-join. Two rapid moderator flips (or a flip racing a tap/leave)
@@ -4900,9 +4929,10 @@ class AppStore(
         }
     }
 
-    /** Leave the stage (single-flight): disconnect LiveKit + REST leave. */
+    /** Leave the stage (single-flight): disconnect LiveKit + REST leave, unless
+     *  the server has taken us off it already. */
     @Volatile private var leavingStage = false
-    fun leaveStage() {
+    fun leaveStage(notifyServer: Boolean = true) {
         val cid = _state.value.activeStageChannelId ?: return
         if (leavingStage) return
         leavingStage = true
@@ -4919,7 +4949,7 @@ class AppStore(
                 )
             }
             voice.disconnect()
-            runCatching { api.leaveStage(cid) }
+            if (notifyServer) runCatching { api.leaveStage(cid) }
             leavingStage = false
         }
     }
@@ -5875,6 +5905,7 @@ class AppStore(
                 }
             }
             "CHANNEL_DELETE" -> decode<Channel>(d.data)?.let { ch ->
+                if (ch.id == _state.value.activeStageChannelId) scope.launch { refreshStage() }
                 if (ch.guildId == null) {
                     if (ch.isDM) {
                         _state.update { it.copy(dms = it.dms.filterNot { d2 -> d2.id == ch.id }) }
@@ -5914,6 +5945,8 @@ class AppStore(
                 // delete of the selected guild, drop the selection (mirrors the
                 // leave-guild reducer). Act only on a successful list.
                 val evtGuildId = d.data?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+                // The stage we're on may have been that one's.
+                scope.launch { refreshStage() }
                 scope.launch {
                     val guilds = runCatching { api.listGuilds() }.getOrNull() ?: return@launch
                     _state.update { st ->
@@ -6438,47 +6471,35 @@ class AppStore(
         }
     }
 
+    /** Somebody's name, picture, banner, bio or status has changed. There is no
+     *  one place for people here: everyone who is on screen somewhere has a
+     *  snapshot of their own there, and each is brought up to date. */
     private fun onUserUpdate(d: JsonElement?) {
-        // USER_UPDATE is nested under `user` with snake_case fields (unlike other
-        // events): { user: { id, username, display_name, avatar_url, bio,
-        // custom_status, status } }.
-        val u = d?.jsonObject?.get("user")?.jsonObject ?: return
-        fun str(k: String) = (u[k] as? JsonPrimitive)?.contentOrNull
-        val id = str("id") ?: return
-        // Field-preserving partial patch: overwrite only the fields the wire
-        // carries (USER_UPDATE omits banner/decoration/tag/role data), so those
-        // survive. Applied to DM recipients, open-channel message authors, AND
-        // cached guild-member rows so a name/avatar/custom-status change shows
-        // everywhere — not just the DM header (mirrors iOS's patchPublicUser
-        // fan-out). There is no global user cache on Android, so each surface
-        // holds its own PublicUser snapshot and must be patched in place.
-        fun patch(p: PublicUser): PublicUser = if (p.id != id) p else p.copy(
-            username = str("username") ?: p.username,
-            displayName = str("display_name") ?: p.displayName,
-            avatarUrl = str("avatar_url") ?: p.avatarUrl,
-            bio = str("bio") ?: p.bio,
-            customStatus = str("custom_status") ?: p.customStatus,
-            status = str("status") ?: p.status,
-        )
+        val change = com.zekktris.data.ProfileChange.from(d) ?: return
+        val id = change.userId
         _state.update { st ->
+            // A list without this person stays the same object, or everything
+            // that shows it would be drawn again.
             val dms = st.dms.map { ch ->
-                val recips = ch.recipients?.map(::patch)
-                if (recips != null) ch.copy(recipients = recips) else ch
+                if (ch.recipients?.any { it.id == id } != true) ch
+                else ch.copy(recipients = ch.recipients.map { if (it.id == id) change.applyTo(it) else it })
             }
-            // Skip rebuilding (and re-emitting) any channel/guild list that holds
-            // no message/row for this uid — a user shared across many surfaces
-            // would otherwise trigger needless recompositions.
             val msgs = st.messagesByChannel.mapValues { (_, list) ->
-                if (list.any { it.author?.id == id })
-                    list.map { m -> m.author?.let { a -> if (a.id == id) m.copy(author = patch(a)) else m } ?: m }
-                else list
+                if (list.none { it.author?.id == id }) list
+                else list.map { m -> m.author?.takeIf { it.id == id }?.let { m.copy(author = change.applyTo(it)) } ?: m }
             }
             val members = st.membersByGuild.mapValues { (_, list) ->
-                if (list.any { it.user.id == id })
-                    list.map { gm -> if (gm.user.id == id) gm.copy(user = patch(gm.user)) else gm }
-                else list
+                if (list.none { it.user.id == id }) list
+                else list.map { if (it.user.id == id) it.copy(user = change.applyTo(it.user)) else it }
             }
-            st.copy(dms = dms, messagesByChannel = msgs, membersByGuild = members)
+            val friends =
+                if (st.relationships.none { it.user.id == id }) st.relationships
+                else st.relationships.map { if (it.user.id == id) it.copy(user = change.applyTo(it.user)) else it }
+            st.copy(
+                dms = dms, messagesByChannel = msgs, membersByGuild = members, relationships = friends,
+                profileUser = st.profileUser?.let { if (it.id == id) change.applyTo(it) else it },
+                me = st.me?.let { if (it.id == id) change.applyTo(it) else it },
+            )
         }
     }
 

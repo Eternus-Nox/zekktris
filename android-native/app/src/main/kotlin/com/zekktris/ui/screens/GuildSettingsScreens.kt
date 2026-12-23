@@ -1,6 +1,5 @@
 package com.zekktris.ui.screens
 
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,7 +10,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -54,22 +52,25 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.PictureSpot
 import com.zekktris.data.Config
 import com.zekktris.data.model.Channel
 import com.zekktris.data.model.Invite
 import com.zekktris.data.model.Permissions
+import com.zekktris.media.MediaPrep
+import com.zekktris.ui.components.Banner
 import com.zekktris.ui.components.GuildIcon
 import com.zekktris.ui.components.PrimaryButton
 import com.zekktris.ui.components.ScreenScaffold
 import com.zekktris.ui.components.SectionLabel
 import com.zekktris.ui.components.FilledTextField
+import com.zekktris.ui.components.UploadingPill
+import com.zekktris.ui.components.rememberPicturePicker
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkStatus
 import com.zekktris.ui.theme.ZkTheme
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -135,17 +136,6 @@ fun AppState.presenceOf(userId: String?): String {
     return presence[userId] ?: "offline"
 }
 
-/** Read a picked image off-main → (bytes, mime, filename). Null on failure. */
-internal fun readGuildImage(ctx: android.content.Context, uri: Uri): Triple<ByteArray, String, String>? = runCatching {
-    val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
-    if (bytes.isEmpty() || bytes.size > 12 * 1024 * 1024) return@runCatching null
-    val mime = ctx.contentResolver.getType(uri) ?: "image/jpeg"
-    val ext = when {
-        mime.contains("png") -> "png"; mime.contains("gif") -> "gif"; mime.contains("webp") -> "webp"; else -> "jpg"
-    }
-    Triple(bytes, mime, "upload.$ext")
-}.getOrNull()
-
 private enum class GuildSub { Roles, GetRoles, Invites, Reports, AuditLog, ReactionRoles, Emoji }
 
 /** Server Settings — overview edit (name/description/rules), icon+banner upload,
@@ -172,8 +162,6 @@ fun GuildSettingsScreen(store: AppStore, state: AppState, guildId: String, onBac
     }
 
     val p = ZkTheme.palette
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     val canManage = state.canManageGuild(guildId)
     val isOwner = state.isGuildOwner(guildId)
 
@@ -187,16 +175,12 @@ fun GuildSettingsScreen(store: AppStore, state: AppState, guildId: String, onBac
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmLeave by remember { mutableStateOf(false) }
 
-    fun pickImage(uri: Uri?, banner: Boolean) {
-        uri ?: return
-        scope.launch {
-            val loaded = withContext(Dispatchers.IO) { readGuildImage(ctx, uri) } ?: return@launch
-            val (bytes, mime, fn) = loaded
-            if (banner) store.uploadGuildBanner(guildId, fn, mime, bytes) else store.uploadGuildIcon(guildId, fn, mime, bytes)
-        }
-    }
-    val iconPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { pickImage(it, false) }
-    val bannerPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { pickImage(it, true) }
+    val iconSpot = PictureSpot(guildId, banner = false)
+    val bannerSpot = PictureSpot(guildId, banner = true)
+    val pickIcon = rememberPicturePicker(store, iconSpot)
+    val pickBanner = rememberPicturePicker(store, bannerSpot)
+    val iconUploading = iconSpot in state.picturesUploading
+    val bannerUploading = bannerSpot in state.picturesUploading
 
     val dirty = name.trim() != guild.name || description != (guild.description ?: "") || rules != (guild.rulesContent ?: "")
 
@@ -204,20 +188,22 @@ fun GuildSettingsScreen(store: AppStore, state: AppState, guildId: String, onBac
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 40.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Spacer(Modifier.height(2.dp))
             // Banner + icon preview.
-            val banner = Config.absoluteUrl(guild.bannerUrl)
-            Box(
-                Modifier.fillMaxWidth().aspectRatio(2.2f).clip(RoundedCornerShape(14.dp)).background(p.bg3)
-                    .let { if (canManage) it.clickable { bannerPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) } else it },
+            Banner(
+                guild.bannerUrl,
+                // Rounder corners would cut into a banner that has a frame.
+                Modifier.clip(RoundedCornerShape(12.dp))
+                    .let { if (canManage) it.clickable(enabled = !bannerUploading, onClick = pickBanner) else it },
             ) {
-                if (banner != null) AsyncImage(model = banner, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
-                if (canManage) Text("Change banner", color = Color.White, fontFamily = ZkSans, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(alpha = 0.5f)).padding(horizontal = 8.dp, vertical = 4.dp))
+                if (bannerUploading) UploadingPill(Modifier.align(Alignment.BottomEnd).padding(8.dp))
+                else if (canManage) Text("Change banner", color = Color.White, fontFamily = ZkSans, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(alpha = 0.5f)).padding(horizontal = 8.dp, vertical = 4.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Box(
                     Modifier.size(56.dp).clip(RoundedCornerShape(16.dp))
-                        .let { if (canManage) it.clickable { iconPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) } else it },
+                        .let { if (canManage) it.clickable(enabled = !iconUploading, onClick = pickIcon) else it },
                 ) { GuildIcon(name = guild.name, url = guild.iconUrl, size = 56.dp) }
-                if (canManage) Text("Tap icon or banner to change", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
+                if (iconUploading) UploadingPill()
+                else if (canManage) Text("Tap icon or banner to change", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
             }
 
             if (canManage) {
@@ -458,10 +444,12 @@ fun EmojiManageScreen(store: AppStore, state: AppState, guildId: String, onBack:
         if (nm.length < 2) { error = "Enter a name (2+ chars) first."; return@rememberLauncherForActivityResult }
         busy = true; error = null
         scope.launch {
-            val loaded = withContext(Dispatchers.IO) { readGuildImage(ctx, uri) }
-            if (loaded == null) { busy = false; error = "Couldn't read that image."; return@launch }
-            val (bytes, mime, fn) = loaded
-            store.uploadGuildEmoji(guildId, nm, fn, mime, bytes) { ok ->
+            val file = try {
+                MediaPrep.readPicture(ctx, uri)
+            } catch (e: MediaPrep.Unusable) {
+                busy = false; error = e.message; return@launch
+            }
+            store.uploadGuildEmoji(guildId, nm, file.filename, file.mime, file.bytes) { ok ->
                 busy = false
                 if (ok) name = "" else error = "Upload failed — check the name is unique and the image is under the size limit."
             }

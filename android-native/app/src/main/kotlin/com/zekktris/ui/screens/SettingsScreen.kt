@@ -2,16 +2,11 @@ package com.zekktris.ui.screens
 
 import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,6 +51,7 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -65,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.LinearProgressIndicator
@@ -82,7 +79,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -93,20 +89,24 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.PictureSpot
 import com.zekktris.data.Config
 import com.zekktris.data.EmailVerification
+import com.zekktris.data.followSaved
 import com.zekktris.ui.components.ResendVerificationResult
 import com.zekktris.ui.components.rememberResendVerification
 import com.zekktris.data.model.PublicUser
 import com.zekktris.ui.components.Avatar
+import com.zekktris.ui.components.Banner
 import com.zekktris.ui.components.EmojiPickerSheet
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.PrimaryButton
 import com.zekktris.ui.components.SectionLabel
 import com.zekktris.ui.components.ShimmerName
+import com.zekktris.ui.components.UploadingPill
+import com.zekktris.ui.components.rememberPicturePicker
 import com.zekktris.ui.theme.LocalThemeController
 import com.zekktris.ui.theme.ZK_THEMES
 import com.zekktris.ui.theme.ZkInk
@@ -280,22 +280,14 @@ fun SettingsScreen(store: AppStore, state: AppState) {
 @Composable
 private fun ProfileSection(store: AppStore, state: AppState) {
     val p = ZkTheme.palette
+    val ctx = LocalContext.current.applicationContext
     val me = state.me ?: return
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    // Read the picked image off-main, then upload as avatar or banner.
-    fun pickAndUpload(uri: Uri?, banner: Boolean) {
-        uri ?: return
-        scope.launch {
-            val loaded = withContext(Dispatchers.IO) { readImageForUpload(ctx, uri) } ?: return@launch
-            val (bytes, mime, name) = loaded
-            if (banner) store.uploadBanner(name, mime, bytes) else store.uploadAvatar(name, mime, bytes)
-        }
-    }
-    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { pickAndUpload(it, false) }
-    val bannerPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { pickAndUpload(it, true) }
-    var displayName by remember { mutableStateOf(me.displayName ?: "") }
-    var bio by remember { mutableStateOf(me.bio ?: "") }
+    val avatarSpot = PictureSpot(guildId = null, banner = false)
+    val bannerSpot = PictureSpot(guildId = null, banner = true)
+    val pickAvatar = rememberPicturePicker(store, avatarSpot)
+    val pickBanner = rememberPicturePicker(store, bannerSpot)
+    var displayName by rememberEdited(me.displayName ?: "")
+    var bio by rememberEdited(me.bio ?: "")
     // The status the user PICKED (chosenStatus; an older server's `status`).
     // Their dot shows the effective one, which follows the device in use.
     val status = com.zekktris.data.DevicePresence.pickerStatus(me.chosenStatus, me.status)
@@ -320,26 +312,27 @@ private fun ProfileSection(store: AppStore, state: AppState) {
         // ── Full-bleed profile hero (iOS parity): edge-to-edge banner, avatar
         //    overhanging its bottom edge, and name/@handle/Upload pill to the
         //    RIGHT of the avatar, with a legibility scrim fading into the page.
-        val banner = Config.absoluteUrl(me.bannerUrl)
-        Box(Modifier.fillMaxWidth().height(282.dp)) {
-            Box(
-                Modifier.fillMaxWidth().height(238.dp).align(Alignment.TopStart)
-                    .background(Brush.horizontalGradient(listOf(p.accent2, p.accent))),
+        Box(Modifier.fillMaxWidth()) {
+            // The avatar row reaches 44dp below it.
+            Banner(
+                me.bannerUrl, Modifier.padding(bottom = 44.dp),
+                fallback = Brush.horizontalGradient(listOf(p.accent2, p.accent)),
             ) {
-                if (banner != null) {
-                    AsyncImage(model = banner, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                }
                 // Bottom fade scrim.
                 Box(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(96.dp)
                         .background(Brush.verticalGradient(listOf(Color.Transparent, p.bg0))),
                 )
-                Icon(
-                    Icons.Filled.PhotoCamera, "Change banner", tint = Color.White,
-                    modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.3f))
-                        .clickable { bannerPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-                        .padding(6.dp).size(18.dp),
-                )
+                if (bannerSpot in state.picturesUploading) {
+                    UploadingPill(Modifier.align(Alignment.TopEnd).padding(10.dp))
+                } else {
+                    Icon(
+                        Icons.Filled.PhotoCamera, "Change banner", tint = Color.White,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.3f))
+                            .clickable(onClick = pickBanner)
+                            .padding(6.dp).size(18.dp),
+                    )
+                }
             }
             Row(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 16.dp),
@@ -367,15 +360,17 @@ private fun ProfileSection(store: AppStore, state: AppState) {
                         fontWeight = FontWeight.Bold,
                     )
                     Text("@${me.username ?: ""}", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 14.sp)
+                    val uploading = avatarSpot in state.picturesUploading
                     Row(
                         Modifier.padding(top = 6.dp).clip(RoundedCornerShape(10.dp)).background(p.accent.copy(alpha = 0.12f))
-                            .clickable { avatarPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                            .clickable(enabled = !uploading, onClick = pickAvatar)
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(Icons.Filled.AddPhotoAlternate, null, tint = p.accent, modifier = Modifier.size(15.dp))
+                        if (uploading) CircularProgressIndicator(color = p.accent, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                        else Icon(Icons.Filled.AddPhotoAlternate, null, tint = p.accent, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.size(6.dp))
-                        Text("Upload Picture", color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text(if (uploading) "Uploading…" else "Upload Picture", color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                     }
                 }
             }
@@ -480,15 +475,24 @@ private fun ProfileSection(store: AppStore, state: AppState) {
                     enabled = dirty && saveState != "saving",
                 ) {
                     saveState = "saving"
-                    if (nameDirty || bioDirty) store.updateProfile(displayName = displayName.trim(), bio = bio.trim())
-                    if (statusDirty) {
+                    fun done(why: String?) {
+                        why?.let { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() }
+                        saveState = if (why == null) "saved" else "idle"
+                    }
+                    fun saveStatus() {
+                        if (!statusDirty) return done(null)
                         statusBusy = true
                         store.setCustomStatus(customStatus, customStatusEmoji, computeExpiresAt(statusExpiry, me.customStatusExpiresAt)) {
                             statusBusy = false
-                            saveState = "saved"
+                            done(it)
+                        }
+                    }
+                    if (nameDirty || bioDirty) {
+                        store.updateProfile(displayName.trim().takeIf { nameDirty }, bio.trim().takeIf { bioDirty }) { why ->
+                            if (why == null) saveStatus() else done(why)
                         }
                     } else {
-                        saveState = "saved"
+                        saveStatus()
                     }
                 }
             }
@@ -497,6 +501,19 @@ private fun ProfileSection(store: AppStore, state: AppState) {
             // Membership tab. Email is edited in Security.
         }
     }
+}
+
+/** What is typed over something [saved]. That can change on another device
+ *  while the page is open: "Save changes" must not put the old one back. */
+@Composable
+private fun rememberEdited(saved: String): MutableState<String> {
+    val typed = remember { mutableStateOf(saved) }
+    var before by remember { mutableStateOf(saved) }
+    if (saved != before) {
+        typed.value = followSaved(typed.value, before, saved)
+        before = saved
+    }
+    return typed
 }
 
 /** Small ink3 caption used above the cosmetic editors' Label/Color/Preview
@@ -683,20 +700,6 @@ private fun computeExpiresAt(choice: String, current: String?): String? {
 
 private val DECORATIONS = listOf("none", "ring", "glow", "gold", "rose", "violet", "lime", "aurora", "sunset", "emerald", "crimson", "ocean")
 private val TAG_COLORS = listOf("#3D9BFF", "#F4C95B", "#EC5FB5", "#9D7BFF", "#7EE787", "#FF4D4D", "#3DD8C0")
-
-/** Read a picked image URI into (bytes, mime, filename) off the main thread; caps at 25 MB. */
-private fun readImageForUpload(ctx: android.content.Context, uri: Uri): Triple<ByteArray, String, String>? = runCatching {
-    val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
-    if (bytes.size > 25 * 1024 * 1024) return@runCatching null
-    val mime = ctx.contentResolver.getType(uri) ?: "image/jpeg"
-    var name = "image"
-    ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
-        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-        if (idx >= 0 && c.moveToFirst()) name = c.getString(idx) ?: name
-    }
-    if (!name.contains('.')) name = "$name.jpg"
-    Triple(bytes, mime, name)
-}.getOrNull()
 
 private fun statusColor(status: String): Color = when (status) {
     "idle" -> ZkStatus.idle

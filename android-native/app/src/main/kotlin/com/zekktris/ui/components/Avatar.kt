@@ -15,12 +15,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.zekktris.data.Config
 import com.zekktris.ui.theme.ZkTheme
 
@@ -118,12 +116,7 @@ fun Avatar(
         contentAlignment = Alignment.Center,
     ) {
         if (abs != null) {
-            AsyncImage(
-                model = abs,
-                contentDescription = name,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
+            SpotPicture(abs, name, Modifier.fillMaxSize())
         } else {
             Text(
                 text = avatarInitials(name),

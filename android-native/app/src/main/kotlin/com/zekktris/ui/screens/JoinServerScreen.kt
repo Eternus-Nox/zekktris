@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,12 +31,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.AppStore
-import com.zekktris.data.Config
 import com.zekktris.data.model.InvitePreview
 import com.zekktris.ui.components.Avatar
+import com.zekktris.ui.components.Banner
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.PrimaryButton
 import com.zekktris.ui.components.ScreenScaffold
@@ -78,9 +76,7 @@ fun JoinServerScreen(store: AppStore, state: AppState) {
                     }
                 }
             } else {
-                Config.absoluteUrl(pv.guild.bannerUrl)?.let { url ->
-                    AsyncImage(model = url, contentDescription = null, modifier = Modifier.fillMaxWidth().height(140.dp).clip(RoundedCornerShape(12.dp)))
-                }
+                pv.guild.bannerUrl?.let { Banner(it, Modifier.clip(RoundedCornerShape(12.dp))) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Avatar(url = pv.guild.iconUrl, name = pv.guild.name, size = 56.dp, shape = RoundedCornerShape(16.dp))
                     Column(Modifier.padding(start = 12.dp)) {

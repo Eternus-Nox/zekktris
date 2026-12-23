@@ -11,16 +11,15 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        // Distinct from the Capacitor wrapper (apps/web/android) so both can be
-        // installed side by side during the native port. Revisit before Play
-        // Store release if this is to replace the wrapper.
+        // Not com.zekktris.app: that was the wrapper around the web app that
+        // came before, and it may still be installed next to this one.
         applicationId = "com.zekktris.android"
         minSdk = 26
         targetSdk = 36
         // Bumped when a build is published to /desktop/updates. Sideloaded
         // APKs don't auto-update, but Android refuses to install an older code
         // over a newer one, and it is the only way to tell two builds apart.
-        versionCode = 5
+        versionCode = 6
         versionName = "5.0"
     }
 

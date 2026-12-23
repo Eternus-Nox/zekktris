@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -61,7 +60,6 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -71,12 +69,11 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.AppStore
-import com.zekktris.data.Config
 import com.zekktris.data.model.PublicUser
 import com.zekktris.ui.components.Avatar
+import com.zekktris.ui.components.Banner
 import com.zekktris.ui.components.StaffName
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.SectionLabel
@@ -147,14 +144,14 @@ fun ProfileSheet(store: AppStore, state: AppState, user: PublicUser, onDismiss: 
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-            // Banner — a fixed 250dp tall, cropped full-bleed; the custom status
-            // floats in it (bottom-left) as a speech bubble, like iOS.
+            // Banner — full-bleed; the custom status floats in it (bottom-left)
+            // as a speech bubble, like iOS.
             // Fallback gradient: accent@0.55 → accent2@0.45, leading→trailing
             // (iOS MessageViews.swift:3566-3577 / web ProfileCard).
-            Box(Modifier.fillMaxWidth().height(250.dp).background(Brush.horizontalGradient(listOf(p.accent.copy(alpha = 0.55f), p.accent2.copy(alpha = 0.45f))))) {
-                Config.absoluteUrl(user.bannerUrl)?.let {
-                    AsyncImage(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                }
+            Banner(
+                user.bannerUrl,
+                fallback = Brush.horizontalGradient(listOf(p.accent.copy(alpha = 0.55f), p.accent2.copy(alpha = 0.45f))),
+            ) {
                 // Suppress expired statuses (server leaves expired rows for the
                 // client to hide); show when EITHER emoji or text is non-blank
                 // (iOS MessageViews.swift:3741-3749).
@@ -179,8 +176,9 @@ fun ProfileSheet(store: AppStore, state: AppState, user: PublicUser, onDismiss: 
                     }
                 }
             }
-            // Avatar straddles the banner's bottom edge with name + username to
-            // its RIGHT, top-aligned (iOS ProfileCardView layout).
+            // Avatar straddles the banner's bottom edge. Name + username are to
+            // its RIGHT, below the banner: the status bubble is in there
+            // (iOS ProfileCardView layout).
             Column(Modifier.padding(horizontal = 16.dp).offset(y = (-34).dp)) {
                 Row(verticalAlignment = Alignment.Top) {
                     Box {
@@ -196,7 +194,7 @@ fun ProfileSheet(store: AppStore, state: AppState, user: PublicUser, onDismiss: 
                             contentAlignment = Alignment.Center,
                         ) { Box(Modifier.size(19.dp).clip(CircleShape).background(presenceDot)) }
                     }
-                    Column(Modifier.padding(start = 12.dp, top = 6.dp).weight(1f)) {
+                    Column(Modifier.padding(start = 12.dp, top = (34 + 6).dp).weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             // Shared NameTag: accent fallback when the tag has no
                             // color + honors the viewer's Hide-clan-tags pref.

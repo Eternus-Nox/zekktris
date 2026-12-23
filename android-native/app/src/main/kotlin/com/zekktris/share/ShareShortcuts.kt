@@ -16,11 +16,12 @@ import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import coil.imageLoader
-import coil.request.ImageRequest
+import coil.request.CachePolicy
 import com.zekktris.MainActivity
 import com.zekktris.data.Config
 import com.zekktris.ui.components.avatarInitials
 import com.zekktris.ui.components.avatarTone
+import com.zekktris.ui.components.stillOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -284,10 +285,10 @@ object ShareShortcuts {
     private suspend fun loadAvatar(context: Context, url: String): Bitmap? {
         val abs = Config.absoluteUrl(url) ?: return null
         return try {
-            val request = ImageRequest.Builder(context)
-                .data(abs)
+            val request = stillOf(context, abs)
                 .allowHardware(false)
                 .size(CONTENT_PX, CONTENT_PX)
+                .memoryCachePolicy(CachePolicy.READ_ONLY)
                 .build()
             (context.imageLoader.execute(request).drawable as? BitmapDrawable)?.bitmap
         } catch (ce: CancellationException) {

@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -76,7 +75,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.HomeTab
@@ -86,8 +84,8 @@ import com.zekktris.data.GuildFolders
 import com.zekktris.data.model.Channel
 import com.zekktris.ui.components.AbyssBackground
 import com.zekktris.ui.components.FilledTextField
-import androidx.compose.ui.layout.ContentScale
 import com.zekktris.ui.components.Avatar
+import com.zekktris.ui.components.Banner
 import com.zekktris.ui.components.NameTag
 import com.zekktris.ui.components.PokePill
 import com.zekktris.ui.components.PokeRow
@@ -547,13 +545,8 @@ private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, g
 
     val banner = Config.absoluteUrl(bannerUrl)
     Column(Modifier.fillMaxSize()) {
-        if (banner != null) {
-            // Full-bleed under the status bar (like iOS), cropped to fill so the
-            // image has no letterbox gaps on the top/bottom.
-            Box(Modifier.fillMaxWidth().aspectRatio(1.6f).background(p.bg3)) {
-                AsyncImage(model = banner, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-            }
-        }
+        // Full-bleed under the status bar (like iOS).
+        if (banner != null) Banner(banner)
         Row(
             Modifier.fillMaxWidth()
                 .then(if (banner == null) Modifier.statusBarsPadding() else Modifier)

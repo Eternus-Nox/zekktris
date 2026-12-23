@@ -1,6 +1,7 @@
 package com.zekktris.ui.screens
 
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -39,35 +41,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.data.ApiClient
+import com.zekktris.media.MediaPrep
+import com.zekktris.ui.components.Banner
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.PrimaryButton
 import com.zekktris.ui.components.ScreenScaffold
 import com.zekktris.ui.components.SectionLabel
+import com.zekktris.ui.components.SpotPicture
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkStatus
 import com.zekktris.ui.theme.ZkTheme
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** A picked (not yet uploaded) server image: the content Uri for the local
- *  preview + the loaded bytes/mime/filename for the post-create upload.
- *  Plain class (not data) — ByteArray equality is meaningless here. */
-private class PickedServerImage(
-    val uri: Uri,
-    val bytes: ByteArray,
-    val mime: String,
-    val filename: String,
-)
+ *  preview + what the post-create upload sends, null while it is being read. */
+private class PickedServerImage(val uri: Uri, val file: ApiClient.UploadFilePart? = null) {
+    val reading get() = file == null
+}
 
 @Composable
 fun CreateServerScreen(store: AppStore, state: AppState) {
@@ -84,14 +83,23 @@ fun CreateServerScreen(store: AppStore, state: AppState) {
     var iconImg by remember { mutableStateOf<PickedServerImage?>(null) }
     var bannerImg by remember { mutableStateOf<PickedServerImage?>(null) }
 
+    val iconReading = iconImg?.reading == true
+    val bannerReading = bannerImg?.reading == true
+
+    fun say(why: String) = Toast.makeText(ctx.applicationContext, why, Toast.LENGTH_LONG).show()
+
     fun onPicked(uri: Uri?, isBanner: Boolean) {
         uri ?: return
+        fun put(img: PickedServerImage?) { if (isBanner) bannerImg = img else iconImg = img }
+        val before = if (isBanner) bannerImg else iconImg
+        put(PickedServerImage(uri))
         scope.launch {
-            val loaded = withContext(Dispatchers.IO) { readGuildImage(ctx, uri) }
-            if (loaded == null) { error = "Couldn't read that image."; return@launch }
-            val (bytes, mime, fn) = loaded
-            val img = PickedServerImage(uri, bytes, mime, fn)
-            if (isBanner) bannerImg = img else iconImg = img
+            try {
+                put(PickedServerImage(uri, MediaPrep.readPicture(ctx, uri)))
+            } catch (e: MediaPrep.Unusable) {
+                put(before)
+                e.message?.let(::say)
+            }
         }
     }
     val iconPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { onPicked(it, false) }
@@ -106,20 +114,20 @@ fun CreateServerScreen(store: AppStore, state: AppState) {
 
             // Optional banner + server picture — tap either to pick an image;
             // both upload to the new guild right after create (mirrors iOS).
-            Box(Modifier.fillMaxWidth().height(150.dp)) {
-                Box(
+            Box(Modifier.fillMaxWidth()) {
+                // The server picture reaches 20dp below it.
+                Banner(
+                    bannerImg?.uri,
                     Modifier
-                        .fillMaxWidth()
-                        .height(130.dp)
+                        .padding(bottom = 20.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Brush.linearGradient(listOf(p.accent.copy(alpha = 0.35f), p.accent2.copy(alpha = 0.25f))))
-                        .clickable(enabled = !busy) { bannerPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                    contentAlignment = Alignment.Center,
+                        .clickable(enabled = !busy && !bannerReading) { bannerPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    contentDescription = "Server banner",
+                    fallback = Brush.linearGradient(listOf(p.accent.copy(alpha = 0.35f), p.accent2.copy(alpha = 0.25f))),
                 ) {
-                    val bUri = bannerImg?.uri
-                    if (bUri != null) {
-                        AsyncImage(model = bUri, contentDescription = "Server banner", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                    } else {
+                    if (bannerReading) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+                    } else if (bannerImg == null) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Image, null, tint = ZkInk.ink2, modifier = Modifier.size(20.dp))
                             Text("Add banner", color = ZkInk.ink2, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp))
@@ -134,15 +142,13 @@ fun CreateServerScreen(store: AppStore, state: AppState) {
                         .clip(CircleShape)
                         .background(p.bg3)
                         .border(4.dp, p.bg1, CircleShape)
-                        .clickable(enabled = !busy) { iconPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                        .clickable(enabled = !busy && !iconReading) { iconPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                     contentAlignment = Alignment.Center,
                 ) {
                     val iUri = iconImg?.uri
-                    if (iUri != null) {
-                        AsyncImage(model = iUri, contentDescription = "Server picture", modifier = Modifier.fillMaxSize().clip(CircleShape), contentScale = ContentScale.Crop)
-                    } else {
-                        Icon(Icons.Filled.PhotoCamera, null, tint = ZkInk.ink2, modifier = Modifier.size(16.dp))
-                    }
+                    if (iUri != null) SpotPicture(iUri, "Server picture", Modifier.fillMaxSize())
+                    else Icon(Icons.Filled.PhotoCamera, null, tint = ZkInk.ink2, modifier = Modifier.size(16.dp))
+                    if (iconReading) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
                 }
             }
 
@@ -155,14 +161,15 @@ fun CreateServerScreen(store: AppStore, state: AppState) {
                 FilledTextField(description, { description = it }, "What's it about?", Modifier.fillMaxWidth().height(90.dp), singleLine = false, minLines = 3)
             }
 
-            PrimaryButton(if (busy) "Creating…" else "Create Server", enabled = name.isNotBlank() && !busy) {
+            PrimaryButton(if (busy) "Creating…" else "Create Server", enabled = name.isNotBlank() && !busy && !iconReading && !bannerReading) {
                 busy = true; error = null
                 store.createGuild(
                     name.trim(),
                     description.trim(),
-                    icon = iconImg?.let { Triple(it.bytes, it.mime, it.filename) },
-                    banner = bannerImg?.let { Triple(it.bytes, it.mime, it.filename) },
-                ) { ok -> busy = false; if (!ok) error = "Couldn't create the server." }
+                    icon = iconImg?.file,
+                    banner = bannerImg?.file,
+                    onPictureError = ::say,
+                ) { why -> busy = false; error = why }
             }
 
             // OR divider

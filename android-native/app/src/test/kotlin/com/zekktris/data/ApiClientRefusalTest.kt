@@ -9,6 +9,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.net.InetAddress
@@ -17,8 +18,8 @@ import java.util.Collections
 import kotlin.concurrent.thread
 
 /**
- * The family, email-confirmation and channel calls against a canned server on
- * the loopback address (ApiClient.kt). The client is built with
+ * The family, email-confirmation, channel and picture calls against a canned
+ * server on the loopback address (ApiClient.kt). The client is built with
  * expectSuccess=false, so these writes used to return normally whatever the
  * server answered: Parental Controls never heard why an accept failed, and a
  * refused channel move, override or delete looked as if it had worked.
@@ -31,7 +32,8 @@ class ApiClientRefusalTest {
             transform(state.value).also { state.value = it }
     }
 
-    /** Answers every request with the same response, and notes each request line. */
+    /** Answers every request with the same response, and notes each request
+     *  line and body. */
     private class CannedServer(
         status: Int,
         body: String,
@@ -40,6 +42,7 @@ class ApiClientRefusalTest {
         private val socket = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val origin = "http://127.0.0.1:${socket.localPort}"
         val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        val bodies: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
         init {
             val bytes = body.toByteArray(Charsets.UTF_8)
@@ -63,6 +66,7 @@ class ApiClientRefusalTest {
                         }
                         // Take the whole body before answering, so closing the
                         // socket can't reset a request still being written.
+                        val sent = StringBuilder()
                         if (chunked) {
                             while (true) {
                                 val size = input.readLine()?.trim()?.toIntOrNull(16) ?: break
@@ -70,12 +74,13 @@ class ApiClientRefusalTest {
                                     input.readLine()
                                     break
                                 }
-                                repeat(size) { input.read() }
+                                repeat(size) { sent.append(input.read().toChar()) }
                                 input.readLine()
                             }
                         } else {
-                            repeat(length) { input.read() }
+                            repeat(length) { sent.append(input.read().toChar()) }
                         }
+                        bodies += sent.toString()
                         requests += requestLine.substringBefore(" HTTP/")
                         c.getOutputStream().apply {
                             write(head.toByteArray(Charsets.ISO_8859_1))
@@ -214,6 +219,28 @@ class ApiClientRefusalTest {
             CannedServer(204, "").use { server ->
                 write(clientFor(server))
                 assertEquals(1, server.requests.size)
+            }
+        }
+    }
+
+    @Test fun aPictureGoesUpByteForByteAndARefusalSaysWhy() = runBlocking {
+        val gif = "GIF89a".toByteArray() + ByteArray(5_000) { (it * 31).toByte() }
+        val sends: List<Pair<String, suspend (ApiClient) -> Unit>> = listOf(
+            "POST /api/v1/users/@me/avatar" to { c -> c.uploadMyAvatar("picture.gif", "image/gif", gif) },
+            "POST /api/v1/users/@me/banner" to { c -> c.uploadMyBanner("picture.gif", "image/gif", gif) },
+            "POST /api/v1/guilds/5/icon" to { c -> c.uploadGuildIcon("5", "picture.gif", "image/gif", gif) },
+            "POST /api/v1/guilds/5/banner" to { c -> c.uploadGuildBanner("5", "picture.gif", "image/gif", gif) },
+        )
+        for ((line, send) in sends) {
+            CannedServer(400, envelope("BAD_REQUEST", "That animation is too long. Try a shorter one.")).use { server ->
+                val e = refusal { send(clientFor(server)) }
+                assertEquals(400, e.status)
+                assertEquals("That animation is too long. Try a shorter one.", e.message)
+                assertEquals(line, server.requests.single())
+                val body = server.bodies.single()
+                for (part in listOf("name=\"file\"", "filename=\"picture.gif\"", "Content-Type: image/gif", String(gif, Charsets.ISO_8859_1))) {
+                    assertTrue(line, part in body)
+                }
             }
         }
     }

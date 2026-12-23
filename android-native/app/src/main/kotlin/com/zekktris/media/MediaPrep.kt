@@ -19,6 +19,7 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import com.zekktris.data.ApiClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -216,7 +217,7 @@ object MediaPrep {
         // Multi-frame sources (animated GIF / APNG / animated WebP) must not be
         // re-encoded — BitmapFactory would hand back a single still and we would
         // silently destroy the animation. The still thumbnail above is fine.
-        if (isAnimated(input.mime, input.bytes)) return original()
+        if (PictureFile.of(input.bytes)?.moves == true) return original()
 
         val full = decodeUpright(input.bytes, IMAGE_MAX_EDGE, orientation) ?: return original()
         val encoded = encode(full)
@@ -257,21 +258,14 @@ object MediaPrep {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-        var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, maxEdge) }
         var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return@runCatching null
 
-        val longEdge = max(bmp.width, bmp.height)
-        if (longEdge > maxEdge) {
-            val scale = maxEdge.toFloat() / longEdge
-            val w = max(1, (bmp.width * scale).roundToInt())
-            val h = max(1, (bmp.height * scale).roundToInt())
-            val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
-            if (scaled !== bmp) {
-                bmp.recycle()
-                bmp = scaled
-            }
+        val (w, h) = noLongerThan(maxEdge, bmp.width, bmp.height)
+        val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+        if (scaled !== bmp) {
+            bmp.recycle()
+            bmp = scaled
         }
         val matrix = exifMatrix(orientation)
         if (matrix != null) {
@@ -361,37 +355,52 @@ object MediaPrep {
         return m
     }
 
+    // ---- profile pictures, server pictures, banners --------------------------
+
+    /** Longest edge of one that is encoded again, and its quality. The server
+     *  makes the final one out of it, so it is finer than any spot shows. */
+    const val SPOT_MAX_EDGE = 2880
+    const val SPOT_QUALITY = 95
+
+    /** A picked picture can't be used. [message] says why, to the person. */
+    class Unusable(message: String) : Exception(message)
+
     /**
-     * Would re-encoding this destroy an animation?
+     * A picked picture as it goes up for a profile, a server, a banner or an
+     * emoji: just as it is ([PictureFile.goesUpAsItIs]), or encoded again when
+     * it is large or a kind the server doesn't take. The server cuts it to the
+     * shape of its spot.
      *
-     * GIF is treated as animated unconditionally — a single-frame GIF is rare
-     * and worth nothing, whereas flattening a real one is a visible regression.
-     * WebP and PNG carry an explicit marker chunk near the head of the file.
+     * Throws [Unusable].
      */
-    private fun isAnimated(mime: String, bytes: ByteArray): Boolean = when {
-        mime.equals("image/gif", ignoreCase = true) -> true
-        mime.equals("image/apng", ignoreCase = true) -> true
-        mime.equals("image/webp", ignoreCase = true) -> containsMarker(bytes, "ANIM", 64)
-        mime.equals("image/png", ignoreCase = true) -> containsMarker(bytes, "acTL", 4096)
-        else -> false
+    suspend fun readPicture(ctx: Context, uri: Uri): ApiClient.UploadFilePart = withContext(Dispatchers.IO) {
+        // runCatching also catches OutOfMemoryError: a file that can't be held.
+        val file = runCatching { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+            ?: throw Unusable("That picture can't be opened. Try another one.")
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(file, 0, file.size, bounds)
+        val picked = PictureFile.of(file)
+        if (picked != null && picked.goesUpAsItIs(file.size, bounds.outWidth, bounds.outHeight)) {
+            if (file.size > PictureFile.MAX_MB * 1024 * 1024) {
+                throw Unusable("That picture is too large (max ${PictureFile.MAX_MB} MB).")
+            }
+            return@withContext picturePart(picked.format, file)
+        }
+        val bitmap = decodeUpright(file, SPOT_MAX_EDGE, exifOrientation(file))
+            ?: throw Unusable("This phone can't read that picture. Try a JPEG, PNG or GIF.")
+        // WebP keeps what is see-through.
+        val (format, encoder) =
+            if (bitmap.hasAlpha()) PictureFormat.WebP to webpLossyFormat()
+            else PictureFormat.Jpeg to Bitmap.CompressFormat.JPEG
+        val again = compress(bitmap, encoder, SPOT_QUALITY)
+        bitmap.recycle()
+        picturePart(format, again ?: throw Unusable("That picture can't be opened. Try another one."))
     }
 
-    /** Look for a 4-byte ASCII chunk id inside the first [limit] bytes. */
-    private fun containsMarker(bytes: ByteArray, marker: String, limit: Int): Boolean {
-        val needle = marker.toByteArray(Charsets.US_ASCII)
-        val end = min(bytes.size, limit) - needle.size
-        var i = 0
-        outer@ while (i <= end) {
-            for (j in needle.indices) {
-                if (bytes[i + j] != needle[j]) {
-                    i++
-                    continue@outer
-                }
-            }
-            return true
-        }
-        return false
-    }
+    /** Older servers go by the name's ending. The name on the phone stays there:
+     *  it would be part of an address that everyone gets. */
+    private fun picturePart(format: PictureFormat, bytes: ByteArray) =
+        ApiClient.UploadFilePart("picture.${format.ending}", format.mime, bytes)
 
     // ---- video --------------------------------------------------------------
 
