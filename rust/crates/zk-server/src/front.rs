@@ -1,0 +1,375 @@
+//! The door: connections come in here, each request goes to whoever answers it.
+
+use crate::pass_on::{Missing, Node};
+use bytes::Bytes;
+use http_body_util::{Either, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use std::convert::Infallible;
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+
+/// Caddy keeps a quiet connection for two minutes. It has to be the one that
+/// ends it: a request that comes just as we do would be lost.
+const QUIET: Duration = Duration::from_secs(150);
+
+type Answer = Response<Either<Incoming, Full<Bytes>>>;
+
+/// Serves until `stop`, then lets what is under way finish, for as long as
+/// `patience`. Whether all of it did.
+pub async fn serve(listener: TcpListener, node: Node, stop: impl Future<Output = ()>, patience: Duration) -> bool {
+    let node = Arc::new(node);
+    let (stopping, _) = watch::channel(false);
+    let mut stop = pin!(stop);
+    let mut told = false;
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = &mut stop => break,
+        };
+        match accepted {
+            Ok((stream, _)) => {
+                told = false;
+                tokio::spawn(connection(stream, node.clone(), stopping.subscribe()));
+            }
+            // Too many open files, as a rule. It passes.
+            Err(e) => {
+                if !told {
+                    log!(Error, "cannot take a connection", err = e.to_string());
+                    told = true;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    drop(listener);
+    stopping.send_replace(true);
+    timeout(patience, stopping.closed()).await.is_ok()
+}
+
+async fn connection(stream: TcpStream, node: Arc<Node>, mut stopping: watch::Receiver<bool>) {
+    stream.set_nodelay(true).ok();
+    let service = service_fn(|request| {
+        let node = node.clone();
+        async move { Ok::<_, Infallible>(answer(&node, request).await) }
+    });
+    let mut connection = pin!(
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(QUIET)
+            .serve_connection(TokioIo::new(stream), service)
+    );
+    // An error is a client that went away, or one that doesn't speak HTTP and
+    // has been told so.
+    tokio::select! {
+        _ = connection.as_mut() => return,
+        _ = stopping.wait_for(|stop| *stop) => {}
+    }
+    connection.as_mut().graceful_shutdown();
+    connection.await.ok();
+}
+
+async fn answer(node: &Node, request: Request<Incoming>) -> Answer {
+    match node.ask(request).await {
+        Ok(answer) => answer.map(Either::Left),
+        Err(why) => {
+            if let Missing::Node(why) = why {
+                log!(Error, "node did not answer", err = why);
+            }
+            // What Caddy says when nobody is there. The apps know it.
+            let mut answer = Response::new(Either::Right(Full::default()));
+            *answer.status_mut() = StatusCode::BAD_GATEWAY;
+            answer
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::Instant;
+
+    /// A door in front of a Node that does what the test says: it gets every
+    /// connection that is made to it.
+    struct Stage {
+        door: SocketAddr,
+        at_node: mpsc::UnboundedReceiver<TcpStream>,
+        stop: oneshot::Sender<()>,
+        stopped: tokio::task::JoinHandle<bool>,
+    }
+
+    async fn stage() -> Stage {
+        let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (address, to) = (door.local_addr().unwrap(), node.local_addr().unwrap());
+        let (came, at_node) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = node.accept().await {
+                if came.send(stream).is_err() {
+                    return; // nobody there any more
+                }
+            }
+        });
+        let (stop, stopping) = oneshot::channel();
+        let stopped = tokio::spawn(serve(door, Node::new(to), async { stopping.await.unwrap_or(()) }, Duration::from_secs(2)));
+        Stage { door: address, at_node, stop, stopped }
+    }
+
+    impl Stage {
+        async fn client(&self) -> TcpStream {
+            TcpStream::connect(self.door).await.unwrap()
+        }
+    }
+
+    async fn say(to: &mut TcpStream, text: &str) {
+        to.write_all(text.replace('\n', "\r\n").as_bytes()).await.unwrap();
+    }
+
+    /// Reads until `end` has come: something that is nowhere else, for it may
+    /// come in pieces.
+    async fn hear(from: &mut TcpStream, end: &str) -> String {
+        let mut heard = Vec::new();
+        let all = async {
+            while !heard.ends_with(end.as_bytes()) {
+                assert!(from.read_buf(&mut heard).await.unwrap() > 0, "ended after {:?}", String::from_utf8_lossy(&heard));
+            }
+        };
+        let in_time = timeout(Duration::from_secs(5), all).await.is_ok();
+        assert!(in_time, "waited for {end:?}, heard {:?}", String::from_utf8_lossy(&heard));
+        String::from_utf8(heard).unwrap()
+    }
+
+    /// Whether the other side hangs up soon.
+    async fn ends(stream: &mut TcpStream) -> bool {
+        let mut rest = Vec::new();
+        timeout(Duration::from_secs(1), stream.read_to_end(&mut rest)).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn passes_on_all_but_what_is_for_the_next_hop() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        say(&mut client, "POST /a%2Fb/c?d=%20e&f HTTP/1.1\nHost: chat.example\nX-Real-IP: 1.2.3.4\nX-Odd: \u{e9}\nTwice: 1\nTwice: 2\n\
+            Connection: keep-alive, X-Hop\nX-Hop: 1\nKeep-Alive: timeout=9\nTE: trailers\nExpect: 100-continue\n\
+            X-Request-Id: Abc_1-2\nContent-Length: 5\n\n").await;
+        assert_eq!(hear(&mut client, "\r\n\r\n").await, "HTTP/1.1 100 Continue\r\n\r\n");
+        say(&mut client, "hello").await;
+        let mut node = s.at_node.recv().await.unwrap();
+        assert_eq!(
+            hear(&mut node, "hello").await,
+            "POST /a%2Fb/c?d=%20e&f HTTP/1.1\r\nhost: chat.example\r\nx-real-ip: 1.2.3.4\r\nx-odd: \u{e9}\r\ntwice: 1\r\ntwice: 2\r\n\
+             content-length: 5\r\nx-request-id: Abc_1-2\r\n\r\nhello"
+        );
+        say(&mut node, "HTTP/1.1 418 I'm a teapot\nDate: Wed, 23 Dec 2026 06:00:00 GMT\nSet-Cookie: a=1\nSet-Cookie: b=2\n\
+            Connection: keep-alive\nKeep-Alive: timeout=5\nTransfer-Encoding: chunked\n\n3\nabc\n2\nde\n0\n\n").await;
+        assert_eq!(
+            hear(&mut client, "0\r\n\r\n").await,
+            "HTTP/1.1 418 I'm a teapot\r\ndate: Wed, 23 Dec 2026 06:00:00 GMT\r\nset-cookie: a=1\r\nset-cookie: b=2\r\n\
+             transfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn gives_a_request_an_id_unless_it_has_one_node_takes() {
+        let mut s = stage().await;
+        let mut ids = Vec::new();
+        for sent in ["", "X-Request-Id: a b\n", "X-Request-Id: \n", "X-Request-Id: 7\n"] {
+            let mut client = s.client().await;
+            say(&mut client, &format!("GET / HTTP/1.1\nHost: a\nConnection: close\n{sent}\n")).await;
+            let mut node = s.at_node.recv().await.unwrap();
+            let asked = hear(&mut node, "\r\n\r\n").await;
+            ids.push(asked.split("x-request-id: ").nth(1).unwrap().split("\r\n").next().unwrap().to_owned());
+            // This one isn't used again.
+            say(&mut node, "HTTP/1.1 204 No Content\nConnection: close\n\n").await;
+            assert!(hear(&mut client, "\r\n\r\n").await.starts_with("HTTP/1.1 204 No Content\r\n"));
+        }
+        assert!(ids[..3].iter().all(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())), "{ids:?}");
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[3] == "7", "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn answers_without_a_body_stay_without() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        say(&mut client, "HEAD /file HTTP/1.1\nHost: a\n\n").await;
+        let mut node = s.at_node.recv().await.unwrap();
+        hear(&mut node, "\r\n\r\n").await;
+        say(&mut node, "HTTP/1.1 200 OK\nDate: x\nContent-Length: 12345\n\n").await;
+        assert_eq!(hear(&mut client, "\r\n\r\n").await, "HTTP/1.1 200 OK\r\ndate: x\r\ncontent-length: 12345\r\n\r\n");
+        // On the same two connections.
+        say(&mut client, "GET /file HTTP/1.1\nHost: a\nIf-None-Match: 1\n\n").await;
+        hear(&mut node, "\r\n\r\n").await;
+        say(&mut node, "HTTP/1.1 304 Not Modified\nDate: x\nETag: 1\n\n").await;
+        assert_eq!(hear(&mut client, "\r\n\r\n").await, "HTTP/1.1 304 Not Modified\r\ndate: x\r\netag: 1\r\n\r\n");
+        assert!(s.at_node.try_recv().is_err(), "a second connection");
+    }
+
+    #[tokio::test]
+    async fn asks_again_only_if_nothing_was_sent() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        let post = "POST / HTTP/1.1\nHost: a\nContent-Length: 2\n\nhi";
+        say(&mut client, post).await;
+        let mut first = s.at_node.recv().await.unwrap();
+        hear(&mut first, "hi").await;
+        say(&mut first, "HTTP/1.1 200 OK\nContent-Length: 1\n\n1").await;
+        hear(&mut client, "\r\n\r\n1").await;
+        // Node was restarted meanwhile.
+        drop(first);
+        sleep(Duration::from_millis(20)).await;
+        say(&mut client, post).await;
+        let mut second = s.at_node.recv().await.unwrap();
+        hear(&mut second, "hi").await;
+        say(&mut second, "HTTP/1.1 200 OK\nContent-Length: 1\n\n2").await;
+        hear(&mut client, "\r\n\r\n2").await;
+        // And now while it was working on this one.
+        say(&mut client, post).await;
+        hear(&mut second, "hi").await;
+        drop(second);
+        assert!(hear(&mut client, "\r\n\r\n").await.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
+        sleep(Duration::from_millis(50)).await;
+        assert!(s.at_node.try_recv().is_err(), "asked twice");
+    }
+
+    /// Node answers as soon as it knows, reads on for half a second, and
+    /// hangs up.
+    #[tokio::test]
+    async fn a_refusal_gets_through_while_the_upload_still_comes() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        let started = Instant::now();
+        say(&mut client, "POST /big HTTP/1.1\nHost: a\nContent-Length: 1000000000\n\n").await;
+        let mut node = s.at_node.recv().await.unwrap();
+        hear(&mut node, "\r\n\r\n").await;
+        let refusing = tokio::spawn(async move {
+            say(&mut node, "HTTP/1.1 413 Payload Too Large\nContent-Length: 6\nConnection: close\n\ntoo big").await;
+            let mut rest = [0; 65_536];
+            timeout(Duration::from_millis(500), async { while node.read(&mut rest).await.is_ok_and(|n| n > 0) {} }).await.ok();
+        });
+        // As slow as a phone: all of it would take a day.
+        let (mut read, mut write) = client.into_split();
+        let sending = tokio::spawn(async move {
+            while write.write_all(&[7; 10_000]).await.is_ok() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let mut heard = Vec::new();
+        timeout(Duration::from_secs(5), read.read_to_end(&mut heard)).await.unwrap().ok();
+        assert!(String::from_utf8(heard).unwrap().contains("413 Payload Too Large"), "no answer");
+        // And then it isn't taken for ever.
+        timeout(Duration::from_secs(3), sending).await.expect("still taken").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        refusing.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn never_holds_more_of_a_body_than_the_slower_side_takes() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        say(&mut client, "POST /1 HTTP/1.1\nHost: a\nContent-Length: 1000000000\n\n").await;
+        let _node = s.at_node.recv().await.unwrap();
+        let up = taken(&mut client).await;
+        let mut client = s.client().await;
+        say(&mut client, "GET /2 HTTP/1.1\nHost: a\n\n").await;
+        let mut node = s.at_node.recv().await.unwrap();
+        say(&mut node, "HTTP/1.1 200 OK\nContent-Length: 1000000000\n\n").await;
+        let down = taken(&mut node).await;
+        // The rest of it lies in the sockets.
+        assert!(up < 40_000_000 && down < 40_000_000, "{up} bytes up, {down} down");
+    }
+
+    /// How much can be written before nobody takes any more.
+    async fn taken(stream: &mut TcpStream) -> usize {
+        let mut all = 0;
+        while let Ok(n) = timeout(Duration::from_millis(200), stream.write(&[7; 100_000])).await {
+            all += n.unwrap();
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn node_hears_when_a_client_gives_up() {
+        let mut s = stage().await;
+        // In the middle of an upload …
+        let mut client = s.client().await;
+        say(&mut client, "POST / HTTP/1.1\nHost: a\nContent-Length: 100\n\nhalf").await;
+        let mut node = s.at_node.recv().await.unwrap();
+        hear(&mut node, "half").await;
+        drop(client);
+        assert!(ends(&mut node).await, "the upload goes on");
+        // … while it waits …
+        let mut client = s.client().await;
+        say(&mut client, "GET / HTTP/1.1\nHost: a\n\n").await;
+        let mut node = s.at_node.recv().await.unwrap();
+        hear(&mut node, "\r\n\r\n").await;
+        drop(client);
+        assert!(ends(&mut node).await, "still asked");
+        // … and in the middle of the answer.
+        let mut client = s.client().await;
+        say(&mut client, "GET / HTTP/1.1\nHost: a\n\n").await;
+        let mut node = s.at_node.recv().await.unwrap();
+        hear(&mut node, "\r\n\r\n").await;
+        say(&mut node, "HTTP/1.1 200 OK\nContent-Length: 1000000000\n\nhalf").await;
+        hear(&mut client, "half").await;
+        drop(client);
+        let ended = async { while node.write_all(&[7; 10_000]).await.is_ok() {} };
+        assert!(timeout(Duration::from_secs(1), ended).await.is_ok(), "the download goes on");
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_short_is_not_made_whole() {
+        let mut s = stage().await;
+        for head in ["Content-Length: 100", "Transfer-Encoding: chunked"] {
+            let mut client = s.client().await;
+            say(&mut client, "GET / HTTP/1.1\nHost: a\n\n").await;
+            let mut node = s.at_node.recv().await.unwrap();
+            hear(&mut node, "\r\n\r\n").await;
+            say(&mut node, &format!("HTTP/1.1 200 OK\n{head}\n\n4\nhalf\n")).await;
+            drop(node);
+            let mut heard = Vec::new();
+            timeout(Duration::from_secs(2), client.read_to_end(&mut heard)).await.expect("it ends").ok();
+            let heard = String::from_utf8(heard).unwrap();
+            assert!(heard.contains("half") && !heard.ends_with("0\r\n\r\n"), "{heard:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn says_so_when_node_is_away() {
+        let mut s = stage().await;
+        s.at_node.close();
+        let mut client = s.client().await;
+        say(&mut client, "GET / HTTP/1.1\nHost: a\n\n").await;
+        let answer = hear(&mut client, "\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n") && answer.contains("content-length: 0"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn finishes_what_is_under_way_before_it_stops() {
+        let mut s = stage().await;
+        let mut quiet = s.client().await;
+        say(&mut quiet, "GET /1 HTTP/1.1\nHost: a\n\n").await;
+        let mut node = s.at_node.recv().await.unwrap();
+        hear(&mut node, "\r\n\r\n").await;
+        say(&mut node, "HTTP/1.1 200 OK\nContent-Length: 1\n\n1").await;
+        hear(&mut quiet, "\r\n\r\n1").await;
+        let mut busy = s.client().await;
+        say(&mut busy, "GET /2 HTTP/1.1\nHost: a\n\n").await;
+        hear(&mut node, "\r\n\r\n").await;
+        s.stop.send(()).unwrap();
+        assert!(ends(&mut quiet).await, "a quiet connection holds it up");
+        assert!(TcpStream::connect(s.door).await.is_err(), "still open");
+        say(&mut node, "HTTP/1.1 200 OK\nContent-Length: 1\n\n2").await;
+        assert!(hear(&mut busy, "\r\n\r\n2").await.contains("connection: close"));
+        assert!(s.stopped.await.unwrap());
+    }
+}

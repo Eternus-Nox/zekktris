@@ -1,0 +1,2029 @@
+{
+ "note": "redis: messages on zekktris:gateway, in order. frames: what each socket is sent (u-ghost: what its replay buffer holds). closed: close code and reason. after: the snapshot afterwards. Every case starts from the same population.",
+ "population": {
+  "u-phone": {
+   "user": "101",
+   "guilds": [
+    "201"
+   ],
+   "dms": [
+    "401"
+   ],
+   "viewable": [
+    [
+     "301",
+     "201"
+    ]
+   ],
+   "detached": false
+  },
+  "u-laptop": {
+   "user": "101",
+   "guilds": [
+    "201"
+   ],
+   "dms": [
+    "401"
+   ],
+   "viewable": [
+    [
+     "301",
+     "201"
+    ]
+   ],
+   "detached": false
+  },
+  "u-ghost": {
+   "user": "101",
+   "guilds": [
+    "201"
+   ],
+   "dms": [
+    "401"
+   ],
+   "viewable": [
+    [
+     "301",
+     "201"
+    ]
+   ],
+   "detached": true
+  },
+  "peer": {
+   "user": "102",
+   "guilds": [
+    "201"
+   ],
+   "dms": [
+    "401"
+   ],
+   "viewable": [],
+   "detached": false
+  },
+  "outsider": {
+   "user": "103",
+   "guilds": [
+    "202"
+   ],
+   "dms": [],
+   "viewable": [
+    [
+     "311",
+     "202"
+    ]
+   ],
+   "detached": false
+  },
+  "both-guilds": {
+   "user": "104",
+   "guilds": [
+    "201",
+    "202"
+   ],
+   "dms": [],
+   "viewable": [
+    [
+     "301",
+     "201"
+    ],
+    [
+     "302",
+     "201"
+    ],
+    [
+     "311",
+     "202"
+    ]
+   ],
+   "detached": false
+  }
+ },
+ "cases": [
+  {
+   "name": "channel audience, guild",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"301\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"s\":1}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "channel audience, channel only one member can view",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"302\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "channel audience, DM",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"401\",\"guildId\":null}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"s\":1}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\",\"content\":\"hi\"},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "guild audience",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"GUILD_UPDATE\",\"d\":{\"id\":\"201\"},\"a\":{\"kind\":\"guild\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"GUILD_UPDATE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"GUILD_UPDATE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"GUILD_UPDATE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"GUILD_UPDATE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"GUILD_UPDATE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "user audience",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"CHANNEL_ACK\",\"d\":{\"channelId\":\"401\",\"lastMessageId\":\"501\",\"mentionCount\":0},\"a\":{\"kind\":\"user\",\"userId\":\"101\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"CHANNEL_ACK\",\"d\":{\"channelId\":\"401\",\"lastMessageId\":\"501\",\"mentionCount\":0},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"CHANNEL_ACK\",\"d\":{\"channelId\":\"401\",\"lastMessageId\":\"501\",\"mentionCount\":0},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"CHANNEL_ACK\",\"d\":{\"channelId\":\"401\",\"lastMessageId\":\"501\",\"mentionCount\":0},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "users audience",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"DM_STREAK_UPDATE\",\"d\":{\"channel_id\":\"401\",\"streak\":4},\"a\":{\"kind\":\"users\",\"userIds\":[\"101\",\"102\"]}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"DM_STREAK_UPDATE\",\"d\":{\"channel_id\":\"401\",\"streak\":4},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"DM_STREAK_UPDATE\",\"d\":{\"channel_id\":\"401\",\"streak\":4},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"DM_STREAK_UPDATE\",\"d\":{\"channel_id\":\"401\",\"streak\":4},\"s\":1}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"DM_STREAK_UPDATE\",\"d\":{\"channel_id\":\"401\",\"streak\":4},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "dmRecipient audience",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"CHANNEL_UPDATE\",\"d\":{\"id\":\"for-101\"},\"a\":{\"kind\":\"dmRecipient\",\"userId\":\"101\",\"channelId\":\"401\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"CHANNEL_UPDATE\",\"d\":{\"id\":\"for-102\"},\"a\":{\"kind\":\"dmRecipient\",\"userId\":\"102\",\"channelId\":\"401\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"CHANNEL_UPDATE\",\"d\":{\"id\":\"for-103\"},\"a\":{\"kind\":\"dmRecipient\",\"userId\":\"103\",\"channelId\":\"401\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"CHANNEL_UPDATE\",\"d\":{\"id\":\"for-101\"},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"CHANNEL_UPDATE\",\"d\":{\"id\":\"for-101\"},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"CHANNEL_UPDATE\",\"d\":{\"id\":\"for-101\"},\"s\":1}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"CHANNEL_UPDATE\",\"d\":{\"id\":\"for-102\"},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "multiUser audience: one frame each",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"USER_UPDATE\",\"d\":{\"user\":{\"id\":\"101\",\"username\":\"neo\",\"display_name\":\"Neo\",\"avatar_url\":null,\"bio\":null,\"custom_status\":null,\"status\":\"online\"}},\"a\":{\"kind\":\"multiUser\",\"guildIds\":[\"201\",\"202\"],\"userIds\":[\"101\",\"102\"]}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"USER_UPDATE\",\"d\":{\"user\":{\"id\":\"101\",\"username\":\"neo\",\"display_name\":\"Neo\",\"avatar_url\":null,\"bio\":null,\"custom_status\":null,\"status\":\"online\"}},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"USER_UPDATE\",\"d\":{\"user\":{\"id\":\"101\",\"username\":\"neo\",\"display_name\":\"Neo\",\"avatar_url\":null,\"bio\":null,\"custom_status\":null,\"status\":\"online\"}},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"USER_UPDATE\",\"d\":{\"user\":{\"id\":\"101\",\"username\":\"neo\",\"display_name\":\"Neo\",\"avatar_url\":null,\"bio\":null,\"custom_status\":null,\"status\":\"online\"}},\"s\":1}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"USER_UPDATE\",\"d\":{\"user\":{\"id\":\"101\",\"username\":\"neo\",\"display_name\":\"Neo\",\"avatar_url\":null,\"bio\":null,\"custom_status\":null,\"status\":\"online\"}},\"s\":1}"
+    ],
+    "outsider": [
+     "{\"op\":0,\"t\":\"USER_UPDATE\",\"d\":{\"user\":{\"id\":\"101\",\"username\":\"neo\",\"display_name\":\"Neo\",\"avatar_url\":null,\"bio\":null,\"custom_status\":null,\"status\":\"online\"}},\"s\":1}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"USER_UPDATE\",\"d\":{\"user\":{\"id\":\"101\",\"username\":\"neo\",\"display_name\":\"Neo\",\"avatar_url\":null,\"bio\":null,\"custom_status\":null,\"status\":\"online\"}},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "presence: a frame per shared guild, one null frame, chosen_status to self only",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\"},\"a\":{\"kind\":\"presence\",\"guildIds\":[\"201\",\"202\"],\"dmChannelIds\":[\"401\"],\"userIds\":[\"102\",\"101\"],\"self\":{\"userId\":\"101\",\"chosenStatus\":\"invisible\"}}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":null,\"chosen_status\":\"invisible\"},\"s\":2}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":null,\"chosen_status\":\"invisible\"},\"s\":2}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":null,\"chosen_status\":\"invisible\"},\"s\":2}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":null},\"s\":2}"
+    ],
+    "outsider": [
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":\"202\"},\"s\":1}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"101\",\"status\":\"offline\",\"guild_id\":\"202\"},\"s\":2}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "presence: friend with nothing shared",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"999\",\"status\":\"online\"},\"a\":{\"kind\":\"presence\",\"guildIds\":[],\"dmChannelIds\":[],\"userIds\":[\"103\",\"999\"],\"self\":{\"userId\":\"999\",\"chosenStatus\":\"online\"}}}"
+   ],
+   "frames": {
+    "outsider": [
+     "{\"op\":0,\"t\":\"PRESENCE_UPDATE\",\"d\":{\"user_id\":\"999\",\"status\":\"online\",\"guild_id\":null},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "join, then a message in the joined guild",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"_zk.internal.membership\",\"d\":{\"op\":\"guild_add\",\"userId\":\"103\",\"guildId\":\"201\",\"viewableChannelIds\":[\"301\"]},\"a\":{\"kind\":\"user\",\"userId\":\"103\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"GUILD_CREATE\",\"d\":{\"id\":\"201\"},\"a\":{\"kind\":\"user\",\"userId\":\"103\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"guildId\":\"201\",\"userId\":\"103\"},\"a\":{\"kind\":\"guild\",\"guildId\":\"201\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"301\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"guildId\":\"201\",\"userId\":\"103\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"guildId\":\"201\",\"userId\":\"103\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"guildId\":\"201\",\"userId\":\"103\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"guildId\":\"201\",\"userId\":\"103\"},\"s\":1}"
+    ],
+    "outsider": [
+     "{\"op\":0,\"t\":\"GUILD_CREATE\",\"d\":{\"id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"guildId\":\"201\",\"userId\":\"103\"},\"s\":2}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":3}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"guildId\":\"201\",\"userId\":\"103\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202",
+      "201"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "join without a channel list",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"_zk.internal.membership\",\"d\":{\"op\":\"guild_add\",\"userId\":\"103\",\"guildId\":\"201\"},\"a\":{\"kind\":\"user\",\"userId\":\"103\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"GUILD_CREATE\",\"d\":{\"id\":\"201\"},\"a\":{\"kind\":\"user\",\"userId\":\"103\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"userId\":\"103\"},\"a\":{\"kind\":\"guild\",\"guildId\":\"201\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"301\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"userId\":\"103\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"userId\":\"103\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"userId\":\"103\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"userId\":\"103\"},\"s\":1}"
+    ],
+    "outsider": [
+     "{\"op\":0,\"t\":\"GUILD_CREATE\",\"d\":{\"id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"userId\":\"103\"},\"s\":2}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_ADD\",\"d\":{\"userId\":\"103\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202",
+      "201"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "leave / kick / ban, then a message",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"GUILD_MEMBER_REMOVE\",\"d\":{\"guild_id\":\"201\",\"user_id\":\"101\"},\"a\":{\"kind\":\"guild\",\"guildId\":\"201\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"a\":{\"kind\":\"user\",\"userId\":\"101\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"_zk.internal.membership\",\"d\":{\"op\":\"guild_remove\",\"userId\":\"101\",\"guildId\":\"201\"},\"a\":{\"kind\":\"user\",\"userId\":\"101\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"301\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_REMOVE\",\"d\":{\"guild_id\":\"201\",\"user_id\":\"101\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"s\":2}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_REMOVE\",\"d\":{\"guild_id\":\"201\",\"user_id\":\"101\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"s\":2}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_REMOVE\",\"d\":{\"guild_id\":\"201\",\"user_id\":\"101\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"s\":2}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_REMOVE\",\"d\":{\"guild_id\":\"201\",\"user_id\":\"101\"},\"s\":1}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"GUILD_MEMBER_REMOVE\",\"d\":{\"guild_id\":\"201\",\"user_id\":\"101\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "u-laptop": {
+     "guilds": [],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "u-ghost": {
+     "guilds": [],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "guild deleted, then an event for it",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"a\":{\"kind\":\"guild\",\"guildId\":\"201\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"_zk.internal.membership\",\"d\":{\"op\":\"guild_drop\",\"guildId\":\"201\"},\"a\":{\"kind\":\"guild\",\"guildId\":\"201\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"GUILD_UPDATE\",\"d\":{\"id\":\"201\"},\"a\":{\"kind\":\"guild\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"GUILD_DELETE\",\"d\":{\"id\":\"201\"},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "u-laptop": {
+     "guilds": [],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "u-ghost": {
+     "guilds": [],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "peer": {
+     "guilds": [],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "DM opened",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"_zk.internal.membership\",\"d\":{\"op\":\"dm_add\",\"userIds\":[\"101\",\"103\"],\"channelId\":\"402\"},\"a\":{\"kind\":\"users\",\"userIds\":[\"101\",\"103\"]}}",
+    "{\"i\":\"NODE-A\",\"t\":\"CHANNEL_CREATE\",\"d\":{\"id\":\"for-101\"},\"a\":{\"kind\":\"user\",\"userId\":\"101\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"CHANNEL_CREATE\",\"d\":{\"id\":\"for-103\"},\"a\":{\"kind\":\"user\",\"userId\":\"103\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"402\",\"guildId\":null}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"CHANNEL_CREATE\",\"d\":{\"id\":\"for-101\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"CHANNEL_CREATE\",\"d\":{\"id\":\"for-101\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"CHANNEL_CREATE\",\"d\":{\"id\":\"for-101\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ],
+    "outsider": [
+     "{\"op\":0,\"t\":\"CHANNEL_CREATE\",\"d\":{\"id\":\"for-103\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":2}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401",
+      "402"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401",
+      "402"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401",
+      "402"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [
+      "402"
+     ],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "DM closed by one side, then a message",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"_zk.internal.membership\",\"d\":{\"op\":\"dm_remove\",\"userId\":\"101\",\"channelId\":\"401\"},\"a\":{\"kind\":\"user\",\"userId\":\"101\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"CHANNEL_DELETE\",\"d\":{\"id\":\"401\"},\"a\":{\"kind\":\"user\",\"userId\":\"101\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"401\",\"guildId\":null}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"CHANNEL_DELETE\",\"d\":{\"id\":\"401\"},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"CHANNEL_DELETE\",\"d\":{\"id\":\"401\"},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"CHANNEL_DELETE\",\"d\":{\"id\":\"401\"},\"s\":1}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"501\"},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "channel deleted, then the voice users of it leave",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"CHANNEL_DELETE\",\"d\":{\"id\":\"301\",\"guildId\":\"201\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"301\",\"guildId\":\"201\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":null,\"guildId\":\"201\",\"sessionId\":null,\"selfMute\":false,\"selfDeaf\":false},\"a\":{\"kind\":\"channel\",\"channelId\":\"301\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"CHANNEL_DELETE\",\"d\":{\"id\":\"301\",\"guildId\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":null,\"guildId\":\"201\",\"sessionId\":null,\"selfMute\":false,\"selfDeaf\":false},\"s\":2}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"CHANNEL_DELETE\",\"d\":{\"id\":\"301\",\"guildId\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":null,\"guildId\":\"201\",\"sessionId\":null,\"selfMute\":false,\"selfDeaf\":false},\"s\":2}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"CHANNEL_DELETE\",\"d\":{\"id\":\"301\",\"guildId\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":null,\"guildId\":\"201\",\"sessionId\":null,\"selfMute\":false,\"selfDeaf\":false},\"s\":2}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"CHANNEL_DELETE\",\"d\":{\"id\":\"301\",\"guildId\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":null,\"guildId\":\"201\",\"sessionId\":null,\"selfMute\":false,\"selfDeaf\":false},\"s\":2}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "force disconnect",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"_zk.internal.force_disconnect\",\"d\":{\"userId\":\"101\"},\"a\":{\"kind\":\"user\",\"userId\":\"101\"}}"
+   ],
+   "frames": {},
+   "closed": {
+    "u-phone": [
+     "4004 account disabled"
+    ],
+    "u-laptop": [
+     "4004 account disabled"
+    ]
+   },
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "call ring: channel audience and the callee directly",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":\"301\",\"guildId\":\"201\",\"sessionId\":\"vc-1\",\"selfMute\":false,\"selfDeaf\":false},\"a\":{\"kind\":\"channel\",\"channelId\":\"401\",\"guildId\":null}}",
+    "{\"i\":\"NODE-A\",\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":\"301\",\"guildId\":\"201\",\"sessionId\":\"vc-1\",\"selfMute\":false,\"selfDeaf\":false},\"a\":{\"kind\":\"user\",\"userId\":\"102\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":\"301\",\"guildId\":\"201\",\"sessionId\":\"vc-1\",\"selfMute\":false,\"selfDeaf\":false},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":\"301\",\"guildId\":\"201\",\"sessionId\":\"vc-1\",\"selfMute\":false,\"selfDeaf\":false},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":\"301\",\"guildId\":\"201\",\"sessionId\":\"vc-1\",\"selfMute\":false,\"selfDeaf\":false},\"s\":1}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":\"301\",\"guildId\":\"201\",\"sessionId\":\"vc-1\",\"selfMute\":false,\"selfDeaf\":false},\"s\":1}",
+     "{\"op\":0,\"t\":\"VOICE_STATE_UPDATE\",\"d\":{\"userId\":\"101\",\"channelId\":\"301\",\"guildId\":\"201\",\"sessionId\":\"vc-1\",\"selfMute\":false,\"selfDeaf\":false},\"s\":2}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "event moved from a channel to the whole guild",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"SCHEDULED_EVENT_DELETE\",\"d\":{\"event_id\":\"8\",\"guild_id\":\"201\"},\"a\":{\"kind\":\"channel\",\"channelId\":\"301\",\"guildId\":\"201\"}}",
+    "{\"i\":\"NODE-A\",\"t\":\"SCHEDULED_EVENT_UPDATE\",\"d\":{\"id\":\"8\"},\"a\":{\"kind\":\"guild\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"SCHEDULED_EVENT_DELETE\",\"d\":{\"event_id\":\"8\",\"guild_id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"SCHEDULED_EVENT_UPDATE\",\"d\":{\"id\":\"8\"},\"s\":2}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"SCHEDULED_EVENT_DELETE\",\"d\":{\"event_id\":\"8\",\"guild_id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"SCHEDULED_EVENT_UPDATE\",\"d\":{\"id\":\"8\"},\"s\":2}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"SCHEDULED_EVENT_DELETE\",\"d\":{\"event_id\":\"8\",\"guild_id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"SCHEDULED_EVENT_UPDATE\",\"d\":{\"id\":\"8\"},\"s\":2}"
+    ],
+    "peer": [
+     "{\"op\":0,\"t\":\"SCHEDULED_EVENT_UPDATE\",\"d\":{\"id\":\"8\"},\"s\":1}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"SCHEDULED_EVENT_DELETE\",\"d\":{\"event_id\":\"8\",\"guild_id\":\"201\"},\"s\":1}",
+     "{\"op\":0,\"t\":\"SCHEDULED_EVENT_UPDATE\",\"d\":{\"id\":\"8\"},\"s\":2}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "payload bytes are kept",
+   "redis": [
+    "{\"i\":\"NODE-A\",\"t\":\"MESSAGE_CREATE\",\"d\":{\"1\":\"a\",\"2\":\"b\",\"id\":\"501\",\"nonce\":\"half \\ud83d emoji\",\"content\":\"line sep </b> é 😀\",\"n\":1e+21},\"a\":{\"kind\":\"channel\",\"channelId\":\"301\",\"guildId\":\"201\"}}"
+   ],
+   "frames": {
+    "u-phone": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"1\":\"a\",\"2\":\"b\",\"id\":\"501\",\"nonce\":\"half \\ud83d emoji\",\"content\":\"line sep </b> é 😀\",\"n\":1e+21},\"s\":1}"
+    ],
+    "u-laptop": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"1\":\"a\",\"2\":\"b\",\"id\":\"501\",\"nonce\":\"half \\ud83d emoji\",\"content\":\"line sep </b> é 😀\",\"n\":1e+21},\"s\":1}"
+    ],
+    "u-ghost": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"1\":\"a\",\"2\":\"b\",\"id\":\"501\",\"nonce\":\"half \\ud83d emoji\",\"content\":\"line sep </b> é 😀\",\"n\":1e+21},\"s\":1}"
+    ],
+    "both-guilds": [
+     "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"1\":\"a\",\"2\":\"b\",\"id\":\"501\",\"nonce\":\"half \\ud83d emoji\",\"content\":\"line sep </b> é 😀\",\"n\":1e+21},\"s\":1}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  },
+  {
+   "name": "own echo, malformed, unknown",
+   "redis": [
+    "{\"i\":\"PEER-B\",\"t\":\"GUILD_UPDATE\",\"d\":{},\"a\":{\"kind\":\"guild\",\"guildId\":\"201\"}}",
+    "not json",
+    "{\"i\":\"X\",\"t\":\"A\",\"d\":{}}",
+    "{\"i\":\"X\",\"t\":\"A\",\"d\":{},\"a\":{\"kind\":\"room\"}}",
+    "{\"i\":\"X\",\"t\":\"_zk.internal.later\",\"d\":{},\"a\":{\"kind\":\"user\",\"userId\":\"101\"}}",
+    "{\"i\":\"X\",\"n\":7,\"t\":\"NEW_EVENT\",\"d\":{\"a\":1},\"a\":{\"kind\":\"user\",\"userId\":\"102\"},\"zz\":1}",
+    "{\"i\":\"X\",\"t\":\"NO_PAYLOAD\",\"a\":{\"kind\":\"user\",\"userId\":\"102\"}}"
+   ],
+   "frames": {
+    "peer": [
+     "{\"op\":0,\"t\":\"NEW_EVENT\",\"d\":{\"a\":1},\"s\":1}",
+     "{\"op\":0,\"t\":\"NO_PAYLOAD\",\"s\":2}"
+    ]
+   },
+   "closed": {},
+   "after": {
+    "u-phone": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-laptop": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "u-ghost": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": [
+      "301"
+     ]
+    },
+    "peer": {
+     "guilds": [
+      "201"
+     ],
+     "dms": [
+      "401"
+     ],
+     "viewable": []
+    },
+    "outsider": {
+     "guilds": [
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "311"
+     ]
+    },
+    "both-guilds": {
+     "guilds": [
+      "201",
+      "202"
+     ],
+     "dms": [],
+     "viewable": [
+      "301",
+      "302",
+      "311"
+     ]
+    }
+   }
+  }
+ ]
+}

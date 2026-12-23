@@ -1,0 +1,243 @@
+# The whole server in Rust
+
+How the API (`apps/api`, about 69,000 lines of TypeScript, 323 routes) moves to
+Rust, one step at a time, while people use it. Pictures (`crates/zk-media`) are
+done. The gateway (`crates/zk-gateway`) is written. The frame (`crates/zk-server`)
+passes everything on, and the twin run finds no difference with it in front.
+
+Three documents belong to this plan. Whoever ports something reads the parts that
+concern it first:
+
+- `plan/order.md`: every route with its step, what it reaches and how large it is
+- `plan/side-by-side.md`: what Node keeps in its own memory or does only once,
+  and what has to be true before each step (table O is the checklist)
+- `plan/traps.md`: where Rust comes out differently from JavaScript although
+  everybody was careful, with the right answers
+
+## What has to be true at every step
+
+1. **The apps notice nothing.** iPhone, Android, web and desktop builds that are
+   installed today keep working: same addresses, same JSON, same status codes,
+   error codes and messages, same events, same limits.
+2. **Node and Rust work side by side** on the same Postgres and Redis. Whatever
+   one writes the other can read, down to hashes, sealed tokens, encrypted
+   fields, Redis keys, the text of every lock and what goes over the bus.
+3. **Every step can go back**, by a setting, until a day that is named for it.
+   After that day Node's copy of the moved routes is deleted; until then every
+   change to them is made twice.
+4. **Nobody has to believe that it works.** A step goes live when the twin run
+   finds no difference and an independent review finds nothing that counts.
+
+What is better for it: memory, no garbage collection pauses, one file to run, few
+dependencies. The gain comes in two moments: with the gateway, which holds what
+costs most, and on the last day, when Node is switched off. In between three
+programs run.
+
+## Shape
+
+```
+             ┌─────────── the api container ────────────┐
+apps ─► Caddy ─► zk-server :3000 ─► Node :3001          │
+             │         (what hasn't moved yet)          │
+             └───── Node :3001, if zk-server is away ───┘
+     └► zk-gateway (live connections)
+```
+
+`zk-server` gets every request. It answers what has moved and passes the rest on
+to Node unchanged, bodies streamed in both directions, `X-Real-IP` and
+`X-Request-Id` as they came. Both programs are in one image and one container:
+the update script, the health check and the way back stay as they are.
+
+- **Node starts zk-server** once its own start checks and the migrations are done,
+  starts it again when it ends, and stops it before it stops itself. zk-server
+  compares the newest migration with the one it was made for; if they differ, it
+  passes everything on.
+- **One setting**, `RUST_AREAS`, says what Rust answers. Empty: Node alone, on
+  `PORT`, as before. Otherwise Node listens on the next port and gives `PORT` to
+  zk-server. Its standard input is a pipe from Node: when that closes, for
+  whatever reason, zk-server stops. It gives what is under way 8 seconds, Node
+  gives itself 10.
+- **Whose address it is**: with a proxy in front, `X-Real-IP` comes from there.
+  Without one, zk-server sets it to who is connected, and Node believes that one.
+- **Quiet connections**: Caddy ends one after 2 minutes, zk-server after 2.5, so
+  that nobody sends on a line that is just being closed. To Node it uses one for
+  4 seconds at most, because Node ends them after 5.
+- **An upload that Node refuses early** is read on for half a second or 64 MB, as
+  Node does, or the phone would never hear why.
+- **Caddy** has both addresses, first the one, then the other, with a retry and a
+  memory of what was down (`lb_policy first`, `lb_try_duration`,
+  `fail_duration`). A write is never sent twice once a connection was made. A
+  read that fails in Rust, or takes longer than five seconds, is asked again at
+  Node and logged.
+- **Ids**: Node makes them with worker numbers 0 to 511, Rust with 512 to 1023.
+- **Events**: one queue and one Redis connection for all of zk-server, own sender
+  id, own counter, a tick every five seconds, as the gateway expects of a sender.
+  An event is handed over right after the commit and before the answer is built.
+- **Redis is a must** while two programs run. Neither starts without it then.
+- **Jobs**: one key in Redis says which process runs them. Rust never takes it.
+  When jobs move, one setting names those Rust runs, and Node leaves out exactly
+  those. Both write down when each job ran last; doctor.sh says if one is overdue.
+- **A cache between the programs** is not built. Rust reads settings afresh.
+
+| Crate | What it is |
+|---|---|
+| `zk-core` | What the programs share: settings, log, time, ids, JSON, Postgres, Redis, tokens, limits, rights, the bus, the locks (`locks.rs`: every advisory lock with its exact text, and nowhere else) |
+| `zk-gateway` | Live connections |
+| `zk-server` | HTTP, the areas, later the jobs |
+| `zk-media` | One process per picture. Stays a process of its own: a decoder that is attacked holds nothing, and its memory is given back |
+
+### Dependencies
+
+As few as possible, and none for what is a page of code. What stays somebody
+else's, because getting it wrong is dangerous and others have been attacked for
+years: `tokio`, `hyper` (HTTP/1.1; HTTP/2 only as a client, for Apple's push
+service), `rustls` and `ring` (TLS, signatures, AES-GCM, hashes), `scrypt`,
+`tokio-postgres`, `serde`/`serde_json`, `url` with `idna` (the check against
+private addresses hangs on it), `regex` (linear time, so AutoMod's patterns can
+come back; one that it can't read is shown to the owner as not working). Unicode's
+tables, where the standard library has none, are made by Node. Link previews ask
+for no compression. No web framework, no ORM, no macros from others beyond serde's.
+They get an image layer of their own, or every update would compile them
+all again on the owner's machine.
+
+## How the code looks
+
+One folder per area in `zk-server/src/areas/`. A route is a function; a list says
+which address leads to it and who may ask:
+
+```rust
+pub const ROUTES: &[Route] = routes![
+    PUT    "/api/v1/channels/:channelId/messages/:messageId/reactions/:emoji/@me" => anyone(add),
+    DELETE "/api/v1/channels/:channelId/messages/:messageId/reactions/:emoji/@me" => anyone(remove_own),
+];
+
+async fn add(cx: &Cx, me: Caller) -> Answer {
+    let path = cx.path();
+    let (channel, message, emoji) = (path.id("channelId"), path.id("messageId"), path.text("emoji", 1..=64));
+    path.done()?;                                    // one 400 that names all that is wrong
+    refuse_the_muted(cx, me).await?;
+    let place = channel_for(cx, channel, me).await?; // 404 for who may not see it
+    place.needs(ADD_REACTIONS)?;
+    let message = message_in(cx, channel, message).await?;
+    if reactions::add(cx, message.id, me.id, &emoji).await? {
+        cx.publish(Event::reaction_add(&place, &message, me, &emoji)); // what dispatch.ts sends
+        cx.later(tell_the_author(...));
+    }
+    ok(&json!({ "ok": true }))
+}
+```
+
+- **The order of the checks** is Node's, or somebody gets another refusal.
+- **Who may ask** is part of the line: anybody, `person` (bots refused), `anyone`
+  with a token, `staff`, the narrow tokens of widgets and Siri. Below `/users`,
+  `/guilds`, `/channels` and `/admin` the sign-in comes before "no such address".
+- **A route always runs to its end**, also when the phone that asked loses its
+  network. Each runs as a task of its own that the connection only waits for.
+- **Reading a request**: `cx.path()`, `cx.query()` and `cx.fields()` (the JSON
+  body). Each getter names its rule and message, notes what is wrong and goes on;
+  `done()`, one for each of the three, refuses with everything at once, in the
+  form of zod 4's issues. The answer's `message` is that of the first one.
+  `cx.form()` takes uploads and writes files to disk, after the rights were
+  checked.
+- **SQL is written out**, one `const` with a name per statement, close to where
+  it is used. Where the fields that were sent decide what is changed, one small
+  helper joins `column = $n` from names in the code. Nothing that comes from
+  outside is ever part of a statement. Only `query_typed`: nothing else in
+  `tokio-postgres` works without a name for the statement (pgBouncer), and like in
+  Node the plan is made with the real values. `TimeZone=UTC` on every connection.
+  A test runs every one of them against the migrated database.
+- **Rows**: a small struct per statement. Whole rows only from structs generated
+  from the migrated database (`tables.rs`), and never a whole user: the row holds
+  the password hash.
+- **Answers**: `#[derive(Serialize)]` structs named like the DTO in
+  `apps/api/src/lib/dto.ts`. `Id` is written as a string, `Millis` as an ISO time.
+  `Millis` is also what goes into the database: nothing finer, or "is it still what
+  I read" fails in Node. Left out is not the same as `null`; the DTO says which.
+- **Passwords**: four at once, the rest waits. Each takes 16 MB for a moment.
+- **Transactions**: `db.transaction(async |tx| ...)`. A `tx` can't publish. Locks
+  are taken in the order Node takes them, or the two would lock each other out.
+- **After the answer**: what Node does with `void somethingAsync()` goes to
+  `cx.later(...)`: it runs, its failure is logged, the server waits for it before
+  it stops, and there is a limit to how much may be waiting.
+- **What follows from a change of rights** (who sees what now, who has to leave a
+  call) is a module of its own, not part of `publish`.
+- **Never in a log**: names, message text, tokens, addresses, what a database
+  error quotes.
+- Comments only where the code can't say why. Simple, short, plain English.
+
+## The twin run
+
+The judge of every step (`apps/api/twin`, with a README). The same story is played
+to both servers, each with a database, a Redis and an outside world of its own, and
+everything they did is compared:
+
+- each answer: status, the headers that matter, JSON;
+- each row that was written, changed or deleted (a trigger on every table keeps a
+  log), also what happens after the answer;
+- each event on the bus, with who it is for;
+- what is in Redis afterwards;
+- each request to the outside: push services, webhooks, mail, LiveKit, link
+  previews (stand-ins on 127.0.0.1);
+- errors in either log.
+
+Ids, times and random tokens that a server makes up need not be equal, but of the
+same kind, and where A's first one stands again, B's has to.
+
+Every story has a town of its own, with one of everything in it (`world.ts`), and
+is plain code that uses what it gets back:
+
+```ts
+const once: Story = {
+  name: 'a reaction counts once',
+  async tell({ put, get, town: { nick, nora, channels } }) {
+    const list = `/channels/${channels.general}/messages`;
+    const { messages } = (await get(nick, list)).json as { messages: [{ id: string }] };
+    for (const who of [nick, nora, nora]) await put(who, `${list}/${messages[0].id}/reactions/👍/@me`);
+    await get(nick, list);
+  },
+};
+```
+
+- **Node against Node** has to find nothing, or the harness itself is wrong.
+- **Coverage**: while Node plays its part, V8 notes which lines and branches of
+  the TypeScript ran. A step is ready to be judged when its stories reach every
+  branch, or there is a note why one can't be reached.
+- **Shaken**: the same requests with one thing wrong at a time, from a list of
+  nasty values for each kind (`shake.ts`; traps, part 12), someone else's id,
+  another person asking, a request sent twice, two at the same instant, a client
+  that hangs up in the middle.
+- **Mixed**: one database, one Redis, both programs. Each request goes to one of
+  them, chosen by the seed, two at the same instant to one each. The result has to
+  equal Node alone. This is what finds two programs that each agree only with
+  themselves: another lock, another seal, another key. What has to cross, each way,
+  is in the traps, part 12.
+- A difference is a fault of the Rust side, unless it is on the list of intended
+  ones, with a reason. What turns out to be a fault of Node is fixed in Node too,
+  as long as both run.
+
+Rows that earlier versions left in a real database are in no story. So the steps
+that only read go through one more gate on the live server: Node answers, zk-server
+works out its own answer beside it for a sample of requests, and only the route,
+the status and the place in the JSON of a difference are logged.
+
+## Order
+
+First what is asked all the time, then what only reads, then small writes, then
+what needs outside services. Sending comes when everything it sets off is there.
+In this order nothing that Rust answers ever needs work that is still in Node, so
+nothing is handed over. The numbers are in `plan/order.md`.
+
+| Step | What | Routes |
+|---|---|---|
+| A | **The gateway goes live**, alone. Node's built-in one can't keep up with changes of rights that another program makes, and every later step would have to be judged with both | - |
+| B | `zk-core`, the frame, the twin run. Then **passing on** goes live with no route moved | - |
+| 1 | The message list of the open chat, two voice lists, the stage list: roughly eight of ten requests | 4 |
+| 2 | All other lists the apps load | 53 |
+| 3 | Small writes: read marks, typing, saved, pins, events, invites, reports | 46 |
+| 4 | Direct messages, friends, pokes, pets, votes, badges, push | 30 |
+| 5 | Rights and voice: servers, channels, roles, members, bans, reactions, calls, stages | 47 |
+| 6 | Pictures and files | 17 |
+| 7 | Sending: messages, edits, threads, webhooks, bot commands, link previews | 8 |
+| 8 | Accounts and family: sessions, 2FA and passkeys, mail, family | 66 |
+| 9 | Admin, then the jobs, the start checks, migrations and the operator's commands | 52 |
+| 10 | Gateway and API in one program. Redis is only needed by who runs several servers. Node goes | - |

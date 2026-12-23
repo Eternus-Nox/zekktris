@@ -1,0 +1,21 @@
+[package]
+name = "zk-media"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Reading what strangers send: Rust all the way down.
+image-webp = "0.2.5"
+png = "0.18.1"
+zune-jpeg = "0.5.17"
+# Writing, from pixels that are ours by then.
+jpeg-encoder = "0.7.1"
+# On any 64-bit PC since 2008.
+libwebp-sys = { version = "0.14.5", features = ["sse41"] }
+rustix = { version = "1.1.7", features = ["process"] }
+
+[dev-dependencies]
+proptest = "1.12.0"

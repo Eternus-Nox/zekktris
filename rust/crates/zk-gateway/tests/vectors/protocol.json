@@ -1,0 +1,1136 @@
+{
+ "about": "Produced by probes/01-protocol/vectors.ts from the running Node gateway. Frames are hex. \"server\" lists what the server wrote after HELLO; tcp is the state of the connection shortly after (the test client answers a close frame).",
+ "mask": "37fa213d",
+ "inbound": [
+  {
+   "name": "text \"{\\\"op\\\":1}\"",
+   "client": "818837fa213d4cd84e4d15c01040",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":1,\\\"d\\\":{\\\"seq\\\":null}}\"",
+   "client": "819937fa213d4cd84e4d15c01011159e03074cd8525846d81b5342964d404a",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"d\\\":{\\\"seq\\\":12},\\\"op\\\":1}\"",
+   "client": "819737fa213d4cd8451f0d81034e528b030706c85c111595511f0dcb5c",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \" \\n\\t\\r{\\\"op\\\":1} \"",
+   "client": "818d37fa213d17f028304cd84e4d15c0104017",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":1.0}\"",
+   "client": "818a37fa213d4cd84e4d15c010130787",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":1e0}\"",
+   "client": "818a37fa213d4cd84e4d15c010580787",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":99,\\\"op\\\":1}\"",
+   "client": "819037fa213d4cd84e4d15c018041bd84e4d15c01040",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":1,\\\"d\\\":\\\"\\\\ud800\\\"}\"",
+   "client": "819537fa213d4cd84e4d15c01011159e030715a654590fca111f4a",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":1,\\\"d\\\":1e999}\"",
+   "client": "819237fa213d4cd84e4d15c01011159e0307069f18040e87",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text {\"op\":1,\"d\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[…",
+   "client": "81fe026537fa213d4cd84e4d15c01011159e03076ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666ca17a666aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c606aa77c604a",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":3,\\\"d\\\":{\\\"active\\\":true}}\"",
+   "client": "819c37fa213d4cd84e4d15c01211159e03074cd8405e4393575815c0554f429f5c40",
+   "server": [],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"\"",
+   "client": "818037fa213d",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"x\"",
+   "client": "818137fa213d4f",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"null\"",
+   "client": "818437fa213d598f4d51",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"1\"",
+   "client": "818137fa213d06",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"\\\"s\\\"\"",
+   "client": "818337fa213d158903",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"[]\"",
+   "client": "818237fa213d6ca7",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{}\"",
+   "client": "818237fa213d4c87",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":\\\"1\\\"}\"",
+   "client": "818a37fa213d4cd84e4d15c0030c1587",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":null}\"",
+   "client": "818b37fa213d4cd84e4d15c04f485b965c",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":1\"",
+   "client": "818737fa213d4cd84e4d15c010",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":1,}\"",
+   "client": "818937fa213d4cd84e4d15c010114a",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"﻿{\\\"op\\\":1}\"",
+   "client": "818b37fa213dd8419e461595511f0dcb5c",
+   "server": [
+    "88110fa06d616c666f726d6564206672616d65"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":0}\"",
+   "client": "818837fa213d4cd84e4d15c01140",
+   "server": [
+    "88120fa0756e737570706f72746564206f702030"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":5}\"",
+   "client": "818837fa213d4cd84e4d15c01440",
+   "server": [
+    "88120fa0756e737570706f72746564206f702035"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":7}\"",
+   "client": "818837fa213d4cd84e4d15c01640",
+   "server": [
+    "88120fa0756e737570706f72746564206f702037"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":-1}\"",
+   "client": "818937fa213d4cd84e4d15c00c0c4a",
+   "server": [
+    "88130fa0756e737570706f72746564206f70202d31"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":1.5}\"",
+   "client": "818a37fa213d4cd84e4d15c010130287",
+   "server": [
+    "88140fa0756e737570706f72746564206f7020312e35"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":2}\"",
+   "client": "818837fa213d4cd84e4d15c01340",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d",
+    "880f0fa46d697373696e6720746f6b656e"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":2,\\\"d\\\":null}\"",
+   "client": "819137fa213d4cd84e4d15c01311159e0307598f4d514a",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d",
+    "880f0fa46d697373696e6720746f6b656e"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":2,\\\"d\\\":\\\"x\\\"}\"",
+   "client": "819037fa213d4cd84e4d15c01311159e030715820340",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d",
+    "880f0fa46d697373696e6720746f6b656e"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":2,\\\"d\\\":{\\\"token\\\":5}}\"",
+   "client": "819837fa213d4cd84e4d15c01311159e03074cd855525c9f4f1f0dcf5c40",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d",
+    "880f0fa46d697373696e6720746f6b656e"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":2,\\\"d\\\":{\\\"token\\\":\\\"\\\"}}\"",
+   "client": "819937fa213d4cd84e4d15c01311159e03074cd855525c9f4f1f0dd803404a",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d",
+    "880f0fa46d697373696e6720746f6b656e"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":2,\\\"d\\\":{\\\"token\\\":\\\"nope\\\"}}\"",
+   "client": "819d37fa213d4cd84e4d15c01311159e03074cd855525c9f4f1f0dd84f52479f03404a",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d",
+    "880f0fa4696e76616c696420746f6b656e"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text \"{\\\"op\\\":4}\"",
+   "client": "818837fa213d4cd84e4d15c01540",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":4,\\\"d\\\":{\\\"token\\\":\\\"t\\\",\\\"session_id\\\":\\\"s\\\"}}\"",
+   "client": "81ab37fa213d4cd84e4d15c01511159e03074cd855525c9f4f1f0dd8551f1bd852584489485259a5485915c0034e15875c",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":4,\\\"d\\\":{\\\"token\\\":\\\"t\\\",\\\"session_id\\\":\\\"s\\\",\\\"seq\\\":\\\"1\\\"}}\"",
+   "client": "81b537fa213d4cd84e4d15c01511159e03074cd855525c9f4f1f0dd8551f1bd852584489485259a5485915c0034e15d6034e528b030715cb03404a",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":4,\\\"d\\\":{\\\"token\\\":\\\"\\\",\\\"session_id\\\":\\\"s\\\",\\\"seq\\\":1}}\"",
+   "client": "81b237fa213d4cd84e4d15c01511159e03074cd855525c9f4f1f0dd803111589444e44934e536893451f0dd8521f1bd8525846d81b0c4a87",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "text \"{\\\"op\\\":4,\\\"d\\\":{\\\"token\\\":\\\"t\\\",\\\"session_id\\\":\\\"s\\\",\\\"seq\\\":1}}\"",
+   "client": "81b337fa213d4cd84e4d15c01511159e03074cd855525c9f4f1f0dd8551f1bd852584489485259a5485915c0034e15d6034e528b030706875c",
+   "server": [
+    "81207b226f70223a362c2264223a7b22726573756d61626c65223a66616c73657d7d",
+    "880f0fa4696e76616c696420746f6b656e"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "binary frame",
+   "client": "828837fa213d4cd84e4d15c01040",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "binary frame, bad UTF-8 inside a string",
+   "client": "829137fa213d4cd84e4d15c01011159e03071505df1f4a",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "split in three with a ping inside",
+   "client": "018537fa213d4cd84e4d15898337fa213d5a9345008237fa213d0dcb808137fa213d4a",
+   "server": [
+    "8a036d6964",
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "ping \"abc\"",
+   "client": "898337fa213d569842",
+   "server": [
+    "8a03616263"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "empty ping",
+   "client": "898037fa213d",
+   "server": [
+    "8a00"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "pong, then heartbeat",
+   "client": "8a8137fa213d5c818837fa213d4cd84e4d15c01040",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "ping of 126 bytes",
+   "client": "89fe007e37fa213d569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b405c569b",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "split ping",
+   "client": "098137fa213d56",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "unmasked",
+   "client": "81087b226f70223a317d",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "RSV1",
+   "client": "c18837fa213d4cd84e4d15c01040",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "RSV2",
+   "client": "a18837fa213d4cd84e4d15c01040",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "opcode 3",
+   "client": "838137fa213d4f",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "opcode 11",
+   "client": "8b8037fa213d",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "continuation first",
+   "client": "808137fa213d4f",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "text inside a split text",
+   "client": "018137fa213d56818137fa213d55",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "bad UTF-8 text",
+   "client": "818337fa213d4c055c",
+   "server": [
+    "880203ef"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "close 1000 \"bye\"",
+   "client": "888537fa213d3412434452",
+   "server": [
+    "880503e8627965"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "close without code",
+   "client": "888037fa213d",
+   "server": [
+    "8800"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "close 1006 (what iOS sends)",
+   "client": "888237fa213d3414",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "close 1005",
+   "client": "888237fa213d3417",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "close, one byte",
+   "client": "888137fa213d34",
+   "server": [
+    "880203ea"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "heartbeat of 65536 bytes",
+   "generate": "text frame {\"op\":1,\"d\":\"a…a\"} of exactly 65536 bytes",
+   "server": [
+    "81087b226f70223a387d"
+   ],
+   "tcp": "open"
+  },
+  {
+   "name": "heartbeat of 65537 bytes",
+   "generate": "text frame {\"op\":1,\"d\":\"a…a\"} of exactly 65537 bytes",
+   "server": [
+    "880203f1"
+   ],
+   "tcp": "closed"
+  },
+  {
+   "name": "121 heartbeats at once",
+   "generate": "121 × {\"op\":1}",
+   "server": [
+    "120 × 81087b226f70223a387d",
+    "880e0fa872617465206c696d69746564"
+   ],
+   "tcp": "closed"
+  }
+ ],
+ "limitKeys": [
+  {
+   "ip": "203.0.113.7",
+   "key": "zekktris:ratelimit:gateway-connect-ip:203.0.113.7"
+  },
+  {
+   "ip": "::1",
+   "key": "zekktris:ratelimit:gateway-connect-ip:0:0:0:0::/64"
+  },
+  {
+   "ip": "::",
+   "key": "zekktris:ratelimit:gateway-connect-ip:0:0:0:0::/64"
+  },
+  {
+   "ip": "2001:db8:1:2::1",
+   "key": "zekktris:ratelimit:gateway-connect-ip:2001:db8:1:2::/64"
+  },
+  {
+   "ip": "2001:0DB8:0001:0002:FFFF:FFFF:FFFF:FFFF",
+   "key": "zekktris:ratelimit:gateway-connect-ip:2001:db8:1:2::/64"
+  },
+  {
+   "ip": "2001:db8::5",
+   "key": "zekktris:ratelimit:gateway-connect-ip:2001:db8:0:0::/64"
+  },
+  {
+   "ip": "2001:db8:1:2:3:4:5:6",
+   "key": "zekktris:ratelimit:gateway-connect-ip:2001:db8:1:2::/64"
+  },
+  {
+   "ip": "::ffff:203.0.113.7",
+   "key": "zekktris:ratelimit:gateway-connect-ip:::ffff:203.0.113.7"
+  },
+  {
+   "ip": "::FFFF:203.0.113.7",
+   "key": "zekktris:ratelimit:gateway-connect-ip:::FFFF:203.0.113.7"
+  },
+  {
+   "ip": "::ffff:cb00:7107",
+   "key": "zekktris:ratelimit:gateway-connect-ip:::ffff:cb00:7107"
+  },
+  {
+   "ip": "0:0:0:0:0:ffff:cb00:7108",
+   "key": "zekktris:ratelimit:gateway-connect-ip:0:0:0:0:0:ffff:cb00:7108"
+  },
+  {
+   "ip": "64:ff9b::203.0.113.7",
+   "key": "zekktris:ratelimit:gateway-connect-ip:64:ff9b::203.0.113.7"
+  },
+  {
+   "ip": "fe80::1%eth0",
+   "key": "zekktris:ratelimit:gateway-connect-ip:fe80:0:0:0::/64"
+  },
+  {
+   "ip": "1::2:3:4:5:6:7",
+   "key": "zekktris:ratelimit:gateway-connect-ip:1:0:2:3::/64"
+  },
+  {
+   "ip": "0001:0:0::9",
+   "key": "zekktris:ratelimit:gateway-connect-ip:1:0:0:0::/64"
+  },
+  {
+   "ip": "garbage",
+   "key": "zekktris:ratelimit:gateway-connect-ip:garbage"
+  }
+ ],
+ "clientIp": [
+  {
+   "trustProxy": true,
+   "peer": "172.19.0.4",
+   "headers": [],
+   "ip": "172.19.0.4"
+  },
+  {
+   "trustProxy": true,
+   "peer": "172.19.0.4",
+   "headers": [
+    [
+     "X-Real-IP",
+     "203.0.113.7"
+    ]
+   ],
+   "ip": "203.0.113.7"
+  },
+  {
+   "trustProxy": true,
+   "peer": "172.19.0.4",
+   "headers": [
+    [
+     "X-Real-IP",
+     " 203.0.113.7 "
+    ],
+    [
+     "X-Forwarded-For",
+     "1.1.1.1, 2.2.2.2"
+    ]
+   ],
+   "ip": "203.0.113.7"
+  },
+  {
+   "trustProxy": true,
+   "peer": "172.19.0.4",
+   "headers": [
+    [
+     "X-Real-IP",
+     ""
+    ],
+    [
+     "X-Forwarded-For",
+     "1.1.1.1, 2.2.2.2"
+    ]
+   ],
+   "ip": "2.2.2.2"
+  },
+  {
+   "trustProxy": true,
+   "peer": "172.19.0.4",
+   "headers": [
+    [
+     "X-Forwarded-For",
+     "1.1.1.1,2.2.2.2, "
+    ]
+   ],
+   "ip": "172.19.0.4"
+  },
+  {
+   "trustProxy": true,
+   "peer": "172.19.0.4",
+   "headers": [
+    [
+     "X-Forwarded-For",
+     "1.1.1.1"
+    ],
+    [
+     "X-Forwarded-For",
+     "3.3.3.3"
+    ]
+   ],
+   "ip": "3.3.3.3"
+  },
+  {
+   "trustProxy": true,
+   "peer": "172.19.0.4",
+   "headers": [
+    [
+     "Cf-Connecting-Ip",
+     "5.5.5.5"
+    ]
+   ],
+   "ip": "172.19.0.4"
+  }
+ ],
+ "budget": [
+  {
+   "name": "121 frames of 8 bytes at 0 ms",
+   "refusedAtIndex": 120
+  },
+  {
+   "name": "120 at 0 ms, one at 16 ms",
+   "refusedAtIndex": 120
+  },
+  {
+   "name": "120 at 0 ms, one at 17 ms",
+   "refusedAtIndex": null
+  },
+  {
+   "name": "two of 65536 bytes at 0 ms",
+   "events": [
+    [
+     0,
+     65536
+    ],
+    [
+     0,
+     65536
+    ]
+   ],
+   "refusedAtIndex": 1
+  },
+  {
+   "name": "65536 bytes, then 55 small ones, then one more, all at 0 ms",
+   "refusedAtIndex": 56
+  },
+  {
+   "name": "one 8-byte frame every 10 ms for 10 s",
+   "refusedAtIndex": 298
+  }
+ ],
+ "replay": [
+  {
+   "name": "three frames",
+   "appends": [
+    [
+     5,
+     10,
+     0
+    ],
+    [
+     6,
+     10,
+     1
+    ],
+    [
+     7,
+     10,
+     2
+    ]
+   ],
+   "kept": [
+    5,
+    7
+   ],
+   "asks": [
+    {
+     "seq": 7,
+     "connSeq": 7,
+     "resumable": true,
+     "replays": 0
+    },
+    {
+     "seq": 6,
+     "connSeq": 7,
+     "resumable": true,
+     "replays": 1
+    },
+    {
+     "seq": 4,
+     "connSeq": 7,
+     "resumable": true,
+     "replays": 3
+    },
+    {
+     "seq": 3,
+     "connSeq": 7,
+     "resumable": false,
+     "replays": 0
+    },
+    {
+     "seq": 8,
+     "connSeq": 7,
+     "resumable": false,
+     "replays": 0
+    }
+   ]
+  },
+  {
+   "name": "1030 frames",
+   "appends": "seq 1..1030, 1 bytes each, all at 0 ms",
+   "kept": [
+    7,
+    1030
+   ],
+   "asks": [
+    {
+     "seq": 6,
+     "connSeq": 1030,
+     "resumable": true,
+     "replays": 1024
+    },
+    {
+     "seq": 5,
+     "connSeq": 1030,
+     "resumable": false,
+     "replays": 0
+    },
+    {
+     "seq": 1030,
+     "connSeq": 1030,
+     "resumable": true,
+     "replays": 0
+    }
+   ]
+  },
+  {
+   "name": "bytes",
+   "appends": [
+    [
+     1,
+     262143,
+     0
+    ],
+    [
+     2,
+     1,
+     0
+    ],
+    [
+     3,
+     1,
+     0
+    ]
+   ],
+   "kept": [
+    2,
+    3
+   ],
+   "asks": [
+    {
+     "seq": 1,
+     "connSeq": 3,
+     "resumable": true,
+     "replays": 2
+    },
+    {
+     "seq": 0,
+     "connSeq": 3,
+     "resumable": false,
+     "replays": 0
+    }
+   ]
+  },
+  {
+   "name": "one frame larger than the budget stays",
+   "appends": [
+    [
+     1,
+     300000,
+     0
+    ]
+   ],
+   "kept": [
+    1,
+    1
+   ],
+   "asks": [
+    {
+     "seq": 0,
+     "connSeq": 1,
+     "resumable": true,
+     "replays": 1
+    }
+   ]
+  },
+  {
+   "name": "…until the next one",
+   "appends": [
+    [
+     1,
+     300000,
+     0
+    ],
+    [
+     2,
+     1,
+     0
+    ]
+   ],
+   "kept": [
+    2,
+    2
+   ],
+   "asks": [
+    {
+     "seq": 1,
+     "connSeq": 2,
+     "resumable": true,
+     "replays": 1
+    },
+    {
+     "seq": 0,
+     "connSeq": 2,
+     "resumable": false,
+     "replays": 0
+    }
+   ]
+  },
+  {
+   "name": "age 180000 ms is kept",
+   "appends": [
+    [
+     1,
+     1,
+     0
+    ],
+    [
+     2,
+     1,
+     180000
+    ]
+   ],
+   "kept": [
+    1,
+    2
+   ],
+   "asks": [
+    {
+     "seq": 0,
+     "connSeq": 2,
+     "resumable": true,
+     "replays": 2
+    }
+   ]
+  },
+  {
+   "name": "age 180001 ms is dropped",
+   "appends": [
+    [
+     1,
+     1,
+     0
+    ],
+    [
+     2,
+     1,
+     180001
+    ]
+   ],
+   "kept": [
+    2,
+    2
+   ],
+   "asks": [
+    {
+     "seq": 0,
+     "connSeq": 2,
+     "resumable": false,
+     "replays": 0
+    },
+    {
+     "seq": 1,
+     "connSeq": 2,
+     "resumable": true,
+     "replays": 1
+    }
+   ]
+  },
+  {
+   "name": "empty",
+   "appends": [],
+   "kept": [
+    null,
+    null
+   ],
+   "asks": [
+    {
+     "seq": 0,
+     "connSeq": 0,
+     "resumable": true,
+     "replays": 0
+    },
+    {
+     "seq": 0,
+     "connSeq": 1,
+     "resumable": false,
+     "replays": 0
+    }
+   ]
+  }
+ ],
+ "jwt": {
+  "secret": "test-only-jwt-secret-minimum-32-characters-long",
+  "tokens": [
+   {
+    "name": "good",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIn0.yKd5fqk0waRn5O73PHwrQHUKsFHkNR53O0RArW5ltWw",
+    "result": {
+     "userId": "101",
+     "sessionId": "9001"
+    }
+   },
+   {
+    "name": "no typ",
+    "token": "eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIn0.H7OhBGNtFFVImtEUxH0Ox28WUoPwdxyP4-1m1W1J5rQ",
+    "result": {
+     "userId": "101",
+     "sessionId": "9001"
+    }
+   },
+   {
+    "name": "aud as a list",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjpbIngiLCJ6ZWtrdHJpcy13ZWIiXX0.F9DhR6h7DUW8Sc-EiXc9QsZtgXJ9kyucpnGsyAXgJ0Q",
+    "result": {
+     "userId": "101",
+     "sessionId": "9001"
+    }
+   },
+   {
+    "name": "no exp",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJpc3MiOiJ6ZWtrdHJpcyIsImF1ZCI6Inpla2t0cmlzLXdlYiJ9.pSzWjovVGy0rbCRGXhtXjAd8PH0Rob-G-cr82wX2mJM",
+    "result": {
+     "userId": "101",
+     "sessionId": "9001"
+    }
+   },
+   {
+    "name": "expired",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjE3MDAwMDAwMDEsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIn0.OBS2w_UAiGcu04fcIxIm3X7-p1a4FzQ23IMJmRdzUxQ",
+    "result": "invalid token"
+   },
+   {
+    "name": "exp as a string",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOiI0MTAyNDQ0ODAwIiwiaXNzIjoiemVra3RyaXMiLCJhdWQiOiJ6ZWtrdHJpcy13ZWIifQ.HSm4qhCeB7qcFpxKRzvoIK_HAtmI4AX87DlgFZcrpQU",
+    "result": "invalid token"
+   },
+   {
+    "name": "nbf in the future",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIiwibmJmIjo0MTAyNDQ0Nzk5fQ.Tmhr1_crYovYJ1xbtK64at36Yo2803mhG5pRWaZvtmA",
+    "result": "invalid token"
+   },
+   {
+    "name": "iat as a string",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoiMSIsImV4cCI6NDEwMjQ0NDgwMCwiaXNzIjoiemVra3RyaXMiLCJhdWQiOiJ6ZWtrdHJpcy13ZWIifQ.H75TI8sMuvDvc28zCcp64AJVKPoOyYoqpx6H14M6PtQ",
+    "result": "invalid token"
+   },
+   {
+    "name": "iat in the future",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0Ijo0MTAyNDQ0Nzk5LCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIn0.7DsdMLvRrpd6z-qsxkGMgAyLvuL63zIkhgX_fvwG3LY",
+    "result": {
+     "userId": "101",
+     "sessionId": "9001"
+    }
+   },
+   {
+    "name": "wrong iss",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6IngiLCJhdWQiOiJ6ZWtrdHJpcy13ZWIifQ.5LfcWtoitvE_LdBQMLW-QsSPcYchKngEARg4VHWhfPw",
+    "result": "invalid token"
+   },
+   {
+    "name": "intent token",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtaW50ZW50cyJ9.DtNZZ5jepmxJRqP8MViIzVUo-R9KvEmd4webZjyP5ec",
+    "result": "invalid token"
+   },
+   {
+    "name": "no aud",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIn0.xyke_B_i0SDv7uTx7ag0eUOcs86tnsdORy1-Py1D0xA",
+    "result": "invalid token"
+   },
+   {
+    "name": "no sid",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMDEiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMCwiaXNzIjoiemVra3RyaXMiLCJhdWQiOiJ6ZWtrdHJpcy13ZWIifQ.PrGglUd0MRDonIJjsK1cGiaYO358UBQcyNHIc9qVDMY",
+    "result": "invalid token"
+   },
+   {
+    "name": "sid as a number",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOjkwMDEsInN1YiI6IjEwMSIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjo0MTAyNDQ0ODAwLCJpc3MiOiJ6ZWtrdHJpcyIsImF1ZCI6Inpla2t0cmlzLXdlYiJ9.xSbz7bslW8uR537aKrym8AAOKT7RrdIgz9eZFP1SYFo",
+    "result": "invalid token"
+   },
+   {
+    "name": "sub not a number",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiYWJjIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIn0.ReSBojzVjr9hhWEK_z_J7A6mekbpLKxquErhoWRn6cI",
+    "result": "invalid token"
+   },
+   {
+    "name": "other secret",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIn0.bRZd8Nn0c-Kg5YFnLzkomM0gS2v4cavhrmB_Qa_DE_U",
+    "result": "invalid token"
+   },
+   {
+    "name": "HS512",
+    "token": "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIn0.cauxKRqNa6i-HSuWo4Sg_smw1A9aIw-cP3ZbrDE2pPNCi8bd2juD_gsWElls69M57qYlytPH011Ue498e2D7rA",
+    "result": "invalid token"
+   },
+   {
+    "name": "alg none",
+    "token": "eyJhbGciOiJub25lIn0.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIn0.",
+    "result": "invalid token"
+   },
+   {
+    "name": "two parts",
+    "token": "a.b",
+    "result": "invalid token"
+   },
+   {
+    "name": "crit header",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImNyaXQiOlsieCJdLCJ4IjoxfQ.eyJzaWQiOiI5MDAxIiwic3ViIjoiMTAxIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIn0.JMoZfoTkreGWY260Lg9K5-meqe2ufGMTHZVo-pruXx0",
+    "result": "invalid token"
+   }
+  ]
+ },
+ "legacyAutoAway": [
+  {
+   "userAgent": null,
+   "legacyAutoAway": true
+  },
+  {
+   "userAgent": "",
+   "legacyAutoAway": true
+  },
+  {
+   "userAgent": "ktor-client",
+   "legacyAutoAway": false
+  },
+  {
+   "userAgent": "Ktor-Client/3.0",
+   "legacyAutoAway": false
+  },
+  {
+   "userAgent": "okhttp/4.12.0",
+   "legacyAutoAway": false
+  },
+  {
+   "userAgent": "okhttp",
+   "legacyAutoAway": true
+  },
+  {
+   "userAgent": "Zekktris/14 CFNetwork/3860.700.1 Darwin/25.6.0",
+   "legacyAutoAway": true
+  },
+  {
+   "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+   "legacyAutoAway": false
+  },
+  {
+   "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) zekktris/1.0.0 Chrome/130.0.0.0 Electron/44.0.0 Safari/537.36",
+   "legacyAutoAway": true
+  },
+  {
+   "userAgent": "mozilla/5.0",
+   "legacyAutoAway": true
+  },
+  {
+   "userAgent": "Mozilla/5.0 xElectron/33",
+   "legacyAutoAway": false
+  },
+  {
+   "userAgent": "curl/8",
+   "legacyAutoAway": true
+  }
+ ]
+}
