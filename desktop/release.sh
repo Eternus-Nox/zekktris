@@ -42,7 +42,7 @@
 #   ZK_PUBLISH_DIR="/Volumes/appdata/zekktris/desktop-updates"
 # Optional — fold the freshly-built Android APK into the same publish so the
 # website's Android button updates too:
-#   ZK_APK_PATH="$HOME/Desktop/zekktris/apps/web/android/app/build/outputs/apk/release/app-release.apk"
+#   ZK_APK_PATH="$HOME/Desktop/zekktris/android-native/app/build/outputs/apk/release/app-release.apk"
 set -euo pipefail
 cd "$(dirname "$0")"
 
