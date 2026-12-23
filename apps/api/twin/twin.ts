@@ -8,7 +8,7 @@ import type { Person, Town, World } from './world';
 export interface Story {
   name: string;
   /** What else there is, for this one alone. */
-  more?(world: World): void;
+  more?(world: World, town: Town): void;
   tell(twin: Twin): Promise<void>;
 }
 

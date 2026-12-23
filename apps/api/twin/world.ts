@@ -19,6 +19,8 @@ export interface Person {
 }
 
 const HOUR = 3_600_000;
+/** Has had their badges counted: whatever comes now is news. */
+const SEEDED = { achievements_seeded: true, achievements_catalog: 1 };
 
 export class World {
   readonly tables = new Map<string, Row[]>();
@@ -134,6 +136,27 @@ export class World {
     return id;
   }
 
+  /** A day in UTC, as text. */
+  day(ago: number): string {
+    return this.at(-ago * 24 * HOUR).slice(0, 10);
+  }
+
+  /** How long two have written to each other every day. */
+  streak(channel: string, [a, b]: readonly [Person, Person], streak: number, last_counted_day: string | null, more: Row = {}): void {
+    const [low, high] = BigInt(a.id) < BigInt(b.id) ? [a, b] : [b, a];
+    const row = { channel_id: channel, user_a_id: low.id, user_b_id: high.id, streak, last_counted_day, updated_at: this.at(-HOUR), ...more };
+    const rows = this.tables.get('dm_streaks')?.filter((one) => one.channel_id !== channel) ?? [];
+    this.tables.set('dm_streaks', [...rows, row]);
+  }
+
+  pet(channel: string, [a, b]: readonly [Person, Person], status: 'invited' | 'active' | 'asleep', more: Row = {}): void {
+    const [low, high] = BigInt(a.id) < BigInt(b.id) ? [a, b] : [b, a];
+    this.add('dm_pets', {
+      channel_id: channel, user_a_id: low.id, user_b_id: high.id, status, invited_by: a.id, created_at: this.at(-72 * HOUR), updated_at: this.at(-HOUR),
+      ...(status === 'invited' ? {} : { adopted_at: this.at(-72 * HOUR), last_fed_day: this.day(1) }), ...more,
+    });
+  }
+
   react(message: string, emoji: string, ...people: Person[]): void {
     for (const { id: user_id } of people) {
       this.add('reactions', { message_id: message, user_id, emoji, created_at: this.at(this.tick()) });
@@ -191,7 +214,7 @@ export function town(world: World) {
       allow_dms_from_server_members: true,
       last_seen_at: w.at(-60_000),
     }),
-    mona: person('mona', { status: 'idle', chosen_status: 'idle' }),
+    mona: person('mona', { status: 'idle', chosen_status: 'idle', ...SEEDED }),
     nick: person('nick', {
       status: 'invisible',
       chosen_status: 'invisible',
@@ -206,17 +229,19 @@ export function town(world: World) {
       dob_locked: false,
       notify_achievements: false,
       achievements_public: false,
+      ...SEEDED,
     }),
     /** Was on the staff once. */
-    nora: person('nora', { staff_color: '#00ff00', staff_glow: true, last_seen_at: w.at(-HOUR / 3), notify_reactions: false }),
+    nora: person('nora', { staff_color: '#00ff00', staff_glow: true, last_seen_at: w.at(-HOUR / 3), notify_reactions: false, ...SEEDED }),
     /** Only away from the keyboard, says an older app. */
     pete: person('pete', { status: 'idle', chosen_status: 'idle', chosen_status_auto: true, last_seen_at: w.at(-HOUR / 4) }),
-    timo: person('timo', { allow_dms_from_server_members: true }),
+    timo: person('timo', { allow_dms_from_server_members: true, ...SEEDED }),
     /** Was muted for a while. */
-    otto: person('otto', { muted_at: w.at(-2 * HOUR), muted_until: w.at(-60_000) }),
-    bea: person('bea', { dm_read_receipts_enabled: false }),
+    otto: person('otto', { muted_at: w.at(-2 * HOUR), muted_until: w.at(-60_000), ...SEEDED }),
+    bea: person('bea', { dm_read_receipts_enabled: false, ...SEEDED }),
     dan: person('dan', { deleted_at: w.at(-60_000) }),
-    kid: person('kid', { date_of_birth: '2012-06-01' }),
+    /** From before there were as many badges. */
+    kid: person('kid', { date_of_birth: '2012-06-01', achievements_seeded: true }),
     pam: person('pam'),
     stan: person('stan', { is_admin: true, staff_color: '#ff0000', staff_glow: true, show_subscription_tier: false }),
     moda: person('moda', { is_moderator: true, staff_color: '', staff_glow: true }),

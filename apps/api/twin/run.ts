@@ -66,7 +66,7 @@ try {
   for (const [i, story] of stories.entries()) {
     const world = new World(now, i + 1, secret);
     const twin = new Twin({ a, b }, comparison, world, town(world), options.first);
-    story.more?.(world);
+    story.more?.(world, twin.town);
     await Promise.all([a.insert(world), b.insert(world)]);
     const began = Date.now();
     await story.tell(twin).catch((why: unknown) => {

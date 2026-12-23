@@ -761,7 +761,8 @@ export async function disableE2eeAndPurge(
             ),
           ),
         ),
-      );
+      )
+      .orderBy(asc(schema.messages.id));
     const purgedMessageIds = encryptedRows.map((r) => r.id);
     if (purgedMessageIds.length > 0) {
       await tx
