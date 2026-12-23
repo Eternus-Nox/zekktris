@@ -125,6 +125,23 @@ impl Cx {
         if !is_json(kind)? {
             return Ok(Fields::new(Vec::new()));
         }
+        match self.json().await? {
+            Value::Object(values) => Ok(Fields::new(values)),
+            other => Err(Fields::not_an_object(&other)),
+        }
+    }
+
+    /// For a route that got none from older apps: whatever isn't an object
+    /// counts as an empty one.
+    pub async fn body_or_none(&self) -> Result<Fields, Refusal> {
+        match self.json().await {
+            Ok(Value::Object(values)) => Ok(Fields::new(values)),
+            Err(why) if why.status == StatusCode::PAYLOAD_TOO_LARGE => Err(why),
+            _ => Ok(Fields::new(Vec::new())),
+        }
+    }
+
+    async fn json(&self) -> Result<Value, Refusal> {
         let malformed = || bad_request("Malformed JSON in request body");
         let body = std::mem::replace(&mut *self.body.lock().expect("never poisoned"), Upload::none());
         let bytes = match timeout(PATIENCE, Limited::new(body, LARGEST_BODY as usize).collect()).await {
@@ -133,10 +150,7 @@ impl Cx {
             _ => return Err(malformed()),
         };
         let text = String::from_utf8_lossy(&bytes);
-        match Value::parse(text.strip_prefix('\u{FEFF}').unwrap_or(&text)).ok_or_else(malformed)? {
-            Value::Object(values) => Ok(Fields::new(values)),
-            other => Err(Fields::not_an_object(&other)),
-        }
+        Value::parse(text.strip_prefix('\u{FEFF}').unwrap_or(&text)).ok_or_else(malformed)
     }
 }
 
