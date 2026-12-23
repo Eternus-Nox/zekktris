@@ -330,7 +330,8 @@ export async function reorderRoles(
       targetType: 'role',
       changes: { count: effective.length },
     });
-    return moved;
+    // As they stand in the list.
+    return moved.sort((a, b) => a.position - b.position || (a.id < b.id ? -1 : 1));
   });
 }
 

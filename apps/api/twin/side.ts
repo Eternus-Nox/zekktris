@@ -195,6 +195,8 @@ export class Side {
         ZK_STAND_IN: this.office.address,
         LIVEKIT_HTTP_URL: this.office.livekitUrl,
         NODE_EXTRA_CA_CERTS: this.trusted,
+        // Or an id made on one side could be, by chance, one of the other's.
+        WORKER_ID: this.name === 'A' ? '1' : '2',
         ...settings,
         ...env,
         ...this.program.env,

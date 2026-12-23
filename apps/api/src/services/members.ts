@@ -420,6 +420,8 @@ export async function removeMemberRole(input: {
   }
 }
 
+const byId = (a: bigint, b: bigint) => (a < b ? -1 : 1);
+
 /**
  * Apply a member's role diff in one transaction: one insert for the roles
  * added, one delete for the roles removed, and one audit row per role that
@@ -471,7 +473,7 @@ export async function setMemberRoles(input: {
         .values(add.map((roleId) => ({ guildId: input.guildId, userId: input.userId, roleId })))
         .onConflictDoNothing()
         .returning({ roleId: schema.memberRoles.roleId });
-      added = rows.map((r) => r.roleId);
+      added = rows.map((r) => r.roleId).sort(byId);
     }
 
     let removed: bigint[] = [];
@@ -486,7 +488,7 @@ export async function setMemberRoles(input: {
           ),
         )
         .returning({ roleId: schema.memberRoles.roleId });
-      removed = rows.map((r) => r.roleId);
+      removed = rows.map((r) => r.roleId).sort(byId);
     }
 
     const changes = [
