@@ -26,6 +26,8 @@ export class World {
   readonly tables = new Map<string, Row[]>();
   /** What Redis is told. */
   readonly redis: string[][] = [];
+  /** Uploads that are there already, by their place in the folder. */
+  readonly files: string[] = [];
   /** When the run began. */
   readonly now: number;
   /** Which world of this run it is. */
@@ -136,6 +138,12 @@ export class World {
     return id;
   }
 
+  /** Something uploaded a while ago. Its address, or the one of `id`. */
+  picture(id = this.id()): string {
+    this.files.push(`${id}/key/a.png`);
+    return `/cdn/${id}/key/a.png`;
+  }
+
   /** A day in UTC, as text. */
   day(ago: number): string {
     return this.at(-ago * 24 * HOUR).slice(0, 10);
@@ -155,6 +163,17 @@ export class World {
       channel_id: channel, user_a_id: low.id, user_b_id: high.id, status, invited_by: a.id, created_at: this.at(-72 * HOUR), updated_at: this.at(-HOUR),
       ...(status === 'invited' ? {} : { adopted_at: this.at(-72 * HOUR), last_fed_day: this.day(1) }), ...more,
     });
+  }
+
+  /** Someone in a call. */
+  talks(who: Person, channel: string, more: Row = {}): void {
+    const guild_id = this.tables.get('channels')!.find((row) => row.id === channel)!.guild_id;
+    this.add('voice_states', { user_id: who.id, channel_id: channel, guild_id, session_id: `s${who.id}`, joined_at: this.at(this.tick()), ...more });
+  }
+
+  /** Someone on a stage, or in front of it. */
+  sits(who: Person, stage: string, more: Row = {}): void {
+    this.add('stage_participants', { channel_id: stage, user_id: who.id, joined_at: this.at(this.tick()), ...more });
   }
 
   react(message: string, emoji: string, ...people: Person[]): void {
@@ -781,15 +800,7 @@ export function town(world: World) {
   w.message(dms.alone, nick, 'read before they left', { ...stamps, expire_after_seconds: 7200, expires_at: w.at(HOUR) });
 
   // ── Who is talking ───────────────────────────────────────────────────
-  const talks = (who: Person, channel: string, more: Row = {}) =>
-    w.add('voice_states', {
-      user_id: who.id,
-      channel_id: channel,
-      guild_id: channel === dms.open ? null : garden,
-      session_id: `s${who.id}`,
-      joined_at: w.at(w.tick()),
-      ...more,
-    });
+  const talks = w.talks.bind(w);
   talks(nick, channels.voice, { self_deaf: true });
   talks(mona, channels.voice, { self_mute: true, self_mute_at: w.at(-60_000) });
   // At the same moment.
@@ -800,9 +811,9 @@ export function town(world: World) {
   talks(kid, channels.stage);
   talks(otto, dms.open);
   for (const [who, speaks, asks, joined] of [[olga, true, false, 1], [kid, false, true, 1], [pete, false, false, 0]] as const) {
-    w.add('stage_participants', { channel_id: channels.stage, user_id: who.id, is_speaker: speaks, hand_raised: asks, joined_at: w.at(joined) });
+    w.sits(who, channels.stage, { is_speaker: speaks, hand_raised: asks, joined_at: w.at(joined) });
   }
-  w.add('stage_participants', { channel_id: channels.goneStage, user_id: mute.id, joined_at: w.at(0) });
+  w.sits(mute, channels.goneStage, { joined_at: w.at(0) });
 
   for (const table of [
     'reactions', 'message_user_mentions', 'poll_votes', 'poll_options', 'attachments', 'voice_states', 'stage_participants', 'guild_members', 'member_roles',

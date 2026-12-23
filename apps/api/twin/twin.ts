@@ -1,6 +1,7 @@
 /** The two servers as a story sees them: one, that is asked once. */
 import type { Comparison } from './compare';
 import type { Json } from './json';
+import type { PostOffice } from './post-office';
 import { shake } from './shake';
 import type { Answer, Request, Side, Upload } from './side';
 import type { Person, Town, World } from './world';
@@ -51,6 +52,11 @@ export class Twin {
   /** As if the time of these limits were over. */
   again = (...limits: string[]): void => {
     for (const side of Object.values(this.sides)) side.forget(new RegExp(`^zekktris:ratelimit:(${limits.join('|')}):`));
+  };
+
+  /** What LiveKit says from now on. */
+  livekitSays = (what: PostOffice['livekitSays']): void => {
+    for (const { office } of Object.values(this.sides)) office.livekitSays = what;
   };
 
   /** Asks both, compares all that comes of it, and returns what A said. */

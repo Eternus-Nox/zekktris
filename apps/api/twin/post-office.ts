@@ -1,10 +1,12 @@
 /**
  * Whoever a server sends notifications to: Apple, Google, the push services of
- * the browsers. It has all of their names, so nothing leaves this computer. It
- * opens every letter, looks at the signature, and says what they would say.
+ * the browsers. And LiveKit, which it tells who has to leave a call. It has all
+ * of their names, so nothing leaves this computer. It opens every letter, looks
+ * at the signature, and says what they would say.
  */
-import { createDecipheriv, createECDH, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, verify, type KeyObject } from 'node:crypto';
+import { createDecipheriv, createECDH, createHmac, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, verify, type KeyObject } from 'node:crypto';
 import { once } from 'node:events';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createSecureServer, type Http2SecureServer, type Http2ServerRequest, type Http2ServerResponse } from 'node:http2';
 import type { AddressInfo, Socket } from 'node:net';
 import { createSecureContext } from 'node:tls';
@@ -31,6 +33,8 @@ export const settings: Record<string, string> = {
   FCM_PROJECT_ID: 'twin-run',
   FCM_CLIENT_EMAIL: 'twin@twin-run.example.test',
   FCM_PRIVATE_KEY: google.privateKey.export(pem) as string,
+  LIVEKIT_API_KEY: 'twin',
+  LIVEKIT_API_SECRET: randomBytes(32).toString('hex'),
 };
 
 /** The browser of everyone in a story. */
@@ -48,11 +52,16 @@ export class PostOffice {
   /** Changes while something is going on. */
   activity = 0;
   underWay = 0;
+  /** What LiveKit says to all it is told: it did it, there is no such person,
+   *  or not a word. */
+  livekitSays: 'yes' | 'not_found' | 'nothing' = 'yes';
   private readonly server: Http2SecureServer;
+  private readonly livekit: Server;
   private readonly sockets = new Set<Socket>();
 
-  private constructor(server: Http2SecureServer) {
+  private constructor(server: Http2SecureServer, livekit: Server) {
     this.server = server;
+    this.livekit = livekit;
   }
 
   static async open(): Promise<PostOffice> {
@@ -65,32 +74,43 @@ export class PostOffice {
         done(null, certificates.get(name));
       },
     });
-    const office = new PostOffice(server);
-    server.on('connection', (socket: Socket) => {
-      office.activity++;
-      office.sockets.add(socket.once('close', () => office.sockets.delete(socket)));
-    });
+    const livekit = createServer();
+    const office = new PostOffice(server, livekit);
     server.on('request', (request, response) => void office.take(request, response));
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
+    livekit.on('request', (request, response) => void office.takeForLivekit(request, response));
+    for (const one of [server, livekit]) {
+      one.on('connection', (socket: Socket) => {
+        office.activity++;
+        office.sockets.add(socket.once('close', () => office.sockets.delete(socket)));
+      });
+      one.listen(0, '127.0.0.1');
+      await once(one, 'listening');
+    }
     return office;
   }
 
   get address(): string {
-    return `127.0.0.1:${(this.server.address() as AddressInfo).port}`;
+    return addressOf(this.server);
+  }
+
+  /** Where the API finds LiveKit: next door, so without TLS. */
+  get livekitUrl(): string {
+    return `http://${addressOf(this.livekit)}`;
   }
 
   async close(): Promise<void> {
-    const closed = once(this.server, 'close');
-    this.server.close();
+    const servers = [this.server, this.livekit];
+    const closed = servers.map((one) => once(one, 'close'));
+    for (const one of servers) one.close();
     for (const socket of this.sockets) socket.destroy();
-    await closed;
+    await Promise.all(closed);
   }
 
-  private async take(request: Http2ServerRequest, response: Http2ServerResponse): Promise<void> {
+  /** Its body. Null: it changed its mind. */
+  private async read(request: Http2ServerRequest | IncomingMessage, response: Http2ServerResponse | ServerResponse): Promise<Buffer | null> {
     this.activity++;
     this.underWay++;
-    response.once('close', () => {
+    (response as ServerResponse).once('close', () => {
       this.activity++;
       this.underWay--;
     });
@@ -98,9 +118,31 @@ export class PostOffice {
     try {
       for await (const part of request) parts.push(part as Buffer);
     } catch {
-      return; // It changed its mind.
+      return null;
     }
-    const body = Buffer.concat(parts);
+    return Buffer.concat(parts);
+  }
+
+  private async takeForLivekit(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const read = await this.read(request, response);
+    if (!read) return;
+    const body = json(read);
+    const [head = '', claims = '', signature = ''] = String(request.headers.authorization).replace(/^Bearer /, '').split('.');
+    const checked = signature === createHmac('sha256', settings.LIVEKIT_API_SECRET!).update(`${head}.${claims}`).digest('base64url');
+    const { room, identity } = body as { room?: string; identity?: string };
+    this.letters.push({
+      to: 'livekit', method: request.method!, path: request.url!, type: request.headers['content-type'] ?? null, device: `${room} ${identity}`, body,
+      authorization: { checked, head: json(Buffer.from(head, 'base64url')), claims: json(Buffer.from(claims, 'base64url')) },
+    });
+    if (this.livekitSays === 'nothing') return;
+    const found = this.livekitSays === 'yes';
+    response.writeHead(found ? 200 : 404, { 'content-type': 'application/json' });
+    response.end(found ? '{}' : JSON.stringify({ code: 'not_found', msg: 'participant does not exist' }));
+  }
+
+  private async take(request: Http2ServerRequest, response: Http2ServerResponse): Promise<void> {
+    const body = await this.read(request, response);
+    if (!body) return;
     const to = (request.authority || String(request.headers.host)).replace(/:443$/, '');
     const headers: { [name: string]: Json } = {};
     for (const [name, value] of Object.entries(request.headers)) if (SAYS_SOMETHING.test(name)) headers[name] = String(value);
@@ -147,6 +189,8 @@ export class PostOffice {
     answer(Number(says));
   }
 }
+
+const addressOf = (server: { address(): unknown }): string => `127.0.0.1:${(server.address() as AddressInfo).port}`;
 
 /** How the token of an iPhone starts, and what Apple says to it. */
 const APPLE_SAYS: Array<[string, number, string?]> = [

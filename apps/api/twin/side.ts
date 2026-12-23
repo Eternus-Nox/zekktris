@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { Agent, request as httpRequest, type ClientRequest } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import postgres from 'postgres';
 import { FakeRedis } from '../test/helpers/fakeRedis';
@@ -67,7 +67,7 @@ export interface Effects {
   events: Json[];
   rows: RowChange[];
   redis: Map<string, { value: string | string[]; msLeft: number | null } | null>;
-  /** What is in the new ones, in short. */
+  /** What is in the new ones, in short. And which of a world's own are gone. */
   files: string[];
   /** Notifications, as Apple, Google and the browsers got them. */
   letters: PostOffice['letters'];
@@ -106,15 +106,16 @@ export class Side {
   private lettersRead = 0;
   private redisBefore: ReturnType<FakeRedis['contents']> = new Map();
   private filesBefore = new Set<string>();
+  private readonly placed = new Set<string>();
   private readonly primaryKeys = new Map<string, string[]>();
 
   readonly name: 'A' | 'B';
   readonly uploads: string;
+  readonly office: PostOffice;
   private readonly program: Program;
   private readonly databaseUrl: string;
   private readonly sql: postgres.Sql;
   private readonly redis: FakeRedis;
-  private readonly office: PostOffice;
   private readonly dropDatabase: () => Promise<void>;
 
   private constructor(
@@ -186,6 +187,7 @@ export class Side {
         REDIS_URL: this.redis.url,
         UPLOAD_DIR: this.uploads,
         ZK_STAND_IN: this.office.address,
+        LIVEKIT_HTTP_URL: this.office.livekitUrl,
         NODE_EXTRA_CA_CERTS: this.trusted,
         ...settings,
         ...env,
@@ -334,6 +336,7 @@ export class Side {
     const files = new Set(await readdir(this.uploads, { recursive: true }));
     const newFiles: string[] = [];
     for (const file of files) if (!this.filesBefore.has(file)) newFiles.push(await inShort(join(this.uploads, file)));
+    for (const file of this.filesBefore) if (!files.has(file)) newFiles.push(`gone: ${this.placed.has(file) ? file : 'a new one'}`);
     this.filesBefore = files;
     // Many are written to at once, so by whom each one is for.
     const whom = ({ to, path, device }: PostOffice['letters'][number]) => `${to}${path}${device ?? ''}`;
@@ -345,9 +348,15 @@ export class Side {
   }
 
   /** Insert what a story needs, unseen by the log and without checks. */
-  async insert({ tables, redis }: { tables: Map<string, Row[]>; redis: string[][] }): Promise<void> {
+  async insert({ tables, redis, files }: { tables: Map<string, Row[]>; redis: string[][]; files: string[] }): Promise<void> {
     for (const command of redis) this.redis.call(...command);
     this.redisBefore = this.redis.contents();
+    for (const file of files) {
+      await mkdir(dirname(join(this.uploads, file)), { recursive: true });
+      await writeFile(join(this.uploads, file), file);
+      for (let at = file; at !== '.'; at = dirname(at)) this.placed.add(at);
+    }
+    this.filesBefore = new Set(await readdir(this.uploads, { recursive: true }));
     await this.unseen(async (tx) => {
       for (const [table, rows] of tables) {
         // Whoever leaves a column out gets its default, so by columns.

@@ -21,7 +21,7 @@ const RANDOM: Record<string, RegExp> = {
   bot_token_hash: /^[0-9a-f]{64}$/,
 };
 /** Numbers that depend on when a request came in, and by how much. */
-const RUNNING: Record<string, number> = { iat: 3, exp: 3, uptimeSeconds: 60, retryAfterMs: 3000, 'retry-after': 3, timestamp: 3 };
+const RUNNING: Record<string, number> = { iat: 3, nbf: 3, exp: 3, uptimeSeconds: 60, retryAfterMs: 3000, 'retry-after': 3, timestamp: 3 };
 /** Headers that say something about the connection, or the moment. */
 const NOT_COMPARED = new Set(['date', 'connection', 'keep-alive', 'content-length', 'transfer-encoding', 'x-request-id']);
 /** Whether there is one has to be the same. */
