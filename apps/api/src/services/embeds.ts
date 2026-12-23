@@ -117,6 +117,7 @@ export function isPrivateIp(ip: string): boolean {
     if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
     if (a === 0) return true; // 0.0.0.0/8
     if (a === 100 && b !== undefined && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a >= 224) return true; // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, broadcast
     return false;
   }
   // IPv6 — a few well-known prefixes.
@@ -397,18 +398,24 @@ export async function fetchPublic(
         // undefined, and throw ERR_INVALID_IP_ADDRESS before connecting
         // (which killed every link preview). Return the array form when
         // `all` is set, and keep the legacy form as a fallback.
-        lookup: (_hostname, opts, callback) => {
-          if (opts?.all) {
-            (
-              callback as unknown as (
-                err: null,
-                addresses: Array<{ address: string; family: number }>,
-              ) => void
-            )(null, [{ address: pinnedIp, family: pinnedFamily }]);
-          } else {
-            callback(null, pinnedIp, pinnedFamily);
-          }
-        },
+        //
+        // It answers later, never at once. The system can refuse a connection
+        // on the spot, as it does IPv6 without a route; tls.connect() then
+        // throws halfway, and the error of a socket nobody was given ends the
+        // process.
+        lookup: (_hostname, opts, callback) =>
+          process.nextTick(() => {
+            if (opts?.all) {
+              (
+                callback as unknown as (
+                  err: null,
+                  addresses: Array<{ address: string; family: number }>,
+                ) => void
+              )(null, [{ address: pinnedIp, family: pinnedFamily }]);
+            } else {
+              callback(null, pinnedIp, pinnedFamily);
+            }
+          }),
       },
     });
 
