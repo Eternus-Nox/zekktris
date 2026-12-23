@@ -1,5 +1,5 @@
 /**
- * What gets lost on the bus (12.3 of spec 02). Every process numbers its events and
+ * What gets lost on the bus (rust/docs/gateway.md). Every process numbers its events and
  * says every 5 s which was the last, so a listener notices when one is missing, and
  * loads everybody again. gaps.slow.conf.ts has what takes longer to notice.
  */

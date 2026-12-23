@@ -110,6 +110,8 @@ struct Line {
     /// Postgres itself is at the other end.
     direct: OnceCell<bool>,
     ready: Mutex<HashMap<&'static str, Statement>>,
+    /// Told when it has to go. Not its place: the next one there is a new one.
+    broken: Notify,
 }
 
 impl Line {
@@ -162,8 +164,6 @@ async fn direct(client: &Client) -> Result<bool, Error> {
 struct Slot {
     line: Mutex<Option<Arc<Line>>>,
     busy: AtomicUsize,
-    /// Told when the connection has to go.
-    broken: Notify,
 }
 
 #[derive(Clone)]
@@ -217,12 +217,12 @@ impl Db {
             match timeout(CONNECT, config.connect(NoTls)).await {
                 Ok(Ok((client, connection))) => {
                     (told, wait) = (false, Duration::from_millis(100));
-                    let line = Line { client, direct: OnceCell::new(), ready: Mutex::default() };
-                    *slot.line.lock().expect("never poisoned") = Some(Arc::new(line));
+                    let line = Arc::new(Line { client, direct: OnceCell::new(), ready: Mutex::default(), broken: Notify::new() });
+                    *slot.line.lock().expect("never poisoned") = Some(line.clone());
                     self.connected.notify_waiters();
                     let why = tokio::select! {
                         ended = connection => ended.err().map_or("closed".into(), |e| reason(&e)),
-                        () = slot.broken.notified() => "a query hung".into(),
+                        () = line.broken.notified() => "a query hung".into(),
                     };
                     *slot.line.lock().expect("never poisoned") = None;
                     log!(Warn, "postgres: connection lost", err = why);
@@ -322,7 +322,7 @@ impl Connection {
                 // Whatever holds it up holds up every query behind it too:
                 // give the connection up, and stop the query at the server.
                 let cancel = self.line.client.cancel_token();
-                self.slots[self.at].broken.notify_one();
+                self.line.broken.notify_one();
                 tokio::spawn(async move { timeout(CONNECT, cancel.cancel_query(NoTls)).await });
                 return Err(failed("no answer".into()));
             };
@@ -467,10 +467,16 @@ mod tests {
         assert_eq!(one(5).await, 6);
 
         let c = db.connection().await.unwrap();
-        c.slots[0].broken.notify_one(); // as after a query that hung
+        for _ in 0..2 {
+            c.line.broken.notify_one(); // as after two queries that hung
+            sleep(Duration::from_millis(20)).await;
+        }
         drop(c);
+        let new = db.connection().await.unwrap();
         sleep(Duration::from_millis(20)).await;
-        assert_eq!(one(4).await, 5); // on a new connection
+        assert!(!new.line.client.is_closed()); // only the old one has to go
+        drop(new);
+        assert_eq!(one(4).await, 5);
         assert_eq!(db.slots[0].busy.load(Ordering::Relaxed), 0);
     }
 

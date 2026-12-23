@@ -69,13 +69,17 @@ export const envSchema = z.object({
    *
    * The value is COMPOSE_PROFILES, which also starts the gateway's container
    * and points Caddy at it. All three have to agree, so nothing is trimmed or
-   * guessed here: with `a, rust-gateway` Compose starts the container, but
-   * Caddy goes on sending everyone to this process.
+   * guessed here: with `a, gateway` Compose starts the container, but Caddy
+   * goes on sending everyone to this process.
+   *
+   * Never `rust-gateway`: the versions 6a2f8f98 to 3d47c852 believed that name
+   * already, but had no gateway. Whoever went back to one of them would be left
+   * without live connections.
    */
   GATEWAY: z
     .string()
     .default('')
-    .transform((v) => (v.split(',').includes('rust-gateway') ? ('external' as const) : ('node' as const))),
+    .transform((v) => (v.split(',').includes('gateway') ? ('external' as const) : ('node' as const))),
 
   /**
    * What the Rust server answers instead of this process: names of areas with
@@ -616,7 +620,7 @@ function loadEnv(): Env {
     process.exit(1);
   }
   if (parsed.data.GATEWAY === 'external' && !parsed.data.REDIS_URL) {
-    console.error('✗ GATEWAY=rust-gateway needs REDIS_URL: that is how events reach the gateway.');
+    console.error('✗ GATEWAY=gateway needs REDIS_URL: that is how events reach the gateway.');
     process.exit(1);
   }
   return parsed.data;

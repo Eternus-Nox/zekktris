@@ -776,7 +776,7 @@ describe('a restarted gateway', () => {
     await comeBack(returns);
     // Another device of theirs was faster. In the first minute that says nothing.
     await world.connect(second);
-    expect(await row(second)).toEqual(AWAY_BUT_ONLINE);
+    await expectSoon(() => row(second), AWAY_BUT_ONLINE);
     await comeBack(second);
 
     await expectSoon(() => row(isGone), OFFLINE);

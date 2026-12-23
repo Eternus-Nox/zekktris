@@ -409,9 +409,11 @@ fun ProfileSheet(store: AppStore, state: AppState, user: PublicUser, onDismiss: 
         NicknameSheet(store = store, state = state, user = user, onDismiss = { showNickname = false })
     }
     if (showReport && guildId != null) {
-        ReportSheet(onSubmit = { reason, details ->
-            store.reportUser(guildId, user.id, reason, details) { showReport = false; onDismiss() }
-        }, onDismiss = { showReport = false })
+        ReportSheet(
+            onSubmit = { reason, details -> store.reportUser(guildId, user.id, reason, details) },
+            onSent = { showReport = false; onDismiss() },
+            onDismiss = { showReport = false },
+        )
     }
 }
 
@@ -483,10 +485,13 @@ private fun NicknameSheet(store: AppStore, state: AppState, user: PublicUser, on
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReportSheet(onSubmit: (String, String) -> Unit, onDismiss: () -> Unit) {
+private fun ReportSheet(onSubmit: suspend (String, String) -> String?, onSent: () -> Unit, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
     var reason by remember { mutableStateOf<String?>(null) }
     var details by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var err by remember { mutableStateOf<String?>(null) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("REPORT USER", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
@@ -501,12 +506,21 @@ private fun ReportSheet(onSubmit: (String, String) -> Unit, onDismiss: () -> Uni
             }
             FilledTextField(details, { details = it.take(1000) }, "Describe what happened", Modifier.fillMaxWidth().height(90.dp), singleLine = false, minLines = 3)
             Text("${details.length}/1000", color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 11.sp, modifier = Modifier.align(Alignment.End))
-            val ok = reason != null && details.isNotBlank()
+            err?.let { Text(it, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 12.sp) }
+            val ok = reason != null && details.isNotBlank() && !busy
             Text(
-                "Submit report", color = Color.White, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                if (busy) "Sending…" else "Submit report", color = Color.White, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(if (ok) ZkStatus.danger else p.bg3)
-                    .let { if (ok) it.clickable { onSubmit(reason!!, details) } else it }.padding(vertical = 13.dp),
+                    .clickable(enabled = ok) {
+                        busy = true; err = null
+                        scope.launch {
+                            err = onSubmit(reason!!, details)
+                            busy = false
+                            if (err == null) onSent()
+                        }
+                    }
+                    .padding(vertical = 13.dp),
             )
         }
     }

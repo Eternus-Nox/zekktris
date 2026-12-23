@@ -330,6 +330,7 @@ phones notifications only arrive while the app is open.
 ```bash
 ./scripts/update.sh --check   # what an update would bring (new migrations called out)
 ./scripts/update.sh           # back up, pull, rebuild, health-gate, roll back on failure
+./scripts/update.sh --to 3d47c852   # that version instead of the latest: the way back
 ```
 
 Migrations run automatically on API boot and are **not** undone by a rollback —

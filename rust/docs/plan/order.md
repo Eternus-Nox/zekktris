@@ -304,10 +304,7 @@ ends it for pictures, step 7 for messages.
   not before. Until then Node, the gateway and `zk-server` all run, and memory
   goes up a little with each step. What is saved comes from the gateway (now) and
   from switching Node off (step 10). So the way isn't worth much if it stops at
-  step 7, and the plan should say so. The target also differs from the
-  gateway's own pass marks (06-tests.md, 9.5), which allow the gateway alone 60 MB
-  with 1,000 quiet people and 100 after a minute of traffic. One of the two
-  documents has to change.
+  step 7, and the plan should say so.
 - **Postgres:** Node 10 (Compose), the gateway 10, `zk-server` 10, one or two for
   a backup: about 32 of the 100 that Postgres allows. No problem, but
   `zk-server` needs a setting of its own (`GATEWAY_DB_POOL_MAX` is the model): who

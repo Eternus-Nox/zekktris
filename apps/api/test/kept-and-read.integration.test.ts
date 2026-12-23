@@ -137,7 +137,8 @@ describe.runIf(dbReady)('what someone keeps and has read', () => {
       await tx.select().from(schema.messages).where(eq(schema.messages.channelId, dm)).for('update');
       const both = Promise.all([backfillPendingDeliveries(me), backfillPendingDeliveries(me)]);
       const waiting = sql`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`;
-      while (((await tx.execute(waiting)) as unknown as Array<{ n: number }>)[0]!.n < 2) await new Promise((done) => setTimeout(done, 10));
+      // Asked elsewhere: within one transaction this never changes.
+      while (((await db.execute(waiting)) as unknown as Array<{ n: number }>)[0]!.n < 2) await new Promise((done) => setTimeout(done, 10));
       return { both };
     });
     const stamped = (await told.both).flatMap((device) => device.stamped.map(({ messageId }) => String(messageId)));

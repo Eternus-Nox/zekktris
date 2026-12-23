@@ -19,13 +19,14 @@
 import { useMemo, useRef, useState } from 'react';
 import { ApiError, type Channel, type Message } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
-import { useAppState } from '../state/AppState';
+import { dmE2eeSuppressed, useAppState } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
 import { Portal } from '../lib/Portal';
 import { Hash, Search } from '../lib/icons';
 import { ModalHeader } from '../lib/ModalHeader';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
+import { e2eeSupported } from '../lib/e2eeSupport';
 
 interface Props {
   message: Message;
@@ -112,7 +113,22 @@ export function ForwardModal({ message, onClose }: Props) {
     if (!destId || sending) return;
     setSending(true);
     try {
-      const content = comment.trim();
+      const typed = comment.trim();
+      const dm = state.dmChannels.find((c) => c.id === destId);
+      let content: string | null = typed;
+      if (typed && dm?.type === 'dm' && dm.e2eeEnabled && !dmE2eeSuppressed(state.supervision, dm)) {
+        const { encryptForDm } = await import('../lib/e2ee');
+        content = e2eeSupported() ? await encryptForDm(typed, dm.id, dm.e2eeVerifier) : null;
+      }
+      if (content === null || content.length > 4000) {
+        toasts.push(
+          content === null
+            ? 'That chat is encrypted. Open it and enter its password first, or forward without a comment.'
+            : 'This comment is too long for an encrypted chat. Shorten it and try again.',
+          'error',
+        );
+        return;
+      }
       // Native forward — the server resolves the source message id and
       // renders a proper forwarded-message embed. The modal closes without
       // opening the destination, so the send is no read of it: a timed
@@ -122,7 +138,7 @@ export function ForwardModal({ message, onClose }: Props) {
         content,
         forwardFromMessageId: message.id,
         notARead: true,
-        nonce: forwardNonce(`${destId}\n${content}`),
+        nonce: forwardNonce(`${destId}\n${typed}`),
       });
       toasts.push('Forwarded', 'success');
       onClose();

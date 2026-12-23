@@ -366,11 +366,11 @@ services:
   #
   # Holds the apps' live connections instead of the api: several times as many
   # people in the same memory, and nobody is cut off when the api restarts for
-  # an update. Off unless COMPOSE_PROFILES in .env says rust-gateway. Switch it
+  # an update. Off unless COMPOSE_PROFILES in .env says gateway. Switch it
   # with scripts/gateway.sh, which does it in the right order and goes back if
   # something doesn't come up. See docs/GATEWAY.md.
   gateway:
-    profiles: ["rust-gateway", "rust-canary"]
+    profiles: ["gateway", "gateway-canary"]
     build:
       context: .
       dockerfile: ops/Dockerfile.gateway

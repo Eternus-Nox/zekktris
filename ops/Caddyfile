@@ -234,8 +234,8 @@
 	# Several ports, because Caddy can hold about 28,000 connections to one.
 	@gateway path /gateway
 	handle @gateway {
-		@rust expression `("," + {env.GATEWAY_PROFILE} + ",").contains(",rust-gateway,")`
-		@canary expression `("," + {env.GATEWAY_PROFILE} + ",").contains(",rust-canary,") && (" " + {env.GATEWAY_CANARY_IPS} + " ").contains(" " + {client_ip} + " ")`
+		@rust expression `("," + {env.GATEWAY_PROFILE} + ",").contains(",gateway,")`
+		@canary expression `("," + {env.GATEWAY_PROFILE} + ",").contains(",gateway-canary,") && (" " + {env.GATEWAY_CANARY_IPS} + " ").contains(" " + {client_ip} + " ")`
 		reverse_proxy @rust gateway:4000 gateway:4001 gateway:4002 gateway:4003 {
 			lb_policy round_robin
 			header_up X-Real-IP {client_ip}

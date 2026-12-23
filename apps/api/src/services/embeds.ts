@@ -502,13 +502,12 @@ export function embedFromHtml(
   // Bail if we got literally nothing useful — saves clients from
   // rendering an empty card.
   if (!title && !description && !imageUrl) {
-    log.info('embed: no extractable metadata', { url: rawUrl, finalUrl: finalUrl.href });
+    log.info('embed: no extractable metadata', { hostname: finalUrl.hostname });
     return null;
   }
 
   log.info('embed: extracted', {
-    url: rawUrl,
-    finalUrl: finalUrl.href,
+    hostname: finalUrl.hostname,
     hasTitle: !!title,
     hasDescription: !!description,
     hasImage: !!imageUrl,
@@ -560,7 +559,6 @@ export async function resolveAndPersistEmbeds(args: {
   log.info('embed pipeline: start', {
     messageId: args.messageId.toString(),
     urlCount: urls.length,
-    urls: urls.slice(0, 5), // cap to avoid spamming the log with mega-messages
   });
   if (urls.length === 0) {
     // No URLs — write [] so the message moves out of "embeds: null"

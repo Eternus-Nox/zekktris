@@ -13,9 +13,9 @@ the two they talk to.
 
 | | api (Node), the default | Rust gateway |
 |---|---|---|
-| Memory for 1,000 people online | about 60 to 90 MB more in the api | about 20 MB |
-| Memory for 10,000 | not tried; the api would hold them on its one thread | about 100 MB when quiet |
-| An update of the server | every app is cut off and loads everything again | nobody is cut off, unless the gateway itself changed |
+| Memory for 1,000 people online | about 60 to 90 MB more in the api | 25 to 45 MB |
+| Memory for 10,000 | not tried; the api would hold them on its one thread | 125 to 150 MB |
+| An update of the server | every app is cut off and loads everything again | nobody is cut off. If the web app or the gateway changed too, the apps reconnect within a second or two |
 | Processor | one core, shared with every request | as many threads as there are cores |
 | Containers | – | one more |
 
@@ -35,13 +35,13 @@ accounts and running calls aren't touched. If the gateway doesn't come up, the
 script puts everything back as it was. `scripts/update.sh` updates it along with
 the rest, and hands the connections to the api if a new version doesn't start.
 
-The switch is one line in `.env`, `COMPOSE_PROFILES=rust-gateway`. It starts the
+The switch is one line in `.env`, `COMPOSE_PROFILES=gateway`. It starts the
 container, tells Caddy where to send `/gateway`, and tells the api not to hold
 connections: one setting, so that the three can't disagree.
 
 ### With a few people first
 
-`COMPOSE_PROFILES=rust-canary` and `GATEWAY_CANARY_IPS="203.0.113.5 2001:db8::7"`,
+`COMPOSE_PROFILES=gateway-canary` and `GATEWAY_CANARY_IPS="203.0.113.5 2001:db8::7"`,
 then `docker compose up -d --build`. The container runs, only those addresses use
 it, everyone else stays with the api. Single addresses, with one space between
 them, as they appear in Caddy's log.
@@ -64,8 +64,8 @@ All optional, in `.env`:
 - It needs the `cache` service (Redis): that is how it hears what happens in the
   api. If Redis or the api is gone for a moment it holds on to the connections
   and catches up from the database afterwards.
-- It reads the database and writes four columns: a person's status, when they
-  were last seen, and when a message was delivered. Everything else is still
+- It reads the database and writes only a person's status, when they were last
+  seen, and when a message was delivered. Everything else is still
   done by the api, through a list in Redis: leaving a call after a lost
   connection, achievements.
 - It holds `JWT_SECRET` and the database login, as the api does, and faces the
@@ -74,9 +74,12 @@ All optional, in `.env`:
   claim any address and get past the limit for each address.
 - Caddy needs far more memory for a connection than the gateway: about 1.5 GB for
   10,000 people over https.
+- While an update changes a table, Postgres may write "canceling statement due to
+  lock timeout" into its log. That is the gateway stepping aside and trying again.
 - `docker compose down` leaves its container behind when the profile is already
   gone from `.env`. `scripts/gateway.sh node` removes it.
 - Going back to a version from before this option: everyone is with the api again
   by itself. What is left over goes with `docker rm -f zekktris-gateway`.
 
-How it works inside, and what it was tested against: [`rust/docs`](../rust/docs).
+How it works inside, and what it was tested against:
+[`rust/docs/gateway.md`](../rust/docs/gateway.md).
