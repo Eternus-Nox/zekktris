@@ -59,6 +59,9 @@ struct PublicUser: Codable, Identifiable, Hashable {
     var name: String { displayName ?? username ?? "Unknown" }
 }
 
+extension PublicUser: PublicProfile {}
+extension SelfUser: Profile {}
+
 struct PublicUserWrap: Codable { let user: PublicUser }
 
 /// A bot account owned by the current user. Like a PublicUser but with the

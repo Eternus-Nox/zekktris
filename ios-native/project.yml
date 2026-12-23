@@ -21,7 +21,7 @@ settings:
     # pushing a watch app whose version and build it already has, which is
     # how months of watch-Siri tests ran against an old build (stuck at 6
     # since Sep 25).
-    CURRENT_PROJECT_VERSION: "14"
+    CURRENT_PROJECT_VERSION: "15"
     # Apple Developer Team — set here (not only in Xcode) so `xcodegen generate`
     # doesn't drop code signing and break the archive. Applies to all targets.
     DEVELOPMENT_TEAM: "4QF34MB8R3"
@@ -748,6 +748,17 @@ targets:
       # The server bar's folders: the request the server takes, and what each
       # menu item does to the list. Foundation only.
       - path: Zekktris/GuildFolders.swift
+      # Somebody's new name or picture, wherever they are on screen.
+      # Foundation only.
+      - path: Zekktris/ProfileChange.swift
+      # Profile pictures, server pictures and banners: what is sent for a
+      # picked one (MediaPrep.swift is what it uses), reading and playing the
+      # ones that move, and the banners' shape.
+      - path: Zekktris/SpotPicture.swift
+      - path: Zekktris/MediaPrep.swift
+      - path: Zekktris/MovingPicture.swift
+      - path: Zekktris/MovingPictures.swift
+      - path: Zekktris/BannerShape.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zekktris.native.tests

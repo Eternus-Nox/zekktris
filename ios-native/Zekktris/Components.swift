@@ -91,7 +91,11 @@ enum EncryptedImageSizes {
 
 struct RetryingImage: View {
     let url: URL
+    /// Whether it moves here, if it can (see MovingPictures).
+    let plays: Bool
+    let maxPixels: CGFloat
     @State private var image: UIImage?
+    @State private var moves: Bool
     /// Which URL the current `image` belongs to. A recycled LazyVStack row
     /// rebinds this view to a different url, but `@State` survives the
     /// rebind — without this guard the `image == nil` check skipped the
@@ -99,35 +103,62 @@ struct RetryingImage: View {
     /// on screen permanently.
     @State private var loadedURL: URL?
 
-    init(url: URL) {
+    init(url: URL, plays: Bool = false, maxPixels: CGFloat = 1024) {
         self.url = url
+        self.plays = plays
+        self.maxPixels = maxPixels
         // Seed synchronously from the decoded cache so a recreated view paints
         // an already-seen image on its first frame (no Color.clear flash).
         let cached = DecodedImageCache.shared.object(forKey: url as NSURL)
         _image = State(initialValue: cached)
+        _moves = State(initialValue: plays && MovingPictures.shared.moves(url) == true)
         _loadedURL = State(initialValue: cached != nil ? url : nil)
     }
 
     var body: some View {
         Group {
             if let image {
-                Image(uiImage: image).resizable().scaledToFill()
+                if moves, let loadedURL {
+                    MovingImage(still: image, source: .address(loadedURL))
+                } else {
+                    Image(uiImage: image).resizable().scaledToFill()
+                }
             } else {
                 Color.clear
             }
         }
         .task(id: url) {
-            if loadedURL != url {
+            if loadedURL != url || image == nil {
                 // Rebind to a different url: drop the stale image, but adopt a
                 // cached decode for the new url immediately if we have one.
                 image = DecodedImageCache.shared.object(forKey: url as NSURL)
+                moves = plays && MovingPictures.shared.moves(url) == true
                 loadedURL = url
             }
-            if image == nil {
-                let loaded = await Self.load(url)
-                if let loaded { DecodedImageCache.store(loaded, for: url) }
-                image = loaded
+            // The cache may have it from a view that doesn't care if it moves.
+            if image == nil || (plays && MovingPictures.shared.moves(url) == nil) {
+                let loaded = await Self.loadOnce(url, maxPixels: maxPixels)
+                // Rebound meanwhile: this is somebody else's by now.
+                guard !Task.isCancelled else { return }
+                if let loaded { image = loaded }
+                moves = plays && MovingPictures.shared.moves(url) == true
             }
+        }
+    }
+
+    @MainActor private static let loads = SharedLoads<UIImage>()
+
+    /// The still, now in the cache, and MovingPictures knows if it moves.
+    @MainActor private static func loadOnce(_ url: URL, maxPixels: CGFloat) async -> UIImage? {
+        await loads.load(url) {
+            guard let data = await loadData(url) else { return nil }
+            let (image, moves) = await Task.detached(priority: .userInitiated) {
+                (ImageDownsampler.decode(data, maxPixels: maxPixels), MovingPicture.moves(data))
+            }.value
+            guard let image else { return nil }
+            DecodedImageCache.store(image, for: url)
+            MovingPictures.shared.learn(url, moves: moves, data: data)
+            return image
         }
     }
 
@@ -168,6 +199,80 @@ struct RetryingImage: View {
             }
         }
         return nil
+    }
+}
+
+extension MovingPictures {
+    static let shared = MovingPictures { await RetryingImage.loadData($0) }
+}
+
+/// A picture that moves. The still gives the size, exactly as it would alone,
+/// and the moving one lies over it: whatever happens there, nothing around it
+/// shifts. With Reduce Motion, or Animated Images off, it is the still.
+struct MovingImage: View {
+    let still: UIImage
+    let source: PictureSource
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityPlayAnimatedImages) private var playsAnimatedImages
+    @State private var surface = Surface()
+
+    /// Lets the modifiers below reach the view.
+    private final class Surface {
+        weak var view: MovingPictureSurface?
+    }
+
+    var body: some View {
+        let plays = playsAnimatedImages && !reduceMotion
+        Image(uiImage: still).resizable().scaledToFill()
+            // The other one draws it too, until it has a frame. Under a
+            // see-through picture this one would show.
+            .opacity(plays ? 0 : 1)
+            .overlay {
+                if plays {
+                    Moving(still: still, source: source, surface: surface)
+                        .allowsHitTesting(false)
+                        // Being scrolled into view is nothing a view hears of
+                        // by itself.
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { _ in
+                            surface.view?.look()
+                        }
+                        .onAppear { surface.view?.look() }
+                }
+            }
+    }
+
+    private struct Moving: UIViewRepresentable {
+        let still: UIImage
+        let source: PictureSource
+        let surface: Surface
+
+        func makeUIView(context: Context) -> MovingPictureSurface { MovingPictureSurface(.shared) }
+
+        func updateUIView(_ view: MovingPictureSurface, context: Context) {
+            surface.view = view
+            view.set(source, still: still.cgImage)
+        }
+    }
+}
+
+/// A person's or a server's picture in its spot, which it fills from the
+/// middle.
+struct PictureView: View {
+    let source: PictureSource
+    var plays = true
+
+    var body: some View {
+        switch source {
+        case .address(let url):
+            // As large as the server keeps them.
+            RetryingImage(url: url, plays: plays, maxPixels: 1440)
+        case .picked(let picked):
+            if plays && picked.moves {
+                MovingImage(still: picked.still, source: source)
+            } else {
+                Image(uiImage: picked.still).resizable().scaledToFill()
+            }
+        }
     }
 }
 
@@ -465,7 +570,7 @@ struct Avatar: View {
                 // real image in over it (AsyncImage parked forever in its
                 // failure phase after one transient blip — "assets
                 // randomly don't load").
-                placeholder.overlay { RetryingImage(url: resolved) }
+                placeholder.overlay { RetryingImage(url: resolved, plays: true) }
             } else {
                 placeholder
             }
@@ -686,7 +791,7 @@ struct GuildIcon: View {
                 // RetryingImage (not AsyncImage): its decoded-image cache keeps
                 // the rail icon from flashing/re-fetching when the rail is
                 // destroyed + rebuilt on navigating in/out of a conversation.
-                RetryingImage(url: resolved)
+                RetryingImage(url: resolved, plays: true)
                     .frame(width: size, height: size)
                     .background(Theme.bg2)
             } else if isSelected {

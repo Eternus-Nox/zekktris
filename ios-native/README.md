@@ -80,6 +80,14 @@ server*). The remaining gaps are listed under *Not built yet*.
   profile, set your status (online / Away / dnd / invisible — the one you
   pick; see *Presence*), edit your display name and custom status
   (`PATCH /users/@me`), and log out.
+- **Pictures and banners**: pick a photo or a GIF for your profile or your
+  server; the server cuts it to its spot and makes it small. One it can't take
+  (HEIC) or a very large one is made again on the phone first
+  (`SpotPicture.swift`). Banners are 16:9 everywhere, so all of one is seen
+  (`BannerShape.swift`, `BannerView.swift`). What moves plays in profile
+  pictures, server pictures and banners while it is on the screen, unless
+  Reduce Motion is on or Auto-Play Animated Images off
+  (`MovingPictures.swift`).
 - **Search**: in-channel full-text message search (magnifier in the channel
   header) — type a query and see matching messages with author + snippet.
   Offered in non-E2EE channels only, since encrypted DM content is stored as

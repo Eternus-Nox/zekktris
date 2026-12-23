@@ -2774,7 +2774,9 @@ struct MessageListView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
+        // The live one: a DM's name and picture change with the person's.
+        let channel = store.liveCopy(of: routeChannel)
+        return HStack(spacing: 8) {
             // Wide layout keeps the sidebar visible; back only makes sense
             // for stacked drill-downs (e.g. a thread under a forum).
             if !store.isWideLayout || store.stack.count > 1 {
@@ -6847,7 +6849,10 @@ struct ReportUserSheet: View {
 }
 
 struct ProfileCardView: View {
-    let user: PublicUser
+    /// What the place they were tapped in knew of them.
+    private let known: PublicUser
+    /// All of it, once the server has answered.
+    private var user: PublicUser { fetched ?? known }
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var session: Session
     /// Full profile lazily fetched from GET /users/:id when the card opens —
@@ -6866,18 +6871,15 @@ struct ProfileCardView: View {
     /// button offers to add the link or take it away.
     @State private var linkedContactId: String?
 
+    init(user: PublicUser) { known = user }
+
     private var isSelf: Bool { user.id == session.currentUser?.id }
     private var relType: String? { store.relationshipType(with: user.id) }
     private var liveStatus: String { store.status(for: user.id) }
-    /// Banner height — a single fixed height shared across the profile view,
-    /// profile settings, server settings, and the server header banner.
-    private var bannerHeight: CGFloat { 250 }
-    private var profileBio: String? { user.bio ?? fetched?.bio }
-    private var profileBanner: String? { user.bannerUrl ?? fetched?.bannerUrl }
     /// Show the Message/Call pair only when the viewer may reach this user —
     /// mirrors web (`rel !== 'blocked' && (canMessage || rel === 'friend')`).
     private var canShowContact: Bool {
-        relType != "blocked" && ((fetched?.canMessage ?? user.canMessage) == true || relType == "friend")
+        relType != "blocked" && (user.canMessage == true || relType == "friend")
     }
 
     var body: some View {
@@ -6897,34 +6899,7 @@ struct ProfileCardView: View {
             // the avatar) so it never pushes the display name down; its tail
             // points left at the avatar — like the picture is speaking.
             ZStack(alignment: .bottomLeading) {
-                Group {
-                    if let bannerURL = assetURL(profileBanner) {
-                        AsyncImage(url: bannerURL) { phase in
-                            if let img = phase.image {
-                                img.resizable().aspectRatio(contentMode: .fill)
-                            } else {
-                                LinearGradient(
-                                    colors: [Theme.accent.opacity(0.55), Theme.accent2.opacity(0.45)],
-                                    startPoint: .leading, endPoint: .trailing
-                                )
-                            }
-                        }
-                    } else {
-                        LinearGradient(
-                            colors: [Theme.accent.opacity(0.55), Theme.accent2.opacity(0.45)],
-                            startPoint: .leading, endPoint: .trailing
-                        )
-                    }
-                }
-                // 250pt is the shared banner height across the app, and it is
-                // right on a large phone — but on a short screen it was over a
-                // third of the sheet. Scale with the visible height, capped at
-                // the shared value so big screens look exactly as before.
-                .containerRelativeFrame(.vertical) { length, _ in
-                    min(bannerHeight, max(140, length * 0.3))
-                }
-                .frame(maxWidth: .infinity)
-                .clipped()
+                BannerView(url: assetURL(user.bannerUrl))
 
                 customStatusBubble
                     .padding(.leading, 92)
@@ -6973,7 +6948,7 @@ struct ProfileCardView: View {
 
             VStack(alignment: .leading, spacing: 14) {
                 // Bio first…
-                if let bio = profileBio, !bio.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let bio = user.bio, !bio.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("ABOUT ME")
                             .font(.zkSans(11, weight: .bold)).foregroundColor(Theme.ink3)
@@ -7121,7 +7096,7 @@ struct ProfileCardView: View {
     }
 
     private var profileName: some View {
-        StaffName(fetched ?? user,
+        StaffName(user,
                   text: user.displayName ?? user.username ?? "Unknown",
                   color: store.memberColor(user.id) ?? Theme.ink1,
                   font: .zkSans(21, weight: .bold))
@@ -7139,7 +7114,7 @@ struct ProfileCardView: View {
         }
         // Perk tier title — ships on the full-profile fetch (nil when
         // opted out or not a member).
-        TierBadge(tier: fetched?.subscriptionTier ?? user.subscriptionTier)
+        TierBadge(tier: user.subscriptionTier)
     }
 
     /// Run `work` once a sheet has finished going away. A sheet's own

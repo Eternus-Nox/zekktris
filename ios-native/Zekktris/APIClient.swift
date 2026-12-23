@@ -447,8 +447,9 @@ final class APIClient {
             if let m = obj["message"] as? String { return m }
             if let e = obj["error"] as? String { return e }
         }
-        let raw = String(data: data, encoding: .utf8)
-        return (raw?.isEmpty == false) ? raw : nil
+        // A proxy's page about a server that is away is no message.
+        let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw?.isEmpty == false && raw?.hasPrefix("<") == false ? raw : nil
     }
 
     /// `{"error": {"details": {"reason": …}}}` (APIError.reason).
@@ -1377,31 +1378,31 @@ final class APIClient {
     }
 
     /// Upload a new profile avatar (multipart 'file'); returns the updated user.
-    func uploadMyAvatar(filename: String, contentType: String, data: Data) async throws -> SelfUser {
+    func uploadMyAvatar(_ picture: SpotPicture) async throws -> SelfUser {
         let wrap: UserWrap = try await uploadMultipart(
             "/users/@me/avatar", fields: [:], fileField: "file",
-            filename: filename, contentType: contentType, fileData: data, UserWrap.self)
+            filename: picture.filename("avatar"), contentType: picture.format.mime, fileData: picture.data, UserWrap.self)
         return wrap.user
     }
     /// Upload a new profile banner (multipart 'file'); returns the updated user.
-    func uploadMyBanner(filename: String, contentType: String, data: Data) async throws -> SelfUser {
+    func uploadMyBanner(_ picture: SpotPicture) async throws -> SelfUser {
         let wrap: UserWrap = try await uploadMultipart(
             "/users/@me/banner", fields: [:], fileField: "file",
-            filename: filename, contentType: contentType, fileData: data, UserWrap.self)
+            filename: picture.filename("banner"), contentType: picture.format.mime, fileData: picture.data, UserWrap.self)
         return wrap.user
     }
     /// Upload a guild icon (MANAGE_GUILD); returns the updated guild.
-    func uploadGuildIcon(guildId: String, filename: String, contentType: String, data: Data) async throws -> Guild {
+    func uploadGuildIcon(guildId: String, _ picture: SpotPicture) async throws -> Guild {
         let wrap: GuildWrap = try await uploadMultipart(
             "/guilds/\(guildId)/icon", fields: [:], fileField: "file",
-            filename: filename, contentType: contentType, fileData: data, GuildWrap.self)
+            filename: picture.filename("icon"), contentType: picture.format.mime, fileData: picture.data, GuildWrap.self)
         return wrap.guild
     }
     /// Upload a guild banner (MANAGE_GUILD); returns the updated guild.
-    func uploadGuildBanner(guildId: String, filename: String, contentType: String, data: Data) async throws -> Guild {
+    func uploadGuildBanner(guildId: String, _ picture: SpotPicture) async throws -> Guild {
         let wrap: GuildWrap = try await uploadMultipart(
             "/guilds/\(guildId)/banner", fields: [:], fileField: "file",
-            filename: filename, contentType: contentType, fileData: data, GuildWrap.self)
+            filename: picture.filename("banner"), contentType: picture.format.mime, fileData: picture.data, GuildWrap.self)
         return wrap.guild
     }
 

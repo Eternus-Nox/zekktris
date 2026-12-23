@@ -253,7 +253,7 @@ enum MediaPrep {
     /// `UIImage(data:)` (orientation still pending) when thumbnailing fails —
     /// and the WebP encoder writes `.cgImage` straight out, which would ignore
     /// it and hand the recipient a sideways photo.
-    private static func normalizedUp(_ image: UIImage) -> UIImage {
+    static func normalizedUp(_ image: UIImage) -> UIImage {
         guard image.imageOrientation != .up else { return image }
         let format = UIGraphicsImageRendererFormat.preferred()
         format.scale = 1
@@ -266,7 +266,7 @@ enum MediaPrep {
         }
     }
 
-    private static func hasAlpha(_ image: UIImage) -> Bool {
+    static func hasAlpha(_ image: UIImage) -> Bool {
         guard let info = image.cgImage?.alphaInfo else { return false }
         switch info {
         case .none, .noneSkipFirst, .noneSkipLast: return false
@@ -274,12 +274,12 @@ enum MediaPrep {
         }
     }
 
-    private static let webpEncodingAvailable: Bool = {
+    static let webpEncodingAvailable: Bool = {
         let types = (CGImageDestinationCopyTypeIdentifiers() as NSArray) as? [String] ?? []
         return types.contains(UTType.webP.identifier)
     }()
 
-    private static func webpData(_ image: UIImage, quality: CGFloat) -> Data? {
+    static func webpData(_ image: UIImage, quality: CGFloat) -> Data? {
         guard let cg = image.cgImage else { return nil }
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(

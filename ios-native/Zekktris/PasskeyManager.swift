@@ -32,7 +32,7 @@ extension Data {
 /**
  * Drives the platform (iCloud Keychain) passkey ceremonies via
  * AuthenticationServices and translates the results into the WebAuthn JSON the
- * server (`@simplewebauthn`) expects. The relying-party id MUST match the
+ * server (apps/api/src/lib/webauthn.ts) expects. The relying-party id MUST match the
  * server's rpID (the web domain) AND the app's `webcredentials:` associated
  * domain, or the system sheet won't offer/save a credential.
  *

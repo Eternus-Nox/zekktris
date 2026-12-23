@@ -167,6 +167,10 @@ struct RootView: View {
                     if let effective { u.effectiveStatus = effective }
                     if u != session.currentUser { session.currentUser = u }
                 }
+                store.applySelfProfile = { [weak session] change in
+                    guard let session, var me = session.currentUser, change.applyToOurselves(&me) else { return }
+                    session.currentUser = me
+                }
                 store.applyFolders = { [weak session] folders in session?.followFolders(folders) }
                 PushManager.shared.requestAuthorizationAndRegister()
                 // Siri on its own, whatever the notification answer is.

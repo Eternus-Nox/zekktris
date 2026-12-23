@@ -131,6 +131,7 @@ struct MainView: View {
                 // SettingsView's PageBackButton falls back to dismiss() and
                 // closes the sheet.
                 SettingsView()
+                    .errorToast()
                     .environmentObject(store)
                     .environmentObject(session)
                     .environmentObject(store.voice)
@@ -273,13 +274,7 @@ struct MainView: View {
                     .transition(.opacity)
             }
         }
-        .overlay(alignment: .top) {
-            if let err = store.errorText {
-                ErrorToast(message: err) { store.errorText = nil }
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .animation(.easeInOut(duration: 0.2), value: store.errorText)
+        .errorToast()
         // Track keyboard visibility to gate the back-swipe (see keyboardVisible).
         // keyboardWillShow (not DidShow) blocks the swipe the instant it begins.
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
@@ -957,24 +952,10 @@ struct ChannelListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Guild banner — wide aspect (~1.6:1) instead of a fixed height, so it
-            // stays banner-shaped in the narrow iPad/Mac sidebar (a fixed 250pt there
-            // rendered as a near-square). On iPhone's full-width sidebar this lands at
-            // ~the same height as the old 250pt. (Settings / profile banners keep their
-            // own fixed height — they live in full-width panes, not the slim sidebar.)
+            // The line lies under the banner, not on it: all of it is to be seen.
             if let banner = assetURL(store.selectedGuild?.bannerUrl) {
-                Color.clear
-                    .frame(maxWidth: .infinity)
-                    .aspectRatio(1.6, contentMode: .fit)
-                    .background(Theme.bg3)
-                    .overlay {
-                        // RetryingImage's decoded cache stops the banner from
-                        // flashing/re-fetching when this sidebar is rebuilt on
-                        // navigating in/out of a conversation.
-                        RetryingImage(url: banner)
-                    }
-                    .clipped()
-                    .overlay(Rectangle().fill(Theme.line).frame(height: 1), alignment: .bottom)
+                BannerView(url: banner)
+                Rectangle().fill(Theme.line).frame(height: 1)
             }
 
             // Header (web: px-3 py-1.5, soft bottom border, name wraps,
@@ -1062,6 +1043,7 @@ struct ChannelListView: View {
             // resize-driven sheet re-presentation on "Designed for iPad on Mac")
             // keep store/session/voice instead of trapping the @EnvironmentObject.
             GuildSettingsView()
+                .errorToast()
                 .environmentObject(store)
                 .environmentObject(session)
                 .environmentObject(store.voice)
@@ -2255,6 +2237,13 @@ struct SettingsView: View {
             .onChange(of: session.currentUser?.notifyAchievements) { _, newValue in
                 notifyAchievementsOn = newValue ?? true
             }
+            // Changed on another device: Save must not put the old text back.
+            .onChange(of: session.currentUser?.displayName) { before, saved in
+                displayName = followSaved(typed: displayName, before: before, saved: saved)
+            }
+            .onChange(of: session.currentUser?.bio) { before, saved in
+                bio = followSaved(typed: bio, before: before, saved: saved)
+            }
         }
     }
 
@@ -2380,8 +2369,8 @@ struct SettingsView: View {
         // Reset the dirty baseline from the server's echo so the bar hides and a
         // second tap is a no-op. On error the failed field stays dirty (its
         // currentUser value didn't change) so the bar stays for a retry.
-        seedProfileDrafts()
         if errors.isEmpty {
+            seedProfileDrafts()
             saveStatus = "Saved."
             // Fade the confirmation after a moment (the disappearing bar is the
             // real signal; this is just a brief acknowledgement).
@@ -2423,29 +2412,15 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             // Profile banner — tap (or the camera chip) to change.
             ZStack(alignment: .bottomTrailing) {
-                Group {
-                    if let banner = assetURL(session.currentUser?.bannerUrl) {
-                        AsyncImage(url: banner) { phase in
-                            if case .success(let image) = phase {
-                                image.resizable().scaledToFill()
-                            } else { Theme.bg3 }
-                        }
-                    } else {
-                        LinearGradient(colors: [Theme.accent.opacity(0.55), Theme.accent2.opacity(0.45)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
-                    }
-                }
-                .frame(height: 238) // 170 → 187 → 206 → 231 → 238; taller frame shows more of the banner image (scaledToFill crops less)
-                .frame(maxWidth: .infinity)
-                .clipped()
-                // Legibility scrim so the avatar + name always read over any
-                // banner image, and the banner fades into the page below.
-                .overlay(
-                    LinearGradient(colors: [.clear, Theme.bg1.opacity(0.9)],
-                                   startPoint: .center, endPoint: .bottom)
-                )
+                BannerView(url: assetURL(session.currentUser?.bannerUrl))
+                    // Legibility scrim so the avatar + name always read over any
+                    // banner image, and the banner fades into the page below.
+                    .overlay(
+                        LinearGradient(colors: [.clear, Theme.bg1.opacity(0.9)],
+                                       startPoint: .center, endPoint: .bottom)
+                    )
 
-                PhotosPicker(selection: $bannerPickerItem, matching: .images) {
+                PhotosPicker(selection: $bannerPickerItem, matching: .images, preferredItemEncoding: .current) {
                     Image(systemName: "camera.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Theme.ink1)
@@ -2453,6 +2428,7 @@ struct SettingsView: View {
                         .background(Color.black.opacity(0.55))
                         .clipShape(Circle())
                 }
+                .disabled(imageUploading)
                 .padding(10)
             }
             // Edge to edge: cancel the Settings content's 16pt horizontal inset
@@ -2504,7 +2480,7 @@ struct SettingsView: View {
                             .font(.zkSans(14))
                             .foregroundColor(Theme.ink3)
                     }
-                    PhotosPicker(selection: $avatarPickerItem, matching: .images) {
+                    PhotosPicker(selection: $avatarPickerItem, matching: .images, preferredItemEncoding: .current) {
                         HStack(spacing: 5) {
                             Image(systemName: "photo.badge.plus")
                                 .font(.system(size: 11, weight: .semibold))
@@ -2518,6 +2494,7 @@ struct SettingsView: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .disabled(imageUploading)
                     .padding(.top, 4)
                 }
                 .padding(.top, 6)
@@ -2536,14 +2513,13 @@ struct SettingsView: View {
         imageUploading = true
         Task {
             defer { imageUploading = false; avatarPickerItem = nil; bannerPickerItem = nil }
-            guard let data = try? await item.loadTransferable(type: Data.self) else { return }
-            let type = item.supportedContentTypes.first
-            let ext = type?.preferredFilenameExtension ?? "jpg"
-            let mime = type?.preferredMIMEType ?? "image/jpeg"
-            let err = kind == "banner"
-                ? await session.uploadBanner(filename: "banner.\(ext)", contentType: mime, data: data)
-                : await session.uploadAvatar(filename: "avatar.\(ext)", contentType: mime, data: data)
-            if let err { store.errorText = err }
+            do {
+                let picture = try await SpotPicture.load(item)
+                let err = kind == "banner"
+                    ? await session.uploadBanner(picture)
+                    : await session.uploadAvatar(picture)
+                if let err { store.pictureProblem = err }
+            } catch { store.pictureProblem = error.localizedDescription }
         }
     }
 
@@ -4477,21 +4453,19 @@ struct CreateServerSheet: View {
     @State private var serverDescription = ""
     @State private var busy = false
     // Optional server picture + banner (uploaded to the new guild after create).
+    // The items are set while what was picked is being loaded.
     @State private var iconItem: PhotosPickerItem?
     @State private var bannerItem: PhotosPickerItem?
-    @State private var iconData: Data?
-    @State private var bannerData: Data?
-    @State private var iconExt = "jpg"
-    @State private var iconMime = "image/jpeg"
-    @State private var bannerExt = "jpg"
-    @State private var bannerMime = "image/jpeg"
+    @State private var icon: PickedPicture?
+    @State private var banner: PickedPicture?
+    @State private var pictureError: String?
     // Import-from-file flow (template or backup — same on-disk JSON format).
     @State private var showImporter = false
     @State private var importing = false
     @State private var importError: String?
 
     private var canCreate: Bool { !name.trimmingCharacters(in: .whitespaces).isEmpty }
-    private var anyBusy: Bool { busy || importing }
+    private var anyBusy: Bool { busy || importing || iconItem != nil || bannerItem != nil }
 
     var body: some View {
         NavigationStack {
@@ -4500,6 +4474,9 @@ struct CreateServerSheet: View {
                     Text("Give your server a name. You can change it later.")
                         .font(.zkSans(14)).foregroundColor(Theme.ink3)
                     serverImagePickers
+                    if let pictureError {
+                        Text(pictureError).font(.zkSans(13)).foregroundColor(Theme.danger)
+                    }
                     field("SERVER NAME") { TextField("My cool server", text: $name) }
                     field("DESCRIPTION (OPTIONAL)") {
                         TextField("What's it about?", text: $serverDescription, axis: .vertical).lineLimit(2...4)
@@ -4507,10 +4484,8 @@ struct CreateServerSheet: View {
                     Button {
                         busy = true
                         Task {
-                            let icon = iconData.map { (data: $0, ext: iconExt, mime: iconMime) }
-                            let banner = bannerData.map { (data: $0, ext: bannerExt, mime: bannerMime) }
                             await store.createServer(name: name, description: serverDescription,
-                                                     icon: icon, banner: banner)
+                                                     icon: icon?.picture, banner: banner?.picture)
                             busy = false
                             dismiss()
                         }
@@ -4543,28 +4518,26 @@ struct CreateServerSheet: View {
     /// optional; tapping either opens the photo picker.
     private var serverImagePickers: some View {
         ZStack(alignment: .bottomLeading) {
-            PhotosPicker(selection: $bannerItem, matching: .images) {
-                Group {
-                    if let bannerData, let ui = UIImage(data: bannerData) {
-                        Image(uiImage: ui).resizable().scaledToFill()
-                    } else {
-                        LinearGradient(colors: [Theme.accent.opacity(0.35), Theme.accent2.opacity(0.25)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
-                            .overlay {
-                                Label("Add banner", systemImage: "photo")
-                                    .font(.zkSans(12, weight: .semibold)).foregroundColor(Theme.ink2)
-                            }
+            PhotosPicker(selection: $bannerItem, matching: .images, preferredItemEncoding: .current) {
+                BannerView(banner.map { .picked($0) })
+                    .overlay {
+                        if bannerItem != nil {
+                            ProgressView().tint(Theme.ink1)
+                        } else if banner == nil {
+                            Label("Add banner", systemImage: "photo")
+                                .font(.zkSans(12, weight: .semibold)).foregroundColor(Theme.ink1)
+                        }
                     }
-                }
-                .frame(height: 149).frame(maxWidth: .infinity).clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
 
-            PhotosPicker(selection: $iconItem, matching: .images) {
+            PhotosPicker(selection: $iconItem, matching: .images, preferredItemEncoding: .current) {
                 ZStack {
-                    if let iconData, let ui = UIImage(data: iconData) {
-                        Image(uiImage: ui).resizable().scaledToFill()
+                    if iconItem != nil {
+                        Theme.bg3.overlay { ProgressView().tint(Theme.ink1) }
+                    } else if let icon {
+                        PictureView(source: .picked(icon))
                     } else {
                         Theme.bg3.overlay {
                             Image(systemName: "camera.fill")
@@ -4585,13 +4558,17 @@ struct CreateServerSheet: View {
 
     private func loadServerImage(_ item: PhotosPickerItem?, isIcon: Bool) {
         guard let item else { return }
+        pictureError = nil
         Task {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { return }
-            let t = item.supportedContentTypes.first
-            let ext = t?.preferredFilenameExtension ?? "jpg"
-            let mime = t?.preferredMIMEType ?? "image/jpeg"
-            if isIcon { iconData = data; iconExt = ext; iconMime = mime }
-            else { bannerData = data; bannerExt = ext; bannerMime = mime }
+            var picked: PickedPicture?, problem: String?
+            do { picked = try await PickedPicture.load(item) } catch { problem = error.localizedDescription }
+            // Unless another one was picked meanwhile.
+            guard item == (isIcon ? iconItem : bannerItem) else { return }
+            if let picked {
+                if isIcon { icon = picked } else { banner = picked }
+            }
+            if let problem { pictureError = problem }
+            if isIcon { iconItem = nil } else { bannerItem = nil }
         }
     }
 
@@ -4747,9 +4724,8 @@ struct JoinByInviteSheet: View {
     // count) with the actual Join action. Mirrors web's InvitePage.
     private func previewCard(_ p: InvitePreview) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            if let banner = p.guild.bannerUrl, let url = assetURL(banner) {
-                RetryingImage(url: url)
-                    .frame(maxWidth: .infinity).frame(height: 140)
+            if let url = assetURL(p.guild.bannerUrl) {
+                BannerView(url: url)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             HStack(spacing: 12) {
@@ -6660,18 +6636,14 @@ struct GuildSettingsView: View {
 
     /// Load the picked photo and push it as the guild icon or banner.
     private func uploadGuildImage(_ item: PhotosPickerItem?, kind: String) {
-        guard let item else { return }
+        guard let item, let guildId = store.selectedGuild?.id else { return }
         guildImageUploading = true
         Task {
             defer { guildImageUploading = false; guildIconItem = nil; guildBannerItem = nil }
-            guard let data = try? await item.loadTransferable(type: Data.self) else { return }
-            let type = item.supportedContentTypes.first
-            let ext = type?.preferredFilenameExtension ?? "jpg"
-            let mime = type?.preferredMIMEType ?? "image/jpeg"
-            if let err = await store.uploadGuildImage(
-                kind: kind, filename: "\(kind).\(ext)", contentType: mime, data: data) {
-                saveError = err
-            }
+            do {
+                let picture = try await SpotPicture.load(item)
+                if let err = await store.uploadGuildImage(guildId: guildId, kind: kind, picture) { store.pictureProblem = err }
+            } catch { store.pictureProblem = error.localizedDescription }
         }
     }
 
@@ -6743,25 +6715,9 @@ struct GuildSettingsView: View {
             if isAdmin {
                 // Server banner — shown in the channel sidebar; tap to change.
                 ZStack(alignment: .bottomTrailing) {
-                    Group {
-                        if let banner = assetURL(store.selectedGuild?.bannerUrl) {
-                            AsyncImage(url: banner) { phase in
-                                if case .success(let image) = phase {
-                                    image.resizable().scaledToFill()
-                                } else { Theme.bg3 }
-                            }
-                        } else {
-                            LinearGradient(colors: [Theme.accent.opacity(0.3), Theme.accent2.opacity(0.2)],
-                                           startPoint: .topLeading, endPoint: .bottomTrailing)
-                        }
-                    }
-                    // One shared banner height (250) across server settings,
-                    // profile settings, profile view, and the server header.
-                    .frame(height: 250)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
+                    BannerView(url: assetURL(store.selectedGuild?.bannerUrl))
 
-                    PhotosPicker(selection: $guildBannerItem, matching: .images) {
+                    PhotosPicker(selection: $guildBannerItem, matching: .images, preferredItemEncoding: .current) {
                         Image(systemName: "camera.fill")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(Theme.ink1)
@@ -6769,6 +6725,7 @@ struct GuildSettingsView: View {
                             .background(Color.black.opacity(0.55))
                             .clipShape(Circle())
                     }
+                    .disabled(guildImageUploading)
                     .padding(8)
                 }
                 // Edge to edge: cancel the settings content's 16pt inset.
@@ -6778,7 +6735,7 @@ struct GuildSettingsView: View {
             HStack(spacing: 12) {
                 Group {
                     if isAdmin {
-                        PhotosPicker(selection: $guildIconItem, matching: .images) {
+                        PhotosPicker(selection: $guildIconItem, matching: .images, preferredItemEncoding: .current) {
                             Avatar(url: guild?.iconUrl, name: name.isEmpty ? "S" : name,
                                    size: 56, ringColor: Theme.bg1, toneId: guild?.id)
                                 .overlay(alignment: .bottomTrailing) {
@@ -6791,6 +6748,8 @@ struct GuildSettingsView: View {
                                 }
                         }
                         .buttonStyle(.plain)
+                        // Not disabled: faded, a picture lets its initials show.
+                        .allowsHitTesting(!guildImageUploading)
                     } else {
                         Avatar(url: store.selectedGuild?.iconUrl, name: name.isEmpty ? "S" : name,
                                size: 56, ringColor: Theme.bg1, toneId: store.selectedGuild?.id)
@@ -8821,8 +8780,9 @@ struct GuildInfoCard: View {
 // MARK: - Global error toast
 
 /// Transient error banner pinned to the top. Surfaces store.errorText —
-/// which 70+ failed operations set but, until now, nothing displayed.
-/// Auto-dismisses after a few seconds; restarts its timer per message.
+/// which 70+ failed operations set but, until now, nothing displayed — and
+/// store.pictureProblem. Auto-dismisses once there was time to read it;
+/// restarts its timer per message.
 struct ErrorToast: View {
     let message: String
     let dismiss: () -> Void
@@ -8833,7 +8793,7 @@ struct ErrorToast: View {
                 .font(.system(size: 14)).foregroundColor(.white)
             Text(message)
                 .font(.zkSans(13, weight: .medium)).foregroundColor(.white)
-                .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                .lineLimit(5).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button { dismiss() } label: {
                 Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundColor(.white.opacity(0.85))
@@ -8844,10 +8804,42 @@ struct ErrorToast: View {
         .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
         .padding(.horizontal, 16).padding(.top, 6)
         .task(id: message) {
-            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            // At most the time that the five lines take: more isn't seen.
+            var left = min(max(4.5, Double(message.count) * 0.06), 15)
+            while left > 0 {
+                do { try await Task.sleep(for: .seconds(0.5)) } catch { return }
+                // Nobody reads it while they are in another app.
+                if UIApplication.shared.applicationState == .active { left -= 0.5 }
+            }
             dismiss()
         }
     }
+}
+
+extension View {
+    /// The toast, for whatever covers the whole screen: the shell's own lies
+    /// under a sheet.
+    func errorToast() -> some View { modifier(ErrorToastHost()) }
+}
+
+private struct ErrorToastHost: ViewModifier {
+    @EnvironmentObject private var store: AppStore
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .top) {
+                if let message {
+                    ErrorToast(message: message) {
+                        if store.pictureProblem == message { store.pictureProblem = nil }
+                        else if store.errorText == message { store.errorText = nil }
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: message)
+    }
+
+    private var message: String? { store.pictureProblem ?? store.errorText }
 }
 
 // MARK: - Reorder servers

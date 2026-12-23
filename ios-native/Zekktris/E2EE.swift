@@ -12,7 +12,7 @@ import CommonCrypto
 ///   • PurgeProof: base64( SHA-256( keyBytes ‖ UTF8("zkE2EE/purge-v1") ) )
 ///   • Cipher:    AES-256-GCM, 12-byte random IV per message
 ///   • Wire:      "zkE2EE/3:" + base64( iv(12) ‖ ciphertext ‖ tag(16) )
-///   • Base64:    standard (RFC 4648) with padding (matches tweetnacl-util)
+///   • Base64:    standard (RFC 4648) with padding
 ///
 /// WebCrypto's AES-GCM returns ciphertext WITH the 16-byte tag appended; we
 /// reconstruct that layout from CryptoKit's separate `ciphertext` + `tag`.

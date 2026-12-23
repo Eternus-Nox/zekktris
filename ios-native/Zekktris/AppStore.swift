@@ -643,8 +643,13 @@ final class AppStore: ObservableObject {
             // Room is still VoiceManager's, and hanging up "whatever is current"
             // ended the call being joined (e.g. one just answered from the lock
             // screen while guild voice was reconnecting). Stage Rooms carry no
-            // tag and are ignored, as before.
-            guard let self, let lostChannelId, self.voiceChannelId == lostChannelId else { return }
+            // tag.
+            guard let self else { return }
+            guard let lostChannelId else {
+                Task { if takenOver { await self.leaveStage(notifyServer: false) } else { await self.refreshStage() } }
+                return
+            }
+            guard self.voiceChannelId == lostChannelId else { return }
             callLog.info("LiveKit ended the call itself (takenOver=\(takenOver)); hanging up")
             // LiveKit gave up (reconnects exhausted, signalling ping timed
             // out), or the server removed us and no gateway update followed
@@ -673,7 +678,9 @@ final class AppStore: ObservableObject {
             // first and, lacking `moved` (a server older than the flag), was
             // skipped: follow it now. A `moved` one was followed on arrival,
             // and its removal can still land before that rejoin disconnects.
-            guard let self, let removedChannelId, self.voiceChannelId == removedChannelId,
+            guard let self else { return }
+            guard let removedChannelId else { Task { await self.refreshStage() }; return }
+            guard self.voiceChannelId == removedChannelId,
                   let me = self.currentUserId, let vs = self.voiceStatesByUser[me],
                   vs.moved != true else { return }
             self.handleVoiceSelfMove(vs)
@@ -1198,6 +1205,10 @@ final class AppStore: ObservableObject {
     @Published var sessions: [UserSession] = []
     @Published var sessionsLoading = false
     @Published var errorText: String?
+    /// Why a picture that somebody picked wasn't saved. Uploading takes a
+    /// while, and people leave the app meanwhile: errorText is wiped when they
+    /// come back (loadGuilds), this waits until there was time to read it.
+    @Published var pictureProblem: String?
 
     // ── E2EE (DMs) ──────────────────────────────────────────────────────────
     /// Decrypted plaintext by message id (only populated for encrypted ones).
@@ -1355,6 +1366,8 @@ final class AppStore: ObservableObject {
     /// Session.currentUser (set by the app), so the Settings picker follows a
     /// pick made on another device.
     var applySelfStatus: ((_ chosen: String, _ effective: String?) -> Void)?
+    /// The same for our name, pictures and bio, changed on another device.
+    var applySelfProfile: ((ProfileChange) -> Void)?
     /// The server bar's folders as the server has them, for Session (which the
     /// bar reads them from).
     var applyFolders: (([GuildFolder]) -> Void)?
@@ -2174,6 +2187,7 @@ final class AppStore: ObservableObject {
         pokeSeenInFlight = []
         pokesUnseenAtOpen = [:]
         pokeBanner = nil
+        pictureProblem = nil
         dms = []
         watchLists.signOut()
         // A DM fetch still in flight belongs to the session that ended: the
@@ -4434,15 +4448,15 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Upload a new icon/banner for the selected guild (MANAGE_GUILD).
-    func uploadGuildImage(kind: String, filename: String, contentType: String, data: Data) async -> String? {
-        guard let guild = selectedGuild else { return "No server selected." }
+    /// Upload a new icon/banner for a guild (MANAGE_GUILD). It can take a
+    /// while, and another one may be selected by the end.
+    func uploadGuildImage(guildId: String, kind: String, _ picture: SpotPicture) async -> String? {
         do {
             let updated: Guild = kind == "banner"
-                ? try await api.uploadGuildBanner(guildId: guild.id, filename: filename, contentType: contentType, data: data)
-                : try await api.uploadGuildIcon(guildId: guild.id, filename: filename, contentType: contentType, data: data)
+                ? try await api.uploadGuildBanner(guildId: guildId, picture)
+                : try await api.uploadGuildIcon(guildId: guildId, picture)
             if let i = guilds.firstIndex(where: { $0.id == updated.id }) { guilds[i] = updated }
-            selectedGuild = updated
+            if selectedGuild?.id == updated.id { selectedGuild = updated }
             return nil
         } catch { return (error as? APIError)?.message ?? error.localizedDescription }
     }
@@ -4475,15 +4489,28 @@ final class AppStore: ObservableObject {
     }
     func refreshStage() async {
         guard let id = stageChannelId else { return }
-        guard let res = try? await api.listStageParticipants(channelId: id) else { return }
+        let participants: [StageParticipant]
+        do { participants = try await api.listStageParticipants(channelId: id).participants } catch {
+            // Kicked, or the stage is hidden from us or gone.
+            if stageChannelId == id, let status = (error as? APIError)?.status, status == 403 || status == 404 {
+                await leaveStage(notifyServer: false)
+            }
+            return
+        }
         // A leave (or a hop to another stage) can land while the roster fetch is
         // in flight — publishing a stale roster would repopulate a stage we've
         // already walked out of. Mirrors joinVoice's post-await guard.
         guard stageChannelId == id else { return }
-        stageParticipants = res.participants
+        stageParticipants = participants
+        guard let uid = currentUserId else { return }
+        guard let me = participants.first(where: { $0.userId == uid }) else {
+            // The server has taken us off it.
+            await leaveStage(notifyServer: false)
+            return
+        }
         // If a moderator flipped my speaker status, re-fetch a token gated on
         // the new role and reconnect (audience↔speaker needs a new publish grant).
-        if let uid = currentUserId, let me = res.participants.first(where: { $0.userId == uid }), me.isSpeaker != myStageSpeaker {
+        if me.isSpeaker != myStageSpeaker {
             myStageSpeaker = me.isSpeaker
             if let again = try? await api.joinStage(channelId: id) {
                 // Re-check BEFORE connecting: a leave that raced this in-flight
@@ -4499,7 +4526,9 @@ final class AppStore: ObservableObject {
             }
         }
     }
-    func leaveStage() async {
+    /// `notifyServer` is false when we aren't on it any more, or another of our
+    /// devices is: the server's leave is per person.
+    func leaveStage(notifyServer: Bool = true) async {
         let id = stageChannelId
         stageChannelId = nil
         stageParticipants = []
@@ -4508,7 +4537,7 @@ final class AppStore: ObservableObject {
         if let uid = currentUserId { voiceStatesByUser.removeValue(forKey: uid) }
         popVoiceRoutes()
         await voice.disconnect()
-        if let id { await api.leaveStage(channelId: id) }
+        if let id, notifyServer { await api.leaveStage(channelId: id) }
     }
     func raiseStageHand() async {
         guard let id = stageChannelId else { return }
@@ -4930,13 +4959,15 @@ final class AppStore: ObservableObject {
             Task { await leaveCurrentVoice() }
         } else if let active = voiceChannelId, !voiceConnecting,
                   let dm = dms.first(where: { $0.id == active }), dm.type == "dm",
+                  ringOutPeerSeenChannelId == active,
                   states.contains(where: { $0.userId == currentUserId && $0.channelId == active }),
                   !states.contains(where: { $0.userId != currentUserId && $0.channelId == active }) {
             // We're still in a 1:1 DM call per the snapshot, but the PEER is
             // gone from it — they left while our socket was down, so the live
             // LEAVE never reached us. The READY snapshot omits a left peer's
             // row (server sends no row), so this is the reconnect-gap fix for
-            // "call doesn't hang up when the other person leaves."
+            // "call doesn't hang up when the other person leaves." (Somebody who
+            // has never been in it hasn't left: we are still ringing them.)
             callLog.info("READY: 1:1 peer gone from snapshot — leaving")
             Task { await leaveCurrentVoice() }
         }
@@ -7042,31 +7073,34 @@ final class AppStore: ObservableObject {
 
     // MARK: Server creation / join / discovery
 
-    func createServer(name: String, description: String?,
-                      icon: (data: Data, ext: String, mime: String)? = nil,
-                      banner: (data: Data, ext: String, mime: String)? = nil) async {
+    func createServer(name: String, description: String?, icon: SpotPicture? = nil, banner: SpotPicture? = nil) async {
         do {
             let result = try await api.createGuild(name: name, description: description)
             let gid = result.guild.id
             // Upload the optional picture + banner to the freshly-created guild
             // before reloading, so the loaded guild already carries them.
+            var iconError: String?, bannerError: String?
             if let icon {
-                _ = try? await api.uploadGuildIcon(guildId: gid, filename: "icon.\(icon.ext)",
-                                                   contentType: icon.mime, data: icon.data)
+                do { _ = try await api.uploadGuildIcon(guildId: gid, icon) }
+                catch { iconError = error.localizedDescription }
             }
             if let banner {
-                _ = try? await api.uploadGuildBanner(guildId: gid, filename: "banner.\(banner.ext)",
-                                                     contentType: banner.mime, data: banner.data)
+                do { _ = try await api.uploadGuildBanner(guildId: gid, banner) }
+                catch { bannerError = error.localizedDescription }
             }
             await loadGuilds()
-            if let guild = guilds.first(where: { $0.id == gid }) {
-                selectGuild(guild)
-            } else {
-                selectGuild(result.guild)
-            }
+            enterNewServer(result.guild)
+            pictureProblem = SpotPicture.leftOut(picture: iconError, banner: bannerError)
         } catch {
             errorText = (error as? APIError)?.message ?? error.localizedDescription
         }
+    }
+
+    /// Pictures or a backup can take a while to upload: whoever has gone
+    /// elsewhere meanwhile stays there.
+    private func enterNewServer(_ guild: Guild) {
+        guard railPage == .createServer else { return }
+        selectGuild(guilds.first(where: { $0.id == guild.id }) ?? guild)
     }
 
     /// Import a guild backup/template file as a NEW server (clone). On success
@@ -7076,11 +7110,7 @@ final class AppStore: ObservableObject {
         do {
             let result = try await api.importGuild(backup: backup, nameOverride: name)
             await loadGuilds()
-            if let guild = guilds.first(where: { $0.id == result.guild.id }) {
-                selectGuild(guild)
-            } else {
-                selectGuild(result.guild)
-            }
+            enterNewServer(result.guild)
             return nil
         } catch {
             let msg = (error as? APIError)?.message ?? error.localizedDescription
@@ -8982,6 +9012,7 @@ final class AppStore: ObservableObject {
                 // A deleted / made-private channel must not keep cached history
                 // that could flash on a later reopen.
                 if name == "CHANNEL_DELETE" { messageCache.removeValue(forKey: ch.id) }
+                if ch.id == stageChannelId { Task { await refreshStage() } }
                 if let gid = ch.guildId {
                     // Immediate pop for the direct match (the common case).
                     if name == "CHANNEL_DELETE", ch.id == selectedChannel?.id { clearChannel() }
@@ -9019,8 +9050,10 @@ final class AppStore: ObservableObject {
                 updateAppBadge()
             }
         case "GUILD_CREATE", "GUILD_DELETE":
-            // Joined/left/created/deleted a guild — refresh the rail.
+            // Joined/left/created/deleted a guild — refresh the rail, and the
+            // stage we're on: it may have been that one's.
             Task { await loadGuilds() }
+            Task { await refreshStage() }
         case "GUILD_MEMBER_ADD":
             // Cache the new member immediately so mentions of them resolve to
             // their real name instead of flashing "@user" until the member list
@@ -9041,36 +9074,7 @@ final class AppStore: ObservableObject {
                 Task { await loadMembers(g) }
             }
         case "USER_UPDATE":
-            // A user's name/avatar/status/bio changed. Wire payload is the
-            // full PublicUser nested under `user` (snake_case). Patch in place
-            // instead of a member-list network refetch — mirrors the web's
-            // USER_REPLACE: update every open-channel message author for this
-            // user AND their cached member row, touching only the fields the
-            // wire carries (so banner/emoji/role data the event omits survive).
-            if let d = jsonDict(data), let u = d["user"] as? [String: Any],
-               let uid = u["id"] as? String {
-                // Batch the message-author patches into a single array
-                // republish: mutating messages[i] in a loop would re-render on
-                // every element. Skip the assignment entirely when nothing
-                // changed (a user shared across N guilds fans out N identical
-                // events until the gateway consolidates them).
-                var newMessages = messages
-                var changed = false
-                for i in newMessages.indices where newMessages[i].authorId == uid {
-                    if var author = newMessages[i].author,
-                       patchPublicUser(&author, from: u) {
-                        newMessages[i].author = author
-                        changed = true
-                    }
-                }
-                if changed { messages = newMessages }
-                // Keep the cached member row's embedded user snapshot aligned
-                // so the MemberList doesn't show a stale avatar until the next
-                // loadMembers().
-                if var member = members[uid], patchPublicUser(&member.user, from: u) {
-                    members[uid] = member
-                }
-            }
+            if let change = ProfileChange(jsonDict(data)) { followProfile(change) }
         case "SERVER_BAR_UPDATE":
             if let folders = [GuildFolder].read(jsonDict(data)) { applyFolders?(folders) }
         case "GUILD_EMOJIS_UPDATE":
@@ -9222,38 +9226,45 @@ final class AppStore: ObservableObject {
         try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 
-    /// Apply the fields carried by a USER_UPDATE wire `user` object (snake_case)
-    /// onto an existing PublicUser, IN PLACE, returning whether anything
-    /// changed. Only the fields the event actually carries are touched; fields
-    /// the wire omits (banner, customStatusEmoji/expiresAt, isBot,
-    /// avatarDecoration, canMessage) are left as-is so a partial profile event
-    /// can't blank them. Nullable fields are set authoritatively (a JSON null
-    /// clears them) by checking key presence rather than value-castability.
-    @discardableResult
-    private func patchPublicUser(_ user: inout PublicUser, from u: [String: Any]) -> Bool {
+    /// Somebody's name, picture, banner, bio or status has changed. There is no
+    /// one place for people here: everyone who is on screen somewhere has a
+    /// snapshot of their own there, and each is brought up to date. A list is
+    /// published once, and only if it is different: every view of it redraws.
+    private func followProfile(_ change: ProfileChange) {
+        let uid = change.userId
+        var newMessages = messages
         var changed = false
-        if let v = u["username"] as? String, v != user.username {
-            user.username = v; changed = true
+        for i in newMessages.indices where newMessages[i].authorId == uid {
+            guard var author = newMessages[i].author, change.apply(to: &author) else { continue }
+            newMessages[i].author = author
+            changed = true
         }
-        if let v = u["display_name"] as? String, v != user.displayName {
-            user.displayName = v; changed = true
+        if changed { messages = newMessages }
+        if var member = members[uid], change.apply(to: &member.user) { members[uid] = member }
+        var newDms = dms
+        changed = false
+        for i in newDms.indices {
+            guard let dm = followed(change, in: newDms[i]) else { continue }
+            newDms[i] = dm
+            changed = true
         }
-        if u.keys.contains("avatar_url") {
-            let v = u["avatar_url"] as? String  // nil for JSON null → clears it
-            if v != user.avatarUrl { user.avatarUrl = v; changed = true }
+        if changed { dms = newDms }
+        if let open = selectedChannel, let dm = followed(change, in: open) { selectedChannel = dm }
+        if let i = relationships.firstIndex(where: { $0.user.id == uid }) {
+            var friend = relationships[i]
+            if change.apply(to: &friend.user) { relationships[i] = friend }
         }
-        if u.keys.contains("bio") {
-            let v = u["bio"] as? String
-            if v != user.bio { user.bio = v; changed = true }
-        }
-        if u.keys.contains("custom_status") {
-            let v = u["custom_status"] as? String
-            if v != user.customStatus { user.customStatus = v; changed = true }
-        }
-        if let v = u["status"] as? String, v != user.status {
-            user.status = v; changed = true
-        }
-        return changed
+        if uid == currentUserId, var me = currentUser, change.applyToOurselves(&me) { currentUser = me }
+        if uid == currentUserId { applySelfProfile?(change) }
+    }
+
+    /// The DM with the changed person in it; nil if nothing in it changes.
+    private func followed(_ change: ProfileChange, in channel: Channel) -> Channel? {
+        guard let i = channel.recipients?.firstIndex(where: { $0.id == change.userId }),
+              var person = channel.recipients?[i], change.apply(to: &person) else { return nil }
+        var channel = channel
+        channel.recipients?[i] = person
+        return channel
     }
 
     /// Insert a message keeping the list sorted, replacing any existing row

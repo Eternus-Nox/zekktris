@@ -488,17 +488,17 @@ final class Session: ObservableObject {
     }
 
     /// Upload a new avatar image. Returns an error string on failure.
-    func uploadAvatar(filename: String, contentType: String, data: Data) async -> String? {
+    func uploadAvatar(_ picture: SpotPicture) async -> String? {
         do {
-            currentUser = try await api.uploadMyAvatar(filename: filename, contentType: contentType, data: data)
+            currentUser = try await api.uploadMyAvatar(picture)
             return nil
         } catch { return message(for: error) }
     }
 
     /// Upload a new profile banner. Returns an error string on failure.
-    func uploadBanner(filename: String, contentType: String, data: Data) async -> String? {
+    func uploadBanner(_ picture: SpotPicture) async -> String? {
         do {
-            currentUser = try await api.uploadMyBanner(filename: filename, contentType: contentType, data: data)
+            currentUser = try await api.uploadMyBanner(picture)
             return nil
         } catch { return message(for: error) }
     }
