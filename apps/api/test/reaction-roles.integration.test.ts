@@ -57,9 +57,19 @@ describe.runIf(dbReady)('reaction roles (integration)', () => {
     const { owner, guildId, channelId, messageId } = await fixture();
     const role = await createRole(guildId, 0n, 1);
     await createMapping({ messageId, emoji: '🔥', guildId, channelId, roleId: role, createdBy: owner });
-    expect(await deleteMapping(messageId, '🔥')).toBe(true);
+    expect(await deleteMapping({ guildId, messageId, emoji: '🔥' })).toBe(true);
     expect(await lookupReactionRole(messageId, '🔥')).toBeNull();
-    expect(await deleteMapping(messageId, '🔥')).toBe(false); // already gone
+    expect(await deleteMapping({ guildId, messageId, emoji: '🔥' })).toBe(false); // already gone
+  });
+
+  it('leaves the mappings of other servers alone', async () => {
+    const { owner, guildId, channelId, messageId } = await fixture();
+    const role = await createRole(guildId, 0n, 1);
+    await createMapping({ messageId, emoji: '🔥', guildId, channelId, roleId: role, createdBy: owner });
+    // Anyone can make a server and have every right in it.
+    const mine = await createGuild(await createUser(), 0n);
+    expect(await deleteMapping({ guildId: mine, messageId, emoji: '🔥' })).toBe(false);
+    expect(await lookupReactionRole(messageId, '🔥')).toBe(role);
   });
 
   it('listForGuild returns the guild mappings', async () => {

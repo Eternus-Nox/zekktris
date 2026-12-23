@@ -1650,7 +1650,7 @@ guildsRouter.delete(
     const { messageId: mid, emoji } = c.req.valid('query');
     const guildId = BigInt(gid);
     await assertGuildPermission(guildId, userId, Permissions.MANAGE_ROLES);
-    const removed = await reactionRolesSvc.deleteMapping(BigInt(mid), emoji);
+    const removed = await reactionRolesSvc.deleteMapping({ guildId, messageId: BigInt(mid), emoji });
     if (!removed) throw errors.notFound('Reaction role mapping');
     return c.json({ ok: true });
   },
