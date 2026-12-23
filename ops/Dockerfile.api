@@ -3,8 +3,8 @@
 # Zekktris API
 # -----------
 # Three stages:
-#   1. `media` compiles zk-media, our own program that makes pictures smaller
-#      (rust/crates/zk-media).
+#   1. `rust` compiles our own programs: zk-media, which makes pictures smaller,
+#      and zk-server, which takes over the API bit by bit (rust/docs/server.md).
 #   2. `build` turns the API and everything it uses into a few plain
 #      JavaScript files (apps/api/build.mjs).
 #   3. `runtime` is Node and those files: no package manager, no node_modules.
@@ -13,20 +13,30 @@
 # ops/api-entrypoint.sh). On boot, the API runs all startup checks inline —
 # including database migrations — before binding the HTTP port.
 
-# ─── Stage 1: zk-media ─────────────────────────────────────────────────────
-FROM rust:1.100-alpine AS media
+# ─── Stage 1: rust ─────────────────────────────────────────────────────────
+FROM rust:1.100-alpine AS rust
 WORKDIR /src
-# Only what zk-media is made of, so that nothing else makes it compile again.
-# The other programs of the workspace just have to look as if they were there.
+# First the packages they use, in a layer that stays until one of them changes.
+# Of our own programs only the names have to be there for that. Then each
+# program, so that a change to one doesn't make the other compile again.
 COPY rust/Cargo.toml rust/Cargo.lock ./
 COPY rust/crates/zk-core/Cargo.toml crates/zk-core/
 COPY rust/crates/zk-gateway/Cargo.toml crates/zk-gateway/
 COPY rust/crates/zk-load/Cargo.toml crates/zk-load/
+COPY rust/crates/zk-media/Cargo.toml crates/zk-media/
 COPY rust/crates/zk-server/Cargo.toml crates/zk-server/
-RUN for c in zk-core zk-gateway zk-load zk-server; do mkdir crates/$c/src && echo 'fn main() {}' > crates/$c/src/main.rs; done \
-    && mv crates/zk-core/src/main.rs crates/zk-core/src/lib.rs
+RUN for c in crates/*; do mkdir $c/src && echo 'fn main() {}' > $c/src/main.rs; done \
+    && mv crates/zk-core/src/main.rs crates/zk-core/src/lib.rs \
+    && cargo build --release --locked -p zk-media \
+    && cargo build --profile server --locked -p zk-server
+# touch: cargo goes by the time of a file, and these may be older than that layer.
 COPY rust/crates/zk-media crates/zk-media
-RUN cargo build --release --locked -p zk-media && cp target/release/zk-media /zk-media
+RUN touch crates/zk-media/src/main.rs \
+    && cargo build --release --locked -p zk-media && cp target/release/zk-media /zk-media
+COPY rust/crates/zk-core crates/zk-core
+COPY rust/crates/zk-server crates/zk-server
+RUN touch crates/zk-core/src/lib.rs crates/zk-server/src/main.rs \
+    && cargo build --profile server --locked -p zk-server && cp target/server/zk-server /zk-server
 
 # ─── Stage 2: build ────────────────────────────────────────────────────────
 FROM node:26-alpine AS build
@@ -62,7 +72,7 @@ FROM node:26-alpine AS runtime
 RUN apk add --no-cache tini setpriv
 
 WORKDIR /app
-COPY --from=media /zk-media /usr/local/bin/zk-media
+COPY --from=rust /zk-media /zk-server /usr/local/bin/
 COPY --from=build /app/apps/api/dist ./
 
 # Default uploads target. Mounted as a volume in compose so attachments

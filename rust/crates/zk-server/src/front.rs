@@ -1,20 +1,26 @@
 //! The door: connections come in here, each request goes to whoever answers it.
 
-use crate::pass_on::{Missing, Node};
+use crate::app::App;
+use crate::here;
+use crate::pass_on::{Missing, Node, for_this_connection_only};
+use crate::request::Cx;
 use bytes::Bytes;
 use http_body_util::{Either, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
-use std::pin::pin;
+use std::net::IpAddr;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
+use zk_core::random;
 
 /// Caddy keeps a quiet connection for two minutes. It has to be the one that
 /// ends it: a request that comes just as we do would be lost.
@@ -22,10 +28,18 @@ const QUIET: Duration = Duration::from_secs(150);
 
 type Answer = Response<Either<Incoming, Full<Bytes>>>;
 
+pub struct Door {
+    pub node: Node,
+    /// A proxy is in front of us and says whose request it is.
+    pub behind_proxy: bool,
+    /// `None`: Node answers everything.
+    pub app: Option<Arc<App>>,
+}
+
 /// Serves until `stop`, then lets what is under way finish, for as long as
 /// `patience`. Whether all of it did.
-pub async fn serve(listener: TcpListener, node: Node, stop: impl Future<Output = ()>, patience: Duration) -> bool {
-    let node = Arc::new(node);
+pub async fn serve(listener: TcpListener, door: Door, stop: impl Future<Output = ()>, patience: Duration) -> bool {
+    let door = Arc::new(door);
     let (stopping, _) = watch::channel(false);
     let mut stop = pin!(stop);
     let mut told = false;
@@ -35,9 +49,9 @@ pub async fn serve(listener: TcpListener, node: Node, stop: impl Future<Output =
             () = &mut stop => break,
         };
         match accepted {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 told = false;
-                tokio::spawn(connection(stream, node.clone(), stopping.subscribe()));
+                tokio::spawn(connection(stream, peer.ip(), door.clone(), stopping.subscribe()));
             }
             // Too many open files, as a rule. It passes.
             Err(e) => {
@@ -51,14 +65,30 @@ pub async fn serve(listener: TcpListener, node: Node, stop: impl Future<Output =
     }
     drop(listener);
     stopping.send_replace(true);
-    timeout(patience, stopping.closed()).await.is_ok()
+    let done = async {
+        stopping.closed().await;
+        if let Some(app) = &door.app {
+            app.tasks.ended().await;
+        }
+    };
+    timeout(patience, done).await.is_ok()
 }
 
-async fn connection(stream: TcpStream, node: Arc<Node>, mut stopping: watch::Receiver<bool>) {
+async fn connection(stream: TcpStream, peer: IpAddr, door: Arc<Door>, mut stopping: watch::Receiver<bool>) {
     stream.set_nodelay(true).ok();
-    let service = service_fn(|request| {
-        let node = node.clone();
-        async move { Ok::<_, Infallible>(answer(&node, request).await) }
+    let service = service_fn(|request: Request<Incoming>| {
+        let only_reads = request.method().is_safe();
+        let work = answer(door.clone(), peer, request);
+        let work: Pin<Box<dyn Future<Output = Answer> + Send>> = if only_reads {
+            Box::pin(work)
+        } else {
+            // Is done even if nobody waits for it any more. A client can hang
+            // up as soon as all is sent: hyper sees that before it asks for the
+            // answer, and drops it.
+            let work = tokio::spawn(work);
+            Box::pin(async { work.await.expect("no panic") })
+        };
+        async { Ok::<_, Infallible>(work.await) }
     });
     let mut connection = pin!(
         http1::Builder::new()
@@ -76,8 +106,27 @@ async fn connection(stream: TcpStream, node: Arc<Node>, mut stopping: watch::Rec
     connection.await.ok();
 }
 
-async fn answer(node: &Node, request: Request<Incoming>) -> Answer {
-    match node.ask(request).await {
+async fn answer(door: Arc<Door>, peer: IpAddr, mut request: Request<Incoming>) -> Answer {
+    // Node asks this now and then, to see whether we still answer
+    // (apps/api/src/zkServer.ts).
+    if request.uri().path() == "/health/rust" {
+        return Response::new(Either::Right(Full::from("ok")));
+    }
+    let address = address(request.headers(), peer, door.behind_proxy);
+    // Before ours go in: `Connection` could name those too, and Node would
+    // believe X-Forwarded-For instead.
+    for_this_connection_only(request.headers_mut());
+    request.headers_mut().insert("x-real-ip", address);
+    give_id(request.headers_mut());
+    let (head, body) = request.into_parts();
+    if let Some(app) = &door.app
+        && body.is_end_stream()
+        && let Some((route, names)) = app.route(&head)
+        && let Some(answer) = here::answer(route, Cx::new(app.clone(), head.clone(), names)).await
+    {
+        return answer.map(Either::Right);
+    }
+    match door.node.ask(head, body).await {
         Ok(answer) => answer.map(Either::Left),
         Err(why) => {
             if let Missing::Node(why) = why {
@@ -89,6 +138,34 @@ async fn answer(node: &Node, request: Request<Incoming>) -> Answer {
             answer
         }
     }
+}
+
+/// One id for a request in both logs. Caddy's if it sent one that Node takes
+/// (apps/api/src/middleware/index.ts).
+fn give_id(headers: &mut HeaderMap) {
+    const NAME: HeaderName = HeaderName::from_static("x-request-id");
+    let fine = |v: &HeaderValue| {
+        (1..=64).contains(&v.len()) && v.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(b))
+    };
+    if !headers.get(&NAME).is_some_and(fine) {
+        headers.insert(NAME, HeaderValue::from_str(&random::hex()).expect("hex"));
+    }
+}
+
+/// Whose request it is, as Node works it out (apps/api/src/lib/request.ts).
+/// Only the right end of X-Forwarded-For is the proxy's; the rest is whatever
+/// the client wrote.
+fn address(headers: &HeaderMap, peer: IpAddr, behind_proxy: bool) -> HeaderValue {
+    let real = headers.get("x-real-ip").map(HeaderValue::as_bytes);
+    let forwarded = headers.get_all("x-forwarded-for").iter().next_back();
+    let last = forwarded.and_then(|v| v.as_bytes().rsplit(|b| *b == b',').next());
+    [real, last]
+        .into_iter()
+        .flatten()
+        .map(<[u8]>::trim_ascii)
+        .find(|address| behind_proxy && !address.is_empty())
+        .and_then(|address| HeaderValue::from_bytes(address).ok())
+        .unwrap_or_else(|| HeaderValue::from_str(&peer.to_string()).expect("digits and dots"))
 }
 
 #[cfg(test)]
@@ -109,6 +186,10 @@ mod tests {
     }
 
     async fn stage() -> Stage {
+        stage_with(true).await
+    }
+
+    async fn stage_with(behind_proxy: bool) -> Stage {
         let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (address, to) = (door.local_addr().unwrap(), node.local_addr().unwrap());
@@ -121,7 +202,8 @@ mod tests {
             }
         });
         let (stop, stopping) = oneshot::channel();
-        let stopped = tokio::spawn(serve(door, Node::new(to), async { stopping.await.unwrap_or(()) }, Duration::from_secs(2)));
+        let inside = Door { node: Node::new(to), behind_proxy, app: None };
+        let stopped = tokio::spawn(serve(door, inside, async { stopping.await.unwrap_or(()) }, Duration::from_secs(2)));
         Stage { door: address, at_node, stop, stopped }
     }
 
@@ -177,6 +259,39 @@ mod tests {
             "HTTP/1.1 418 I'm a teapot\r\ndate: Wed, 23 Dec 2026 06:00:00 GMT\r\nset-cookie: a=1\r\nset-cookie: b=2\r\n\
              transfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn says_whose_request_it_is() {
+        for (behind_proxy, sent, expected) in [
+            (true, "X-Real-IP:  1.2.3.4 \n", "1.2.3.4"),
+            (true, "X-Real-IP: 2001:db8::1\nX-Forwarded-For: 9.9.9.9\n", "2001:db8::1"),
+            (true, "X-Real-IP: \nX-Forwarded-For: 9.9.9.9, 5.6.7.8\n", "5.6.7.8"),
+            (true, "X-Forwarded-For: 9.9.9.9\nX-Forwarded-For: 8.8.8.8,5.6.7.8\n", "5.6.7.8"),
+            (true, "X-Forwarded-For: 9.9.9.9,\n", "127.0.0.1"),
+            (true, "", "127.0.0.1"),
+            (true, "X-Real-IP: 1.2.3.4\nConnection: X-Real-IP\n", "1.2.3.4"),
+            // Without a proxy anybody could write these.
+            (false, "X-Real-IP: 1.2.3.4\nX-Real-IP: 1.2.3.5\nX-Forwarded-For: 9.9.9.9\n", "127.0.0.1"),
+            (false, "Connection: x-real-ip\nX-Forwarded-For: 9.9.9.9\n", "127.0.0.1"),
+            (false, "", "127.0.0.1"),
+        ] {
+            let mut s = stage_with(behind_proxy).await;
+            let mut client = s.client().await;
+            say(&mut client, &format!("GET / HTTP/1.1\nHost: a\n{sent}\n")).await;
+            let asked = hear(&mut s.at_node.recv().await.unwrap(), "\r\n\r\n").await;
+            let told: Vec<&str> = asked.lines().filter_map(|l| l.strip_prefix("x-real-ip: ")).collect();
+            assert_eq!(told, [expected], "{behind_proxy} {sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_for_itself_whether_it_answers() {
+        let mut s = stage().await;
+        s.at_node.close();
+        let mut client = s.client().await;
+        say(&mut client, "GET /health/rust HTTP/1.1\nHost: a\n\n").await;
+        assert!(hear(&mut client, "ok").await.starts_with("HTTP/1.1 200 OK\r\n"));
     }
 
     #[tokio::test]
@@ -241,6 +356,22 @@ mod tests {
         assert!(s.at_node.try_recv().is_err(), "asked twice");
     }
 
+    #[tokio::test]
+    async fn asks_on_a_new_connection_after_a_pause() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        let mut connections = Vec::new();
+        for _ in 0..2 {
+            say(&mut client, "GET / HTTP/1.1\nHost: a\n\n").await;
+            let mut node = timeout(Duration::from_secs(1), s.at_node.recv()).await.expect("a new one").unwrap();
+            hear(&mut node, "\r\n\r\n").await;
+            say(&mut node, "HTTP/1.1 204 No Content\n\n").await;
+            hear(&mut client, "\r\n\r\n").await;
+            connections.push(node);
+            sleep(Duration::from_millis(1100)).await;
+        }
+    }
+
     /// Node answers as soon as it knows, reads on for half a second, and
     /// hangs up.
     #[tokio::test]
@@ -295,6 +426,16 @@ mod tests {
             all += n.unwrap();
         }
         all
+    }
+
+    #[tokio::test]
+    async fn does_what_was_asked_by_a_client_that_is_gone() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        say(&mut client, "POST / HTTP/1.1\nHost: a\nContent-Length: 5\n\nhello").await;
+        drop(client);
+        let node = timeout(Duration::from_secs(1), s.at_node.recv()).await;
+        hear(&mut node.expect("node hears nothing of it").unwrap(), "hello").await;
     }
 
     #[tokio::test]

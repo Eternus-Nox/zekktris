@@ -234,6 +234,8 @@ ok "config in place"
 # The api must not write into the database while it is replaced (and its open
 # connections would hold the locks that emptying it needs).
 $COMPOSE stop api >/dev/null 2>&1 || warn "could not stop the api before restoring"
+# So does the Rust gateway, where it is switched on.
+$COMPOSE stop gateway >/dev/null 2>&1 || true
 
 # The role's password is fixed when a volume is first initialised and pg_dump
 # does not carry it. On a volume another .env initialised (a host freshly set up
@@ -313,7 +315,7 @@ if ! wait_for_api 90 "the api is handing the restored uploads to its unprivilege
     fail "Once the api is healthy, run: $COMPOSE up -d"
 fi
 step "Starting the rest of the stack"
-$COMPOSE up -d || fail "the restore is complete and the api is healthy, but the rest of the stack did not start.
+start_the_rest || fail "the restore is complete and the api is healthy, but the rest of the stack did not start.
     Fix the error above, then run: $COMPOSE up -d"
 
 echo

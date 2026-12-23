@@ -602,13 +602,15 @@ mod tests {
         let (address, _server) =
             scripted(vec![vec![("SUBSCRIBE", sub), ("PING", b"")], vec![("SUBSCRIBE", more), ("PING", b"")]]).await;
         let (tx, mut rx) = mpsc::unbounded_channel();
-        // The clock runs ahead whenever everyone waits, so the pings are due
-        // at once.
-        tokio::time::pause();
         tokio::spawn(async move { listen(address, "c", |h| tx.send(h).unwrap()).await });
         let mut heard = Vec::new();
-        while heard.len() < 6 {
+        for _ in 0..2 {
+            heard.extend([rx.recv().await.unwrap(), rx.recv().await.unwrap()]);
+            // The clock runs ahead now whenever everyone waits, so the next
+            // ping is due at once. Not while it connects: that has a limit.
+            tokio::time::pause();
             heard.push(rx.recv().await.unwrap());
+            tokio::time::resume();
         }
         let m = |t: &str| Heard::Message(t.into());
         assert_eq!(heard, [Heard::Up, m("one"), Heard::Down, Heard::Up, m("two"), Heard::Down]);

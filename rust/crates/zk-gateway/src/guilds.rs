@@ -14,7 +14,8 @@
 use zk_core::db::{Db, Failed, Params, Query};
 use zk_core::time::ticks_ms;
 use crate::views::{Channel, Guild, Kind, Override};
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -25,6 +26,10 @@ use tokio_postgres::types::Type;
 const FRESH_MS: u64 = 10_000;
 /// How long an announced change is remembered. No sign-in takes this long.
 const REMEMBER_MS: u64 = 5 * 60_000;
+/// About how many servers are read at once. One can have 20,000 overrides, and
+/// someone can be in hundreds of that kind: all of them together would take
+/// gigabytes, and hold everyone else up for seconds.
+const PORTION: usize = 16;
 
 /// The number of the last message read from the bus.
 #[derive(Default)]
@@ -82,8 +87,8 @@ struct State {
     held: AHashMap<i64, Held>,
     /// The last announced change to who sees what: its number, and when.
     changes: AHashMap<i64, (u64, u64)>,
-    /// The last time someone left. Their own overrides went with them.
-    leavers: AHashMap<i64, (u64, u64)>,
+    /// The same for who (the second) has left which server (the first).
+    leavers: AHashMap<(i64, i64), (u64, u64)>,
     /// Messages may have been missed up to here.
     gap: u64,
     listening: bool,
@@ -117,6 +122,14 @@ impl Guilds {
     }
 
     pub async fn get(&self, ids: &[i64]) -> Result<AHashMap<i64, Read>, Failed> {
+        let mut all = AHashMap::with_capacity(ids.len());
+        for portion in ids.chunks(PORTION) {
+            all.extend(self.portion(portion).await?);
+        }
+        Ok(all)
+    }
+
+    async fn portion(&self, ids: &[i64]) -> Result<AHashMap<i64, Read>, Failed> {
         if let Some(all) = self.inner.held(ids) {
             return Ok(all);
         }
@@ -125,25 +138,44 @@ impl Guilds {
         answer.await.map_err(|_| Failed { query: "guilds", code: "stopped".into() })?
     }
 
-    /// Message `number` says that who sees what in `guild` has changed. Called
-    /// before anyone can see that number ([`Position::next`]): whoever does
-    /// takes what is held here for as new as that.
+    /// Message `number` says that who sees what in `guild` has changed, or that
+    /// it is gone. Called before anyone can see that number
+    /// ([`Position::next`]): whoever does takes what is held here for as new
+    /// as that.
     pub fn changed(&self, guild: i64, number: u64) {
         note(&mut self.inner.state().changes, guild, number);
     }
 
-    /// Message `number` says that someone has left `guild`, or that it is gone.
-    /// Nobody else sees anything new. But if they come back in a moment, they
-    /// must not get what only an override of their own had shown them, and
-    /// that is deleted with their membership without another word.
-    pub fn left(&self, guild: i64, number: u64) {
-        note(&mut self.inner.state().leavers, guild, number);
+    /// Message `number` says that `user` has left `guild`. Nobody else sees
+    /// anything new. But if they come back in a moment, they must not get what
+    /// only an override of their own had shown them, and that is deleted with
+    /// their membership without another word. So a copy that names them goes,
+    /// and no other: if the server were read again each time, people who come
+    /// and go would keep everyone waiting.
+    pub fn left(&self, guild: i64, user: i64, number: u64) {
+        let mut s = self.inner.state();
+        note(&mut s.leavers, (guild, user), number);
+        if s.held.get(&guild).is_some_and(|h| may_name(&h.guild, user)) {
+            s.held.remove(&guild);
+        }
     }
 
     /// The last such message about `guild` within `ms`, or 0.
     pub fn last_change(&self, guild: i64, within_ms: u64) -> u64 {
-        let recent = |(number, at): &(u64, u64)| (*at + within_ms > ticks_ms()).then_some(*number);
-        self.inner.state().changes.get(&guild).and_then(recent).unwrap_or(0)
+        recent(&self.inner.state().changes, guild, within_ms)
+    }
+
+    /// Whether the list of channels that comes with a new member may be wrong.
+    /// The API read it a moment before it sent it: who sees what may have
+    /// changed since, or they may have left again.
+    pub fn is_doubtful(&self, guild: i64, user: i64) -> bool {
+        let s = self.inner.state();
+        recent(&s.changes, guild, 60_000).max(recent(&s.leavers, (guild, user), 60_000)) > 0
+    }
+
+    /// Whether `user` has left `guild` again since message `number`.
+    pub fn has_left_since(&self, guild: i64, user: i64, number: u64) -> bool {
+        self.inner.state().leavers.get(&(guild, user)).is_some_and(|(left, _)| *left > number)
     }
 
     /// These have to be read again.
@@ -174,9 +206,19 @@ impl Guilds {
     }
 }
 
-fn note(of: &mut AHashMap<i64, (u64, u64)>, guild: i64, number: u64) {
+/// Whether an override in it may be for `user` alone. The bus doesn't wait for
+/// whoever is at work with it: then it may.
+fn may_name(guild: &Option<Arc<Mutex<Guild>>>, user: i64) -> bool {
+    guild.as_ref().is_some_and(|g| g.try_lock().map_or(true, |g| g.names(user)))
+}
+
+fn recent<K: Eq + Hash>(of: &AHashMap<K, (u64, u64)>, key: K, within_ms: u64) -> u64 {
+    of.get(&key).filter(|(_, at)| *at + within_ms > ticks_ms()).map_or(0, |(number, _)| *number)
+}
+
+fn note<K: Eq + Hash>(of: &mut AHashMap<K, (u64, u64)>, key: K, number: u64) {
     let now = ticks_ms();
-    of.insert(guild, (number, now));
+    of.insert(key, (number, now));
     if of.len().is_multiple_of(1024) {
         of.retain(|_, (_, at)| *at + REMEMBER_MS > now);
     }
@@ -184,13 +226,12 @@ fn note(of: &mut AHashMap<i64, (u64, u64)>, guild: i64, number: u64) {
 
 async fn serve(inner: Arc<Inner>, mut queue: mpsc::UnboundedReceiver<Request>) {
     while let Some(first) = queue.recv().await {
+        let mut ids: AHashSet<i64> = first.ids.iter().copied().collect();
         let mut batch = vec![first];
-        while let Ok(r) = queue.try_recv() {
+        while ids.len() < PORTION && let Ok(r) = queue.try_recv() {
+            ids.extend(&r.ids);
             batch.push(r);
         }
-        let mut ids: Vec<i64> = batch.iter().flat_map(|r| &r.ids).copied().collect();
-        ids.sort_unstable();
-        ids.dedup();
         inner.forget_old();
         // Those we have, as they are now: they may be too old, or changed, by
         // the time the others are read. What they show is noted with them.
@@ -202,6 +243,7 @@ async fn serve(inner: Arc<Inner>, mut queue: mpsc::UnboundedReceiver<Request>) {
             }
             None => true,
         });
+        let ids: Vec<i64> = ids.into_iter().collect();
         let read = if ids.is_empty() { Ok(AHashMap::new()) } else { inner.read(&ids).await };
         let read = read.map(|new| {
             have.extend(new);
@@ -227,8 +269,7 @@ impl Inner {
         let as_of = self.position.now();
         let usable = |id: &i64| {
             let h = s.held.get(id)?;
-            let last = |of: &AHashMap<i64, (u64, u64)>| of.get(id).map_or(0, |(number, _)| *number);
-            let changed = last(&s.changes).max(last(&s.leavers)).max(s.gap);
+            let changed = s.changes.get(id).map_or(0, |(number, _)| *number).max(s.gap);
             let current = s.listening && h.read_at >= changed && h.at_ms + FRESH_MS > ticks_ms();
             current.then(|| (*id, Read { guild: h.guild.clone(), as_of }))
         };
@@ -258,28 +299,43 @@ impl Inner {
         }
         let mut rows: AHashMap<i64, Rows> = AHashMap::new();
         for r in &channels {
-            let channel = Channel { id: r.get(1), parent: r.get(2), kind: Kind::from_db(r.get(3)) };
-            rows.entry(r.get(0)).or_default().channels.push(channel);
+            let channel = Channel { id: r.try_get(1)?, parent: r.try_get(2)?, kind: Kind::from_db(r.try_get(3)?) };
+            rows.entry(r.try_get(0)?).or_default().channels.push(channel);
         }
         for r in &roles {
-            rows.entry(r.get(0)).or_default().roles.push((r.get(1), r.get(2)));
+            rows.entry(r.try_get(0)?).or_default().roles.push((r.try_get(1)?, r.try_get(2)?));
         }
         for r in &overrides {
-            let o = Override { channel: r.get(1), role: r.get(2), target: r.get(3), allow: r.get(4), deny: r.get(5) };
-            rows.entry(r.get(0)).or_default().overrides.push(o);
+            let o = Override {
+                channel: r.try_get(1)?,
+                role: r.try_get(2)?,
+                target: r.try_get(3)?,
+                allow: r.try_get(4)?,
+                deny: r.try_get(5)?,
+            };
+            rows.entry(r.try_get(0)?).or_default().overrides.push(o);
         }
         let mut read: AHashMap<i64, Read> = ids.iter().map(|id| (*id, Read { guild: None, as_of: read_at })).collect();
         for r in &owners {
-            let id = r.get(0);
+            let id = r.try_get(0)?;
             let own = rows.remove(&id).unwrap_or_default();
-            let guild = Guild::new(id, r.get(1), own.roles, own.channels, own.overrides);
+            let guild = Guild::new(id, r.try_get(1)?, own.roles, own.channels, own.overrides);
             read.get_mut(&id).expect("asked for").guild = Some(Arc::new(Mutex::new(guild)));
         }
-        let mut s = self.state();
-        for (id, r) in &read {
-            s.held.insert(*id, Held { guild: r.guild.clone(), read_at, at_ms });
-        }
+        self.hold(&read, read_at, at_ms);
         Ok(read)
+    }
+
+    /// Until something changes, except what names someone who has left since
+    /// the read began.
+    fn hold(&self, read: &AHashMap<i64, Read>, read_at: u64, at_ms: u64) {
+        let mut s = self.state();
+        for (id, r) in read {
+            let mut left = s.leavers.iter().filter(|((guild, _), (number, _))| guild == id && *number > read_at);
+            if !left.any(|((_, user), _)| may_name(&r.guild, *user)) {
+                s.held.insert(*id, Held { guild: r.guild.clone(), read_at, at_ms });
+            }
+        }
     }
 }
 
@@ -315,15 +371,49 @@ mod tests {
         let n = g.inner.position.advance();
         g.changed(1, n);
         assert_eq!((g.last_change(1, 60_000), g.last_change(7, 60_000)), (n, 0));
+        assert_eq!((g.is_doubtful(1, 5), g.is_doubtful(7, 5)), (true, false));
         assert_eq!(g.get(&[1]).await.unwrap()[&1].as_of, n);
         assert_eq!(reads(), Some(n));
-        // Someone leaves: that changes what nobody else sees, but the copy may
-        // still have an override of theirs.
-        let n = g.inner.position.advance();
-        g.left(1, n);
-        assert_eq!(g.last_change(1, 60_000), n - 1);
-        g.get(&[1]).await.unwrap();
-        assert_eq!(reads(), Some(n));
+    }
+
+    /// Nobody waits for a server to be read again because someone has left it,
+    /// unless an override was for them alone.
+    #[tokio::test]
+    async fn a_copy_goes_only_if_it_names_who_left() {
+        let Some(g) = guilds() else { return };
+        let leaves = |user| {
+            g.left(1, user, g.inner.position.next());
+            g.inner.position.advance()
+        };
+        let read = || {
+            let channels = vec![Channel { id: 10, kind: Kind::Text, parent: None }];
+            let own = Override { channel: 10, role: false, target: 5, allow: 2, deny: 0 };
+            let guild = Arc::new(Mutex::new(Guild::new(1, 99, [], channels, [own])));
+            Read { guild: Some(guild), as_of: g.inner.position.now() }
+        };
+        let hold = |r: &Read| g.inner.hold(&[(1, r.clone())].into(), r.as_of, ticks_ms());
+        let held = || g.inner.held(&[1]).map(|all| all[&1].as_of);
+        // While it is read, or later.
+        let r = read();
+        leaves(6);
+        hold(&r);
+        let n = leaves(7);
+        assert_eq!(held(), Some(n));
+        leaves(5);
+        assert_eq!(held(), None);
+        hold(&r);
+        assert_eq!(held(), None);
+        // Their own next list of channels may be from before that.
+        assert_eq!([5, 6, 7, 8].map(|user| g.is_doubtful(1, user)), [true, true, true, false]);
+        assert_eq!(g.last_change(1, 60_000), 0);
+        // The bus doesn't wait for whoever is at work with it.
+        let r = read();
+        hold(&r);
+        assert!(held().is_some());
+        let at_work = r.guild.as_ref().unwrap().lock().unwrap();
+        leaves(6);
+        assert_eq!(held(), None);
+        drop(at_work);
     }
 
     /// A change is noted before its number can be seen. If it were the other
@@ -373,6 +463,21 @@ mod tests {
             let (both, ()) = tokio::join!(async { g.get(&[1, 1000 + i]).await }, changing);
             assert_eq!(both.unwrap().len(), 2);
         }
+    }
+
+    /// Someone in very many servers: nobody waits until all of them are read.
+    #[tokio::test]
+    async fn a_long_list_lets_others_in_between() {
+        let Some(g) = guilds() else { return };
+        let many: Vec<i64> = (1000..1000 + 20 * PORTION as i64).collect();
+        let mut long = std::pin::pin!(g.get(&many));
+        tokio::select! {
+            biased;
+            _ = &mut long => panic!("everyone waited for it"),
+            one = g.get(&[1]) => assert!(one.unwrap().contains_key(&1)),
+        }
+        let all = long.await.unwrap();
+        assert!(all.len() == many.len() && many.iter().all(|id| all.contains_key(id)));
     }
 
     #[tokio::test]

@@ -103,6 +103,9 @@ pub struct Session<L> {
     pub device: Device,
     pub window: Window,
     snapshot: Snapshot,
+    /// Messages were missed since the snapshot was read. Nobody may come back
+    /// to it.
+    stale: bool,
     replay: Replay,
     /// The number of the last event sent.
     seq: u64,
@@ -127,6 +130,7 @@ impl<L> Session<L> {
             device,
             window: Window::default(),
             snapshot,
+            stale: false,
             replay: Replay::default(),
             seq: 0,
             picked: 0,
@@ -243,7 +247,7 @@ impl<L: Link> Hub<L> {
         let Some(mut session) = self.remove(id) else {
             return;
         };
-        session.snapshot = snapshot;
+        (session.snapshot, session.stale) = (snapshot, false);
         let again = self.add(session);
         debug_assert_eq!(id, again); // the place just freed is used first
     }
@@ -262,6 +266,22 @@ impl<L: Link> Hub<L> {
 
     pub fn all_mut(&mut self) -> impl Iterator<Item = (SessionId, &mut Session<L>)> {
         self.sessions.iter_mut().enumerate().filter_map(|(id, s)| Some((id, s.as_mut()?)))
+    }
+
+    /// Messages were missed, and nobody carries on across the hole: neither
+    /// those who are away, nor those who lose their connection before they
+    /// have been loaded again.
+    pub fn missed(&mut self) {
+        let ghosts: Vec<SessionId> = self.all().filter(|(_, s)| s.link.is_none()).map(|(id, _)| id).collect();
+        for id in ghosts {
+            self.remove(id);
+        }
+        self.all_mut().for_each(|(_, s)| s.stale = true);
+    }
+
+    /// The session of theirs that a client may come back to by this name.
+    pub fn find(&self, user: i64, name: &str) -> Option<SessionId> {
+        self.sessions_of(user).find(|(_, s)| *s.name == *name && !s.stale).map(|(id, _)| id)
     }
 
     /// Every session of a person, ghosts included.
@@ -403,13 +423,19 @@ impl<L: Link> Hub<L> {
     }
 
     /// A member's view was read again, and shows every change up to message
-    /// `read_at`. The sessions it is news to, with what they saw before.
-    pub fn see(&mut self, user: i64, guild: i64, view: &View, read_at: u64) -> Vec<(SessionId, View)> {
+    /// `read_at`. `None`: they are no member, and lose their seat. The sessions
+    /// it is news to, with what they saw before.
+    pub fn see(&mut self, user: i64, guild: i64, view: Option<&View>, read_at: u64) -> Vec<(SessionId, View)> {
         let mut changed = Vec::new();
         for id in self.of_user(user).to_vec() {
             let session = self.sessions[id].as_mut().expect("indexed");
             let Some(seat) = session.snapshot.guilds.get_mut(&guild).filter(|s| s.read_at < read_at) else {
                 continue; // left meanwhile, or read later than this
+            };
+            let Some(view) = view else {
+                changed.push((id, seat.view.clone()));
+                self.forget_guild(id, guild);
+                continue;
             };
             seat.read_at = read_at;
             if seat.view != *view {
@@ -911,23 +937,57 @@ mod tests {
         hub.mark(10, None, 5);
         assert_eq!(hub.behind(10), [1, 2]);
         // Read too early to show message 5: still behind.
-        assert!(hub.see(1, 10, &View::new(vec![100]), 4).is_empty());
+        assert!(hub.see(1, 10, Some(&View::new(vec![100])), 4).is_empty());
         assert_eq!(hub.behind(10), [1, 2]);
-        let changed = hub.see(1, 10, &View::new(vec![101]), 6);
+        let changed = hub.see(1, 10, Some(&View::new(vec![101])), 6);
         assert_eq!(changed.iter().map(|(id, old)| (*id, old.to_vec())).collect::<Vec<_>>(), [(a, vec![100]), (b, vec![100])]);
-        assert!(hub.see(2, 10, &View::new(vec![100, 101]), 6).is_empty()); // no news
+        assert!(hub.see(2, 10, Some(&View::new(vec![100, 101])), 6).is_empty()); // no news
         assert!(hub.behind(10).is_empty());
         // An older answer that comes late changes nothing.
-        assert!(hub.see(1, 10, &View::new(vec![100]), 5).is_empty());
+        assert!(hub.see(1, 10, Some(&View::new(vec![100])), 5).is_empty());
         hub.mark(10, Some(2), 7);
         assert_eq!(hub.behind(10), [2]);
         hub.guild_remove(2, 10);
-        assert!(hub.behind(10).is_empty() && hub.see(2, 10, &View::new(vec![1]), 9).is_empty());
+        assert!(hub.behind(10).is_empty() && hub.see(2, 10, Some(&View::new(vec![1])), 9).is_empty());
         hub.guild_add(2, 10, &Seat { view: View::new(vec![102]), read_at: 7, needs: 8 });
         assert_eq!(hub.behind(10), [2]);
         // The list of a second join is older than what is held.
         hub.guild_add(1, 10, &Seat { view: View::new(vec![102]), read_at: 7, needs: 0 });
         assert_eq!(*hub.get(a).unwrap().snapshot.guilds[&10].view, [101]);
+        check(&hub);
+    }
+
+    /// The API reads the list for a new member a moment before it sends it.
+    /// Someone who left right away was a member again for good.
+    #[test]
+    fn who_is_no_member_loses_the_seat() {
+        let mut hub = Hub::default();
+        let (_, wire) = person(&mut hub, 1, 10, &[]);
+        hub.guild_remove(1, 10);
+        hub.guild_add(1, 10, &Seat { view: View::new(vec![100]), read_at: 7, needs: 8 });
+        // Read before they joined: that says nothing.
+        assert!(hub.see(1, 10, None, 7).is_empty());
+        assert_eq!(hub.behind(10), [1]);
+        assert_eq!(hub.see(1, 10, None, 8)[0].1.to_vec(), [100]);
+        hub.deliver(&event("GUILD_UPDATE", to_guild(10)), 0);
+        assert!(hub.behind(10).is_empty() && wire.0.borrow().0.is_empty());
+        check(&hub);
+    }
+
+    #[test]
+    fn nobody_carries_on_across_a_hole() {
+        let mut hub = Hub::default();
+        let (away, _) = person(&mut hub, 1, 10, &[100]);
+        let (live, _) = person(&mut hub, 2, 10, &[100]);
+        hub.get_mut(away).unwrap().link = None;
+        assert_eq!([hub.find(1, "s1"), hub.find(2, "s2"), hub.find(1, "s2")], [Some(away), Some(live), None]);
+        hub.missed();
+        assert!(hub.get(away).is_none());
+        // Its connection fails while it waits to be loaded again.
+        hub.get_mut(live).unwrap().link = None;
+        assert_eq!(hub.find(2, "s2"), None);
+        hub.replace_snapshot(live, Snapshot::default());
+        assert_eq!(hub.find(2, "s2"), Some(live));
         check(&hub);
     }
 

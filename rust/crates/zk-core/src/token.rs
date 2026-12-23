@@ -10,6 +10,7 @@ use crate::json;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit as _, Mac as _};
+use serde_json::value::RawValue;
 use sha2::Sha256;
 
 const ISSUER: &str = "zekktris";
@@ -22,18 +23,53 @@ pub struct Claims {
     pub sign_in: i64,
 }
 
+/// Why a token is no good. The apps are told, and act on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Not signed by the API, or for some other use.
+    Invalid,
+    /// It was good once.
+    Expired,
+    /// Good, but for nobody.
+    Malformed,
+}
+
+/// What signs with a key.
+pub fn keyed(key: &[u8]) -> Hmac<Sha256> {
+    Hmac::new_from_slice(key).expect("a key of any length")
+}
+
+/// The same with a key of its own, which the API makes out of the secret in
+/// the same way.
+pub fn keyed_for(purpose: &str, secret: &str) -> Hmac<Sha256> {
+    keyed(&keyed(secret.as_bytes()).chain_update(purpose).finalize().into_bytes())
+}
+
 pub struct Verifier {
     keyed: Hmac<Sha256>,
 }
 
 impl Verifier {
     pub fn new(secret: &str) -> Verifier {
-        Verifier { keyed: Hmac::new_from_slice(secret.as_bytes()).expect("a key of any length") }
+        Verifier { keyed: keyed(secret.as_bytes()) }
     }
 
     /// Whose token this is. `None` for anything the API didn't sign for this
     /// use, or that has run out; there is no leeway.
     pub fn verify(&self, token: &str, now_ms: u64) -> Option<Claims> {
+        self.read(token, now_ms).ok()
+    }
+
+    pub fn read(&self, token: &str, now_ms: u64) -> Result<Claims, Refused> {
+        let (claims, expires) = self.signed_for_us(token, now_ms).ok_or(Refused::Invalid)?;
+        if expires <= (now_ms / 1000) as f64 {
+            return Err(Refused::Expired);
+        }
+        claims.ok_or(Refused::Malformed)
+    }
+
+    /// Whose it is, if it says so, and until when (in seconds).
+    fn signed_for_us(&self, token: &str, now_ms: u64) -> Option<(Option<Claims>, f64)> {
         let (signed, signature) = token.rsplit_once('.')?;
         let (header, claims) = signed.split_once('.')?;
         if claims.contains('.') {
@@ -55,14 +91,14 @@ impl Verifier {
         let aud = aud?.get();
         let for_us = serde_json::from_str::<String>(aud).is_ok_and(|a| a == AUDIENCE)
             || serde_json::from_str::<Vec<String>>(aud).is_ok_and(|a| a.iter().any(|a| a == AUDIENCE));
-        let now = (now_ms / 1000) as f64;
-        let in_time = json::number(exp?)? > now
-            && nbf.is_none_or(|v| json::number(v).is_some_and(|nbf| nbf <= now))
+        let begun = nbf.is_none_or(|v| json::number(v).is_some_and(|nbf| nbf <= (now_ms / 1000) as f64))
             && iat.is_none_or(|v| json::number(v).is_some());
-        if json::string(iss?)? != ISSUER || !for_us || !in_time {
+        if json::string(iss?)? != ISSUER || !for_us || !begun {
             return None;
         }
-        Some(Claims { user: Id::parse(&json::string(sub?)?)?.0, sign_in: Id::parse(&json::string(sid?)?)?.0 })
+        let id = |v: Option<&RawValue>| Some(Id::parse(&json::string(v?)?)?.0);
+        let whose = id(sub).zip(id(sid)).map(|(user, sign_in)| Claims { user, sign_in });
+        Some((whose, json::number(exp?)?))
     }
 }
 
@@ -96,7 +132,8 @@ mod tests {
         let mut stricter = 0;
         for t in v["vectors"].as_array().unwrap() {
             let name = t["name"].as_str().unwrap();
-            let got = verifier.verify(t["token"].as_str().unwrap(), t["now_ms"].as_u64().unwrap());
+            let (token, now) = (t["token"].as_str().unwrap(), t["now_ms"].as_u64().unwrap());
+            let got = verifier.verify(token, now);
             let want = &t["result"];
             if STRICTER.contains(&name) {
                 assert_eq!(want["ok"], true, "{name}");
@@ -107,7 +144,11 @@ mod tests {
                 assert_eq!(want["user_id"], got.user.to_string(), "{name}");
                 assert_eq!(want["session_id"], got.sign_in.to_string(), "{name}");
             } else {
-                assert_eq!(got, None, "{name}");
+                let code = match verifier.read(token, now).expect_err(name) {
+                    Refused::Expired => "TOKEN_EXPIRED",
+                    Refused::Invalid | Refused::Malformed => "TOKEN_INVALID",
+                };
+                assert_eq!(want["code"], code, "{name}");
             }
         }
         assert_eq!(stricter, STRICTER.len());

@@ -5,6 +5,7 @@
 #   ./scripts/update.sh            back up, pull, rebuild, health-gate, roll back on failure
 #   ./scripts/update.sh --check    report what an update WOULD bring, change nothing
 #   ./scripts/update.sh --no-backup    skip the pre-update backup (don't)
+#   ./scripts/update.sh --to 3d47c852  that version instead of the latest: the way back
 #
 # WHY THIS IS A HOST SCRIPT AND NOT AN ADMIN BUTTON.
 #
@@ -41,12 +42,13 @@ ok()   { echo "  ${GREEN}✓${RESET} $*"; }
 warn() { echo "  ${YELLOW}!${RESET} $*"; }
 fail() { echo "  ${RED}✗${RESET} $*" >&2; exit 1; }
 
-MODE="update"; DO_BACKUP=1
+MODE="update"; DO_BACKUP=1; TO=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --check) MODE="check"; shift ;;
         --no-backup) DO_BACKUP=0; shift ;;
-        -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --to) TO="${2:-}"; [[ -n "$TO" ]] || fail "--to which version?"; shift 2 ;;
+        -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) fail "unknown argument: $1" ;;
     esac
 done
@@ -88,6 +90,15 @@ CURRENT="$(git rev-parse HEAD)"
 # rolled back. Inside .git, so it is neither tracked nor a local edit.
 UNFINISHED="$(git rev-parse --git-path zekktris-update-unfinished)"
 
+# Puts the code at a commit. --keep, never --hard: it moves only the files that
+# differ and keeps the operator's own edits to others. Git tells an edit by more
+# than the contents, and on a share (Unraid's /mnt/user, or one written to over
+# the network) that can change by itself, so it looks at the files anew first.
+code_at() {
+    git update-index -q --refresh >/dev/null 2>&1 || true
+    git reset --keep "$1" >/dev/null
+}
+
 # TWO TOPOLOGIES, and this box is the second one.
 #
 # A clone that PULLS has an upstream to fetch from. But this checkout IS the
@@ -96,7 +107,14 @@ UNFINISHED="$(git rev-parse --git-path zekktris-update-unfinished)"
 # last pushed and there is nothing upstream to fetch. Fetching from a
 # non-existent remote was a hard failure at the first step.
 DEPLOY_ONLY=0
-if ! git remote get-url origin >/dev/null 2>&1; then
+if [[ -n "$TO" ]]; then
+    git rev-parse -q --verify "$TO^{commit}" >/dev/null || fail "there is no version $TO here"
+    [[ "$MODE" != "check" ]] || { git --no-pager log --oneline "$TO..HEAD" | sed 's/^/    without /'; exit 0; }
+    code_at "$TO" || fail "could not put the code at $TO. Check 'git status'. Nothing was changed."
+    rm -f "$UNFINISHED"
+    CURRENT="$(git rev-parse HEAD)"
+    DEPLOY_ONLY=1
+elif ! git remote get-url origin >/dev/null 2>&1; then
     DEPLOY_ONLY=1
     ok "no upstream — this checkout receives pushes directly"
 elif ! git fetch --quiet origin 2>/dev/null; then
@@ -139,7 +157,7 @@ else
                 exit 0
             fi
             step "Finishing the last update: starting the rest of the stack"
-            $COMPOSE up -d || fail "the rest of the stack did not start. Fix the error above, then run the update again."
+            start_the_rest || fail "the rest of the stack did not start. Fix the error above, then run the update again."
             rm -f "$UNFINISHED"
             ok "${BOLD}Updated to $(git rev-parse --short HEAD) and healthy.${RESET}"
             exit 0
@@ -250,8 +268,13 @@ if [[ "$DEPLOY_ONLY" == "0" ]]; then
     git merge --ff-only origin/master || fail "cannot fast-forward — the working tree has diverged; resolve it by hand"
 fi
 
+# What to build: the Rust gateway too, where it is switched on (docs/GATEWAY.md).
+# Asked again after a rollback, whose code may not know it.
+services() { echo api proxy; $COMPOSE config --services 2>/dev/null | grep -x gateway || true; }
+
 step "Rebuilding"
-if ! $COMPOSE build api proxy; then
+# shellcheck disable=SC2046  # several words on purpose
+if ! $COMPOSE build $(services); then
     # Nothing has been restarted, so the previous build is still what runs.
     echo
     if [[ "$DEPLOY_ONLY" == "1" ]]; then
@@ -263,14 +286,15 @@ if ! $COMPOSE build api proxy; then
     fi
     # The code goes back too: left at $TARGET, every later run would find it
     # already up to date and never build it again.
-    git reset --keep "$CURRENT" >/dev/null || fail "The build failed, and the code could not be rolled back (git reset --keep $CURRENT failed).
+    code_at "$CURRENT" || fail "The build failed, and the code could not be rolled back (git reset --keep $CURRENT failed).
     Nothing was restarted. Check 'git status'; the next update run tries again."
     rm -f "$UNFINISHED"
     # A service that finished building before the failure is already tagged
     # with the new code, and the next plain `up -d` would start it. Build the
     # previous code again (from cache, mostly) so the tags match what runs.
     step "Restoring the previous images (from the build cache, mostly)"
-    $COMPOSE build api proxy >/dev/null 2>&1 \
+    # shellcheck disable=SC2046
+    $COMPOSE build $(services) >/dev/null 2>&1 \
         || warn "could not rebuild the previous images; do not run '$COMPOSE up -d' by hand before the next update"
     fail "Update failed: the build did not complete. Nothing was restarted and the code is back
     at $(git rev-parse --short HEAD). Fix the error above (a network failure, a full disk, or a
@@ -294,7 +318,7 @@ if [[ "$HEALTHY" == "1" ]]; then
     [[ "$DEPLOY_ONLY" == "1" ]] || echo "$TARGET" > "$UNFINISHED"
     step "Starting the rest of the stack"
     # The update stays marked unfinished here, so running it again finishes it.
-    $COMPOSE up -d || fail "the api is healthy on the new code, but the rest of the stack did not start.
+    start_the_rest || fail "the api is healthy on the new code, but the rest of the stack did not start.
     Fix the error above, then run the update again (it only starts the rest)."
     rm -f "$UNFINISHED"
     echo
@@ -328,13 +352,13 @@ NEW_BUILD_LOG="$($COMPOSE logs api --tail 40 2>&1 | sed 's/^/      /' || true)"
 warn "the new build did not come up healthy. Its last log lines:"
 printf '%s\n' "$NEW_BUILD_LOG" >&2
 warn "rolling the code back to $CURRENT"
-# --keep, never --hard: it moves only the files the update changed and keeps
-# the operator's uncommitted edits (which the check above guarantees are in
-# other files). --hard silently threw those edits away.
-git reset --keep "$CURRENT" >/dev/null || fail "could not roll the code back (git reset --keep $CURRENT failed).
+# The operator's uncommitted edits stay: the check above guarantees that they
+# are in files the update didn't change.
+code_at "$CURRENT" || fail "could not roll the code back (git reset --keep $CURRENT failed).
     The code is still at $TARGET. Check 'git status', then roll back by hand."
 rm -f "$UNFINISHED"
-if ! { $COMPOSE build api proxy && $COMPOSE up -d api && wait_for_api 90 && $COMPOSE up -d; }; then
+# shellcheck disable=SC2046
+if ! { $COMPOSE build $(services) && $COMPOSE up -d api && wait_for_api 90 && start_the_rest; }; then
     echo
     fail "Update failed. The code is back at $(git rev-parse --short HEAD), but the previous build did not come up
     healthy either. Check: $COMPOSE logs api --tail 80

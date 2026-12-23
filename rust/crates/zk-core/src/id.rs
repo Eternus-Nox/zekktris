@@ -12,7 +12,7 @@ pub struct Id(pub i64);
 impl Id {
     /// Digits only, and it fits.
     pub fn parse(text: &str) -> Option<Id> {
-        let digits = (1..=19).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+        let digits = (1..=20).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
         digits.then(|| text.parse().ok()).flatten().map(Id)
     }
 }

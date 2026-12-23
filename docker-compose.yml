@@ -73,6 +73,10 @@ services:
       # listens on; that's SITE_ADDRESS above.
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:5550}
       ACME_EMAIL: ${ACME_EMAIL:-}
+      # Where the apps' live connections go: to the api, or to `gateway` below
+      # if COMPOSE_PROFILES in .env names it. Never by hand: scripts/gateway.sh.
+      GATEWAY_PROFILE: ${COMPOSE_PROFILES:-}
+      GATEWAY_CANARY_IPS: ${GATEWAY_CANARY_IPS:-}
     volumes:
       # Caddy stores certs + config here. Persisting it across recreations
       # avoids re-issuing certs (which is rate-limited by Let's Encrypt).
@@ -110,6 +114,8 @@ services:
     logging: *default-logging
     container_name: zekktris-api
     restart: unless-stopped
+    # It gives itself 10 to finish what is under way.
+    stop_grace_period: 15s
     environment:
       # DATABASE_URL — connection string for the api → postgres.
       # The postgres user + database are named `commune` for legacy
@@ -134,6 +140,8 @@ services:
       # Who holds the apps' live connections: the api itself, unless
       # COMPOSE_PROFILES in .env names the Rust gateway (env.ts, GATEWAY).
       GATEWAY: ${COMPOSE_PROFILES:-}
+      # What the Rust server answers instead of Node. See .env.example.
+      RUST_AREAS: ${RUST_AREAS:-}
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:5550}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env (>=32 chars)}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set in .env (>=32 chars, different from JWT_SECRET)}
@@ -351,6 +359,59 @@ services:
     # host.docker.internal:7880 (LIVEKIT_HTTP_URL above). Requires Docker 20.10+.
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - zekktris
+
+  # ── Rust gateway (optional) ────────────────────────────────────────────────
+  #
+  # Holds the apps' live connections instead of the api: several times as many
+  # people in the same memory, and nobody is cut off when the api restarts for
+  # an update. Off unless COMPOSE_PROFILES in .env says gateway. Switch it
+  # with scripts/gateway.sh, which does it in the right order and goes back if
+  # something doesn't come up. See docs/GATEWAY.md.
+  gateway:
+    profiles: ["gateway", "gateway-canary"]
+    build:
+      context: .
+      dockerfile: ops/Dockerfile.gateway
+    image: zekktris-gateway:latest
+    logging: *default-logging
+    container_name: zekktris-gateway
+    restart: unless-stopped
+    stop_grace_period: 30s
+    # It faces the internet and holds the key that sign-ins are checked with, so
+    # it can write nothing and has no privileges. Its ports stay unpublished:
+    # whoever reached them directly could claim any address.
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # One open file for each connection.
+    ulimits:
+      nofile:
+        soft: ${GATEWAY_NOFILE:-262144}
+        hard: ${GATEWAY_NOFILE:-262144}
+    mem_limit: ${GATEWAY_MEM_LIMIT:-0}
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgres://commune:${DB_PASSWORD:?DB_PASSWORD must be set in .env}@db:5432/commune}
+      DB_PREPARED: ${DB_PREPARED:-false}
+      GATEWAY_DB_POOL_MAX: ${GATEWAY_DB_POOL_MAX:-10}
+      REDIS_URL: redis://cache:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env (>=32 chars)}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Caddy is always in front.
+      TRUST_PROXY: "true"
+      GATEWAY_CONNECTS_PER_MINUTE_PER_IP: ${GATEWAY_CONNECTS_PER_MINUTE_PER_IP:-120}
+      GATEWAY_IDENTIFIES_PER_MINUTE_PER_USER: ${GATEWAY_IDENTIFIES_PER_MINUTE_PER_USER:-60}
+      GATEWAY_MAX_CONNECTIONS: ${GATEWAY_MAX_CONNECTIONS:-0}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+    depends_on:
+      # The api brings the database up to date.
+      api:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
     networks:
       - zekktris
 

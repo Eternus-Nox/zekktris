@@ -1,0 +1,126 @@
+//! Saying no. The apps know the codes and show the messages, so both are
+//! Node's (apps/api/src/errors.ts).
+
+use hyper::StatusCode;
+use serde::Serialize;
+use std::time::Duration;
+use zk_core::db::Failed;
+use zk_core::json::Object;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub status: StatusCode,
+    code: &'static str,
+    message: String,
+    /// JSON.
+    details: Option<String>,
+    /// Seconds until it is worth trying again.
+    pub wait: Option<u64>,
+    /// What went wrong on our side. For the log, never for the apps.
+    pub fault: Option<String>,
+}
+
+impl Refusal {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Refusal {
+        Refusal { status, code, message: message.into(), details: None, wait: None, fault: None }
+    }
+
+    pub fn body(&self) -> String {
+        let mut out = String::new();
+        let mut whole = Object::new(&mut out);
+        let mut error = Object::new(whole.key("error"));
+        error.text("code", self.code).text("message", &self.message);
+        if let Some(details) = &self.details {
+            error.raw("details", details);
+        }
+        error.end();
+        whole.end();
+        out
+    }
+}
+
+pub fn bad_request(message: &str) -> Refusal {
+    Refusal::new(StatusCode::BAD_REQUEST, "BAD_REQUEST", message)
+}
+
+pub fn unauthenticated(message: &str) -> Refusal {
+    Refusal::new(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", message)
+}
+
+pub fn token_expired() -> Refusal {
+    Refusal::new(StatusCode::UNAUTHORIZED, "TOKEN_EXPIRED", "Access token has expired")
+}
+
+pub fn token_invalid(message: &str) -> Refusal {
+    Refusal::new(StatusCode::UNAUTHORIZED, "TOKEN_INVALID", message)
+}
+
+pub fn forbidden(message: &str) -> Refusal {
+    Refusal::new(StatusCode::FORBIDDEN, "FORBIDDEN", message)
+}
+
+/// One of these would do.
+pub fn missing_permission(names: &[&str]) -> Refusal {
+    let details = Some(format!(r#"{{"required":["{}"]}}"#, names.join(r#"",""#)));
+    Refusal { details, ..Refusal::new(StatusCode::FORBIDDEN, "MISSING_PERMISSIONS", "Missing required permissions") }
+}
+
+/// `Channel` becomes "Channel not found".
+pub fn not_found(what: &str) -> Refusal {
+    Refusal::new(StatusCode::NOT_FOUND, "NOT_FOUND", format!("{what} not found"))
+}
+
+pub fn too_often(wait: Duration) -> Refusal {
+    let seconds = wait.as_millis().div_ceil(1000) as u64;
+    let details = Some(format!(r#"{{"retryAfterSeconds":{seconds}}}"#));
+    Refusal { details, wait: Some(seconds.max(1)), ..Refusal::new(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", "Too many requests") }
+}
+
+/// One thing wrong with what was sent, as zod says it.
+#[derive(Debug, Serialize)]
+pub struct Issue {
+    pub path: Vec<&'static str>,
+    pub message: String,
+    pub code: &'static str,
+}
+
+/// All that is wrong at once. The apps show the first.
+pub fn validation(issues: &[Issue]) -> Refusal {
+    let first = issues.first().map_or("Request validation failed", |i| &i.message);
+    let details = serde_json::to_string(issues).ok().map(|all| format!(r#"{{"issues":{all}}}"#));
+    Refusal { details, ..Refusal::new(StatusCode::BAD_REQUEST, "VALIDATION_FAILED", first) }
+}
+
+pub fn internal(fault: impl ToString) -> Refusal {
+    let fault = Some(fault.to_string());
+    Refusal { fault, ..Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", "Internal server error") }
+}
+
+impl From<Failed> for Refusal {
+    fn from(failed: Failed) -> Refusal {
+        match failed.code.as_str() {
+            // A zero byte in a text, which Postgres can't hold.
+            "22021" | "22P05" => bad_request("This text cannot be stored"),
+            _ => internal(failed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_what_node_says() {
+        let missing = missing_permission(&["KICK_MEMBERS", "BAN_MEMBERS"]).body();
+        assert_eq!(missing, r#"{"error":{"code":"MISSING_PERMISSIONS","message":"Missing required permissions","details":{"required":["KICK_MEMBERS","BAN_MEMBERS"]}}}"#);
+        let wait = too_often(Duration::from_millis(1001));
+        assert_eq!(wait.body(), r#"{"error":{"code":"RATE_LIMITED","message":"Too many requests","details":{"retryAfterSeconds":2}}}"#);
+        assert_eq!((wait.wait, too_often(Duration::ZERO).wait), (Some(2), Some(1)));
+        assert_eq!(not_found("Channel").body(), r#"{"error":{"code":"NOT_FOUND","message":"Channel not found"}}"#);
+        // What a query failed with is for the log alone.
+        let failed = Refusal::from(Failed { query: "rights", code: "57014".into() });
+        assert_eq!(failed.fault.as_deref(), Some("rights: 57014"));
+        assert_eq!(failed.body(), r#"{"error":{"code":"INTERNAL","message":"Internal server error"}}"#);
+    }
+}

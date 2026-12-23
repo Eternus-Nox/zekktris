@@ -1,0 +1,41 @@
+// What JavaScript says, for the tests of crates/zk-core/src/js.rs.
+//   node rust/tools/js-vectors.mjs > rust/crates/zk-core/tests/vectors/js.json
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const api = createRequire(fileURLToPath(new URL('../../apps/api/package.json', import.meta.url)));
+const { getQueryParams } = await import(pathToFileURL(api.resolve('hono/utils/url')).href);
+
+const numbers = [
+  '', ' ', '5', ' 5 ', '\n5\t', '\u00a05\ufeff', '\u00855', '+5', '-5', '--5', '5-', '5.', '.5', '.', '5.5', '1e1', '1E1', '1e+1', '1e-1', '1e', 'e1',
+  '1e999', '-1e999', '0x10', '0X1f', '-0x10', '0x', '0xg', '0x+5', '0o17', '0b101', '0b2', 'Infinity', '-Infinity', '+Infinity', 'infinity', 'inf', 'nan', 'NaN',
+  '1_000', '1,5', '٣', '５', 'null', '007', '9007199254740993', '99999999999999999999', '0x20000000000001', '1 2', '0.1', '-0', '1e21', '5\u0000', '+', '-',
+];
+const spaces = [];
+for (let c = 0; c <= 0x10ffff; c++) if (/^\s$/u.test(String.fromCodePoint(c))) spaces.push(c);
+const texts = ['', 'a b', 'https://é.test/ü?a=1&b=2#c', "-_.!~*'()", '🌷%', '"<>\\^`{|}', '\u0000\u001f\u007f', '\u2028', '+/:;=@,$[]'];
+const queries = [
+  '', '?', '?a', '?a=', '?a=1', '?a=1&a=2', '?a=1&b=2', '?&&a=1&', '?=1', '?a=1=2', '?a+b=c+d', '?a=%20x%2B+', '?a=%zz', '?a=%E2%9D%A4%zz', '?a=%ff%41', '?a=%41%ff',
+  '?a=%C3%A9%2', '?%61=1', '?a[]=1', '?a=1?b=2', '?a=é', '?a=%ED%A0%80', '?a=%00', '?a%=1&b=%', '?a=1&%zz=2', '?a=%C3&a=%A9',
+];
+const escaped = [
+  '', 'a', '%41', 'a%20+b', '%F0%9F%8C%B7', '%', '%4', '%zz', '%ff', '%C3%A9', 'é%C3%A9', 'é%A9', '%C3é', '%C3', '%ED%A0%80', '%00', '%25', '%2541', '%2F%3f', '%4é',
+];
+
+const decoded = (s) => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return null;
+  }
+};
+const show = (n) => (Object.is(n, -0) ? '0' : String(n));
+console.log(JSON.stringify({
+  number: numbers.map((s) => [s, show(Number(s))]),
+  trimmed: numbers.map((s) => [s, s.trim()]),
+  spaces,
+  encodeURIComponent: texts.map((s) => [s, encodeURIComponent(s)]),
+  decodeURIComponent: escaped.map((s) => [s, decoded(s)]),
+  length: [...texts, '😀', '👨‍👩‍👧'].map((s) => [s, s.length]),
+  query: queries.map((q) => [q, Object.entries(getQueryParams(`http://a/b${q}`))]),
+}, null, 1));

@@ -20,10 +20,13 @@ impl<F: Fn(&str) -> Option<String>> Settings<F> {
     }
 
     pub fn required(&mut self, name: &str) -> String {
-        self.text(name).unwrap_or_else(|| {
-            self.problems.push(format!("{name}: Required"));
-            String::new()
-        })
+        self.required_as(name, |text| Ok(text.to_owned())).unwrap_or_default()
+    }
+
+    /// `None`: that is one of the problems now.
+    pub fn required_as<T>(&mut self, name: &str, parse: impl Fn(&str) -> Result<T, &'static str>) -> Option<T> {
+        let value = self.text(name).ok_or("Required").and_then(|text| parse(&text));
+        value.map_err(|problem| self.problems.push(format!("{name}: {problem}"))).ok()
     }
 
     pub fn or<T>(&mut self, name: &str, default: T, problem: &str, parse: impl Fn(&str) -> Option<T>) -> T {

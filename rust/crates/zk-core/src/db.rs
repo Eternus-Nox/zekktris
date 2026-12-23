@@ -4,22 +4,39 @@
 //! down one connection without waiting for each other's answers. A query has a
 //! time limit, so a database that hangs doesn't hold clients for good.
 //!
-//! Statements are never prepared by name. The setups people run include a
-//! pgBouncer in between, which hands each transaction to another server.
+//! Postgres keeps our statements ready: to plan one takes longer than to run it.
+//! Unless there is a pooler in between, like pgBouncer, which may hand each
+//! transaction to another server.
 
+use crate::{json, time};
+use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::Notify;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, duplex};
+use tokio::sync::{Notify, OnceCell};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::config::SslMode;
-use tokio_postgres::types::{FromSql, ToSql, Type};
-use tokio_postgres::{Client, Config, NoTls, Row};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::private::BytesMut;
+use tokio_postgres::types::{FromSql, IsNull, ToSql};
+use tokio_postgres::{Client, NoTls, Statement};
+
+pub use tokio_postgres::{Config, Error, Row, types::Type};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(10);
+/// An update of the API changes tables while we go on reading them. Whoever
+/// waits a second for a lock looks for a deadlock, and gives up if it is in
+/// one. So that this never hits the update, we let go of everything before it
+/// looks, and ask again.
+const LET_GO: &str = "SET lock_timeout = '200ms'";
+const ASK_AGAIN: Duration = Duration::from_millis(200);
 
-pub type Params<'a> = &'a [(&'a (dyn ToSql + Sync), Type)];
+pub type Param<'a> = (&'a (dyn ToSql + Sync), Type);
+pub type Params<'a> = &'a [Param<'a>];
 
 /// A query that didn't work. Says which and why, never with what values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,17 +52,118 @@ impl std::fmt::Display for Failed {
     }
 }
 
+/// A row that doesn't hold what we expect: read rows with `try_get`. `get`
+/// panics, and one changed column would take everyone offline.
+impl From<Error> for Failed {
+    fn from(e: Error) -> Failed {
+        Failed { query: "reading a row", code: reason(&e) }
+    }
+}
+
 /// One statement, with a name for the log.
 pub struct Query {
     pub name: &'static str,
     pub sql: &'static str,
 }
 
-struct Slot {
-    client: Mutex<Option<Arc<Client>>>,
-    busy: AtomicUsize,
-    /// Told when the connection has to go.
+/// What one row holds. Made by [`row!`].
+pub trait FromRow: Sized {
+    fn columns() -> impl Iterator<Item = &'static str>;
+    /// `at` is where its columns begin, and afterwards where they end.
+    fn read(row: &Row, at: &mut usize) -> Result<Self, Error>;
+}
+
+/// Two in one row: first the columns of the one, then those of the other.
+impl<A: FromRow, B: FromRow> FromRow for (A, B) {
+    fn columns() -> impl Iterator<Item = &'static str> {
+        A::columns().chain(B::columns())
+    }
+    fn read(row: &Row, at: &mut usize) -> Result<Self, Error> {
+        Ok((A::read(row, at)?, B::read(row, at)?))
+    }
+}
+
+/// A struct for the rows of a statement: a field for each column, of the same
+/// name and in the same order.
+#[macro_export]
+macro_rules! row {
+    ($(#[$meta:meta])* $vis:vis struct $name:ident {
+        $($(#[$about:meta])* $see:vis $field:ident: $type:ty),* $(,)?
+    }) => {
+        $(#[$meta])*
+        $vis struct $name { $($(#[$about])* $see $field: $type),* }
+        impl $crate::db::FromRow for $name {
+            fn columns() -> impl Iterator<Item = &'static str> {
+                [$(stringify!($field)),*].into_iter()
+            }
+            fn read(row: &$crate::db::Row, at: &mut usize) -> Result<Self, $crate::db::Error> {
+                $(let $field = row.try_get(*at)?; *at += 1;)*
+                Ok($name { $($field),* })
+            }
+        }
+    };
+}
+
+/// An open connection.
+struct Line {
+    client: Client,
+    /// Postgres itself is at the other end.
+    direct: OnceCell<bool>,
+    ready: Mutex<HashMap<&'static str, Statement>>,
+    /// Told when it has to go. Not its place: the next one there is a new one.
     broken: Notify,
+}
+
+impl Line {
+    async fn run(&self, query: &Query, params: Params<'_>, anew: bool) -> Result<Vec<Row>, Error> {
+        let direct = *self.direct.get_or_try_init(|| self.begin()).await?;
+        if anew || !direct {
+            return self.client.query_typed(query.sql, params).await;
+        }
+        let ready = || self.ready.lock().expect("never poisoned");
+        let known = ready().get(query.sql).cloned();
+        let statement = match known {
+            Some(statement) => statement,
+            None => {
+                let types: Vec<Type> = params.iter().map(|(_, t)| t.clone()).collect();
+                let statement = self.client.prepare_typed(query.sql, &types).await?;
+                ready().insert(query.sql, statement.clone());
+                statement
+            }
+        };
+        let values: Vec<_> = params.iter().map(|(value, _)| *value).collect();
+        let rows = self.client.query(&statement, &values).await;
+        if rows.is_err() {
+            // It may be the statement: one doesn't outlive every migration.
+            ready().remove(query.sql);
+        }
+        rows
+    }
+
+    async fn begin(&self) -> Result<bool, Error> {
+        let direct = direct(&self.client).await?;
+        if direct {
+            self.client.batch_execute(LET_GO).await?;
+        }
+        Ok(direct)
+    }
+}
+
+/// A pooler gives out process ids of its own. Ours is only to be had from what
+/// would be sent to cancel a query.
+async fn direct(client: &Client) -> Result<bool, Error> {
+    let (to, mut from) = duplex(64);
+    client.cancel_token().cancel_query_raw(to, NoTls).await?;
+    let mut request = [0; 12];
+    let told = from.read_exact(&mut request).await.map(|_| i32::from_be_bytes([request[8], request[9], request[10], request[11]]));
+    let rows = client.query_typed("SELECT pg_backend_pid()", &[]).await?;
+    Ok(told.ok() == Some(rows[0].try_get(0)?))
+}
+
+#[derive(Default)]
+struct Slot {
+    line: Mutex<Option<Arc<Line>>>,
+    busy: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -59,7 +177,7 @@ pub struct Db {
 pub struct Connection {
     slots: Arc<[Slot]>,
     at: usize,
-    client: Arc<Client>,
+    line: Arc<Line>,
 }
 
 impl Drop for Connection {
@@ -70,6 +188,9 @@ impl Drop for Connection {
 
 /// Where the database is, and as what it knows us.
 pub fn address(url: &str, name: &str) -> Result<Config, &'static str> {
+    // Node takes a password with an @ in it as it is, the library only as %40.
+    let login = url.split(['/', '?']).nth(2).and_then(|place| place.rsplit_once('@')).map_or("", |(login, _)| login);
+    let url = url.replacen(login, &login.replace('@', "%40"), 1);
     let mut config: Config = url.parse().map_err(|_| "not a Postgres address")?;
     if config.get_ssl_mode() == SslMode::Require {
         return Err("a connection over TLS (sslmode=require) is not supported yet");
@@ -81,8 +202,7 @@ pub fn address(url: &str, name: &str) -> Result<Config, &'static str> {
 impl Db {
     /// Keeps `size` connections open from here on, on the current runtime.
     pub fn start(config: &Config, size: usize) -> Db {
-        let slot = || Slot { client: Mutex::default(), busy: AtomicUsize::new(0), broken: Notify::new() };
-        let db = Db { slots: (0..size).map(|_| slot()).collect(), connected: Arc::default() };
+        let db = Db { slots: (0..size).map(|_| Slot::default()).collect(), connected: Arc::default() };
         for at in 0..size {
             tokio::spawn(db.clone().keep(config.clone(), at));
         }
@@ -97,13 +217,14 @@ impl Db {
             match timeout(CONNECT, config.connect(NoTls)).await {
                 Ok(Ok((client, connection))) => {
                     (told, wait) = (false, Duration::from_millis(100));
-                    *slot.client.lock().expect("never poisoned") = Some(Arc::new(client));
+                    let line = Arc::new(Line { client, direct: OnceCell::new(), ready: Mutex::default(), broken: Notify::new() });
+                    *slot.line.lock().expect("never poisoned") = Some(line.clone());
                     self.connected.notify_waiters();
                     let why = tokio::select! {
                         ended = connection => ended.err().map_or("closed".into(), |e| reason(&e)),
-                        () = slot.broken.notified() => "a query hung".into(),
+                        () = line.broken.notified() => "a query hung".into(),
                     };
-                    *slot.client.lock().expect("never poisoned") = None;
+                    *slot.line.lock().expect("never poisoned") = None;
                     log!(Warn, "postgres: connection lost", err = why);
                 }
                 failed => {
@@ -135,36 +256,98 @@ impl Db {
     }
 
     fn least_busy(&self) -> Option<Connection> {
-        let live = |at: usize| self.slots[at].client.lock().expect("never poisoned").clone().map(|c| (at, c));
-        let (at, client) = (0..self.slots.len())
+        let live = |at: usize| self.slots[at].line.lock().expect("never poisoned").clone().map(|line| (at, line));
+        let (at, line) = (0..self.slots.len())
             .filter_map(live)
-            .filter(|(_, c)| !c.is_closed())
+            .filter(|(_, line)| !line.client.is_closed())
             .min_by_key(|(at, _)| self.slots[*at].busy.load(Ordering::Relaxed))?;
         self.slots[at].busy.fetch_add(1, Ordering::Relaxed);
-        Some(Connection { slots: self.slots.clone(), at, client })
+        Some(Connection { slots: self.slots.clone(), at, line })
     }
 
     pub async fn rows(&self, query: &Query, params: Params<'_>) -> Result<Vec<Row>, Failed> {
         self.connection().await?.rows(query, params).await
     }
+
+    pub async fn ids<T: FromIterator<i64>>(&self, query: &Query, params: Params<'_>) -> Result<T, Failed> {
+        self.connection().await?.ids(query, params).await
+    }
+
+    pub async fn all<R: FromRow, const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<Vec<R>, Failed> {
+        self.connection().await?.all(query, params).await
+    }
 }
 
 impl Connection {
-    pub async fn rows(&self, query: &Query, params: Params<'_>) -> Result<Vec<Row>, Failed> {
+    pub async fn all<R: FromRow, const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<Vec<R>, Failed> {
+        self.read(query, self.rows(query, &params).await?)
+    }
+
+    /// The same for a statement where the best way depends on the values, like
+    /// a search: Postgres is to think about it each time.
+    pub async fn all_anew<R: FromRow, const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<Vec<R>, Failed> {
+        self.read(query, self.ask(query, &params, true).await?)
+    }
+
+    fn read<R: FromRow>(&self, query: &Query, rows: Vec<Row>) -> Result<Vec<R>, Failed> {
         let failed = |code: String| Failed { query: query.name, code };
-        match timeout(PATIENCE, self.client.query_typed(query.sql, params)).await {
-            Ok(Ok(rows)) => Ok(rows),
-            Ok(Err(e)) => Err(failed(reason(&e))),
-            Err(_) => {
+        // Two columns of one type in the wrong order would go unnoticed.
+        if let Some(row) = rows.first()
+            && !row.columns().iter().map(|c| c.name()).eq(R::columns())
+        {
+            return Err(failed("not the columns expected".into()));
+        }
+        rows.into_iter().map(|row| R::read(&row, &mut 0)).collect::<Result<_, _>>().map_err(|e| failed(reason(&e)))
+    }
+
+    pub async fn one<R: FromRow, const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<Option<R>, Failed> {
+        Ok(self.all(query, params).await?.pop())
+    }
+
+    pub async fn rows(&self, query: &Query, params: Params<'_>) -> Result<Vec<Row>, Failed> {
+        self.ask(query, params, false).await
+    }
+
+    /// For a statement that answers with ids.
+    pub async fn ids<T: FromIterator<i64>>(&self, query: &Query, params: Params<'_>) -> Result<T, Failed> {
+        Ok(self.rows(query, params).await?.iter().map(|r| r.try_get(0)).collect::<Result<_, _>>()?)
+    }
+
+    async fn ask(&self, query: &Query, params: Params<'_>, anew: bool) -> Result<Vec<Row>, Failed> {
+        let failed = |code: String| Failed { query: query.name, code };
+        let begun = Instant::now();
+        let mut statement_is_new = false;
+        loop {
+            let Ok(rows) = timeout(PATIENCE, self.line.run(query, params, anew)).await else {
                 // Whatever holds it up holds up every query behind it too:
                 // give the connection up, and stop the query at the server.
-                let cancel = self.client.cancel_token();
-                self.slots[self.at].broken.notify_one();
+                let cancel = self.line.client.cancel_token();
+                self.line.broken.notify_one();
                 tokio::spawn(async move { timeout(CONNECT, cancel.cancel_query(NoTls)).await });
-                Err(failed("no answer".into()))
+                return Err(failed("no answer".into()));
+            };
+            match rows.as_ref().err().and_then(Error::code) {
+                // A table is being changed. Others use the connection meanwhile.
+                Some(&SqlState::LOCK_NOT_AVAILABLE) if begun.elapsed() < PATIENCE => sleep(ASK_AGAIN).await,
+                // It was, and a column has another type now: the statement
+                // we kept ready doesn't fit any more.
+                Some(&SqlState::FEATURE_NOT_SUPPORTED) if !statement_is_new => statement_is_new = true,
+                _ => return rows.map_err(|e| failed(reason(&e))),
             }
         }
     }
+}
+
+/// What `LIKE` takes for this very text.
+pub fn literal(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
 }
 
 /// An error without the values it may quote.
@@ -177,18 +360,65 @@ fn reason(e: &tokio_postgres::Error) -> String {
 }
 
 /// A `timestamptz`, in milliseconds since 1970: cut, not rounded, as the API
-/// does.
+/// does. Nothing finer goes into the database either: Node could never find
+/// such a row again by its time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Millis(pub i64);
 
+const FROM_1970_TO_2000: i64 = 946_684_800_000;
+
+impl Millis {
+    pub fn now() -> Millis {
+        Millis(time::unix_ms() as i64)
+    }
+}
+
 impl<'a> FromSql<'a> for Millis {
     fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        const FROM_1970_TO_2000: i64 = 946_684_800_000;
         let micros = i64::from_be_bytes(raw.try_into()?);
         Ok(Millis(micros.div_euclid(1000) + FROM_1970_TO_2000))
     }
     fn accepts(ty: &Type) -> bool {
         *ty == Type::TIMESTAMPTZ
+    }
+}
+
+impl ToSql for Millis {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(&((self.0 - FROM_1970_TO_2000) * 1000).to_be_bytes());
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIMESTAMPTZ
+    }
+    tokio_postgres::types::to_sql_checked!();
+}
+
+/// As the apps get times.
+impl Serialize for Millis {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&time::iso(self.0))
+    }
+}
+
+/// A `jsonb`, as it goes out to the apps.
+#[derive(Debug, Clone)]
+pub struct Json(pub Box<RawValue>);
+
+impl<'a> FromSql<'a> for Json {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        // The version of the format, then the text.
+        let [1, text @ ..] = raw else { return Err("another format of jsonb".into()) };
+        Ok(Json(RawValue::from_string(json::compact(std::str::from_utf8(text)?))?))
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::JSONB
+    }
+}
+
+impl Serialize for Json {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
     }
 }
 
@@ -211,6 +441,11 @@ mod tests {
         assert!(address("postgres://u:p@db/d?sslmode=disable", "x").is_ok());
         assert!(address("postgres://u:p@db/d?sslmode=require", "x").unwrap_err().contains("TLS"));
         assert!(address("mysql://x", "x").is_err());
+        for (url, password) in [("postgres://u:p@ss@db/d", "p@ss"), ("postgres://u:%40@@db:5432", "@@"), ("postgres://u:p@db/d?application_name=a@b", "p")] {
+            let config = address(url, "x").unwrap();
+            assert_eq!(config.get_password(), Some(password.as_bytes()));
+            assert_eq!(config.get_hosts(), [tokio_postgres::config::Host::Tcp("db".into())]);
+        }
     }
 
     #[tokio::test]
@@ -226,13 +461,99 @@ mod tests {
         assert_eq!((a, b, c), (2, 3, 4));
         let bad = db.rows(&Query { name: "bad", sql: "SELECT * FROM nowhere WHERE x = 'secret'" }, &[]).await;
         assert_eq!(bad.unwrap_err(), Failed { query: "bad", code: "42P01".into() });
+        // One that breaks off after two rows leaves none of them to the next.
+        let off = db.rows(&Query { name: "off", sql: "SELECT 10 / (3 - n) FROM generate_series(1, 5) n" }, &[]).await;
+        assert_eq!(off.unwrap_err(), Failed { query: "off", code: "22012".into() });
+        assert_eq!(one(5).await, 6);
 
         let c = db.connection().await.unwrap();
-        c.slots[0].broken.notify_one(); // as after a query that hung
+        for _ in 0..2 {
+            c.line.broken.notify_one(); // as after two queries that hung
+            sleep(Duration::from_millis(20)).await;
+        }
         drop(c);
+        let new = db.connection().await.unwrap();
         sleep(Duration::from_millis(20)).await;
-        assert_eq!(one(4).await, 5); // on a new connection
+        assert!(!new.line.client.is_closed()); // only the old one has to go
+        drop(new);
+        assert_eq!(one(4).await, 5);
         assert_eq!(db.slots[0].busy.load(Ordering::Relaxed), 0);
+    }
+
+    /// The API changes the tables while we read them.
+    #[tokio::test]
+    async fn a_migration_and_our_queries_leave_each_other_alone() {
+        let Some(config) = for_tests() else { return };
+        const READ: Query = Query { name: "read", sql: "SELECT a.id FROM zk_test_a a JOIN zk_test_b b USING (id)" };
+        let (api, connection) = config.connect(NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let run = async |sql: &str| api.batch_execute(sql).await.unwrap();
+        run("SET deadlock_timeout = '3s'").await; // a busy machine can stand still for two
+        run("DROP TABLE IF EXISTS zk_test_a, zk_test_b").await;
+        run("CREATE TABLE zk_test_a AS SELECT 7 AS id; CREATE TABLE zk_test_b AS SELECT 7 AS id").await;
+        let db = Db::start(&config, 1);
+        let read = || {
+            let db = db.clone();
+            tokio::spawn(async move { db.rows(&READ, &[]).await.unwrap().remove(0) })
+        };
+        assert_eq!(read().await.unwrap().get::<_, i32>(0), 7);
+        run("ALTER TABLE zk_test_a ALTER COLUMN id TYPE int8").await;
+        assert_eq!(read().await.unwrap().get::<_, i64>(0), 7);
+        // The tables in the opposite order, and a second's work in between.
+        run("BEGIN; ALTER TABLE zk_test_b ADD COLUMN x int").await;
+        let waits = read();
+        sleep(Duration::from_millis(1200)).await;
+        run("ALTER TABLE zk_test_a ADD COLUMN x int; COMMIT").await;
+        assert_eq!(waits.await.unwrap().get::<_, i64>(0), 7);
+        run("DROP TABLE zk_test_a, zk_test_b").await;
+    }
+
+    #[tokio::test]
+    async fn keeps_statements_ready_unless_a_pooler_is_in_between() {
+        let Some(config) = for_tests() else { return };
+        const ADD: Query = Query { name: "add", sql: "SELECT $1::int8 + 1" };
+        const READY: Query = Query { name: "ready", sql: "SELECT count(*) FROM pg_prepared_statements" };
+        async fn ready(config: &Config) -> i64 {
+            let c = Db::start(config, 1).connection().await.unwrap();
+            for n in [1i64, 2] {
+                assert_eq!(c.rows(&ADD, &[(&n, Type::INT8)]).await.unwrap()[0].get::<_, i64>(0), n + 1);
+            }
+            assert_eq!(c.rows(&ADD, &[(&i64::MAX, Type::INT8)]).await.unwrap_err().code, "22003");
+            assert_eq!(c.rows(&ADD, &[(&3i64, Type::INT8)]).await.unwrap()[0].get::<_, i64>(0), 4);
+            c.rows(&READY, &[]).await.unwrap()[0].get(0)
+        }
+        assert_eq!(ready(&config).await, 2);
+        assert_eq!(ready(&pooled(&config).await).await, 0);
+    }
+
+    /// The same database behind something that has a process id of its own.
+    async fn pooled(config: &Config) -> Config {
+        use tokio::io::{AsyncWriteExt, copy};
+        use tokio::net::{TcpListener, TcpStream};
+        let tokio_postgres::config::Host::Tcp(host) = config.get_hosts()[0].clone() else { panic!("a host") };
+        let to = (host, config.get_ports().first().copied().unwrap_or(5432));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut from_us, mut to_us) = listener.accept().await.unwrap().0.into_split();
+            let (mut from_db, mut to_db) = TcpStream::connect(to).await.unwrap().into_split();
+            tokio::spawn(async move { copy(&mut from_us, &mut to_db).await });
+            let mut buffer = [0; 4096];
+            loop {
+                let n = from_db.read(&mut buffer).await.unwrap_or(0);
+                // BackendKeyData: K, its length, the process id, a key.
+                if let Some(at) = buffer[..n].windows(5).position(|w| w == b"K\0\0\0\x0c") {
+                    buffer[at + 8] ^= 1;
+                }
+                if n == 0 || to_us.write_all(&buffer[..n]).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut pooled = Config::new();
+        pooled.host("127.0.0.1").port(port).user(config.get_user().unwrap()).password(config.get_password().unwrap());
+        pooled.dbname(config.get_dbname().unwrap());
+        pooled
     }
 
     #[tokio::test]
@@ -241,7 +562,45 @@ mod tests {
         let db = Db::start(&config, 1);
         let sql = "SELECT t::timestamptz FROM unnest(ARRAY['2026-12-22 12:41:58.776999+00','1969-12-31 23:59:59.9995+00']) t";
         let rows = db.rows(&Query { name: "times", sql }, &[]).await.unwrap();
-        let times: Vec<String> = rows.iter().map(|r| crate::time::iso(r.get::<_, Millis>(0).0)).collect();
-        assert_eq!(times, ["2026-12-22T12:41:58.776Z", "1969-12-31T23:59:59.999Z"]);
+        let times: Vec<Millis> = rows.iter().map(|r| r.get(0)).collect();
+        assert_eq!(serde_json::to_string(&times).unwrap(), r#"["2026-12-22T12:41:58.776Z","1969-12-31T23:59:59.999Z"]"#);
+        // And back.
+        for time in times {
+            let rows = db.rows(&Query { name: "back", sql: "SELECT $1" }, &[(&time, Type::TIMESTAMPTZ)]).await.unwrap();
+            assert_eq!(rows[0].get::<_, Millis>(0), time);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_that_does_not_fit_is_an_error() {
+        let Some(config) = for_tests() else { return };
+        let db = Db::start(&config, 1);
+        let ids = async |sql| db.ids::<Vec<i64>>(&Query { name: "ids", sql }, &[]).await.map_err(|e| e.query);
+        assert_eq!(ids("SELECT * FROM generate_series(1::int8, 3)").await, Ok(vec![1, 2, 3]));
+        for sql in ["SELECT 1::int4", "SELECT NULL::int8"] {
+            assert_eq!(ids(sql).await, Err("reading a row"), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_rows_into_structs() {
+        row! {
+            #[derive(Serialize)]
+            struct Thing { id: crate::id::Id, name: Option<String>, about: Json }
+        }
+        let Some(config) = for_tests() else { return };
+        let db = Db::start(&config, 1);
+        let things = Query {
+            name: "things",
+            sql: r#"SELECT id::int8, name, '{"b": [1.50, null], "a": "x y"}'::jsonb AS about FROM (VALUES (1, 'one'), (2, NULL)) t (id, name)"#,
+        };
+        let all: Vec<Thing> = db.all(&things, []).await.unwrap();
+        let about = r#""about":{"a":"x y","b":[1.5,null]}"#;
+        assert_eq!(serde_json::to_string(&all).unwrap(), format!(r#"[{{"id":"1","name":"one",{about}}},{{"id":"2","name":null,{about}}}]"#));
+        let c = db.connection().await.unwrap();
+        assert!(c.one::<Thing, 0>(&Query { name: "none", sql: "SELECT 1::int8 AS id, '' AS name, '1'::jsonb AS about LIMIT 0" }, []).await.unwrap().is_none());
+        for sql in ["SELECT 1::int8 AS id, '1'::jsonb AS about, '' AS name", "SELECT 1::int8 AS id, '' AS name", "SELECT 1 AS id, '' AS name, '1'::jsonb AS about"] {
+            assert_eq!(c.all::<Thing, 0>(&Query { name: "other", sql }, []).await.err().unwrap().query, "other", "{sql}");
+        }
     }
 }

@@ -78,6 +78,16 @@
 	}
 }
 
+# The api, for everything but /gateway. A connection it refuses is tried again
+# for two seconds: it may be starting. A request that was sent is only repeated
+# if it is a GET.
+(api) {
+	reverse_proxy api:3000 {
+		lb_try_duration 2s
+		header_up X-Real-IP {client_ip}
+	}
+}
+
 # Listen on the configured HTTP port for ANY host header. This is the right
 # default for self-hosted use because the same install is hit by multiple
 # names: localhost from the box itself, the LAN IP from other machines, an
@@ -205,9 +215,7 @@
 			file_server
 		}
 		# Not on disk → let the API handle it (current behavior).
-		reverse_proxy api:3000 {
-			header_up X-Real-IP {client_ip}
-		}
+		import api
 	}
 
 	# ── API ────────────────────────────────────────────────────────────
@@ -216,15 +224,26 @@
 
 	@api path /api/* /health
 	handle @api {
-		reverse_proxy api:3000 {
-			# Pass through the original Host so the API can compute absolute
-			# URLs for invite links, CDN URLs, etc.
-			header_up X-Real-IP {client_ip}
-		}
+		import api
 	}
 
+	# The api holds the apps' live connections, unless the Rust gateway does
+	# (docs/GATEWAY.md): GATEWAY_PROFILE is COMPOSE_PROFILES from .env. It is read
+	# with {env.…} for each request, not pasted in with {$…}: a typo there then
+	# means "the api", where the other way it would keep Caddy from starting.
+	# Several ports, because Caddy can hold about 28,000 connections to one.
 	@gateway path /gateway
 	handle @gateway {
+		@rust expression `("," + {env.GATEWAY_PROFILE} + ",").contains(",gateway,")`
+		@canary expression `("," + {env.GATEWAY_PROFILE} + ",").contains(",gateway-canary,") && (" " + {env.GATEWAY_CANARY_IPS} + " ").contains(" " + {client_ip} + " ")`
+		reverse_proxy @rust gateway:4000 gateway:4001 gateway:4002 gateway:4003 {
+			lb_policy round_robin
+			header_up X-Real-IP {client_ip}
+		}
+		reverse_proxy @canary gateway:4000 gateway:4001 gateway:4002 gateway:4003 {
+			lb_policy round_robin
+			header_up X-Real-IP {client_ip}
+		}
 		reverse_proxy api:3000 {
 			# Long-running websocket connection. Caddy upgrades automatically
 			# when the client sends Upgrade: websocket — explicit transport

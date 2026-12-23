@@ -265,6 +265,12 @@ impl Conn {
         self.wake.notify_one();
     }
 
+    /// End it for the client too. A sign-in under way may hold on to it for a
+    /// while yet.
+    pub fn hang_up(&self) {
+        let _ = socket2::SockRef::from(&self.stream).shutdown(Shutdown::Both);
+    }
+
     fn list(self: &Rc<Self>, s: &mut Socket) {
         if !std::mem::replace(&mut s.listed, true) {
             self.flushing.now.borrow_mut().push(self.clone());

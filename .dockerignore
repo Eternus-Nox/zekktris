@@ -48,3 +48,6 @@
 .git
 .gitignore
 .github
+
+# What the old wrapper app left behind in folders that had it.
+/apps/web/android

@@ -17,6 +17,11 @@
 # real failure, and only then is the rest started.
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Else Docker notes in every image when it was built, and one that hasn't
+# changed counts as new: its container would be replaced by every update, and
+# with the proxy or the gateway go the live connections of everybody.
+export BUILDX_NO_DEFAULT_ATTESTATIONS=1
+
 # True while that handover is still going.
 handover_running() {
     local last
@@ -76,4 +81,19 @@ wait_for_api() {
         [[ $hold -eq 1 || $t -lt $deadline ]] || return 1
         sleep 3
     done
+}
+
+# Everything else, once the api is healthy → 0 if all of it was started.
+# A site that looks fine and gets no live events would be the worst end of an
+# update. So if the Rust gateway is on (docs/GATEWAY.md) and doesn't come up,
+# the api takes the connections, and what waited for it is started without it.
+start_the_rest() {
+    local failed=0 gateway as="${DOCKER:-docker}"
+    gateway="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/gateway.sh"
+    $COMPOSE up -d || failed=1
+    # A rollback can have led to a version that has no gateway.
+    if [[ -f "$gateway" ]] && ! ${as%docker} bash "$gateway" verify; then
+        failed=0; $COMPOSE up -d || failed=1
+    fi
+    return $failed
 }

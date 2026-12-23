@@ -10,7 +10,6 @@ publish.workspace = true
 ahash = "0.8.17"
 base64 = "0.23.1"
 bytes = "1.12.2"
-getrandom = "0.4.4"
 hmac = "0.13.0"
 httparse = "1.10.1"
 itoa = "1.0.19"

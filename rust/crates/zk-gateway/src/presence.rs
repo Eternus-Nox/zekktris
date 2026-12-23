@@ -26,7 +26,7 @@
 use crate::bus::{Audience, Event, OwnStatus};
 use zk_core::id::Id;
 use crate::common::{Rarely, warn_rarely};
-use zk_core::db::{Db, Failed, Params, Query};
+use zk_core::db::{self, Db, Failed, Params, Query};
 use crate::hub::{Device, Keep, SessionId, own_status};
 use zk_core::json;
 use crate::leavers::{LIST, Leavers, Verdict};
@@ -154,6 +154,7 @@ impl Someone {
             && self.settle_at.get().is_none()
             && self.recheck_at.get().is_none()
             && !self.new_legacy_session.get()
+            && !self.unsure.get()
             && !self.busy.get()
     }
 }
@@ -339,7 +340,8 @@ impl Shard {
         if !someone.busy.replace(true) {
             let shard = self.clone();
             spawn_local(async move {
-                loop {
+                while !someone.asks.borrow().is_empty() {
+                    let _turn = shard.all.status_turns.acquire().await;
                     let Some(ask) = someone.asks.borrow_mut().pop_front() else { break };
                     if let Err(e) = shard.work_out(user, &someone, &ask).await {
                         someone.unsure.set(true); // the next beat tries again
@@ -455,7 +457,8 @@ impl Shard {
 
     async fn read_row(&self, user: i64) -> Result<Option<Row>, Failed> {
         let rows = self.all.db.rows(&ROW, &[(&user, Type::INT8)]).await?;
-        Ok(rows.first().and_then(|r| row(r.get(0), r.get(1), r.get(2))))
+        let Some(r) = rows.first() else { return Ok(None) };
+        Ok(row(r.try_get(0)?, r.try_get(1)?, r.try_get(2)?))
     }
 
     /// Tell whoever has to know, once it is worked out.
@@ -525,8 +528,7 @@ impl Shard {
             None => {
                 let db = &self.all.db;
                 let user: Params<'_> = &[(&user, Type::INT8)];
-                let (guilds, dms) = tokio::try_join!(db.rows(&GUILDS_OF, user), db.rows(&DMS_OF, user))?;
-                (guilds.iter().map(|r| r.get(0)).collect(), dms.iter().map(|r| r.get(0)).collect())
+                tokio::try_join!(db.ids(&GUILDS_OF, user), db.ids(&DMS_OF, user))?
             }
         };
         Ok(Audience::Presence { guild_ids: ids(guilds), dm_channel_ids: ids(dms), user_ids, own: Some(own) })
@@ -612,10 +614,9 @@ impl Shard {
 
     async fn judge_leavers(self: Rc<Self>, users: Vec<i64>) {
         for users in users.chunks(1000) {
-            let Ok(rows) = self.all.db.rows(&IN_VOICE, &[(&users, Type::INT8_ARRAY)]).await else {
+            let Ok(in_voice) = self.all.db.ids::<AHashSet<i64>>(&IN_VOICE, &[(&users, Type::INT8_ARRAY)]).await else {
                 break; // in a second, again
             };
-            let in_voice: AHashSet<i64> = rows.iter().map(|r| r.get(0)).collect();
             let elsewhere = self.connected_elsewhere(&in_voice).await;
             if self.all.is_stopping() {
                 break;
@@ -717,6 +718,9 @@ impl Shard {
                 commands.push(&["HSET", &key(*user), &self.all.me, &entry]);
                 commands.push(&["PEXPIRE", &key(*user), "90000"]);
                 written.push((*user, someone));
+            } else if someone.unsure.take() {
+                // They have left. The row may say so and nobody been told.
+                self.recompute(*user);
             } else {
                 self.forget_if_idle(*user, &someone);
             }
@@ -742,8 +746,8 @@ impl Shard {
         // counts on being so.
         let users: Vec<i64> = written.iter().map(|(u, _)| *u).collect();
         let Ok(rows) = self.all.db.rows(&ROWS, &[(&users, Type::INT8_ARRAY)]).await else { return };
-        for r in &rows {
-            let (user, now) = (r.get(0), row(r.get(1), r.get(2), r.get(3)));
+        let read = |r: &db::Row| Ok::<_, Failed>((r.try_get(0)?, row(r.try_get(1)?, r.try_get(2)?, r.try_get(3)?)));
+        for (user, now) in rows.iter().flat_map(read) {
             let told = self.people.all.borrow().get(&user).and_then(|p| p.told.get());
             let says = now.map(|r| (r.status.to_others(), r.shown_pick()));
             if told.is_some() && says.is_some() && says != told {
@@ -834,9 +838,8 @@ impl Shard {
                     commands.push(&["PEXPIRE", &key(*user), "90000"]);
                 }
             }
-            if let Ok(rows) = self.all.db.rows(&IN_VOICE, &[(&block, Type::INT8_ARRAY)]).await {
-                for r in &rows {
-                    let user: i64 = r.get(0);
+            if let Ok(in_voice) = self.all.db.ids::<Vec<i64>>(&IN_VOICE, &[(&block, Type::INT8_ARRAY)]).await {
+                for user in in_voice {
                     let since = self.people.leavers.borrow().since(user).unwrap_or(unix_ms() as i64);
                     commands.push(&["HSET", LIST, &user.to_string(), &since.to_string()]);
                 }
@@ -869,4 +872,91 @@ async fn write_row(db: &Db, user: i64, old: Row, d: &Decision) -> Result<bool, F
 
 fn row(status: &str, picked: &str, automatic: bool) -> Option<Row> {
     Some(Row { status: Status::parse(status)?, picked: Status::parse(picked)?, automatic })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::common::{Common, ToShard};
+    use crate::config::Config;
+    use crate::guilds::Guilds;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::task::LocalSet;
+    use tokio::time::timeout;
+    use zk_core::{db, redis};
+
+    /// A shard with the test database, after these rows are in it, and without
+    /// Redis.
+    pub async fn shard(rows: &'static str) -> Option<(Rc<Shard>, Events)> {
+        Some(shard_with(&db::for_tests()?, &[rows]).await)
+    }
+
+    async fn shard_with(config: &db::Config, first: &[&'static str]) -> (Rc<Shard>, Events) {
+        let database = Db::start(config, 3);
+        for sql in first {
+            database.rows(&Query { name: "test rows", sql }, &[]).await.unwrap();
+        }
+        let set = |name: &str| match name {
+            "DATABASE_URL" | "REDIS_URL" => Some("not used".into()),
+            "JWT_SECRET" => Some("0123456789abcdef0123456789abcdef".into()),
+            _ => None,
+        };
+        let cache = redis::Redis::start(redis::Address::parse("redis://127.0.0.1:1").unwrap());
+        let (guilds, config) = (Guilds::start(database.clone(), Arc::default()), Config::read(set).unwrap());
+        let all = Common::new(config, Default::default(), String::new(), database, cache, guilds, Arc::default(), 9);
+        let (inbox, events) = unbounded_channel();
+        all.set_shards(vec![inbox]);
+        (Shard::new(0, Arc::new(all)), Events(events))
+    }
+
+    /// What the shard tells everyone.
+    pub struct Events(UnboundedReceiver<ToShard>);
+
+    impl Events {
+        /// Waits for one with this in it.
+        pub async fn bring(&mut self, text: &str) {
+            let find = async {
+                while let Some(what) = self.0.recv().await {
+                    if matches!(what, ToShard::Event(e) if &*e.name == text || e.data().is_some_and(|d| d.contains(text))) {
+                        return;
+                    }
+                }
+            };
+            timeout(Duration::from_secs(5), find).await.expect(text);
+        }
+    }
+
+    #[tokio::test]
+    async fn others_hear_of_a_leaver_though_writing_it_seemed_to_fail() {
+        let rows = "INSERT INTO users (id, email, username, display_name, password_hash, status) \
+                    VALUES (101, '101', '101', '', '', 'offline') ON CONFLICT (id) DO UPDATE SET status = 'offline'";
+        let Some((shard, mut events)) = shard(rows).await else { return };
+        let someone = shard.people.of(101);
+        someone.told.set(Some((Status::Online, Status::Online)));
+        someone.unsure.set(true); // as after an error
+        shard.forget_if_idle(101, &someone);
+        let beat = async {
+            shard.beat_for(&[101]).await;
+            events.bring(r#"{"user_id":"101","status":"offline"}"#).await;
+        };
+        LocalSet::new().run_until(beat).await;
+    }
+
+    /// As 45 seconds after the line to this server was cut.
+    #[tokio::test]
+    async fn many_who_leave_at_once_hold_nobody_up() {
+        let Some(mut config) = db::for_tests() else { return };
+        config.options("-c search_path=zk_test_crowd,public");
+        let slow = "CREATE VIEW users AS SELECT id, 'online' status, 'online' chosen_status, false chosen_status_auto \
+                    FROM generate_series(1::int8, 1) id WHERE pg_sleep(0.01) IS NOT NULL";
+        let first = ["DROP SCHEMA IF EXISTS zk_test_crowd CASCADE", "CREATE SCHEMA zk_test_crowd", slow];
+        let (shard, _) = shard_with(&config, &first).await;
+        let someone_else = async {
+            (1..=3000).for_each(|user| shard.recompute(user));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let question = Query { name: "else", sql: "SELECT 1" };
+            timeout(Duration::from_secs(5), shard.all.db.rows(&question, &[])).await.expect("an answer").unwrap();
+        };
+        LocalSet::new().run_until(someone_else).await;
+    }
 }

@@ -23,6 +23,19 @@ pub fn iso(unix_ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{ms:03}Z")
 }
 
+/// The other way round. `None` for a time written in another way, and for one
+/// that there isn't (nor is there a year 0, for Postgres).
+pub fn from_iso(text: &str) -> Option<i64> {
+    let number = |at: std::ops::Range<usize>| text.get(at)?.parse::<u32>().ok().map(i64::from);
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    // `days_from_civil`: a year begins in March.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + day - 1 - 719_468;
+    let ms = (((days * 24 + number(11..13)?) * 60 + number(14..16)?) * 60 + number(17..19)?) * 1000 + number(20..23)?;
+    (year > 0 && iso(ms) == text).then_some(ms)
+}
+
 /// Year, month and day of a day counted from 1970-01-01. (Howard Hinnant's
 /// `civil_from_days`.)
 fn date(days: i64) -> (i64, i64, i64) {
@@ -52,6 +65,22 @@ mod tests {
             (-1, "1969-12-31T23:59:59.999Z"),
         ] {
             assert_eq!(iso(ms), want);
+            assert_eq!(from_iso(want), Some(ms));
+        }
+    }
+
+    #[test]
+    fn reads_only_what_it_writes() {
+        for days in -800_000..2_900_000 {
+            let ms = days * 86_400_000 + 3_723_004;
+            assert_eq!(from_iso(&iso(ms)), (days >= -719_162).then_some(ms), "{}", iso(ms));
+        }
+        for text in [
+            "", "2026", "2026-12-22", "2026-12-22T07:05:09Z", "2026-12-22T07:05:09.040+00:00", "2026-12-22 07:05:09.040Z", "2026-02-29T00:00:00.000Z",
+            "2026-13-01T00:00:00.000Z", "2026-00-01T00:00:00.000Z", "2026-12-22T24:00:00.000Z", "2026-12-22T07:05:60.000Z", "2026-12-22T07:05:09.040Zé",
+            "+026-12-22T07:05:09.040Z", "2026-12-22T07:05:09.04éZ", "99999-12-22T07:05:09.040Z",
+        ] {
+            assert_eq!(from_iso(text), None, "{text}");
         }
     }
 }

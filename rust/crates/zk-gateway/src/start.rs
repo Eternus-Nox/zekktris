@@ -1,13 +1,13 @@
 //! Starting, running and stopping the whole.
 
 use crate::bus;
-use crate::common::{Common, Timing, ToShard, random_uuid};
+use crate::common::{Common, Timing, ToShard};
 use crate::config::Config;
 use zk_core::db::{self, Db, Query};
 use crate::feed::Feed;
 use crate::guilds::{Guilds, Position};
 use crate::health::Step;
-use zk_core::log;
+use zk_core::{log, random};
 use zk_core::redis::{self, Address, Commands, Redis};
 use crate::{person, presence, receipts, refresh};
 use crate::shard::Shard;
@@ -104,7 +104,7 @@ async fn serve(config: Config, timing: Timing, files: usize) -> i32 {
             return 1;
         }
     };
-    let me = random_uuid();
+    let me = random::uuid();
     let position = Arc::new(Position::default());
     // Two connections of their own for permissions: a storm of sign-ins must
     // not hold those up.
@@ -176,6 +176,7 @@ async fn serve(config: Config, timing: Timing, files: usize) -> i32 {
         while threads.iter().any(|t| !t.is_finished()) {
             sleep(Duration::from_millis(20)).await;
         }
+        all.goodbye().await;
         let _ = all.redis.ask(&["HDEL", STATS, &all.me], Duration::from_secs(1)).await;
     });
     if stopped.await.is_err() {
@@ -263,17 +264,23 @@ async fn start_up(all: &Arc<Common>, redis_address: Address) -> bool {
         sleep(Duration::from_millis(20)).await;
     }
     // Before anyone is let in: whoever comes back is taken off the list.
-    if let Ok(rows) = all.db.rows(&ALL_IN_VOICE, &[]).await {
-        let people: Arc<[i64]> = rows.iter().map(|r| r.get(0)).collect();
-        log!(Info, "gateway: people in voice at the start", count = people.len());
-        all.to_all(|| ToShard::InVoice(people.clone()));
-    }
-    if let Ok(rows) = all.db.rows(&AUTOMATIC, &[]).await {
-        let people: Arc<[i64]> = rows.iter().map(|r| r.get(0)).collect();
-        all.to_all(|| ToShard::Recheck(people.clone()));
-    }
+    let people = all_ids(&all.db, &ALL_IN_VOICE).await;
+    log!(Info, "gateway: people in voice at the start", count = people.len());
+    all.to_all(|| ToShard::InVoice(people.clone()));
+    let people = all_ids(&all.db, &AUTOMATIC).await;
+    all.to_all(|| ToShard::Recheck(people.clone()));
     all.health.at(Step::Running);
     true
+}
+
+/// Asks until there is an answer: nobody would look for these people later.
+async fn all_ids(db: &Db, query: &Query) -> Arc<[i64]> {
+    loop {
+        if let Ok(ids) = db.ids(query, &[]).await {
+            return ids;
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Run every statement there is, on nobody. That fails if a table or a column
@@ -294,12 +301,12 @@ async fn background(all: Arc<Common>) {
     let mut second = interval(Duration::from_secs(1));
     second.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut n = 0u64;
+    // Not in the first minute: the people this one's predecessor had are still
+    // on their way back.
+    let mut look_at = all.timing.boot_grace_ms;
     loop {
         second.tick().await;
         n += 1;
-        if n.is_multiple_of(5) {
-            all.publish_tick();
-        }
         if n % 15 == 1 {
             let c = &all.counters;
             let (open, users) = (c.connections.load(Relaxed), c.users.load(Relaxed));
@@ -307,9 +314,8 @@ async fn background(all: Arc<Common>) {
             let write = Commands::one(&["HSET", STATS, &all.me, &stats]).and(&["PEXPIRE", STATS, "90000"]);
             drop(all.redis.send(write, Duration::ZERO));
         }
-        // Not in the first minute: the people this one's predecessor had are
-        // still on their way back.
-        if n.is_multiple_of(30) && ticks_ms() >= all.timing.boot_grace_ms {
+        if ticks_ms() >= look_at {
+            look_at = ticks_ms() + 30_000;
             tokio::spawn(find_present(all.clone()));
         }
         if n.is_multiple_of(60) {
@@ -329,8 +335,7 @@ async fn background(all: Arc<Common>) {
 async fn find_present(all: Arc<Common>) {
     let mut after = 0i64;
     loop {
-        let Ok(rows) = all.db.rows(&PRESENT, &[(&after, Type::INT8)]).await else { return };
-        let people: Arc<[i64]> = rows.iter().map(|r| r.get(0)).collect();
+        let Ok(people) = all.db.ids::<Arc<[i64]>>(&PRESENT, &[(&after, Type::INT8)]).await else { return };
         let Some(last) = people.last() else { return };
         after = *last;
         all.to_all(|| ToShard::Sweep(people.clone()));
@@ -354,4 +359,19 @@ pub fn healthcheck() -> bool {
         Ok(answer)
     };
     ask().is_ok_and(|a| a.starts_with("HTTP/1.1 200 "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn asks_again_when_the_database_fails() {
+        let Some(config) = db::for_tests() else { return };
+        // Divides by zero while the connection is new.
+        let sql = "SELECT 7 / (clock_timestamp() > backend_start + interval '0.5 seconds')::int::int8 \
+                   FROM pg_stat_activity WHERE pid = pg_backend_pid()";
+        let found = all_ids(&Db::start(&config, 1), &Query { name: "later", sql }).await;
+        assert_eq!(found[..], [7]);
+    }
 }

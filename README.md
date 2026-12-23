@@ -101,9 +101,9 @@ zekktris/
 │   └── tsconfig/           # shared TS configs
 ├── ios-native/            # native SwiftUI iOS client (see its README)
 ├── desktop/               # Electron desktop shell
-├── rust/                  # our own programs in Rust: zk-media (pictures), zk-gateway
+├── rust/                  # our own programs in Rust: zk-media (pictures), zk-gateway, zk-server
 ├── ops/
-│   ├── Dockerfile.api      # multi-stage: zk-media → one bundled file → Node
+│   ├── Dockerfile.api      # multi-stage: our Rust programs → one bundled file → Node
 │   ├── Dockerfile.web      # multi-stage: vite build → Caddy with SPA baked in
 │   ├── Caddyfile           # reverse proxy + SPA host + /livekit proxy
 │   └── caddy-modes/        # TLS_MODE / EDGE_PROXY variants imported by the Caddyfile
