@@ -1,18 +1,17 @@
-//! What those see who keep order in a server (apps/api/src/routes/guilds.ts).
+//! For those who keep order in a server (apps/api/src/routes/guilds.ts).
+
+mod automod;
+mod reports;
 
 use crate::lists::distinct;
 use crate::people::{PublicUser, people};
 use crate::refusal::Refusal;
 use crate::request::{Answer, Cx, ok, ok_with};
-use crate::rights::{
-    ADMINISTRATOR, BAN_MEMBERS, KICK_MEMBERS, MANAGE_GUILD, MANAGE_MESSAGES, MANAGE_ROLES, MODERATE_MEMBERS, Permission, READ_MESSAGE_HISTORY,
-    VIEW_AUDIT_LOG, in_server, view,
-};
+use crate::rights::{BAN_MEMBERS, MANAGE_ROLES, Permission, VIEW_AUDIT_LOG, in_server};
 use crate::routes::{Route, routes};
 use crate::signin::person;
 use serde::Serialize;
 use std::sync::Arc;
-use tokio::try_join;
 use zk_core::db::{Connection, Json, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
@@ -21,9 +20,13 @@ pub const ROUTES: &[Route] = routes![
     GET "/api/v1/guilds/:guildId/bans" => person(bans),
     GET "/api/v1/guilds/:guildId/audit-log" => person(audit_log),
     GET "/api/v1/guilds/:guildId/audit-log/export" => person(whole_audit_log),
-    GET "/api/v1/guilds/:guildId/automod-rules" => person(automod_rules),
+    GET "/api/v1/guilds/:guildId/automod-rules" => person(automod::all),
+    POST "/api/v1/guilds/:guildId/automod-rules" => person(automod::add),
+    PATCH "/api/v1/guilds/:guildId/automod-rules/:ruleId" => person(automod::change),
+    DELETE "/api/v1/guilds/:guildId/automod-rules/:ruleId" => person(automod::remove),
     GET "/api/v1/guilds/:guildId/reaction-roles" => person(reaction_roles),
-    GET "/api/v1/guilds/:guildId/reports" => person(reports),
+    GET "/api/v1/guilds/:guildId/reports" => person(reports::all),
+    POST "/api/v1/guilds/:guildId/reports" => person(reports::file),
 ];
 
 /// The server in the path, for someone who may do one of these things in it.
@@ -150,42 +153,7 @@ async fn whole_audit_log(cx: &Cx, me: Id) -> Answer {
     ok(&WholeLog { exported_at: Millis::now(), guild_id, truncated, entries: with_actors(&db, stored).await? })
 }
 
-// ── Rules, and roles for a reaction ─────────────────────────────────────────
-
-row! {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct AutomodRule {
-        id: Id,
-        guild_id: Id,
-        name: String,
-        rule_type: String,
-        enabled: bool,
-        patterns: Json,
-        threshold: Option<i32>,
-        window_seconds: Option<i32>,
-        action: String,
-        timeout_seconds: Option<i32>,
-        exempt_role_ids: Json,
-        exempt_channel_ids: Json,
-        created_at: Millis,
-        updated_at: Millis,
-    }
-}
-
-const AUTOMOD_RULES: Query = Query {
-    name: "automod rules",
-    sql: "
-SELECT id, guild_id, name, rule_type, enabled, patterns, threshold, window_seconds, action, timeout_seconds, exempt_role_ids, exempt_channel_ids,
-  created_at, updated_at
-FROM automod_rules WHERE guild_id = $1 ORDER BY id",
-};
-
-async fn automod_rules(cx: &Cx, me: Id) -> Answer {
-    let (db, guild) = server_for(cx, me, &[MANAGE_GUILD]).await?;
-    let rules: Vec<AutomodRule> = db.all(&AUTOMOD_RULES, [(&guild, Type::INT8)]).await?;
-    ok_with("rules", &rules)
-}
+// ── Roles for a reaction ────────────────────────────────────────────────────
 
 row! {
     #[derive(Serialize)]
@@ -202,93 +170,4 @@ async fn reaction_roles(cx: &Cx, me: Id) -> Answer {
     let (db, guild) = server_for(cx, me, &[MANAGE_ROLES]).await?;
     let items: Vec<ReactionRole> = db.all(&REACTION_ROLES, [(&guild, Type::INT8)]).await?;
     ok_with("items", &items)
-}
-
-// ── Reports ─────────────────────────────────────────────────────────────────
-
-/// Whoever may do one of these is a moderator.
-const MODERATORS: &[Permission] = &[MANAGE_MESSAGES, KICK_MEMBERS, BAN_MEMBERS, MODERATE_MEMBERS, MANAGE_GUILD];
-
-row! {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct StoredReport {
-        id: Id,
-        guild_id: Id,
-        #[serde(skip)]
-        reporter_id: Option<Id>,
-        target_type: String,
-        #[serde(skip)]
-        target_user_id: Option<Id>,
-        message_id: Option<Id>,
-        channel_id: Option<Id>,
-        message_content: Option<String>,
-        reason: String,
-        details: Option<String>,
-        status: String,
-        handled_by_id: Option<Id>,
-        handled_at: Option<Millis>,
-        resolution_note: Option<String>,
-        created_at: Millis,
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Report {
-    #[serde(flatten)]
-    stored: StoredReport,
-    reporter: Option<Arc<PublicUser>>,
-    target_user: Option<Arc<PublicUser>>,
-}
-
-const REPORTS: Query = Query {
-    name: "reports",
-    sql: "
-SELECT id, guild_id, reporter_id, target_type, target_user_id, message_id, channel_id, message_content, reason, details, status, handled_by_id,
-  handled_at, resolution_note, created_at
-FROM reports
-WHERE guild_id = $1 AND ($2 = 'all' OR status = $2) AND ($3::text IS NULL OR target_type = $3) AND id < $4
-ORDER BY id DESC LIMIT $5",
-};
-
-row! {
-    struct Open { reports: i64 }
-}
-
-const OPEN: Query = Query { name: "open reports", sql: "SELECT count(*) AS reports FROM reports WHERE guild_id = $1 AND status = 'open'" };
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Reports {
-    reports: Vec<Report>,
-    open_count: i64,
-}
-
-async fn reports(cx: &Cx, me: Id) -> Answer {
-    let guild = cx.path_id("guildId")?;
-    let mut query = cx.query();
-    let status = query.maybe_one_of("status", &["open", "resolved", "dismissed", "all"]).unwrap_or("open");
-    let about = query.maybe_one_of("targetType", &["message", "user"]);
-    let before = query.maybe_id("before").unwrap_or(Id(i64::MAX));
-    let limit = query.maybe_number("limit", 1..=100).unwrap_or(50);
-    query.done()?;
-
-    let (db, _) = server_for(cx, me, MODERATORS).await?;
-    let which = [(&guild as _, Type::INT8), (&status as _, Type::TEXT), (&about as _, Type::TEXT), (&before as _, Type::INT8), (&limit as _, Type::INT8)];
-    let (stored, open) = try_join!(db.all(&REPORTS, which), db.one(&OPEN, [(&guild, Type::INT8)]))?;
-    let (mut stored, open): (Vec<StoredReport>, Option<Open>) = (stored, open);
-    // What a reported message said is only for those who can read it where it
-    // was written.
-    if stored.iter().any(|r| r.message_content.is_some()) {
-        let view = view(&db, guild, me, Some(READ_MESSAGE_HISTORY)).await?;
-        let reads = |channel: Option<Id>| view.as_ref().is_some_and(|v| v.rights.may(ADMINISTRATOR) || channel.is_some_and(|c| v.channels.contains(&c)));
-        for report in &mut stored {
-            report.message_content.take_if(|_| !reads(report.channel_id));
-        }
-    }
-    let people = people(&db, &distinct(stored.iter().flat_map(|r| [r.reporter_id, r.target_user_id]))).await?;
-    let person = |id: Option<Id>| id.and_then(|id| people.get(&id).cloned());
-    let reports = stored.into_iter().map(|stored| Report { reporter: person(stored.reporter_id), target_user: person(stored.target_user_id), stored }).collect();
-    ok(&Reports { reports, open_count: open.map_or(0, |o| o.reports) })
 }

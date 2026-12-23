@@ -12,6 +12,8 @@ extern crate zk_core;
 mod about;
 mod app;
 mod areas;
+mod audit;
+mod changes;
 mod channels;
 mod config;
 mod dms;
@@ -24,6 +26,7 @@ mod lists;
 mod locks;
 mod messages;
 mod mutes;
+mod names;
 mod pass_on;
 mod people;
 mod pictures;
@@ -36,6 +39,7 @@ mod rules;
 mod signin;
 mod start;
 mod upload;
+mod words;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

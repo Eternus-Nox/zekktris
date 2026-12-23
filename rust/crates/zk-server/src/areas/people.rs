@@ -1,5 +1,8 @@
 //! Whoever asks, and the people they know (apps/api/src/routes/users.ts).
 
+mod nicknames;
+mod settings;
+
 use crate::people::people;
 use crate::perks;
 use crate::refusal::{not_found, unauthenticated};
@@ -7,7 +10,6 @@ use crate::request::{Answer, Cx, ok_with};
 use crate::routes::{Route, routes};
 use crate::signin::person;
 use serde::Serialize;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::try_join;
 use zk_core::db::{Json, Millis, Query, Type};
@@ -16,10 +18,16 @@ use zk_core::row;
 
 pub const ROUTES: &[Route] = routes![
     GET "/api/v1/users/@me" => person(me),
-    GET "/api/v1/users/@me/voice-prefs" => person(voice_prefs),
-    GET "/api/v1/users/@me/notification-settings" => person(notification_settings),
+    GET "/api/v1/users/@me/voice-prefs" => person(settings::voice_prefs),
+    PATCH "/api/v1/users/@me/voice-prefs" => person(settings::set_voice_prefs),
+    GET "/api/v1/users/@me/notification-settings" => person(settings::notifications),
+    PUT "/api/v1/users/@me/notification-settings" => person(settings::set_notifications),
+    PATCH "/api/v1/users/@me/guild-order" => person(settings::order_servers),
+    PATCH "/api/v1/users/@me/guild-folders" => person(settings::sort_into_folders),
     GET "/api/v1/users/@me/relationships" => person(relationships),
-    GET "/api/v1/users/@me/dm-nicknames" => person(nicknames),
+    GET "/api/v1/users/@me/dm-nicknames" => person(nicknames::all),
+    PUT "/api/v1/users/@me/dm-nicknames/:targetId" => person(nicknames::give),
+    DELETE "/api/v1/users/@me/dm-nicknames/:targetId" => person(nicknames::take_back),
     GET "/api/v1/users/:id" => person(show),
 ];
 
@@ -96,39 +104,6 @@ FROM users u ",
 async fn me(cx: &Cx, me: Id) -> Answer {
     let found: Vec<Me> = cx.db.all(&ME, [(&me, Type::INT8)]).await?;
     ok_with("user", found.first().ok_or_else(|| unauthenticated("Account no longer exists"))?)
-}
-
-row! {
-    struct VoicePrefs { voice_prefs: Json }
-}
-
-const VOICE_PREFS: Query = Query {
-    name: "voice prefs",
-    sql: "SELECT coalesce((SELECT voice_prefs FROM users WHERE id = $1 AND deleted_at IS NULL), '{}') AS voice_prefs",
-};
-
-async fn voice_prefs(cx: &Cx, me: Id) -> Answer {
-    let found: Vec<VoicePrefs> = cx.db.all(&VOICE_PREFS, [(&me, Type::INT8)]).await?;
-    ok_with("voicePrefs", &found.first().map(|f| &f.voice_prefs))
-}
-
-row! {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct NotificationSetting { target_type: String, target_id: Id, level: String }
-}
-
-const NOTIFICATION_SETTINGS: Query = Query {
-    name: "notification settings",
-    sql: "
-SELECT o.target_type::text AS target_type, o.target_id, o.level::text AS level
-FROM notification_overrides o WHERE o.user_id = $1 ORDER BY o.target_type, o.target_id",
-};
-
-/// Where they want to hear more or less than usual.
-async fn notification_settings(cx: &Cx, me: Id) -> Answer {
-    let settings: Vec<NotificationSetting> = cx.db.all(&NOTIFICATION_SETTINGS, [(&me, Type::INT8)]).await?;
-    ok_with("overrides", &settings)
 }
 
 // ── Others ──────────────────────────────────────────────────────────────────
@@ -219,16 +194,4 @@ async fn relationships(cx: &Cx, me: Id) -> Answer {
     let found: Vec<(Tie, Acquaintance)> = cx.db.all(&RELATIONSHIPS, [(&me, Type::INT8)]).await?;
     let relationship = |(tie, user): (Tie, Acquaintance)| Relationship { r#type: tie.kind, created_at: tie.since, user };
     ok_with("relationships", &found.into_iter().map(relationship).collect::<Vec<_>>())
-}
-
-row! {
-    struct Nickname { target_id: Id, nickname: String }
-}
-
-const NICKNAMES: Query = Query { name: "nicknames", sql: "SELECT target_id, nickname FROM dm_nicknames WHERE owner_id = $1" };
-
-/// What they call others. Nobody else sees that.
-async fn nicknames(cx: &Cx, me: Id) -> Answer {
-    let found: Vec<Nickname> = cx.db.all(&NICKNAMES, [(&me, Type::INT8)]).await?;
-    ok_with("nicknames", &found.into_iter().map(|n| (n.target_id, n.nickname)).collect::<BTreeMap<_, _>>())
 }

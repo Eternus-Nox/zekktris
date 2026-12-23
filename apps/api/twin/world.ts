@@ -621,6 +621,8 @@ export function town(world: World) {
     unsaid: w.dm([gus, unsaid]),
     kim: w.dm([nick, kim]),
     blocked: w.dm([nora, timo]),
+    /** In a group they hear each other all the same. */
+    foes: w.dm([nora, timo], 'group_dm', { name: 'Foes', dm_owner_id: nora.id }),
     /** Nobody has written there. */
     silent: w.dm([nick, dan]),
     silentToo: w.dm([nick, ban]),
@@ -643,6 +645,8 @@ export function town(world: World) {
   for (const [n, channel_id] of [...Object.values(channels), ...Object.values(dms)].entries()) {
     w.add('read_states', { user_id: nick.id, channel_id, last_message_id: n % 3 ? hello : null, mention_count: n });
   }
+  // Has read all there is so far, and was mentioned before that.
+  for (const { id, last_message_id } of w.tables.get('channels')!) if (last_message_id) w.add('read_states', { user_id: nora.id, channel_id: id, last_message_id, mention_count: 2 });
   const file = { url: '/cdn/1/a.png', filename: 'a "b" é.png', contentType: 'image/png', size: 5.5 };
   for (let n = 0; n < 52; n++) {
     const row = { id: w.id(), channel_id: general, content: `later ${n}`, scheduled_for: w.at(Math.floor(n / 2) * HOUR), created_at: w.at(-HOUR) };

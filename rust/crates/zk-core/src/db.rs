@@ -42,6 +42,13 @@ pub struct Failed {
     pub code: String,
 }
 
+impl Failed {
+    /// Something else has that name already, or whatever has to be unique.
+    pub fn is_taken(&self) -> bool {
+        self.code == "23505"
+    }
+}
+
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.query, self.code)
@@ -485,6 +492,12 @@ impl<'a> FromSql<'a> for Json {
     }
     fn accepts(ty: &Type) -> bool {
         *ty == Type::JSONB
+    }
+}
+
+impl Json {
+    pub fn of(value: &impl Serialize) -> Json {
+        Json(serde_json::value::to_raw_value(value).expect("something that can be written"))
     }
 }
 

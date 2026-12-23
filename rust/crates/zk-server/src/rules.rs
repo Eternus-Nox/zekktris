@@ -58,7 +58,7 @@ impl Notes {
 }
 
 /// `None` is a value that isn't there.
-type Given = Option<Value>;
+pub type Given = Option<Value>;
 
 // ── The kinds ───────────────────────────────────────────────────────────────
 
@@ -75,35 +75,56 @@ pub fn text(length: RangeInclusive<usize>) -> impl Fn(Given, &mut Notes) -> Stri
     move |value, notes| {
         let size = Size::of(&value);
         let text = string(value, notes);
-        size.within(&length, None, notes);
+        size.within(&length, None, None, notes);
         text.unwrap_or_default()
     }
 }
 
 /// Of a text or a list. zod looks at that even where it expected the other.
-struct Size(usize, &'static str, &'static str);
+pub struct Size(usize, &'static str, &'static str);
 
 impl Size {
-    fn of(value: &Given) -> Size {
+    pub fn of(value: &Given) -> Size {
         match value {
-            // In characters, as Postgres counts them too.
-            Some(Value::Text(text)) => Size(text.chars().count(), "string", "characters"),
+            Some(Value::Text(text)) => Size::of_text(text),
             Some(Value::List(items)) => Size(items.len(), "array", "items"),
             _ => Size(0, "", ""),
         }
     }
 
-    /// Whether it is no larger. `too_large` is said instead of zod's words.
-    fn within(self, length: &RangeInclusive<usize>, too_large: Option<&str>, notes: &mut Notes) -> bool {
+    /// In characters, as Postgres counts them too.
+    pub fn of_text(text: &str) -> Size {
+        Size(text.chars().count(), "string", "characters")
+    }
+
+    /// Whether it is no larger. What is given for the one or the other is said
+    /// instead of zod's words.
+    pub fn within(self, length: &RangeInclusive<usize>, too_small: Option<&str>, too_large: Option<&str>, notes: &mut Notes) -> bool {
         let Size(size, kind, parts) = self;
         let (least, most) = (length.start(), length.end());
         if size < *least && !kind.is_empty() {
-            notes.wrong("too_small", format!("Too small: expected {kind} to have >={least} {parts}"));
+            notes.wrong("too_small", too_small.map_or_else(|| format!("Too small: expected {kind} to have >={least} {parts}"), str::to_owned));
         } else if size > *most {
-            let ours = || format!("Too big: expected {kind} to have <={most} {parts}");
-            notes.wrong("too_big", too_large.map_or_else(ours, str::to_owned));
+            notes.wrong("too_big", too_large.map_or_else(|| format!("Too big: expected {kind} to have <={most} {parts}"), str::to_owned));
         }
         size <= *most
+    }
+}
+
+/// Without what stands around it.
+pub fn trimmed(length: RangeInclusive<usize>) -> impl Fn(Given, &mut Notes) -> String {
+    move |value, notes| text(length.clone())(value.map(|v| if let Value::Text(text) = v { Value::Text(js::trim(&text).to_owned()) } else { v }), notes)
+}
+
+/// One that looks as `fits` wants it. `otherwise` is said about others.
+pub fn pattern(length: RangeInclusive<usize>, fits: impl Fn(&str) -> bool, otherwise: &str) -> impl Fn(Given, &mut Notes) -> String {
+    move |value, notes| {
+        let is_text = matches!(value, Some(Value::Text(_)));
+        let text = text(length.clone())(value, notes);
+        if is_text && !fits(&text) {
+            notes.wrong("invalid_format", otherwise);
+        }
+        text
     }
 }
 
@@ -112,7 +133,7 @@ pub fn text_as<T>(length: RangeInclusive<usize>, read: impl Fn(&str) -> Option<T
     move |value, notes| {
         let size = Size::of(&value);
         let text = string(value, notes);
-        size.within(&length, None, notes);
+        size.within(&length, None, None, notes);
         let read = read(&text?);
         if read.is_none() {
             notes.wrong("custom", otherwise);
@@ -221,14 +242,14 @@ pub fn url(value: Given, notes: &mut Notes) -> String {
 }
 
 /// An object with whatever in it.
-pub fn record(value: Given, notes: &mut Notes) -> Option<Value> {
+pub fn record(value: Given, notes: &mut Notes) -> Value {
     if let Some(Value::Object(mut values)) = value {
         // zod leaves that one out.
         values.retain(|(name, _)| name != "__proto__");
-        return Some(Value::Object(values));
+        return Value::Object(values);
     }
     notes.expected("record", value.as_ref());
-    None
+    Value::Null
 }
 
 // ── What is made of others ──────────────────────────────────────────────────
@@ -249,7 +270,7 @@ pub fn list_or<T>(most: usize, too_long: Option<&str>, rule: impl Fn(Given, &mut
             notes.expected("array", value.as_ref());
         }
         // One that is too long isn't looked into.
-        let (true, Some(Value::List(items))) = (size.within(&(0..=most), too_long, notes), value) else { return Vec::new() };
+        let (true, Some(Value::List(items))) = (size.within(&(0..=most), None, too_long, notes), value) else { return Vec::new() };
         let read = |(i, item)| notes.at(Step::At(i), |notes| rule(Some(item), notes));
         items.into_iter().enumerate().map(read).collect()
     }
@@ -428,6 +449,8 @@ mod tests {
         let choice = || one_of(&["x", "y"]);
         match rule {
             "text" => given(Some(fields.must("v", text(2..=3)))),
+            "trimmed" => given(Some(fields.must("v", trimmed(2..=3)))),
+            "pattern" => given(Some(fields.must("v", pattern(0..=3, |t| t.starts_with('x'), "has to begin with x")))),
             "maybe_text" => given(fields.maybe("v", text(0..=3))),
             "null_text" => given(fields.maybe("v", or_null(text(0..=3)))),
             "flag" => given(Some(fields.must("v", flag))),
@@ -450,7 +473,7 @@ mod tests {
             "record" => {
                 let small = |value: Given, notes: &mut Notes| {
                     let mut text = String::new();
-                    record(value, notes)?.write(&mut text);
+                    record(value, notes).write(&mut text);
                     if text.len() > 30 {
                         notes.wrong("custom", "too large");
                     }

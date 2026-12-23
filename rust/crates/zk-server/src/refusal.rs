@@ -75,6 +75,15 @@ pub fn muted(until: Option<Millis>) -> Refusal {
     Refusal { details: Some(format!(r#"{{"until":{until}}}"#)), ..Refusal::new(StatusCode::FORBIDDEN, "INSTANCE_MUTED", message) }
 }
 
+/// Someone who has yet to agree to the rules of the server.
+pub fn rules_first() -> Refusal {
+    Refusal::new(StatusCode::FORBIDDEN, "PENDING_ACKNOWLEDGMENT", "You need to acknowledge the server rules first")
+}
+
+pub fn conflict(message: &str) -> Refusal {
+    Refusal::new(StatusCode::CONFLICT, "CONFLICT", message)
+}
+
 /// `Channel` becomes "Channel not found".
 pub fn not_found(what: &str) -> Refusal {
     Refusal::new(StatusCode::NOT_FOUND, "NOT_FOUND", format!("{what} not found"))

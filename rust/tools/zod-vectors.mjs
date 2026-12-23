@@ -10,6 +10,8 @@ const choice = z.enum(['x', 'y']);
 /** The one field `v`, as each rule wants it. */
 const rules = {
   text: z.string().min(2).max(3),
+  trimmed: z.string().trim().min(2).max(3),
+  pattern: z.string().max(3).regex(/^x/, 'has to begin with x'),
   maybe_text: z.string().max(3).optional(),
   null_text: z.string().max(3).nullable().optional(),
   flag: z.boolean(),

@@ -2,13 +2,13 @@
 //! packages/shared/src/permissions.ts and apps/api/src/services/permissions.ts.
 
 use crate::lists::grouped;
-use crate::refusal::{Refusal, bad_request, missing_permission, not_found};
+use crate::refusal::{Refusal, bad_request, missing_permission, not_found, rules_first};
 use std::collections::{HashMap, HashSet};
 use tokio::try_join;
 use zk_core::bus::Audience;
 use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
-use zk_core::row;
+use zk_core::{js, row};
 
 /// The bit, and what the apps call it.
 #[derive(Clone, Copy)]
@@ -82,6 +82,28 @@ const MEMBER: Query = Query { name: "member", sql: "SELECT 1 FROM guild_members 
 /// To anyone else a server doesn't exist.
 pub async fn must_belong(db: &Connection, guild: Id, user: Id) -> Result<(), Refusal> {
     if db.any(&MEMBER, [(&guild, Type::INT8), (&user, Type::INT8)]).await? { Ok(()) } else { Err(not_found("Guild")) }
+}
+
+row! {
+    struct Newcomer { pending: bool, rules: Option<String> }
+}
+
+/// `rules`: those they haven't agreed to, as they read now.
+const NEWCOMER: Query = Query {
+    name: "has a member agreed",
+    sql: "
+SELECT m.membership_state = 'pending' AS pending, CASE WHEN g.rules_updated_at IS NOT NULL AND (
+    m.rules_acknowledged_at IS NULL
+    OR date_trunc('milliseconds', m.rules_acknowledged_at) < date_trunc('milliseconds', g.rules_updated_at)
+  ) THEN g.rules_content END AS rules
+FROM guild_members m JOIN guilds g ON g.id = m.guild_id WHERE m.guild_id = $1 AND m.user_id = $2",
+};
+
+/// Whoever hasn't agreed to the rules of a server can only look around in it.
+pub async fn must_have_agreed(db: &Connection, guild: Id, user: Id) -> Result<(), Refusal> {
+    let member: Option<Newcomer> = db.one(&NEWCOMER, [(&guild, Type::INT8), (&user, Type::INT8)]).await?;
+    let asked = |m: Newcomer| m.pending || m.rules.is_some_and(|rules| !js::trim(&rules).is_empty());
+    if member.is_some_and(asked) { Err(rules_first()) } else { Ok(()) }
 }
 
 row! {

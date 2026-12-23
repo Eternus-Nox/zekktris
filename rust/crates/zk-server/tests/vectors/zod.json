@@ -432,6 +432,871 @@
    }
   ]
  ],
+ "trimmed": [
+  [
+   "{}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received undefined",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":null}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received null",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":true}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received boolean",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":false}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received boolean",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":0}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1.5}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1.5}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":100}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":101}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":2147483647}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":2147483648}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-2147483649}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":9007199254740992}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":100000000000000000000}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-100000000000000000000}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too small: expected string to have >=2 characters",
+      "code": "too_small"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"x\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too small: expected string to have >=2 characters",
+      "code": "too_small"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"xx\"}",
+   {
+    "data": {
+     "v": "xx"
+    }
+   }
+  ],
+  [
+   "{\"v\":\"xxx\"}",
+   {
+    "data": {
+     "v": "xxx"
+    }
+   }
+  ],
+  [
+   "{\"v\":\"xxxx\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too big: expected string to have <=3 characters",
+      "code": "too_big"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"🌷🌷\"}",
+   {
+    "data": {
+     "v": "🌷🌷"
+    }
+   }
+  ],
+  [
+   "{\"v\":\"🌷🌷🌷\"}",
+   {
+    "data": {
+     "v": "🌷🌷🌷"
+    }
+   }
+  ],
+  [
+   "{\"v\":\"5\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too small: expected string to have >=2 characters",
+      "code": "too_small"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"true\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too big: expected string to have <=3 characters",
+      "code": "too_big"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":[]}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received array",
+      "code": "invalid_type"
+     },
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too small: expected array to have >=2 items",
+      "code": "too_small"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":[1]}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received array",
+      "code": "invalid_type"
+     },
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too small: expected array to have >=2 items",
+      "code": "too_small"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":[1,2,3,4]}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received array",
+      "code": "invalid_type"
+     },
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too big: expected array to have <=3 items",
+      "code": "too_big"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":{}}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received object",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":{\"a\":1}}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received object",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ]
+ ],
+ "pattern": [
+  [
+   "{}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received undefined",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":null}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received null",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":true}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received boolean",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":false}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received boolean",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":0}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1.5}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1.5}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":100}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":101}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":2147483647}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":2147483648}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-2147483649}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":9007199254740992}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":100000000000000000000}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-100000000000000000000}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received number",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "has to begin with x",
+      "code": "invalid_format"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"x\"}",
+   {
+    "data": {
+     "v": "x"
+    }
+   }
+  ],
+  [
+   "{\"v\":\"xx\"}",
+   {
+    "data": {
+     "v": "xx"
+    }
+   }
+  ],
+  [
+   "{\"v\":\"xxx\"}",
+   {
+    "data": {
+     "v": "xxx"
+    }
+   }
+  ],
+  [
+   "{\"v\":\"xxxx\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too big: expected string to have <=3 characters",
+      "code": "too_big"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"🌷🌷\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "has to begin with x",
+      "code": "invalid_format"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"🌷🌷🌷\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "has to begin with x",
+      "code": "invalid_format"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"5\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "has to begin with x",
+      "code": "invalid_format"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"true\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too big: expected string to have <=3 characters",
+      "code": "too_big"
+     },
+     {
+      "path": [
+       "v"
+      ],
+      "message": "has to begin with x",
+      "code": "invalid_format"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":[]}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received array",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":[1]}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received array",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":[1,2,3,4]}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received array",
+      "code": "invalid_type"
+     },
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Too big: expected array to have <=3 items",
+      "code": "too_big"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":{}}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received object",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":{\"a\":1}}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received object",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ]
+ ],
  "maybe_text": [
   [
    "{}",

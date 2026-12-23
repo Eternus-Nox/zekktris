@@ -19,12 +19,12 @@ row! {
         creator_id: Option<Id>,
         name: String,
         description: Option<String>,
-        start_at: Millis,
-        end_at: Option<Millis>,
-        location_kind: String,
+        pub start_at: Millis,
+        pub end_at: Option<Millis>,
+        pub location_kind: String,
         pub location_channel_id: Option<Id>,
-        location_text: Option<String>,
-        status: String,
+        pub location_text: Option<String>,
+        pub status: String,
         #[serde(skip)]
         image_url: Option<String>,
         created_at: Millis,
@@ -40,17 +40,18 @@ row! {
     }
 }
 
-/// The statement for [`StoredEvent`] rows, around one that picks some of
-/// `scheduled_events`. `$1` is who asks.
+/// The statement for [`StoredEvent`] rows, around one that picks or changes
+/// some of `scheduled_events`. `$1` is who asks.
 #[macro_export]
 macro_rules! stored_events {
     ($picked:literal) => {
         concat!(
-            "SELECT e.id, e.guild_id, e.creator_id, e.name, e.description, e.start_at, e.end_at, e.location_kind, e.location_channel_id,
-  e.location_text, e.status, e.image_url, e.created_at, e.updated_at, answers.going, answers.maybe, answers.declined, answers.my_rsvp
-FROM (",
+            "WITH e AS (",
             $picked,
-            ") e
+            ")
+SELECT e.id, e.guild_id, e.creator_id, e.name, e.description, e.start_at, e.end_at, e.location_kind, e.location_channel_id,
+  e.location_text, e.status, e.image_url, e.created_at, e.updated_at, answers.going, answers.maybe, answers.declined, answers.my_rsvp
+FROM e
 CROSS JOIN LATERAL (
   SELECT count(*) FILTER (WHERE status = 'going') AS going, count(*) FILTER (WHERE status = 'maybe') AS maybe,
     count(*) FILTER (WHERE status = 'declined') AS declined, max(status) FILTER (WHERE user_id = $1) AS my_rsvp

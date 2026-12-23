@@ -13,8 +13,9 @@ const marks = (kind: string, of: (town: Town) => string[]): Story => ({
     for (const who of [...town.everyone, ...Object.values(town.family)]) {
       for (const channel of of(town)) {
         const all = said(world, channel);
-        // On, back, on to the end, and once more.
-        for (const id of new Set([all[1], all[0], all.at(-1), all.at(-1), town.messages.poll])) await post(who, `/channels/${channel}/messages/${id ?? who.id}/ack`);
+        const mark = world.tables.get('read_states')!.find((row) => row.channel_id === channel && row.user_id === who.id)?.last_message_id as string | undefined;
+        // Where they are, on, back, on to the end, and once more.
+        for (const id of [...(mark ? [mark] : []), all[1], all[0], all.at(-1), all.at(-1), town.messages.poll]) await post(who, `/channels/${channel}/messages/${id ?? who.id}/ack`);
       }
     }
   },
