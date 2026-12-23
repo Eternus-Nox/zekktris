@@ -457,11 +457,14 @@ impl Connection {
         };
         let begun = Instant::now();
         let mut statement_is_new = false;
+        // Nobody waits behind a commit, and what is done has to be told, even
+        // if a disk had to wake up first.
+        let patience = if query.name == COMMIT.name { PATIENCE * 6 } else { PATIENCE };
         loop {
             // A transaction ends with its connection.
             let another = if self.line.client.is_closed() && !self.line.in_transactions { Some(self.db.connection().await?) } else { None };
             let line = another.as_ref().map_or(&self.line, |c| &c.line);
-            let Ok(rows) = timeout(PATIENCE, line.run(query, params, anew)).await else {
+            let Ok(rows) = timeout(patience, line.run(query, params, anew)).await else {
                 // Whatever holds it up holds up every query behind it too:
                 // give the connection up, and stop the query at the server.
                 let cancel = line.client.cancel_token();
@@ -807,6 +810,21 @@ mod tests {
             assert!(there().await);
         }
         db.run(&DROP, []).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_commit_may_take_longer_than_others() {
+        let Some(config) = for_tests() else { return };
+        let tx = Db::start(&config, 1).with_transactions(&config, 1).begin().await.unwrap();
+        for sql in [
+            "CREATE TEMP TABLE slow (n int)",
+            "CREATE FUNCTION pg_temp.slow() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(11); RETURN NULL; END'",
+            "CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON slow INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.slow()",
+            "INSERT INTO slow VALUES (1)",
+        ] {
+            tx.run(&Query { name: "slow", sql }, []).await.unwrap();
+        }
+        assert_eq!(tx.commit().await, Ok(()));
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 //! bots.ts).
 
 use crate::changes::Changes;
+use crate::locks::lock;
 use crate::names::{about, display_name, username};
 use crate::people::{PublicUser, people};
 use crate::refusal::{Refusal, bad_request, forbidden, not_found};
@@ -85,8 +86,10 @@ async fn make(cx: &Cx, me: Id) -> Answer {
     let (username, display_name) = (body.must("username", username), body.must("displayName", display_name));
     body.done()?;
 
-    let db = cx.db.connection().await?;
-    let own: Vec<OwnBot> = db.all(&BOTS, [(&me, Type::INT8)]).await?;
+    let tx = cx.db.begin().await?;
+    // One at a time: two at once would both count 24.
+    lock(&tx, "bots", me).await?;
+    let own: Vec<OwnBot> = tx.all(&BOTS, [(&me, Type::INT8)]).await?;
     if own.len() >= MOST_BOTS {
         return Err(bad_request("You can own at most 25 bots."));
     }
@@ -98,8 +101,10 @@ async fn make(cx: &Cx, me: Id) -> Answer {
         (&me as _, Type::INT8),
         (&hash as _, Type::TEXT),
     ];
-    let bot = db.one(&MAKE, bot).await?.ok_or_else(|| bad_request("That bot username is taken."))?;
-    ok(&Made { bot: as_people(&db, vec![bot]).await?.pop(), token })
+    let bot = tx.one(&MAKE, bot).await?.ok_or_else(|| bad_request("That bot username is taken."))?;
+    let bot = as_people(&tx, vec![bot]).await?.pop();
+    tx.commit().await?;
+    ok(&Made { bot, token })
 }
 
 /// It is shown once. Only its hash is kept.
@@ -231,7 +236,9 @@ async fn add_command(cx: &Cx, me: Id) -> Answer {
     if js::len16(&description) > 200 {
         return Err(bad_request("Description must be 1-200 characters."));
     }
-    let room: Option<Room> = db.one(&ROOM, [(&bot, Type::INT8), (&guild, Type::INT8)]).await?;
+    let tx = cx.db.begin().await?;
+    lock(&tx, "bot-commands", bot).await?;
+    let room: Option<Room> = tx.one(&ROOM, [(&bot, Type::INT8), (&guild, Type::INT8)]).await?;
     match room {
         Some(Room { server: false, .. }) => return Err(not_found("Guild")),
         Some(Room { commands, .. }) if commands as usize >= MOST_COMMANDS => return Err(bad_request("A bot can have at most 50 commands.")),
@@ -244,8 +251,10 @@ async fn add_command(cx: &Cx, me: Id) -> Answer {
         (&name as _, Type::TEXT),
         (&description as _, Type::TEXT),
     ];
-    let command: Option<Command> = db.one(&ADD_COMMAND, command).await?;
-    created(&With("command", &command.ok_or_else(|| bad_request("A command with that name already exists in this scope."))?))
+    let command: Option<Command> = tx.one(&ADD_COMMAND, command).await?;
+    let command = command.ok_or_else(|| bad_request("A command with that name already exists in this scope."))?;
+    tx.commit().await?;
+    created(&With("command", &command))
 }
 
 row! {

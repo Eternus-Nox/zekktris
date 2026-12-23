@@ -245,19 +245,62 @@ pub async fn change(cx: &Cx, me: Id) -> Answer {
 
 // ── No longer ───────────────────────────────────────────────────────────────
 
-const REMOVE: Query = Query { name: "remove an event", sql: "DELETE FROM scheduled_events WHERE id = $1 RETURNING 1" };
+const REMOVE: Query = Query { name: "remove an event", sql: "DELETE FROM scheduled_events WHERE id = $1" };
 
 pub async fn remove(cx: &Cx, me: Id) -> Answer {
     let (guild, id) = in_path(cx)?;
     let tx = cx.db.begin().await?;
     let rights = in_server(&tx, guild, me).await?.unwrap_or_default();
     rights.must(MANAGE_EVENTS)?;
+    tx.run(&HOLD, [(&id, Type::INT8)]).await?;
     let event = seen(&tx, (guild, id), me, rights).await?;
-    if !tx.any(&REMOVE, [(&id, Type::INT8)]).await? {
-        return Err(not_found("Event"));
-    }
+    tx.run(&REMOVE, [(&id, Type::INT8)]).await?;
     Deed { guild, by: me, what: "event.delete", to: ("scheduled_event", Some(id)), changes: Value::Null }.note(cx, &tx).await?;
     tx.commit().await?;
     tell_gone(cx, guild, id, event.location_channel_id);
     just_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::upload::Upload;
+    use std::time::Duration;
+    use tokio::time::sleep;
+    use zk_core::db::{Db, for_tests};
+
+    const GONE: [&str; 3] = ["DELETE FROM guilds WHERE id = 7100", "DELETE FROM channels WHERE id = 7112", "DELETE FROM users WHERE id IN (7101, 7102)"];
+    /// 7102 may change the events of the server, but sees nothing of 7112.
+    const THERE: [&str; 6] = [
+        "INSERT INTO users (id, email, username, display_name, password_hash) SELECT n, n || '@x', 'u' || n, 'u', 'x' FROM unnest('{7101,7102}'::int8[]) n",
+        "INSERT INTO guilds (id, name, owner_id) VALUES (7100, 'g', 7101)",
+        "INSERT INTO guild_members (guild_id, user_id) VALUES (7100, 7101), (7100, 7102)",
+        "INSERT INTO roles (id, guild_id, name, permissions) VALUES (7100, 7100, 'everyone', (1::int8 << 32) + 2)",
+        "INSERT INTO channels (id, guild_id, type) VALUES (7111, 7100, 'guild_voice'), (7112, NULL, 'dm')",
+        "INSERT INTO scheduled_events (id, guild_id, name, start_at, location_kind, location_channel_id) VALUES (7120, 7100, 'e', now(), 'voice_channel', 7111)",
+    ];
+
+    #[tokio::test]
+    async fn is_removed_from_where_it_is_and_not_from_where_it_was() {
+        let Some(app) = App::for_tests() else { return };
+        let other = Db::start(&for_tests().unwrap(), 1).connection().await.unwrap();
+        let run = async |sql| other.rows(&Query { name: "test", sql }, &[]).await.unwrap();
+        for sql in GONE.into_iter().chain(THERE) {
+            run(sql).await;
+        }
+        // Somebody is about to move it to where 7102 can't see it.
+        run("BEGIN").await;
+        run("UPDATE scheduled_events SET location_channel_id = 7112 WHERE id = 7120").await;
+        let head = hyper::Request::delete("/").body(()).unwrap().into_parts().0;
+        let names = vec![("guildId", "7100".into()), ("eventId", "7120".into())];
+        let cx = Cx::new(app, head, names, Upload::none());
+        let removed = tokio::spawn(async move { remove(&cx, Id(7102)).await.map(drop) });
+        sleep(Duration::from_millis(200)).await;
+        run("COMMIT").await;
+        assert_eq!(removed.await.unwrap(), Err(not_found("Event")));
+        for sql in GONE {
+            run(sql).await;
+        }
+    }
 }

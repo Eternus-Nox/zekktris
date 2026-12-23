@@ -2,6 +2,7 @@
 
 use super::{reader, server_for};
 use crate::lists::distinct;
+use crate::locks::lock;
 use crate::people::{PublicUser, people};
 use crate::refusal::{bad_request, not_found, too_often};
 use crate::request::{Answer, Cx, created, ok};
@@ -184,7 +185,10 @@ pub async fn file(cx: &Cx, me: Id) -> Answer {
         (&message as _, Type::INT8),
         (&person as _, Type::INT8),
     ];
-    let same: Option<Filed> = db.one(&SAME, same).await?;
+    let tx = cx.db.begin().await?;
+    // One at a time, or two taps on the button would be two reports.
+    lock(&tx, "reports", me).await?;
+    let same: Option<Filed> = tx.one(&SAME, same).await?;
     let id = match same {
         Some(Filed { id }) => id,
         None => {
@@ -202,10 +206,11 @@ pub async fn file(cx: &Cx, me: Id) -> Answer {
                 (&reason as _, Type::TEXT),
                 (&details as _, Type::TEXT),
             ];
-            db.run(&FILE, report).await?;
+            tx.run(&FILE, report).await?;
             id
         }
     };
+    tx.commit().await?;
     // What it says is for the moderators.
     created(&json!({ "ok": true, "reportId": id }))
 }

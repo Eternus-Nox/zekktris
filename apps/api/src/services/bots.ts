@@ -16,7 +16,7 @@
  * unusable sentinel string that no scrypt verify will ever match.
  */
 
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, eq, sql } from 'drizzle-orm';
 import { createHash, createHmac, randomBytes } from 'crypto';
 import { db, schema } from '../db';
 import { errors } from '../errors';
@@ -62,22 +62,6 @@ export interface CreateBotInput {
 export async function createBot(
   input: CreateBotInput,
 ): Promise<{ bot: typeof schema.users.$inferSelect; token: string }> {
-  // Enforce the per-owner cap.
-  const existing = await db
-    .select({ id: schema.users.id })
-    .from(schema.users)
-    .where(
-      and(
-        eq(schema.users.botOwnerId, input.ownerId),
-        eq(schema.users.isBot, true),
-      ),
-    );
-  if (existing.length >= MAX_BOTS_PER_OWNER) {
-    throw errors.badRequest(
-      `You can own at most ${MAX_BOTS_PER_OWNER} bots.`,
-    );
-  }
-
   const { plain, hash } = generateToken();
   const id = nextSnowflake();
   // Bot email is synthetic — bots never receive mail, but the column
@@ -87,22 +71,42 @@ export async function createBot(
 
   let bot: typeof schema.users.$inferSelect | undefined;
   try {
-    const [row] = await db
-      .insert(schema.users)
-      .values({
-        id,
-        email: syntheticEmail,
-        emailVerified: true,
-        username: input.username,
-        displayName: input.displayName,
-        passwordHash: BOT_PASSWORD_SENTINEL,
-        isBot: true,
-        botOwnerId: input.ownerId,
-        botTokenHash: hash,
-        status: 'online',
-      })
-      .returning();
-    bot = row;
+    [bot] = await db.transaction(async (tx) => {
+      // Enforce the per-owner cap. One at a time per owner, so several at once
+      // can't all count 24.
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${'bots:' + input.ownerId.toString()}, 0))`,
+      );
+      const existing = await tx
+        .select({ id: schema.users.id })
+        .from(schema.users)
+        .where(
+          and(
+            eq(schema.users.botOwnerId, input.ownerId),
+            eq(schema.users.isBot, true),
+          ),
+        );
+      if (existing.length >= MAX_BOTS_PER_OWNER) {
+        throw errors.badRequest(
+          `You can own at most ${MAX_BOTS_PER_OWNER} bots.`,
+        );
+      }
+      return tx
+        .insert(schema.users)
+        .values({
+          id,
+          email: syntheticEmail,
+          emailVerified: true,
+          username: input.username,
+          displayName: input.displayName,
+          passwordHash: BOT_PASSWORD_SENTINEL,
+          isBot: true,
+          botOwnerId: input.ownerId,
+          botTokenHash: hash,
+          status: 'online',
+        })
+        .returning();
+    });
   } catch (e) {
     // Unique violation on username → friendly error.
     if ((e as { code?: string }).code === '23505') {
@@ -484,25 +488,30 @@ export async function registerBotCommand(args: {
     if (!guild) throw errors.notFound('Guild');
   }
 
-  const count = await db
-    .select({ id: schema.botCommands.id })
-    .from(schema.botCommands)
-    .where(eq(schema.botCommands.botId, args.botId));
-  if (count.length >= MAX_COMMANDS_PER_BOT) {
-    throw errors.badRequest(`A bot can have at most ${MAX_COMMANDS_PER_BOT} commands.`);
-  }
-
   try {
-    const [row] = await db
-      .insert(schema.botCommands)
-      .values({
-        id: nextSnowflake(),
-        botId: args.botId,
-        guildId: args.guildId,
-        name,
-        description,
-      })
-      .returning();
+    const [row] = await db.transaction(async (tx) => {
+      // One at a time per bot, so several at once can't all count 49.
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${'bot-commands:' + args.botId.toString()}, 0))`,
+      );
+      const count = await tx
+        .select({ id: schema.botCommands.id })
+        .from(schema.botCommands)
+        .where(eq(schema.botCommands.botId, args.botId));
+      if (count.length >= MAX_COMMANDS_PER_BOT) {
+        throw errors.badRequest(`A bot can have at most ${MAX_COMMANDS_PER_BOT} commands.`);
+      }
+      return tx
+        .insert(schema.botCommands)
+        .values({
+          id: nextSnowflake(),
+          botId: args.botId,
+          guildId: args.guildId,
+          name,
+          description,
+        })
+        .returning();
+    });
     if (!row) throw errors.internal('Command registration failed');
     return row;
   } catch (e) {

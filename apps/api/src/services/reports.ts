@@ -49,28 +49,34 @@ export async function createReport(input: CreateReportInput) {
     dupConds.push(eq(schema.reports.targetUserId, input.targetUserId));
     dupConds.push(isNull(schema.reports.messageId));
   }
-  const [dup] = await db
-    .select()
-    .from(schema.reports)
-    .where(and(...dupConds))
-    .limit(1);
-  if (dup) return dup;
+  const [row] = await db.transaction(async (tx) => {
+    // One at a time per reporter, or two taps on the button are two reports.
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${'reports:' + input.reporterId.toString()}, 0))`,
+    );
+    const dup = await tx
+      .select()
+      .from(schema.reports)
+      .where(and(...dupConds))
+      .limit(1);
+    if (dup.length > 0) return dup;
 
-  const [row] = await db
-    .insert(schema.reports)
-    .values({
-      id: nextSnowflake(),
-      guildId: input.guildId,
-      reporterId: input.reporterId,
-      targetType: input.targetType,
-      targetUserId: input.targetUserId,
-      messageId: input.messageId ?? null,
-      channelId: input.channelId ?? null,
-      messageContent: input.messageContent ?? null,
-      reason: input.reason,
-      details: input.details ?? null,
-    })
-    .returning();
+    return tx
+      .insert(schema.reports)
+      .values({
+        id: nextSnowflake(),
+        guildId: input.guildId,
+        reporterId: input.reporterId,
+        targetType: input.targetType,
+        targetUserId: input.targetUserId,
+        messageId: input.messageId ?? null,
+        channelId: input.channelId ?? null,
+        messageContent: input.messageContent ?? null,
+        reason: input.reason,
+        details: input.details ?? null,
+      })
+      .returning();
+  });
   if (!row) throw errors.internal('Report creation failed');
   return row;
 }
