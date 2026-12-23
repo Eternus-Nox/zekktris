@@ -1,7 +1,7 @@
 //! What concerns one person: where they were mentioned, what they have read,
 //! kept, and are yet to say (apps/api/src/routes/users.ts).
 
-use crate::lists::distinct;
+use crate::lists::{distinct, unless_none};
 use crate::messages::{Message, Stored, messages};
 use crate::request::{Answer, Cx, ok, ok_with};
 use crate::rights::{READ_MESSAGE_HISTORY, places, views};
@@ -68,13 +68,14 @@ async fn mentions(cx: &Cx, me: Id) -> Answer {
     let limit = query.maybe_number("limit", 1..=50).unwrap_or(25);
     query.done()?;
 
-    let db = cx.db.connection().await?;
+    // For someone who has left where they were mentioned it looks through all mentions.
+    let db = cx.searches.connection().await?;
     let mut rows: Vec<(Stored, Spot)> = db.all(&MENTIONS, [(&me, Type::INT8), (&before, Type::INT8), (&limit, Type::INT8)]).await?;
-    let views = views(&db, &distinct(rows.iter().map(|(_, spot)| spot.guild_id)), me).await?;
+    let views = views(&db, &distinct(rows.iter().map(|(_, spot)| spot.guild_id)), me, None).await?;
     rows.retain(|(m, spot)| spot.guild_id.is_none_or(|guild| views.get(&guild).is_some_and(|v| v.channels.contains(&m.channel_id))));
 
     let ids = distinct(rows.iter().flat_map(|(m, _)| pieces(&m.content)).map(|piece| if let Piece::Person(id) = piece { Id::parse(id) } else { None }));
-    let names: Vec<Name> = if ids.is_empty() { Vec::new() } else { db.all(&NAMES, [(&ids, Type::INT8_ARRAY)]).await? };
+    let names: Vec<Name> = unless_none(&ids, db.all(&NAMES, [(&ids, Type::INT8_ARRAY)])).await?;
     let names: HashMap<String, String> = names.into_iter().map(|n| (n.id.to_string(), n.display_name)).collect();
     for (m, _) in &mut rows {
         m.content = in_words(&m.content, &names);
@@ -152,7 +153,7 @@ FROM read_states r JOIN channels c ON c.id = r.channel_id WHERE r.user_id = $1 O
 async fn read_states(cx: &Cx, me: Id) -> Answer {
     let db = cx.db.connection().await?;
     let states: Vec<(Server, ReadState)> = db.all(&READ_STATES, [(&me, Type::INT8)]).await?;
-    let views = views(&db, &distinct(states.iter().map(|(server, _)| server.guild_id)), me).await?;
+    let views = views(&db, &distinct(states.iter().map(|(server, _)| server.guild_id)), me, None).await?;
     let sees = |server: &Server, channel: Id| server.guild_id.is_none_or(|guild| views.get(&guild).is_some_and(|v| v.channels.contains(&channel)));
     ok_with("readStates", &states.iter().filter(|(server, state)| sees(server, state.channel_id)).map(|(_, state)| state).collect::<Vec<_>>())
 }
@@ -163,16 +164,17 @@ row! {
     struct Kept { saved_at: Millis }
 }
 
+/// Put in order first, so that it looks up a page of messages, not all they kept.
 const SAVED: Query = Query {
     name: "saved messages",
     sql: stored_messages!(
         concat!(
-            "SELECT messages.*, date_trunc('milliseconds', s.saved_at) AS saved_at
-  FROM saved_messages s JOIN messages ON messages.id = s.message_id
-  WHERE s.user_id = $1 AND ",
+            "SELECT messages.*, s.saved_at
+  FROM (SELECT message_id, date_trunc('milliseconds', saved_at) AS saved_at FROM saved_messages WHERE user_id = $1 ORDER BY 2 DESC, 1 DESC) s
+  JOIN messages ON messages.id = s.message_id
+  WHERE ($2::timestamptz IS NULL OR (s.saved_at, s.message_id) < ($2, $3)) AND ",
             there!("messages"),
-            " AND ($2::timestamptz IS NULL OR (date_trunc('milliseconds', s.saved_at), messages.id) < ($2, $3))
-  ORDER BY date_trunc('milliseconds', s.saved_at) DESC, messages.id DESC LIMIT $4"
+            " ORDER BY s.saved_at DESC, s.message_id DESC LIMIT $4"
         ),
         "m.saved_at DESC, m.id DESC",
         ", m.saved_at"
@@ -240,6 +242,7 @@ row! {
     struct SavedId { id: Id }
 }
 
+/// Planned anew each time: a plan for all cases reads everything they kept.
 const SAVED_AMONG: Query = Query {
     name: "saved among them",
     sql: "SELECT message_id AS id FROM saved_messages WHERE user_id = $1 AND message_id = ANY($2) ORDER BY message_id",
@@ -251,7 +254,7 @@ async fn saved_among(cx: &Cx, me: Id) -> Answer {
     let ids = query.text("ids", 1..=2000);
     query.done()?;
     let ids: Vec<Id> = ids.split(',').map(js::trim).filter_map(Id::parse).collect();
-    let saved: Vec<SavedId> = cx.db.all(&SAVED_AMONG, [(&me, Type::INT8), (&ids, Type::INT8_ARRAY)]).await?;
+    let saved: Vec<SavedId> = cx.db.connection().await?.all_anew(&SAVED_AMONG, [(&me, Type::INT8), (&ids, Type::INT8_ARRAY)]).await?;
     ok_with("savedIds", &saved.iter().map(|s| s.id).collect::<Vec<_>>())
 }
 

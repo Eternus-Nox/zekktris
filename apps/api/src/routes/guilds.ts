@@ -1862,15 +1862,14 @@ guildsRouter.get(
     const userId = requireUserId(c);
     const guildId = BigInt(c.req.valid('param').guildId);
     await assertGuildPermission(guildId, userId, Permissions.VIEW_AUDIT_LOG);
-    const cap = 10_000;
     const { listAuditEntriesForExport } = await import('../services/audit');
     const { toAuditLogEntry } = await import('../lib/dto');
-    const rows = await listAuditEntriesForExport(guildId, cap);
+    const { rows, truncated } = await listAuditEntriesForExport(guildId);
     const shown = await reports.redactQuotes(guildId, userId, rows);
     return c.json({
       exportedAt: new Date().toISOString(),
       guildId: guildId.toString(),
-      truncated: rows.length >= cap,
+      truncated,
       entries: shown.map((r) => toAuditLogEntry(r.entry, r.actor)),
     });
   },

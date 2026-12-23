@@ -288,7 +288,7 @@ describe('RESUME', () => {
       const before = await world.connect(user);
       before.drop();
       await sql`
-        UPDATE users SET banned_at = now() - interval '1 hour', banned_until = now() - interval '1 s'
+        UPDATE users SET banned_at = now() - interval '1 hour', banned_until = now() - interval '1 min'
          WHERE id = ${user}`;
       await world.resume(before);
     });

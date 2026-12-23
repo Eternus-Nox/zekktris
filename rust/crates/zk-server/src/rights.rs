@@ -52,24 +52,30 @@ impl Rights {
 }
 
 row! {
-    struct Member { owner: bool, permissions: i64 }
+    struct Member { guild_id: Id, owner: bool, permissions: i64 }
 }
 
-const IN_SERVER: Query = Query {
-    name: "rights in a server",
+const IN_SERVERS: Query = Query {
+    name: "rights in servers",
     sql: "
-SELECT guild.owner_id = member.user_id AS owner, (
+SELECT guild.id AS guild_id, guild.owner_id = member.user_id AS owner, (
   SELECT coalesce(bit_or(permissions), 0) FROM roles WHERE guild_id = guild.id
     AND (id = guild.id OR id IN (SELECT role_id FROM member_roles WHERE guild_id = guild.id AND user_id = member.user_id))
 ) AS permissions
 FROM guild_members member JOIN guilds guild ON guild.id = member.guild_id
-WHERE member.guild_id = $1 AND member.user_id = $2",
+WHERE member.guild_id = ANY($1) AND member.user_id = $2",
 };
 
-/// What someone may do in a server as a whole. `None`: they aren't in it.
+/// What someone may do in each of these servers as a whole, without those they
+/// aren't in.
+async fn in_servers(db: &Connection, guilds: &[Id], user: Id) -> Result<HashMap<Id, Rights>, Failed> {
+    let member = |m: Member| (m.guild_id, Rights(if m.owner || m.permissions & ADMINISTRATOR.0 != 0 { ALL } else { m.permissions }));
+    Ok(db.all(&IN_SERVERS, [(&guilds, Type::INT8_ARRAY), (&user, Type::INT8)]).await?.into_iter().map(member).collect())
+}
+
+/// `None`: they aren't in it.
 pub async fn in_server(db: &Connection, guild: Id, user: Id) -> Result<Option<Rights>, Failed> {
-    let member: Option<Member> = db.one(&IN_SERVER, [(&guild, Type::INT8), (&user, Type::INT8)]).await?;
-    Ok(member.map(|m| Rights(if m.owner || m.permissions & ADMINISTRATOR.0 != 0 { ALL } else { m.permissions })))
+    Ok(in_servers(db, &[guild], user).await?.remove(&guild))
 }
 
 const MEMBER: Query = Query { name: "member", sql: "SELECT 1 FROM guild_members WHERE guild_id = $1 AND user_id = $2" };
@@ -81,31 +87,34 @@ pub async fn must_belong(db: &Connection, guild: Id, user: Id) -> Result<(), Ref
 }
 
 row! {
-    struct Listed { id: Id, parent_id: Option<Id>, kind: String }
+    struct Listed { guild_id: Id, id: Id, parent_id: Option<Id>, kind: String }
 }
 
 const LISTED: Query = Query {
-    name: "channels of a server",
-    sql: "SELECT id, parent_id, type::text AS kind FROM channels WHERE guild_id = $1 AND deleted_at IS NULL",
+    name: "channels of servers",
+    sql: "SELECT guild_id, id, parent_id, type::text AS kind FROM channels WHERE guild_id = ANY($1) AND deleted_at IS NULL",
 };
 
 row! {
     struct Step { channel_id: Id, whom: i32, denied: i64, allowed: i64 }
 }
 
-/// What is set for someone on the channels of a server, in the order in which
-/// it counts. Deleted categories too: what was left behind in one keeps what
-/// it denies.
+/// What is set for someone on the channels of servers, in the order in which it
+/// counts. Deleted categories too: what was left behind in one keeps what it
+/// denies. Not what is set on a thread, which has the rights of its channel:
+/// there are many. Server by server, or Postgres reads the overrides of everybody.
 const STEPS: Query = Query {
-    name: "overrides in a server",
+    name: "overrides in servers",
     sql: "
-SELECT channel_id, CASE WHEN target_type = 'member' THEN 3 WHEN target_id = $1 THEN 1 ELSE 2 END AS whom,
-  bit_or(deny) AS denied, bit_or(allow) AS allowed
-FROM permission_overrides
-WHERE channel_id IN (SELECT id FROM channels WHERE guild_id = $1)
-  AND CASE WHEN target_type = 'member' THEN target_id = $2
-    ELSE target_id = $1 OR target_id IN (SELECT role_id FROM member_roles WHERE guild_id = $1 AND user_id = $2) END
-GROUP BY 1, 2 ORDER BY 1, 2",
+SELECT step.* FROM unnest($1) guild CROSS JOIN LATERAL (
+  SELECT channel_id, CASE WHEN target_type = 'member' THEN 3 WHEN target_id = guild THEN 1 ELSE 2 END AS whom,
+    bit_or(deny) AS denied, bit_or(allow) AS allowed
+  FROM permission_overrides
+  WHERE channel_id IN (SELECT id FROM channels WHERE guild_id = guild AND (type <> 'public_thread' OR parent_id IS NULL))
+    AND CASE WHEN target_type = 'member' THEN target_id = $2
+      ELSE target_id = guild OR target_id IN (SELECT role_id FROM member_roles WHERE guild_id = guild AND user_id = $2) END
+  GROUP BY 1, 2
+) step ORDER BY whom",
 };
 
 /// A server, as one person finds it.
@@ -114,20 +123,34 @@ pub struct View {
     pub channels: HashSet<Id>,
 }
 
-/// With the channels someone sees; if `also` is given, those where they may do
-/// that too. `None`: they aren't in it. The gateway counts in the same way.
-pub async fn view(db: &Connection, guild: Id, user: Id, also: Option<Permission>) -> Result<Option<View>, Failed> {
-    let (rights, channels, steps) = try_join!(
-        in_server(db, guild, user),
-        db.all(&LISTED, [(&guild, Type::INT8)]),
-        db.all(&STEPS, [(&guild, Type::INT8), (&user, Type::INT8)]),
-    )?;
-    let channels: Vec<Listed> = channels;
-    let Some(rights) = rights else { return Ok(None) };
-    if rights.may(ADMINISTRATOR) {
-        return Ok(Some(View { rights, channels: channels.iter().map(|c| c.id).collect() }));
+/// Servers with the channels someone sees in them; if `also` is given, those
+/// where they may do that too. Without those they aren't in.
+pub async fn views(db: &Connection, guilds: &[Id], user: Id, also: Option<Permission>) -> Result<HashMap<Id, View>, Failed> {
+    if guilds.is_empty() {
+        return Ok(HashMap::new());
     }
+    let (rights, channels, steps) = try_join!(
+        in_servers(db, guilds, user),
+        db.all(&LISTED, [(&guilds, Type::INT8_ARRAY)]),
+        db.all(&STEPS, [(&guilds, Type::INT8_ARRAY), (&user, Type::INT8)]),
+    )?;
+    let mut channels = grouped(channels, |c: &Listed| c.guild_id);
     let steps = grouped(steps, |s: &Step| s.channel_id);
+    let view = |(guild, rights)| (guild, View { rights, channels: seen_by(rights, &channels.remove(&guild).unwrap_or_default(), &steps, also) });
+    Ok(rights.into_iter().map(view).collect())
+}
+
+/// `None`: they aren't in it.
+pub async fn view(db: &Connection, guild: Id, user: Id, also: Option<Permission>) -> Result<Option<View>, Failed> {
+    Ok(views(db, &[guild], user, also).await?.remove(&guild))
+}
+
+/// Which channels of a server those with these rights in it see. The gateway
+/// counts in the same way.
+fn seen_by(rights: Rights, channels: &[Listed], steps: &HashMap<Id, Vec<Step>>, also: Option<Permission>) -> HashSet<Id> {
+    if rights.may(ADMINISTRATOR) {
+        return channels.iter().map(|c| c.id).collect();
+    }
     let after = |rights: i64, channel: Id| steps.get(&channel).into_iter().flatten().fold(rights, |r, s| r & !s.denied | s.allowed);
     // Whoever sees a channel sees the threads in it.
     let thread_of = |c: &Listed| c.parent_id.filter(|_| c.kind == "public_thread");
@@ -148,18 +171,7 @@ pub async fn view(db: &Connection, guild: Id, user: Id, also: Option<Permission>
         }
     }
     seen.extend(filled);
-    Ok(Some(View { rights, channels: seen }))
-}
-
-/// The same for several servers, without those they aren't in.
-pub async fn views(db: &Connection, guilds: &[Id], user: Id) -> Result<HashMap<Id, View>, Failed> {
-    let mut views = HashMap::new();
-    for guild in guilds {
-        if let Some(view) = view(db, *guild, user, None).await? {
-            views.insert(*guild, view);
-        }
-    }
-    Ok(views)
+    seen
 }
 
 /// A channel, as one person finds it.
@@ -201,11 +213,14 @@ row! {
 /// `ruling`: a thread has the rights of the channel it is in, whatever is set
 /// on the thread. `steps`: what is allowed and denied, first on the category,
 /// then on the channel; there for everyone, for the roles they have, for them.
-const PLACES: Query = Query {
-    name: "rights",
-    sql: "
+macro_rules! rights {
+    ($one_of:literal) => {
+        concat!(
+            "
 WITH RECURSIVE up AS (
-  SELECT id AS asked, id, guild_id, parent_id, type FROM channels WHERE id = ANY($1)
+  SELECT id AS asked, id, guild_id, parent_id, type FROM channels WHERE id ",
+            $one_of,
+            "
   UNION
   SELECT up.asked, c.id, c.guild_id, c.parent_id, c.type
   FROM up JOIN channels c ON c.id = up.parent_id WHERE up.type = 'public_thread'
@@ -237,14 +252,20 @@ CROSS JOIN LATERAL (
     GROUP BY own, whom
   ) step
 ) steps
-WHERE asked.id = ANY($1)",
-};
+WHERE asked.id ",
+            $one_of
+        )
+    };
+}
+
+/// Nearly every request asks this about one channel. For `=` Postgres keeps a
+/// plan ready; for `ANY` it makes one each time, which takes longer than all else.
+const PLACE: Query = Query { name: "rights", sql: rights!("= $1") };
+const PLACES: Query = Query { name: "rights in channels", sql: rights!("= ANY($1)") };
 
 /// The channels among these that there are.
 pub async fn places(db: &Connection, channels: &[Id], user: Id) -> Result<Vec<Place>, Failed> {
-    let found: Vec<Found> = db.all(&PLACES, [(&channels, Type::INT8_ARRAY), (&user, Type::INT8)]).await?;
-    let place = |f: Found| Place { rights: Rights(rights(&f)), id: f.id, kind: f.kind, name: f.name, guild_id: f.guild_id, live: f.live, belongs: f.belongs };
-    Ok(found.into_iter().map(place).collect())
+    Ok(db.all(&PLACES, [(&channels, Type::INT8_ARRAY), (&user, Type::INT8)]).await?.into_iter().map(place_of).collect())
 }
 
 /// To whoever doesn't see a channel it doesn't exist.
@@ -266,7 +287,11 @@ pub async fn place(db: &Connection, channel: Id, user: Id) -> Result<Option<Plac
 
 /// The channel, also if it was deleted.
 pub async fn any_place(db: &Connection, channel: Id, user: Id) -> Result<Option<Place>, Failed> {
-    Ok(places(db, &[channel], user).await?.pop())
+    Ok(db.one(&PLACE, [(&channel, Type::INT8), (&user, Type::INT8)]).await?.map(place_of))
+}
+
+fn place_of(f: Found) -> Place {
+    Place { rights: Rights(rights(&f)), id: f.id, kind: f.kind, name: f.name, guild_id: f.guild_id, live: f.live, belongs: f.belongs }
 }
 
 fn rights(f: &Found) -> i64 {
@@ -331,12 +356,16 @@ mod tests {
                 assert_eq!(alone.map_or(0, |p| p.rights.0).to_string(), *expected, "{user} in {channel} alone");
                 compared += 1;
             }
-            for (guild, answers) in answers["servers"].as_object().unwrap() {
+            let servers = answers["servers"].as_object().unwrap();
+            let guilds: Vec<Id> = servers.keys().map(|g| Id::parse(g).unwrap()).collect();
+            let everywhere = [views(&db, &guilds, user, None).await.unwrap(), views(&db, &guilds, user, Some(READ_MESSAGE_HISTORY)).await.unwrap()];
+            for (guild, answers) in servers {
                 let (guild, expected) = (Id::parse(guild).unwrap(), answers.as_array().unwrap());
                 let rights = in_server(&db, guild, user).await.unwrap();
                 assert_eq!(rights.map(|r| r.0.to_string()).as_deref(), expected[0].as_str(), "{user} in the server {guild}");
-                for (also, expected) in [(None, &expected[1]), (Some(READ_MESSAGE_HISTORY), &expected[2])] {
+                for (also, expected, everywhere) in [(None, &expected[1], &everywhere[0]), (Some(READ_MESSAGE_HISTORY), &expected[2], &everywhere[1])] {
                     let view = view(&db, guild, user, also).await.unwrap();
+                    assert_eq!(view.as_ref().map(|v| (v.rights, &v.channels)), everywhere.get(&guild).map(|v| (v.rights, &v.channels)), "{user} in {guild} and elsewhere");
                     let mut seen: Vec<Id> = view.into_iter().flat_map(|v| v.channels).collect();
                     seen.sort_unstable();
                     assert_eq!(serde_json::to_value(&seen).unwrap(), *expected, "what {user} sees of {guild}");

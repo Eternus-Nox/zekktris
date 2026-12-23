@@ -71,7 +71,7 @@ describe.runIf(dbReady)('more at once than the pool has connections', () => {
     const [pollId, optionId] = [nextSnowflake(), nextSnowflake()];
     await db.insert(schema.polls).values({ id: pollId, messageId, question: 'when?', multipleChoice: false });
     await db.insert(schema.pollOptions).values({ id: optionId, pollId, text: 'now', position: 0 });
-    await allAtOnce('a vote', users, (userId) => vote({ pollId, optionId, userId }));
+    await allAtOnce('a vote', users, (userId) => vote({ channelId, pollId, optionId, userId }));
     expect(await db.$count(schema.pollVotes, eq(schema.pollVotes.pollId, pollId))).toBe(AT_ONCE);
     await allAtOnce('the end of a poll', users, (user) => endPoll(pollId, user));
 

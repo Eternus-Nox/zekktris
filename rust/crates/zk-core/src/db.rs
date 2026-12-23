@@ -269,7 +269,7 @@ impl Connection {
         {
             return Err(failed("not the columns expected".into()));
         }
-        rows.iter().map(|row| R::read(row, &mut 0)).collect::<Result<_, _>>().map_err(|e| failed(reason(&e)))
+        rows.into_iter().map(|row| R::read(&row, &mut 0)).collect::<Result<_, _>>().map_err(|e| failed(reason(&e)))
     }
 
     pub async fn one<R: FromRow, const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<Option<R>, Failed> {

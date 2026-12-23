@@ -15,7 +15,7 @@
  * in the route layer; this service trusts its caller.
  */
 
-import { and, asc, desc, eq, exists, gt, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import { db, schema, searchDb } from '../db';
 import { errors } from '../errors';
 import { log } from '../log';
@@ -1602,25 +1602,19 @@ export async function searchDirectMessages(
   // Query builder (same rationale as searchMessages above — the old raw
   // db.execute path 500'd with UNDEFINED_VALUE and returned snake_case rows
   // hydrateMessages couldn't read). Base predicate: not soft-deleted AND the
-  // caller is a recipient of the message's DM channel (correlated EXISTS,
-  // index-friendly via dm_recipients_user_idx). FTS stays raw `sql` to match
-  // the migration-0002 GIN index. Pet notices are left out, as in
-  // searchMessages.
+  // caller is a recipient of the message's DM channel. As an array, not as an
+  // EXISTS: for that one Postgres may walk back through everybody's messages.
+  // FTS stays raw `sql` to match the migration-0002 GIN index. Pet notices are
+  // left out, as in searchMessages.
+  const myDms = db
+    .select({ id: schema.dmRecipients.channelId })
+    .from(schema.dmRecipients)
+    .where(eq(schema.dmRecipients.userId, userId));
   const conds: SQL[] = [
     isNull(schema.messages.deletedAt),
     notExpired(),
     ne(schema.messages.type, 'system_pet'),
-    exists(
-      db
-        .select({ one: sql`1` })
-        .from(schema.dmRecipients)
-        .where(
-          and(
-            eq(schema.dmRecipients.channelId, schema.messages.channelId),
-            eq(schema.dmRecipients.userId, userId),
-          ),
-        ),
-    ),
+    sql`${schema.messages.channelId} = ANY(ARRAY(${myDms}))`,
   ];
   if (trimmed.length > 0) {
     conds.push(

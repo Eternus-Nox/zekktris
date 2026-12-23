@@ -51,8 +51,8 @@ describe.runIf(dbReady)('single-choice poll vote race', () => {
     // clear-then-insert races and BOTH persist; with it, the second waits and
     // its DELETE sees the first's committed row.
     const results = await Promise.allSettled([
-      vote({ pollId, optionId: optA, userId: voter }),
-      vote({ pollId, optionId: optB, userId: voter }),
+      vote({ channelId: channel, pollId, optionId: optA, userId: voter }),
+      vote({ channelId: channel, pollId, optionId: optB, userId: voter }),
     ]);
     expect(results.every((r) => r.status === 'fulfilled')).toBe(true);
 
