@@ -29,6 +29,8 @@ pub struct AppConfig {
     pub registration: String,
     pub source_code: String,
     pub development: bool,
+    /// The one its ids have, if whoever runs it chose that.
+    pub nodes_number: Option<u64>,
 }
 
 /// Secrets stay out of whatever prints this.
@@ -68,6 +70,7 @@ impl AppConfig {
             registration: s.text("ALLOW_REGISTRATION").unwrap_or("open".into()),
             source_code: s.text("SOURCE_CODE_URL").unwrap_or("https://github.com/Eternus-Nox/zekktris".into()),
             development: s.text("NODE_ENV").is_none_or(|v| v == "development"),
+            nodes_number: s.text("WORKER_ID").and_then(|v| v.parse().ok()),
             database: database?,
             redis: redis?,
         })

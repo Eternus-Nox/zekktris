@@ -76,10 +76,22 @@ pub fn too_often(wait: Duration) -> Refusal {
     Refusal { details, wait: Some(seconds.max(1)), ..Refusal::new(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", "Too many requests") }
 }
 
+pub fn too_large() -> Refusal {
+    Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "Request body too large")
+}
+
+/// A step on the way to a value: its name, or its place in a list.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(untagged)]
+pub enum Step {
+    Name(&'static str),
+    At(usize),
+}
+
 /// One thing wrong with what was sent, as zod says it.
 #[derive(Debug, Serialize)]
 pub struct Issue {
-    pub path: Vec<&'static str>,
+    pub path: Vec<Step>,
     pub message: String,
     pub code: &'static str,
 }

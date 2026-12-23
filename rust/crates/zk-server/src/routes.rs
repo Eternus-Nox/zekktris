@@ -13,6 +13,12 @@ pub struct Route {
     pub run: for<'a> fn(&'a Cx) -> Work<'a>,
 }
 
+impl Route {
+    pub fn only_reads(&self) -> bool {
+        self.method == Method::GET
+    }
+}
+
 /// `GET "/api/v1/things/:thingId" => anyone(show)`: `anyone` finds out who
 /// asks, or refuses, and `show` is told.
 macro_rules! routes {
@@ -112,11 +118,8 @@ mod tests {
     }
 
     #[test]
-    fn every_route_is_there_once_and_only_reads() {
+    fn every_route_is_there_once() {
         let mut all: Vec<_> = crate::areas::ALL.iter().flat_map(|(_, routes)| *routes).map(|r| (r.method.as_str(), r.path)).collect();
-        // What goes wrong here is asked again at Node (here.rs). A change must
-        // never be made twice.
-        assert!(all.iter().all(|(method, _)| *method == "GET"));
         let many = all.len();
         all.sort_unstable();
         all.dedup();

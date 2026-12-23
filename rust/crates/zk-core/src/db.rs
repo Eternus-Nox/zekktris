@@ -3,6 +3,8 @@
 //! A few connections, shared by everyone: queries of several people travel
 //! down one connection without waiting for each other's answers. A query has a
 //! time limit, so a database that hangs doesn't hold clients for good.
+//! Transactions have connections of their own: whatever is sent in between
+//! would be part of them.
 //!
 //! Postgres keeps our statements ready: to plan one takes longer than to run it.
 //! Unless there is a pooler in between, like pgBouncer, which may hand each
@@ -12,11 +14,12 @@ use crate::{json, time};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, duplex};
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::types::private::BytesMut;
@@ -145,6 +148,14 @@ struct Slot {
 pub struct Db {
     slots: Arc<[Slot]>,
     connected: Arc<Notify>,
+    transactions: Option<Transactions>,
+}
+
+#[derive(Clone)]
+struct Transactions {
+    db: Arc<Db>,
+    /// As many as there are connections.
+    free: Arc<Semaphore>,
 }
 
 /// One of the connections. Queries sent on it at the same time go out
@@ -153,7 +164,52 @@ pub struct Connection {
     slots: Arc<[Slot]>,
     at: usize,
     line: Arc<Line>,
+    /// A query on it didn't work.
+    failed: AtomicBool,
 }
+
+/// Statements that hold together. What isn't committed has never happened:
+/// an error on the way that is passed on with `?` takes it all back.
+pub struct Transaction {
+    connection: Option<Connection>,
+    free: Option<OwnedSemaphorePermit>,
+}
+
+impl Deref for Transaction {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.connection.as_ref().expect("until it is over")
+    }
+}
+
+impl Transaction {
+    pub async fn commit(mut self) -> Result<(), Failed> {
+        // Postgres would say yes to that and take everything back.
+        if self.failed.load(Ordering::Relaxed) {
+            return Err(Failed { query: "commit", code: "something in it failed".into() });
+        }
+        self.run(&COMMIT, []).await?;
+        self.connection = None;
+        Ok(())
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        let Some(connection) = self.connection.take() else { return };
+        let free = self.free.take();
+        tokio::spawn(async move {
+            if connection.run(&ROLLBACK, []).await.is_err() {
+                connection.slots[connection.at].broken.notify_one();
+            }
+            drop((connection, free));
+        });
+    }
+}
+
+const BEGIN: Query = Query { name: "begin", sql: "BEGIN" };
+const COMMIT: Query = Query { name: "commit", sql: "COMMIT" };
+const ROLLBACK: Query = Query { name: "rollback", sql: "ROLLBACK" };
 
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -175,11 +231,27 @@ impl Db {
     /// Keeps `size` connections open from here on, on the current runtime.
     pub fn start(config: &Config, size: usize) -> Db {
         let slot = || Slot { line: Mutex::default(), busy: AtomicUsize::new(0), broken: Notify::new() };
-        let db = Db { slots: (0..size).map(|_| slot()).collect(), connected: Arc::default() };
+        let db = Db { slots: (0..size).map(|_| slot()).collect(), connected: Arc::default(), transactions: None };
         for at in 0..size {
             tokio::spawn(db.clone().keep(config.clone(), at));
         }
         db
+    }
+
+    /// And so many at a time.
+    pub fn with_transactions(self, config: &Config, at_a_time: usize) -> Db {
+        let transactions = Transactions { db: Arc::new(Db::start(config, at_a_time)), free: Arc::new(Semaphore::new(at_a_time)) };
+        Db { transactions: Some(transactions), ..self }
+    }
+
+    /// Waits for its turn if too many others are at it.
+    pub async fn begin(&self) -> Result<Transaction, Failed> {
+        let Transactions { db, free } = self.transactions.as_ref().expect("made with transactions");
+        let turn = timeout(PATIENCE, free.clone().acquire_owned()).await.ok().and_then(Result::ok);
+        let free = turn.ok_or_else(|| Failed { query: "begin", code: "too many at a time".into() })?;
+        let connection = db.wait_for(|db| db.unused()).await?;
+        connection.run(&BEGIN, []).await?;
+        Ok(Transaction { connection: Some(connection), free: Some(free) })
     }
 
     async fn keep(self, config: Config, at: usize) {
@@ -215,11 +287,15 @@ impl Db {
 
     /// The connection with the least to do; waits for one if there is none.
     pub async fn connection(&self) -> Result<Connection, Failed> {
+        self.wait_for(Db::least_busy).await
+    }
+
+    async fn wait_for(&self, find: impl Fn(&Db) -> Option<Connection>) -> Result<Connection, Failed> {
         let find = async {
             loop {
                 let mut connected = std::pin::pin!(self.connected.notified());
                 connected.as_mut().enable(); // before looking, or one could be missed
-                if let Some(c) = self.least_busy() {
+                if let Some(c) = find(self) {
                     return c;
                 }
                 connected.await;
@@ -229,13 +305,25 @@ impl Db {
     }
 
     fn least_busy(&self) -> Option<Connection> {
-        let live = |at: usize| self.slots[at].line.lock().expect("never poisoned").clone().map(|line| (at, line));
-        let (at, line) = (0..self.slots.len())
-            .filter_map(live)
-            .filter(|(_, line)| !line.client.is_closed())
-            .min_by_key(|(at, _)| self.slots[*at].busy.load(Ordering::Relaxed))?;
+        let (at, line) = self.live().min_by_key(|(at, _)| self.slots[*at].busy.load(Ordering::Relaxed))?;
         self.slots[at].busy.fetch_add(1, Ordering::Relaxed);
-        Some(Connection { slots: self.slots.clone(), at, line })
+        Some(self.at(at, line))
+    }
+
+    /// One that nobody uses.
+    fn unused(&self) -> Option<Connection> {
+        let ours = |at: usize| self.slots[at].busy.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+        let (at, line) = self.live().find(|(at, _)| ours(*at))?;
+        Some(self.at(at, line))
+    }
+
+    fn live(&self) -> impl Iterator<Item = (usize, Arc<Line>)> {
+        let line = |slot: &Slot| slot.line.lock().expect("never poisoned").clone();
+        self.slots.iter().enumerate().filter_map(move |(at, slot)| Some((at, line(slot)?))).filter(|(_, line)| !line.client.is_closed())
+    }
+
+    fn at(&self, at: usize, line: Arc<Line>) -> Connection {
+        Connection { slots: self.slots.clone(), at, line, failed: AtomicBool::new(false) }
     }
 
     pub async fn rows(&self, query: &Query, params: Params<'_>) -> Result<Vec<Row>, Failed> {
@@ -244,6 +332,14 @@ impl Db {
 
     pub async fn all<R: FromRow, const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<Vec<R>, Failed> {
         self.connection().await?.all(query, params).await
+    }
+
+    pub async fn one<R: FromRow, const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<Option<R>, Failed> {
+        self.connection().await?.one(query, params).await
+    }
+
+    pub async fn run<const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<(), Failed> {
+        self.connection().await?.run(query, params).await
     }
 }
 
@@ -273,12 +369,20 @@ impl Connection {
         Ok(self.all(query, params).await?.pop())
     }
 
+    /// For what it does, not for what it answers.
+    pub async fn run<const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<(), Failed> {
+        self.rows(query, &params).await.map(drop)
+    }
+
     pub async fn rows(&self, query: &Query, params: Params<'_>) -> Result<Vec<Row>, Failed> {
         self.ask(query, params, false).await
     }
 
     async fn ask(&self, query: &Query, params: Params<'_>, anew: bool) -> Result<Vec<Row>, Failed> {
-        let failed = |code: String| Failed { query: query.name, code };
+        let failed = |code: String| {
+            self.failed.store(true, Ordering::Relaxed);
+            Failed { query: query.name, code }
+        };
         match timeout(PATIENCE, self.line.run(query, params, anew)).await {
             Ok(Ok(rows)) => Ok(rows),
             Ok(Err(e)) => Err(failed(reason(&e))),
@@ -372,6 +476,26 @@ impl<'a> FromSql<'a> for Json {
     }
 }
 
+impl From<&json::Value> for Json {
+    fn from(value: &json::Value) -> Json {
+        let mut text = String::new();
+        value.write(&mut text);
+        Json(RawValue::from_string(text).expect("written by us"))
+    }
+}
+
+impl ToSql for Json {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(&[1]);
+        out.extend_from_slice(self.0.get().as_bytes());
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::JSONB
+    }
+    tokio_postgres::types::to_sql_checked!();
+}
+
 impl Serialize for Json {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(s)
@@ -419,6 +543,57 @@ mod tests {
         sleep(Duration::from_millis(20)).await;
         assert_eq!(one(4).await, 5); // on a new connection
         assert_eq!(db.slots[0].busy.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_is_all_or_nothing() {
+        let Some(config) = for_tests() else { return };
+        const MAKE: Query = Query { name: "make", sql: "CREATE TABLE zk_tests_kept ()" };
+        const DROP: Query = Query { name: "drop", sql: "DROP TABLE IF EXISTS zk_tests_kept" };
+        const THERE: Query = Query { name: "there", sql: "SELECT to_regclass('zk_tests_kept') IS NOT NULL" };
+        const FAIL: Query = Query { name: "fail", sql: "SELECT 1 / 0" };
+        const LOCK: Query = Query { name: "lock", sql: "SELECT pg_advisory_xact_lock(4711)" };
+        const FREE: Query = Query { name: "free", sql: "SELECT pg_try_advisory_xact_lock(4711)" };
+        let db = Db::start(&config, 1).with_transactions(&config, 2);
+        let free = async || db.rows(&FREE, &[]).await.unwrap()[0].get::<_, bool>(0);
+        let there = async || db.rows(&THERE, &[]).await.unwrap()[0].get::<_, bool>(0);
+        db.run(&DROP, []).await.unwrap();
+
+        let (one, two) = (db.begin().await.unwrap(), db.begin().await.unwrap());
+        one.run(&LOCK, []).await.unwrap();
+        assert!(!free().await, "held until the end, by a connection of its own");
+        // A third has to wait until one of them is over.
+        let third = timeout(Duration::from_millis(100), db.begin()).await;
+        assert!(third.is_err());
+        one.commit().await.unwrap();
+        assert!(free().await);
+        let third = db.begin().await.unwrap();
+
+        // Dropped, as `?` does it: taken back, and the connection is free again.
+        two.run(&LOCK, []).await.unwrap();
+        two.run(&MAKE, []).await.unwrap();
+        drop(two);
+        let fourth = db.begin().await.unwrap();
+        assert!(free().await && !there().await);
+
+        // An error that nobody passed on.
+        assert!(fourth.run(&FAIL, []).await.is_err());
+        assert_eq!(fourth.commit().await.unwrap_err().query, "commit");
+        // The connection of the third breaks in the middle of it.
+        third.slots[third.at].broken.notify_one();
+        sleep(Duration::from_millis(20)).await;
+        assert!(third.run(&LOCK, []).await.is_err());
+        drop(third);
+        for _ in 0..3 {
+            let (a, b) = tokio::join!(db.begin(), db.begin());
+            let (a, b) = (a.unwrap(), b.unwrap());
+            for statement in [&DROP, &MAKE] {
+                a.run(statement, []).await.unwrap();
+            }
+            assert_eq!((a.commit().await, b.commit().await), (Ok(()), Ok(())));
+            assert!(there().await);
+        }
+        db.run(&DROP, []).await.unwrap();
     }
 
     #[tokio::test]

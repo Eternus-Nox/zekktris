@@ -19,6 +19,7 @@ mod events;
 mod family;
 mod front;
 mod here;
+mod ids;
 mod lists;
 mod messages;
 mod pass_on;
@@ -28,8 +29,10 @@ mod refusal;
 mod request;
 mod rights;
 mod routes;
+mod rules;
 mod signin;
 mod start;
+mod upload;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

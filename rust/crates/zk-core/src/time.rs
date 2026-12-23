@@ -36,6 +36,19 @@ pub fn from_iso(text: &str) -> Option<i64> {
     (iso(ms) == text).then_some(ms)
 }
 
+/// The same with any number of decimals, or none: what is finer is cut off.
+pub fn from_iso_utc(text: &str) -> Option<i64> {
+    let (second, rest) = text.split_at_checked(19)?;
+    let decimals = match rest.strip_suffix('Z')? {
+        "" => "0",
+        more => more.strip_prefix('.')?,
+    };
+    if decimals.is_empty() || !decimals.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    from_iso(&format!("{second}.{}Z", &format!("{decimals:0<3}")[..3]))
+}
+
 /// Year, month and day of a day counted from 1970-01-01. (Howard Hinnant's
 /// `civil_from_days`.)
 fn date(days: i64) -> (i64, i64, i64) {
@@ -81,6 +94,30 @@ mod tests {
             "+026-12-22T07:05:09.040Z", "2026-12-22T07:05:09.04éZ", "99999-12-22T07:05:09.040Z",
         ] {
             assert_eq!(from_iso(text), None, "{text}");
+        }
+    }
+
+    /// Yes and no are zod's (`z.string().datetime()`), the number is `Date.parse`'s.
+    #[test]
+    fn reads_the_times_that_node_takes() {
+        const AT: i64 = 1_798_020_000_000;
+        for (text, want) in [
+            ("2026-12-23T10:00:00Z", Some(AT)),
+            ("2026-12-23T10:00:00.0Z", Some(AT)),
+            ("2026-12-23T10:00:00.12Z", Some(AT + 120)),
+            ("2026-12-23T10:00:00.123999999Z", Some(AT + 123)),
+            ("2024-02-29T00:00:00Z", Some(1_709_164_800_000)),
+            ("0000-01-01T00:00:00Z", Some(-62_167_219_200_000)),
+            ("9999-12-31T23:59:59Z", Some(253_402_300_799_000)),
+        ] {
+            assert_eq!(from_iso_utc(text), want, "{text}");
+        }
+        for text in [
+            "", "Z", "2026-12-23T10:00Z", "2026-12-23T24:00:00Z", "2026-02-30T10:00:00Z", "2026-12-23T10:00:60Z", "2025-02-29T10:00:00Z", "1900-02-29T10:00:00Z",
+            "2026-12-23t10:00:00z", "2026-12-23T10:00:00+01:00", " 2026-12-23T10:00:00Z", "2026-12-23T10:00:00.Z", "+002026-12-23T10:00:00Z", "2026-12-23T10:00:00Z\n",
+            "2026-1-23T10:00:00Z", "2026-12-23 10:00:00Z", "2026-04-31T10:00:00Z", "10000-12-31T23:59:59Z", "2026-12-23T10:00:00.1 Z", "2026-12-23T10:00:00", "2026-12-23T10:00:0é",
+        ] {
+            assert_eq!(from_iso_utc(text), None, "{text}");
         }
     }
 }

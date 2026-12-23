@@ -4,9 +4,10 @@ use crate::app::App;
 use crate::here;
 use crate::pass_on::{Missing, Node};
 use crate::request::Cx;
+use crate::upload::Upload;
 use bytes::Bytes;
 use http_body_util::{Either, Full};
-use hyper::body::{Body as _, Incoming};
+use hyper::body::Incoming;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -106,12 +107,16 @@ async fn answer(door: &Door, peer: IpAddr, mut request: Request<Incoming>) -> An
     request.headers_mut().insert("x-real-ip", address);
     give_id(request.headers_mut());
     let (head, body) = request.into_parts();
+    let body = Upload::new(body);
     if let Some(app) = &door.app
-        && body.is_end_stream()
-        && let Some((route, names)) = app.route(&head)
-        && let Some(answer) = here::answer(route, Cx::new(app.clone(), head.clone(), names)).await
+        && let Some((route, names)) = app.route(&head, &body)
     {
-        return answer.map(Either::Right);
+        if !route.only_reads() {
+            return here::change(route, Cx::new(app.clone(), head, names, body)).await.map(Either::Right);
+        }
+        if let Some(answer) = here::read(route, Cx::new(app.clone(), head.clone(), names, Upload::none())).await {
+            return answer.map(Either::Right);
+        }
     }
     match door.node.ask(head, body).await {
         Ok(answer) => answer.map(Either::Left),

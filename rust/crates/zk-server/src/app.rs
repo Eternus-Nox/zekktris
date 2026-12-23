@@ -4,8 +4,12 @@ use crate::about::About;
 use crate::areas;
 use crate::config::AppConfig;
 use crate::family::Handles;
+use crate::ids::Ids;
 use crate::pictures::Pictures;
+use crate::request::LARGEST_BODY;
 use crate::routes::{Route, Table};
+use crate::upload::Upload;
+use hyper::body::Body as _;
 use hyper::header;
 use hyper::http::request::Parts;
 use serde::Serialize;
@@ -19,11 +23,14 @@ use zk_core::token::Verifier;
 
 /// Queries of many requests share a connection, so this is plenty.
 const DATABASE_CONNECTIONS: usize = 4;
+/// Each of these has a connection to itself.
+const TRANSACTIONS: usize = 4;
 
 pub struct App {
     pub db: Db,
     pub redis: Redis,
     pub bus: Arc<Publisher>,
+    pub ids: Arc<Ids>,
     pub verifier: Verifier,
     pub pictures: Pictures,
     pub handles: Handles,
@@ -38,8 +45,9 @@ impl App {
     pub fn start(config: AppConfig, areas: &[String]) -> App {
         let redis = Redis::start(config.redis);
         App {
-            db: Db::start(&config.database, DATABASE_CONNECTIONS),
+            db: Db::start(&config.database, DATABASE_CONNECTIONS).with_transactions(&config.database, TRANSACTIONS),
             bus: Publisher::start(redis.clone()),
+            ids: Ids::start(redis.clone(), config.nodes_number),
             redis,
             verifier: Verifier::new(&config.jwt_secret),
             pictures: Pictures::new(&config.jwt_secret, &config.public_url),
@@ -61,7 +69,7 @@ impl App {
 
     /// The route for a request, and what stands in its path for the names. In
     /// doubt there is none, and Node answers.
-    pub fn route(&self, head: &Parts) -> Option<(&'static Route, Vec<(&'static str, String)>)> {
+    pub fn route(&self, head: &Parts, body: &Upload) -> Option<(&'static Route, Vec<(&'static str, String)>)> {
         let mut tokens = head.headers.get_all(header::AUTHORIZATION).iter();
         let token = tokens.next().map_or(Ok(""), |v| v.to_str()).ok()?;
         // Bots and widgets have tokens that Node alone knows. And while the
@@ -70,7 +78,12 @@ impl App {
             || token.starts_with("Intent ")
             || tokens.next().is_some()
             || self.development && head.headers.contains_key(header::ORIGIN);
-        if for_node { None } else { self.routes.find(&head.method, head.uri.path()) }
+        if for_node {
+            return None;
+        }
+        self.routes.find(&head.method, head.uri.path()).filter(|(route, _)| {
+            if route.only_reads() { body.is_end_stream() } else { self.ids.ready() && body.size_hint().lower() <= LARGEST_BODY }
+        })
     }
 }
 

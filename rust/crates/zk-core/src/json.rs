@@ -8,6 +8,8 @@
 
 use serde::de::{DeserializeSeed, Deserializer as _, MapAccess, Visitor};
 use serde_json::value::RawValue;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::{self, Write as _};
 
 /// The values of `names` in the object `text`, as they are written. `None`
@@ -163,6 +165,222 @@ pub fn print_number(n: f64) -> String {
     }
 }
 
+/// Any JSON, as `JSON.parse` gives it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Flag(bool),
+    Number(f64),
+    Text(String),
+    List(Vec<Value>),
+    /// Each name once, in the order JavaScript goes through them.
+    Object(Vec<(String, Value)>),
+}
+
+/// How many lists and objects may be in each other. Nothing of ours has more
+/// than a handful; without an end the stack would be it.
+const DEEPEST: usize = 128;
+
+impl Value {
+    /// Half a surrogate pair becomes U+FFFD, as it does on its way into the
+    /// database anyway.
+    pub fn parse(text: &str) -> Option<Value> {
+        let mut reader = Reader { text, at: 0 };
+        let value = reader.value(DEEPEST)?;
+        reader.space();
+        (reader.at == text.len()).then_some(value)
+    }
+
+    /// As `JSON.stringify` does it.
+    pub fn write(&self, out: &mut String) {
+        match self {
+            Value::Null => out.push_str("null"),
+            Value::Flag(flag) => out.push_str(if *flag { "true" } else { "false" }),
+            Value::Number(n) if n.is_finite() => out.push_str(&print_number(*n)),
+            Value::Number(_) => out.push_str("null"),
+            Value::Text(text) => write_text(out, text),
+            Value::List(items) => write_list(out, items, |out, item| item.write(out)),
+            Value::Object(fields) => {
+                out.push('{');
+                for (i, (name, value)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_text(out, name);
+                    out.push(':');
+                    value.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+struct Reader<'t> {
+    text: &'t str,
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn next(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn space(&mut self) {
+        while let Some(b' ' | b'\n' | b'\r' | b'\t') = self.next() {
+            self.at += 1;
+        }
+    }
+
+    fn take(&mut self, word: &str) -> Option<()> {
+        self.text[self.at..].starts_with(word).then(|| self.at += word.len())
+    }
+
+    fn value(&mut self, deepest: usize) -> Option<Value> {
+        self.space();
+        match self.next()? {
+            b'"' => self.string().map(Value::Text),
+            b'n' => self.take("null").map(|()| Value::Null),
+            b't' => self.take("true").map(|()| Value::Flag(true)),
+            b'f' => self.take("false").map(|()| Value::Flag(false)),
+            b'[' => {
+                let mut items = Vec::new();
+                self.items(']', deepest, |reader, deepest| Some(items.push(reader.value(deepest)?)))?;
+                Some(Value::List(items))
+            }
+            b'{' => {
+                let mut fields = Vec::new();
+                self.items('}', deepest, |reader, deepest| {
+                    reader.space();
+                    let name = reader.string()?;
+                    reader.space();
+                    reader.take(":")?;
+                    Some(fields.push((name, reader.value(deepest)?)))
+                })?;
+                Some(Value::Object(as_javascript_keeps(fields)))
+            }
+            _ => self.number().map(Value::Number),
+        }
+    }
+
+    /// What stands between brackets, with commas.
+    fn items(&mut self, end: char, deepest: usize, mut item: impl FnMut(&mut Self, usize) -> Option<()>) -> Option<()> {
+        let deepest = deepest.checked_sub(1)?;
+        self.at += 1;
+        self.space();
+        if self.next()? == end as u8 {
+            self.at += 1;
+            return Some(());
+        }
+        loop {
+            item(self, deepest)?;
+            self.space();
+            let sign = self.next()?;
+            self.at += 1;
+            match sign {
+                b',' => {}
+                _ => return (sign == end as u8).then_some(()),
+            }
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.take("\"")?;
+        let mut out = String::new();
+        loop {
+            let rest = &self.text[self.at..];
+            let len = rest.find(|c: char| matches!(c, '"' | '\\' | '\0'..='\x1f'))?;
+            out.push_str(&rest[..len]);
+            self.at += len + 1;
+            match rest.as_bytes()[len] {
+                b'"' => return Some(out),
+                b'\\' => out.push(self.escaped()?),
+                _ => return None,
+            }
+        }
+    }
+
+    /// What stands behind a backslash.
+    fn escaped(&mut self) -> Option<char> {
+        let sign = self.next()?;
+        self.at += 1;
+        Some(match sign {
+            b'"' | b'\\' | b'/' => char::from(sign),
+            b'b' => '\x08',
+            b'f' => '\x0c',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let first = self.hex()?;
+                let after = self.at;
+                let second = if (0xD800..0xDC00).contains(&first) && self.take("\\u").is_some() { Some(self.hex()?) } else { None };
+                match second {
+                    Some(low @ 0xDC00..0xE000) => char::from_u32(0x10000 + ((first - 0xD800) << 10) + (low - 0xDC00))?,
+                    _ => {
+                        self.at = after; // that one is for itself
+                        char::from_u32(first).unwrap_or(char::REPLACEMENT_CHARACTER)
+                    }
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    fn hex(&mut self) -> Option<u32> {
+        let four = self.text.get(self.at..self.at + 4).filter(|t| t.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        self.at += 4;
+        u32::from_str_radix(four, 16).ok()
+    }
+
+    fn number(&mut self) -> Option<f64> {
+        let start = self.at;
+        self.take("-");
+        match self.next()? {
+            b'0' => self.at += 1,
+            _ => self.digits()?,
+        }
+        if self.take(".").is_some() {
+            self.digits()?;
+        }
+        if let Some(b'e' | b'E') = self.next() {
+            self.at += 1;
+            if let Some(b'+' | b'-') = self.next() {
+                self.at += 1;
+            }
+            self.digits()?;
+        }
+        self.text[start..self.at].parse().ok()
+    }
+
+    fn digits(&mut self) -> Option<()> {
+        let start = self.at;
+        while self.next().is_some_and(|b| b.is_ascii_digit()) {
+            self.at += 1;
+        }
+        (self.at > start).then_some(())
+    }
+}
+
+/// The last of a name counts, and stands where the first was. What looks like
+/// the place in a list comes before all others, by its number.
+fn as_javascript_keeps(all: Vec<(String, Value)>) -> Vec<(String, Value)> {
+    let mut places: HashMap<String, usize> = HashMap::with_capacity(all.len());
+    let mut kept: Vec<(String, Value)> = Vec::with_capacity(all.len());
+    for (name, value) in all {
+        match places.entry(name) {
+            Entry::Occupied(place) => kept[*place.get()].1 = value,
+            Entry::Vacant(place) => {
+                kept.push((place.key().clone(), value));
+                place.insert(kept.len() - 1);
+            }
+        }
+    }
+    let number = |name: &str| name.parse().ok().filter(|n: &u32| *n < u32::MAX && n.to_string() == name);
+    kept.sort_by_key(|(name, _)| number(name).unwrap_or(u32::MAX));
+    kept
+}
+
 struct Fields<'n, const N: usize>([&'n str; N]);
 
 impl<'de, const N: usize> Visitor<'de> for Fields<'_, N> {
@@ -226,6 +444,27 @@ mod tests {
         let deep = format!("{{\"a\":{}{}}}", "[".repeat(3000), "]".repeat(3000));
         assert!(fields(&deep, ["a"]).is_some());
     }
+
+    /// Texts, what `JSON.stringify(JSON.parse(text))` made of them, and `null`
+    /// where it would not (rust/tools/js-vectors.mjs).
+    #[test]
+    fn reads_and_writes_all_json_as_javascript_does() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!("../tests/vectors/js.json")).unwrap();
+        let all = vectors["json"].as_array().unwrap();
+        for v in all {
+            let written = Value::parse(v[0].as_str().unwrap()).map(|value| {
+                let mut out = String::new();
+                value.write(&mut out);
+                out
+            });
+            assert_eq!(written.as_deref(), v[1].as_str(), "{}", v[0]);
+        }
+        assert!(all.len() > 400);
+        let deep = |n| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(Value::parse(&deep(DEEPEST)).is_some() && Value::parse(&deep(DEEPEST + 1)).is_none());
+        assert!(Value::parse(&"[".repeat(1_000_000)).is_none());
+    }
+
     #[test]
     fn writes_what_javascript_would() {
         let mut out = String::new();

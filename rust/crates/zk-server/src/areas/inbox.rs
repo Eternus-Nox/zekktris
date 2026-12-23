@@ -6,6 +6,7 @@ use crate::messages::{Message, Stored, messages};
 use crate::request::{Answer, Cx, ok, ok_with};
 use crate::rights::{VIEW_CHANNEL, places, views};
 use crate::routes::{Route, routes};
+use crate::rules::text_as;
 use crate::signin::person;
 use crate::{stored_messages, there};
 use serde::Serialize;
@@ -193,7 +194,7 @@ async fn saved(cx: &Cx, me: Id) -> Answer {
         next_cursor: Option<String>,
     }
     let mut query = cx.query();
-    let (at, id) = query.maybe_as("cursor", 0..=80, cursor, "Invalid cursor").unzip();
+    let (at, id) = query.maybe("cursor", text_as(0..=80, cursor, "Invalid cursor")).flatten().unzip();
     let limit = query.maybe_number("limit", 1..=100).unwrap_or(25);
     query.done()?;
 
