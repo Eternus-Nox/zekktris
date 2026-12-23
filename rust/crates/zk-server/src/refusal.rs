@@ -84,6 +84,11 @@ pub fn conflict(message: &str) -> Refusal {
     Refusal::new(StatusCode::CONFLICT, "CONFLICT", message)
 }
 
+/// For a statement that fails when there is something of that name already.
+pub fn taken(message: String) -> impl FnOnce(Failed) -> Refusal {
+    move |failed| if failed.is_taken() { conflict(&message) } else { failed.into() }
+}
+
 /// `Channel` becomes "Channel not found".
 pub fn not_found(what: &str) -> Refusal {
     Refusal::new(StatusCode::NOT_FOUND, "NOT_FOUND", format!("{what} not found"))

@@ -50,13 +50,13 @@ async fn serve(config: Config) -> i32 {
     let done = front::serve(listener, door, stop_signal(), PATIENCE).await;
     if !done {
         log!(Error, "zk-server: some requests didn't end in time");
-        return 1;
     }
-    if let Some(app) = app {
+    // Also if somebody's upload on its way to Node is all that is left.
+    if let Some(app) = app.filter(|app| app.tasks.have_ended()) {
         app.bus.goodbye().await;
     }
     log!(Info, "zk-server stopped");
-    0
+    i32::from(!done)
 }
 
 /// SIGTERM or Ctrl-C, or the end of whoever started us: the standard input

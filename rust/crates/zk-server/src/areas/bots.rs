@@ -220,7 +220,7 @@ async fn add_command(cx: &Cx, me: Id) -> Answer {
     let db = cx.db.connection().await?;
     must_be_mine(&db, bot, me).await?;
     let name = name.to_lowercase();
-    if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') || name.len() > 32 {
+    if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
         return Err(bad_request("Command name must be 1-32 chars: lowercase letters, digits, - or _."));
     }
     if js::len16(&description) > 200 {

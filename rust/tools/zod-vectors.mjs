@@ -20,7 +20,7 @@ const rules = {
   whole: z.number().int().min(1).max(100),
   positive: z.number().int().positive().max(100),
   int: z.number().int().min(-0x80000000).max(0x7fffffff).positive().nullable().optional(),
-  date: z.string().datetime().transform((v) => new Date(v)),
+  date: z.string().datetime({ abort: true }).regex(/^(?!0000)/, 'Invalid ISO datetime').transform((v) => new Date(v)),
   url: z.string().url(),
   list: z.array(z.string().min(2)).max(2),
   list_or: z.array(choice).max(2, 'too many of them'),
@@ -31,7 +31,7 @@ const any = [
   null, true, false, 0, 1, -1, 1.5, -1.5, 100, 101, 2147483647, 2147483648, -2147483649, 9007199254740992, 1e20, -1e20, '', 'x', 'xx', 'xxx', 'xxxx', '🌷🌷', '🌷🌷🌷', '5', 'true', [], [1], [1, 2, 3, 4], {}, { a: 1 },
 ];
 const more = {
-  date: ['2026-12-23T10:00:00Z', '2026-12-23T10:00:00.1234Z', '2026-12-23T10:00Z', '2026-02-30T10:00:00Z', '2026-12-23T10:00:00+01:00'],
+  date: ['2026-12-23T10:00:00Z', '2026-12-23T10:00:00.1234Z', '2026-12-23T10:00Z', '2026-02-30T10:00:00Z', '2026-12-23T10:00:00+01:00', '0000-01-01T00:00:00Z', '0000', '0001-01-01T00:00:00Z'],
   url: ['https://a.b/c d', ' https://a.b\t', 'javascript:alert(1)', '//x.y', 'http://a b', 'http:x', 'data:,x', 'http://', 'HTTP://EXAMPLE.com', 'https://a.b/\n x', 'mailto:a@b', '/cdn/x', 'https://é.example/ü', 'x:', 'http://[::1', 'http://1.2.3.4.5'],
   list: [['xx', 'xx'], ['x', 5], ['x', 'x', 5], [null], [['xx']]],
   list_or: [['x', 'y'], ['x', 'z'], ['x', 'y', 'x']],
@@ -53,6 +53,10 @@ const together = z
   .object({ a: choice.optional(), n: z.number().int().optional(), t: z.string().max(3).optional() })
   .refine((v) => Object.keys(v).length > 0, 'At least one')
   .refine((v) => v.t !== 'no', 'never');
+// Too large for a number: JSON.parse gives Infinity.
+for (const [name, rule] of Object.entries(rules)) {
+  for (const n of ['1e400', '-1e400']) vectors[name].push([`{"v":${n}}`, say(z.object({ v: rule }), { v: Number(n) })]);
+}
 vectors.together = ['{}', '{"zzz":1}', '{"a":"x"}', '{"a":"z"}', '{"n":1.5}', '{"n":1e20}', '{"t":"xxxx"}', '{"t":5}', '{"t":"no"}', '{"t":"no","n":1e20}', '{"t":"no","a":1}', '[]', '"x"', 'null', '5', 'true']
   .map((text) => [text, say(together, JSON.parse(text))]);
 console.log(JSON.stringify(vectors, null, 1));

@@ -4,10 +4,13 @@
  */
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db, schema } from '../src/db';
 import { env } from '../src/env';
 import { eventBus, setEventBus } from '../src/gateway/bus';
+import { joinPublic } from '../src/services/discovery';
+import { acceptInvite, joinGuildByApproval } from '../src/services/invites';
 import { announceJoin, announceLeave } from '../src/services/joins';
 import { kickMember } from '../src/services/members';
 import * as permissions from '../src/services/permissions';
@@ -48,6 +51,26 @@ describe.runIf(dbReady)('joining and leaving', () => {
     return { owner, person, guildId };
   }
   const GONE = ['GUILD_MEMBER_REMOVE', 'GUILD_DELETE', 'guild_remove'];
+
+  it('who taps "Join" several times at once joins once', async () => {
+    const { owner, guildId } = await server();
+    await db.update(schema.guilds).set({ discoverable: true }).where(eq(schema.guilds.id, guildId));
+    const [code, channelId] = [`taps-${guildId}`, await createChannel(guildId)];
+    await db.insert(schema.invites).values({ code, guildId, channelId, inviterId: owner, maxUses: 1 });
+    const ways: Record<string, (userId: bigint) => Promise<{ alreadyMember: boolean }>> = {
+      invite: (userId) => acceptInvite(code, userId),
+      discovery: (userId) => joinPublic({ guildId, userId }),
+      approval: (userId) => joinGuildByApproval(guildId, userId),
+    };
+    for (const [way, join] of Object.entries(ways)) {
+      const person = await createUser();
+      const taps = await Promise.all(Array.from({ length: 5 }, () => join(person)));
+      expect(taps.filter((tap) => !tap.alreadyMember), way).toHaveLength(1);
+      expect(await db.$count(schema.auditLogEntries, eq(schema.auditLogEntries.actorId, person)), way).toBe(1);
+    }
+    const [invite] = await db.select().from(schema.invites).where(eq(schema.invites.code, code));
+    expect(invite!.uses).toBe(1);
+  });
 
   it('who joins gets the server and its events', async () => {
     const { person, guildId } = await server();

@@ -27,9 +27,9 @@ const bar: Story = {
       [folder('blank', { name: '  ' }), folder('blank'), folder('last', { guildIds: ['1', lost, meadow] })], [folder('abc')], [folder('abcd')], [folder('x'.repeat(40))], [folder('x'.repeat(41))], [folder('a b c')], [folder('_-_-')],
       [folder('long', { name: 'x'.repeat(40) })], [folder('long', { name: 'x'.repeat(41) })], [folder('long', { name: '🌷'.repeat(40) })], [folder('empty', { name: '' })],
       ...['#aabbcc', '#AABB09', '#abc', 'aabbcc', '#gggggg', '#aabbccd', '', 5].map((color) => [folder('color', { color })]), [{ id: 'fldr_plain', name: 'x', guildIds: [meadow] }],
-      [folder('extra', { extra: 1 })], Array.from({ length: 50 }, (_, n) => folder(`many${n}`)), Array.from({ length: 51 }, (_, n) => folder(`many${n}`)), [folder('full', { guildIds: Array(500).fill(garden) })], [folder('full', { guildIds: Array(501).fill(garden) })],
+      [folder('extra', { extra: 1 })], [folder('padded', { guildIds: [`0${garden}`, meadow] })], Array.from({ length: 50 }, (_, n) => folder(`many${n}`)), Array.from({ length: 51 }, (_, n) => folder(`many${n}`)), [folder('full', { guildIds: Array(500).fill(garden) })], [folder('full', { guildIds: Array(501).fill(garden) })],
     ]) await patch(nick, '/users/@me/guild-folders', { folders: folders as Json });
-    for (const guildIds of [[], [meadow, garden], Array(500).fill(meadow), Array(501).fill('x'), ['x', garden, ''], [garden, 5]]) await patch(olga, '/users/@me/guild-order', { guildIds });
+    for (const guildIds of [[], [`0${garden}`, meadow], [meadow, garden], Array(500).fill(meadow), Array(501).fill('x'), ['x', garden, ''], [garden, 5]]) await patch(olga, '/users/@me/guild-order', { guildIds });
     await patch(nora, '/users/@me/guild-order', { guildIds: [garden] }, { shaken: true });
     await patch(nora, '/users/@me/guild-folders', { folders: [{ id: 'fldr_home', name: 'Home', color: '#aabbcc', guildIds: [garden, meadow] }] }, { shaken: true });
     for (const who of [nick, olga, nora]) await get(who, '/users/@me');
@@ -80,6 +80,7 @@ const nicknames: Story = {
       await get(who, '/users/@me/dm-nicknames');
     }
     for (const nickname of NAMES) await put(nick, of(otto), { nickname });
+    await put(nick, of(nick), { nickname: '' });
     await get(nick, '/users/@me/dm-nicknames');
     await patch(stan, '/admin/security/config', { wordFilterEnabled: false });
     for (const nickname of ['weeds', 'nettle']) await put(nick, of(otto), { nickname });
@@ -118,7 +119,7 @@ const bots: Story = {
     }
 
     // How it is called, and how many there can be.
-    for (const username of [`nick_${world.number}`, `NICK_${world.number}`, 'a', 'x'.repeat(32), 'x'.repeat(33), 'a.b', 'a..b', '.', 'a b', 'é', 'admin', '', 5]) await post(mona, mine, { username, displayName: 'Bot' });
+    for (const username of [`nick_${world.number}`, `NICK_${world.number}`, 'a', 'x'.repeat(32), 'x'.repeat(33), 'a.b', 'a..b', '.', 'a b', 'a-b', 'é', 'admin', '', 5]) await post(mona, mine, { username, displayName: 'Bot' });
     for (const [n, displayName] of NAMES.entries()) await post(n % 2 ? olga : mona, mine, { username: `name${n}_${world.number}`, displayName });
     await get(mona, mine);
     await post(nora, mine, { username: `shaken_${world.number}`, displayName: 'Shaken' }, { shaken: true });

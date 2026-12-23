@@ -139,7 +139,7 @@ const kept: Story = {
     for (const limit of [0, 101]) await get(nick, `/users/@me/saved?limit=${limit}`);
     const { json } = await get(nick, '/users/@me/saved?limit=2');
     const [at, id] = (json as { nextCursor: string }).nextCursor.split('_') as [string, string];
-    for (const cursor of [at, `${at}_`, `${at}_0`, `${at}_${id}_1`, `${at}_x`, `${at}_-1`, `_${id}`, at.slice(0, 10), '2026', '1', '2026-02-30T00:00:00.000Z', '2026-13-01T00:00:00.000Z', `${at}_${'0'.repeat(80)}`, 'x'.repeat(81)]) {
+    for (const cursor of [at, `${at}_`, `${at}_0`, `${at}_${id}_1`, `${at}_x`, `${at}_-1`, `_${id}`, at.slice(0, 10), '2026', '1', '2026-02-30T00:00:00.000Z', '2026-13-01T00:00:00.000Z', `${at}_${'0'.repeat(80)}`, 'x'.repeat(81), '0000-01-01T00:00:00.000Z', '0001-01-01T00:00:00.000Z', '-000001-01-01T00:00:00.000Z', '+010000-01-01T00:00:00.000Z']) {
       await get(nick, `/users/@me/saved?cursor=${encodeURIComponent(cursor)}`);
     }
     const ids = [...Object.values(messages), secret, nick.id];

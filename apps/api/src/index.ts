@@ -14,6 +14,7 @@ import { serve, type ServerType } from '@hono/node-server';
 import { behindZkServer, env } from './env';
 import { log } from './log';
 import { createApp } from './server';
+import { allAnswered } from './middleware';
 import { closeDb } from './db';
 import { runStartupChecks } from './startup-checks';
 import { runBootstrapAdmin } from './bootstrap-admin';
@@ -142,7 +143,7 @@ async function main(): Promise<void> {
   const stopGatewayJobs = startGatewayJobs();
   // The migrations have run by now, and this process can answer.
   if (behindZkServer) startZkServer(() => servers.push(listen(open)));
-  else if (env.RUST_AREAS.trim()) log.warn('RUST_AREAS is left out: it needs the Rust gateway (docs/GATEWAY.md)');
+  else if (env.RUST_AREAS.trim()) log.warn('RUST_AREAS is left out: it needs the Rust gateway, and a WORKER_ID below 512 (docs/GATEWAY.md)');
 
   log.info('server listening', {
     host: env.HOST,
@@ -827,6 +828,7 @@ async function main(): Promise<void> {
       server.close(() => resolve());
       (server as unknown as { closeIdleConnections?: () => void }).closeIdleConnections?.();
     })));
+    await allAnswered();
 
     // Release the event bus's resources (Redis connections, when enabled).
     // Only now: other processes hold connections too, and what the last

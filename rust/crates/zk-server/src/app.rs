@@ -109,4 +109,26 @@ impl Tasks {
     pub async fn ended(&self) {
         self.0.closed().await;
     }
+
+    pub fn have_ended(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn tasks_have_ended_when_the_last_one_has() {
+        let tasks = Tasks::default();
+        assert!(tasks.have_ended());
+        let (go, wait) = oneshot::channel();
+        let work = tasks.run(wait);
+        assert!(!tasks.have_ended());
+        go.send(()).unwrap();
+        work.await.unwrap().unwrap();
+        assert!(tasks.have_ended());
+    }
 }

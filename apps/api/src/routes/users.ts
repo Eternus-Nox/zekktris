@@ -57,6 +57,7 @@ import {
   settableStatusSchema,
   snowflakeSchema,
   tagLabelSchema,
+  timeSchema,
   usernameSchema,
 } from '../lib/validation';
 
@@ -211,7 +212,7 @@ const patchMeSchema = z
     /** Optional auto-clear timestamp. The client treats any past
         timestamp as "no status," so setting this in the past is
         equivalent to clearing the status entirely. */
-    customStatusExpiresAt: z.union([z.string().datetime(), z.null()]).optional(),
+    customStatusExpiresAt: timeSchema.nullable().optional(),
     locale: z.string().min(2).max(35).optional(),
     /** Cosmetic avatar decoration id (a preset CSS ring/glow chosen on the
         client). A short id string, or null/'none' to clear. The client
@@ -2208,7 +2209,8 @@ const savedListQuery = z.object({
       // Only what listSavedMessages gives out, and that without the id.
       const [iso, mid, ...more] = v.split("_");
       const at = new Date(iso!);
-      const real = !Number.isNaN(at.getTime()) && at.toISOString() === iso;
+      // Postgres has no year 0, and refuses years with a sign.
+      const real = !Number.isNaN(at.getTime()) && at.toISOString() === iso && iso >= "0001";
       if (!real || (mid !== undefined && !isSnowflake(mid)) || more.length > 0) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid cursor" });
       }

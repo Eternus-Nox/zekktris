@@ -145,6 +145,29 @@ describe.runIf(dbReady)('odd input', () => {
     expect((await call(owner, 'POST', '/guilds/import', wrong)).status).toBe(400);
   });
 
+  it('a year that Postgres does not know is refused in a cursor', async () => {
+    const saved = async (day: string) => (await call(member, 'GET', `/users/@me/saved?cursor=${encodeURIComponent(`${day}T00:00:00.000Z_5`)}`)).status;
+    for (const day of ['0000-01-01', '-000001-01-01', '+010000-01-01']) expect(await saved(day), day).toBe(400);
+    expect(await saved('0001-01-01')).toBe(200);
+  });
+
+  it('a backup brings in no channel that stands in anything but a category', async () => {
+    const backup = (await call(owner, 'GET', `/guilds/${guildId}/export`)).json;
+    const channel = (key: string, type: string, parentKey: string | null) => ({ ...backup.channels[0], key, name: key, type, parentKey });
+    backup.channels = [
+      channel('itself', 'guild_text', 'itself'), channel('text', 'guild_text', 'group'), channel('under text', 'guild_voice', 'text'),
+      channel('group', 'guild_category', null), channel('group in group', 'guild_category', 'group'), channel('a', 'guild_text', 'b'), channel('b', 'guild_text', 'a'),
+    ];
+    const copy = await call(owner, 'POST', '/guilds/import', backup);
+    expect(copy.status).toBe(201);
+    const { channels } = (await call(owner, 'GET', `/guilds/${copy.json.guild.id}/channels`)).json;
+    expect(channels).toHaveLength(7);
+    const held = channels.filter((c: any) => c.parentId).map((c: any) => [c.name, channels.find((p: any) => p.id === c.parentId).name]);
+    // Its owner can't be deleted while it exists.
+    await db.delete(schema.guilds).where(eq(schema.guilds.id, BigInt(copy.json.guild.id)));
+    expect(held).toEqual([['text', 'group']]);
+  });
+
   it('a cut never leaves half an emoji: the entry in the audit log is kept', async () => {
     const [ruleId] = (await db.insert(schema.automodRules).values({
       id: BigInt(Date.now()), guildId, name: 'no', ruleType: 'word_blocklist', patterns: ['verboten'], action: 'block',

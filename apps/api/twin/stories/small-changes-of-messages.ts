@@ -134,7 +134,8 @@ const later: Story = {
 };
 
 export default [
-  marks('in a server', ({ channels, thread, threads, area }) => [...Object.values(channels), thread, ...Object.values(threads), area]),
+  marks('in channels', ({ channels }) => Object.values(channels)),
+  marks('in threads', ({ thread, threads, area }) => [thread, ...Object.values(threads), area]),
   marks('in conversations', ({ dms }) => Object.values(dms)),
   timers, marksShaken, servers, kept, later,
 ] satisfies Story[];

@@ -10,6 +10,7 @@
  * and answers everything again.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { isIPv6 } from 'node:net';
 import { env } from './env';
 import { rustProgram } from './lib/rustProgram';
 import { log } from './log';
@@ -81,21 +82,24 @@ export function startZkServer(takeOver: () => void, checkEveryMs = 5_000): void 
   start();
 }
 
-/** Gives it the time to finish what is under way. This process has to go on
- *  answering meanwhile. */
-export async function stopZkServer(): Promise<void> {
+/** Gives it the time to finish what is under way: it takes 8 s at most, unless it
+ *  hangs. This process has to go on answering meanwhile. */
+export async function stopZkServer(withinMs = 9_000): Promise<void> {
   if (checking) clearInterval(checking);
   if (again) clearTimeout(again);
   checking = again = null;
   child?.stdin?.end();
+  const hangs = setTimeout(() => child?.kill('SIGKILL'), withinMs);
   await ended;
+  clearTimeout(hangs);
 }
 
 /** Whether it answers something that it doesn't have to ask this process. */
 async function answers(withinMs: number): Promise<boolean> {
-  const host = { '0.0.0.0': '127.0.0.1', '::': '[::1]' }[env.HOST] ?? env.HOST;
+  const host = { '': '127.0.0.1', '0.0.0.0': '127.0.0.1', '::': '::1' }[env.HOST] ?? env.HOST;
   try {
-    const answer = await fetch(`http://${host}:${env.PORT}/health/rust`, { signal: AbortSignal.timeout(withinMs) });
+    const address = `http://${isIPv6(host) ? `[${host}]` : host}:${env.PORT}/health/rust`;
+    const answer = await fetch(address, { signal: AbortSignal.timeout(withinMs) });
     await answer.arrayBuffer();
     return answer.ok;
   } catch {

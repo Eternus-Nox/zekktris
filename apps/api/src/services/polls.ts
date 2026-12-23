@@ -434,12 +434,6 @@ export async function endPoll(
       .limit(1);
     const row = rows[0];
     if (!row) throw errors.notFound('Poll');
-    if (row.poll.closedAt) {
-      // Already closed — return the original close timestamp without
-      // bumping it. Idempotent close calls are a quality-of-life win
-      // for clients that may double-fire end-poll on rapid taps.
-      return { channelId: row.message.channelId, messageId: row.message.id };
-    }
 
     // DM recipient check — computeMemberChannelPermissions returns
     // broad perms for DM channels regardless of recipient status,
@@ -469,6 +463,12 @@ export async function endPoll(
     const isAuthor = row.message.authorId === actorId;
     if (!isAuthor && !hasPermission(perms, Permissions.MANAGE_MESSAGES)) {
       throw errors.missingPermissions(['MANAGE_MESSAGES']);
+    }
+    if (row.poll.closedAt) {
+      // Already closed — return the original close timestamp without
+      // bumping it. Idempotent close calls are a quality-of-life win
+      // for clients that may double-fire end-poll on rapid taps.
+      return { channelId: row.message.channelId, messageId: row.message.id };
     }
 
     await tx

@@ -392,6 +392,8 @@ export async function importGuild(
 
     await tx.insert(schema.guildMembers).values({ guildId, userId });
 
+    // Only a category holds channels, and never another category.
+    const categories = new Set(backup.channels.filter((c) => c.type === 'guild_category').map((c) => c.key));
     // Insert categories first so child channels' parentId FK resolves.
     const ordered = [
       ...backup.channels.filter((c) => c.type === 'guild_category'),
@@ -410,7 +412,7 @@ export async function importGuild(
         nsfw: ch.nsfw,
         rateLimitPerUser: ch.rateLimitPerUser,
         linkUrl: ch.linkUrl,
-        parentId: ch.parentKey ? channelIdByKey.get(ch.parentKey) ?? null : null,
+        parentId: ch.parentKey && categories.has(ch.parentKey) && ch.type !== 'guild_category' ? channelIdByKey.get(ch.parentKey) : null,
       });
     }
 

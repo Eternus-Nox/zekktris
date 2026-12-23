@@ -17,8 +17,9 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 /// Node hangs up on a quiet connection after five seconds. A request that is
-/// sent just then is lost.
-const QUIET: Duration = Duration::from_secs(4);
+/// sent just then is lost, and so is one that comes while Node's loop stands
+/// still: so we stay well away from those five seconds.
+const QUIET: Duration = Duration::from_secs(1);
 const CONNECT: Duration = Duration::from_secs(5);
 
 /// Why there is no answer.
@@ -52,7 +53,6 @@ impl Node {
         let mut request = Request::from_parts(head, body);
         // Node wants the path alone, whatever way it was asked for.
         *request.uri_mut() = request.uri().path_and_query().map_or_else(Default::default, |p| p.clone().into());
-        for_this_connection_only(request.headers_mut());
         // Answered here already: the body is being asked for.
         request.headers_mut().remove(header::EXPECT);
         while let Some(mut node) = self.kept() {
@@ -92,7 +92,7 @@ impl Node {
 }
 
 /// Takes out what is meant for the next hop alone.
-fn for_this_connection_only(headers: &mut HeaderMap) {
+pub fn for_this_connection_only(headers: &mut HeaderMap) {
     let named: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
         .iter()

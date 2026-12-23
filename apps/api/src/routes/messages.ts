@@ -24,6 +24,7 @@ import {
   messageContentSchema,
   messagePageLimitSchema,
   emojiSchema,
+  timeSchema,
 } from '../lib/validation';
 import { toMessage, toPublicUser, toReadState, toChannel, toPoll, toForwardSource, toSticker, toAttachment, type PollDTO, type StickerDTO } from '../lib/dto';
 import * as messages from '../services/messages';
@@ -3292,7 +3293,7 @@ messagesRouter.post(
 
 const scheduleMessageBody = z.object({
   content: z.string().min(1).max(4000),
-  scheduledFor: z.string().datetime(),
+  scheduledFor: timeSchema,
   replyToMessageId: snowflakeSchema.optional().nullable(),
 });
 

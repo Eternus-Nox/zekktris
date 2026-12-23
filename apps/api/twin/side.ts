@@ -171,6 +171,11 @@ export class Side {
     }
     const until = Date.now() + 10_000;
     while (!(await this.isUp())) {
+      if (child.exitCode !== null && this.output.some((line) => line.includes('EADDRINUSE'))) {
+        // Another run took the port in between.
+        this.port = this.output.length = 0;
+        return this.start(env, coverage);
+      }
       if (child.exitCode !== null || Date.now() > until) {
         throw new Error(`${this.name} did not start:\n${this.output.slice(-30).join('\n')}`);
       }

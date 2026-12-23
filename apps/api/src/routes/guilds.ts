@@ -32,6 +32,7 @@ import {
   nicknameSchema,
   bioSchema,
   cdnPathOrNullSchema,
+  timeSchema,
 } from '../lib/validation';
 import {
   toGuild,
@@ -2495,7 +2496,7 @@ const locationKindSchema = z.enum(['voice_channel', 'external']);
 const eventStatusSchema = z.enum(['scheduled', 'active', 'completed', 'canceled']);
 const rsvpStatusSchema = z.enum(['going', 'maybe', 'declined']);
 // Coerce ISO strings to Date; reject malformed.
-const isoDateSchema = z.string().datetime().transform((s) => new Date(s));
+const isoDateSchema = timeSchema.transform((s) => new Date(s));
 
 const createEventSchema = z.object({
   name: eventNameSchema,

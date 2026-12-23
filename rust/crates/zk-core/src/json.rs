@@ -177,9 +177,9 @@ pub enum Value {
     Object(Vec<(String, Value)>),
 }
 
-/// How many lists and objects may be in each other. Nothing of ours has more
-/// than a handful; without an end the stack would be it.
-const DEEPEST: usize = 128;
+/// How many lists and objects may be in each other (as in Node: lib/validate.ts).
+/// Nothing of ours has more than a handful; without an end the stack would be it.
+const DEEPEST: usize = 127;
 
 impl Value {
     /// Half a surrogate pair becomes U+FFFD, as it does on its way into the

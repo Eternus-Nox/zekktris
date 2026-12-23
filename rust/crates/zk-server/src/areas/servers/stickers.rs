@@ -2,7 +2,7 @@
 
 use super::for_members;
 use crate::audit::Deed;
-use crate::refusal::{bad_request, conflict, not_found};
+use crate::refusal::{bad_request, not_found, taken};
 use crate::request::{Answer, Cx, ok_with};
 use crate::rights::{MANAGE_EMOJIS, in_server};
 use crate::rules::{or_null, text};
@@ -43,7 +43,6 @@ const STICKER: Query = Query {
     sql: "SELECT id, guild_id, name, description, url, animated, uploaded_by, created_at FROM stickers WHERE id = $1 AND guild_id = $2 FOR UPDATE",
 };
 const CHANGE: Query = Query { name: "change a sticker", sql: "UPDATE stickers SET name = $2, description = $3 WHERE id = $1" };
-const NAMED: Query = Query { name: "sticker of that name", sql: "SELECT 1 FROM stickers WHERE guild_id = $1 AND name = $2 AND id <> $3" };
 
 /// What it is called, and what it shows.
 pub async fn change(cx: &Cx, me: Id) -> Answer {
@@ -70,9 +69,6 @@ pub async fn change(cx: &Cx, me: Id) -> Answer {
             return Err(bad_request("Sticker name must be 2-30 characters"));
         }
         if name != sticker.name {
-            if tx.any(&NAMED, [(&guild, Type::INT8), (&name, Type::TEXT), (&id, Type::INT8)]).await? {
-                return Err(conflict(&format!("A sticker named \"{name}\" already exists in this guild")));
-            }
             changes.insert("name".into(), json!({ "from": sticker.name, "to": name }));
             sticker.name = name.to_owned();
         }
@@ -88,7 +84,9 @@ pub async fn change(cx: &Cx, me: Id) -> Answer {
         }
     }
     if !changes.is_empty() {
-        tx.run(&CHANGE, [(&id, Type::INT8), (&sticker.name, Type::TEXT), (&sticker.description, Type::TEXT)]).await?;
+        let changed = [(&id as _, Type::INT8), (&sticker.name as _, Type::TEXT), (&sticker.description as _, Type::TEXT)];
+        let taken = taken(format!("A sticker named \"{}\" already exists in this guild", sticker.name));
+        tx.run(&CHANGE, changed).await.map_err(taken)?;
         Deed { guild, by: me, what: "sticker.update", to: ("sticker", Some(id)), changes: changes.into() }.note(cx, &tx).await?;
     }
     tx.commit().await?;

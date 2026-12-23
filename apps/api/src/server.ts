@@ -34,7 +34,7 @@ import { dmsRouter } from './routes/dms';
 import { cdnRouter } from './routes/cdn';
 import { voiceRouter } from './routes/voice';
 import { callDeclineRouter } from './routes/callDecline';
-import { requestId, accessLog, errorHandler } from './middleware';
+import { requestId, accessLog, errorHandler, underWay } from './middleware';
 import { multipartCompat } from './middleware/multipartCompat';
 import { limitBody, bodyOverflowed, bodyTooLarge } from './middleware/bodyLimit';
 import { noStoreByDefault } from './middleware/noStore';
@@ -73,6 +73,7 @@ export function createApp() {
   const app = new Hono();
 
   // ── Global middleware (order matters) ──────────────────────────────────
+  app.use('*', underWay);
   app.use('*', requestId);
   app.use('*', accessLog);
   app.use('*', secureHeaders());

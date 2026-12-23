@@ -41,6 +41,7 @@ impl Notes {
             None => "undefined",
             Some(Value::Null) => "null",
             Some(Value::Flag(_)) => "boolean",
+            Some(Value::Number(n)) if !n.is_finite() => &print_number(*n),
             Some(Value::Number(_)) => "number",
             Some(Value::Text(_)) => "string",
             Some(Value::List(_)) => "array",

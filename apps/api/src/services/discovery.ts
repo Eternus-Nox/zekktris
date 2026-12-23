@@ -384,13 +384,18 @@ export async function joinPublic(args: {
       .limit(1);
     if (existing[0]) return { alreadyMember: true };
 
-    await tx.insert(schema.guildMembers).values({
-      guildId: args.guildId,
-      userId: args.userId,
-      // Same onboarding-gate logic as invite-accept: pending when
-      // the guild has rules configured, else active.
-      membershipState: rows[0].rulesContent ? 'pending' : 'active',
-    });
+    const joined = await tx
+      .insert(schema.guildMembers)
+      .values({
+        guildId: args.guildId,
+        userId: args.userId,
+        // Same onboarding-gate logic as invite-accept: pending when
+        // the guild has rules configured, else active.
+        membershipState: rows[0].rulesContent ? 'pending' : 'active',
+      })
+      .onConflictDoNothing()
+      .returning({ userId: schema.guildMembers.userId });
+    if (!joined[0]) return { alreadyMember: true };
     await writeAudit({
       tx,
       guildId: args.guildId,

@@ -37,8 +37,9 @@ export class Comparison {
   private readonly toA = new Map<string, string>();
   private differences: string[] = [];
   private sentAt = { a: 0, b: 0 };
-  /** For each place with a time: how many had no more than milliseconds. */
-  private readonly coarse = new Map<string, { a: number; b: number; all: number }>();
+  /** For each place with a time: how often it had no more than milliseconds in
+   *  one of them alone, and how often it had more in both. */
+  private readonly coarse = new Map<string, { a: number; b: number; neither: number }>();
 
   /** Ids and times from here on were made by the servers. */
   private readonly since: number;
@@ -83,9 +84,10 @@ export class Comparison {
    *  other with the database's (microseconds): equal to the eye, but not to an
    *  "is it still what I read" in SQL. */
   clocks(): string[] {
+    // One in a thousand of the database's looks like the others.
     return [...this.coarse]
-      .filter(([, { a, b, all }]) => all > 2 && (a === all) !== (b === all) && Math.min(a, b) < all / 2)
-      .map(([place, { a, b, all }]) => `${place}: milliseconds only in ${a} of A's and ${b} of B's ${all} times`);
+      .filter(([, { a, b, neither }]) => Math.max(a, b) > 2 + neither / 200)
+      .map(([place, { a, b, neither }]) => `${place}: milliseconds only in A ${a} times, only in B ${b} times, in neither ${neither} times`);
   }
 
   private differ(path: string, a: unknown, b: unknown): void {
@@ -140,8 +142,11 @@ export class Comparison {
     const [ta, tb] = [Date.parse(a), Date.parse(b)];
     if (ta < this.since && tb < this.since) return a === b;
     const place = path.replace(/\[\d+\]/g, '');
-    const { a: ca, b: cb, all } = this.coarse.get(place) ?? { a: 0, b: 0, all: 0 };
-    this.coarse.set(place, { a: ca + Number(isCoarse(a)), b: cb + Number(isCoarse(b)), all: all + 1 });
+    const times = this.coarse.get(place) ?? { a: 0, b: 0, neither: 0 };
+    this.coarse.set(place, times);
+    if (!isCoarse(a) && !isCoarse(b)) times.neither++;
+    else if (!isCoarse(b)) times.a++;
+    else if (!isCoarse(a)) times.b++;
     return Math.abs(ta - this.sentAt.a - (tb - this.sentAt.b)) < SLOW_MS;
   }
 

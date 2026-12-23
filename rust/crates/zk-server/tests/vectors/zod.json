@@ -430,6 +430,34 @@
      }
     ]
    }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received -Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
   ]
  ],
  "trimmed": [
@@ -859,6 +887,34 @@
        "v"
       ],
       "message": "Invalid input: expected string, received object",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received -Infinity",
       "code": "invalid_type"
      }
     ]
@@ -1295,6 +1351,34 @@
      }
     ]
    }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received -Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
   ]
  ],
  "maybe_text": [
@@ -1688,6 +1772,34 @@
      }
     ]
    }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received -Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
   ]
  ],
  "null_text": [
@@ -2071,6 +2183,34 @@
        "v"
       ],
       "message": "Invalid input: expected string, received object",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received -Infinity",
       "code": "invalid_type"
      }
     ]
@@ -2495,6 +2635,34 @@
        "v"
       ],
       "message": "Invalid input: expected boolean, received object",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected boolean, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected boolean, received -Infinity",
       "code": "invalid_type"
      }
     ]
@@ -2929,6 +3097,34 @@
      }
     ]
    }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid option: expected one of \"x\"|\"y\"",
+      "code": "invalid_value"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid option: expected one of \"x\"|\"y\"",
+      "code": "invalid_value"
+     }
+    ]
+   }
   ]
  ],
  "null_choice": [
@@ -3342,6 +3538,34 @@
   ],
   [
    "{\"v\":{\"a\":1}}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid option: expected one of \"x\"|\"y\"",
+      "code": "invalid_value"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid option: expected one of \"x\"|\"y\"",
+      "code": "invalid_value"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
    {
     "issues": [
      {
@@ -3798,6 +4022,34 @@
      }
     ]
    }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected number, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected number, received -Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
   ]
  ],
  "positive": [
@@ -4243,6 +4495,34 @@
      }
     ]
    }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected number, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected number, received -Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
   ]
  ],
  "int": [
@@ -4672,6 +4952,34 @@
        "v"
       ],
       "message": "Invalid input: expected number, received object",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected number, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected number, received -Infinity",
       "code": "invalid_type"
      }
     ]
@@ -5167,6 +5475,70 @@
       ],
       "message": "Invalid ISO datetime",
       "code": "invalid_format"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"0000-01-01T00:00:00Z\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid ISO datetime",
+      "code": "invalid_format"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"0000\"}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid ISO datetime",
+      "code": "invalid_format"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":\"0001-01-01T00:00:00Z\"}",
+   {
+    "data": {
+     "v": "0001-01-01T00:00:00.000Z"
+    }
+   }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received -Infinity",
+      "code": "invalid_type"
      }
     ]
    }
@@ -5770,6 +6142,34 @@
      }
     ]
    }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected string, received -Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
   ]
  ],
  "list": [
@@ -6315,6 +6715,34 @@
      }
     ]
    }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected array, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected array, received -Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
   ]
  ],
  "list_or": [
@@ -6811,6 +7239,34 @@
       ],
       "message": "too many of them",
       "code": "too_big"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected array, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected array, received -Infinity",
+      "code": "invalid_type"
      }
     ]
    }
@@ -7344,6 +7800,34 @@
      }
     }
    }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected object, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected object, received -Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
   ]
  ],
  "record": [
@@ -7817,6 +8301,34 @@
       "": null
      }
     }
+   }
+  ],
+  [
+   "{\"v\":1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected record, received Infinity",
+      "code": "invalid_type"
+     }
+    ]
+   }
+  ],
+  [
+   "{\"v\":-1e400}",
+   {
+    "issues": [
+     {
+      "path": [
+       "v"
+      ],
+      "message": "Invalid input: expected record, received -Infinity",
+      "code": "invalid_type"
+     }
+    ]
    }
   ]
  ],

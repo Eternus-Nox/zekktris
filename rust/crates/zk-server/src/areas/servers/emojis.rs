@@ -2,7 +2,7 @@
 
 use super::for_members;
 use crate::audit::Deed;
-use crate::refusal::{Refusal, bad_request, conflict, not_found};
+use crate::refusal::{Refusal, bad_request, not_found, taken};
 use crate::request::{Answer, Cx, just_ok, ok_with};
 use crate::rights::{MANAGE_EMOJIS, in_server};
 use serde::Serialize;
@@ -45,7 +45,6 @@ const EMOJI: Query = Query {
     sql: "SELECT id, guild_id, name, url, animated, uploaded_by, created_at FROM guild_emojis WHERE id = $1 AND guild_id = $2 FOR UPDATE",
 };
 const RENAME: Query = Query { name: "rename an emoji", sql: "UPDATE guild_emojis SET name = $2 WHERE id = $1" };
-const NAMED: Query = Query { name: "emoji of that name", sql: "SELECT 1 FROM guild_emojis WHERE guild_id = $1 AND name = $2" };
 
 pub async fn rename(cx: &Cx, me: Id) -> Answer {
     let mut path = cx.path();
@@ -63,12 +62,8 @@ pub async fn rename(cx: &Cx, me: Id) -> Answer {
     let tx = cx.db.begin().await?;
     let mut emoji: Emoji = tx.one(&EMOJI, [(&id, Type::INT8), (&guild, Type::INT8)]).await?.ok_or_else(|| not_found("Emoji"))?;
     if emoji.name != name {
-        let taken = || conflict(&format!("An emoji named \":{name}:\" already exists in this guild"));
-        if tx.any(&NAMED, [(&guild, Type::INT8), (&name, Type::TEXT)]).await? {
-            return Err(taken());
-        }
-        // Somebody may have given it that name just now.
-        tx.run(&RENAME, [(&id, Type::INT8), (&name, Type::TEXT)]).await.map_err(|failed| if failed.is_taken() { taken() } else { failed.into() })?;
+        let taken = taken(format!("An emoji named \":{name}:\" already exists in this guild"));
+        tx.run(&RENAME, [(&id, Type::INT8), (&name, Type::TEXT)]).await.map_err(taken)?;
         let changes = json!({ "from": emoji.name, "to": name });
         Deed { guild, by: me, what: "emoji.rename", to: ("emoji", Some(id)), changes }.note(cx, &tx).await?;
         tx.commit().await?;

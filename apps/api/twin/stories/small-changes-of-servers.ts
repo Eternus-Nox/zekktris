@@ -13,7 +13,7 @@ const MINUTE = 60_000;
 const pictures: Story = {
   name: 'small changes: everyone names emojis and stickers',
   async tell({ get, patch, delete: remove, town, world }) {
-    const { garden, meadow, lost, olga, nick, sticker } = town;
+    const { garden, meadow, lost, olga, mona, nick, sticker } = town;
     const [bloom, wilt] = made(world, 'guild_emojis', 'guild_id', garden) as [string, string];
     const bow = made(world, 'stickers', 'guild_id', garden).find((id) => id !== sticker)!;
     for (const [n, who] of everyone(town).entries()) {
@@ -25,8 +25,11 @@ const pictures: Story = {
     const emoji = `/guilds/${garden}/emojis/${bloom}`;
     for (const name of ['wilt', 'bloom', 'bloom', 'Bloom', 'a', 'ab', 'a_1', 'a-b', 'a b', 'é1', 'x'.repeat(32), 'x'.repeat(33), '', 5]) await patch(artist, emoji, { name });
     for (const path of [`/guilds/${meadow}/emojis/${wilt}`, `/guilds/${lost}/emojis/${wilt}`, `/guilds/${garden}/emojis/7`, `/guilds/7/emojis/${wilt}`]) {
-      await patch(olga, path, { name: 'other' });
-      await remove(olga, path);
+      // Mona owns the meadow, but the emoji is the garden's.
+      for (const who of [olga, mona]) {
+        await patch(who, path, { name: 'other' });
+        await remove(who, path);
+      }
     }
     await patch(artist, emoji, { name: 'shaken' }, { shaken: true });
     const own = `/guilds/${garden}/stickers/${bow}`;
@@ -34,7 +37,7 @@ const pictures: Story = {
       {}, { name: 'wave' }, { name: ' wave ' }, { name: 'bow' }, { name: 'bow' }, { name: ' é "x" ' }, { name: 'a' }, { name: ' a ' }, { name: '🌷' }, { name: '🌷🌷' }, { name: '🌷'.repeat(15) }, { name: '🌷'.repeat(16) }, { name: 'x'.repeat(30) }, { name: 'x'.repeat(31) },
       { description: 'é' }, { description: 'é' }, { description: ' ' }, { description: null }, { description: ' x ' }, { description: 'x'.repeat(100) }, { description: 'x'.repeat(101) }, { description: '🌷'.repeat(50) }, { description: '🌷'.repeat(51) }, { name: 'both', description: 'too' }, { name: 'x', description: 'x'.repeat(101) }, { tags: 'x' },
     ] as Json[]) await patch(artist, own, change);
-    for (const path of [`/guilds/${meadow}/stickers/${bow}`, `/guilds/${garden}/stickers/7`]) await patch(olga, path, { name: 'other' });
+    for (const path of [`/guilds/${meadow}/stickers/${bow}`, `/guilds/${garden}/stickers/7`]) for (const who of [olga, mona]) await patch(who, path, { name: 'other' });
     await patch(artist, own, { name: 'shaken', description: 'Shaken' }, { shaken: true });
     await get(nick, `/guilds/${garden}/stickers`);
     await remove(artist, emoji, undefined, { shaken: true });
@@ -175,7 +178,7 @@ const reports: Story = {
       await post(who, `/guilds/${meadow}/reports`, { targetType: 'user', targetUserId: nora.id, reason: 'other' });
     }
     // Ten each: by many, one after the other.
-    const reporters = everyone(town);
+    const reporters = everyone(town).filter((who) => world.tables.get('guild_members')!.some((row) => row.guild_id === garden && row.user_id === who.id));
     let turn = 0;
     const next = () => reporters[Math.floor(turn++ / 6) % reporters.length]!;
     for (const messageId of [...Object.values(messages), ...Object.values(forwards), '7', garden]) await post(next(), all, { targetType: 'message', messageId, reason: 'nsfw' });

@@ -24,7 +24,8 @@ row! {
     struct Setting { key: String, value: String }
 }
 
-const SETTINGS: Query = Query { name: "settings", sql: "SELECT key, value FROM instance_settings WHERE key = ANY($1)" };
+/// What an admin took back is still there, without a value.
+const SETTINGS: Query = Query { name: "settings", sql: "SELECT key, value FROM instance_settings WHERE key = ANY($1) AND value IS NOT NULL" };
 
 /// Which tier someone needs for a quality; `none` is for all.
 #[derive(Serialize)]

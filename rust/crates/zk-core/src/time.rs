@@ -34,7 +34,7 @@ pub fn in_words(unix_ms: i64) -> String {
 }
 
 /// The other way round. `None` for a time written in another way, and for one
-/// that there isn't.
+/// that there isn't (nor is there a year 0, for Postgres).
 pub fn from_iso(text: &str) -> Option<i64> {
     let number = |at: std::ops::Range<usize>| text.get(at)?.parse::<u32>().ok().map(i64::from);
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
@@ -43,7 +43,7 @@ pub fn from_iso(text: &str) -> Option<i64> {
     let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
     let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + day - 1 - 719_468;
     let ms = (((days * 24 + number(11..13)?) * 60 + number(14..16)?) * 60 + number(17..19)?) * 1000 + number(20..23)?;
-    (iso(ms) == text).then_some(ms)
+    (year > 0 && iso(ms) == text).then_some(ms)
 }
 
 /// The same with any number of decimals, or none: what is finer is cut off.
@@ -96,7 +96,7 @@ mod tests {
     fn reads_only_what_it_writes() {
         for days in -800_000..2_900_000 {
             let ms = days * 86_400_000 + 3_723_004;
-            assert_eq!(from_iso(&iso(ms)), (days >= -719_528).then_some(ms), "{}", iso(ms));
+            assert_eq!(from_iso(&iso(ms)), (days >= -719_162).then_some(ms), "{}", iso(ms));
         }
         for text in [
             "", "2026", "2026-12-22", "2026-12-22T07:05:09Z", "2026-12-22T07:05:09.040+00:00", "2026-12-22 07:05:09.040Z", "2026-02-29T00:00:00.000Z",
@@ -107,7 +107,7 @@ mod tests {
         }
     }
 
-    /// Yes and no are zod's (`z.string().datetime()`), the number is `Date.parse`'s.
+    /// Yes and no are Node's (`timeSchema`), the number is `Date.parse`'s.
     #[test]
     fn reads_the_times_that_node_takes() {
         const AT: i64 = 1_798_020_000_000;
@@ -117,7 +117,7 @@ mod tests {
             ("2026-12-23T10:00:00.12Z", Some(AT + 120)),
             ("2026-12-23T10:00:00.123999999Z", Some(AT + 123)),
             ("2024-02-29T00:00:00Z", Some(1_709_164_800_000)),
-            ("0000-01-01T00:00:00Z", Some(-62_167_219_200_000)),
+            ("0001-01-01T00:00:00Z", Some(-62_135_596_800_000)),
             ("9999-12-31T23:59:59Z", Some(253_402_300_799_000)),
         ] {
             assert_eq!(from_iso_utc(text), want, "{text}");
@@ -125,7 +125,7 @@ mod tests {
         for text in [
             "", "Z", "2026-12-23T10:00Z", "2026-12-23T24:00:00Z", "2026-02-30T10:00:00Z", "2026-12-23T10:00:60Z", "2025-02-29T10:00:00Z", "1900-02-29T10:00:00Z",
             "2026-12-23t10:00:00z", "2026-12-23T10:00:00+01:00", " 2026-12-23T10:00:00Z", "2026-12-23T10:00:00.Z", "+002026-12-23T10:00:00Z", "2026-12-23T10:00:00Z\n",
-            "2026-1-23T10:00:00Z", "2026-12-23 10:00:00Z", "2026-04-31T10:00:00Z", "10000-12-31T23:59:59Z", "2026-12-23T10:00:00.1 Z", "2026-12-23T10:00:00", "2026-12-23T10:00:0é",
+            "2026-1-23T10:00:00Z", "2026-12-23 10:00:00Z", "0000-01-01T00:00:00Z", "2026-04-31T10:00:00Z", "10000-12-31T23:59:59Z", "2026-12-23T10:00:00.1 Z", "2026-12-23T10:00:00", "2026-12-23T10:00:0é",
         ] {
             assert_eq!(from_iso_utc(text), None, "{text}");
         }

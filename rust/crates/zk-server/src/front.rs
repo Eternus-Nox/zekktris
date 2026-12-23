@@ -2,7 +2,7 @@
 
 use crate::app::App;
 use crate::here;
-use crate::pass_on::{Missing, Node};
+use crate::pass_on::{Missing, Node, for_this_connection_only};
 use crate::request::Cx;
 use crate::upload::Upload;
 use bytes::Bytes;
@@ -104,6 +104,9 @@ async fn answer(door: &Door, peer: IpAddr, mut request: Request<Incoming>) -> An
         return Response::new(Either::Right(Full::from("ok")));
     }
     let address = address(request.headers(), peer, door.behind_proxy);
+    // Before ours go in: `Connection` could name those too, and Node would
+    // believe X-Forwarded-For instead.
+    for_this_connection_only(request.headers_mut());
     request.headers_mut().insert("x-real-ip", address);
     give_id(request.headers_mut());
     let (head, body) = request.into_parts();
@@ -262,8 +265,10 @@ mod tests {
             (true, "X-Forwarded-For: 9.9.9.9\nX-Forwarded-For: 8.8.8.8,5.6.7.8\n", "5.6.7.8"),
             (true, "X-Forwarded-For: 9.9.9.9,\n", "127.0.0.1"),
             (true, "", "127.0.0.1"),
+            (true, "X-Real-IP: 1.2.3.4\nConnection: X-Real-IP\n", "1.2.3.4"),
             // Without a proxy anybody could write these.
             (false, "X-Real-IP: 1.2.3.4\nX-Real-IP: 1.2.3.5\nX-Forwarded-For: 9.9.9.9\n", "127.0.0.1"),
+            (false, "Connection: x-real-ip\nX-Forwarded-For: 9.9.9.9\n", "127.0.0.1"),
             (false, "", "127.0.0.1"),
         ] {
             let mut s = stage_with(behind_proxy).await;
@@ -344,6 +349,22 @@ mod tests {
         assert!(hear(&mut client, "\r\n\r\n").await.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
         sleep(Duration::from_millis(50)).await;
         assert!(s.at_node.try_recv().is_err(), "asked twice");
+    }
+
+    #[tokio::test]
+    async fn asks_on_a_new_connection_after_a_pause() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        let mut connections = Vec::new();
+        for _ in 0..2 {
+            say(&mut client, "GET / HTTP/1.1\nHost: a\n\n").await;
+            let mut node = timeout(Duration::from_secs(1), s.at_node.recv()).await.expect("a new one").unwrap();
+            hear(&mut node, "\r\n\r\n").await;
+            say(&mut node, "HTTP/1.1 204 No Content\n\n").await;
+            hear(&mut client, "\r\n\r\n").await;
+            connections.push(node);
+            sleep(Duration::from_millis(1100)).await;
+        }
     }
 
     /// Node answers as soon as it knows, reads on for half a second, and

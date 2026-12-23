@@ -15,8 +15,8 @@ if (what === 'end') process.exit(3);
 require('node:http').createServer((request, answer) => {
   say('asked ' + request.url);
   if (what !== 'hang') answer.end('ok');
-}).listen(process.env.PORT, '127.0.0.1');
-process.stdin.on('end', () => setTimeout(() => { say('stopped'); process.exit(); }, 100)).resume();
+}).listen(process.env.PORT, process.env.HOST.startsWith('::') ? '::1' : '127.0.0.1');
+if (what !== 'stay') process.stdin.on('end', () => setTimeout(() => { say('stopped'); process.exit(); }, 100)).resume();
 `;
 
 let folder: string;
@@ -67,6 +67,23 @@ describe('zk-server as a child of the api', () => {
     expect(starts()).toHaveLength(1);
   });
 
+  it.each(['', 'localhost', '::', '::1'])('is asked where it listens: HOST=%s', async (host) => {
+    vi.stubEnv('HOST', host);
+    vi.resetModules();
+    zk = await import('../src/zkServer');
+    zk.startZkServer(takeOver, 300);
+    await vi.waitFor(() => expect(said()).toContain('asked /health/rust'), 5_000);
+  });
+
+  it('is not waited for when it hangs', async () => {
+    does('stay');
+    zk.startZkServer(takeOver, 300);
+    await vi.waitFor(() => expect(said()).toContain('asked /health/rust'), 5_000);
+    await zk.stopZkServer(300);
+    const pid = Number(starts()[0]!.split(' ')[2]);
+    expect(() => process.kill(pid, 0)).toThrow(); // it is gone
+  });
+
   it('is started again when it ends', async () => {
     does('end');
     zk.startZkServer(takeOver, 300);
@@ -115,19 +132,26 @@ describe('zk-server as a child of the api', () => {
 describe('the routes in Rust', () => {
   it('answer the addresses that these routes answer in Node, and no others', async () => {
     const areas = new URL('../../../rust/crates/zk-server/src/areas/', import.meta.url);
-    const rust = readdirSync(areas)
-      .flatMap((file) => [...readFileSync(new URL(file, areas), 'utf8').matchAll(/^ +GET "(.+?)" =>/gm)].map(([, path]) => path!.replace('*', ':')))
+    const rust = readdirSync(areas, { recursive: true, encoding: 'utf8' })
+      .filter((file) => file.endsWith('.rs'))
+      .flatMap((file) => [...readFileSync(new URL(file, areas), 'utf8').matchAll(/^ +([A-Z]+) "(.+?)" => (\w+)/gm)])
+      .map(([, method, path, who]) => ({ method: method!, path: path!.replace('*', ':'), isLeftToNode: who === 'node' }))
       // Words before names (routes.rs).
-      .sort((a, b) => (a.replaceAll(':', '\x7f') < b.replaceAll(':', '\x7f') ? -1 : 1));
+      .sort((a, b) => (a.path.replaceAll(':', '\x7f') < b.path.replaceAll(':', '\x7f') ? -1 : 1));
     const { createApp } = await import('../src/server');
-    const node = createApp().routes.filter(({ method }) => method === 'GET').map(({ path }) => path);
+    const node = createApp().routes;
 
-    const unnamed = (path?: string) => path?.replace(/:\w+/g, ':');
-    const first = (routes: string[], path: string) =>
-      unnamed(routes.find((route) => new RegExp(`^${route.replace(/:\w+(?:\{(.+?)\})?/g, (_, form = '[^/]+') => `(${form})`)}$`).test(path)));
-    const address = (path: string) => unnamed(path)!.replaceAll(':', '12');
-    expect(rust.length).toBeGreaterThan(0);
-    for (const path of rust) expect(first(node, address(path)), path).toBe(unnamed(path));
-    for (const path of node) expect([undefined, first(node, address(path))], path).toContain(first(rust, address(path)));
+    const unnamed = (path: string) => path.replace(/:\w+/g, ':');
+    const first = <R extends { method: string; path: string }>(routes: R[], { method, path }: { method: string; path: string }) => {
+      const address = unnamed(path).replaceAll(':', '12');
+      const fits = (route: string) => new RegExp(`^${route.replace(/:\w+(?:\{(.+?)\})?/g, (_, form = '[^/]+') => `(${form})`)}$`).test(address);
+      return routes.find((route) => route.method === method && fits(route.path));
+    };
+    expect(new Set(rust.map(({ method }) => method))).toEqual(new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']));
+    for (const route of rust) expect(unnamed(first(node, route)?.path ?? ''), `${route.method} ${route.path}`).toBe(unnamed(route.path));
+    for (const route of node) {
+      const taken = first(rust, route);
+      if (taken && !taken.isLeftToNode) expect(unnamed(taken.path), `${route.method} ${route.path}`).toBe(unnamed(route.path));
+    }
   });
 });
