@@ -150,36 +150,18 @@ export async function createWebhook(input: CreateWebhookInput): Promise<schema.W
   const id = nextSnowflake();
   const token = generateToken();
 
-  // Wrap the DB insert + audit write so any underlying Postgres error
-  // (missing column, FK violation, enum mismatch, etc.) gets logged
-  // with full context AND surfaces a meaningful AppError to the
-  // client instead of being masked as a generic 500. Without this
-  // wrapping the prod error handler would mask the real cause and
-  // make the bug invisible from logs at the route level.
-  let row: schema.Webhook | undefined;
-  try {
-    [row] = await db
-      .insert(schema.webhooks)
-      .values({
-        id,
-        channelId: input.channelId,
-        guildId,
-        name,
-        avatarUrl,
-        token,
-        createdBy: input.actorId,
-      })
-      .returning();
-  } catch (err) {
-    log.error('webhook insert failed', {
-      err,
-      channelId: input.channelId.toString(),
-      guildId: guildId.toString(),
-      actorId: input.actorId.toString(),
-    });
-    const msg = err instanceof Error ? err.message : String(err);
-    throw errors.internal(`Webhook create failed: ${msg}`);
-  }
+  const [row] = await db
+    .insert(schema.webhooks)
+    .values({
+      id,
+      channelId: input.channelId,
+      guildId,
+      name,
+      avatarUrl,
+      token,
+      createdBy: input.actorId,
+    })
+    .returning();
   if (!row) throw errors.internal('Webhook insert returned no row');
 
   try {

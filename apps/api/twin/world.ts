@@ -121,7 +121,8 @@ export class World {
     const row = { id, channel_id: channel, author_id: author?.id ?? null, content, created_at: this.at(this.tick()) };
     this.add('messages', { ...row, ...more });
     const place = this.tables.get('channels')?.find((one) => one.id === channel);
-    if (place) place.last_message_id = id;
+    // A notice about a pet never makes a DM unread.
+    if (place && more.type !== 'system_pet') place.last_message_id = id;
     return id;
   }
 
@@ -309,7 +310,7 @@ export function town(world: World) {
     w.member(garden, who, theirs, more);
   }
   /** One for each right that few have, and none of them has another. */
-  const clerks = (['KICK_MEMBERS', 'BAN_MEMBERS', 'MODERATE_MEMBERS', 'MANAGE_GUILD', 'MANAGE_ROLES', 'MANAGE_CHANNELS', 'MANAGE_WEBHOOKS', 'MANAGE_INVITES', 'VIEW_AUDIT_LOG'] as const).map((right) => {
+  const clerks = (['KICK_MEMBERS', 'BAN_MEMBERS', 'MODERATE_MEMBERS', 'MANAGE_GUILD', 'MANAGE_ROLES', 'MANAGE_CHANNELS', 'MANAGE_WEBHOOKS', 'MANAGE_INVITES', 'VIEW_AUDIT_LOG', 'MANAGE_EMOJIS', 'MANAGE_EVENTS'] as const).map((right) => {
     const clerk = person(right.toLowerCase());
     w.member(garden, clerk, [w.role(garden, right, P[right], 1)]);
     return clerk;
@@ -349,6 +350,8 @@ export function town(world: World) {
   w.override(channels.fresh, 'role', roles.quiet, 0n, P.SEND_MESSAGES);
   w.override(channels.fresh, 'member', nora.id, P.READ_MESSAGE_HISTORY, 0n);
   w.override(channels.gone, 'role', garden, 0n, P.SEND_MESSAGES);
+  // Two reasons to be refused at once.
+  for (const channel of [channels.forum, channels.link]) w.override(channel, 'role', roles.quiet, 0n, P.SEND_MESSAGES);
 
   // ── What was said ────────────────────────────────────────────────────
   const { general } = channels;
@@ -694,9 +697,11 @@ export function town(world: World) {
     w.message(channel, nick, 'delivered', { delivered_at: stamps.delivered_at });
     w.message(channel, nick, 'soon gone', { ...stamps, expire_after_seconds: 7200, expires_at: w.at(HOUR) });
     w.message(channel, other, 'soon gone too', { ...stamps, expire_after_seconds: 7200, expires_at: w.at(HOUR) });
+    w.message(channel, null, 'from someone who is gone');
     w.message(channel, other, 'new for nick', { delivered_at: stamps.delivered_at });
     w.message(channel, other, 'and a timed one', { expire_after_seconds: 30 });
     w.message(channel, nick, '', { type: 'system_call', metadata: { call: { startedAt: w.at(-HOUR), endedAt: w.at(-HOUR / 2) } } });
+    w.message(channel, other, 'your pet has been fed', { type: 'system_pet' });
   }
   w.message(dms.group, nick, 'read by one of them', stamps);
   w.message(dms.group, nick, 'soon gone', { ...stamps, expire_after_seconds: 7200, expires_at: w.at(HOUR) });

@@ -2059,6 +2059,14 @@ guildsRouter.post(
     if (targetUserId !== null && targetUserId === userId) {
       throw errors.badRequest('You can’t report yourself');
     }
+    if (body.targetType === 'user') {
+      const [target] = await db
+        .select({ id: schema.users.id })
+        .from(schema.users)
+        .where(eq(schema.users.id, targetUserId!))
+        .limit(1);
+      if (!target) throw errors.notFound('User');
+    }
 
     const row = await reports.createReport({
       guildId,
@@ -2643,7 +2651,8 @@ guildsRouter.post(
       startAt: body.startAt,
       endAt: body.endAt,
       locationKind: body.locationKind,
-      locationChannelId: body.locationChannelId ? BigInt(body.locationChannelId) : null,
+      // There is no channel 0.
+      locationChannelId: body.locationChannelId ? BigInt(body.locationChannelId) || null : null,
       locationText: body.locationText,
       imageUrl: body.imageUrl,
     });
@@ -2692,7 +2701,7 @@ guildsRouter.patch(
       locationChannelId:
         body.locationChannelId !== undefined
           ? body.locationChannelId
-            ? BigInt(body.locationChannelId)
+            ? BigInt(body.locationChannelId) || null
             : null
           : undefined,
       locationText: body.locationText,

@@ -14,6 +14,11 @@ const RANDOM: Record<string, RegExp> = {
   accessToken: /^eyJ/,
   refreshToken: /^eyJ/,
   requestId: /^[\w-]{8,}$/,
+  /** Of an invite. */
+  code: /^[a-hjkmnp-zA-HJKMNP-Z2-9]{8}$/,
+  /** Of a bot, of a webhook. */
+  token: /^(zkbot_[\w-]{43}|[\w-]{32})$/,
+  bot_token_hash: /^[0-9a-f]{64}$/,
 };
 /** Numbers that depend on when a request came in, and by how much. */
 const RUNNING: Record<string, number> = { iat: 3, exp: 3, uptimeSeconds: 60, retryAfterMs: 3000, 'retry-after': 3, timestamp: 3 };
@@ -164,7 +169,7 @@ export class Comparison {
       if (!other) unknown.push(change);
       else {
         left.delete(inB);
-        this.compare(change.row, other.row, change.table);
+        this.row(change, other);
       }
     }
     // Rows whose ids no answer has mentioned: in the order they were made.
@@ -174,9 +179,15 @@ export class Comparison {
     for (const change of unknown.sort(order)) {
       const i = others.findIndex((other) => other.table === change.table);
       if (i < 0) this.differ(`row ${name(change)}`, whatChanged(change), undefined);
-      else this.compare(change.row, others.splice(i, 1)[0]!.row, change.table);
+      else this.row(change, others.splice(i, 1)[0]!);
     }
     for (const change of others) this.differ(`row ${name(change)}`, undefined, whatChanged(change));
+  }
+
+  private row(a: RowChange, b: RowChange): void {
+    // By themselves, because of the clocks: the times in a new row are often
+    // those of the database, on both sides.
+    this.compare(a.row, b.row, a.made ? a.table : `changed ${a.table}`);
   }
 
   private redis(a: Effects['redis'], b: Effects['redis']): void {

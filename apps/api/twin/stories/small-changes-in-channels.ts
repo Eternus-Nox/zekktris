@@ -41,9 +41,12 @@ const deleting: Story = {
 const slips: Story = {
   name: 'small changes: everyone takes back what they just said',
   more(world) {
-    // Everyone in every channel, and one more after them all.
+    // Everyone in every channel, and in their DMs.
     const people = world.tables.get('users')!.filter((row) => !String(row.username).startsWith('guest')).map((row) => ({ id: row.id }) as Person);
-    for (const { id } of world.tables.get('channels')!.filter((row) => row.type !== 'public_thread' || row.name === 'a thread')) for (const by of people) justNow(world, id as string, by);
+    const members = new Set(world.tables.get('dm_recipients')!.map((row) => `${row.channel_id} ${row.user_id}`));
+    for (const { id, guild_id } of world.tables.get('channels')!.filter((row) => row.type !== 'public_thread' || row.name === 'a thread')) {
+      for (const by of people) if (guild_id || members.has(`${id} ${by.id}`)) justNow(world, id as string, by);
+    }
   },
   async tell({ get, delete: remove, town, world }) {
     const { olga, nick, mona, nora, bea, channels, dms } = town;
@@ -148,10 +151,14 @@ const polls: Story = {
         world.add('poll_options', { id: world.id(), poll_id: poll, text: 'yes', position: 0 });
       }
     }
+    const [general, nick] = [world.tables.get('channels')!.find((row) => row.name === 'general')!, world.tables.get('users')!.find((row) => String(row.username).startsWith('nick'))!];
+    world.add('polls', { id: world.id(), message_id: justNow(world, general.id as string, { id: nick.id } as Person), question: 'Mine?', multiple_choice: false, closed_at: null });
   },
   async tell({ get, post, town, world }) {
-    const { nick, mona, channels, messages } = town;
+    const { nick, mona, pete, channels, messages } = town;
     const all = world.tables.get('polls')!.map((row) => row.id as string);
+    // Nick's own, who may do nothing else there.
+    for (const who of [pete, nick]) await post(who, `/channels/${channels.general}/polls/${all.at(-1)}/end`);
     for (const [n, who] of everyone(town).entries()) {
       for (const [m, poll] of all.entries()) if (m % 4 === n % 4 || who === mona) await post(who, `/channels/${m % 7 ? channels.general : who.id}/polls/${poll}/end`);
       await post(who, `/channels/${channels.general}/polls/${messages.poll}/end`);

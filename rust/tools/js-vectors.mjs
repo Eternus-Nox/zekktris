@@ -24,7 +24,7 @@ const escaped = [
 
 const json = [
   '', ' ', 'null', ' null\n', 'nul', 'nulll', 'true', 'false', 'True', 'undefined', 'NaN', 'Infinity', '\ufeff{}', '{}\u0000', '\u00a0{}', '{} {}', '[]]', '[', '{', '"', '"\\', '"\\u12', "'a'",
-  '0', '-0', '-', '+1', '01', '-01', '1.', '.5', '1.50', '1e5', '1E+2', '1e-7', '1e', '1e+', '1e999', '-1e999', '123456789012345678901', '0.1', '1e21', '5e-324', '0x10', '1 2', '--1', '1-',
+  '0', '-0', '-', '+1', '01', '-01', '1.', '.5', '1.50', '1e5', '1E+2', '1e-7', '1e', '1e+', '1e999', '-1e999', '123456789012345678901', '0.1', '1e21', '5e-324', '0x10', '1 2', '--1', '1-', '123456789012345680000', '2.2250738585072011e-308', '1.7976931348623159e308', '9007199254740993',
   '"a\\/\\"\\\\\\b\\f\\n\\r\\t"', '"\\x41"', '"\\u0041\\u00e9\\u0000"', '"\\ud83c\\udf37"', '"\\ud83c"', '"\\udf37x"', '"\\ud83c\\ud83c\\udf37"', '"\\ud83c\\u0041"', '"\\ud83cA"', '"\\uD83C\\uDF37"', '"\\u00G0"', '"🌷é"',
   '"a\nb"', '"a\tb"', '"\u007f\u2028"', '"\\u2028"', '[1,]', '[,1]', '[1 2]', '[ 1 , [ ] , { } ]', '[1,[2,[3]]]', '{"a":1,}', '{,}', '{"a"}', '{"a":}', '{a:1}', '{"a" : 1 , "b" : [ ] }', '{"a":1 "b":2}', '{1:2}',
   '{"b":1,"a":2,"b":3}', '{"b":1,"10":2,"9":3,"a":4,"-1":5,"01":6,"1.5":7,"4294967294":8,"4294967295":9,"0":10}', '{"__proto__":{"a":1},"b":2}', '{"":1}', '{"constructor":1,"toString":2}', '{"a":{"2":1,"1":2,"2":3}}',
@@ -39,6 +39,11 @@ const value = (deep, least = 0) => {
   const inside = Array.from({ length: random(4) }, () => value(deep - 1));
   return kind === 5 ? `[${inside.join(random(20) ? ', ' : ' ')}]` : `{${inside.map((v) => `"${'ab12'[random(4)]}"${random(30) ? ':' : ''}${v}`).join(',')}}`;
 };
+// Numbers of every size, in the shortest way and in longer ones.
+for (let i = 0; i < 150; i++) {
+  const [sign, digits] = [random(2) ? '-' : '', Array.from({ length: 1 + random(22) }, () => random(10)).join('')];
+  json.push(`${sign}${1 + random(9)}${digits}`, `${sign}${random(10)}.${digits}`, `${sign}${1 + random(9)}.${digits}e${random(2) ? '-' : ''}${random(320)}`);
+}
 for (let i = 0; i < 250; i++) json.push(Array.from({ length: 2 + random(6) }, () => pieces[random(pieces.length)]).join(''), value(4, 5 + random(2)));
 
 const decoded = (s) => {

@@ -57,6 +57,8 @@ export interface RowChange {
   row: Record<string, Json> | null;
   /** The columns that are not what they were. */
   changed: string[];
+  /** It wasn't there before. */
+  made: boolean;
 }
 
 export interface Effects {
@@ -355,7 +357,7 @@ export class Side {
     const same = (a: Json | undefined, b: Json | undefined) => JSON.stringify(a) === JSON.stringify(b);
     return [...rows.values()].flatMap(({ table, key, before, row }) => {
       const changed = Object.keys(row ?? before!).filter((column) => !same(before?.[column], row?.[column]));
-      return changed.length ? [{ table, key, row, changed }] : [];
+      return changed.length ? [{ table, key, row, changed, made: before === null }] : [];
     });
   }
 }

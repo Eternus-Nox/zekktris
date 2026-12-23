@@ -472,6 +472,15 @@ export async function registerBotCommand(args: {
     throw errors.badRequest('Description must be 1-200 characters.');
   }
 
+  if (args.guildId !== null) {
+    const [guild] = await db
+      .select({ id: schema.guilds.id })
+      .from(schema.guilds)
+      .where(eq(schema.guilds.id, args.guildId))
+      .limit(1);
+    if (!guild) throw errors.notFound('Guild');
+  }
+
   const count = await db
     .select({ id: schema.botCommands.id })
     .from(schema.botCommands)

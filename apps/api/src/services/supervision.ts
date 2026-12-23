@@ -15,6 +15,7 @@
  */
 import { createHash, createHmac } from 'node:crypto';
 import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
+import type { Database } from '@zekktris/db';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { log } from '../log';
@@ -26,6 +27,14 @@ import { cutText } from '../lib/text';
 import { isCurrentlyBanned } from './instanceBans';
 import type { EmailVerificationLink } from './emailVerification';
 import * as dispatch from '../gateway/dispatch';
+
+/**
+ * The pool, or the transaction the caller is in. Inside a transaction these
+ * must ask on its connection: one more from the pool, and as many callers at
+ * once as the pool is large hold a connection each and wait for another one,
+ * for good, and with them the whole API.
+ */
+type DbHandle = Omit<Database, '$client'>;
 
 /**
  * Supervision caps. "Up to two people can supervise an account, and a
@@ -260,10 +269,10 @@ export async function acceptLink(childId: bigint, parentId: bigint) {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`supparent:${parentId}`}))`);
 
     // Committed reads — the advisory locks guarantee no competing accept sits
-    // between this count and our commit, so a plain db read is accurate here.
+    // between this count and our commit, so a plain read is accurate here.
     const [activeParents, activeChildren] = await Promise.all([
-      getActiveParentIds(childId),
-      getActiveChildIds(parentId),
+      getActiveParentIds(childId, tx),
+      getActiveChildIds(parentId, tx),
     ]);
     if (activeParents.length >= MAX_PARENTS_PER_CHILD) {
       throw errors.badRequest(
@@ -497,8 +506,8 @@ export async function acceptChildInitiatedLink(parentId: bigint, childId: bigint
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`supparent:${parentId}`}))`);
 
     const [activeParents, activeChildren] = await Promise.all([
-      getActiveParentIds(childId),
-      getActiveChildIds(parentId),
+      getActiveParentIds(childId, tx),
+      getActiveChildIds(parentId, tx),
     ]);
     if (activeParents.length >= MAX_PARENTS_PER_CHILD) {
       throw errors.badRequest(
@@ -636,9 +645,9 @@ export async function ensureRestrictions(childId: bigint) {
  * immediately, independent of the periodic sweep. A null DOB is treated as
  * still-supervised (we don't know the age, and the link was set up
  * deliberately). */
-export async function getActiveParentIds(childId: bigint): Promise<bigint[]> {
+export async function getActiveParentIds(childId: bigint, exec: DbHandle = db): Promise<bigint[]> {
   const cutoff = adultCutoffDob();
-  const rows = await db
+  const rows = await exec
     .select({ parentId: schema.parentChildLinks.parentId })
     .from(schema.parentChildLinks)
     .innerJoin(schema.users, eq(schema.users.id, schema.parentChildLinks.childId))
@@ -654,8 +663,8 @@ export async function getActiveParentIds(childId: bigint): Promise<bigint[]> {
 }
 
 /** Active child ids supervised by a parent. */
-export async function getActiveChildIds(parentId: bigint): Promise<bigint[]> {
-  const rows = await db
+export async function getActiveChildIds(parentId: bigint, exec: DbHandle = db): Promise<bigint[]> {
+  const rows = await exec
     .select({ childId: schema.parentChildLinks.childId })
     .from(schema.parentChildLinks)
     .where(
@@ -892,8 +901,9 @@ const STRICT_RESTRICTIONS = {
  */
 export async function getEffectiveRestrictions(
   userId: bigint,
+  exec: DbHandle = db,
 ): Promise<typeof schema.childRestrictions.$inferSelect | null> {
-  const [u] = await db
+  const [u] = await exec
     .select({ dateOfBirth: schema.users.dateOfBirth, createdAt: schema.users.createdAt })
     .from(schema.users)
     .where(eq(schema.users.id, userId))
@@ -906,9 +916,9 @@ export async function getEffectiveRestrictions(
   if (age !== null && age >= ADULT_AGE) return null;
 
   // Linked → the parent's configured restrictions (defaults until they edit).
-  const parents = await getActiveParentIds(userId);
+  const parents = await getActiveParentIds(userId, exec);
   if (parents.length > 0) {
-    const [row] = await db
+    const [row] = await exec
       .select()
       .from(schema.childRestrictions)
       .where(eq(schema.childRestrictions.childId, userId))
@@ -1100,10 +1110,14 @@ export async function setGuildBlocked(
 }
 
 /** Enforcement: is this guild off-limits for this (supervised) user? */
-export async function isGuildBlockedForChild(childId: bigint, guildId: bigint): Promise<boolean> {
-  const parents = await getActiveParentIds(childId);
+export async function isGuildBlockedForChild(
+  childId: bigint,
+  guildId: bigint,
+  exec: DbHandle = db,
+): Promise<boolean> {
+  const parents = await getActiveParentIds(childId, exec);
   if (parents.length === 0) return false;
-  const [row] = await db
+  const [row] = await exec
     .select({ g: schema.childBlockedGuilds.guildId })
     .from(schema.childBlockedGuilds)
     .where(

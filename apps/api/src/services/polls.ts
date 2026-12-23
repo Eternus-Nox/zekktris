@@ -256,6 +256,23 @@ export interface VoteInput {
 }
 
 /**
+ * What someone may do in the channel of a poll, which never changes. Asked
+ * before a transaction begins, not in it: there it would take one more
+ * connection from the pool, and as many votes at once as the pool is large
+ * hold a connection each and wait for another one, for good, and with them
+ * the whole API.
+ */
+async function permissionsAtPoll(pollId: bigint, userId: bigint): Promise<bigint> {
+  const [row] = await db
+    .select({ channelId: schema.messages.channelId })
+    .from(schema.polls)
+    .innerJoin(schema.messages, eq(schema.messages.id, schema.polls.messageId))
+    .where(eq(schema.polls.id, pollId))
+    .limit(1);
+  return row ? computeMemberChannelPermissions(row.channelId, userId) : 0n;
+}
+
+/**
  * Cast a vote. For single-choice polls, this clears any prior vote by
  * the same user on this poll first. For multipleChoice polls, it's an
  * idempotent INSERT — re-voting the same option is a no-op (the
@@ -268,6 +285,7 @@ export interface VoteInput {
 export async function vote(
   input: VoteInput,
 ): Promise<{ channelId: bigint; messageId: bigint; authorId: bigint | null }> {
+  const perms = await permissionsAtPoll(input.pollId, input.userId);
   return db.transaction(async (tx) => {
     // Serialize concurrent votes by the SAME user on the SAME poll. Without
     // this, a single-choice poll's clear-then-insert races under READ
@@ -342,7 +360,6 @@ export async function vote(
         .limit(1);
       if (!rec[0]) throw errors.notFound('Poll option');
     }
-    const perms = await computeMemberChannelPermissions(row.message.channelId, input.userId);
     if (!hasPermission(perms, Permissions.SEND_MESSAGES)) {
       throw errors.missingPermissions(['SEND_MESSAGES']);
     }
@@ -403,6 +420,7 @@ export async function endPoll(
   pollId: bigint,
   actorId: bigint,
 ): Promise<{ channelId: bigint; messageId: bigint }> {
+  const perms = await permissionsAtPoll(pollId, actorId);
   return db.transaction(async (tx) => {
     const rows = await tx
       .select({ poll: schema.polls, message: schema.messages })
@@ -449,11 +467,8 @@ export async function endPoll(
     }
 
     const isAuthor = row.message.authorId === actorId;
-    if (!isAuthor) {
-      const perms = await computeMemberChannelPermissions(row.message.channelId, actorId);
-      if (!hasPermission(perms, Permissions.MANAGE_MESSAGES)) {
-        throw errors.missingPermissions(['MANAGE_MESSAGES']);
-      }
+    if (!isAuthor && !hasPermission(perms, Permissions.MANAGE_MESSAGES)) {
+      throw errors.missingPermissions(['MANAGE_MESSAGES']);
     }
 
     await tx

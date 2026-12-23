@@ -1020,6 +1020,12 @@ export async function setNickname(
   targetId: bigint,
   nickname: string,
 ): Promise<void> {
+  const [target] = await db
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .where(eq(schema.users.id, targetId))
+    .limit(1);
+  if (!target) throw errors.notFound('User');
   await db
     .insert(schema.dmNicknames)
     .values({ ownerId, targetId, nickname, updatedAt: new Date() })
