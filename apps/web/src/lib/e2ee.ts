@@ -42,7 +42,7 @@
  * password is dead.
  */
 
-import naclUtil from 'tweetnacl-util';
+import { fromBase64, fromUtf8, toBase64, utf8 } from './bytes';
 import { mediaDownloadKey, readBodyWithProgress, setMediaDownloadProgress } from './mediaDownloadProgress';
 
 const STORAGE_PREFIX = 'zekktris.e2ee.shared.';
@@ -69,7 +69,7 @@ const cache = new Map<string, Uint8Array>();
 const aesKeyCache = new Map<string, Promise<CryptoKey>>();
 
 function importAesKey(keyBytes: Uint8Array): Promise<CryptoKey> {
-  const id = naclUtil.encodeBase64(keyBytes);
+  const id = toBase64(keyBytes);
   let p = aesKeyCache.get(id);
   if (!p) {
     p = crypto.subtle.importKey(
@@ -145,7 +145,7 @@ function storageKey(channelId: string): string {
  * from the same passphrase.
  */
 export function generateSalt(): string {
-  return naclUtil.encodeBase64(crypto.getRandomValues(new Uint8Array(SALT_BYTES)));
+  return toBase64(crypto.getRandomValues(new Uint8Array(SALT_BYTES)));
 }
 
 /**
@@ -163,8 +163,8 @@ export async function deriveKeyFromPassword(
   password: string,
   saltBase64: string,
 ): Promise<string> {
-  const salt = naclUtil.decodeBase64(saltBase64);
-  const passwordBytes = naclUtil.decodeUTF8(password);
+  const salt = fromBase64(saltBase64);
+  const passwordBytes = utf8(password);
   // Import the password as a "raw" key material for PBKDF2.
   // crypto.subtle.importKey is the only way to feed bytes into the
   // PBKDF2 step. Cast to BufferSource — TS narrows Uint8Array's
@@ -188,7 +188,7 @@ export async function deriveKeyFromPassword(
     baseKey,
     KEY_BYTES * 8, // bits
   );
-  return naclUtil.encodeBase64(new Uint8Array(derivedBits));
+  return toBase64(new Uint8Array(derivedBits));
 }
 
 /**
@@ -200,18 +200,18 @@ export async function deriveKeyFromPassword(
  * to hash the same value differently).
  */
 export async function computeVerifier(keyBase64: string): Promise<string> {
-  const keyBytes = naclUtil.decodeBase64(keyBase64);
+  const keyBytes = fromBase64(keyBase64);
   // Domain-separate the verifier hash from any other use of the
   // key. Without this, an attacker who learned the verifier might
   // try to use it as input to some downstream operation that
   // also hashes the key directly. The tag bytes break any such
   // accidental overlap.
-  const tag = naclUtil.decodeUTF8('zkE2EE/verify-v2');
+  const tag = utf8('zkE2EE/verify-v2');
   const combined = new Uint8Array(keyBytes.length + tag.length);
   combined.set(keyBytes, 0);
   combined.set(tag, keyBytes.length);
   const hash = await crypto.subtle.digest('SHA-256', combined as BufferSource);
-  return naclUtil.encodeBase64(new Uint8Array(hash));
+  return toBase64(new Uint8Array(hash));
 }
 
 /**
@@ -222,19 +222,19 @@ export async function computeVerifier(keyBase64: string): Promise<string> {
  * out, so only a key holder can purge the encrypted history.
  */
 export async function computePurgeProof(keyBase64: string): Promise<string> {
-  const keyBytes = naclUtil.decodeBase64(keyBase64);
-  const tag = naclUtil.decodeUTF8('zkE2EE/purge-v1');
+  const keyBytes = fromBase64(keyBase64);
+  const tag = utf8('zkE2EE/purge-v1');
   const combined = new Uint8Array(keyBytes.length + tag.length);
   combined.set(keyBytes, 0);
   combined.set(tag, keyBytes.length);
   const hash = await crypto.subtle.digest('SHA-256', combined as BufferSource);
-  return naclUtil.encodeBase64(new Uint8Array(hash));
+  return toBase64(new Uint8Array(hash));
 }
 
 // ── Local key storage ────────────────────────────────────────────────────
 
 export function saveLocalKey(channelId: string, keyBase64: string): void {
-  const keyBytes = naclUtil.decodeBase64(keyBase64);
+  const keyBytes = fromBase64(keyBase64);
   if (keyBytes.length !== KEY_BYTES) return;
   cache.set(channelId, keyBytes);
   try {
@@ -253,7 +253,7 @@ export function getLocalKey(channelId: string): Uint8Array | null {
   try {
     const raw = localStorage.getItem(storageKey(channelId));
     if (!raw) return null;
-    const bytes = naclUtil.decodeBase64(raw);
+    const bytes = fromBase64(raw);
     if (bytes.length !== KEY_BYTES) return null;
     cache.set(channelId, bytes);
     return bytes;
@@ -274,7 +274,7 @@ export function clearLocalKey(channelId: string): void {
   const existing = cache.get(channelId);
   if (existing) {
     try {
-      aesKeyCache.delete(naclUtil.encodeBase64(existing));
+      aesKeyCache.delete(toBase64(existing));
     } catch {
       // ignore — eviction is best-effort hygiene
     }
@@ -313,7 +313,7 @@ export async function encryptForDm(
   if (!key) return null;
   if (expectedVerifier) {
     try {
-      const verifier = await computeVerifier(naclUtil.encodeBase64(key));
+      const verifier = await computeVerifier(toBase64(key));
       if (verifier !== expectedVerifier) {
         clearLocalKey(channelId);
         return null;
@@ -325,7 +325,7 @@ export async function encryptForDm(
   try {
     const cryptoKey = await importAesKey(key);
     const iv = crypto.getRandomValues(new Uint8Array(GCM_IV_BYTES));
-    const plaintextBytes = naclUtil.decodeUTF8(plaintext);
+    const plaintextBytes = utf8(plaintext);
     // WebCrypto AES-GCM appends the 16-byte auth tag onto the ciphertext.
     const ct = new Uint8Array(
       await crypto.subtle.encrypt(
@@ -337,7 +337,7 @@ export async function encryptForDm(
     const combined = new Uint8Array(iv.length + ct.length);
     combined.set(iv, 0);
     combined.set(ct, iv.length);
-    return WIRE_PREFIX_V3 + naclUtil.encodeBase64(combined);
+    return WIRE_PREFIX_V3 + toBase64(combined);
   } catch {
     return null;
   }
@@ -375,7 +375,7 @@ export async function decryptForDm(
     // v3 — AES-256-GCM (current). WebCrypto throws on an auth-tag mismatch,
     // which the surrounding catch turns into a null (failed) result.
     if (wireFormat.startsWith(WIRE_PREFIX_V3)) {
-      const combined = naclUtil.decodeBase64(wireFormat.slice(WIRE_PREFIX_V3.length));
+      const combined = fromBase64(wireFormat.slice(WIRE_PREFIX_V3.length));
       if (combined.length <= GCM_IV_BYTES) return null;
       const iv = combined.slice(0, GCM_IV_BYTES);
       const ct = combined.slice(GCM_IV_BYTES);
@@ -385,7 +385,7 @@ export async function decryptForDm(
         cryptoKey,
         ct as BufferSource,
       );
-      const plain = naclUtil.encodeUTF8(new Uint8Array(pt));
+      const plain = fromUtf8(new Uint8Array(pt));
       // Never cache/return plaintext if the key was rotated/cleared mid-decrypt.
       if (keyVersion !== kvAtStart) return null;
       if (decryptedText.size > DECRYPTED_TEXT_MAX) {
@@ -734,10 +734,10 @@ export async function getCallKeyString(
   if (!keyBytes || keyBytes.length !== KEY_BYTES) return null;
   // Re-encode to the canonical base64 of exactly the 32 key bytes. This is
   // the identical string the native client passes to its key provider
-  // (Swift's `Data.base64EncodedString()` and tweetnacl-util both emit
+  // (Swift's `Data.base64EncodedString()` and toBase64 both emit
   // RFC 4648 base64 with padding), so the two platforms key LiveKit's
   // PBKDF2 from byte-for-byte the same input.
-  const keyBase64 = naclUtil.encodeBase64(keyBytes);
+  const keyBase64 = toBase64(keyBytes);
   if (expectedVerifier) {
     try {
       const verifier = await computeVerifier(keyBase64);

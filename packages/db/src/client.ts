@@ -1,8 +1,22 @@
+import { PgPreparedQuery } from 'drizzle-orm/pg-core';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema/index';
 
 export type DbSchema = typeof schema;
+
+/**
+ * Errors reach us as Postgres sent them. Drizzle would wrap each one: the code
+ * we look at (23505, a name that is taken) would be one level down, and the
+ * message would hold every value of the query, a password's hash or somebody's
+ * mail address, on its way into a log.
+ * (An internal method, so apps/api/test/db-errors.integration.test.ts watches it.)
+ */
+(PgPreparedQuery.prototype as unknown as { queryWithCache: unknown }).queryWithCache = (
+  _query: string,
+  _params: unknown[],
+  run: () => Promise<unknown>,
+) => run();
 
 /**
  * Create a Drizzle client.

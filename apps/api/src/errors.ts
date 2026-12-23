@@ -112,8 +112,8 @@ export class AppError extends Error {
 export const errors = {
   badRequest: (message: string, details?: Record<string, unknown>) =>
     new AppError('BAD_REQUEST', message, details),
-  validation: (details: Record<string, unknown>) =>
-    new AppError('VALIDATION_FAILED', 'Request validation failed', details),
+  validation: (message: string, details: Record<string, unknown>) =>
+    new AppError('VALIDATION_FAILED', message, details),
   unauthenticated: (message = 'Authentication required') =>
     new AppError('UNAUTHENTICATED', message),
   tokenExpired: (message = 'Access token has expired') =>

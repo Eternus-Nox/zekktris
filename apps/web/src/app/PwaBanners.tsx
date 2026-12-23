@@ -26,7 +26,6 @@
 
 import { useEffect, useState } from 'react';
 import { WifiOff, RefreshCw, Download, X, ShareSquare } from '../lib/icons';
-import { isNative } from '../lib/native';
 
 // beforeinstallprompt is non-standard but supported by Chromium-based
 // browsers (including Android Chrome, Edge, Samsung Internet). The
@@ -49,9 +48,6 @@ function isStandalone(): boolean {
   // and navigator.standalone (legacy iOS). Either one means we're
   // already installed; no point in showing the install prompt.
   if (typeof window === 'undefined') return false;
-  // The Capacitor native shell isn't a "PWA install" technically, but it
-  // IS the installed app — never show install/add-to-home prompts in it.
-  if (isNative()) return true;
   try {
     if (window.matchMedia('(display-mode: standalone)').matches) return true;
   } catch {
@@ -71,9 +67,6 @@ function isStandalone(): boolean {
  */
 function isIosSafari(): boolean {
   if (typeof navigator === 'undefined') return false;
-  // Capacitor's WKWebView UA contains "Safari" but it's our native shell,
-  // not the browser — it can't (and shouldn't) Add to Home Screen.
-  if (isNative()) return false;
   const ua = navigator.userAgent;
   const isIos = /iPad|iPhone|iPod/.test(ua);
   if (!isIos) return false;

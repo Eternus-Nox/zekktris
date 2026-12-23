@@ -16,7 +16,7 @@
  */
 
 import { useCallback, useLayoutEffect, useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation } from './router';
 import { ApiError } from '@zekktris/client';
 
 /**
@@ -52,7 +52,7 @@ export function dropTokenFromAddressBar(
   const next = searchWithoutToken(search);
   if (next === null) return;
   try {
-    // history.state is React Router's (its key and index): keep it as is.
+    // history.state is the router's (lib/router.tsx): keep it as is.
     win.history.replaceState(win.history.state, '', pathname + next + hash);
   } catch {
     // An embedded browser can refuse; the page works with it left in place.

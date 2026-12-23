@@ -11,7 +11,7 @@
  * Hover state pops the tile slightly via background color change.
  */
 
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation } from '../lib/router';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { useSelfStatus } from '../lib/selfStatus';
@@ -375,7 +375,7 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
       <div className="flex-1" />
 
       {user && (
-        <div className="flex flex-col items-center gap-2 border-t border-line pt-2 zk-rail-actions">
+        <div className="flex flex-col items-center gap-2 border-t border-line pt-2">
           {/* Instance-admin entry point — first in the bottom group
               for users who have it. Sits above Settings because it's
               the highest-context tool (cross-instance reach); only

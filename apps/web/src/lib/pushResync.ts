@@ -48,7 +48,6 @@
  */
 
 import type { RestClient } from '@zekktris/client';
-import { isNative, registerNativePushAgain } from './native';
 import { findOwnPushDevice, pushEndpointHash } from './pushEndpoint';
 
 const MARKER_KEY = 'zekktris.webPush';
@@ -132,8 +131,7 @@ export function registerPushAgain(
   rest: Pick<RestClient, 'subscribePush' | 'listPushSubscriptions'>,
   userId: string,
 ): void {
-  if (isNative()) void registerNativePushAgain();
-  else void syncWebPush(rest, userId, 'revoked-others');
+  void syncWebPush(rest, userId, 'revoked-others');
 }
 
 export async function syncWebPush(
@@ -194,13 +192,11 @@ export async function syncWebPush(
 }
 
 /**
- * The real browser. The native app has no Web Push (it registers APNs/FCM
- * tokens instead, see useNativePush), and neither do browsers or webviews
- * without a service worker and the Push API: those report no permission.
+ * The real browser. One without a service worker and the Push API has no Web
+ * Push: it reports no permission.
  */
 export function browserWebPushEnv(): WebPushEnv {
   const supported =
-    !isNative() &&
     typeof window !== 'undefined' &&
     typeof navigator !== 'undefined' &&
     'serviceWorker' in navigator &&

@@ -407,7 +407,8 @@ export async function loadOtherRecipients(
         eq(schema.dmRecipients.channelId, channelId),
         ne(schema.dmRecipients.userId, selfId),
       ),
-    );
+    )
+    .orderBy(asc(schema.dmRecipients.userId));
   // Narrowed projection carries exactly the fields toPublicUser reads; cast to
   // the full row type the DTO mappers are annotated with.
   return r.map((row) => row.user) as unknown as typeof schema.users.$inferSelect[];
@@ -425,7 +426,8 @@ export async function loadAllRecipientUsers(
     .select({ user: PUBLIC_USER_COLS })
     .from(schema.dmRecipients)
     .innerJoin(schema.users, eq(schema.users.id, schema.dmRecipients.userId))
-    .where(eq(schema.dmRecipients.channelId, channelId));
+    .where(eq(schema.dmRecipients.channelId, channelId))
+    .orderBy(asc(schema.dmRecipients.userId));
   return r.map((row) => row.user) as unknown as typeof schema.users.$inferSelect[];
 }
 
@@ -453,7 +455,8 @@ export async function loadRecipientsForChannels(
         inArray(schema.dmRecipients.channelId, channelIds),
         ne(schema.dmRecipients.userId, selfId),
       ),
-    );
+    )
+    .orderBy(asc(schema.dmRecipients.userId));
   for (const r of rows) {
     const key = r.channelId.toString();
     let bucket = out.get(key);

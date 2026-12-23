@@ -7,7 +7,8 @@
  * the rest+gateway clients), so it must be inside AuthProvider.
  */
 
-import { Routes, Route, Navigate } from 'react-router-dom';
+import type { ReactElement } from 'react';
+import { Routes, Navigate } from './lib/router';
 import { AuthProvider, useAuth } from './auth/AuthContext';
 import { LoginPage, RegisterPage, ForgotPasswordPage, ResetPasswordPage, DeviceLoginPage } from './auth/AuthScreens';
 import { Shell } from './app/Shell';
@@ -42,6 +43,39 @@ function InviteRoute() {
   const { token } = useAuth();
   return token ? <Shell /> : <InvitePage />;
 }
+
+const SCREENS: Array<[path: string, screen: ReactElement]> = [
+  ['/login', <LoginPage />],
+  ['/login/device', <DeviceLoginPage />],
+  // Where the QR shown by /login/device points. Its own page rather than a
+  // Shell pane: it is a security decision that arrives out-of-band from a
+  // camera scan, and it should not land three clicks deep in Settings.
+  ['/approve-device', <ApproveDevicePage />],
+  ['/register', <RegisterPage />],
+  ['/forgot-password', <ForgotPasswordPage />],
+  ['/reset-password', <ResetPasswordPage />],
+  ['/terms', <TermsPage />],
+  ['/privacy', <PrivacyPage />],
+  ['/invite/:code', <InviteRoute />],
+  ['/admin', <Shell />],
+  ['/mentions', <Shell />],
+  ['/settings', <Shell />],
+  ['/family', <Shell />],
+  ['/friends', <Shell />],
+  ['/events', <Shell />],
+  ['/saved', <Shell />],
+  ['/scheduled', <Shell />],
+  ['/confirm-email', <ConfirmEmailPage />],
+  ['/verify-email', <VerifyEmailPage />],
+  ['/create-server', <Shell />],
+  ['/join-server', <Shell />],
+  ['/', <Shell />],
+  ['/channels/:guildId', <Shell />],
+  ['/channels/:guildId/:channelId', <Shell />],
+  ['/channels/:guildId/:channelId/:messageId', <Shell />],
+  ['/discover', <Shell />],
+  ['*', <Navigate to="/" replace />],
+];
 
 export function App() {
   return (
@@ -89,39 +123,7 @@ export function App() {
               <PresenceActivity />
               <PwaBanners />
               <DobBanner />
-              <Routes>
-                <Route path="/login" element={<LoginPage />} />
-                <Route path="/login/device" element={<DeviceLoginPage />} />
-                {/* Where the QR shown by /login/device points. Its own page
-                    rather than a Shell pane: it is a security decision that
-                    arrives out-of-band from a camera scan, and it should not
-                    land three clicks deep in Settings. */}
-                <Route path="/approve-device" element={<ApproveDevicePage />} />
-                <Route path="/register" element={<RegisterPage />} />
-                <Route path="/forgot-password" element={<ForgotPasswordPage />} />
-                <Route path="/reset-password" element={<ResetPasswordPage />} />
-                <Route path="/terms" element={<TermsPage />} />
-                <Route path="/privacy" element={<PrivacyPage />} />
-                <Route path="/invite/:code" element={<InviteRoute />} />
-                <Route path="/admin" element={<Shell />} />
-                <Route path="/mentions" element={<Shell />} />
-                <Route path="/settings" element={<Shell />} />
-                <Route path="/family" element={<Shell />} />
-                <Route path="/friends" element={<Shell />} />
-                <Route path="/events" element={<Shell />} />
-                <Route path="/saved" element={<Shell />} />
-                <Route path="/scheduled" element={<Shell />} />
-                <Route path="/confirm-email" element={<ConfirmEmailPage />} />
-                <Route path="/verify-email" element={<VerifyEmailPage />} />
-                <Route path="/create-server" element={<Shell />} />
-                <Route path="/join-server" element={<Shell />} />
-                <Route path="/" element={<Shell />} />
-                <Route path="/channels/:guildId" element={<Shell />} />
-                <Route path="/channels/:guildId/:channelId" element={<Shell />} />
-                <Route path="/channels/:guildId/:channelId/:messageId" element={<Shell />} />
-                <Route path="/discover" element={<Shell />} />
-                <Route path="*" element={<Navigate to="/" replace />} />
-              </Routes>
+              <Routes table={SCREENS} />
             </TypingProvider>
           </AppStateProvider>
         </AuthProvider>

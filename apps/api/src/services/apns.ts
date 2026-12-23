@@ -2,9 +2,8 @@
  * APNs (Apple Push Notification service) — native iOS push.
  * ---------------------------------------------------------
  * Token-based (.p8) auth over HTTP/2. This is the iOS counterpart to
- * services/push.ts (browser Web Push / VAPID): a Capacitor app can't
- * receive Web Push inside its WKWebView, so the native iOS app registers
- * an APNs device token which we deliver to here.
+ * services/push.ts (browser Web Push / VAPID): a native app has no Web Push,
+ * so it registers an APNs device token which we deliver to here.
  *
  * Auth: a short-lived ES256 JWT signed with the .p8 key, sent as a bearer
  * token. Apple lets one provider token be reused for up to 60 minutes and
@@ -25,17 +24,18 @@
  */
 
 import http2 from 'node:http2';
-import { importPKCS8, SignJWT } from 'jose';
+import type { KeyObject } from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { errors } from '../errors';
 import { runBounded, PUSH_FANOUT_CONCURRENCY } from '../lib/concurrency';
+import { nowSeconds, privateKey, signWithKey } from '../lib/jwt';
 import type { PushPayload } from './push';
 import { APNS_MAX_PAYLOAD_BYTES, fitPushData, utf8Bytes } from './pushBudget';
 
 let configured = false;
-let signingKey: Awaited<ReturnType<typeof importPKCS8>> | null = null;
+let signingKey: KeyObject | null = null;
 /** Key ID actually in use: env override, or derived from AuthKey_<ID>.p8. */
 let resolvedKeyId: string | null = null;
 let jwtCache: { token: string; mintedAt: number } | null = null;
@@ -108,7 +108,7 @@ export async function initApns(): Promise<boolean> {
     return false;
   }
   try {
-    signingKey = await importPKCS8(normalizeP8(keyMaterial), 'ES256');
+    signingKey = privateKey(normalizeP8(keyMaterial), 'ES256');
   } catch (err) {
     // eslint-disable-next-line no-console
     console.warn('APNs: failed to load .p8 signing key:', (err as Error).message);
@@ -126,11 +126,12 @@ async function providerToken(): Promise<string> {
   const now = Date.now();
   if (jwtCache && now - jwtCache.mintedAt < JWT_TTL_MS) return jwtCache.token;
   if (!signingKey) throw new Error('APNs signing key not loaded');
-  const token = await new SignJWT({})
-    .setProtectedHeader({ alg: 'ES256', kid: (resolvedKeyId ?? env.APNS_KEY_ID) as string })
-    .setIssuer(env.APNS_TEAM_ID as string)
-    .setIssuedAt()
-    .sign(signingKey);
+  const token = signWithKey(
+    'ES256',
+    signingKey,
+    { iss: env.APNS_TEAM_ID, iat: nowSeconds() },
+    { kid: resolvedKeyId ?? env.APNS_KEY_ID },
+  );
   jwtCache = { token, mintedAt: now };
   return token;
 }
@@ -271,8 +272,7 @@ export function buildApnsPayload(payload: PushPayload): string {
   // the notification without actions.
   if (payload.category) aps.category = payload.category;
   else if (payload.kind === 'call' || payload.kind === 'message') aps.category = payload.kind;
-  // Carry routing data at the top level so the app's tap handler can read it
-  // (Capacitor surfaces non-`aps` keys as notification.data).
+  // Carry routing data at the top level so the app's tap handler can read it.
   const data: Record<string, unknown> = { ...(payload.data ?? {}) };
   if (payload.url) data.url = payload.url;
   if (payload.kind) data.kind = payload.kind;

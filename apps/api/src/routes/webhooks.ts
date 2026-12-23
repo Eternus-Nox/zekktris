@@ -24,6 +24,7 @@ import { parseFormBody } from '../middleware/multipartCompat';
 import { snowflakeSchema, webhookUsernameSchema } from '../lib/validation';
 import { toWebhook } from '../lib/dto';
 import { RateLimiter } from '../lib/rateLimit';
+import { cutText } from '../lib/text';
 import * as webhooks from '../services/webhooks';
 import type { MessageEmbedJson } from '@zekktris/db';
 
@@ -133,8 +134,8 @@ webhooksAdminRouter.delete(
 // POST /webhooks/:webhookId/avatar — multipart image upload → set the
 // webhook's avatar to the resulting /cdn/ path. Gives the webhook its own
 // picture without the operator needing an image URL on hand. Permission is
-// enforced inside patchWebhook (manage-webhooks on the channel).
-const WEBHOOK_AVATAR_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+// enforced inside patchWebhook (manage-webhooks on the channel): once with
+// nothing to change, before any work goes into the picture.
 webhooksAdminRouter.post(
   '/webhooks/:webhookId/avatar',
   requireAuth,
@@ -142,16 +143,14 @@ webhooksAdminRouter.post(
   async (c) => {
     const actorId = requireUserId(c);
     const { webhookId } = c.req.valid('param');
+    await webhooks.patchWebhook({ webhookId: BigInt(webhookId), actorId });
     const form = await parseFormBody(c);
     const file = form.file;
     if (!(file instanceof File)) {
       throw errors.badRequest('Missing file (expected multipart field "file")');
     }
-    if (!WEBHOOK_AVATAR_TYPES.has(file.type)) {
-      throw errors.badRequest('Avatar must be a PNG, JPEG, GIF, or WebP image');
-    }
-    const { saveUploadedFile } = await import('../services/uploads');
-    const saved = await saveUploadedFile(file);
+    const { saveSpotPicture } = await import('../services/spotPictures');
+    const saved = await saveSpotPicture(file, { spot: 'avatar', what: 'Avatar', userId: actorId });
     const updated = await webhooks.patchWebhook({
       webhookId: BigInt(webhookId),
       actorId,
@@ -368,7 +367,7 @@ webhooksExecuteRouter.post(
       const bodyText = body.msg?.trim() || body.text?.trim() || '';
       const title = body.title?.trim();
       if (bodyText) {
-        content = (title ? `**${title}**\n${bodyText}` : bodyText).slice(0, 2000);
+        content = cutText(title ? `**${title}**\n${bodyText}` : bodyText, 2000);
       }
     }
     if (!content && richEmbeds.length === 0 && (body.monitor || body.heartbeat)) {
@@ -378,7 +377,7 @@ webhooksExecuteRouter.post(
       const hb = body.heartbeat;
       const status =
         hb?.status === 1 ? '✅ Up' : hb?.status === 0 ? '❌ Down' : 'status update';
-      content = `**${name}** ${status}${hb?.msg ? ` — ${hb.msg}` : ''}`.slice(0, 2000);
+      content = cutText(`**${name}** ${status}${hb?.msg ? ` — ${hb.msg}` : ''}`, 2000);
     }
     if (!content && richEmbeds.length === 0) {
       throw errors.badRequest(

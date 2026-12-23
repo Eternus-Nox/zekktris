@@ -196,9 +196,7 @@ export async function updateGuild(
   // patches that both rotate the icon can't both miss the cleanup.
   // Mirrors the pattern in POST /:guildId/icon. The cleanup fires
   // AFTER commit, best-effort.
-  const { deleteAttachmentFile, parseCdnAttachmentId } = await import(
-    './uploads'
-  );
+  const { deleteUnusedFiles, parseCdnAttachmentId } = await import('./uploads');
   let priorIconId: bigint | null = null;
   let priorBannerId: bigint | null = null;
   // Members auto-activated as a side effect of clearing rules.
@@ -293,13 +291,13 @@ export async function updateGuild(
   if (touchingIcon && priorIconId !== null) {
     const newIconId = parseCdnAttachmentId(updated.iconUrl);
     if (newIconId !== priorIconId) {
-      void deleteAttachmentFile(priorIconId);
+      void deleteUnusedFiles([priorIconId]);
     }
   }
   if (touchingBanner && priorBannerId !== null) {
     const newBannerId = parseCdnAttachmentId(updated.bannerUrl);
     if (newBannerId !== priorBannerId) {
-      void deleteAttachmentFile(priorBannerId);
+      void deleteUnusedFiles([priorBannerId]);
     }
   }
 

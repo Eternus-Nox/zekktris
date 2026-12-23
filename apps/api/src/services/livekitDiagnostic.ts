@@ -21,8 +21,8 @@
  * high-level, classified error messages.
  */
 
-import { AccessToken, RoomServiceClient, TwirpError } from 'livekit-server-sdk';
 import { env } from '../env';
+import { accessToken, RoomServiceClient, TwirpError } from '../lib/livekit';
 import { browserLivekitWsUrl } from './voice';
 
 export type CheckStatus = 'pass' | 'fail' | 'warn' | 'skip';
@@ -72,13 +72,10 @@ export function resolveHttpUrl(): string | null {
 }
 
 /**
- * Wall-clock guard around a promise. `ms` is MILLISECONDS — deliberately not
- * the same unit as the SDK's own `ClientOptions.requestTimeout`, which is in
- * SECONDS. Callers that mix the two get an 83-minute "timeout"; see the note
- * at the RoomServiceClient construction in livekitLive.ts.
+ * Wall-clock guard around a promise.
  *
  * Note this only stops us WAITING — the underlying request keeps running. It's
- * the outer belt to the SDK's abort-backed braces.
+ * the outer belt to RoomServiceClient's abort-backed braces.
  *
  * The timer is cleared whichever side wins, so a fast call leaves nothing
  * behind. That matters now that the live voice monitor calls this up to 41
@@ -161,7 +158,7 @@ type SfuFailure =
 /**
  * The names, codes and messages of an error and of whatever caused it.
  *
- * The SDK's transport is global fetch, and fetch reports every network
+ * RoomServiceClient uses global fetch, and fetch reports every network
  * failure as the same `TypeError: fetch failed`: the useful part — ECONNREFUSED,
  * ENOTFOUND, ECONNRESET — sits on `err.cause`, sometimes as an AggregateError
  * (one attempt per address `localhost` resolves to) whose own message is empty.
@@ -208,7 +205,7 @@ function classifySfuFailure(err: unknown): SfuFailure {
   if (has('ENOTFOUND', 'EAI_AGAIN') || text.includes('enotfound') || text.includes('eai_again')) {
     return { kind: 'dns' };
   }
-  // The SDK's own requestTimeout aborts the fetch with a TimeoutError (some
+  // RoomServiceClient's timeoutMs aborts the fetch with a TimeoutError (some
   // fetch versions say AbortError; the only abort signal these calls carry is
   // that timeout). withTimeout's guard says "timed out after".
   if (
@@ -355,10 +352,12 @@ export async function diagnoseLivekit(): Promise<LivekitDiagnostic> {
   let tokenOk = false;
   let tokenDetail = '';
   try {
-    const at = new AccessToken(apiKey!, apiSecret!, { identity: 'zk-diagnostic', ttl: '1m' });
-    at.addGrant({ roomJoin: true, room: 'zk-diagnostic' });
-    const jwt = await at.toJwt();
-    tokenOk = typeof jwt === 'string' && jwt.length > 0;
+    const jwt = accessToken(apiKey!, apiSecret!, {
+      identity: 'zk-diagnostic',
+      ttlSeconds: 60,
+      video: { roomJoin: true, room: 'zk-diagnostic' },
+    });
+    tokenOk = jwt.length > 0;
     tokenDetail = tokenOk ? 'Signed a join token successfully.' : 'Token minting returned an empty token.';
   } catch (e) {
     tokenDetail = `Failed to sign a token: ${e instanceof Error ? e.message.slice(0, 160) : String(e)}`;
@@ -373,7 +372,7 @@ export async function diagnoseLivekit(): Promise<LivekitDiagnostic> {
     serverDetail = 'No server URL — set LIVEKIT_HTTP_URL (or LIVEKIT_WS_URL) so the API can reach the SFU control API.';
   } else {
     try {
-      const svc = new RoomServiceClient(httpUrl, apiKey!, apiSecret!);
+      const svc = new RoomServiceClient(httpUrl, apiKey!, apiSecret!, { timeoutMs: 5000 });
       const rooms = await withTimeout(svc.listRooms(), 5000, 'LiveKit listRooms');
       serverStatus = 'pass';
       serverDetail = `Reached LiveKit at ${errUrl}; credentials accepted (${rooms.length} active room${rooms.length === 1 ? '' : 's'}). Note: this verifies api→SFU signaling; browser↔SFU media still needs UDP 7882 reachable from clients.`;

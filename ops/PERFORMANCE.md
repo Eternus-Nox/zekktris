@@ -78,12 +78,8 @@ plain `:5550` LAN setup.
 
 ## 5. Bundle analysis
 
-```bash
-ANALYZE=1 pnpm --filter @zekktris/web build
-```
-
-writes `apps/web/dist/stats.html` — a gzip/brotli treemap of the bundle.
-Use it to spot anything heavy before optimizing further.
+`pnpm --filter @zekktris/web build` prints every file with its size, as it is
+and compressed. Use it to spot anything heavy before optimizing further.
 
 ## 6. Measure before more changes
 

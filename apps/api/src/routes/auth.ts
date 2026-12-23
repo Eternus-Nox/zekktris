@@ -7,7 +7,7 @@
  * POST /api/v1/auth/logout     revoke current session, clear cookie
  */
 
-import { Hono, type MiddlewareHandler } from 'hono';
+import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { codedError } from '../lib/clientCodes';
 import { validate } from '../lib/validate';
 import { z } from 'zod';
@@ -52,13 +52,11 @@ import {
 } from '../auth/middleware';
 import { isReservedEmailDomain, snowflakeSchema } from '../lib/validation';
 import {
-  rpID,
-  rpName,
-  expectedOrigin,
-  generateRegistrationOptions,
-  verifyRegistrationResponse,
-  generateAuthenticationOptions,
-  verifyAuthenticationResponse,
+  registrationOptions,
+  verifyRegistration,
+  authenticationOptions,
+  verifyAuthentication,
+  isCredentialId,
 } from '../lib/webauthn';
 import { challengeStore, newChallengeId } from '../auth/webauthn-challenges';
 import { quickLoginStore } from '../auth/quick-login-store';
@@ -837,6 +835,19 @@ const REFRESH_TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
  * limit sized well above the ladder if abuse is ever observed.
  */
 
+/** Answers with the token that another request already got for this one's. */
+async function handOver(c: Context, { session, refreshToken }: { session: schema.Session; refreshToken: string }) {
+  // Same ban/deletion gate as the normal path — a recovery must not be a side
+  // door around it.
+  if (await refreshSubjectBlocked(session.userId)) {
+    clearRefreshCookie(c);
+    throw errors.unauthenticated('Refresh token is no longer valid');
+  }
+  const accessToken = await signAccessToken({ userId: session.userId, sessionId: session.id });
+  setRefreshCookie(c, refreshToken);
+  return c.json({ accessToken, expiresIn: env.ACCESS_TOKEN_TTL_SECONDS });
+}
+
 authRouter.post('/refresh', async (c) => {
   const token = readRefreshCookie(c);
   if (!token) throw errors.unauthenticated('No refresh token');
@@ -873,17 +884,11 @@ authRouter.post('/refresh', async (c) => {
       // holds.
       const recovered = await recoverRotatedRefreshToken(token, getUserAgent(c), reuse.sessionId);
       if (recovered) {
-        // Same ban/deletion gate as the normal path — a recovery must not be a
-        // side door around it.
-        if (await refreshSubjectBlocked(recovered.session.userId)) {
-          clearRefreshCookie(c);
-          throw errors.unauthenticated('Refresh token is no longer valid');
-        }
-        const accessToken = await signAccessToken({
-          userId: recovered.session.userId,
-          sessionId: recovered.session.id,
-        });
-        setRefreshCookie(c, recovered.refreshToken);
+        const answer = await handOver(c, recovered);
+        // Another tab, a moment ago. The address has to be the same, too:
+        // somebody with a copy of the cookie can come that close, because the
+        // list of sessions says when this one was renewed.
+        if (reuse.supersededMsAgo < 1_000 && recovered.address === getClientIp(c)) return answer;
         // Worth ops signal: a recovery means a rotation response was lost, and
         // a sudden rise in these is either an api/proxy problem or someone
         // replaying tokens. No token material is logged.
@@ -935,7 +940,7 @@ authRouter.post('/refresh', async (c) => {
             });
           })
           .catch(() => {});
-        return c.json({ accessToken, expiresIn: env.ACCESS_TOKEN_TTL_SECONDS });
+        return answer;
       }
       // No recovery available — nothing retained, the grace expired, a
       // different client, the entry's redemption budget is spent
@@ -979,8 +984,7 @@ authRouter.post('/refresh', async (c) => {
   // expected current refresh-token hash, so two parallel /refresh
   // calls with the same source cookie value can't both succeed —
   // the second one's UPDATE matches 0 rows because the first
-  // already swapped the hash. Both axes converge: 0 rows → null
-  // here → 401 with cookie cleared.
+  // already swapped the hash.
   //
   // The third argument is what makes a LOST RESPONSE recoverable: it lets the
   // rotation retain the token it is about to issue, sealed to the presenter of
@@ -990,8 +994,24 @@ authRouter.post('/refresh', async (c) => {
   const rotated = await rotateSession(session.id, session.refreshTokenHash, {
     supersededToken: token,
     userAgent: getUserAgent(c),
+    address: getClientIp(c),
   });
   if (!rotated) {
+    // (b): two tabs of one browser renewed at the same instant, and the other
+    // was faster. All tabs share the one cookie, so its new token is ours too.
+    // A 401 here, with the cookie cleared, signed every one of them out. The
+    // first one keeps the token for us right after it has swapped the hash: if
+    // it isn't there yet, it is in a moment.
+    for (const wait of [0, 50]) {
+      if (wait) await new Promise((go) => setTimeout(go, wait));
+      const theirs = await recoverRotatedRefreshToken(token, getUserAgent(c), session.id);
+      if (theirs) return handOver(c, theirs);
+    }
+    const now = await getSession(session.id);
+    if (now && !now.revokedAt && now.expiresAt > new Date()) {
+      throw errors.conflict('A refresh for this session is already in flight; retry');
+    }
+    // (a): it has just ended.
     clearRefreshCookie(c);
     throw errors.unauthenticated('Refresh token is no longer valid');
   }
@@ -1516,28 +1536,8 @@ authRouter.post(
       .where(eq(schema.users.id, result.userId))
       .limit(1);
     if (updated) {
-      const { userUpdate } = await import('../gateway/dispatch');
-      const memberRows = await db
-        .select({ guildId: schema.guildMembers.guildId })
-        .from(schema.guildMembers)
-        .where(eq(schema.guildMembers.userId, result.userId));
-      userUpdate({
-        userId: result.userId,
-        user: {
-          id: updated.id.toString(),
-          username: updated.username,
-          displayName: updated.displayName,
-          avatarUrl: updated.avatarUrl,
-          bio: updated.bio,
-          customStatus: updated.customStatus,
-          status:
-            updated.status === 'invisible'
-              ? 'offline'
-              : (updated.status as 'online' | 'idle' | 'dnd' | 'offline'),
-        },
-        guildIds: memberRows.map((r) => r.guildId),
-        userIds: [],
-      });
+      const { announceProfile } = await import('../services/profileUpdates');
+      await announceProfile(updated);
     }
 
     return c.json({ ok: true, newEmail: result.newEmail });
@@ -1857,9 +1857,8 @@ authRouter.post(
 const passkeyLoginByIp = new RateLimiter(50, 15 * 60_000, 'passkey-login-ip');
 // Separate per-IP budget for the anonymous options endpoint so an
 // options-flood can't drain the verify budget (or vice versa). Each
-// options call runs generateAuthenticationOptions + a challenge-store
-// write; without this it's the only anonymous auth entrypoint with no
-// throttle.
+// options call writes to the challenge store; without this it's the only
+// anonymous auth entrypoint with no throttle.
 const passkeyOptionsByIp = new RateLimiter(50, 15 * 60_000, 'passkey-options-ip');
 
 const passkeyRegVerifySchema = z.object({
@@ -1892,19 +1891,7 @@ authRouter.post('/passkey/register/options', requireAuth, requireHumanSession, a
     .select({ credentialId: schema.webauthnCredentials.credentialId, transports: schema.webauthnCredentials.transports })
     .from(schema.webauthnCredentials)
     .where(eq(schema.webauthnCredentials.userId, userId));
-  const options = await generateRegistrationOptions({
-    rpName,
-    rpID,
-    userName: user.username,
-    userDisplayName: user.displayName,
-    userID: new TextEncoder().encode(user.id.toString()),
-    attestationType: 'none',
-    excludeCredentials: existing.map((cr) => ({
-      id: cr.credentialId,
-      transports: cr.transports ? (JSON.parse(cr.transports) as never) : undefined,
-    })),
-    authenticatorSelection: { residentKey: 'preferred', userVerification: 'preferred' },
-  });
+  const options = registrationOptions(user, existing);
   const challengeId = newChallengeId();
   await challengeStore.put(challengeId, options.challenge);
   return c.json({ challengeId, options });
@@ -1919,32 +1906,24 @@ authRouter.post('/passkey/register/verify', requireAuth, requireHumanSession, va
   await assertStepUpPassword(userId, body.currentPassword);
   const challenge = await challengeStore.take(body.challengeId);
   if (!challenge) throw errors.badRequest('Passkey challenge expired — please try again.');
-  let verification;
+  let passkey;
   try {
-    verification = await verifyRegistrationResponse({
-      response: body.response as never,
-      expectedChallenge: challenge,
-      expectedOrigin,
-      expectedRPID: rpID,
-      requireUserVerification: false,
-    });
-  } catch {
+    passkey = verifyRegistration(body.response, challenge);
+  } catch (err) {
+    // The reason holds nothing of what was sent (see lib/webauthn).
+    log.info('new passkey refused', { reason: (err as Error).message });
     throw errors.badRequest('Could not verify the passkey.');
   }
-  if (!verification.verified || !verification.registrationInfo) {
-    throw errors.badRequest('Passkey verification failed.');
-  }
-  const cred = verification.registrationInfo.credential;
   try {
     await db.insert(schema.webauthnCredentials).values({
       id: nextSnowflake(),
       userId,
-      credentialId: cred.id,
-      publicKey: Buffer.from(cred.publicKey).toString('base64url'),
-      counter: cred.counter,
-      transports: cred.transports ? JSON.stringify(cred.transports) : null,
+      credentialId: passkey.credentialId,
+      publicKey: passkey.publicKey,
+      counter: passkey.counter,
+      transports: passkey.transports ? JSON.stringify(passkey.transports) : null,
       deviceName: body.deviceName || null,
-      backedUp: verification.registrationInfo.credentialBackedUp ?? false,
+      backedUp: passkey.backedUp,
     });
   } catch (e) {
     if (isUniqueViolation(e)) throw errors.conflict('That passkey is already registered.');
@@ -1967,9 +1946,7 @@ authRouter.post('/passkey/login/options', async (c) => {
     const r = await passkeyOptionsByIp.consume(ip);
     if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
   }
-  // userVerification: 'required' so the client prompts for the biometric/
-  // PIN gesture; the verify step enforces UV, this makes the platform ask.
-  const options = await generateAuthenticationOptions({ rpID, userVerification: 'required' });
+  const options = authenticationOptions();
   const challengeId = newChallengeId();
   await challengeStore.put(challengeId, options.challenge);
   return c.json({ challengeId, options });
@@ -1985,7 +1962,7 @@ authRouter.post('/passkey/login/verify', validate('json', passkeyLoginVerifySche
   }
   const body = c.req.valid('json');
   const credentialId = body.response.id;
-  if (typeof credentialId !== 'string') throw errors.badRequest('Malformed passkey response.');
+  if (!isCredentialId(credentialId)) throw errors.badRequest('Malformed passkey response.');
 
   const [cred] = await db
     .select()
@@ -1997,35 +1974,22 @@ authRouter.post('/passkey/login/verify', validate('json', passkeyLoginVerifySche
   const challenge = await challengeStore.take(body.challengeId);
   if (!challenge) throw errors.badRequest('Passkey challenge expired — please try again.');
 
-  let verification;
+  let counter;
   try {
-    verification = await verifyAuthenticationResponse({
-      response: body.response as never,
-      expectedChallenge: challenge,
-      expectedOrigin,
-      expectedRPID: rpID,
-      credential: {
-        id: cred.credentialId,
-        publicKey: new Uint8Array(Buffer.from(cred.publicKey, 'base64url')),
-        counter: cred.counter,
-        transports: cred.transports ? (JSON.parse(cred.transports) as never) : undefined,
-      },
-      // Require UV at assert time: a passkey login mints a full primary
-      // session (createSession + access token + refresh cookie) just like
-      // a password login, so we demand the biometric/PIN gesture to keep
-      // possession+verification == the two-factor strength the password
-      // path gets. UV=0 assertions are rejected.
-      requireUserVerification: true,
-    });
-  } catch {
+    counter = verifyAuthentication(body.response, challenge, cred);
+  } catch (err) {
+    log.info('passkey login refused', { reason: (err as Error).message });
     throw errors.badRequest('Could not verify the passkey.');
   }
-  if (!verification.verified) throw errors.invalidCredentials();
+  if (counter === null) {
+    log.info('passkey login refused', { reason: 'wrong signature' });
+    throw errors.invalidCredentials();
+  }
 
   // Bump the replay counter + last-used stamp.
   await db
     .update(schema.webauthnCredentials)
-    .set({ counter: verification.authenticationInfo.newCounter, lastUsedAt: new Date() })
+    .set({ counter, lastUsedAt: new Date() })
     .where(eq(schema.webauthnCredentials.id, cred.id));
 
   const [user] = await db.select().from(schema.users).where(eq(schema.users.id, cred.userId)).limit(1);

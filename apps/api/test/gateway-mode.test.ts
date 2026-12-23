@@ -29,7 +29,7 @@ describe('GATEWAY', () => {
           GATEWAY: 'rust-gateway',
           ...extra,
         } as NodeJS.ProcessEnv;
-        const args = ['--import', 'tsx/esm', '-e', "await import('./src/env.ts'); console.log('fine')"];
+        const args = ['--import', '@zekktris/tsconfig/run', '-e', "await import('./src/env.ts'); console.log('fine')"];
         execFile(process.execPath, ['--input-type=module', ...args], { cwd: join(__dirname, '..'), env }, (e, out, err) =>
           resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, err: out + err }),
         );

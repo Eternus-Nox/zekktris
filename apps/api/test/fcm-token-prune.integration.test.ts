@@ -8,11 +8,11 @@
  * the app re-registered. Now only an error about the token itself (or a
  * 404 / UNREGISTERED) prunes it.
  */
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, verify } from 'node:crypto';
 import { describe, it, expect, afterAll, afterEach, vi } from 'vitest';
 
 // FCM must be configured before env.ts is read: set it, then import.
-const { privateKey } = generateKeyPairSync('rsa', {
+const { privateKey, publicKey } = generateKeyPairSync('rsa', {
   modulusLength: 2048,
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
   publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -27,6 +27,7 @@ const { nextSnowflake } = await import('../src/snowflake');
 const { sendToUserFcm } = await import('../src/services/fcm');
 const { createUser, cleanupAll } = await import('./seed');
 const { probeDb, closeDb } = await import('./db-available');
+const { decodeJwt } = await import('./helpers/jwt');
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -68,6 +69,30 @@ describe.runIf(dbReady)('FCM token pruning (integration)', () => {
   afterAll(async () => {
     await cleanupAll();
     await closeDb();
+  });
+
+  // Goes first: what Google answers here is kept for the other tests.
+  it('asks Google for access with the key from the settings, and sends with it', async () => {
+    const u = await createUser();
+    await androidToken(u);
+    mockFcm({ status: 200, body: {} });
+    expect(await sendToUserFcm(u, PAYLOAD)).toBe(1);
+
+    const [login, message] = vi.mocked(fetch).mock.calls;
+    const assertion = (login![1]!.body as URLSearchParams).get('assertion')!;
+    const { iat, exp, ...rest } = decodeJwt(assertion);
+    expect(rest).toEqual({
+      iss: 'push@zekktris-test.iam.gserviceaccount.com',
+      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      aud: 'https://oauth2.googleapis.com/token',
+    });
+    // Google allows an hour at most.
+    expect(exp - iat).toBe(3600);
+    expect(Math.abs(iat - Date.now() / 1000)).toBeLessThan(60);
+    const [head, claims, signature] = assertion.split('.');
+    const signed = Buffer.from(`${head}.${claims}`);
+    expect(verify('sha256', signed, publicKey, Buffer.from(signature!, 'base64url'))).toBe(true);
+    expect(message![1]!.headers).toMatchObject({ authorization: 'Bearer ya29.test' });
   });
 
   it('keeps the token when FCM rejects the MESSAGE (too big) with INVALID_ARGUMENT', async () => {

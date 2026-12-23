@@ -15,7 +15,9 @@
  *
  * Token handling: token is read fresh on each (re)connect via `getToken()`,
  * not captured at construction. That way a refresh flow can rotate the
- * access token without restarting the client.
+ * access token without restarting the client. An open socket outlives its
+ * token by hours, so on a reconnect the token is often one that has run out:
+ * `renewToken()` gets a new one first.
  *
  * Presence: the host reports this device's activity with setPresenceActive()
  * (on every local active↔idle transition). The value rides on each IDENTIFY /
@@ -25,6 +27,7 @@
  * before (the server counts a silent connection as active).
  */
 
+import { hasRunOut } from './accessToken';
 import {
   GatewayOp,
   type GatewayEventName,
@@ -37,6 +40,12 @@ type Handler = (data: unknown) => void;
 export interface GatewayClientOptions {
   url: string;
   getToken(): string | null;
+  /**
+   * Gets a new token, which getToken() returns from then on (RestClient's
+   * renewToken). Called when ours has run out, as it does while a computer
+   * sleeps, or was refused. Without it a refusal is final.
+   */
+  renewToken?(): Promise<'renewed' | 'over' | 'later'>;
   /** Where we get our WebSocket constructor from. Browser uses globalThis.WebSocket. */
   WebSocket?: typeof WebSocket;
   /** Optional logger for debugging. Defaults to no-op. */
@@ -70,6 +79,10 @@ const HEARTBEAT_ACK_TIMEOUT_MS = 10_000;
  * liveness check almost immediately — see startHeartbeat().
  */
 const INITIAL_HEARTBEAT_JITTER_MS = 2_000;
+
+/** Longer than RestClient takes for all its attempts. After a wake-up a request
+ *  can hang on a connection that is no more. */
+const RENEWAL_TIMEOUT_MS = 15_000;
 
 export class GatewayClient {
   private ws: WebSocket | null = null;
@@ -112,6 +125,13 @@ export class GatewayClient {
    *  distinguish "resume rejected (fall back to IDENTIFY)" from "IDENTIFY
    *  failed (fatal)". */
   private resuming = false;
+  /** A new token is on its way. Whatever wants to connect waits for it. */
+  private renewing = false;
+  /** What the last renewal gave us. A device whose clock is wrong takes it for
+   *  one that has run out, too. */
+  private renewedToken: string | null = null;
+  /** What the server holds for ours. */
+  private sentToken: string | null = null;
   private intentionallyClosed = false;
   /** This device's activity as the host last reported it (setPresenceActive).
    *  Null until the host reports — IDENTIFY then omits `presence`, which the
@@ -295,7 +315,14 @@ export class GatewayClient {
   // ── Connection lifecycle ────────────────────────────────────────────────
 
   private connect(): void {
-    if (this.intentionallyClosed) return;
+    if (this.intentionallyClosed || this.renewing) return;
+    // A RESUME with a token that has run out is refused as well, and what we
+    // missed would be lost with it. So the token comes first.
+    const token = this.opts.getToken();
+    if (this.opts.renewToken && token !== this.renewedToken && hasRunOut(token)) {
+      void this.renewToken();
+      return;
+    }
     const Ctor = this.opts.WebSocket ?? globalThis.WebSocket;
     if (!Ctor) {
       this.log('error', 'no WebSocket implementation');
@@ -346,7 +373,7 @@ export class GatewayClient {
       }
       this.log('debug', 'gateway: socket closed', { code: ev.code, reason: ev.reason });
       this.cleanupSocket();
-      if (!this.intentionallyClosed) this.scheduleReconnect();
+      if (!this.intentionallyClosed && !this.renewing) this.scheduleReconnect();
     });
 
     ws.addEventListener('error', (ev) => {
@@ -375,6 +402,43 @@ export class GatewayClient {
       this.ackWatchdogTimer = null;
     }
     this.ws = null;
+  }
+
+  /** Gets a new token and connects with it. */
+  private async renewToken(): Promise<void> {
+    this.renewing = true;
+    this.setStatus('reconnecting');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const how = await Promise.race([
+      this.opts.renewToken!().catch(() => 'later' as const),
+      new Promise<'later'>((resolve) => (timer = setTimeout(() => resolve('later'), RENEWAL_TIMEOUT_MS))),
+    ]);
+    clearTimeout(timer);
+    this.renewing = false;
+    if (how === 'over') return this.giveUp();
+    if (how === 'later') return this.scheduleReconnect();
+    this.renewedToken = this.opts.getToken();
+    // Now, but if this one is refused as well the waits still get longer.
+    const { backoff } = this;
+    this.forceReconnect();
+    this.backoff = backoff;
+  }
+
+  /** The server didn't take our token. */
+  private refused(data: unknown): void {
+    if (this.renewing) return;
+    const token = this.opts.getToken();
+    if (!this.opts.renewToken || !token) return this.giveUp(data);
+    if (token !== this.sentToken) return this.forceReconnect(); // renewed meanwhile
+    if (token !== this.renewedToken) return void this.renewToken();
+    // A new one, too: it isn't its age. The socket closes now, and we try
+    // again after a while, with another.
+    this.renewedToken = null;
+  }
+
+  private giveUp(data?: unknown): void {
+    this.stop();
+    this.emit('INVALID_SESSION', data);
   }
 
   private scheduleReconnect(): void {
@@ -433,12 +497,8 @@ export class GatewayClient {
           this.sendIdentify();
           return;
         }
-        // IDENTIFY itself was rejected — token bad or session revoked. Fatal:
-        // don't auto-retry; tell the host.
         this.log('warn', 'gateway: INVALID_SESSION');
-        this.intentionallyClosed = true;
-        this.setStatus('closed');
-        this.emit('INVALID_SESSION', frame.d);
+        this.refused(frame.d);
         return;
       case GatewayOp.DISPATCH: {
         if (!frame.t) return;
@@ -452,6 +512,7 @@ export class GatewayClient {
         if (frame.t === 'READY' || frame.t === 'RESUMED') {
           this.backoff = 1000;
           this.resuming = false;
+          this.renewedToken = null;
           const sid = (frame.d as { session_id?: string } | undefined)?.session_id;
           if (typeof sid === 'string') this.sessionId = sid;
           // Capabilities come with READY only; a RESUMED keeps the last set.
@@ -504,6 +565,7 @@ export class GatewayClient {
       return;
     }
     this.resuming = false;
+    this.sentToken = token;
     this.setStatus('identifying');
     this.send({
       op: GatewayOp.IDENTIFY,

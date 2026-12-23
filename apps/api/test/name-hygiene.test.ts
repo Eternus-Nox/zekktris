@@ -227,7 +227,7 @@ describe('server, channel and role names', () => {
       const r = schema.safeParse(`ab${' '.repeat(5000)}cd`);
       expect(r.success).toBe(false);
       expect(r.error?.issues.map((i) => i.message)).toEqual([
-        'String must contain at most 100 character(s)',
+        'Too big: expected string to have <=100 characters',
       ]);
     }
   });

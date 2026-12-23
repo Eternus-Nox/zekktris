@@ -22,10 +22,10 @@
  * signed refresh tokens (or hash pepper) is a one-line change.
  */
 
-import { SignJWT, jwtVerify, errors as joseErrors } from 'jose';
 import { randomBytes, createHash } from 'node:crypto';
 import { env } from '../env';
 import { errors } from '../errors';
+import { JwtExpired, nowSeconds, readHs256, signHs256, type Claims } from '../lib/jwt';
 
 const accessSecret = new TextEncoder().encode(env.JWT_SECRET);
 /** Used as a pepper when hashing refresh tokens. Compromising the db alone is not enough. */
@@ -52,26 +52,26 @@ export interface AccessTokenClaims {
 }
 
 export async function signAccessToken(claims: AccessTokenClaims): Promise<string> {
-  return new SignJWT({ sid: claims.sessionId.toString() })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setSubject(claims.userId.toString())
-    .setIssuedAt()
-    .setExpirationTime(`${env.ACCESS_TOKEN_TTL_SECONDS}s`)
-    .setIssuer(ISSUER)
-    .setAudience(AUDIENCE)
-    .sign(accessSecret);
+  const iat = nowSeconds();
+  return signHs256(
+    {
+      sid: claims.sessionId.toString(),
+      sub: claims.userId.toString(),
+      iat,
+      exp: iat + env.ACCESS_TOKEN_TTL_SECONDS,
+      iss: ISSUER,
+      aud: AUDIENCE,
+    },
+    accessSecret,
+  );
 }
 
 export async function verifyAccessToken(token: string): Promise<AccessTokenClaims> {
-  let payload;
+  let payload: Claims;
   try {
-    ({ payload } = await jwtVerify(token, accessSecret, {
-      issuer: ISSUER,
-      audience: AUDIENCE,
-      algorithms: ['HS256'],
-    }));
+    payload = readHs256(token, accessSecret, { issuer: ISSUER, audience: AUDIENCE });
   } catch (err) {
-    if (err instanceof joseErrors.JWTExpired) throw errors.tokenExpired();
+    if (err instanceof JwtExpired) throw errors.tokenExpired();
     throw errors.tokenInvalid();
   }
 
@@ -134,30 +134,31 @@ export interface IntentTokenClaims extends AccessTokenClaims {
 export async function signIntentToken(
   claims: AccessTokenClaims,
 ): Promise<{ token: string; expiresAt: Date; scopes: readonly IntentTokenScope[] }> {
-  const exp = Math.floor(Date.now() / 1000) + INTENT_TOKEN_TTL_SECONDS;
-  const token = await new SignJWT({ sid: claims.sessionId.toString(), upl: true })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setSubject(claims.userId.toString())
-    .setIssuedAt()
-    .setExpirationTime(exp)
-    .setIssuer(ISSUER)
-    .setAudience(INTENT_AUDIENCE)
-    .sign(accessSecret);
+  const iat = nowSeconds();
+  const exp = iat + INTENT_TOKEN_TTL_SECONDS;
+  const token = signHs256(
+    {
+      sid: claims.sessionId.toString(),
+      upl: true,
+      sub: claims.userId.toString(),
+      iat,
+      exp,
+      iss: ISSUER,
+      aud: INTENT_AUDIENCE,
+    },
+    accessSecret,
+  );
   // The scopes travel with the token they describe, so the mint route can't
   // report an upload scope for a token that doesn't carry the claim.
   return { token, expiresAt: new Date(exp * 1000), scopes: INTENT_TOKEN_SCOPES };
 }
 
 export async function verifyIntentToken(token: string): Promise<IntentTokenClaims> {
-  let payload;
+  let payload: Claims;
   try {
-    ({ payload } = await jwtVerify(token, accessSecret, {
-      issuer: ISSUER,
-      audience: INTENT_AUDIENCE,
-      algorithms: ['HS256'],
-    }));
+    payload = readHs256(token, accessSecret, { issuer: ISSUER, audience: INTENT_AUDIENCE });
   } catch (err) {
-    if (err instanceof joseErrors.JWTExpired) throw errors.tokenExpired('Intent token has expired');
+    if (err instanceof JwtExpired) throw errors.tokenExpired('Intent token has expired');
     throw errors.tokenInvalid('Intent token is invalid');
   }
 

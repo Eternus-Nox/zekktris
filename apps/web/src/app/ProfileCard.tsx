@@ -21,11 +21,12 @@
  * height to avoid clipping at the bottom of the screen.
  */
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { UserTag, StaffName } from '../lib/UserTag';
 import { TierBadge } from '../lib/TierBadge';
 import { ApiError, type PublicUser, type Role } from '@zekktris/client';
 import { AchievementsShelf } from './AchievementsShelf';
+import { Banner } from './Banner';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
@@ -145,8 +146,11 @@ export function ProfileCard({
     return () => {
       cancelled = true;
     };
-  }, [user.id, rest, isSelf]);
-  const bannerUrl = user.bannerUrl ?? fullProfile?.bannerUrl ?? null;
+    // Again when the copy we were given learns of another banner.
+  }, [user.id, user.bannerUrl, rest, isSelf]);
+  // The profile first: `user` can be as old as the message it came with, and
+  // the file behind its banner gone.
+  const bannerUrl = (fullProfile ?? user).bannerUrl ?? null;
 
   // ── Guild-context state ─────────────────────────────────────────
   // When a guildId is supplied, surface guild-management UI to viewers
@@ -575,7 +579,6 @@ export function ProfileCard({
             wsUrl: r.wsUrl,
             sessionId: r.voiceState.sessionId,
             channelId: dm.channel.id,
-            isDmCall: true,
             backgroundTitle: `Call with ${user.displayName || user.username}`,
             // 1:1 DM with E2EE on → encrypt the call media with the same
             // shared key the DM uses for messages.
@@ -750,31 +753,7 @@ export function ProfileCard({
           >
             <X size={16} />
           </button>
-        {/* Banner — container locked at 16:10 to match the iOS profile
-            header's banner shape. The image fills edge-to-edge
-            (object-cover) like iOS (.fill + clipped) rather than
-            letterboxing. */}
-        <div className="aspect-[16/10] relative">
-          {/* No-banner fallback: branded accent→accent2 gradient (matches the
-              iOS profileHeader banner). Sits behind the <img> so an uploaded
-              banner still wins; the image uses object-cover to fill edge-to-edge
-              like iOS (.fill + clipped) rather than letterboxing. */}
-          <div
-            className="absolute inset-0"
-            style={{
-              background:
-                'linear-gradient(to right, rgb(var(--c-accent) / 0.55), rgb(var(--c-accent-2) / 0.45))',
-            }}
-          />
-          {bannerUrl && (
-            <img
-              src={bannerUrl}
-              alt=""
-              className="absolute inset-0 w-full h-full object-cover"
-              draggable={false}
-            />
-          )}
-
+        <Banner src={bannerUrl}>
           {/* Custom status floats INSIDE the banner (bottom-left, cleared of the
               avatar), its tail pointing left at the avatar — mirrors the iOS
               profile card. Keeping it here (not in the name column) is what
@@ -809,7 +788,7 @@ export function ProfileCard({
               </div>
             );
           })()}
-        </div>
+        </Banner>
 
         <div className="px-4 pb-4">
           {/* Avatar + identity row, BELOW the banner (mirrors iOS): ONLY the

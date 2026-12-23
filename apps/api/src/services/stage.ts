@@ -26,18 +26,17 @@
  * break the DB-side state change.
  */
 
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
-import { env } from '../env';
+import { TrackSource } from '../lib/livekit';
 import { log } from '../log';
-import { RoomServiceClient, TrackSource } from 'livekit-server-sdk';
 import {
   Permissions,
   computeMemberChannelPermissions,
   hasPermission,
 } from './permissions';
-import { SFU_ADMIN_CLIENT_OPTIONS } from './voice';
+import { dropFromSfu, sfuAdmin } from './voice';
 import * as supervision from './supervision';
 
 /**
@@ -188,6 +187,56 @@ export async function leaveStage(args: {
   return row ?? null;
 }
 
+/**
+ * Take people off stages: their seats go, LiveKit drops them, and whoever sees
+ * the stage is told. A seat has no voice_states row, so nothing that evicts
+ * from voice reaches it.
+ */
+export async function takeOffStages(
+  who: { userId?: bigint; guildId?: bigint; channelIds?: bigint[] },
+  opts: { evictFromSfu?: boolean; unless?: (seat: { userId: bigint; channelId: bigint }) => boolean } = {},
+): Promise<void> {
+  const seats = (
+    await db
+      .select({
+        userId: schema.stageParticipants.userId,
+        channelId: schema.stageParticipants.channelId,
+        guildId: schema.channels.guildId,
+      })
+      .from(schema.stageParticipants)
+      .innerJoin(schema.channels, eq(schema.channels.id, schema.stageParticipants.channelId))
+      .where(
+        and(
+          who.userId !== undefined ? eq(schema.stageParticipants.userId, who.userId) : undefined,
+          who.channelIds && inArray(schema.stageParticipants.channelId, who.channelIds),
+          who.guildId !== undefined ? eq(schema.channels.guildId, who.guildId) : undefined,
+        ),
+      )
+  ).filter((seat) => !opts.unless?.(seat));
+  if (seats.length === 0) return;
+  const dispatch = await import('../gateway/dispatch');
+  const { toStageParticipant } = await import('../lib/dto');
+  for (const channelId of new Set(seats.map((s) => s.channelId))) {
+    const here = seats.filter((s) => s.channelId === channelId);
+    await db
+      .delete(schema.stageParticipants)
+      .where(
+        and(
+          eq(schema.stageParticipants.channelId, channelId),
+          inArray(schema.stageParticipants.userId, here.map((s) => s.userId)),
+        ),
+      );
+    if (opts.evictFromSfu !== false) await dropFromSfu(here);
+    const { guildId } = here[0]!;
+    if (!guildId) continue;
+    dispatch.stageParticipantsUpdate({
+      guildId,
+      channelId,
+      participants: (await listParticipants(channelId)).map(toStageParticipant),
+    });
+  }
+}
+
 // ── Promote / demote (moderator action) ──────────────────────────────────
 
 /**
@@ -242,14 +291,8 @@ export async function setSpeaker(args: {
   // stage_participants row carries the channelId, the channels
   // table the guildId. One small SELECT here on a low-frequency
   // op (mod-issued promote/demote) is fine.
-  const apiKey = env.LIVEKIT_API_KEY;
-  const apiSecret = env.LIVEKIT_API_SECRET;
-  const httpUrl =
-    env.LIVEKIT_HTTP_URL ??
-    env.LIVEKIT_WS_URL?.replace(/^wss?:/i, (m) =>
-      m.toLowerCase() === 'wss:' ? 'https:' : 'http:',
-    );
-  if (apiKey && apiSecret && httpUrl) {
+  const svc = sfuAdmin();
+  if (svc) {
     const [chRow] = await db
       .select({ guildId: schema.channels.guildId })
       .from(schema.channels)
@@ -257,10 +300,6 @@ export async function setSpeaker(args: {
       .limit(1);
     if (chRow?.guildId) {
       const roomName = `g${chRow.guildId.toString()}-c${args.channelId.toString()}`;
-      // A 3 s cap, not the SDK's 60 s: the route answers only after this call
-      // (see SFU_ADMIN_CLIENT_OPTIONS), and a timeout is just another failure
-      // for the best-effort catch below.
-      const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
       // When promoting, re-derive the target's supervised source whitelist so a
       // moderator's promote can't lift a restricted child's audio-only/no-stream
       // clamp at the SFU. Omitting canPublishSources = "all sources allowed", so
@@ -270,17 +309,12 @@ export async function setSpeaker(args: {
         ? supervisedPublishSources(await supervision.getEffectiveRestrictions(args.targetUserId))
         : undefined;
       try {
-        await svc.updateParticipant(
-          roomName,
-          args.targetUserId.toString(),
-          undefined,
-          {
-            canPublish: args.isSpeaker,
-            canSubscribe: true,
-            canPublishData: false,
-            ...(publishSources ? { canPublishSources: publishSources } : {}),
-          },
-        );
+        await svc.updateParticipant(roomName, args.targetUserId.toString(), {
+          canPublish: args.isSpeaker,
+          canSubscribe: true,
+          canPublishData: false,
+          ...(publishSources ? { canPublishSources: publishSources } : {}),
+        });
       } catch (err) {
         // Participant likely not currently connected (token issued
         // but not yet redeemed, or they've left the room). Best-

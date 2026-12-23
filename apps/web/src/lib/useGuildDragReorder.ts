@@ -101,7 +101,7 @@ export function useGuildDragReorder({
   // browser fires after pointerup on `<a>`/`<Link>` elements, which
   // would otherwise navigate to the dragged server. The doc-level
   // capture-phase suppressor in onPointerUp catches most cases, but
-  // `<Link>`'s React Router click plumbing occasionally races past
+  // the click of a `<Link>` occasionally races past
   // it; this is the explicit guard the components opt into.
   const justDraggedRef = useRef(false);
   const wasJustDragging = useCallback(() => justDraggedRef.current, []);

@@ -19,28 +19,16 @@
  * cleaned up on unmount, and the CSS var is cleared so the inset
  * doesn't bleed into post-mount pages.
  *
- * No-op in the native Capacitor app (the Keyboard plugin's `resize: 'native'`
- * already squeezes the WebView, so a second inset would double-count and push
- * the composer above the keyboard), and outside browsers that support
- * visualViewport (basically every mobile browser in the last several years;
- * the typeof check guards Safari < 13 and any SSR pre-hydration pass).
+ * No-op outside browsers that support visualViewport (basically every mobile
+ * browser in the last several years; the typeof check guards Safari < 13 and
+ * any SSR pre-hydration pass).
  */
 
 import { useEffect } from 'react';
-import { isNative } from './native';
 
 export function useKeyboardInset(): void {
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    // The native iOS shell runs the Capacitor Keyboard plugin in
-    // `resize: 'native'` mode, which shrinks the WKWebView frame itself when
-    // the keyboard opens — so the layout already fits above the keyboard.
-    // Publishing our own visual-viewport inset on top of that double-counts
-    // the keyboard height (Shell squeezes by `calc(100% - var(--kb-inset))`)
-    // and shoves the composer + its caret far above the keyboard. The manual
-    // inset is only a fallback for web/PWA browsers whose layout viewport
-    // doesn't shrink, so skip it entirely in the native app.
-    if (isNative()) return;
     const vv = window.visualViewport;
     if (!vv) return;
     // Capture the non-null reference for the inner closure — TS doesn't
@@ -87,10 +75,8 @@ export function useKeyboardInset(): void {
         if (isEditable(document.activeElement)) return; // moved to another field
         document.documentElement.style.setProperty('--kb-inset', '0px');
         // iOS scrolls the DOCUMENT up to keep the focused composer above the
-        // keyboard and does NOT restore that scroll on dismiss. In a PWA /
-        // plain tab there's no Capacitor Keyboard plugin doing this for us
-        // (native.ts configureKeyboard is native-only), so the composer stays
-        // lifted. The document should never hold a scroll offset (only inner
+        // keyboard and does NOT restore that scroll on dismiss, so the composer
+        // stays lifted. The document should never hold a scroll offset (only inner
         // containers scroll), so snap it back to 0. No-op where iOS didn't
         // scroll the document (desktop, or the document was already at 0).
         try {

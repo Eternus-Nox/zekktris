@@ -1,11 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { SignJWT } from 'jose';
 import {
   signAccessToken,
   verifyAccessToken,
   generateRefreshToken,
   hashRefreshToken,
 } from '../src/auth/tokens';
+import { env } from '../src/env';
+import { decodeJwt, makeJwt } from './helpers/jwt';
 
 // Re-derive what tokens.ts derives internally so we can forge tokens that are
 // correctly signed but otherwise wrong (expired, bad issuer) to exercise the
@@ -20,16 +21,19 @@ function forge(opts: {
   issuer?: string;
   audience?: string;
   iat?: number;
-  exp?: number | string;
+  exp?: number;
 }) {
-  return new SignJWT({ sid: '456' })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setSubject('123')
-    .setIssuedAt(opts.iat ?? now())
-    .setExpirationTime(opts.exp ?? '15m')
-    .setIssuer(opts.issuer ?? ISSUER)
-    .setAudience(opts.audience ?? AUDIENCE)
-    .sign(opts.secret ?? secret);
+  return makeJwt(
+    {
+      sid: '456',
+      sub: '123',
+      iat: opts.iat ?? now(),
+      exp: opts.exp ?? now() + 900,
+      iss: opts.issuer ?? ISSUER,
+      aud: opts.audience ?? AUDIENCE,
+    },
+    opts.secret ?? secret,
+  );
 }
 
 describe('access tokens', () => {
@@ -38,6 +42,12 @@ describe('access tokens', () => {
     const claims = await verifyAccessToken(token);
     expect(claims.userId).toBe(123n);
     expect(claims.sessionId).toBe(456n);
+  });
+
+  it('lasts as long as the settings say', async () => {
+    const { iat, exp } = decodeJwt(await signAccessToken({ userId: 123n, sessionId: 456n }));
+    expect(exp - iat).toBe(env.ACCESS_TOKEN_TTL_SECONDS);
+    expect(Math.abs(iat - now())).toBeLessThan(5);
   });
 
   it('rejects a structurally invalid token', async () => {

@@ -32,6 +32,7 @@ import {
   openAttachmentForRead,
   parseCdnAttachmentId,
 } from './uploads';
+import { cutText } from '../lib/text';
 
 export const BACKUP_FORMAT = 'zekktris.guild-backup' as const;
 export const BACKUP_VERSION = 1 as const;
@@ -284,7 +285,7 @@ async function restoreImage(img: BackupImage | null): Promise<string | null> {
     return null;
   }
   if (buf.length === 0) return null;
-  const file = new File([buf], img.filename || 'image', {
+  const file = new File([new Uint8Array(buf)], img.filename || 'image', {
     type: img.contentType || 'application/octet-stream',
   });
   const saved = await saveUploadedFile(file);
@@ -358,7 +359,7 @@ export async function importGuild(
   await db.transaction(async (tx) => {
     await tx.insert(schema.guilds).values({
       id: guildId,
-      name: trimmedOverride && trimmedOverride.length > 0 ? trimmedOverride.slice(0, 100) : backup.guild.name,
+      name: trimmedOverride && trimmedOverride.length > 0 ? cutText(trimmedOverride, 100) : backup.guild.name,
       description: backup.guild.description,
       iconUrl,
       bannerUrl,

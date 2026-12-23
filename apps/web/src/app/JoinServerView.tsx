@@ -17,12 +17,13 @@
  */
 
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { ChevronLeft } from '../lib/icons';
 import { ApiError, type InvitePreview } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
 import { avatarColor, avatarInitials } from '../lib/avatar';
+import { Banner } from './Banner';
 
 export function JoinServerView() {
   const { rest } = useAuth();
@@ -171,13 +172,8 @@ function InvitePreviewCard({
 
   return (
     <div className="glass glass-edge rounded-xl overflow-hidden shadow-sm">
-      {/* Banner (image or accent→accent2 gradient fallback) */}
-      <div className="relative h-28 w-full">
-        {g.bannerUrl ? (
-          <img src={g.bannerUrl} alt="" className="w-full h-full object-cover" />
-        ) : (
-          <div className="w-full h-full bg-gradient-to-br from-accent/55 to-accent-2/45" />
-        )}
+      <div className="relative">
+        <Banner src={g.bannerUrl} />
         {/* Squircle server icon overlapping the banner's bottom edge */}
         <div className="absolute -bottom-8 left-5">
           {g.iconUrl ? (

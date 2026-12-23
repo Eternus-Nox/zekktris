@@ -23,6 +23,7 @@
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { listViewableGuildChannelIdsForUsers } from './permissions';
+import { isSnowflake } from '@zekktris/shared/snowflake';
 import type { Database } from '@zekktris/db';
 
 type DbHandle = Omit<Database, '$client'>;
@@ -36,6 +37,7 @@ export interface ParsedMentions {
   everyone: boolean;
 }
 
+const byId = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
 const USER_MENTION = /<@!?(\d{1,20})>/g;
 const ROLE_MENTION = /<@&(\d{1,20})>/g;
 const EVERYONE = /(^|\s)@(everyone|here)(\b)/;
@@ -45,20 +47,9 @@ export function parseMentions(content: string): ParsedMentions {
   const userIds: bigint[] = [];
   const roleIds: bigint[] = [];
 
-  for (const m of content.matchAll(USER_MENTION)) {
-    try {
-      userIds.push(BigInt(m[1]!));
-    } catch {
-      /* unparseable id — silently skip */
-    }
-  }
-  for (const m of content.matchAll(ROLE_MENTION)) {
-    try {
-      roleIds.push(BigInt(m[1]!));
-    } catch {
-      /* skip */
-    }
-  }
+  // More digits than an id can have are nobody, and an error in Postgres.
+  for (const m of content.matchAll(USER_MENTION)) if (isSnowflake(m[1]!)) userIds.push(BigInt(m[1]!));
+  for (const m of content.matchAll(ROLE_MENTION)) if (isSnowflake(m[1]!)) roleIds.push(BigInt(m[1]!));
 
   // De-duplicate — a content of "<@1> <@1>" should only mention user 1 once.
   const uniqUsers = Array.from(new Set(userIds.map((b) => b.toString()))).map((s) => BigInt(s));
@@ -175,7 +166,7 @@ export async function resolveMentions(
         ),
       );
     }
-    out.userIds = found.map((u) => u.id);
+    out.userIds = found.map((u) => u.id).sort(byId);
   }
 
   if (parsed.roleIds.length > 0 && guildId) {
@@ -188,7 +179,7 @@ export async function resolveMentions(
           inArray(schema.roles.id, parsed.roleIds),
         ),
       );
-    out.roleIds = found.map((r) => r.id);
+    out.roleIds = found.map((r) => r.id).sort(byId);
   }
 
   return out;

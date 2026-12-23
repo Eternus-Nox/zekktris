@@ -18,8 +18,7 @@
  * them, for half an hour at most. The gateway's side of this, with the random
  * model both sides were tried with, is in rust/crates/zk-gateway/src/leavers.rs.
  */
-import Redis from 'ioredis';
-import { eq, inArray } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { log } from '../log';
@@ -28,9 +27,10 @@ import * as dms from './dms';
 import * as stage from './stage';
 import * as dispatch from '../gateway/dispatch';
 import { registry } from '../gateway/registry';
-import { leftVoiceStateDTO, toMessage, toStageParticipant } from '../lib/dto';
+import { leftVoiceStateDTO, toMessage } from '../lib/dto';
 import { runBounded } from '../lib/concurrency';
 import { leaderInterval } from '../lib/leaderTimers';
+import { Redis } from '../lib/redis';
 import { syncAchievementsAtMostOncePerMinute } from './achievements';
 
 export const GONE_KEY = 'zekktris:gateway:gone';
@@ -91,7 +91,8 @@ async function whereabouts(redis: JobsRedis, userId: string, now: number) {
 export async function leaveVoiceAndStages(
   userId: bigint,
   opts: { evictFromSfu?: boolean } = {},
-): Promise<void> {
+): Promise<boolean> {
+  let done = true;
   try {
     const left = await voice.leaveVoice(userId, opts);
     if (left.priorState) {
@@ -121,6 +122,7 @@ export async function leaveVoiceAndStages(
       }
     }
   } catch (err) {
+    done = false;
     log.warn('gateway: voice cleanup on disconnect failed', {
       userId: userId.toString(),
       err: (err as Error).message,
@@ -131,36 +133,36 @@ export async function leaveVoiceAndStages(
     // Joining a stage creates a stage_participants row WITHOUT a voice_states
     // row, so the above never touches it. Left there, a closed tab stays a
     // ghost on the roster, or a ghost SPEAKER, forever.
-    const removed = await db
-      .delete(schema.stageParticipants)
-      .where(eq(schema.stageParticipants.userId, userId))
-      .returning({ channelId: schema.stageParticipants.channelId });
-    if (removed.length === 0) return;
-    const channels = await db
-      .select({ id: schema.channels.id, guildId: schema.channels.guildId })
-      .from(schema.channels)
-      .where(inArray(schema.channels.id, removed.map((r) => r.channelId)));
-    for (const { id: channelId, guildId } of channels) {
-      if (!guildId) continue;
-      const participants = (await stage.listParticipants(channelId)).map(toStageParticipant);
-      dispatch.stageParticipantsUpdate({ guildId, channelId, participants });
-    }
+    await stage.takeOffStages({ userId }, { evictFromSfu: opts.evictFromSfu === true });
   } catch (err) {
+    done = false;
     log.warn('gateway: stage cleanup on disconnect failed', {
       userId: userId.toString(),
       err: (err as Error).message,
     });
   }
+  return done;
 }
 
 /** What tests replace. */
 interface ReaperParts {
   isStillOnSfu: (userId: bigint) => Promise<boolean | null>;
-  cleanUp: (userId: bigint, opts: { evictFromSfu: boolean }) => Promise<void>;
+  /** Whether all of it was done. */
+  cleanUp: (userId: bigint, opts: { evictFromSfu: boolean }) => Promise<boolean>;
+  isBot: (userId: bigint) => Promise<boolean>;
   isLiveHere: (userId: bigint) => boolean;
   clock: () => number;
   /** Since when this process's connection to Redis is up. */
   readySince: () => number;
+}
+
+async function isBot(userId: bigint): Promise<boolean> {
+  const [user] = await db
+    .select({ isBot: schema.users.isBot })
+    .from(schema.users)
+    .where(eq(schema.users.id, userId))
+    .limit(1);
+  return user?.isBot === true;
 }
 
 /** One pass over the list of those who left. The leader calls it every two
@@ -169,6 +171,7 @@ export function makeReaper(redis: JobsRedis, parts: Partial<ReaperParts> = {}): 
   const p: ReaperParts = {
     isStillOnSfu: voice.isStillOnSfu,
     cleanUp: leaveVoiceAndStages,
+    isBot,
     isLiveHere: (userId) => registry.isUserLive(userId),
     clock: Date.now,
     readySince: () => 0,
@@ -209,10 +212,14 @@ export function makeReaper(redis: JobsRedis, parts: Partial<ReaperParts> = {}): 
       await done();
       return false;
     }
+    // A bot never has a connection that could end or come back: it talks over
+    // LiveKit and REST alone. It is gone when LiveKit says so, not before.
+    if (onSfu !== false && (await p.isBot(userId))) return false;
     if (onSfu === true && goneFor < LONGEST_MS) return false;
-    await p.cleanUp(userId, { evictFromSfu: onSfu === true });
-    await done();
-    return true;
+    const left = await p.cleanUp(userId, { evictFromSfu: onSfu === true });
+    // The database may be away for a moment: then once more in 45 seconds.
+    if (left || goneFor >= LONGEST_MS) await done();
+    return left;
   }
 
   return async function reap(): Promise<number> {
@@ -327,9 +334,8 @@ export function startGatewayJobs(): () => Promise<void> {
   let listed = env.GATEWAY === 'external';
   redis.on('error', () => {});
   redis.on('close', () => (readySince = Infinity));
-  redis.on('ready', () => {
-    readySince = Date.now();
-    if (listed) return;
+  const list = () => {
+    if (listed || readySince === Infinity) return;
     listed = true;
     void listEveryoneInVoice(redis)
       .then((n) => {
@@ -338,7 +344,13 @@ export function startGatewayJobs(): () => Promise<void> {
       .catch((err: unknown) => {
         listed = false;
         log.warn('gateway: listing the people in voice failed', { err: (err as Error).message });
+        // The database may be away for a moment.
+        setTimeout(list, 5_000).unref();
       });
+  };
+  redis.on('ready', () => {
+    readySince = Date.now();
+    list();
   });
   const reap = makeReaper(redis, { readySince: () => readySince });
   const drain = makeAchievementDrain(redis);

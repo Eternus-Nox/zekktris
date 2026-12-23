@@ -1294,7 +1294,7 @@ describe('AppState pet map', () => {
     // supervision event; the card re-reads when it opens.
     const appState = readFileSync(new URL('../src/state/AppState.tsx', import.meta.url), 'utf8');
     expect(appState).toMatch(
-      /const applyRelationship = useCallback\([\s\S]*?for \(const channelId of petDmIdsWithUser\(stateRef\.current, user\.id\)\) \{\s*void loadDmPet\(channelId\)\.catch\(\(\) => undefined\);\s*\}\s*\},\s*\[loadDmPet\],/,
+      /const applyRelationship = useCallback\([\s\S]*?for \(const channelId of petDmIdsWithUser\(appStore\.current, user\.id\)\) \{\s*void loadDmPet\(channelId\)\.catch\(\(\) => undefined\);\s*\}\s*\},\s*\[loadDmPet\],/,
     );
     expect(appState).toMatch(
       /FAMILY_SUPERVISION_UPDATE, \(\) => \{[\s\S]*?openChannelId in fresh\.dmPets\) \{\s*void loadDmPet\(openChannelId\)/,

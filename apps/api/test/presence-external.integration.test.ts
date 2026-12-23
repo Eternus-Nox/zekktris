@@ -3,11 +3,11 @@
  * away it sees nobody's devices at all, and that must not make anyone offline.
  */
 import { describe, it, expect, afterAll } from 'vitest';
-import Redis from 'ioredis';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import { PresenceEngine } from '../src/gateway/presence';
 import { Registry } from '../src/gateway/registry';
+import { Redis } from '../src/lib/redis';
 import { createUser, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
 

@@ -16,7 +16,7 @@
  * unusable sentinel string that no scrypt verify will ever match.
  */
 
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { createHash, createHmac, randomBytes } from 'crypto';
 import { db, schema } from '../db';
 import { errors } from '../errors';
@@ -123,7 +123,8 @@ export async function listBotsForOwner(
         eq(schema.users.botOwnerId, ownerId),
         eq(schema.users.isBot, true),
       ),
-    );
+    )
+    .orderBy(asc(schema.users.id));
 }
 
 /**
@@ -508,7 +509,8 @@ export async function listBotCommands(
   return db
     .select()
     .from(schema.botCommands)
-    .where(eq(schema.botCommands.botId, botId));
+    .where(eq(schema.botCommands.botId, botId))
+    .orderBy(asc(schema.botCommands.id));
 }
 
 export async function deleteBotCommand(
@@ -568,7 +570,8 @@ export async function listCommandsForGuild(guildId: bigint): Promise<
         eqOp(schema.botCommands.guildId, guildId),
         isNullOp(schema.botCommands.guildId),
       ),
-    );
+    )
+    .orderBy(asc(schema.botCommands.id));
   return rows.map((r) => ({
     id: r.id.toString(),
     botId: r.botId.toString(),

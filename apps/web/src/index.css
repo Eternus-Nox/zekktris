@@ -938,17 +938,6 @@ html, body {
   overscroll-behavior: none;
 }
 
-/* While the on-screen keyboard is open in the native iOS shell, the
- * WKWebView frame shrinks (Capacitor Keyboard resize: 'native'), so anything
- * pinned to the bottom of the now-shorter viewport — the guild rail's
- * Admin/Family/Settings/Sign-out cluster — would float up over the keyboard.
- * native.ts toggles `.zk-keyboard-open` on <body> from the Capacitor keyboard
- * events; hide that cluster while typing and restore it on dismiss. The class
- * is never set on web/desktop, so this is a no-op there. */
-body.zk-keyboard-open .zk-rail-actions {
-  display: none;
-}
-
 /* While the on-screen keyboard is OPEN (detected via VisualViewport in
  * lib/keyboardInset.ts, which sets .zk-vkb-open on <html>), collapse the
  * message composer's home-indicator bottom padding. That ~40px floor keeps the

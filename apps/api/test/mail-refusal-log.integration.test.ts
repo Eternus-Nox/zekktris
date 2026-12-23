@@ -5,21 +5,6 @@
  */
 import { describe, it, expect, afterAll, beforeAll, vi } from 'vitest';
 
-vi.mock('nodemailer', () => ({
-  default: {
-    createTransport: () => ({
-      sendMail: async (mail: { to: string }) => {
-        const said = `550 5.1.1 <${mail.to}>: Recipient address rejected: User unknown`;
-        throw Object.assign(new Error(`Can't send mail - all recipients were rejected: ${said}`), {
-          code: 'EENVELOPE',
-          responseCode: 550,
-          rejected: [mail.to],
-        });
-      },
-    }),
-  },
-}));
-
 import { Hono } from 'hono';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../src/db';
@@ -34,6 +19,7 @@ import { hashPassword } from '../src/auth/passwords';
 import { __setRateLimitRedis } from '../src/lib/rateLimit';
 import { createUser, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { startMailServer, type TestMailServer } from './helpers/mailServer';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -50,12 +36,23 @@ app.route('/api/v1/admin', adminRouter);
 const PASSWORD = 'correct-horse-battery-staple';
 
 describe.runIf(dbReady)('mail the recipient’s server refuses', () => {
-  const before = { host: env.SMTP_HOST, from: env.SMTP_FROM };
+  const { SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_FROM } = env;
   const lines: string[] = [];
+  let server: TestMailServer;
 
-  beforeAll(() => {
-    env.SMTP_HOST = 'smtp.example.com';
-    env.SMTP_FROM = 'no-reply@example.com';
+  beforeAll(async () => {
+    server = await startMailServer({
+      answer: (line) => {
+        const [, to] = /^RCPT TO:<(.*)>$/.exec(line) ?? [];
+        return to && `550 5.1.1 <${to}>: Recipient address rejected: User unknown`;
+      },
+    });
+    Object.assign(env, {
+      SMTP_HOST: '127.0.0.1',
+      SMTP_PORT: server.port,
+      SMTP_SECURE: false,
+      SMTP_FROM: 'no-reply@example.com',
+    });
     __setRateLimitRedis(null);
     for (const level of ['log', 'info', 'warn', 'error'] as const) {
       vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
@@ -65,7 +62,8 @@ describe.runIf(dbReady)('mail the recipient’s server refuses', () => {
   });
   afterAll(async () => {
     vi.restoreAllMocks();
-    Object.assign(env, { SMTP_HOST: before.host, SMTP_FROM: before.from });
+    Object.assign(env, { SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_FROM });
+    await server.close();
     __setRateLimitRedis(undefined);
     await cleanupAll();
     await closeDb();
@@ -106,7 +104,8 @@ describe.runIf(dbReady)('mail the recipient’s server refuses', () => {
       lines.length = 0;
       const res = await send();
       // Some answer first and send afterwards.
-      await vi.waitFor(() => expect(lines.join('\n'), `${route}: ${res.status}`).toContain('EENVELOPE'));
+      const refused = '"code":"EENVELOPE","responseCode":550';
+      await vi.waitFor(() => expect(lines.join('\n'), `${route}: ${res.status}`).toContain(refused));
       for (const address of [me.email, next]) {
         expect(lines.filter((l) => l.includes(address)), route).toEqual([]);
         expect(await res.clone().text(), route).not.toContain(address);

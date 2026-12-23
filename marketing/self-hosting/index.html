@@ -685,14 +685,14 @@ cd zekktris</code></pre>
       <p>To make an existing account an admin, or to create one by hand, run this on the server. It doesn't restart anything:</p>
       <div class="code">
         <div class="code-head"><span>Terminal</span><button class="copy" type="button">Copy</button></div>
-        <pre><code>docker compose exec -w /app/apps/api api node --import tsx/esm scripts/create-admin.ts --email you@example.com</code></pre>
+        <pre><code>docker compose exec api zekktris create-admin --email you@example.com</code></pre>
       </div>
       <p>It asks for a password twice (hidden). If that email already has an account with a verified address, it's made admin and its password is left alone, so just press <kbd>Enter</kbd>.</p>
       <p><code>./install.sh --admin-email you@example.com</code> does the same, and a plain <code>./install.sh</code> re-run asks for an admin while the server has none. Both run the whole installer again, though, which rebuilds the images and restarts anything that changed.</p>
       <p>To only check whether the server has an admin:</p>
       <div class="code">
         <div class="code-head"><span>Terminal</span><button class="copy" type="button">Copy</button></div>
-        <pre><code>docker compose exec -w /app/apps/api api node --import tsx/esm scripts/create-admin.ts --check</code></pre>
+        <pre><code>docker compose exec api zekktris create-admin --check</code></pre>
       </div>
     </section>
 

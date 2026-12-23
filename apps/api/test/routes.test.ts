@@ -41,6 +41,21 @@ describe('auth /register validation (real handler + error handler, DB-free)', ()
     expect((body.error.details?.issues ?? []).length).toBeGreaterThan(0);
   });
 
+  // The apps show an error's message as it is.
+  it('says what is wrong in the message', async () => {
+    const res = await register({
+      email: 'a@b.com',
+      username: 'validuser',
+      displayName: 'Valid ✨',
+      password: 'longenough8',
+      dateOfBirth: '1990-01-01',
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: { message: string } }).error.message).toBe(
+      'Display name cannot contain emoji',
+    );
+  });
+
   it('rejects an invalid email with 400', async () => {
     const res = await register({
       email: 'not-an-email',

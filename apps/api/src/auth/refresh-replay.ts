@@ -56,9 +56,9 @@
  * unavailable we simply can't recover, which is the pre-existing behaviour.
  */
 
-import Redis from 'ioredis';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { env } from '../env';
+import { Redis } from '../lib/redis';
 import { hashRefreshToken } from './tokens';
 
 const PREFIX = 'zekktris:refreshreplay:';
@@ -338,7 +338,11 @@ return redis.call('SCARD', KEYS[1])
 `;
 
 class RedisReplayStore implements ReplayStore {
-  constructor(private readonly redis: Redis) {}
+  private readonly redis: Redis;
+
+  constructor(redis: Redis) {
+    this.redis = redis;
+  }
   async put(key: string, value: string, ttlSeconds: number): Promise<void> {
     try {
       await this.redis.eval(PUT_LUA, 1, key, value, String(Math.max(1, Math.ceil(ttlSeconds))));
@@ -437,6 +441,8 @@ export async function rememberRotatedToken(input: {
   supersededToken: string;
   issuedToken: string;
   userAgent: string | null;
+  /** Where the renewal came from. */
+  address?: string | null;
   ttlSeconds: number;
 }): Promise<void> {
   try {
@@ -444,7 +450,7 @@ export async function rememberRotatedToken(input: {
     const cipher = createCipheriv('aes-256-gcm', sealingKey(input.supersededToken), iv);
     cipher.setAAD(clientBinding(input.userAgent));
     const sealed = Buffer.concat([
-      cipher.update(input.issuedToken, 'utf8'),
+      cipher.update(JSON.stringify([input.issuedToken, input.address ?? null]), 'utf8'),
       cipher.final(),
     ]);
     const blob = Buffer.concat([iv, cipher.getAuthTag(), sealed]).toString('base64');
@@ -457,7 +463,8 @@ export async function rememberRotatedToken(input: {
 
 /**
  * Given a superseded token being replayed, return the token the rotation that
- * superseded it issued — or null if there is nothing retained, it expired, the
+ * superseded it issued, and the address that rotation was asked for from — or
+ * null if there is nothing retained, it expired, the
  * presenting client isn't the one the rotation was issued to, or the entry's
  * redemption budget (MAX_REPLAY_RECOVERIES) is exhausted. Never throws.
  *
@@ -477,7 +484,7 @@ export async function rememberRotatedToken(input: {
 export async function recallRotatedToken(input: {
   supersededToken: string;
   userAgent: string | null;
-}): Promise<string | null> {
+}): Promise<{ token: string; address: string | null } | null> {
   try {
     const store = getStore();
     const key = PREFIX + hashRefreshToken(input.supersededToken);
@@ -488,12 +495,11 @@ export async function recallRotatedToken(input: {
     const decipher = createDecipheriv('aes-256-gcm', sealingKey(input.supersededToken), raw.subarray(0, 12));
     decipher.setAAD(clientBinding(input.userAgent));
     decipher.setAuthTag(raw.subarray(12, 28));
-    const recovered = Buffer.concat([
-      decipher.update(raw.subarray(28)),
-      decipher.final(),
-    ]).toString('utf8');
+    const [token, address] = JSON.parse(
+      Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8'),
+    ) as [string, string | null];
     if (!(await store.spend(key, MAX_REPLAY_RECOVERIES))) return null;
-    return recovered;
+    return { token, address };
   } catch {
     // Wrong key, wrong client (AAD mismatch → bad auth tag), corrupt blob, or
     // the store is down. All mean "no recovery available".

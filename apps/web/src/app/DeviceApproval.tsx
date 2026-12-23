@@ -33,7 +33,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from '../lib/router';
 import { ApiError, type DeviceLoginRequestInfo } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { AlertTriangle, Check, Shield, X } from '../lib/icons';

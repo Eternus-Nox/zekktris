@@ -35,6 +35,7 @@ import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
+import { cutText } from '../lib/text';
 
 export interface CreateThreadInput {
   /** The text channel this thread belongs to (its `parentId`). */
@@ -91,7 +92,7 @@ export async function createThread(input: CreateThreadInput) {
         guildId: input.guildId,
         parentId: input.parentChannelId,
         parentMessageId: input.parentMessageId,
-        name: input.name.slice(0, 100), // hard cap, server-side
+        name: cutText(input.name, 100), // hard cap, server-side
         // Threads inherit position from their parent at render time;
         // the column itself is unused for thread rows. Default 0 is fine.
         position: 0,
@@ -192,7 +193,7 @@ export async function createForumPost(input: {
       // Anchor-less. Forum posts don't reference a specific message;
       // their root content is the first message in the thread.
       parentMessageId: null,
-      name: input.title.slice(0, 100),
+      name: cutText(input.title, 100),
       position: 0,
       nsfw: false,
       rateLimitPerUser: 0,

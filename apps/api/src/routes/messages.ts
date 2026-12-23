@@ -61,11 +61,12 @@ import {
 } from '../services/permissions';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
-import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { env } from '../env';
 import type { User } from '@zekktris/db';
 import { POKE_VARIANTS } from '@zekktris/db';
 import { RateLimiter } from '../lib/rateLimit';
+import { cutText, decodedAgain } from '../lib/text';
 import { sendToUser, sendToUsers, type PushPayload } from '../services/push';
 import { MESSAGE_CONTENT_MAX_LENGTH } from '@zekktris/shared/constants';
 
@@ -214,7 +215,7 @@ const sendMessageSchema = z.object({
       ciphertext — can still store width/height and have the recipient reserve
       the exact slot before decrypt (no reflow). Dims aren't sensitive (same as
       the already-plaintext voice durationSeconds/waveform). Server-measured
-      dims (non-E2EE, via sharp) take precedence. (`hasThumbnail` is reserved
+      dims (non-E2EE) take precedence. (`hasThumbnail` is reserved
       for the upcoming encrypted-thumbnail upload.) */
   attachments: z
     .array(
@@ -1166,7 +1167,7 @@ messagesRouter.post(
           // guaranteed above, so index 0 is unambiguous).
           const voice = i === 0 && payload.voiceMessage ? payload.voiceMessage : null;
           // Client-supplied dims fill in for E2EE (.zke) images the server
-          // can't measure; server-measured dims (non-E2EE, sharp) win.
+          // can't measure; server-measured dims (non-E2EE) win.
           const meta = attMeta[i] ?? null;
           const rows = [
             {
@@ -1961,15 +1962,18 @@ messagesRouter.get(
       db
         .select()
         .from(schema.messageUserMentions)
-        .where(inArray(schema.messageUserMentions.messageId, messageIds)),
+        .where(inArray(schema.messageUserMentions.messageId, messageIds))
+        .orderBy(asc(schema.messageUserMentions.userId)),
       db
         .select()
         .from(schema.messageRoleMentions)
-        .where(inArray(schema.messageRoleMentions.messageId, messageIds)),
+        .where(inArray(schema.messageRoleMentions.messageId, messageIds))
+        .orderBy(asc(schema.messageRoleMentions.roleId)),
       db
         .select()
         .from(schema.reactions)
-        .where(inArray(schema.reactions.messageId, messageIds)),
+        .where(inArray(schema.reactions.messageId, messageIds))
+        .orderBy(asc(schema.reactions.createdAt), asc(schema.reactions.userId)),
       polls.loadPollsForMessages(messageIds, userId),
       messages.loadForwardSources(forwardSourceIds),
       messages.loadStickersForMessages(stickerIds),
@@ -2581,14 +2585,14 @@ messagesRouter.put(
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
 
-    const added = await reactions.addReaction(messageId, userId, decodeURIComponent(emoji));
+    const added = await reactions.addReaction(messageId, userId, decodedAgain(emoji));
     if (added) {
       dispatch.reactionAdd({
         messageId,
         channelId,
         guildId: ctx.channel.guildId ?? null,
         userId,
-        emoji: decodeURIComponent(emoji),
+        emoji: decodedAgain(emoji),
       });
 
       // Notify the message author that someone reacted (best-effort, fire and
@@ -2637,7 +2641,7 @@ messagesRouter.put(
             if (levels.get(author.toString()) === 'nothing') return;
             const reactorName =
               reactorRow[0]?.displayName ?? reactorRow[0]?.username ?? 'Someone';
-            const emojiStr = decodeURIComponent(emoji);
+            const emojiStr = decodedAgain(emoji);
             const url = ctx.channel.guildId
               ? `/channels/${ctx.channel.guildId.toString()}/${channelId.toString()}`
               : `/channels/@me/${channelId.toString()}`;
@@ -2672,7 +2676,7 @@ messagesRouter.put(
         try {
           const roleId = await reactionRolesSvc.lookupReactionRole(
             messageId,
-            decodeURIComponent(emoji),
+            decodedAgain(emoji),
           );
           if (roleId) {
             await membersSvc.addMemberRole({
@@ -2719,14 +2723,14 @@ messagesRouter.delete(
     const ctx = await loadChannelContext(channelId, userId);
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
-    const removed = await reactions.removeOwnReaction(messageId, userId, decodeURIComponent(emoji));
+    const removed = await reactions.removeOwnReaction(messageId, userId, decodedAgain(emoji));
     if (removed) {
       dispatch.reactionRemove({
         messageId,
         channelId,
         guildId: ctx.channel.guildId ?? null,
         userId,
-        emoji: decodeURIComponent(emoji),
+        emoji: decodedAgain(emoji),
       });
       // Reaction-role unwind: if the emoji was role-mapped, revoke
       // the role. Same soft-fail posture as the add path.
@@ -2734,7 +2738,7 @@ messagesRouter.delete(
         try {
           const roleId = await reactionRolesSvc.lookupReactionRole(
             messageId,
-            decodeURIComponent(emoji),
+            decodedAgain(emoji),
           );
           if (roleId) {
             await membersSvc.removeMemberRole({
@@ -2785,13 +2789,13 @@ messagesRouter.delete(
     await assertChannelPermission(channelId, callerId, [Permissions.MANAGE_MESSAGES]);
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
-    await reactions.removeUserReaction(messageId, BigInt(uid), decodeURIComponent(emoji));
+    await reactions.removeUserReaction(messageId, BigInt(uid), decodedAgain(emoji));
     dispatch.reactionRemove({
       messageId,
       channelId,
       guildId: ctx.channel.guildId ?? null,
       userId: BigInt(uid),
-      emoji: decodeURIComponent(emoji),
+      emoji: decodedAgain(emoji),
     });
     return c.json({ ok: true });
   },
@@ -2819,12 +2823,12 @@ messagesRouter.delete(
     await assertChannelPermission(channelId, callerId, [Permissions.MANAGE_MESSAGES]);
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
-    await reactions.clearEmoji(messageId, decodeURIComponent(emoji));
+    await reactions.clearEmoji(messageId, decodedAgain(emoji));
     dispatch.reactionRemoveAll({
       messageId,
       channelId,
       guildId: ctx.channel.guildId ?? null,
-      emoji: decodeURIComponent(emoji),
+      emoji: decodedAgain(emoji),
     });
     return c.json({ ok: true });
   },
@@ -2876,7 +2880,7 @@ messagesRouter.get(
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
 
-    const userIds = await reactions.listReactingUsers(messageId, decodeURIComponent(emoji), {
+    const userIds = await reactions.listReactingUsers(messageId, decodedAgain(emoji), {
       limit: q.limit ?? 25,
       after: q.after ? BigInt(q.after) : undefined,
     });
@@ -2909,8 +2913,13 @@ messagesRouter.get(
       })
       .from(schema.users)
       .where(inArray(schema.users.id, userIds));
+    const byId = new Map(userRows.map((u) => [u.id, u]));
     return c.json({
-      users: userRows.map((u) => toPublicUser(u as typeof schema.users.$inferSelect)),
+      // The next page starts after the last of them.
+      users: userIds.flatMap((id) => {
+        const u = byId.get(id);
+        return u ? [toPublicUser(u as typeof schema.users.$inferSelect)] : [];
+      }),
     });
   },
 );
@@ -3258,10 +3267,7 @@ messagesRouter.post(
     // collapsed whitespace. If the message was attachments-only, fall
     // back to a generic label.
     const fallback =
-      m.content
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 50) || 'New thread';
+      cutText(m.content.replace(/\s+/g, ' ').trim(), 50) || 'New thread';
     const name = body.name ?? fallback;
 
     const thread = await threads.createThread({

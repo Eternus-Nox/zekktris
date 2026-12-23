@@ -1014,3 +1014,11 @@ O(1) channelById/roleById; speakingUserIds no-op guard.
 - The DM-list-recency-sort asymmetry: guild channels are position-sorted (no
   re-sort on new message) but the DM list is recency-sorted and MUST re-sort on
   bumpChannelLastMessage.
+- **A seat on a stage is not a voice state.** Joining a stage writes a
+  `stage_participants` row and no `voice_states` row, so whatever starts from
+  `voice_states` misses it. B4 above claimed that losing the view of a stage or
+  a kick takes people off it; until 2026-12-22 it didn't, and nothing dropped
+  them at LiveKit either. `takeOffStages()` (services/stage.ts) does all three
+  (seat, LiveKit, event) and is called by every path that takes someone out of
+  voice. A new such path has to call it too
+  (test/stage-removal.integration.test.ts).

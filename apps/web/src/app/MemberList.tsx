@@ -227,7 +227,7 @@ export function MemberList({
           <button
             type="button"
             onClick={onClose}
-            className="xl:hidden w-7 h-7 flex items-center justify-center rounded text-ink-2 hover:text-ink-1 hover:bg-bg-3 shrink-0"
+            className="wide:hidden w-7 h-7 flex items-center justify-center rounded text-ink-2 hover:text-ink-1 hover:bg-bg-3 shrink-0"
             aria-label="Close members"
           >
             <CloseIcon size={16} />

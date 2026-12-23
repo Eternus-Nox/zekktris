@@ -17,6 +17,7 @@ import { errors, AppError } from '../errors';
 import { log } from '../log';
 import { requireAuth, requireUserId } from '../auth/middleware';
 import { validate } from '../lib/validate';
+import { isSnowflake } from '@zekktris/shared/snowflake';
 import { parseFormBody } from '../middleware/multipartCompat';
 import { RateLimiter } from '../lib/rateLimit';
 import { boundedArray } from '../lib/boundedArray';
@@ -286,7 +287,9 @@ const backupImageSchema = z.object({
   contentType: z.string().max(100),
   filename: z.string().max(300),
 });
-const numericBigintString = z.string().regex(/^\d+$/, 'expected a numeric string');
+const numericBigintString = z.string().refine(isSnowflake, 'expected a numeric string');
+/** What an integer column holds. */
+const int32 = () => z.number().int().min(-0x80000000).max(0x7fffffff);
 const keyString = z.string().min(1).max(40);
 
 const guildBackupSchema = z.object({
@@ -311,8 +314,8 @@ const guildBackupSchema = z.object({
         key: keyString,
         isEveryone: z.boolean(),
         name: z.string().min(1).max(100),
-        color: z.number().int(),
-        position: z.number().int(),
+        color: int32(),
+        position: int32(),
         permissions: numericBigintString,
         hoist: z.boolean(),
         mentionable: z.boolean(),
@@ -335,7 +338,7 @@ const guildBackupSchema = z.object({
         ]),
         name: z.string().max(200).nullable(),
         topic: z.string().max(4000).nullable(),
-        position: z.number().int(),
+        position: int32(),
         nsfw: z.boolean(),
         rateLimitPerUser: z.number().int().min(0).max(86_400),
         // Mirror the http(s)-scheme validation the normal channel
@@ -667,8 +670,9 @@ guildsRouter.patch(
       joinRateLimitCount: body.joinRateLimitCount,
       joinRateLimitSeconds: body.joinRateLimitSeconds,
     };
-    const updated = await guilds.updateGuild(guildId, patch, userId);
-    return c.json({ guild: toGuild(updated) });
+    const dto = toGuild(await guilds.updateGuild(guildId, patch, userId));
+    dispatch.guildUpdate(dto, guildId);
+    return c.json({ guild: dto });
   },
 );
 
@@ -792,14 +796,6 @@ guildsRouter.delete(
 // because each writes to a different column; sharing a single endpoint
 // with a 'kind' field would mean parsing form fields ambiguously.
 // ─────────────────────────────────────────────────────────────────────────────
-const GUILD_IMAGE_CONTENT_TYPES = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/gif',
-  'image/webp',
-]);
-
 guildsRouter.post(
   '/:guildId/icon',
   validate('param', z.object({ guildId: snowflakeSchema })),
@@ -813,12 +809,9 @@ guildsRouter.post(
     if (!(file instanceof File)) {
       throw errors.badRequest('Missing file (expected multipart field "file")');
     }
-    if (!GUILD_IMAGE_CONTENT_TYPES.has(file.type)) {
-      throw errors.badRequest('Icon must be a PNG, JPEG, GIF, or WebP image');
-    }
 
-    const { saveUploadedFile, deleteAttachmentFile, parseCdnAttachmentId } =
-      await import('../services/uploads');
+    const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
+    const { saveSpotPicture } = await import('../services/spotPictures');
 
     // Save outside the transaction (slow IO), then atomic swap
     // with SELECT FOR UPDATE so two concurrent icon uploads on
@@ -826,7 +819,7 @@ guildsRouter.post(
     // leak the loser's file on disk. See the avatar-upload
     // comment in routes/users.ts for the full trace; same race,
     // same fix.
-    const saved = await saveUploadedFile(file);
+    const saved = await saveSpotPicture(file, { spot: 'avatar', what: 'Icon', userId });
 
     const { updated, priorIconId } = await db.transaction(async (tx) => {
       const [prior] = await tx
@@ -858,7 +851,7 @@ guildsRouter.post(
     });
 
     if (priorIconId !== null && priorIconId !== saved.attachmentId) {
-      void deleteAttachmentFile(priorIconId);
+      void deleteUnusedFiles([priorIconId]);
     }
 
     const dto = toGuild(updated);
@@ -880,15 +873,12 @@ guildsRouter.post(
     if (!(file instanceof File)) {
       throw errors.badRequest('Missing file (expected multipart field "file")');
     }
-    if (!GUILD_IMAGE_CONTENT_TYPES.has(file.type)) {
-      throw errors.badRequest('Banner must be a PNG, JPEG, GIF, or WebP image');
-    }
 
-    const { saveUploadedFile, deleteAttachmentFile, parseCdnAttachmentId } =
-      await import('../services/uploads');
+    const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
+    const { saveSpotPicture } = await import('../services/spotPictures');
 
     // Same atomic-swap pattern as the icon path above.
-    const saved = await saveUploadedFile(file);
+    const saved = await saveSpotPicture(file, { spot: 'banner', what: 'Banner', userId });
 
     const { updated, priorBannerId } = await db.transaction(async (tx) => {
       const [prior] = await tx
@@ -917,7 +907,7 @@ guildsRouter.post(
     });
 
     if (priorBannerId !== null && priorBannerId !== saved.attachmentId) {
-      void deleteAttachmentFile(priorBannerId);
+      void deleteUnusedFiles([priorBannerId]);
     }
 
     const dto = toGuild(updated);
@@ -945,6 +935,8 @@ guildsRouter.post(
     // bulk helper is the conservative choice — it's a no-op per-user
     // when nothing actually changed for them.
     await dispatch.applyGuildPermissionChange({ guildId });
+    const guild = await guilds.getGuild(guildId);
+    if (guild) dispatch.guildUpdate(toGuild(guild), guildId);
     return c.json({ ok: true });
   },
 );
@@ -1316,7 +1308,9 @@ guildsRouter.post(
       hoist: body.hoist,
       mentionable: body.mentionable,
     });
-    return c.json({ role: toRole(role) }, 201);
+    const dto = toRole(role);
+    dispatch.guildRoleCreate(dto, guildId);
+    return c.json({ role: dto }, 201);
   },
 );
 
@@ -1424,6 +1418,7 @@ guildsRouter.delete(
 
     await assertCanManageRole(guildId, userId, roleId);
     await roles.deleteRole(guildId, roleId, userId);
+    dispatch.guildRoleDelete({ guildId, roleId });
     // Refresh viewable channels for everyone in the guild — the deleted
     // role may have unlocked channels via VIEW_CHANNEL overrides;
     // members who had the role have lost it (member_roles cascade)
@@ -1437,7 +1432,7 @@ guildsRouter.delete(
 const reorderRolesSchema = z.object({
   // Clients send the roles that moved; never more than a guild can hold.
   positions: boundedArray(
-    z.array(z.object({ id: snowflakeSchema, position: z.number().int().min(1) })).min(1),
+    z.array(z.object({ id: snowflakeSchema, position: int32().min(1) })).min(1),
     roles.MAX_GUILD_ROLES,
   ),
 });
@@ -1499,7 +1494,9 @@ guildsRouter.patch(
         }
       }
     }
-    await roles.reorderRoles(guildId, userId, positions);
+    for (const role of await roles.reorderRoles(guildId, userId, positions)) {
+      dispatch.guildRoleUpdate(toRole(role), guildId);
+    }
     return c.json({ ok: true });
   },
 );
@@ -1730,8 +1727,8 @@ const createRuleSchema = z.object({
   name: z.string().min(1).max(100),
   ruleType: ruleTypeSchema,
   patterns: patternsSchema.optional(),
-  threshold: z.number().int().positive().optional(),
-  windowSeconds: z.number().int().positive().optional(),
+  threshold: int32().positive().optional(),
+  windowSeconds: int32().positive().optional(),
   action: actionSchema.optional(),
   timeoutSeconds: z.number().int().positive().max(TIMEOUT_MAX_SECONDS).optional(),
   exemptRoleIds: z.array(snowflakeSchema).max(50).optional(),
@@ -1743,8 +1740,8 @@ const updateRuleSchema = z
     name: z.string().min(1).max(100).optional(),
     enabled: z.boolean().optional(),
     patterns: patternsSchema.optional(),
-    threshold: z.number().int().positive().nullable().optional(),
-    windowSeconds: z.number().int().positive().nullable().optional(),
+    threshold: int32().positive().nullable().optional(),
+    windowSeconds: int32().positive().nullable().optional(),
     action: actionSchema.optional(),
     timeoutSeconds: z.number().int().positive().max(TIMEOUT_MAX_SECONDS).nullable().optional(),
     exemptRoleIds: z.array(snowflakeSchema).max(50).optional(),
@@ -2958,7 +2955,7 @@ guildsRouter.post(
     const eventsService = await import('../services/events');
     await eventsService.getVisibleEvent(guildId, eventId, userId);
 
-    const { saveUploadedFile, deleteAttachmentFile, parseCdnAttachmentId } =
+    const { saveUploadedFile, deleteUnusedFiles, parseCdnAttachmentId } =
       await import('../services/uploads');
 
     // Save outside the transaction (slow IO). Atomic swap inside.
@@ -2993,7 +2990,7 @@ guildsRouter.post(
 
     // Best-effort cleanup of the prior file.
     if (priorImageId !== null && priorImageId !== saved.attachmentId) {
-      void deleteAttachmentFile(priorImageId);
+      void deleteUnusedFiles([priorImageId]);
     }
 
     // Broadcast + compose response DTO with enriched creator data.

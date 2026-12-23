@@ -191,6 +191,17 @@ if [[ "${EDGE_PROXY_SET:-none}" != "cloudflare" ]] \
     warn "$EDGE_WARNING"
 fi
 
+# A build needs room where Docker keeps its images. On Unraid that is docker.img,
+# which can be full while the disks are not.
+DOCKER_DIR="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+DOCKER_FREE_G="$(df -Pk "${DOCKER_DIR:-/var/lib/docker}" 2>/dev/null | awk 'NR==2{printf "%d", $4/1048576}' || true)"
+if [[ -n "$DOCKER_FREE_G" ]] && (( DOCKER_FREE_G < 6 )); then
+    ROOM="Docker has only ${DOCKER_FREE_G}G left for images, and a build needs about 5.
+    'docker image prune' and 'docker builder prune' free what nothing uses"
+    if (( DOCKER_FREE_G < 3 )) && [[ "$MODE" != "check" ]]; then fail "$ROOM. Nothing was changed."; fi
+    warn "$ROOM."
+fi
+
 if [[ "$MODE" == "check" ]]; then
     echo
     ok "Check only. Nothing was changed."

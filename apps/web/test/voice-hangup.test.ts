@@ -305,11 +305,6 @@ vi.mock('../src/lib/voicePrefs', () => ({
   computeUserGain: () => 1,
   subscribeVoicePrefs: () => () => {},
 }));
-vi.mock('../src/lib/native', () => ({
-  isNative: () => false,
-  reportOutgoingCall: async () => {},
-  endNativeCall: async () => {},
-}));
 vi.mock('../src/lib/manualGain', () => ({ activateManualGain: async () => {}, deactivateManualGain: () => {} }));
 vi.mock('../src/lib/audioProcessor', () => ({ createNoiseCompressor: () => ({}) }));
 

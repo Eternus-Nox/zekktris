@@ -2,7 +2,7 @@
 # ---------------------------------------
 # Four services:
 #   proxy   — Caddy with the SPA baked in; the only public-facing container
-#   api     — Node.js + tsx; runs migrations + startup checks before serving
+#   api     — Node.js; runs migrations + startup checks before serving
 #   db      — Postgres 16-alpine with persistent data
 #   cache   — Redis 7-alpine, optional gateway pubsub backend
 #
@@ -169,7 +169,7 @@ services:
       ATTACHMENT_RETENTION_DRY_RUN: ${ATTACHMENT_RETENTION_DRY_RUN:-false}
       ATTACHMENT_RETENTION_REAP_UNTHUMBED: ${ATTACHMENT_RETENTION_REAP_UNTHUMBED:-false}
       # Periodic image-compression sweep (re-encodes stored images at lower
-      # quality; needs the `sharp` package, no-ops gracefully without it).
+      # quality).
       # QUALITY 1-100 (75 ≈ 30-50% saved on phone-camera output with no
       # visible loss); ENABLED is the master off-switch.
       IMAGE_COMPRESS_ENABLED: ${IMAGE_COMPRESS_ENABLED:-true}

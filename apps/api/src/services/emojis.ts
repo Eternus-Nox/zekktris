@@ -21,7 +21,7 @@
  * waste disk + CDN bandwidth without visual benefit.
  */
 
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { saveUploadedFile } from './uploads';
@@ -46,7 +46,8 @@ export async function listGuildEmojis(guildId: bigint) {
   return db
     .select()
     .from(schema.guildEmojis)
-    .where(eq(schema.guildEmojis.guildId, guildId));
+    .where(eq(schema.guildEmojis.guildId, guildId))
+    .orderBy(asc(schema.guildEmojis.id));
 }
 
 /**

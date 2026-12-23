@@ -14,7 +14,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from '../lib/router';
 import type { Channel, Message, PublicUser } from '@zekktris/client';
 import { useAppStateSelector, useDmNickname, isChannelUnread, channelMentionCount, isChannelMuted } from '../state/AppState';
 import { useAuth } from '../auth/AuthContext';

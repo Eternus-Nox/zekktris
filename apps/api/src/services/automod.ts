@@ -44,7 +44,7 @@
  * for all of its link_filter rules (services/automodLinks.ts).
  */
 
-import { and, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
 import { errors } from '../errors';
@@ -52,6 +52,7 @@ import { log } from '../log';
 import { writeAudit } from './audit';
 import { extractLinks, linkFilterMatches, type MessageLinks } from './automodLinks';
 import { CheckTimeBudget, type BudgetStop, type CheckAuthor } from './automodBudget';
+import { wholeWords } from '../lib/text';
 
 export type AutomodAction = 'block' | 'block_and_timeout' | 'log_only';
 export type AutomodRuleType =
@@ -102,7 +103,8 @@ export async function listGuildRules(guildId: bigint): Promise<schema.AutomodRul
   return db
     .select()
     .from(schema.automodRules)
-    .where(eq(schema.automodRules.guildId, guildId));
+    .where(eq(schema.automodRules.guildId, guildId))
+    .orderBy(asc(schema.automodRules.id));
 }
 
 export async function createRule(input: CreateRuleInput): Promise<schema.AutomodRule> {
@@ -485,21 +487,30 @@ export function countMentions(content: string): number {
   );
 }
 
-// Runs of UTF-16 units that aren't surrogates.
-const NON_SURROGATE_RUN_RE = /[^\uD800-\uDFFF]+/g;
+/** Letters without a common upper or lower case that are the same all the same. */
+const SAME_LETTER = new Map([
+  ['\u1fd3', '\u0390'],
+  ['\u1fe3', '\u03b0'],
+  ['\ufb05', '\ufb06'],
+]);
 
 /**
- * `text` with every UTF-16 unit except surrogates upper-cased: the form in
- * which word_blocklist looks for a pattern before running its regex. A
- * case-insensitive regex without the u flag, like word_blocklist's, compares
- * one unit at a time by its upper case, so text it matches folds to exactly
- * the folded pattern and the folded message contains it: the substring test
- * only ever rules out patterns that can't match. Surrogates have no case and
- * stay as they are, so they fold one unit at a time as the regex reads them.
- * (Checked over every pair of units the regex matches case-insensitively.)
+ * `text` in the form in which word_blocklist looks for a pattern before running
+ * its regex: letters that the regex (flags i and u) takes for the same are the
+ * same here, so this only ever rules out patterns that can't match. (Checked for
+ * every letter with case in test/automod-blocklist.test.ts.) One character at a
+ * time, and only where it stays one: in a whole text "ß" would become "SS".
  */
-function foldCase(text: string): string {
-  return text.replace(NON_SURROGATE_RUN_RE, (run) => run.toUpperCase());
+export function foldCase(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (text.search(/[^\x00-\x7f]/) < 0) return text.toLowerCase();
+  let folded = '';
+  for (const ch of text) {
+    const upper = ch.toUpperCase();
+    const lower = (upper.length === ch.length ? upper : ch).toLowerCase();
+    folded += SAME_LETTER.get(ch) ?? (lower.length === ch.length ? lower : ch);
+  }
+  return folded;
 }
 
 // word_blocklist patterns, keyed by the trimmed raw pattern: the pattern
@@ -511,8 +522,8 @@ function foldCase(text: string): string {
 // patterns took 60-90 ms on 4,000 characters, against under 10 ms this way.
 // Compiling a regex (on its first test, ~30 µs for a long one) is skipped
 // for patterns the message doesn't contain, too. Escaped literals can't
-// backtrack (no ReDoS concern); the 'i'-only flag (no 'g'/'y')
-// means a reused RegExp's .test() is stateless, so caching is
+// backtrack (no ReDoS concern); without the flags 'g' and 'y'
+// a reused RegExp's .test() is stateless, so caching is
 // behavior-preserving. The cache holds several guilds at the rule cap (25
 // rules of 100 patterns), so one of them doesn't overflow it every message.
 // Compiled ones are far fewer: a long phrase takes about 11 KB of V8's memory
@@ -548,12 +559,9 @@ function forgetCompiled(): void {
 function patternRegex(entry: BlocklistPattern, pat: string): RegExp {
   if (entry.rx === undefined) {
     if (compiledPatterns.size >= COMPILED_PATTERNS_MAX) forgetCompiled();
-    // Word-boundary regex, case-insensitive. Patterns containing
-    // whitespace (multi-word phrases) drop the leading/trailing \b
-    // anchors at the spaces — \b doesn't fire mid-phrase the way
-    // we'd want — so phrases match wherever they appear as a
-    // contiguous substring with word boundaries at both ends.
-    entry.rx = new RegExp(`\\b${escapeRegex(pat)}\\b`, 'i');
+    // A phrase of several words matches wherever it stands with no letter
+    // right before or after it.
+    entry.rx = wholeWords([pat]);
     compiledPatterns.add(entry);
   }
   return entry.rx;
@@ -608,10 +616,6 @@ function blocklistMatch(
     if (patternRegex(entry, pat).test(content)) return true;
   }
   return false;
-}
-
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**

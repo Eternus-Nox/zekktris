@@ -15,7 +15,7 @@
  * surfaced via a toast.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { ApiError, type AuditLogEntry, type AutomodRule, type Guild, type GuildBan, type GuildEmoji, type GuildMember, type Invite, type PublicUser, type Role } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
@@ -29,6 +29,8 @@ import { AvatarImage } from '../lib/AvatarImage';
 import { Portal } from '../lib/Portal';
 import { ModalHeader } from '../lib/ModalHeader';
 import { memberIsAdmin, computeMemberGuildPerms, hasBit } from '../lib/permissions';
+import { pictureToSend } from '../lib/pictureUpload';
+import { Banner } from './Banner';
 import { RolesTab } from './RolesTab';
 import { ReactionRolesTab } from './ReactionRolesTab';
 import { StickersTab } from './StickersTab';
@@ -264,13 +266,11 @@ function OverviewTab({ guild, isOwner, isAdmin }: { guild: Guild; isOwner: boole
   const [description, setDescription] = useState(guild.description ?? '');
   const [saving, setSaving] = useState(false);
 
-  // Reset local form state when the guild prop changes (e.g. live update
-  // from another tab). The `key={guild.id}` on the modal would also force
-  // remount, but local-form-resync is cheaper and handles in-flight edits.
-  useEffect(() => {
-    setName(guild.name);
-    setDescription(guild.description ?? '');
-  }, [guild]);
+  // Take over what is changed elsewhere, each field for itself. `guild` is
+  // another object after every change anybody makes to the server: going by
+  // that, what is being typed here was gone.
+  useEffect(() => setName(guild.name), [guild.name]);
+  useEffect(() => setDescription(guild.description ?? ''), [guild.description]);
 
   // Editing requires MANAGE_GUILD on the server, which is included
   // in ADMINISTRATOR. We use isAdmin as a sufficient client-side gate;
@@ -324,18 +324,16 @@ function OverviewTab({ guild, isOwner, isAdmin }: { guild: Guild; isOwner: boole
       </Field>
       <Field
         label="Server icon"
-        hint="Recommended: square, 512×512. PNG, JPEG, GIF, or WebP. Shown as a circle in the server rail and chat headers."
+        hint="PNG, JPEG, GIF, or WebP, up to 25 MB. Fitted to the circle in the server rail and chat headers."
       >
         <ImageUploadField
           currentUrl={guild.iconUrl}
           shape="circle"
-          previewSize={64}
           disabled={!canEdit}
           onUpload={async (file) => {
-            const { guild: updated } = await rest.uploadGuildIcon(guild.id, file);
+            await rest.uploadGuildIcon(guild.id, file);
             await refreshGuilds();
             toasts.push('Icon updated', 'success');
-            return updated.iconUrl;
           }}
           onClear={async () => {
             await rest.patchGuild(guild.id, { iconUrl: null });
@@ -346,18 +344,16 @@ function OverviewTab({ guild, isOwner, isAdmin }: { guild: Guild; isOwner: boole
       </Field>
       <Field
         label="Server banner"
-        hint="Recommended: 1920×1080 (16:9 wide). Shown above the channel list and on invite/discovery cards."
+        hint="PNG, JPEG, GIF, or WebP, up to 25 MB. 16:9 (like 1920×1080) is seen whole, above the channel list and on invites."
       >
         <ImageUploadField
           currentUrl={guild.bannerUrl}
           shape="banner"
-          previewSize={120}
           disabled={!canEdit}
           onUpload={async (file) => {
-            const { guild: updated } = await rest.uploadGuildBanner(guild.id, file);
+            await rest.uploadGuildBanner(guild.id, file);
             await refreshGuilds();
             toasts.push('Banner updated', 'success');
-            return updated.bannerUrl;
           }}
           onClear={async () => {
             await rest.patchGuild(guild.id, { bannerUrl: null });
@@ -3963,14 +3959,13 @@ function EmojiRow({
 /**
  * ImageUploadField — file input with live preview and Remove button.
  *
- * Used in the Overview tab for guild icons and banners; the same shape
- * also fits user profile avatars/banners. Caller provides:
+ * Used in the Overview tab for guild icons and banners. Caller provides:
  *  - currentUrl   : the current image (or null) — drives the preview
- *  - shape        : 'circle' for icons, 'banner' for hero strips
- *  - previewSize  : pixel size for the preview (square edge OR banner height)
- *  - onUpload     : async hook the field calls with the picked File; should
- *                   POST it and return the new URL (or null) so we can
- *                   render the updated preview without an extra GET.
+ *  - shape        : 'circle' for icons, 'banner' for banners
+ *  - onUpload     : async hook the field calls with the File to send (see
+ *                   pictureToSend); should POST it and return the new URL
+ *                   (or null) so we can render the updated preview without
+ *                   an extra GET.
  *  - onClear      : called when the user hits Remove — should null out the
  *                   field server-side. UI shows it only when a current URL
  *                   exists.
@@ -3978,37 +3973,36 @@ function EmojiRow({
  * We track an internal `loading` state so the buttons disable while the
  * upload is in flight, and a `localUrl` so the preview reflects the
  * just-uploaded image even before the parent re-renders with new props.
+ * A failure is told right here, because on a phone this modal covers the
+ * toasts.
  */
 function ImageUploadField({
   currentUrl,
   shape,
-  previewSize,
   disabled,
   onUpload,
   onClear,
 }: {
   currentUrl: string | null;
   shape: 'circle' | 'banner';
-  previewSize: number;
   disabled?: boolean;
-  onUpload: (file: File) => Promise<string | null>;
+  onUpload: (file: File) => Promise<void>;
   onClear: () => Promise<void>;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [loading, setLoading] = useState(false);
-  const [localUrl, setLocalUrl] = useState<string | null>(null);
-  const url = localUrl ?? currentUrl;
+  const [error, setError] = useState<string | null>(null);
 
   async function handlePick(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = ''; // allow picking the same file twice
     if (!file) return;
     setLoading(true);
+    setError(null);
     try {
-      const next = await onUpload(file);
-      setLocalUrl(next);
-    } catch {
-      // Toasts surface the error already; nothing else to do here.
+      await onUpload(await pictureToSend(file));
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Upload failed');
     } finally {
       setLoading(false);
     }
@@ -4016,42 +4010,38 @@ function ImageUploadField({
 
   async function handleClear() {
     setLoading(true);
+    setError(null);
     try {
       await onClear();
-      setLocalUrl(null);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Could not remove the image');
     } finally {
       setLoading(false);
     }
   }
 
-  const previewBox =
-    shape === 'circle'
-      ? { width: previewSize, height: previewSize, borderRadius: '9999px' }
-      // Banner: full-width, aspect-locked to 16:9 to match how the
-      // banner renders in the channel-list header. previewSize is
-      // no longer used here — the box height is derived from the
-      // column width, so an upload preview shows the same crop the
-      // viewer will see. Kept the param in the signature for source-
-      // compat with existing call sites.
-      : { width: '100%', aspectRatio: '16 / 9', borderRadius: '0.5rem' };
-
   return (
     <div className={shape === 'banner' ? 'flex flex-col gap-2' : 'flex items-center gap-3'}>
-      <div
-        className="bg-bg-3 border border-line overflow-hidden flex items-center justify-center shrink-0"
-        style={previewBox}
-      >
-        {url ? (
-          <img
-            src={url}
-            alt=""
-            className="w-full h-full object-cover"
-            draggable={false}
-          />
-        ) : (
-          <span className="text-[0.65rem] text-ink-3 px-2 text-center">No image</span>
-        )}
-      </div>
+      {shape === 'banner' ? (
+        <div className="border border-line rounded-lg overflow-hidden">
+          <Banner src={currentUrl}>
+            {!currentUrl && <span className="absolute inset-0 grid place-items-center text-xs text-ink-1">No image</span>}
+          </Banner>
+        </div>
+      ) : (
+        <div className="w-[64px] h-[64px] rounded-full bg-bg-3 border border-line overflow-hidden flex items-center justify-center shrink-0">
+          {currentUrl ? (
+            <img
+              src={currentUrl}
+              alt=""
+              className="w-full h-full object-cover"
+              draggable={false}
+            />
+          ) : (
+            <span className="text-[0.65rem] text-ink-3 px-2 text-center">No image</span>
+          )}
+        </div>
+      )}
       <div className={shape === 'banner' ? 'flex gap-1.5' : 'flex flex-col gap-1.5'}>
         <input
           ref={inputRef}
@@ -4059,6 +4049,8 @@ function ImageUploadField({
           accept="image/png,image/jpeg,image/gif,image/webp"
           className="hidden"
           onChange={handlePick}
+          // Not only the button: a click on the label around us opens it too.
+          disabled={disabled || loading}
         />
         <button
           type="button"
@@ -4066,9 +4058,9 @@ function ImageUploadField({
           disabled={disabled || loading}
           className="px-3 py-1.5 rounded-md bg-bg-2 hover:bg-bg-3 border border-line text-xs text-ink-1 disabled:opacity-50"
         >
-          {loading ? 'Uploading…' : url ? 'Change' : 'Upload'}
+          {loading ? 'Uploading…' : currentUrl ? 'Change' : 'Upload'}
         </button>
-        {url && (
+        {currentUrl && (
           <button
             type="button"
             onClick={handleClear}
@@ -4079,6 +4071,7 @@ function ImageUploadField({
           </button>
         )}
       </div>
+      {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
     </div>
   );
 }

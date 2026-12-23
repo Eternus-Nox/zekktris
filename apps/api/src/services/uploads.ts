@@ -32,6 +32,9 @@ import path from 'node:path';
 import { sql } from 'drizzle-orm';
 import { env } from '../env';
 import { errors } from '../errors';
+import { readImageHeader } from '../lib/imageHeader';
+import { canShrinkPictures, toWebp } from '../lib/media';
+import { cutText, likeLiteral } from '../lib/text';
 import { nextSnowflake } from '../snowflake';
 
 /** A storage key: 16 CSPRNG bytes as base64url (22 characters). */
@@ -322,12 +325,12 @@ export async function saveUploadedFile(
   let height: number | null = null;
 
   // Decompression-bomb guard: a tiny file can declare an enormous pixel
-  // count that would OOM sharp on decode (and every client on view).
+  // count, and every client that shows it would have to hold them.
   // Reject abusive images from the HEADER, before we decode or store
   // anything. Only raster images are checked; non-images are opaque blobs
   // we never decode. See assertImageWithinPixelLimit for the cap rationale.
   if (/^image\//i.test(contentType)) {
-    await assertImageWithinPixelLimit(buf);
+    assertImageWithinPixelLimit(buf);
   }
 
   const dir = path.join(env.UPLOAD_DIR, attachmentId.toString(), storageKey);
@@ -338,14 +341,14 @@ export async function saveUploadedFile(
   // client, a direct API call, or a client whose compression was skipped).
   // We only touch NON-WebP raster images, so the common path — an already
   // client-compressed WebP — incurs ZERO server CPU here. Best-effort:
-  // any failure (sharp missing, decode error, no size win) just stores
-  // the original bytes unchanged.
+  // any failure (decode error, no size win) just stores the original bytes
+  // unchanged.
   // Gate on the NORMALIZED contentType (extension-derived), not the raw
   // client-supplied file.type — so a PNG/JPEG uploaded with a wrong or empty
   // Content-Type still gets the 1920px downscale + WebP re-encode instead of
   // being stored at full resolution.
   if (/^image\/(jpeg|png)$/i.test(contentType)) {
-    const webp = await encodeWebp(buf, { maxDim: 1920, quality: 80 });
+    const webp = await toWebp(buf, { side: 1920, quality: 80 });
     if (webp && webp.data.length < buf.length) {
       buf = webp.data;
       safeName = `${safeName.replace(/\.[^.]+$/, '')}.webp`;
@@ -359,22 +362,12 @@ export async function saveUploadedFile(
   // layout box (no reflow-on-load that jars a scrolling message list). The
   // re-encode branch above already set them for jpeg/png; an already-webp
   // upload (the common client-compressed path) skips it, so read the header
-  // here — sharp.metadata() parses dims WITHOUT decoding pixels, so it's cheap.
+  // here, which doesn't decode any pixels.
   // Clients also send dims (attachmentsMeta) as the primary source; this is the
   // backstop for uploads that don't (a direct API call, another client).
   if (width === null && /^image\//i.test(contentType)) {
-    const sharp = await loadSharp();
-    if (sharp) {
-      try {
-        const meta = await sharp(buf, { limitInputPixels: MAX_INPUT_PIXELS }).metadata();
-        if (meta.width && meta.height) {
-          width = meta.width;
-          height = meta.height;
-        }
-      } catch {
-        // best-effort — no dims just means the client-sent dims (or none) win
-      }
-    }
+    const header = readImageHeader(buf);
+    if (header) ({ width, height } = header);
   }
 
   const diskPath = path.join(dir, safeName);
@@ -392,10 +385,10 @@ export async function saveUploadedFile(
   if (opts.encryptedThumb) {
     thumbnail = await saveUploadedFile(opts.encryptedThumb);
   } else if (opts.makeServerThumbnail && /^image\//i.test(contentType)) {
-    const thumb = await encodeWebp(buf, { maxDim: 480, quality: 70 });
+    const thumb = await toWebp(buf, { side: 480, quality: 70 });
     if (thumb) {
       thumbnail = await saveUploadedFile(
-        new File([thumb.data], 'thumb.webp', { type: 'image/webp' }),
+        new File([new Uint8Array(thumb.data)], 'thumb.webp', { type: 'image/webp' }),
       );
     }
   }
@@ -429,7 +422,7 @@ export function sanitizeFilename(input: string): string {
     .trim();
   const final = cleaned.length === 0 ? 'untitled' : cleaned;
   // Cap at 255 (FAT32-style limit; any modern fs will accept this).
-  return final.length > 255 ? final.slice(0, 255) : final;
+  return cutText(final, 255);
 }
 
 /**
@@ -552,11 +545,13 @@ export type StorageCategory =
  * currently referenced anywhere in the DB. Shared by the GC sweep and
  * the admin storage listing so "unused" and the category labels are
  * computed identically. First reference wins if a file is somehow
- * referenced by more than one column.
+ * referenced by more than one column. `only` looks for that one file.
+ *
+ * Fails if one of its queries does: what isn't in here gets deleted.
  */
-async function buildReferencedAttachmentMap(): Promise<Map<string, StorageCategory>> {
+async function buildReferencedAttachmentMap(only?: bigint): Promise<Map<string, StorageCategory>> {
   const { db, schema } = await import('../db');
-  const { and, eq, isNull } = await import('drizzle-orm');
+  const { and, eq, isNull, like } = await import('drizzle-orm');
   const map = new Map<string, StorageCategory>();
   const setIf = (id: string, cat: StorageCategory) => {
     if (!map.has(id)) map.set(id, cat);
@@ -575,7 +570,13 @@ async function buildReferencedAttachmentMap(): Promise<Map<string, StorageCatego
     .from(schema.attachments)
     .innerJoin(schema.messages, eq(schema.messages.id, schema.attachments.messageId))
     .innerJoin(schema.channels, eq(schema.channels.id, schema.messages.channelId))
-    .where(and(isNull(schema.messages.deletedAt), isNull(schema.channels.deletedAt)));
+    .where(
+      and(
+        isNull(schema.messages.deletedAt),
+        isNull(schema.channels.deletedAt),
+        only === undefined ? undefined : eq(schema.attachments.id, only),
+      ),
+    );
   for (const r of attRows) setIf(r.id.toString(), 'attachment');
 
   // URL-bearing columns, each tagged with the category it represents.
@@ -583,35 +584,51 @@ async function buildReferencedAttachmentMap(): Promise<Map<string, StorageCatego
     cat: StorageCategory;
     run: () => Promise<Array<{ url: string | null }>>;
   };
+  const wanted = (column: Parameters<typeof like>[0]) => (only === undefined ? undefined : like(column, `/cdn/${only}/%`));
   const pullers: Puller[] = [
-    { cat: 'avatar', run: () => db.select({ url: schema.users.avatarUrl }).from(schema.users) },
-    { cat: 'banner', run: () => db.select({ url: schema.users.bannerUrl }).from(schema.users) },
-    { cat: 'other', run: () => db.select({ url: schema.guilds.iconUrl }).from(schema.guilds) },
-    { cat: 'banner', run: () => db.select({ url: schema.guilds.bannerUrl }).from(schema.guilds) },
-    { cat: 'avatar', run: () => db.select({ url: schema.guildMembers.avatarUrl }).from(schema.guildMembers) },
-    { cat: 'other', run: () => db.select({ url: schema.scheduledEvents.imageUrl }).from(schema.scheduledEvents) },
-    { cat: 'emoji', run: () => db.select({ url: schema.guildEmojis.url }).from(schema.guildEmojis) },
-    { cat: 'sticker', run: () => db.select({ url: schema.stickers.url }).from(schema.stickers) },
-    { cat: 'avatar', run: () => db.select({ url: schema.webhooks.avatarUrl }).from(schema.webhooks) },
-    { cat: 'other', run: () => db.select({ url: schema.channels.dmIconUrl }).from(schema.channels) },
+    { cat: 'avatar', run: () => db.select({ url: schema.users.avatarUrl }).from(schema.users).where(wanted(schema.users.avatarUrl)) },
+    { cat: 'banner', run: () => db.select({ url: schema.users.bannerUrl }).from(schema.users).where(wanted(schema.users.bannerUrl)) },
+    { cat: 'other', run: () => db.select({ url: schema.guilds.iconUrl }).from(schema.guilds).where(wanted(schema.guilds.iconUrl)) },
+    { cat: 'banner', run: () => db.select({ url: schema.guilds.bannerUrl }).from(schema.guilds).where(wanted(schema.guilds.bannerUrl)) },
+    { cat: 'avatar', run: () => db.select({ url: schema.guildMembers.avatarUrl }).from(schema.guildMembers).where(wanted(schema.guildMembers.avatarUrl)) },
+    { cat: 'other', run: () => db.select({ url: schema.scheduledEvents.imageUrl }).from(schema.scheduledEvents).where(wanted(schema.scheduledEvents.imageUrl)) },
+    { cat: 'emoji', run: () => db.select({ url: schema.guildEmojis.url }).from(schema.guildEmojis).where(wanted(schema.guildEmojis.url)) },
+    { cat: 'sticker', run: () => db.select({ url: schema.stickers.url }).from(schema.stickers).where(wanted(schema.stickers.url)) },
+    { cat: 'avatar', run: () => db.select({ url: schema.webhooks.avatarUrl }).from(schema.webhooks).where(wanted(schema.webhooks.avatarUrl)) },
+    { cat: 'other', run: () => db.select({ url: schema.channels.dmIconUrl }).from(schema.channels).where(wanted(schema.channels.dmIconUrl)) },
   ];
   for (const p of pullers) {
-    try {
-      const rows = await p.run();
-      for (const r of rows) {
-        const id = parseCdnAttachmentId(r.url);
-        if (id) setIf(id.toString(), p.cat);
-      }
-    } catch (err) {
-      console.warn('attachment scan: URL puller failed', err);
+    for (const r of await p.run()) {
+      const id = parseCdnAttachmentId(r.url);
+      if (id) setIf(id.toString(), p.cat);
     }
   }
   return map;
 }
 
 /** Set of referenced ids (used by the GC sweep). */
-async function buildReferencedAttachmentSet(): Promise<Set<string>> {
-  return new Set((await buildReferencedAttachmentMap()).keys());
+async function buildReferencedAttachmentSet(only?: bigint): Promise<Set<string>> {
+  return new Set((await buildReferencedAttachmentMap(only)).keys());
+}
+
+/**
+ * Deletes the files behind pictures that were replaced or taken away, except
+ * what something else still shows: anyone may name any address as their
+ * picture, that of a photo in someone else's message too. Doesn't throw; what
+ * it leaves goes with the sweep. Returns how many went.
+ */
+export async function deleteUnusedFiles(ids: Iterable<bigint>): Promise<number> {
+  const all = [...ids];
+  if (all.length === 0) return 0;
+  try {
+    const used = await buildReferencedAttachmentSet(all.length === 1 ? all[0] : undefined);
+    const unused = all.filter((id) => !used.has(id.toString()));
+    for (const id of unused) await deleteAttachmentFile(id);
+    return unused.length;
+  } catch (err) {
+    console.warn('replaced pictures were left for the sweep', err);
+    return 0;
+  }
 }
 
 /**
@@ -944,34 +961,14 @@ export async function deleteStorageItem(attachmentId: bigint): Promise<boolean> 
 }
 
 /**
- * Optional sharp loader (mirrors services/imageCompression.ts). The
- * `'sharp' as string` specifier stops the bundler/compiler from trying
- * to resolve the module at build time, so the codebase compiles and the
- * API boots even when sharp isn't installed.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function loadSharp(): Promise<any | null> {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const mod: any = await import(/* @vite-ignore */ ('sharp' as string));
-    return mod?.default ?? mod ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Maximum input pixels (width × height × animation frames) we'll let sharp
- * decode, and the ceiling the upload boundary rejects above. 100 megapixels.
+ * Maximum input pixels (width × height × animation frames) we let anyone
+ * upload. 100 megapixels, which is also what zk-media stops at.
  *
  * Rationale: far above any real avatar/banner/photo — flagship phone and pro
  * camera sensors top out around 48–61 MP, so this leaves generous headroom —
  * yet it blocks gigapixel "decompression bombs" (a few-KB file whose header
- * declares tens of thousands of pixels per side) and caps a single decode at
- * ~400 MB (100 MP × 4 bytes RGBA), well under sharp's ~268 MP / ~1 GB default
- * limitInputPixels. Passed to every sharp() entry point (this file's
- * encodeWebp + the periodic sweep in imageCompression.ts) so decode never
- * allocates beyond the cap; also enforced up-front at the upload boundary.
+ * declares tens of thousands of pixels per side), which every client that shows
+ * the picture would otherwise have to decode.
  */
 export const MAX_INPUT_PIXELS = 100_000_000;
 
@@ -1005,40 +1002,17 @@ export function exceedsPixelLimit(
 }
 
 /**
- * Decompression-bomb guard for the upload boundary. Reads the image HEADER
- * only (sharp.metadata() does not decode pixels) and throws a clear 400 if
- * the declared total pixel count — width × height × animation frames —
- * exceeds MAX_INPUT_PIXELS. The frame multiply also catches many-frame GIF/
- * APNG/animated-WebP bombs, where each frame is modest but the sum is not.
- *
- * Best-effort: if sharp isn't installed we skip — without a decoder there's
- * nothing to exhaust server-side, and we have no way to read dimensions. A
- * header sharp can't parse (corrupt/non-image) is left to the rest of the
- * pipeline, which stores it as an opaque, never-decoded blob.
+ * Decompression-bomb guard for the upload boundary. Throws a clear 400 if the
+ * total pixel count the file's header declares — width × height × animation
+ * frames — exceeds MAX_INPUT_PIXELS. The frame multiply also catches
+ * many-frame GIF/APNG/animated-WebP bombs, where each frame is modest but the
+ * sum is not. A header we can't read is stored as an opaque file, which
+ * nothing here ever decodes.
  */
-async function assertImageWithinPixelLimit(buf: Buffer): Promise<void> {
-  const sharp = await loadSharp();
-  if (!sharp) return;
-  let meta: { width?: number; height?: number; pages?: number };
-  try {
-    // limitInputPixels:false so metadata() can READ the declared dimensions
-    // even when they're abusive — metadata is header-only (no pixel decode,
-    // no large allocation; ~1ms even on a gigapixel header), so disabling
-    // the limit here is safe. We then enforce the cap ourselves below. The
-    // numeric cap stays on the actual DECODE paths (encodeWebp, the sweep),
-    // where it prevents sharp from ever allocating beyond it. (With the cap
-    // set HERE, metadata() would itself throw on a bomb, and the catch would
-    // silently treat it as an opaque file instead of rejecting it.)
-    meta = await sharp(buf, {
-      failOn: 'none',
-      limitInputPixels: false,
-    }).metadata();
-  } catch {
-    return; // not a decodable image header — treat as an opaque file
-  }
-  const w = meta.width ?? 0;
-  const h = meta.height ?? 0;
-  const frames = meta.pages && meta.pages > 0 ? meta.pages : 1;
+function assertImageWithinPixelLimit(buf: Buffer): void {
+  const header = readImageHeader(buf);
+  if (!header) return;
+  const { width: w, height: h, frames } = header;
   if (exceedsPixelLimit(w, h, frames)) {
     const mp = Math.round(MAX_INPUT_PIXELS / 1_000_000);
     throw errors.badRequest(
@@ -1046,45 +1020,6 @@ async function assertImageWithinPixelLimit(buf: Buffer): Promise<void> {
         `${frames > 1 ? ` × ${frames} frames` : ''} exceeds the ${mp} megapixel limit)`,
     );
   }
-}
-
-/**
- * Downscale + re-encode an image (path or buffer) to WebP. Returns null
- * if sharp is unavailable, the source is animated, or anything fails —
- * callers treat null as "leave the original alone". WebP keeps PNG
- * transparency and is dramatically smaller than PNG/JPEG at equivalent
- * quality, so it's our canonical "compressed" target on both the upload
- * backstop and the admin re-compress action.
- */
-async function encodeWebp(
-  input: string | Buffer,
-  opts: { maxDim: number; quality: number },
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  sharpFn?: any,
-): Promise<{ data: Buffer; width: number | null; height: number | null } | null> {
-  const sharp = sharpFn ?? (await loadSharp());
-  if (!sharp) return null;
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let img: any = sharp(input, {
-      failOn: 'none',
-      limitInputPixels: MAX_INPUT_PIXELS,
-    }).rotate();
-    const meta = await img.metadata();
-    if ((meta.pages ?? 1) > 1) return null; // animated — don't flatten
-    if (meta.width && meta.height && Math.max(meta.width, meta.height) > opts.maxDim) {
-      img = img.resize({ width: opts.maxDim, height: opts.maxDim, fit: 'inside', withoutEnlargement: true });
-    }
-    const out = await img.webp({ quality: opts.quality }).toBuffer({ resolveWithObject: true });
-    return { data: out.data, width: out.info?.width ?? null, height: out.info?.height ?? null };
-  } catch {
-    return null;
-  }
-}
-
-/** `s` as a LIKE pattern that matches only itself (escapes \, % and _). */
-function likeLiteral(s: string): string {
-  return s.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 /**
@@ -1149,9 +1084,9 @@ async function rewriteFileReferences(
  * space, then repoint all references so URLs stay valid and the file's
  * "compressed" badge flips. This is the explicit, on-demand counterpart
  * to the periodic same-format sweep — and the backstop for any image
- * that bypassed client-side compression. `sharp` is loaded lazily; if
- * it's missing the action fails with a clear message and nothing else is
- * affected. Writes atomically (tmp + rename) and only commits if smaller.
+ * that bypassed client-side compression. Without zk-media the action fails
+ * with a clear message and nothing else is affected. Writes atomically
+ * (tmp + rename) and only commits if smaller.
  *
  * Runs under the file's lock (withStoredFileLock) from the moment it looks
  * for the file until the references are rewritten: the one-time re-key
@@ -1184,24 +1119,22 @@ async function compressStorageItemLocked(
   const dir = key ? path.join(idDir, key) : idDir;
 
   const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
-  const SUPPORTED = ['png', 'jpg', 'jpeg', 'webp', 'tiff', 'tif'];
+  const SUPPORTED = ['png', 'jpg', 'jpeg', 'webp'];
   if (!SUPPORTED.includes(ext)) {
-    throw new Error('Only PNG, JPEG, WebP, and TIFF images can be compressed');
+    throw new Error('Only PNG, JPEG and WebP images can be compressed');
   }
 
   const filePath = path.join(dir, name);
   const before = (await fs.stat(filePath)).size;
 
-  const sharp = await loadSharp();
-  if (!sharp) {
-    throw new Error('Image compression is unavailable on this server (sharp not installed)');
+  if (!canShrinkPictures()) {
+    throw new Error('Image compression is unavailable on this server (zk-media is not installed)');
   }
 
-  const webp = await encodeWebp(
-    filePath,
-    { maxDim: opts?.maxDimension ?? 1920, quality: opts?.quality ?? 80 },
-    sharp,
-  );
+  const webp = await toWebp(await fs.readFile(filePath), {
+    side: opts?.maxDimension ?? 1920,
+    quality: opts?.quality ?? 80,
+  });
   // null = animated or a decode failure → leave it untouched.
   if (!webp) return { changed: false, beforeBytes: before, afterBytes: before };
   // No size win (already-optimal webp) → keep the original bytes.

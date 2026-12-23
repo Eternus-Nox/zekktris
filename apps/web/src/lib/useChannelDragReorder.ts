@@ -125,8 +125,8 @@ export function useChannelDragReorder({
   // can check it and swallow the synthetic click that the browser
   // fires on `<a>`/`<Link>` elements following a pointerup. The
   // document-level capture-phase suppressor in onPointerUp catches
-  // most cases, but React Router's `<Link>` plays tricks with
-  // pointer/click events that occasionally evade it; this ref is a
+  // most cases, but the click of a `<Link>` occasionally evades it;
+  // this ref is a
   // belt-and-suspenders guard the components opt into. Reset to
   // false after a short timeout — a single click is all we need to
   // swallow.

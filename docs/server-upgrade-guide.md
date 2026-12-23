@@ -425,7 +425,7 @@ sed -i 's/^BOOTSTRAP_ADMIN_EMAIL=.*/BOOTSTRAP_ADMIN_EMAIL=/' .env
 
 **You should see:** 1: 1 or more. Only then run 3. Afterwards 2 prints 'BOOTSTRAP_ADMIN_EMAIL empty', or nothing if the line never existed.
 
-**If not:** 1 prints 0: do NOT run 3. After the update, promote your own account (new code only): $DC exec -w /app/apps/api api node --import tsx/esm scripts/create-admin.ts --email '<your account email>' --promote-unverified. --promote-unverified also marks the address verified; an existing account keeps its password and is asked for none. Without it, an unverified account is refused.
+**If not:** 1 prints 0: do NOT run 3. After the update, promote your own account (new code only): $DC exec api zekktris create-admin --email '<your account email>' --promote-unverified. --promote-unverified also marks the address verified; an existing account keeps its password and is asked for none. Without it, an unverified account is refused.
 
 ### 13. Email (SMTP via Resend): nothing to change, but record a baseline
 
@@ -545,14 +545,14 @@ git -c safe.directory="$PWD" diff --name-only --diff-filter=A HEAD origin/master
 
 *Applies to:* All eras
 
-**Why:** The update builds new api and proxy images inside docker.img. The preflight test also restores a full copy of the database into a temporary container there. A failed build is safe, because nothing restarts, but it wastes the window. The build pulls caddy:2.11.4-alpine (new for Era 1a/1b), node:20-alpine and the docker/dockerfile:1.7 frontend from Docker Hub, which limits anonymous pulls. Pulling them a day ahead changes nothing that runs. The Unraid web terminal kills a running command when its tab closes.
+**Why:** The update builds new api and proxy images inside docker.img. The preflight test also restores a full copy of the database into a temporary container there. A failed build is safe, because nothing restarts, but it wastes the window. The build pulls caddy:2.11.4-alpine (new for Era 1a/1b), node:26-alpine, rust:1.100-alpine and the docker/dockerfile:1.7 frontend from Docker Hub, which limits anonymous pulls. Pulling them a day ahead changes nothing that runs. The Unraid web terminal kills a running command when its tab closes.
 
 ```
 df -h /var/lib/docker | tail -1; du -sh "$DB"
 ```
 
 ```
-docker pull caddy:2.11.4-alpine && docker pull node:20-alpine && docker pull docker/dockerfile:1.7
+docker pull caddy:2.11.4-alpine && docker pull node:26-alpine && docker pull rust:1.100-alpine && docker pull docker/dockerfile:1.7
 ```
 
 ```
@@ -698,7 +698,7 @@ docker exec zekktris-db pg_dump -U commune -d commune -Fc | docker exec -i zk-sc
 *PF8 (the new api's 13 startup checks and migrations, on the copy):*
 
 ```
-$DC run --rm --no-deps -T --name zk-preflight-checks -e DATABASE_URL=postgres://commune:scratch@zk-scratch-db:5432/commune -e REDIS_URL= -e UPLOAD_DIR=/tmp/zk-preflight-uploads --entrypoint node api --import tsx/esm --input-type=module -e 'const u = process.env.DATABASE_URL || ""; if (u.includes("@zk-scratch-db:5432/") === false) { console.log("STOPPED: not the scratch copy"); process.exit(2); } const m = await import("./src/startup-checks.ts"); await m.runStartupChecks(); process.exit(0);' 2>&1 | grep -vE '^[{}]|^  [a-z_]+: '
+$DC run --rm --no-deps -T --name zk-preflight-checks -e DATABASE_URL=postgres://commune:scratch@zk-scratch-db:5432/commune -e REDIS_URL= -e UPLOAD_DIR=/tmp/zk-preflight-uploads --entrypoint zekktris api check 2>&1 | grep -vE '^[{}]|^  [a-z_]+: '
 ```
 
 *PF9 (remove the copy and its data):*
@@ -710,12 +710,12 @@ docker rm -fv zk-scratch-db; docker ps -a --filter name=zk- --format '{{.Names}}
 *PF-lite (ONLY if item 18 showed too little room for PF5–PF8; it checks the settings but not the migrations):*
 
 ```
-$DC run --rm --no-deps -T --name zk-preflight-env --entrypoint node api --import tsx/esm --input-type=module -e 'const { env } = await import("./src/env.ts"); const k = env.LIVEKIT_API_KEY || "", s = env.LIVEKIT_API_SECRET || ""; const bad = []; if ((k ? 1 : 0) + (s ? 1 : 0) === 1) bad.push("LIVEKIT-HALF-SET"); if (["devkey", "APIAMD7Sj5psuK4"].includes(k) || s === "devsecret-do-not-use-in-production-32chars") bad.push("LIVEKIT-PUBLISHED"); if (env.JWT_SECRET.length < 32 || env.JWT_REFRESH_SECRET.length < 32) bad.push("JWT-TOO-SHORT"); console.log(bad.length ? "PREFLIGHT-FAIL " + bad.join(" ") : "PREFLIGHT-ENV-OK"); process.exit(bad.length ? 1 : 0);'
+$DC run --rm --no-deps -T --name zk-preflight-env --entrypoint zekktris api check --settings
 ```
 
-**You should see:** PF1: for both api and proxy, built= differs from running=, and the entrypoint is ["/sbin/tini","--","/usr/local/bin/zekktris-api-entrypoint"]. PF2: four lines, cloudflare, none, :5550 (or your SITE_ADDRESS) and 5550 (or your HTTP_PORT). PF3: 'Valid configuration'. PF4: only LK-CHECKED. PF5: NET=<project>_zekktris, then a long container id. PF6: SCRATCH-READY. PF7: pg_restore prints nothing, or only warnings. The last line equals your ledger from I2/item 4. PF8: '[ 1/13] … ✓' through '[13/13] … ✓'. Check that '[ 5/13] Database connection' shows 'zk-scratch-db:5432/commune (Postgres 16.…)', which proves it used the copy. '[ 6/13] Database migrations … ✓' is followed by 'applied/verified in <N>ms', which is how long the first boot's migrations will take on your data. '[ 7/13] … 23 tables present, <your count + 9/8/7> migration(s) applied'. '[11/13] Voice / video (LiveKit)' shows 'configured (…)' or 'skipped'. The last lines read 'All 13 checks passed in …ms — starting HTTP server': the words are the report's fixed text, and this one-off exits right there and serves nothing. A line like 'APNs: cannot read …' only matters if you use iOS push. PF9: 'zk-scratch-db', then nothing. PF-lite: PREFLIGHT-ENV-OK.
+**You should see:** PF1: for both api and proxy, built= differs from running=, and the entrypoint is ["/sbin/tini","--","/usr/local/bin/zekktris-api-entrypoint"]. PF2: four lines, cloudflare, none, :5550 (or your SITE_ADDRESS) and 5550 (or your HTTP_PORT). PF3: 'Valid configuration'. PF4: only LK-CHECKED. PF5: NET=<project>_zekktris, then a long container id. PF6: SCRATCH-READY. PF7: pg_restore prints nothing, or only warnings. The last line equals your ledger from I2/item 4. PF8: '[ 1/13] … ✓' through '[13/13] … ✓'. Check that '[ 5/13] Database connection' shows 'zk-scratch-db:5432/commune (Postgres 16.…)', which proves it used the copy. '[ 6/13] Database migrations … ✓' is followed by 'applied/verified in <N>ms', which is how long the first boot's migrations will take on your data. '[ 7/13] … 23 tables present, <your count + 9/8/7> migration(s) applied'. '[11/13] Voice / video (LiveKit)' shows 'configured (…)' or 'skipped'. The last lines read 'All 13 checks passed in …ms'. A line like 'APNs: cannot read …' only matters if you use iOS push. PF9: 'zk-scratch-db', then nothing. PF-lite: 'All 5 checks passed in …ms'.
 
-**If not:** PF1: built= equals running=, or an old entrypoint: the build did not run or failed. Run '$DC build api proxy' again and read its last lines. PF2 or PF3 'File to import not found … edge-<value>.servers' or '<value>.global': EDGE_PROXY or TLS_MODE is misspelt or has a CR. Fix .env (items 6 and 7) and repeat PF2/PF3; nothing is running yet, so no restart is needed. PF4 MISSING-…: item 10's fix (LIVEKIT_IMAGE_TAG=v1.9.12), then repeat PF4. PF6 without SCRATCH-READY, or PF7 failing on space: run PF9 and use PF-lite. PF8 'STOPPED: not the scratch copy': nothing ran. Copy the command again exactly. PF8 '✗ Invalid environment configuration:' with '  - NAME: message' lines, or a check marked ✗ with the reason on the next line: fix that setting in .env (items 3–7), then repeat PF8. The copy already holds the migrations now, so PF8's step 6 will be quick on a repeat; to time the migrations again, run PF9 and PF5–PF8 again. PF8 'applied/verified in' above 60000ms (types A/B): STOP and ask (item 4). Leftover one-off containers after a Ctrl-C: docker ps -a --filter name=zk- --format '{{.Names}}', then docker rm -fv <name>. Always finish with PF9 before the restart: the copy holds all your data.
+**If not:** PF1: built= equals running=, or an old entrypoint: the build did not run or failed. Run '$DC build api proxy' again and read its last lines. PF2 or PF3 'File to import not found … edge-<value>.servers' or '<value>.global': EDGE_PROXY or TLS_MODE is misspelt or has a CR. Fix .env (items 6 and 7) and repeat PF2/PF3; nothing is running yet, so no restart is needed. PF4 MISSING-…: item 10's fix (LIVEKIT_IMAGE_TAG=v1.9.12), then repeat PF4. PF6 without SCRATCH-READY, or PF7 failing on space: run PF9 and use PF-lite. PF8 '✗ Invalid environment configuration:' with '  - NAME: message' lines, or a check marked ✗ with the reason on the next line: fix that setting in .env (items 3–7), then repeat PF8. The copy already holds the migrations now, so PF8's step 6 will be quick on a repeat; to time the migrations again, run PF9 and PF5–PF8 again. PF8 'applied/verified in' above 60000ms (types A/B): STOP and ask (item 4). Leftover one-off containers after a Ctrl-C: docker ps -a --filter name=zk- --format '{{.Names}}', then docker rm -fv <name>. Always finish with PF9 before the restart: the copy holds all your data.
 
 ## Part 4 — The switch-over
 
@@ -1373,9 +1373,9 @@ docker rm -fv zk-scratch-db 2>/dev/null; crontab "$PRE/crontab-before.txt" && rm
 
 - 4. The site really answers through the tunnel: curl -sL -o /dev/null -w '%{http_code}\n' https://www.zekktris.com/ → 200; same for https://zekktris.com/ → 200. curl -s https://www.zekktris.com/health → {"status":"ok","uptimeSeconds":<small>,"version":"unknown"}. curl -s -o /dev/null -w '%{http_code}\n' https://www.zekktris.com/api/v1/billing/status → 404 (only the new code answers 404). A 502 that lasts: the tunnel Service points at the old container address (item 9). Change it to http://localhost:<HTTP_PORT> or http://<LAN IP>:<HTTP_PORT> in Cloudflare.
 
-- 5. Startup checks and migrations: docker logs zekktris-api 2>&1 | grep -E 'applied/verified in|tables present|checks passed|failed in' → 'applied/verified in …ms', '23 tables present, <item-4 count + 9, 8 or 7> migration(s) applied', and 'All 13 checks passed in …ms — starting HTTP server'. Then the item-4 ledger query → <that same count>|1785377930000. The max must be exactly 1785377930000; the count depends on where your database started. Columns: docker exec zekktris-db psql -U commune -d commune -tAc "SELECT table_name||'.'||column_name FROM information_schema.columns WHERE table_schema='public' AND column_name IN ('chosen_status','chosen_status_auto','muted_at','e2ee_purge_proof_hash','moved_from_channel_id','expire_after_seconds') ORDER BY 1" → 6 lines: channels.e2ee_purge_proof_hash, messages.expire_after_seconds, users.chosen_status, users.chosen_status_auto, users.muted_at, voice_states.moved_from_channel_id.
+- 5. Startup checks and migrations: docker logs zekktris-api 2>&1 | grep -E 'applied/verified in|tables present|checks passed|failed in' → 'applied/verified in …ms', '23 tables present, <item-4 count + 9, 8 or 7> migration(s) applied', and 'All 13 checks passed in …ms'. Then the item-4 ledger query → <that same count>|1785377930000. The max must be exactly 1785377930000; the count depends on where your database started. Columns: docker exec zekktris-db psql -U commune -d commune -tAc "SELECT table_name||'.'||column_name FROM information_schema.columns WHERE table_schema='public' AND column_name IN ('chosen_status','chosen_status_auto','muted_at','e2ee_purge_proof_hash','moved_from_channel_id','expire_after_seconds') ORDER BY 1" → 6 lines: channels.e2ee_purge_proof_hash, messages.expire_after_seconds, users.chosen_status, users.chosen_status_auto, users.muted_at, voice_states.moved_from_channel_id.
 
-- 6. The api no longer runs as root: docker top zekktris-api -eo pid,uid,args | grep -v tini | grep 'node --import' → '<pid> 1000 node --import tsx/esm src/index.ts'. Without the filter you would also see tini's line, '0 /sbin/tini -- /usr/local/bin/zekktris-api-entrypoint node --import tsx/esm src/index.ts'. tini stays root by design and is normal. Only a '0 node --import …' line means it fell back to root. docker logs zekktris-api 2>&1 | grep api-entrypoint → at most the 'handing/handed /data/control/requests' lines; never 'running as root as before' or 'could not hand'.
+- 6. The api no longer runs as root: docker top zekktris-api -eo pid,uid,args | grep -v tini | grep 'bin/index.js' → '<pid> 1000 node --enable-source-maps bin/index.js'. Without the filter you would also see tini's line, '0 /sbin/tini -- /usr/local/bin/zekktris-api-entrypoint node --enable-source-maps bin/index.js'. tini stays root by design and is normal. Only a '0 node …' line means it fell back to root. docker logs zekktris-api 2>&1 | grep api-entrypoint → at most the 'handing/handed /data/control/requests' lines; never 'running as root as before' or 'could not hand'.
 
 - 7. Real visitor addresses: open https://www.zekktris.com in a browser, then ./scripts/doctor.sh 2>&1 | grep -A1 '^Client IP' → '✓ the API sees the real visitor address (<your public IP>)'.
 
@@ -1395,7 +1395,7 @@ docker rm -fv zk-scratch-db 2>/dev/null; crontab "$PRE/crontab-before.txt" && rm
 
 - 15. Stripe close-out (Era 1a, or 444fc62, or any era where item 20 found live rows): with billing/status returning 404, cancel every saved sub_… ID in the Stripe dashboard (live mode), delete the webhook endpoint ending in /api/v1/billing/webhook (live and test mode), and roll the secret key. Every era, then: sed -i -E '/^STRIPE_(SECRET_KEY|WEBHOOK_SECRET)=/d' .env; grep -c '^STRIPE_' .env → 0. No restart is needed (the new compose no longer passes them). The item-20 live-row count → 0.
 
-- 16. Admin: the item-12 admin count → 1 or more. If 0: $DC exec -w /app/apps/api api node --import tsx/esm scripts/create-admin.ts --email '<your account email>' --promote-unverified.
+- 16. Admin: the item-12 admin count → 1 or more. If 0: $DC exec api zekktris create-admin --email '<your account email>' --promote-unverified.
 
 - 17. If the LiveKit Cloud key APIAMD7Sj5psuK4 still exists in any LiveKit Cloud project, delete it there.
 

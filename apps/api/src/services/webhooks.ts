@@ -234,9 +234,9 @@ export async function deleteWebhook(webhookId: bigint, actorId: bigint): Promise
   // Drop the avatar file too if it was CDN-hosted, so deleting a webhook
   // doesn't leave its picture orphaned on disk.
   if (wh.avatarUrl) {
-    const { parseCdnAttachmentId, deleteAttachmentFile } = await import('./uploads');
+    const { parseCdnAttachmentId, deleteUnusedFiles } = await import('./uploads');
     const id = parseCdnAttachmentId(wh.avatarUrl);
-    if (id !== null) void deleteAttachmentFile(id);
+    if (id !== null) void deleteUnusedFiles([id]);
   }
   await writeAudit({
     guildId: wh.guildId,
@@ -283,9 +283,9 @@ export async function patchWebhook(input: PatchWebhookInput): Promise<schema.Web
   // old image on disk. External (http) avatar URLs aren't ours to delete —
   // parseCdnAttachmentId returns null for those, so they're left alone.
   if ('avatarUrl' in update && wh.avatarUrl && wh.avatarUrl !== updated.avatarUrl) {
-    const { parseCdnAttachmentId, deleteAttachmentFile } = await import('./uploads');
+    const { parseCdnAttachmentId, deleteUnusedFiles } = await import('./uploads');
     const priorId = parseCdnAttachmentId(wh.avatarUrl);
-    if (priorId !== null) void deleteAttachmentFile(priorId);
+    if (priorId !== null) void deleteUnusedFiles([priorId]);
   }
 
   await writeAudit({

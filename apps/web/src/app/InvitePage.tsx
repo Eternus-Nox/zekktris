@@ -25,11 +25,12 @@
  */
 
 import { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from '../lib/router';
 import { ApiError, type InvitePreview } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { UserPlus, ExternalLink } from '../lib/icons';
+import { Banner } from './Banner';
 
 export function InvitePage() {
   const { code } = useParams<{ code: string }>();
@@ -171,19 +172,7 @@ export function InvitePage() {
           </span>
         </a>
       )}
-      {/* Banner — 16:9 to match the in-app guild banner shape on the
-          channel list. Falls back to a tinted block when no banner
-          is set. object-cover for a polished marketing-card feel. */}
-      <div className={`mb-5 rounded-lg aspect-[16/9] ${preview.guild.bannerUrl ? '' : tone} overflow-hidden`}>
-        {preview.guild.bannerUrl && (
-          <img
-            src={preview.guild.bannerUrl}
-            alt=""
-            className="w-full h-full object-cover"
-            draggable={false}
-          />
-        )}
-      </div>
+      <Banner src={preview.guild.bannerUrl} className="mb-5 rounded-lg" />
       <div className="flex items-center gap-3 mb-4">
         {preview.guild.iconUrl ? (
           <img

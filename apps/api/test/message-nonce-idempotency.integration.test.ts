@@ -13,7 +13,6 @@
 import { describe, it, expect, afterAll, afterEach, vi } from 'vitest';
 import { Hono } from 'hono';
 import { and, eq, inArray, sql } from 'drizzle-orm';
-import sharp from 'sharp';
 import { db, client, schema } from '../src/db';
 import { messagesRouter } from '../src/routes/messages';
 import { errorHandler } from '../src/middleware';
@@ -37,6 +36,7 @@ import {
   Permissions as P,
 } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { png as makePng } from './helpers/pictures';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -81,7 +81,7 @@ async function postFile(authorization: string, channelId: bigint, payload: Recor
 }
 
 async function postImage(authorization: string, channelId: bigint, payload: Record<string, unknown>): Promise<Sent> {
-  const png = await sharp({ create: { width: 64, height: 48, channels: 3, background: '#3a7' } }).png().toBuffer();
+  const png = makePng(64, 48);
   const fd = new FormData();
   fd.append('payload_json', JSON.stringify(payload));
   fd.append('files[0]', new File([new Uint8Array(png)], 'photo.png', { type: 'image/png' }));

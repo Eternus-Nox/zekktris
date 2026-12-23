@@ -18,27 +18,10 @@
  *   - After a reset that reclaimed a never-verified account, the notice of
  *     what went lists counts only, for an owner who simply forgot a password.
  *
- * nodemailer is swapped for a recorder; SMTP settings are filled in before the
- * env module is first imported.
+ * They go to a mail server of the test's own (helpers/mailServer.ts) and are
+ * read back from what arrived there.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-
-const { sent } = vi.hoisted(() => {
-  process.env.SMTP_HOST ||= 'smtp.example.com';
-  process.env.SMTP_FROM ||= 'no-reply@example.com';
-  return { sent: [] as Array<{ to: string; subject: string; text: string; html?: string }> };
-});
-
-vi.mock('nodemailer', () => ({
-  default: {
-    createTransport: () => ({
-      sendMail: async (m: { to: string; subject: string; text: string; html?: string }) => {
-        sent.push(m);
-      },
-    }),
-  },
-}));
-
+import { describe, it, expect, afterAll, beforeAll, beforeEach } from 'vitest';
 import { env } from '../src/env';
 import {
   mailErrorForLog,
@@ -50,9 +33,37 @@ import {
   sendParentLinkInvitationEmail,
   sendResetRemovalsNotice,
 } from '../src/services/email';
+import { startMailServer, type TestMailServer } from './helpers/mailServer';
+import { readMail } from './helpers/readMail';
 
+/** The mails as their recipients read them. */
+const sent: Array<{ to: string; subject: string; text: string; html: string | null }> = [];
+let server: TestMailServer;
+
+beforeAll(async () => {
+  server = await startMailServer({
+    answer: (line) => {
+      if (line === '.') {
+        const { to, message } = server.mails.at(-1)!;
+        const { header, text, html } = readMail(message);
+        sent.push({ to, subject: header('Subject'), text, html });
+      }
+      return undefined;
+    },
+  });
+  Object.assign(env, {
+    SMTP_HOST: '127.0.0.1',
+    SMTP_PORT: server.port,
+    SMTP_SECURE: false,
+    SMTP_FROM: 'no-reply@example.com',
+  });
+});
 beforeEach(() => {
   sent.length = 0;
+});
+afterAll(async () => {
+  expect(server.wrongs).toEqual([]);
+  await server.close();
 });
 
 describe('guardian invitation email', () => {

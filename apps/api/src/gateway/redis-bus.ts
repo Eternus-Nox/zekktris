@@ -36,10 +36,10 @@
  * ignores them.
  */
 
-import Redis from 'ioredis';
 import { randomUUID } from 'node:crypto';
 import { jsonReplacer } from './connection';
 import { log } from '../log';
+import { Redis } from '../lib/redis';
 import { InMemoryEventBus, type EventBus, type PublishedEvent } from './bus';
 import type { Audience } from './types';
 
@@ -57,7 +57,7 @@ type WireAudience =
   | { kind: 'user'; userId: string }
   | { kind: 'dmRecipient'; userId: string; channelId: string }
   | { kind: 'guild'; guildId: string }
-  | { kind: 'channel'; channelId: string; guildId: string | null }
+  | { kind: 'channel'; channelId: string; guildId: string | null; butNot?: string }
   | { kind: 'users'; userIds: string[] }
   | {
       kind: 'presence';
@@ -81,6 +81,7 @@ export function encodeAudience(a: Audience): WireAudience {
         kind: 'channel',
         channelId: a.channelId.toString(),
         guildId: a.guildId === null ? null : a.guildId.toString(),
+        ...(a.butNot === undefined ? {} : { butNot: a.butNot.toString() }),
       };
     case 'users':
       return { kind: 'users', userIds: a.userIds.map((id) => id.toString()) };
@@ -116,6 +117,7 @@ export function decodeAudience(a: WireAudience): Audience {
         kind: 'channel',
         channelId: BigInt(a.channelId),
         guildId: a.guildId === null ? null : BigInt(a.guildId),
+        ...(a.butNot === undefined ? {} : { butNot: BigInt(a.butNot) }),
       };
     case 'users':
       return { kind: 'users', userIds: a.userIds.map((id) => BigInt(id)) };
@@ -177,16 +179,16 @@ export function deserializeEvent(raw: string): {
 
 // ── Bus ──────────────────────────────────────────────────────────────────────
 
-/** The subset of an ioredis client this bus uses. Lets tests inject fakes. */
+/** The part of lib/redis.ts this bus uses. Lets tests inject fakes. */
 export interface RedisLike {
   publish(channel: string, message: string): Promise<unknown> | unknown;
   subscribe(channel: string): Promise<unknown> | unknown;
   on(event: 'message', listener: (channel: string, message: string) => void): unknown;
   quit?(): Promise<unknown> | unknown;
-  /** Liveness probe (ioredis exposes this). Optional so fakes need not. */
+  /** Liveness probe. Optional so fakes need not. */
   ping?(): Promise<unknown> | unknown;
-  /** Connection state (ioredis: 'ready' when commands can be sent). Optional
-   *  so fakes need not; absent is treated as ready. */
+  /** Connection state: 'ready' when commands can be sent. Optional so fakes
+   *  need not; absent is treated as ready. */
   readonly status?: string;
 }
 
@@ -211,12 +213,17 @@ export class RedisEventBus implements EventBus {
   private count = 0;
   private ticking: ReturnType<typeof setInterval> | null = null;
 
+  private readonly pub: RedisLike;
+  /** Null for a process that holds no connections: it has nobody to tell. */
+  private readonly sub: RedisLike | null;
+
   constructor(
-    private readonly pub: RedisLike,
-    /** Null for a process that holds no connections: it has nobody to tell. */
-    private readonly sub: RedisLike | null,
+    pub: RedisLike,
+    sub: RedisLike | null,
     opts: RedisEventBusOptions = {},
   ) {
+    this.pub = pub;
+    this.sub = sub;
     this.instanceId = opts.instanceId ?? randomUUID();
     this.channel = opts.channel ?? CHANNEL;
     this.onError = opts.onError;
@@ -358,17 +365,17 @@ export class RedisEventBus implements EventBus {
 }
 
 /**
- * Build a RedisEventBus backed by two real ioredis connections (pub/sub mode
- * requires a dedicated subscriber connection). Error listeners are attached so
- * a connection blip emits to `onError` instead of crashing the process; ioredis
- * reconnects automatically.
+ * Build a RedisEventBus backed by two real connections (pub/sub mode requires
+ * a dedicated subscriber connection). What goes wrong with them is reported to
+ * `onError`; they reconnect by themselves.
  *
  * The publisher matches every other Redis client in the API: no offline queue
- * and a hard per-command timeout. With ioredis defaults, every publish issued
- * during an outage (one per message, typing and presence event) would be
- * buffered in memory without bound and flushed late on reconnect. The
- * subscriber keeps the defaults: it issues one SUBSCRIBE, which ioredis
- * replays on reconnect. `publishOnly` leaves it out.
+ * and a hard per-command timeout. With a queue, every publish issued during an
+ * outage (one per message, typing and presence event) would be buffered in
+ * memory without bound and flushed late on reconnect. The subscriber has one,
+ * and no limit to its retries: it issues one SUBSCRIBE, which waits for the
+ * first connection, and the client repeats it on every later one.
+ * `publishOnly` leaves it out.
  */
 export function createRedisEventBus(
   url: string,

@@ -15,7 +15,7 @@
  * server-config issue.
  */
 
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 
 export interface ReactionRoleListItem {
@@ -52,7 +52,8 @@ export async function listForGuild(guildId: bigint): Promise<ReactionRoleListIte
   const rows = await db
     .select()
     .from(schema.reactionRoles)
-    .where(eq(schema.reactionRoles.guildId, guildId));
+    .where(eq(schema.reactionRoles.guildId, guildId))
+    .orderBy(asc(schema.reactionRoles.createdAt), asc(schema.reactionRoles.messageId), asc(schema.reactionRoles.emoji));
   return rows.map((r) => ({
     messageId: r.messageId.toString(),
     emoji: r.emoji,

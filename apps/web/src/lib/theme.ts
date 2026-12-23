@@ -55,10 +55,6 @@ export const THEMES: ThemeOption[] = [
 const KEY = 'zk-theme';
 const VALID = new Set<string>(THEMES.map((t) => t.id));
 
-// native.ts applies iOS chrome (status bar + alternate icon). It only touches
-// Capacitor inside functions, and imports back from here dynamically, so this
-// static import creates no eval-time cycle.
-import { applyNativeTheme } from './native';
 // Holds the rasterised mark for OS notifications (no imports of its own).
 import { setThemedIcon } from './themeIcon';
 
@@ -199,7 +195,6 @@ export function applyTheme(id: ThemeId): void {
   applyFavicon(opt);
   applyMetaThemeColor(opt);
   updateRasterIcons(opt);
-  applyNativeTheme(opt);
   try {
     localStorage.setItem(KEY, id);
   } catch {

@@ -17,10 +17,10 @@
 # unraid scale deployment that's fine; for ops this could split if needed.
 
 # ─── Stage 1: SPA build ────────────────────────────────────────────────────
-FROM node:20-alpine AS build
+FROM node:26-alpine AS build
 
-ENV PNPM_VERSION=9.12.0
-RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
+ENV PNPM_VERSION=12.30.1
+RUN npm install -g pnpm@${PNPM_VERSION}
 
 WORKDIR /app
 

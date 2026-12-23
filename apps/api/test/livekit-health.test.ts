@@ -3,16 +3,16 @@
  * runs (scripts/voice-health.ts), the line it prints, and the api's reader of
  * the guard's status file.
  *
- * No real SFU: the probe runs the real livekit-server-sdk client against a
+ * No real SFU: the probe runs the real client (src/lib/livekit.ts) against a
  * local HTTP server that answers like LiveKit's Twirp API (or refuses, hangs,
- * errors), so what's tested is the code path production takes — the SDK, its
- * timeout, the error shapes Node's fetch actually produces.
+ * errors), so what's tested is the code path production takes — the client,
+ * its timeout, the error shapes Node's fetch actually produces.
  *
  * The voice_states half is counted against whatever database is reachable;
  * its exact numbers are pinned down in voice-guard-admin.integration.test.ts,
  * inside a transaction other test files can't disturb.
  */
-import { describe, it, expect, afterAll, afterEach, beforeEach } from 'vitest';
+import { describe, it, expect, afterAll, afterEach, beforeEach, vi } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { execFileSync } from 'node:child_process';
@@ -20,8 +20,8 @@ import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TwirpError } from 'livekit-server-sdk';
 import { env } from '../src/env';
+import { TwirpError } from '../src/lib/livekit';
 import { classifyError, classifyErrorCode, withTimeout } from '../src/services/livekitDiagnostic';
 import {
   GUARD_STALE_AFTER_SEC,
@@ -47,13 +47,13 @@ describe('classifyErrorCode / classifyError (one classification, two readings)',
   const URL_SHOWN = 'http://host.docker.internal:7880';
 
   const cases: Array<{ name: string; err: () => Promise<unknown> | unknown; code: string; prose: string }> = [
-    { name: 'Twirp 401', err: () => new TwirpError('Unauthorized', 'invalid token', 401, 'unauthenticated'), code: 'auth', prose: 'rejected the credentials (HTTP 401)' },
-    { name: 'Twirp 403', err: () => new TwirpError('Forbidden', 'no permissions', 403, 'permission_denied'), code: 'auth', prose: 'rejected the credentials (HTTP 403)' },
-    { name: 'Twirp 404', err: () => new TwirpError('Not Found', 'bad route', 404, 'bad_route'), code: 'error', prose: 'returned 404 for the control API' },
-    { name: 'Twirp 503', err: () => new TwirpError('Service Unavailable', 'draining', 503, 'unavailable'), code: 'http5xx', prose: 'returned HTTP 503' },
-    { name: 'Twirp 502 from a proxy', err: () => new TwirpError('Bad Gateway', '<html>', 502), code: 'http5xx', prose: 'returned HTTP 502' },
+    { name: 'Twirp 401', err: () => new TwirpError('invalid token', 401, 'unauthenticated'), code: 'auth', prose: 'rejected the credentials (HTTP 401)' },
+    { name: 'Twirp 403', err: () => new TwirpError('no permissions', 403, 'permission_denied'), code: 'auth', prose: 'rejected the credentials (HTTP 403)' },
+    { name: 'Twirp 404', err: () => new TwirpError('bad route', 404, 'bad_route'), code: 'error', prose: 'returned 404 for the control API' },
+    { name: 'Twirp 503', err: () => new TwirpError('draining', 503, 'unavailable'), code: 'http5xx', prose: 'returned HTTP 503' },
+    { name: 'Twirp 502 from a proxy', err: () => new TwirpError('<html>', 502), code: 'http5xx', prose: 'returned HTTP 502' },
     // The SFU answered; "invalid" in its message is not a credentials problem.
-    { name: 'Twirp 400 "invalid room name"', err: () => new TwirpError('Bad Request', 'invalid room name', 400, 'invalid_argument'), code: 'error', prose: 'returned HTTP 400' },
+    { name: 'Twirp 400 "invalid room name"', err: () => new TwirpError('invalid room name', 400, 'invalid_argument'), code: 'error', prose: 'returned HTTP 400' },
     { name: 'fetch failed: ECONNREFUSED', err: () => fetchFailed('ECONNREFUSED'), code: 'refused', prose: 'Connection refused at' },
     {
       // `localhost` → one attempt per address, wrapped in an AggregateError
@@ -69,7 +69,7 @@ describe('classifyErrorCode / classifyError (one classification, two readings)',
       code: 'refused',
       prose: 'Connection refused at',
     },
-    { name: 'SDK requestTimeout (TimeoutError)', err: () => new DOMException('The operation was aborted due to timeout', 'TimeoutError'), code: 'timeout', prose: 'Timed out reaching' },
+    { name: 'the client’s own timeout (TimeoutError)', err: () => new DOMException('The operation was aborted due to timeout', 'TimeoutError'), code: 'timeout', prose: 'Timed out reaching' },
     { name: 'AbortError', err: () => new DOMException('This operation was aborted', 'AbortError'), code: 'timeout', prose: 'Timed out reaching' },
     {
       name: 'our withTimeout guard',
@@ -235,7 +235,7 @@ describe('probeVoiceHealth', () => {
     expect(h.tookMs).toBeGreaterThanOrEqual(0);
     expectDbHalf(h);
     expectNoSecrets(h, ['g11-c22', 'dm-c33', 'RM_1', 'turn-pw-1', 'turn-pw-2']);
-    // The real SDK path: ListRooms, signed with our key (a JWT, not the secret).
+    // The real client's path: ListRooms, signed with our key (a JWT, not the secret).
     expect(sfu.requests).toHaveLength(1);
     expect(sfu.requests[0]!.path).toBe('/twirp/livekit.RoomService/ListRooms');
     expect(sfu.requests[0]!.authorization).toMatch(/^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
@@ -288,17 +288,22 @@ describe('probeVoiceHealth', () => {
   });
 
   it('an SFU that never answers is a timeout, within the probe budget', async () => {
-    sfu = await fakeSfu(() => {
+    let hungUp = false;
+    sfu = await fakeSfu((_req, res) => {
       /* accept, never answer */
+      res.on('close', () => (hungUp = true));
     });
     env.LIVEKIT_HTTP_URL = sfu.url;
     const started = Date.now();
     const h = await probeVoiceHealth();
     expect(h.sfu).toBe('timeout');
     expect(h.participants).toBeNull();
-    // The SDK's own 3 s abort (SFU_ADMIN_CLIENT_OPTIONS), well inside the
+    // The client's own 3 s abort (SFU_ADMIN_CLIENT_OPTIONS), well inside the
     // CLI's 8 s cap.
+    expect(Date.now() - started).toBeGreaterThan(2500);
     expect(Date.now() - started).toBeLessThan(5000);
+    // It hung up, too. The probe's own guard would only have stopped waiting.
+    await vi.waitFor(() => expect(hungUp).toBe(true));
     expectDbHalf(h);
   });
 

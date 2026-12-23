@@ -34,8 +34,8 @@
  */
 
 import { isIPv6 } from 'node:net';
-import Redis from 'ioredis';
 import { env } from '../env';
+import { Redis } from './redis';
 import { ipRateLimitKey } from './request';
 
 interface Bucket {
@@ -45,7 +45,7 @@ interface Bucket {
 
 export type ConsumeResult = { ok: true } | { ok: false; retryAfterMs: number };
 
-/** The minimal ioredis surface this module uses. Lets tests inject a fake. */
+/** The part of lib/redis.ts this module uses. Lets tests inject a fake. */
 export interface RateLimitRedis {
   eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
   del(...keys: string[]): Promise<unknown>;
@@ -75,8 +75,8 @@ function getRedis(): RateLimitRedis | null {
   redisInit = true;
   if (env.REDIS_URL) {
     // The fail-open guarantee above depends on commands REJECTING when Redis
-    // is unhealthy. With ioredis defaults (offline queue on, unlimited
-    // retries) a command issued during an outage is queued indefinitely —
+    // is unhealthy. With the offline queue on and unlimited retries a
+    // command issued during an outage is queued indefinitely —
     // `await eval` neither resolves nor rejects, and every limited endpoint
     // (login, register, …) hangs instead of failing open. So: no offline
     // queue (reject immediately while disconnected), one retry, and a hard
@@ -88,8 +88,7 @@ function getRedis(): RateLimitRedis | null {
       lazyConnect: false,
     });
     // Swallow connection-level errors; per-op try/catch handles request-time
-    // failures (fail open). Without this listener a transient blip would emit
-    // an unhandled 'error' event and crash the process.
+    // failures (fail open).
     client.on('error', () => {});
     redisClient = client;
   } else {
@@ -108,13 +107,21 @@ export class RateLimiter {
   private buckets = new Map<string, Bucket>();
   private lastSweep = 0;
 
+  private readonly maxCount: number;
+  private readonly windowMs: number;
+  /** Unique namespace so this limiter's Redis keys don't collide with
+  *  another's. Defaults to the limit shape if omitted (back-compat). */
+  private readonly name: string;
+
   constructor(
-    private readonly maxCount: number,
-    private readonly windowMs: number,
-    /** Unique namespace so this limiter's Redis keys don't collide with
-     *  another's. Defaults to the limit shape if omitted (back-compat). */
-    private readonly name: string = `rl-${maxCount}-${windowMs}`,
-  ) {}
+    maxCount: number,
+    windowMs: number,
+    name: string = `rl-${maxCount}-${windowMs}`,
+  ) {
+    this.maxCount = maxCount;
+    this.windowMs = windowMs;
+    this.name = name;
+  }
 
   private redisKey(key: string): string {
     return `zekktris:ratelimit:${this.name}:${key}`;

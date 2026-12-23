@@ -39,6 +39,7 @@ import {
   checkMessage,
   checkTimeBudget,
   compiledPatternCount,
+  foldCase,
   messageMatchesPatterns,
 } from '../src/services/automod';
 
@@ -75,7 +76,8 @@ function regexOnly(content: string, patterns: string[]): boolean {
   return patterns.some((raw) => {
     const pat = raw.trim();
     if (pat.length === 0) return false;
-    return new RegExp(`\\b${pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(content);
+    const word = pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])${word}(?![\\p{L}\\p{M}\\p{N}_])`, 'iu').test(content);
   });
 }
 
@@ -137,6 +139,32 @@ describe('word_blocklist matching', () => {
       expect(messageMatchesPatterns(content, [pattern]), JSON.stringify({ content, pattern })).toBe(want);
     }
     expect(matches).toBeGreaterThan(1_000);
+  });
+
+  it('finds words of every language', () => {
+    expect(messageMatchesPatterns('un café noir', ['CAFÉ'])).toBe(true);
+    expect(messageMatchesPatterns('это Слово тут', ['слово'])).toBe(true);
+    expect(messageMatchesPatterns('I like c++ a lot', ['c++'])).toBe(true);
+    expect(messageMatchesPatterns('caféteria', ['café'])).toBe(false);
+  });
+
+  it('never rules out what the regex would find: every letter with case', () => {
+    const letters: string[] = [];
+    for (let c = 0x80; c < 0x20000; c++) {
+      if (c < 0xd800 || c > 0xdfff) {
+        const ch = String.fromCodePoint(c);
+        if (/[\p{CWCF}\p{CWL}\p{CWU}\p{CWT}]/u.test(ch)) letters.push(ch);
+      }
+    }
+    for (let c = 0x41; c < 0x7b; c++) letters.push(String.fromCharCode(c));
+    expect(letters.length).toBeGreaterThan(2_500);
+    const all = letters.join('');
+    const missed: string[] = [];
+    for (const ch of letters) {
+      const same = all.match(new RegExp(ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu')) ?? [];
+      for (const other of same) if (foldCase(other) !== foldCase(ch)) missed.push(`${ch} ${other}`);
+    }
+    expect(missed).toEqual([]);
   });
 
   it('runs a regex only for the patterns the folded message contains', async () => {

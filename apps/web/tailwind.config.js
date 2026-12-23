@@ -17,6 +17,10 @@ export default {
       lg: '1024px',
       xl: '700px',
       '2xl': '1536px',
+      /* The member list gets a column of its own. Below, it slides in over
+         the chat: docked at 700px, it left the chat 52 pixels. After xl,
+         because the later one wins where both apply. */
+      wide: '1000px',
     },
     extend: {
       colors: {

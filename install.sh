@@ -422,8 +422,7 @@ admin_password_collect() {
 admin_account_create() {
     local out rc mode="" existing_ok=0
     if [[ -z "$ADMIN_EMAIL" ]]; then
-        rc=0; out="$($COMPOSE exec -T -e LOG_LEVEL=warn -w /app/apps/api api \
-            node --import tsx/esm scripts/create-admin.ts --check 2>&1)" || rc=$?
+        rc=0; out="$($COMPOSE exec -T -e LOG_LEVEL=warn api zekktris create-admin --check 2>&1)" || rc=$?
         [[ $rc -eq 3 ]] || return 0   # has an admin (or can't tell: leave it)
         step "This server has no admin account yet"
         if [[ ( $ASSUME_YES -eq 1 || -z "$TTY" ) && -z "$ADMIN_PASSWORD" && -z "$ADMIN_PASSWORD_FILE" ]]; then
@@ -445,8 +444,8 @@ admin_account_create() {
         existing_ok=1
     fi
     if [[ $existing_ok -eq 1 ]]; then step "Making $ADMIN_EMAIL an admin"; else step "Creating your admin account"; fi
-    if out="$(printf '%s\n' "$ADMIN_PASSWORD" | $COMPOSE exec -T -e LOG_LEVEL=warn -w /app/apps/api api \
-            node --import tsx/esm scripts/create-admin.ts --email "$ADMIN_EMAIL" $mode 2>&1)"; then
+    if out="$(printf '%s\n' "$ADMIN_PASSWORD" | $COMPOSE exec -T -e LOG_LEVEL=warn api \
+            zekktris create-admin --email "$ADMIN_EMAIL" $mode 2>&1)"; then
         # "Created admin account …" = the password given here is the account's.
         if grep -q '^Created admin account' <<<"$out"; then ADMIN_CREATED=1; else ADMIN_PROMOTED=1; fi
         ok "$(tail -1 <<<"$out")"
@@ -635,7 +634,7 @@ if [[ $START -eq 0 ]]; then
     # An existing install may still have root-owned uploads, which the api's
     # first boot hands to its own user before it starts (see below).
     [[ $EXISTING -eq 1 ]] && info "If that stops with \"container zekktris-api is unhealthy\", the api is still handing its uploads folder over (once): wait until $COMPOSE ps shows it healthy, then run $COMPOSE up -d again (docs/SELF-HOSTING.md §9)."
-    [[ -n "$ADMIN_EMAIL" ]] && info "Then create the admin: $COMPOSE exec -w /app/apps/api api node --import tsx/esm scripts/create-admin.ts --email $ADMIN_EMAIL$([[ $EXISTING -eq 0 ]] && echo ' --create-only')"
+    [[ -n "$ADMIN_EMAIL" ]] && info "Then create the admin: $COMPOSE exec api zekktris create-admin --email $ADMIN_EMAIL$([[ $EXISTING -eq 0 ]] && echo ' --create-only')"
     exit 0
 fi
 

@@ -19,7 +19,7 @@
  * Debouncing: 300ms. Empty input + no filters → no request.
  */
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import {
   ApiError,
   type Channel,

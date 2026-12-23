@@ -26,7 +26,6 @@
  * and we move to `installed` or back to `unavailable` accordingly.
  */
 import { useCallback, useEffect, useState } from 'react';
-import { isNative } from './native';
 
 type Mode = 'unavailable' | 'ios-pending' | 'available' | 'installed';
 
@@ -59,9 +58,6 @@ function detectIos(): boolean {
 
 export function usePwaInstall() {
   const [mode, setMode] = useState<Mode>(() => {
-    // The native Capacitor app IS the installed app — never offer install
-    // or "Add to Home Screen" affordances inside it.
-    if (isNative()) return 'installed';
     if (detectStandalone()) return 'installed';
     if (detectIos()) return 'ios-pending';
     return 'unavailable';

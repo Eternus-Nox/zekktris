@@ -1,3 +1,11 @@
 packages:
   - "apps/*"
   - "packages/*"
+
+# A poisoned release is usually found within hours or days: wait three.
+minimumReleaseAge: 4320
+
+# Packages may not run scripts when they are installed. esbuild's would only
+# replace its launcher with the program itself.
+allowBuilds:
+  esbuild: false

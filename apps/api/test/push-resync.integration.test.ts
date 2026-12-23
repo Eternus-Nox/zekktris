@@ -17,7 +17,6 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Hono } from 'hono';
 import { createHash } from 'node:crypto';
 import { eq } from 'drizzle-orm';
-import webpush from 'web-push';
 import { db, schema } from '../src/db';
 import { env } from '../src/env';
 import { nextSnowflake } from '../src/snowflake';
@@ -30,6 +29,7 @@ import { authRouter } from '../src/routes/auth';
 import { initPush } from '../src/services/push';
 import { __resetBlacklistStoreToMemory } from '../src/auth/session-blacklist';
 import { __setRateLimitRedis } from '../src/lib/rateLimit';
+import { generateVapidKeys } from '../src/lib/webPush';
 import { createUser, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
 
@@ -115,7 +115,7 @@ describe.runIf(dbReady)('Web Push re-sync after access is taken back', () => {
     __resetBlacklistStoreToMemory();
     __setRateLimitRedis(null); // in-memory limiter, independent of REDIS_URL
     // Web Push registration answers 503 until the server has VAPID keys.
-    const keys = webpush.generateVAPIDKeys();
+    const keys = generateVapidKeys();
     env.VAPID_PUBLIC_KEY = keys.publicKey;
     env.VAPID_PRIVATE_KEY = keys.privateKey;
     initPush();

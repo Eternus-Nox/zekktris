@@ -16,6 +16,7 @@ import * as membersSvc from './members';
 import * as supervision from './supervision';
 import * as dispatch from '../gateway/dispatch';
 import { toGuildMember } from '../lib/dto';
+import { cutText } from '../lib/text';
 import { Permissions, hasPermission, computeMemberChannelPermissions } from './permissions';
 import { assertNotInstanceMuted } from './instanceMutes';
 import { isCurrentlyBanned } from './instanceBans';
@@ -156,7 +157,7 @@ export async function enforceGuildContentModeration(args: {
   }
 
   try {
-    const snippet = content.length > 80 ? content.slice(0, 80) + '…' : content;
+    const snippet = content.length > 80 ? cutText(content, 80) + '…' : content;
     const { writeAudit } = await import('./audit');
     await writeAudit({
       guildId,

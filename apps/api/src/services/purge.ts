@@ -45,7 +45,7 @@ import { errors } from '../errors';
 import { log } from '../log';
 import { rollbackChannelWatermarks } from './messages';
 import { dropPetsForUser } from './pets';
-import { deleteAttachmentFile, parseCdnAttachmentId } from './uploads';
+import { deleteAttachmentFile, deleteUnusedFiles, parseCdnAttachmentId } from './uploads';
 
 /** Messages are deleted in batches so one huge account or server can't hold a
  *  single statement (and its locks) open for minutes. */
@@ -120,8 +120,9 @@ export async function purgeGuild(guildId: bigint): Promise<PurgeResult> {
 
   // 2. Everything on disk that belongs to this server.
   const files = new Set<bigint>();
-  collectCdnId(files, guild.iconUrl);
-  collectCdnId(files, guild.bannerUrl);
+  const pictures = new Set<bigint>();
+  collectCdnId(pictures, guild.iconUrl);
+  collectCdnId(pictures, guild.bannerUrl);
 
   const attachmentRows = await db
     .select({ id: schema.attachments.id })
@@ -135,25 +136,25 @@ export async function purgeGuild(guildId: bigint): Promise<PurgeResult> {
     .select({ url: schema.guildEmojis.url })
     .from(schema.guildEmojis)
     .where(eq(schema.guildEmojis.guildId, guildId));
-  for (const row of emojiRows) collectCdnId(files, row.url);
+  for (const row of emojiRows) collectCdnId(pictures, row.url);
 
   const stickerRows = await db
     .select({ url: schema.stickers.url })
     .from(schema.stickers)
     .where(eq(schema.stickers.guildId, guildId));
-  for (const row of stickerRows) collectCdnId(files, row.url);
+  for (const row of stickerRows) collectCdnId(pictures, row.url);
 
   const memberAvatarRows = await db
     .select({ url: schema.guildMembers.avatarUrl })
     .from(schema.guildMembers)
     .where(and(eq(schema.guildMembers.guildId, guildId), isNotNull(schema.guildMembers.avatarUrl)));
-  for (const row of memberAvatarRows) collectCdnId(files, row.url);
+  for (const row of memberAvatarRows) collectCdnId(pictures, row.url);
 
   const webhookRows = await db
     .select({ url: schema.webhooks.avatarUrl })
     .from(schema.webhooks)
     .where(and(eq(schema.webhooks.guildId, guildId), isNotNull(schema.webhooks.avatarUrl)));
-  for (const row of webhookRows) collectCdnId(files, row.url);
+  for (const row of webhookRows) collectCdnId(pictures, row.url);
 
   const [counted] = await db
     .select({ n: sql<number>`COUNT(*)::int` })
@@ -164,7 +165,7 @@ export async function purgeGuild(guildId: bigint): Promise<PurgeResult> {
   // 3. One statement; Postgres cascades the rest.
   await db.delete(schema.guilds).where(eq(schema.guilds.id, guildId));
 
-  const removed = await removeFiles(files);
+  const removed = (await removeFiles(files)) + (await deleteUnusedFiles(pictures));
   return { messages: counted?.n ?? 0, files: removed };
 }
 
@@ -412,6 +413,6 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
     });
   }
 
-  result.files += await removeFiles(profileFiles);
+  result.files += await deleteUnusedFiles(profileFiles);
   return result;
 }

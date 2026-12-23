@@ -73,11 +73,19 @@ export class ResumeBuffer {
    *  ASCII-dominated frames we emit; close enough for a budget). */
   private bytes = 0;
 
+  private readonly maxFrames: number;
+  private readonly maxAgeMs: number;
+  private readonly maxBytes: number;
+
   constructor(
-    private readonly maxFrames = RESUME_MAX_FRAMES,
-    private readonly maxAgeMs = RESUME_MAX_AGE_MS,
-    private readonly maxBytes = RESUME_MAX_BYTES,
-  ) {}
+    maxFrames = RESUME_MAX_FRAMES,
+    maxAgeMs = RESUME_MAX_AGE_MS,
+    maxBytes = RESUME_MAX_BYTES,
+  ) {
+    this.maxFrames = maxFrames;
+    this.maxAgeMs = maxAgeMs;
+    this.maxBytes = maxBytes;
+  }
 
   /** Record a frame we sent (or buffered while detached). `now` is injected
    *  so tests are deterministic. Prunes by age, count, and bytes. */

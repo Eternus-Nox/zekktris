@@ -13,7 +13,7 @@
  */
 
 import type { Channel, RestClient } from '@zekktris/client';
-import naclUtil from 'tweetnacl-util';
+import { toBase64 } from './bytes';
 import { computePurgeProof, computeVerifier, getLocalKey } from './e2ee';
 
 // channelId:verifier pairs already attempted this session. A failure is not
@@ -35,7 +35,7 @@ export async function ensurePurgeProofRegistered(
   const keyBytes = getLocalKey(channel.id);
   if (!keyBytes) return false;
   try {
-    const keyBase64 = naclUtil.encodeBase64(keyBytes);
+    const keyBase64 = toBase64(keyBytes);
     const verifier = await computeVerifier(keyBase64);
     // A stale key (DM re-keyed since it was cached) can't register.
     if (verifier !== channel.e2eeVerifier) return false;

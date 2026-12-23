@@ -552,10 +552,10 @@ export async function hardDeleteChannel(channelId: bigint): Promise<void> {
 }
 
 export async function deleteChannel(channelId: bigint, actorId: bigint): Promise<{
-  /** Ids of cascade-deleted child threads / channels. The route uses
+  /** Cascade-deleted child threads / channels. The route uses
       these to fan CHANNEL_DELETE for each so the gateway clients
       drop them from their local state alongside the parent. */
-  cascadedChildIds: bigint[];
+  cascaded: { id: bigint; type: schema.Channel['type'] }[];
 }> {
   const existing = await getChannel(channelId);
   if (!existing) throw errors.notFound('Channel');
@@ -585,8 +585,7 @@ export async function deleteChannel(channelId: bigint, actorId: bigint): Promise
           isNull(schema.channels.deletedAt),
         ),
       )
-      .returning({ id: schema.channels.id });
-    const cascadedIds = cascaded.map((r) => r.id);
+      .returning({ id: schema.channels.id, type: schema.channels.type });
 
     // Second level: when the deleted channel is a CATEGORY, its direct
     // children are text/voice/forum channels which THEMSELVES parent threads
@@ -595,18 +594,18 @@ export async function deleteChannel(channelId: bigint, actorId: bigint): Promise
     // Soft-delete any live channels parented by the just-cascaded set and add
     // them to the returned id list so the client drops them too. Only
     // categories reach a third level, so one extra pass suffices.
-    if (cascadedIds.length > 0) {
+    if (cascaded.length > 0) {
       const grandchildren = await tx
         .update(schema.channels)
         .set({ deletedAt: now })
         .where(
           and(
-            inArray(schema.channels.parentId, cascadedIds),
+            inArray(schema.channels.parentId, cascaded.map((r) => r.id)),
             isNull(schema.channels.deletedAt),
           ),
         )
-        .returning({ id: schema.channels.id });
-      cascadedIds.push(...grandchildren.map((r) => r.id));
+        .returning({ id: schema.channels.id, type: schema.channels.type });
+      cascaded.push(...grandchildren);
     }
 
     // Delete invites pointing at the deleted channel (and any cascaded
@@ -615,7 +614,7 @@ export async function deleteChannel(channelId: bigint, actorId: bigint): Promise
     // dead channel id. Deleting them makes those invites 404 cleanly.
     await tx
       .delete(schema.invites)
-      .where(inArray(schema.invites.channelId, [channelId, ...cascadedIds]));
+      .where(inArray(schema.invites.channelId, [channelId, ...cascaded.map((r) => r.id)]));
 
     if (existing.guildId) {
       await writeAudit({
@@ -628,7 +627,7 @@ export async function deleteChannel(channelId: bigint, actorId: bigint): Promise
       });
     }
 
-    return { cascadedChildIds: cascadedIds };
+    return { cascaded };
   });
 }
 

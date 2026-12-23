@@ -96,6 +96,14 @@ describe.runIf(dbReady)('people who left an external gateway', () => {
     await db.insert(schema.voiceStates).values({ userId: b, channelId: dm, guildId: null, sessionId: 'x' });
     return { b, redis: new FakeRedis() };
   }
+  const initiatorOf = async (other: bigint) => {
+    const [row] = await db
+      .select({ id: schema.channels.dmActiveCallInitiatorId })
+      .from(schema.voiceStates)
+      .innerJoin(schema.channels, eq(schema.channels.id, schema.voiceStates.channelId))
+      .where(eq(schema.voiceStates.userId, other));
+    return row!.id!;
+  };
   const inVoice = async (userId: bigint) =>
     (await db.select().from(schema.voiceStates).where(eq(schema.voiceStates.userId, userId))).length === 1;
 
@@ -179,6 +187,67 @@ describe.runIf(dbReady)('people who left an external gateway', () => {
       ['STAGE_PARTICIPANTS_UPDATE', []],
     ]);
     expect(redis.gone()).toEqual([]);
+  });
+
+  it('bots stay until LiveKit says that they are gone: they never had a connection to lose', async () => {
+    const { b, redis } = await call();
+    await db.update(schema.users).set({ isBot: true }).where(eq(schema.users.id, b));
+    redis.put(GONE_KEY, String(b), String(NOW - 45_000));
+    let answer: boolean | null = true;
+    const reap = reaper(redis, async () => answer);
+    for (const t of [0, 45_000, 41 * 45_000, 500 * 45_000]) {
+      expect(await reap(NOW + t)).toBe(0);
+      answer = answer === true ? null : true;
+    }
+    answer = false;
+    expect(await reap(NOW + 501 * 45_000)).toBe(1);
+    expect(await inVoice(b)).toBe(false);
+  });
+
+  it('are tried again when the database was away, but not for ever', async () => {
+    const redis = new FakeRedis();
+    redis.put(GONE_KEY, '77', String(NOW - 45_000));
+    let now = NOW;
+    let works = false;
+    let tries = 0;
+    const reap = makeReaper(redis, {
+      isStillOnSfu: async () => false,
+      isLiveHere: () => false,
+      isBot: async () => false,
+      cleanUp: async () => (tries++, works),
+      clock: () => now,
+    });
+    expect(await reap()).toBe(0);
+    expect(redis.gone()).toEqual(['77']);
+    now += 10_000;
+    await reap();
+    expect(tries).toBe(1); // not every two seconds
+    now += 36_000;
+    works = true;
+    expect(await reap()).toBe(1);
+    expect([tries, redis.gone()]).toEqual([2, []]);
+
+    works = false;
+    redis.put(GONE_KEY, '78', String(now - 45_000));
+    now += 41 * 45_000;
+    await reap();
+    expect(redis.gone()).toEqual([]);
+  });
+
+  it('left over from weeks ago are taken out without a word: no hours, no call', async () => {
+    const { b, redis } = await call();
+    const monthAgo = sql`now() - interval '30 days'`;
+    await db.update(schema.voiceStates).set({ joinedAt: monthAgo as never }).where(eq(schema.voiceStates.userId, b));
+    await db
+      .update(schema.channels)
+      .set({ dmActiveCallStartedAt: monthAgo, dmActiveCallAnsweredAt: monthAgo })
+      .where(eq(schema.channels.dmActiveCallInitiatorId, await initiatorOf(b)));
+    redis.put(GONE_KEY, String(b), String(NOW - 45_000));
+    expect(await reaper(redis, async () => false)(NOW)).toBe(1);
+    expect(await inVoice(b)).toBe(false);
+    expect(events.map((e) => e.t)).toEqual(['VOICE_STATE_UPDATE']);
+    const stats = await db.select().from(schema.userVoiceStats).where(eq(schema.userVoiceStats.userId, b));
+    expect(stats.reduce((sum, row) => sum + row.totalSeconds, 0)).toBe(0);
   });
 
   it('those in voice when an API starts have a minute more to come back', async () => {

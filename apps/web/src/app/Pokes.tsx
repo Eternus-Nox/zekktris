@@ -22,7 +22,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { ApiError } from '@zekktris/client';
 import { X } from '../lib/icons';
 import { pokeAge, pokeExpired, pokeRows, pokeVerb, type PokeRow } from '../lib/pendingPokes';

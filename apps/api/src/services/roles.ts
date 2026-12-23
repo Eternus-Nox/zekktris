@@ -270,13 +270,13 @@ export async function deleteRole(guildId: bigint, roleId: bigint, actorId: bigin
 /**
  * Bulk reorder. The client sends a list of {id, position} pairs; we apply
  * them in one transaction. @everyone is silently filtered out — clients can
- * include it without breaking anything.
+ * include it without breaking anything. Returns the roles that moved.
  */
 export async function reorderRoles(
   guildId: bigint,
   actorId: bigint,
   positions: Array<{ id: bigint; position: number }>,
-): Promise<void> {
+): Promise<schema.Role[]> {
   // Strip out @everyone (locked at position 0) up front so we don't
   // build a CASE branch we'll never apply.
   const effective = positions.filter((p) => p.id !== guildId);
@@ -290,10 +290,10 @@ export async function reorderRoles(
       targetType: 'role',
       changes: { count: 0 },
     });
-    return;
+    return [];
   }
 
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     // Single UPDATE with a CASE expression batches all position
     // changes into one round-trip. Previous implementation issued
     // one UPDATE per moved role serially within the transaction — a
@@ -309,17 +309,18 @@ export async function reorderRoles(
         (acc, cur, i) => (i === 0 ? cur : sql`${acc} ${cur}`),
         sql.empty(),
       );
-    await tx
+    const position = sql<number>`CASE ${cases} ELSE ${schema.roles.position} END`;
+    const moved = await tx
       .update(schema.roles)
-      .set({
-        position: sql`CASE ${cases} ELSE ${schema.roles.position} END`,
-      })
+      .set({ position })
       .where(
         and(
           eq(schema.roles.guildId, guildId),
           inArray(schema.roles.id, ids),
+          ne(schema.roles.position, position),
         ),
-      );
+      )
+      .returning();
 
     await writeAudit({
       tx,
@@ -329,6 +330,7 @@ export async function reorderRoles(
       targetType: 'role',
       changes: { count: effective.length },
     });
+    return moved;
   });
 }
 
@@ -354,7 +356,7 @@ export async function listSelfAssignableRoles(guildId: bigint) {
         eq(schema.roles.selfAssignable, true),
       ),
     )
-    .orderBy(desc(schema.roles.position));
+    .orderBy(desc(schema.roles.position), asc(schema.roles.id));
 }
 
 /**

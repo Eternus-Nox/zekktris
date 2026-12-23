@@ -1,21 +1,6 @@
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import { visualizer } from 'rollup-plugin-visualizer';
 import { readFileSync, writeFileSync } from 'node:fs';
-
-// Bundle analyzer — opt-in via `ANALYZE=1 pnpm build`, which writes a
-// treemap to dist/stats.html.
-function analyzerPlugins(): Plugin[] {
-  if (!process.env.ANALYZE) return [];
-  return [
-    visualizer({
-      filename: 'dist/stats.html',
-      gzipSize: true,
-      brotliSize: true,
-      template: 'treemap',
-    }) as Plugin,
-  ];
-}
 
 // During dev, proxy all /api/* and /gateway requests to the API server. This
 // lets us run the web client on :5173 and the API on :3000 while keeping the
@@ -80,7 +65,7 @@ function stripCspInDevPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), swVersionPlugin(), stripCspInDevPlugin(), ...analyzerPlugins()],
+  plugins: [react(), swVersionPlugin(), stripCspInDevPlugin()],
   server: {
     port: 5173,
     proxy: {
@@ -105,52 +90,17 @@ export default defineConfig({
     // manualChunks note below). Set the warning above both so it still flags
     // genuine new growth without nagging about these two known chunks.
     chunkSizeWarningLimit: 600,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
         /**
-         * Split stable third-party code into separate chunks so browser
-         * caches survive across deploys.
-         *
-         * Without this: every deploy hashes the entire app + react +
-         * router into one ~690KB index-*.js. Hash changes whenever any
-         * app code does, so every deploy re-downloads everything.
-         *
-         * With this: app code goes to index-*.js (hash invalidates on
-         * deploy, as before). React/react-dom/react-router go to
-         * react-vendor-*.js (hash invalidates only when we upgrade
-         * react itself — rare). LiveKit is ALREADY in its own dynamic
-         * chunk via lazy-import in voice.ts, so it's not touched here.
-         *
-         * Net effect: first visit is the same total bytes (+ a few
-         * hundred bytes of chunk-overhead). Subsequent visits after
-         * deploys save ~45KB gzipped of cached react code.
-         *
-         * No UI impact — pages render identically. The only change is
-         * the HTTP cache hit rate.
+         * React apart from the app, so that browsers keep it across deploys:
+         * the app's file changes its name with every one, React's only when
+         * React is updated. Everything else stays where the bundler puts it,
+         * with whatever imports it. LiveKit is loaded on joining a call
+         * (dynamic import in voice.ts) and so has a file of its own.
          */
-        manualChunks(id: string) {
-          if (id.includes('node_modules')) {
-            if (
-              id.includes('/react/') ||
-              id.includes('/react-dom/') ||
-              id.includes('/react-router') ||
-              id.includes('/scheduler/')
-            ) {
-              return 'react-vendor';
-            }
-            // Everything else stays where Rollup places it (with its importer,
-            // i.e. the eager index chunk or a lazy chunk). Do NOT force a
-            // catch-all `vendor` chunk: React-dependent libraries
-            // (use-context-selector, virtua) would land in it while React sits
-            // in react-vendor, creating a cross-chunk init-order dependency
-            // where the lib evaluates `React.useLayoutEffect` before
-            // react-vendor's exports are ready — crashing at load with
-            // "Cannot read properties of undefined (reading 'useLayoutEffect')".
-            // livekit-client is lazy (dynamic import in voice.ts), so leaving
-            // it undefined keeps it in its own on-demand chunk.
-            return undefined;
-          }
-          return undefined;
+        codeSplitting: {
+          groups: [{ name: 'react-vendor', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ }],
         },
       },
     },

@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { RateLimiter, __setRateLimitRedis, type RateLimitRedis } from '../src/lib/rateLimit';
 
-/** A fake ioredis that simulates the limiter's fixed-window Lua script
+/** A fake Redis that simulates the limiter's fixed-window Lua script
  *  (INCR + set-expiry-on-first + PTTL) entirely in memory, so the Redis code
  *  path is exercised deterministically without a real server. */
 function fakeRedis(): RateLimitRedis & { store: Map<string, { count: number; expireAt: number }> } {

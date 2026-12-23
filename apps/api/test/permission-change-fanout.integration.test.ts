@@ -128,10 +128,13 @@ describe.runIf(dbReady)('applyGuildPermissionChange fan-out (integration)', () =
     });
     await addOverride(stageId, 'role', guildId, 0n, P.VIEW_CHANNEL);
 
+    // stayer may still see it.
+    await addOverride(stageId, 'member', stayer, P.VIEW_CHANNEL, 0n);
+
     // evictee is in voice in the stage AND on the stage roster; stayer is
     // only on the roster (not the one losing voice). Both rows must exist
     // so we can prove the post-eviction roster keeps stayer and drops evictee.
-    await addVoiceState(evictee, guildId, stageId);
+    // (No voice_states row: joining a stage never writes one.)
     await db.insert(schema.stageParticipants).values([
       { channelId: stageId, userId: evictee, isSpeaker: true },
       { channelId: stageId, userId: stayer, isSpeaker: true },

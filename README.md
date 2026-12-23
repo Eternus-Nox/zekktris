@@ -71,25 +71,26 @@ native APNs/PushKit notifications.
 
 | Layer | Choice |
 |---|---|
-| API runtime | Node 20 + `tsx` (no build step) |
+| API runtime | Node 26, one bundled file (`apps/api/build.mjs`) |
 | HTTP / WS framework | [Hono](https://hono.dev) — REST API + WebSocket gateway |
 | Database | PostgreSQL 16 + [Drizzle ORM](https://orm.drizzle.team) |
-| Cache / fanout | Redis 7 (`ioredis`) — cross-replica gateway bus + session blacklist |
+| Cache / fanout | Redis 7 — cross-replica gateway bus + session blacklist |
 | Realtime media | [LiveKit](https://livekit.io) SFU (bundled, or LiveKit Cloud) |
-| Auth | JWT (`jose`, HS256) + `scrypt` password hashing |
+| Auth | JWT (HS256) + `scrypt` password hashing, passkeys |
 | Validation | Zod (shared client/server schemas) |
 | Reverse proxy | Caddy (auto-TLS) |
-| Web client | React 18 + Vite + Tailwind, `react-router`, `use-context-selector` state, `livekit-client`, `tweetnacl-util` |
+| Pictures | `zk-media`, our own program in Rust ([`rust/`](./rust)) |
+| Web client | React 19 + Vite + Tailwind, `livekit-client`, `virtua` |
 | iOS client | Native SwiftUI (URLSession + WebSocket + LiveKit Swift SDK) |
 | Desktop client | Electron thin shell |
-| Monorepo | pnpm workspaces + Turborepo |
+| Monorepo | pnpm workspaces |
 
 ## Project layout
 
 ```
 zekktris/
 ├── apps/
-│   ├── api/                # Hono REST + WebSocket gateway (Node + tsx)
+│   ├── api/                # Hono REST + WebSocket gateway (Node)
 │   │   └── src/            # routes/, services/, gateway/, auth/, lib/, db
 │   └── web/                # React + Vite + Tailwind SPA
 │       └── src/            # app/ (views), state/, auth/, lib/
@@ -100,8 +101,9 @@ zekktris/
 │   └── tsconfig/           # shared TS configs
 ├── ios-native/            # native SwiftUI iOS client (see its README)
 ├── desktop/               # Electron desktop shell
+├── rust/                  # our own programs in Rust: zk-media (pictures), zk-gateway
 ├── ops/
-│   ├── Dockerfile.api      # multi-stage: pnpm install → tsx runtime
+│   ├── Dockerfile.api      # multi-stage: zk-media → one bundled file → Node
 │   ├── Dockerfile.web      # multi-stage: vite build → Caddy with SPA baked in
 │   ├── Caddyfile           # reverse proxy + SPA host + /livekit proxy
 │   └── caddy-modes/        # TLS_MODE / EDGE_PROXY variants imported by the Caddyfile
@@ -118,9 +120,10 @@ zekktris/
 
 ## Running for development (without Docker)
 
-You need Node 20+, pnpm 9+, and Postgres 16 (Redis and LiveKit are optional in
+You need Node 22.18+, pnpm 12, and Postgres 16 (Redis and LiveKit are optional in
 dev — the API degrades to an in-memory event bus and voice is simply
-unavailable without LiveKit creds).
+unavailable without LiveKit creds; without `cargo build --release -p zk-media` in
+`rust/`, pictures are stored as they are uploaded).
 
 ```bash
 pnpm install
@@ -144,8 +147,7 @@ pnpm --filter @zekktris/api dev
 pnpm --filter @zekktris/web dev
 ```
 
-Monorepo tasks run through Turborepo: `pnpm typecheck`, `pnpm test` (Vitest),
-`pnpm build`. Database: `pnpm db:migrate` (apply against `$DATABASE_URL`).
+For all packages: `pnpm typecheck`, `pnpm test` (Vitest), `pnpm build`. Database: `pnpm db:migrate` (apply against `$DATABASE_URL`).
 
 Migrations are hand-written SQL. To change the schema, add the next numbered
 file in `packages/db/migrations/` (`NNNN_my_change.sql`, with NNNN the next
@@ -208,7 +210,7 @@ The repo ships a 5-service `docker-compose.yml`:
 | Service | Image / Build | Public? | Purpose |
 |---|---|---|---|
 | `proxy` | `ops/Dockerfile.web` (Caddy + SPA bundle) | yes (80/443 or 5550/5551) | TLS, reverse-proxies `/api`, `/cdn`, `/gateway`, `/livekit`, `/health`; serves the SPA |
-| `api`   | `ops/Dockerfile.api` (Node + tsx) | no | REST + WebSocket gateway; runs migrations + startup checks before binding |
+| `api`   | `ops/Dockerfile.api` (Node) | no | REST + WebSocket gateway; runs migrations + startup checks before binding |
 | `db`    | `postgres:16-alpine` | no | Primary data store; schema auto-migrated on api boot |
 | `cache` | `redis:7-alpine` | no | Cross-replica gateway event bus + session-revocation blacklist (fail-soft) |
 | `livekit` | `livekit/livekit-server` | host network | Bundled SFU for voice/video (or point at LiveKit Cloud) |
@@ -257,7 +259,7 @@ $EDITOR .env                     # PUBLIC_URL, ports, registration mode, …
 docker compose up -d --build
 docker compose logs -f api
 # then create the admin account (asks for its password, hidden):
-docker compose exec -w /app/apps/api api node --import tsx/esm scripts/create-admin.ts --email you@example.com
+docker compose exec api zekktris create-admin --email you@example.com
 ```
 
 ### TLS

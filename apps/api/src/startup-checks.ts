@@ -262,7 +262,7 @@ const redisCheck: Check = {
     // breaks), and the api container may win the boot race against the
     // cache container — so an unreachable Redis is reported LOUDLY in the
     // detail but does not block boot.
-    const { default: Redis } = await import('ioredis');
+    const { Redis } = await import('./lib/redis');
     const client = new Redis(env.REDIS_URL, {
       lazyConnect: true,
       connectTimeout: 3000,
@@ -430,6 +430,9 @@ const checks: readonly Check[] = [
   apnsCheck,
 ];
 
+/** What .env alone can tell, without a database or a network. */
+const settingsChecks: readonly Check[] = [envCheck, jwtCheck, livekitCheck, pushCheck, apnsCheck];
+
 // ── Runner / formatter ─────────────────────────────────────────────────────
 
 const BANNER = '═'.repeat(64);
@@ -441,17 +444,18 @@ function pad(s: string, n: number): string {
 }
 
 /**
- * Run every registered check. Prints a banner-formatted report; exits 1 on
- * any failure, returns normally on success.
+ * Run every registered check, or only those of the settings. Prints a
+ * banner-formatted report; exits 1 on any failure, returns normally on success.
  */
-export async function runStartupChecks(): Promise<void> {
+export async function runStartupChecks({ settingsOnly = false } = {}): Promise<void> {
+  const list = settingsOnly ? settingsChecks : checks;
   process.stdout.write(`\n${BANNER}\n  Zekktris API — startup checks\n${BANNER}\n\n`);
   const startTotal = performance.now();
 
   let failed = 0;
-  for (let i = 0; i < checks.length; i++) {
-    const c = checks[i]!;
-    const tag = `[${String(i + 1).padStart(2, ' ')}/${checks.length}]`;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i]!;
+    const tag = `[${String(i + 1).padStart(2, ' ')}/${list.length}]`;
     const start = performance.now();
 
     process.stdout.write(`${tag} ${pad(c.name, NAME_COL)} ... `);
@@ -483,7 +487,5 @@ export async function runStartupChecks(): Promise<void> {
     // eslint-disable-next-line no-process-exit
     process.exit(1);
   }
-  process.stdout.write(
-    `  All ${checks.length} checks passed in ${totalMs}ms — starting HTTP server\n${BANNER}\n\n`,
-  );
+  process.stdout.write(`  All ${list.length} checks passed in ${totalMs}ms\n${BANNER}\n\n`);
 }

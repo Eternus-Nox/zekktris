@@ -19,7 +19,7 @@
  * `author` is null and `content` is empty — we render "[unavailable]".
  */
 
-import { Link } from 'react-router-dom';
+import { Link } from '../lib/router';
 import type { ForwardSource } from '@zekktris/client';
 import { Forward } from '../lib/icons';
 import { Attachments } from './Attachments';

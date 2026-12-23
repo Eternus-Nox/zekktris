@@ -1,6 +1,5 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter } from 'react-router-dom';
 import './index.css';
 import { migrateLegacyStorageKeys } from './lib/storageMigration';
 // Run the one-shot commune.*→zekktris.* localStorage migration before
@@ -9,53 +8,27 @@ import { migrateLegacyStorageKeys } from './lib/storageMigration';
 // (synchronously, before useEffects fire), so the migration has to
 // happen before those imports resolve.
 migrateLegacyStorageKeys();
+import { navigate } from './lib/router';
 import { initTheme } from './lib/theme';
 // Apply the saved theme to <html> before React renders, so there's no flash
 // of the default palette on load.
 initTheme();
 import { App } from './App';
-import { configureStatusBar, configureKeyboard, hideSplash, isNative } from './lib/native';
 import { initKeyboardInset } from './lib/keyboardInset';
 
-// Track the on-screen keyboard on ALL platforms (web + Capacitor webview) so
-// the composer can drop its home-indicator padding while typing — closes the
-// "textbox floats above the keyboard" gap on web mobile.
+// Track the on-screen keyboard so the composer can drop its home-indicator
+// padding while typing — closes the "textbox floats above the keyboard" gap on
+// web mobile.
 initKeyboardInset();
-
-// Native shell setup. Both calls no-op on web (where there's no
-// Capacitor runtime) so they're safe unconditionally. Order:
-//   1. configureStatusBar — paint the system bar matching app
-//      palette before the splash hides, so the transition is
-//      seamless rather than flashing the iOS default light bar.
-//   2. configureKeyboard — disable WKWebView's redundant focus-scroll
-//      and reset document scroll on keyboard close, so dismissing the
-//      composer doesn't drag the whole app down.
-//   3. hideSplash — fired AFTER React mounts + paints (next tick
-//      via setTimeout 0) so users see the rendered UI, not an
-//      empty navy frame between splash and first render.
-if (isNative()) {
-  void configureStatusBar();
-  void configureKeyboard();
-}
 
 const root = document.getElementById('root');
 if (!root) throw new Error('Root element missing');
 
 createRoot(root).render(
   <React.StrictMode>
-    <BrowserRouter>
-      <App />
-    </BrowserRouter>
+    <App />
   </React.StrictMode>,
 );
-
-// Hide the native splash after React mounts. The setTimeout 0 yields
-// to the browser so first paint happens before we dismiss the splash;
-// otherwise the user briefly sees the gap between the bundled splash
-// PNG and the live React tree.
-if (isNative()) {
-  setTimeout(() => void hideSplash(), 0);
-}
 
 // ── Resize transition kill ──────────────────────────────────────────────────
 //
@@ -233,8 +206,7 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
     // Listen for messages from the SW (notification interactions).
     //
     //   NAVIGATE     — sent on a notification body tap or Answer action;
-    //                  routes the URL through History so React Router
-    //                  picks it up without a hard reload.
+    //                  goes there without a hard reload.
     //
     // A notification's Decline action is handled entirely in the SW
     // (signed per-call token → POST /call-decline); no page round-trip.
@@ -242,10 +214,7 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
       if (event.data?.type === 'NAVIGATE' && typeof event.data.url === 'string') {
         try {
           const url = new URL(event.data.url, window.location.origin);
-          // pushState fires "popstate" listeners that React Router
-          // observes when configured with BrowserRouter.
-          window.history.pushState({}, '', url.pathname + url.search + url.hash);
-          window.dispatchEvent(new PopStateEvent('popstate'));
+          navigate(url.pathname + url.search + url.hash);
         } catch {
           // Bad URL — ignore.
         }

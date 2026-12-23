@@ -18,9 +18,7 @@
  *
  * Ringback (lib/sounds startRingback; when: lib/callRing shouldRingback):
  * only on the device that placed the call — the caller's other signed-in
- * devices show this modal too, silently — and not while deafened. Every
- * shell plays it, the Capacitor Android wrapper included (no native shell
- * makes an outgoing ringback of its own). Unanswered for
+ * devices show this modal too, silently — and not while deafened. Unanswered for
  * RINGBACK_NO_ANSWER_MS, the call hangs up with "No answer" — after a last
  * look at the server's roster (callRing answeredInRoster).
  *
@@ -91,10 +89,7 @@ export function OutgoingCallModal({ channel }: { channel: Channel }) {
 
   // Outgoing ringback — the tone the caller hears while waiting for an
   // answer. Stops on answer, Cancel, a decline (our voice state goes),
-  // deafen and the no-answer cap; stopRingback is idempotent. This used
-  // to bail out under Capacitor ("the OS provides call audio") — no shell
-  // does for an outgoing call, so the Android wrapper's caller sat in
-  // silence.
+  // deafen and the no-answer cap; stopRingback is idempotent.
   useEffect(() => {
     if (!ringbackOn) return;
     startRingback();

@@ -13,7 +13,6 @@ import { messagesRouter } from '../src/routes/messages';
 import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
 import { __setResolveOverride } from '../src/services/embeds';
-import sharp from 'sharp';
 import {
   __clearMediaProxyCache,
   checkImage,
@@ -30,6 +29,7 @@ import {
 } from '../src/lib/mediaProxyUrl';
 import { createUser, createGuild, addMember, createChannel, createMessage, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { fixture, gif as makeGif, png } from './helpers/pictures';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -214,14 +214,13 @@ describe('media proxy URLs', () => {
 
 describe('image sniffing', () => {
   it('reads type and declared size for every served format', async () => {
-    const base = sharp({ create: { width: 300, height: 200, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 0.5 } } });
     const cases: Array<[string, Buffer]> = [
-      ['image/jpeg', await base.clone().jpeg().toBuffer()],
-      ['image/gif', await base.clone().gif().toBuffer()],
-      ['image/png', await base.clone().png().toBuffer()],
-      ['image/webp', await base.clone().removeAlpha().webp().toBuffer()], // VP8
-      ['image/webp', await base.clone().webp({ lossless: true }).toBuffer()], // VP8L
-      ['image/webp', await base.clone().webp().toBuffer()], // VP8X (alpha)
+      ['image/jpeg', fixture('flat.jpg')],
+      ['image/gif', makeGif(300, 200, 1)],
+      ['image/png', png(300, 200)],
+      ['image/webp', fixture('flat.webp')], // VP8
+      ['image/webp', fixture('lossless.webp')], // VP8L
+      ['image/webp', fixture('see-through.webp')], // VP8X (alpha)
     ];
     for (const [type, buf] of cases) {
       expect(sniffImageType(buf)).toBe(type);
@@ -233,7 +232,7 @@ describe('image sniffing', () => {
     expect(sniffImageType(bmpIco)).toBe('image/x-icon');
     expect(imageDimensions(bmpIco, 'image/x-icon')).toEqual({ width: 32, height: 32 });
     expect(checkImage(bmpIco).ok).toBe(true);
-    const pngIco = ico(64, await base.clone().resize(64, 64).png().toBuffer());
+    const pngIco = ico(64, png(64, 64));
     expect(imageDimensions(pngIco, 'image/x-icon')).toEqual({ width: 64, height: 64 });
     expect(checkImage(pngIco).ok).toBe(true);
   });

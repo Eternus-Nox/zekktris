@@ -19,20 +19,13 @@ import {
   storageKeyOfCdnUrl,
   storedFileDir,
 } from '../src/services/uploads';
+import { canShrinkPictures } from '../src/lib/media';
+import { png as makePng } from './helpers/pictures';
 
 // Stored files sit under a random key (/cdn/<id>/<key>/<name>). The id is a
 // snowflake (an upload timestamp plus small counters) and many names are fixed
 // ("photo.jpg", our own "thumb.webp"), so without the key a private image's
 // URL could be found by trying timestamps against the public-read CDN.
-
-const sharpAvailable = await (async () => {
-  try {
-    await import(/* @vite-ignore */ ('sharp' as string));
-    return true;
-  } catch {
-    return false;
-  }
-})();
 
 const createdDirs: string[] = [];
 afterAll(async () => {
@@ -109,13 +102,8 @@ describe('saveUploadedFile storage layout', () => {
     expect(saved.thumbnail!.url).toBe(`/cdn/${saved.thumbnail!.attachmentId}/${tKey}/thumb.zke`);
   });
 
-  it.runIf(sharpAvailable)('server thumbnails are no longer at a guessable /cdn/<id>/thumb.webp', async () => {
-    const sharp = (await import(/* @vite-ignore */ ('sharp' as string))).default;
-    const png: Buffer = await sharp({
-      create: { width: 900, height: 600, channels: 3, background: { r: 200, g: 30, b: 30 } },
-    })
-      .png()
-      .toBuffer();
+  it.runIf(canShrinkPictures())('server thumbnails are no longer at a guessable /cdn/<id>/thumb.webp', async () => {
+    const png = makePng(900, 600, () => [200, 30, 30]);
     const saved = await saveUploadedFile(new File([new Uint8Array(png)], 'photo.png', { type: 'image/png' }), {
       makeServerThumbnail: true,
     });

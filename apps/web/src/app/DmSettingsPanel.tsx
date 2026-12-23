@@ -15,12 +15,13 @@
  */
 
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { ApiError, type Channel } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useToasts } from '../state/Toasts';
 import { useAppStateSelector } from '../state/AppState';
 import { Paperclip, Shield, Timer, XCircle } from '../lib/icons';
+import { toBase64 } from '../lib/bytes';
 import { e2eeSupported, E2EE_INSECURE_MESSAGE } from '../lib/e2eeSupport';
 import { newE2eePasswordProblem } from '../lib/e2eeNewPassword';
 import { formatTimer } from '../lib/disappearing';
@@ -493,8 +494,7 @@ function E2eeToggle({ channel, selfId }: { channel: Channel; selfId: string }) {
         setDisableModalOpen(false);
         return;
       }
-      const { encodeBase64 } = await import('tweetnacl-util');
-      const keyBase64 = encodeBase64(keyBytes);
+      const keyBase64 = toBase64(keyBytes);
       const verifier = await computeVerifier(keyBase64);
       const purgeProof = await computePurgeProof(keyBase64);
       await rest.disableDmE2ee(channel.id, verifier, purgeProof);

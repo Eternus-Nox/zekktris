@@ -11,7 +11,7 @@
  *   /channels/@me                  → DMs view (column 2 = DM list, no member list)
  *   /channels/@me/:channelId       → specific DM open
  *
- * The "@me" sentinel rides the same :guildId param slot — react-router
+ * The "@me" sentinel rides the same :guildId param slot; the router
  * matches it as an opaque string. Inside Shell we branch on it: in DM
  * mode we swap ChannelList for DMList, replace the message view's source
  * (DM channel from state.dmChannels), and hide the member list column.
@@ -19,7 +19,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
 import { ZekktrisMark } from '../lib/ZekktrisMark';
-import { Navigate, useNavigate, useParams, useLocation } from 'react-router-dom';
+import { Navigate, useNavigate, useParams, useLocation } from '../lib/router';
 import { VerifyEmailGate } from './VerifyEmail';
 // Route-level views are code-split: they're not on the critical path
 // for first paint (admin is rarely opened, settings/voice are
@@ -36,7 +36,6 @@ const lazyFallback = (
   <div className="flex-1 min-h-0 grid place-items-center text-ink-3 text-sm">Loading…</div>
 );
 import { useAuth } from '../auth/AuthContext';
-import { useNativePush } from './useNativePush';
 import { useAppStateSelector, totalMentionCount, voiceStatesForChannel, selfVoiceState } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
 import { disconnectVoice, getActiveVoiceSessionId, getConnectedChannelId } from '../lib/voice';
@@ -175,9 +174,6 @@ export function Shell() {
   // the layout viewport. Hook does nothing on platforms / browsers
   // without visualViewport support.
   useKeyboardInset();
-  // Native iOS only (no-op on web): after login, request push permission,
-  // register the APNs device token with the server, and route taps.
-  useNativePush();
 
   // Single-session-per-user enforcement. The voice_states table has
   // userId as the primary key — DB level there's only ever one row
@@ -630,7 +626,7 @@ export function Shell() {
     // suddenly auto-bounce them into a channel they didn't pick. The
     // check is done once per effect run; if they navigate after a
     // resize the new effect run sees the new viewport.
-    if (typeof window !== 'undefined' && !window.matchMedia('(min-width: 1280px)').matches) {
+    if (typeof window !== 'undefined' && !window.matchMedia('(min-width: 700px)').matches) {
       return;
     }
     const firstText = activeGuildChannels.find((c) => c.type === 'guild_text');
@@ -824,8 +820,8 @@ export function Shell() {
               'grid-cols-[72px_1fr]'
             : 'grid-cols-[1fr] xl:grid-cols-[72px_1fr]'
           : railHiddenMobile
-            ? 'grid-cols-[1fr] xl:grid-cols-[72px_276px_1fr_300px]'
-            : 'grid-cols-[72px_1fr] xl:grid-cols-[72px_276px_1fr_300px]'
+            ? 'grid-cols-[1fr] xl:grid-cols-[72px_276px_1fr] wide:grid-cols-[72px_276px_1fr_300px]'
+            : 'grid-cols-[72px_1fr] xl:grid-cols-[72px_276px_1fr] wide:grid-cols-[72px_276px_1fr_300px]'
       } ${
         // The 4th column (member list) is dropped from the desktop
         // template when in DM mode (DMs have no member list) or
@@ -943,7 +939,7 @@ export function Shell() {
             duplicate that overlapped the header's right-aligned buttons. */}
         {!isDmMode && !isContentMode && activeGuildId &&
           (activeChannel?.type === 'guild_voice' || activeChannel?.type === 'guild_stage') && (
-          <div className="xl:hidden absolute top-0 right-2 h-12 z-20 flex items-center gap-1">
+          <div className="wide:hidden absolute top-0 right-2 h-12 z-20 flex items-center gap-1">
             <button
               onClick={() => setMembersOpen(true)}
               className="-mr-1 w-10 h-10 flex items-center justify-center rounded text-ink-2 hover:text-ink-1 hover:bg-bg-3"
@@ -1143,8 +1139,8 @@ export function Shell() {
       </main>
 
       {/* ── Right rail: member list ────────────────────────────────────
-          Visible inline on xl+ in guild mode. On lg and below it slides
-          in from the right with the same drawer pattern. Hidden in DM
+          Visible inline in guild mode where there is room for it (wide).
+          Below that it slides in from the right with the same drawer pattern. Hidden in DM
           mode — DMs don't have a member list. Skipped in all content
           modes too — there's no guild, so the list would render empty
           and the grid would still reserve a column for it. The grid
@@ -1152,21 +1148,21 @@ export function Shell() {
           gates the wrapper to match. */}
       {!isDmMode && !isContentMode && activeChannel?.type !== 'guild_forum' && (
         <div
-          className={`xl:contents ${
+          className={`wide:contents ${
             membersOpen
               ? 'fixed inset-0 z-30 flex justify-end pointer-events-auto'
-              : 'fixed inset-0 z-30 flex justify-end pointer-events-none xl:pointer-events-auto'
+              : 'fixed inset-0 z-30 flex justify-end pointer-events-none wide:pointer-events-auto'
           }`}
         >
           <div
-            className={`absolute inset-0 bg-black/50 transition-opacity xl:hidden ${
+            className={`absolute inset-0 bg-black/50 transition-opacity wide:hidden ${
               membersOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
             onClick={() => setMembersOpen(false)}
           />
           <div
-            className={`relative xl:static h-full shrink-0 w-[86vw] max-w-[340px] xl:w-auto xl:max-w-none transition-transform xl:transition-none xl:translate-x-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] xl:pt-0 xl:pb-0 ${
-              membersOpen ? 'translate-x-0' : 'translate-x-full xl:translate-x-0'
+            className={`relative wide:static h-full shrink-0 w-[86vw] max-w-[340px] wide:w-auto wide:max-w-none transition-transform wide:transition-none wide:translate-x-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] wide:pt-0 wide:pb-0 ${
+              membersOpen ? 'translate-x-0' : 'translate-x-full wide:translate-x-0'
             }`}
           >
             <MemberList

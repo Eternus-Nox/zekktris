@@ -7,9 +7,9 @@
 **/.pnpm-store
 
 # Build outputs
+**/target
 **/dist
 **/build
-**/.turbo
 **/*.tsbuildinfo
 
 # IDE / OS noise

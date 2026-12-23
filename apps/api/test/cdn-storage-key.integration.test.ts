@@ -20,21 +20,14 @@ import {
 } from '../src/services/uploads';
 import { createUser, createGuild, createChannel, createMessage, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { canShrinkPictures } from '../src/lib/media';
+import { png as makePng } from './helpers/pictures';
 
 const dbReady = await probeDb();
 if (!dbReady) {
   // eslint-disable-next-line no-console
   console.warn('[integration] skipping cdn storage-key tests — no database reachable');
 }
-
-const sharpAvailable = await (async () => {
-  try {
-    await import(/* @vite-ignore */ ('sharp' as string));
-    return true;
-  } catch {
-    return false;
-  }
-})();
 
 // The CDN is public-read by URL. Files saved now live at
 // /cdn/<id>/<key>/<name> with a random key, and the API (which answers every
@@ -202,13 +195,8 @@ describe.runIf(dbReady)('cdn: random storage keys + private caching', () => {
     }
   });
 
-  it.runIf(sharpAvailable)('serves a server thumbnail at its keyed URL, not at /cdn/<id>/thumb.webp', async () => {
-    const sharp = (await import(/* @vite-ignore */ ('sharp' as string))).default;
-    const png: Buffer = await sharp({
-      create: { width: 800, height: 600, channels: 3, background: { r: 0, g: 90, b: 200 } },
-    })
-      .png()
-      .toBuffer();
+  it.runIf(canShrinkPictures())('serves a server thumbnail at its keyed URL, not at /cdn/<id>/thumb.webp', async () => {
+    const png = makePng(800, 600, () => [0, 90, 200]);
     const messageId = await newMessage();
     const saved = await saveUploadedFile(new File([new Uint8Array(png)], 'photo.png', { type: 'image/png' }), {
       makeServerThumbnail: true,
@@ -246,13 +234,8 @@ describe.runIf(dbReady)('cdn: random storage keys + private caching', () => {
     );
   });
 
-  it.runIf(sharpAvailable)('admin compress keeps the key in the rewritten URL', async () => {
-    const sharp = (await import(/* @vite-ignore */ ('sharp' as string))).default;
-    const png: Buffer = await sharp({
-      create: { width: 640, height: 480, channels: 3, background: { r: 20, g: 160, b: 60 } },
-    })
-      .png()
-      .toBuffer();
+  it.runIf(canShrinkPictures())('admin compress keeps the key in the rewritten URL', async () => {
+    const png = makePng(640, 480, () => [20, 160, 60]);
     // A keyed PNG on disk as an older client might have left it (the upload
     // path would already have converted it).
     const messageId = await newMessage();

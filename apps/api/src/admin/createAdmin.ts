@@ -77,7 +77,7 @@ export type CreateAdminResult =
 export class CreateAdminError extends Error {}
 
 /** First zod issue as a plain message, or the parsed value. */
-function parseOrThrow<T>(s: z.ZodType<T, z.ZodTypeDef, unknown>, value: unknown, what: string): T {
+function parseOrThrow<T>(s: z.ZodType<T, unknown>, value: unknown, what: string): T {
   const r = s.safeParse(value);
   if (!r.success) throw new CreateAdminError(`${what}: ${r.error.issues[0]?.message ?? 'invalid'}`);
   return r.data;

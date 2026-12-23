@@ -79,10 +79,10 @@ export async function findActiveSessionByRefreshToken(token: string): Promise<Se
 
 /**
  * Rotate a session's refresh token. Returns the new plaintext token,
- * or null if the session was revoked or expired between find-time
- * and rotate-time (the caller should then treat it as an expired
- * refresh and force the client to log in again). Also bumps
- * last_used_at and extends expires_at by the configured TTL.
+ * or null if between find-time and rotate-time another request rotated
+ * it, or the session was revoked or expired (which of them it was is
+ * for the caller to find out). Also bumps last_used_at and extends
+ * expires_at by the configured TTL.
  *
  * Why the null return: there's a TOCTOU window between
  * `findActiveSessionByRefreshToken` and this call. Another tab
@@ -102,7 +102,7 @@ export async function rotateSession(
    * recoverable. Optional only so tests and any non-HTTP caller can rotate
    * without it; the /refresh route always passes it.
    */
-  replay?: { supersededToken: string; userAgent: string | null },
+  replay?: { supersededToken: string; userAgent: string | null; address?: string | null },
 ): Promise<{ refreshToken: string } | null> {
   const { token, hash } = generateRefreshToken();
   const expiresAt = new Date(Date.now() + env.REFRESH_TOKEN_TTL_SECONDS * 1000);
@@ -116,11 +116,10 @@ export async function rotateSession(
   // issued but never settled — phantom valid-but-unused tokens
   // and broken reuse detection. With the hash predicate, only the
   // rotation that has the truly current hash succeeds; the other
-  // gets 0 rows back and returns null, which the route surfaces
-  // as 401. Same WHERE conditions as before are retained: a
-  // concurrent logout (sets revokedAt) or expiry between the
-  // route's find and this UPDATE makes us match 0 rows too, also
-  // surfacing 401.
+  // gets 0 rows back and returns null, and the route gives it the
+  // faster one's token. A concurrent logout (sets revokedAt) or
+  // expiry between the route's find and this UPDATE makes us match
+  // 0 rows too, which it surfaces as 401.
   const result = await db
     .update(schema.sessions)
     .set({
@@ -152,6 +151,7 @@ export async function rotateSession(
       supersededToken: replay.supersededToken,
       issuedToken: token,
       userAgent: replay.userAgent,
+      address: replay.address,
       ttlSeconds: Math.ceil(REFRESH_REUSE_GRACE_MS / 1000),
     });
   }
@@ -219,7 +219,7 @@ export async function recoverRotatedRefreshToken(
   supersededToken: string,
   userAgent: string | null,
   sessionId: bigint,
-): Promise<{ refreshToken: string; session: Session } | null> {
+): Promise<{ refreshToken: string; session: Session; address: string | null } | null> {
   const recovered = await recallRotatedToken({ supersededToken, userAgent });
   if (!recovered) return null;
   // Re-verify against the live row: the recovered token must still be the
@@ -227,9 +227,9 @@ export async function recoverRotatedRefreshToken(
   // be unrevoked and unexpired. If anything moved on, there is nothing safe to
   // hand back and the caller falls through to its rejection path. Returning the
   // row too saves the caller a second lookup for the owner's id.
-  const live = await findActiveSessionByRefreshToken(recovered);
+  const live = await findActiveSessionByRefreshToken(recovered.token);
   if (!live || live.id !== sessionId) return null;
-  return { refreshToken: recovered, session: live };
+  return { refreshToken: recovered.token, session: live, address: recovered.address };
 }
 
 /**
@@ -307,7 +307,7 @@ const REFRESH_REUSE_GRACE_MS = 120_000;
  *   leaked and revoke the session family.
  */
 export type RefreshReuseVerdict =
-  | { kind: 'concurrent'; sessionId: bigint }
+  | { kind: 'concurrent'; sessionId: bigint; supersededMsAgo: number }
   | { kind: 'theft'; sessionId: bigint };
 
 /**
@@ -336,7 +336,7 @@ export async function detectRefreshTokenReuse(
   const s = rows[0];
   if (!s) return null;
   const supersededMsAgo = Date.now() - s.lastUsedAt.getTime();
-  if (supersededMsAgo < REFRESH_REUSE_GRACE_MS) return { kind: 'concurrent', sessionId: s.id };
+  if (supersededMsAgo < REFRESH_REUSE_GRACE_MS) return { kind: 'concurrent', sessionId: s.id, supersededMsAgo };
   return { kind: 'theft', sessionId: s.id };
 }
 

@@ -14,7 +14,7 @@
  * come from the voice manager's pub/sub. The two are joined by user id.
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { ApiError, type Channel } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import {
@@ -408,7 +408,6 @@ export function VoiceView({
             wsUrl: r.wsUrl,
             sessionId: r.voiceState.sessionId,
             channelId: channel.id,
-            isDmCall: channel.type === 'dm',
             // Only 1:1 DMs have a shared passphrase; encrypt the call
             // media with it when the DM has E2EE on. Guild/stage/group-DM
             // voice has no shared key and is never E2EE.

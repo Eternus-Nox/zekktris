@@ -14,7 +14,7 @@
  * enforcement on top of these primitives; this module is the foundation.
  */
 import { createHash, createHmac } from 'node:crypto';
-import { and, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { log } from '../log';
@@ -22,6 +22,7 @@ import { nextSnowflake } from '../snowflake';
 import { AppError, errors } from '../errors';
 import { RateLimiter } from '../lib/rateLimit';
 import { ageOnDate, adultCutoffDob, isMinorDob, ADULT_AGE, MINOR_GRACE_DAYS } from '../lib/age';
+import { cutText } from '../lib/text';
 import { isCurrentlyBanned } from './instanceBans';
 import type { EmailVerificationLink } from './emailVerification';
 import * as dispatch from '../gateway/dispatch';
@@ -1268,9 +1269,12 @@ export async function approveRequest(parentId: bigint, requestId: bigint) {
   if (!req || req.status !== 'pending') throw errors.badRequest('Request not found');
   await assertParentOf(parentId, req.childId);
 
+  let joined: { guildId: bigint; alreadyMember: boolean } | null = null;
   if (req.type === 'friend' && req.targetUserId) {
-    const { sendFriendRequest } = await import('./relationships');
-    await sendFriendRequest(req.childId, req.targetUserId);
+    const { sendFriendRequest, notifyFriendRequest } = await import('./relationships');
+    if ((await sendFriendRequest(req.childId, req.targetUserId)) === 'outgoing_request') {
+      void notifyFriendRequest(req.childId, req.targetUserId);
+    }
   } else if (req.type === 'guild') {
     // Key the join on the STABLE guild id (resolved + stored when the child
     // made the request), NOT the mutable invite code — which may have been
@@ -1279,9 +1283,9 @@ export async function approveRequest(parentId: bigint, requestId: bigint) {
     // rows that never resolved a guild id at request time.
     const { joinGuildByApproval, acceptInvite } = await import('./invites');
     if (req.guildId) {
-      await joinGuildByApproval(req.guildId, req.childId);
+      joined = await joinGuildByApproval(req.guildId, req.childId);
     } else if (req.inviteCode) {
-      await acceptInvite(req.inviteCode, req.childId, { skipSupervisionCheck: true });
+      joined = await acceptInvite(req.inviteCode, req.childId, { skipSupervisionCheck: true });
     }
   }
 
@@ -1289,6 +1293,11 @@ export async function approveRequest(parentId: bigint, requestId: bigint) {
     .update(schema.childRequests)
     .set({ status: 'approved', resolvedAt: new Date() })
     .where(eq(schema.childRequests.id, requestId));
+
+  if (joined && !joined.alreadyMember) {
+    const { announceJoin } = await import('./joins');
+    await announceJoin(joined.guildId, req.childId);
+  }
 }
 
 export async function denyRequest(parentId: bigint, requestId: bigint) {
@@ -1354,7 +1363,8 @@ async function watchWordsFor(childId: bigint): Promise<string[]> {
   const rows = await db
     .select({ word: schema.childWatchWords.word })
     .from(schema.childWatchWords)
-    .where(eq(schema.childWatchWords.childId, childId));
+    .where(eq(schema.childWatchWords.childId, childId))
+    .orderBy(asc(schema.childWatchWords.word));
   return rows.map((r) => r.word);
 }
 
@@ -1440,7 +1450,7 @@ export async function scanMessageForFlags(input: {
       ...new Set(words.filter((w) => content.includes(w) && !previous.includes(w))),
     ];
     if (matched.length === 0) continue;
-    const matchedWord = matched.join(', ').slice(0, 200);
+    const matchedWord = cutText(matched.join(', '), 200);
     await db.insert(schema.flaggedMessages).values({
       id: nextSnowflake(),
       childId: cand.childId,
@@ -1500,7 +1510,7 @@ export async function listFlags(parentId: bigint, childId: bigint, limit = 100) 
     createdAt: r.createdAt,
     reviewed: r.reviewedAt !== null,
     byChild: r.authorId !== null && r.authorId === childId,
-    snippet: r.content ? r.content.slice(0, 280) : null,
+    snippet: r.content ? cutText(r.content, 280) : null,
   }));
 }
 

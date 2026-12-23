@@ -20,7 +20,7 @@
  * a DM channel with that user, mirroring the ProfileCard behaviour.
  */
 import { useMemo, useState, useRef, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { ApiError, type PublicUser } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
@@ -343,7 +343,6 @@ function FriendRow({
             wsUrl: r.wsUrl,
             sessionId: r.voiceState.sessionId,
             channelId: dm.channel.id,
-            isDmCall: true,
             backgroundTitle: `Call with ${user.displayName || user.username}`,
             // 1:1 DM with E2EE on → encrypt the call media with the same
             // shared key the DM uses for messages.

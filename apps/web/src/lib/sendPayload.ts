@@ -199,8 +199,8 @@ export function sendFailureToast(
       // an audio file", "File too large"): these used to fail silently.
       return { message: err.message, kind: 'error' };
     case 'VALIDATION_FAILED': {
-      // Its own message is only "Request validation failed": name the
-      // field and what was wrong with it when the server says.
+      // Its own message may be about any field: name that one too, when the
+      // server says.
       const issue = (err.details as { issues?: Array<{ path?: unknown; message?: unknown }> } | undefined)
         ?.issues?.[0];
       const field = Array.isArray(issue?.path) ? issue.path.join('.') : '';

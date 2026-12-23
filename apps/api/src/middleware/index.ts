@@ -10,9 +10,10 @@
  */
 
 import type { Context, MiddlewareHandler } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { ZodError } from 'zod';
-import { nanoid } from 'nanoid';
 import { AppError, errors as e } from '../errors';
+import { randomId } from '../lib/ids';
 import { log } from '../log';
 import { isProd } from '../env';
 
@@ -44,7 +45,7 @@ declare module 'hono' {
 
 export const requestId: MiddlewareHandler = async (c, next) => {
   const incoming = c.req.header('x-request-id');
-  const id = incoming && /^[a-zA-Z0-9_-]{1,64}$/.test(incoming) ? incoming : nanoid(16);
+  const id = incoming && /^[a-zA-Z0-9_-]{1,64}$/.test(incoming) ? incoming : randomId(16);
   c.set('requestId', id);
   c.header('x-request-id', id);
   await next();
@@ -91,12 +92,17 @@ export const accessLog: MiddlewareHandler = async (c, next) => {
 // server wires it via `app.onError(errorHandler)`.
 
 export function errorHandler(err: Error, c: Context): Response {
-  // Validation errors from @hono/zod-validator — surface field details.
+  // Validation errors (lib/validate.ts) — surface field details. The apps show
+  // the message as it is, so it says what is wrong with the first of them.
   if (err instanceof ZodError) {
-    const appErr = e.validation({
-      issues: err.issues.map((i) => ({ path: i.path, message: i.message, code: i.code })),
-    });
+    const issues = err.issues.map((i) => ({ path: i.path, message: i.message, code: i.code }));
+    const appErr = e.validation(issues[0]?.message ?? 'Request validation failed', { issues });
     return c.json(appErr.toResponseBody(), appErr.status as 400);
+  }
+
+  // What Hono refuses by itself: a body that isn't the JSON it says it is.
+  if (err instanceof HTTPException && err.status < 500) {
+    return c.json(e.badRequest(err.message).toResponseBody(), err.status);
   }
 
   if (err instanceof AppError) {

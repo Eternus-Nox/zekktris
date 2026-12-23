@@ -590,16 +590,12 @@ voiceRouter.post(
   async (c) => {
     const callerId = requireUserId(c);
     const body = c.req.valid('json');
-    const updated = await voice.moveVoiceMember({
+    const { from, state } = await voice.moveVoiceMember({
       callerId,
       targetUserId: BigInt(body.userId),
       targetChannelId: BigInt(body.channelId),
     });
-    dispatch.voiceStateUpdate({
-      guildId: updated.guildId,
-      channelId: updated.channelId,
-      voiceState: { ...toVoiceState(updated), moved: true },
-    });
-    return c.json({ voiceState: toVoiceState(updated) });
+    if (state.channelId !== from) dispatch.voiceStateMoved(from, state);
+    return c.json({ voiceState: toVoiceState(state) });
   },
 );

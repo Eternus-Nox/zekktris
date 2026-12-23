@@ -39,9 +39,10 @@ export type Audience =
   /**
    * Everyone with VIEW_CHANNEL on this channel. For DM channels, that's
    * the recipients; for guild channels, that's everyone with the bit set
-   * in their effective channel permissions.
+   * in their effective channel permissions. With `butNot`, only those of them
+   * who can't see that other guild channel.
    */
-  | { kind: 'channel'; channelId: bigint; guildId: bigint | null }
+  | { kind: 'channel'; channelId: bigint; guildId: bigint | null; butNot?: bigint }
   /** Multiple specific users. Cheaper than emitting N user-audience events. */
   | { kind: 'users'; userIds: bigint[] }
   /**

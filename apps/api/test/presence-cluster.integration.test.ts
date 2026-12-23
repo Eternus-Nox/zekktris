@@ -1,11 +1,11 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import type { WebSocket } from 'ws';
-import Redis from 'ioredis';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import { Connection } from '../src/gateway/connection';
 import { Registry } from '../src/gateway/registry';
 import { PresenceEngine, resetPresenceOnBoot } from '../src/gateway/presence';
+import { Redis } from '../src/lib/redis';
 import { createUser, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
 
@@ -256,7 +256,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
 
     r1.registry.remove(onR1);
     expect(await r1.engine.recompute(u)).toBe('idle');
-    expect(await admin.hexists(`zekktris:presence:u:${u}`, 'replica-a')).toBe(0);
+    expect(await admin.hget(`zekktris:presence:u:${u}`, 'replica-a')).toBeNull();
   });
 
   it('concurrent recomputes on two replicas converge (a stale snapshot cannot win for good)', async () => {

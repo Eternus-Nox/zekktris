@@ -82,8 +82,7 @@ server is reached. (`./scripts/setup.sh` still works — it runs the installer.)
 Create the admin account from the server itself:
 
 ```bash
-docker compose exec -w /app/apps/api api \
-  node --import tsx/esm scripts/create-admin.ts --email you@example.com
+docker compose exec api zekktris create-admin --email you@example.com
 ```
 
 It asks for the password twice (hidden; nothing lands in your shell history)
@@ -307,6 +306,11 @@ SMTP_FROM=noreply@example.com
 `SMTP_FROM` must be a bare address: a display name such as
 `Zekktris <noreply@example.com>` fails validation and the api won't start.
 
+The mail server has to offer encryption, with a valid certificate: STARTTLS on
+port 587, or TLS from the start on port 465 with `SMTP_SECURE=true`. Without
+encryption, mail goes only to a server on this machine or in your own network.
+To any other, sending fails and the api's log shows the code `ETLS`.
+
 Without SMTP, password reset says "Password reset is not available — this
 server has no email configured" — everything else works.
 
@@ -362,6 +366,9 @@ the pre-update backup only if it doesn't work, and know that:
   background (`docker compose logs api | grep "cdn re-key"`). A database from
   before it doesn't know where they went, so they show as missing until you
   update again, which finds them.
+- It also fits older profile pictures, server pictures and banners to their
+  spots. The files from before stay for 30 days, so a database from before the
+  update shows them until then; after that only a full backup has them.
 - People who confirmed their email address while the previous version was
   running count as unconfirmed for guardian requests and for "Forgot password"
   afterwards. Once you have updated again, this makes up for it:
@@ -421,7 +428,7 @@ differently, run `./install.sh --reconfigure` afterwards.
 | An update rolls back every time, and the api's log looks healthy | That log is the previous version's. The new one's last lines are in the update's own output, just before "rolling the code back". Usually a value in `.env` it no longer accepts: compare `JWT_SECRET`, `JWT_REFRESH_SECRET` and `DB_PASSWORD` with `.env.example`, whose examples it refuses to start on. |
 | Joining voice says "Voice isn't set up on this server yet" (iPhone: "presence only", Android: "Voice not available") | LiveKit keys not set — see §5. |
 | Password reset says no email is configured | SMTP not configured — see §5. |
-| No admin account | `docker compose exec -w /app/apps/api api node --import tsx/esm scripts/create-admin.ts --email you@example.com` (see §3). |
+| No admin account | `docker compose exec api zekktris create-admin --email you@example.com` (see §3). |
 | Everyone shares one IP in the sessions list / rate limits hit everyone | Behind Cloudflare without `EDGE_PROXY=cloudflare` — see §4. |
 | `docker compose up -d` says `container zekktris-api is unhealthy` after an update or restore | The api's one-time handover of `uploads/` is still running (§9). Wait for `api-entrypoint: handed …` in `docker compose logs api` and for the api to show `healthy` in `docker compose ps`, then run `docker compose up -d` again. |
 | Calls worked from outside, then stopped (the home network still works) | Usually the WAN address changed. The voice guard restarts LiveKit within 5 minutes if it is scheduled: `sudo ops/livekit-guard.sh --status`. Says "not running"? `sudo ./scripts/doctor.sh --fix` (§5, "Voice self-healing"). Otherwise check that UDP 7882 / TCP 7881 are still forwarded. |

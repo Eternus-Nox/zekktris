@@ -209,7 +209,7 @@ const noLineBreak = (s: string) => !NAME_LINE_BREAK.test(s);
 const RAW_NAME_MAX = 1024;
 const rawName = (tooLong: string) => z.string().max(RAW_NAME_MAX, tooLong);
 /** zod's own wording for .max(n), for fields that keep its default messages. */
-const zodTooLong = (max: number) => `String must contain at most ${max} character(s)`;
+const zodTooLong = (max: number) => `Too big: expected string to have <=${max} characters`;
 
 /**
  * Schema for a required single-line name. Keeps zod's default min/max
@@ -363,7 +363,9 @@ export const webhookUsernameSchema = singleLineNameSchema('Username', 1, 80);
  */
 export const permissionsSchema = z
   .union([z.string().regex(/^\d{1,20}$/), z.number().int().nonnegative()])
-  .transform((v): bigint => (typeof v === 'string' ? BigInt(v) : BigInt(v)));
+  .transform((v): bigint => BigInt(v))
+  // As much as the column holds.
+  .refine((bits) => bits < 1n << 63n, 'Invalid permissions');
 
 export const channelNameSchema = singleLineNameSchema(
   'Channel name',

@@ -8,8 +8,9 @@ import {
   exceedsPixelLimit,
   saveUploadedFile,
 } from '../src/services/uploads';
+import { png } from './helpers/pictures';
 
-// ── Pure decision logic (no sharp / no disk) ──────────────────────────────
+// ── Pure decision logic (no disk) ─────────────────────────────────────────
 
 describe('image pixel-limit decision', () => {
   it('MAX_INPUT_PIXELS is 100 megapixels', () => {
@@ -45,21 +46,7 @@ describe('image pixel-limit decision', () => {
   });
 });
 
-// ── End-to-end through saveUploadedFile (real sharp + real disk) ───────────
-
-const sharpAvailable = await (async () => {
-  try {
-    await import(/* @vite-ignore */ ('sharp' as string));
-    return true;
-  } catch {
-    return false;
-  }
-})();
-
-if (!sharpAvailable) {
-  // eslint-disable-next-line no-console
-  console.warn('[uploadPixelLimit] skipping disk/sharp e2e — sharp not installed');
-}
+// ── End-to-end through saveUploadedFile (real disk) ───────────────────────
 
 /** A 66-byte PNG whose IHDR declares 20000×20000 (400 MP) but carries a
  *  trivial IDAT — a textbook decompression bomb (tiny file, huge dims). */
@@ -98,7 +85,7 @@ function fileFrom(buf: Buffer, name: string, type: string): File {
   return new File([new Uint8Array(buf)], name, { type });
 }
 
-describe.runIf(sharpAvailable)('saveUploadedFile decompression-bomb guard', () => {
+describe('saveUploadedFile decompression-bomb guard', () => {
   it('rejects a tiny PNG that declares a gigapixel size, with a clear error', async () => {
     const bomb = craftPngBomb(20000, 20000); // ~66 bytes, 400 MP declared
     await expect(
@@ -107,12 +94,7 @@ describe.runIf(sharpAvailable)('saveUploadedFile decompression-bomb guard', () =
   });
 
   it('accepts a normal small image and stores it', async () => {
-    const sharp = (await import(/* @vite-ignore */ ('sharp' as string))).default;
-    const normal: Buffer = await sharp({
-      create: { width: 64, height: 64, channels: 3, background: { r: 10, g: 20, b: 30 } },
-    })
-      .png()
-      .toBuffer();
+    const normal = png(64, 64);
     const saved = await saveUploadedFile(fileFrom(normal, 'ok.png', 'image/png'));
     try {
       expect(saved.contentType).toMatch(/^image\//);

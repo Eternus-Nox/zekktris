@@ -263,16 +263,17 @@ channelsRouter.delete(
         }
       }
     }
-    const { cascadedChildIds } = await channels.deleteChannel(channelId, userId);
+    const { cascaded } = await channels.deleteChannel(channelId, userId);
 
     // Voice / stage eviction. Without this, anyone currently in the
     // channel's LiveKit session keeps their token (valid up to ~1
     // hour) and continues to publish + subscribe in a channel that's
     // been soft-deleted out of every client's sidebar. Symmetric
     // with #112 (permission-change eviction) but triggered by the
-    // delete path. Cheap when no one is in the channel — the
+    // delete path, and it covers the channels that went with a
+    // category. Cheap when no one is in the channel — the
     // voice_states delete matches zero rows.
-    const evictedVoice = await voice.evictAllVoiceInChannel(channelId);
+    const evictedVoice = await voice.evictAllVoiceInChannels([channelId, ...cascaded.map((ch) => ch.id)]);
 
     // Snapshot the existing row for the dispatch payload — by the time the
     // event fires the row is soft-deleted, so we use the pre-delete state.
@@ -282,24 +283,15 @@ channelsRouter.delete(
       guildId: existing.guildId,
     });
 
-    // Cascade CHANNEL_DELETE for each child thread soft-deleted by
-    // the service's cascade. Without this, clients keep the threads
+    // Cascade CHANNEL_DELETE for each thread or channel soft-deleted by
+    // the service's cascade. Without this, clients keep them
     // in their local channel list until the next permission refresh —
-    // ghost rows under a now-empty parent. The DTO only needs the
-    // id (clients use it to drop from local state); we synthesize a
-    // minimal channel shape rather than re-fetching each one.
-    for (const childId of cascadedChildIds) {
+    // ghost rows under a now-empty parent. The clients find what to drop
+    // by these three; we don't re-fetch the rest of each one.
+    for (const child of cascaded) {
       dispatch.channelDelete({
-        channelDTO: {
-          id: childId.toString(),
-          guild_id: existing.guildId.toString(),
-          // Type doesn't matter for the delete event — clients just
-          // look up the id and remove it. Use 'public_thread' to
-          // accurately reflect what was deleted in case any client
-          // logs the event.
-          type: 'public_thread',
-        },
-        channelId: childId,
+        channelDTO: { id: child.id.toString(), guildId: existing.guildId.toString(), type: child.type },
+        channelId: child.id,
         guildId: existing.guildId,
       });
     }

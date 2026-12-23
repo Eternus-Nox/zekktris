@@ -8,15 +8,18 @@
  * would outlive this file in the worker and point other files at Apple). The
  * key is a throwaway P-256 key generated here.
  */
+import { verify } from 'node:crypto';
 import { describe, it, expect, afterAll, beforeEach, vi } from 'vitest';
 import { db, schema } from '../src/db';
 import { nextSnowflake } from '../src/snowflake';
 import { sendToUserApns, sendToUsersApns } from '../src/services/apns';
 import { createUser, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { decodeJwt } from './helpers/jwt';
 
 const fake = vi.hoisted(() => ({
   requests: [] as Array<{ headers: Record<string, string>; body: string }>,
+  publicKey: '',
 }));
 
 vi.mock('node:http2', async () => {
@@ -49,11 +52,12 @@ vi.mock('node:http2', async () => {
 vi.mock('../src/env', async (orig) => {
   const mod = await orig<typeof import('../src/env')>();
   const { generateKeyPairSync } = await import('node:crypto');
-  const { privateKey } = generateKeyPairSync('ec', {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', {
     namedCurve: 'P-256',
     privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
     publicKeyEncoding: { type: 'spki', format: 'pem' },
   });
+  fake.publicKey = publicKey;
   return {
     ...mod,
     env: {
@@ -116,6 +120,28 @@ describe.skipIf(!dbReady)('APNs fan-out sends the collapse id to Apple', () => {
       expect(r.headers['apns-topic']).toBe('com.example.collapse-test');
       expect(r.headers['apns-push-type']).toBe('alert');
     }
+  });
+
+  it('sendToUserApns: says who is sending, signed with the key from the settings', async () => {
+    const userId = await createUser();
+    await addToken(userId, 'ios');
+
+    await sendToUserApns(userId, { title: 'Alex', body: 'hello' });
+
+    const [scheme, token] = fake.requests[0]!.headers.authorization!.split(' ');
+    const [head, claims, signature] = token!.split('.');
+    expect(scheme).toBe('bearer');
+    expect(JSON.parse(Buffer.from(head!, 'base64url').toString())).toEqual({
+      alg: 'ES256',
+      kid: 'TESTKEY123',
+    });
+    const { iat, ...rest } = decodeJwt(token!);
+    expect(rest).toEqual({ iss: 'TESTTEAM12' });
+    // Apple refuses a token that is over an hour old.
+    expect(Math.abs(iat - Date.now() / 1000)).toBeLessThan(60);
+    const key = { key: fake.publicKey, dsaEncoding: 'ieee-p1363' } as const;
+    const signed = Buffer.from(`${head}.${claims}`);
+    expect(verify('sha256', signed, key, Buffer.from(signature!, 'base64url'))).toBe(true);
   });
 
   it('sendToUserApns: no header without a collapse id, or with one over 64 bytes', async () => {

@@ -139,6 +139,17 @@ else
     ok "disk: ${FREE_G:-?}G free"
 fi
 
+# Where Docker keeps its images: docker.img on Unraid.
+DOCKER_DIR="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+DOCKER_FREE_G=$(df -Pk "${DOCKER_DIR:-/var/lib/docker}" 2>/dev/null | awk 'NR==2{printf "%d", $4/1048576}')
+if [[ -n "${DOCKER_FREE_G:-}" ]]; then
+    if [[ "$DOCKER_FREE_G" -lt 6 ]]; then
+        warn "Docker has only ${DOCKER_FREE_G}G left for images, and a build needs about 5 — 'docker image prune' and 'docker builder prune' free what nothing uses"
+    else
+        ok "Docker's own storage: ${DOCKER_FREE_G}G free"
+    fi
+fi
+
 # ── Directories the containers bind-mount ───────────────────────────────────
 head2 "Directories"
 for d in "$APPDATA/uploads" "$APPDATA/backups" "$APPDATA/control/requests" "$APPDATA/control/status"; do

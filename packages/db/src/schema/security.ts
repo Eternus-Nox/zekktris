@@ -190,9 +190,8 @@ export const dmPets = pgTable(
  * a phone, a laptop, a hardware key). `credentialId` is GLOBALLY unique because
  * discoverable login looks it up before the user is known. `publicKey` +
  * `counter` are the verification material; the counter guards against
- * cloned-authenticator replay. Binary fields are stored base64url as text
- * (matches @simplewebauthn's isoBase64URL helpers + the rest of our text
- * key storage).
+ * cloned-authenticator replay. Binary fields are stored base64url as text,
+ * like the rest of our key storage.
  */
 export const webauthnCredentials = pgTable(
   'webauthn_credentials',

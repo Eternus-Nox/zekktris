@@ -15,13 +15,9 @@ import { errors } from '../errors';
 import { requireAuth, requireUserId, requireHumanSession } from '../auth/middleware';
 import { validate } from '../lib/validate';
 import { snowflakeSchema } from '../lib/validation';
-import { toInvite, toInvitePreview, toGuild, toGuildMember } from '../lib/dto';
+import { toInvite, toInvitePreview } from '../lib/dto';
 import * as invites from '../services/invites';
-import * as guilds from '../services/guilds';
-import * as members from '../services/members';
-import * as welcome from '../services/welcome';
-import * as permissions from '../services/permissions';
-import * as dispatch from '../gateway/dispatch';
+import { announceJoin } from '../services/joins';
 import {
   Permissions,
   assertGuildPermission,
@@ -69,37 +65,8 @@ invitesRouter.post(
     const { code } = c.req.valid('param');
     const result = await invites.acceptInvite(code, userId);
 
-    // Look up the freshly-joined guild + member for the dispatch payloads.
-    // acceptInvite is idempotent (re-accepting from an existing membership
-    // returns the same guild without inserting), so this lookup is harmless
-    // either way.
-    const [guild, memberDetailed] = await Promise.all([
-      guilds.getGuild(result.guildId),
-      members.getMemberDetailed(result.guildId, userId),
-    ]);
-    if (guild && memberDetailed && !result.alreadyMember) {
-      // Compute the new member's viewable channels in this guild so the
-      // gateway can seed their connection's cache atomically with the
-      // guild-add. Without this, the user would join but receive no
-      // channel events until they reconnect.
-      const viewableChannelIds = await permissions.listViewableGuildChannelIds(
-        result.guildId,
-        userId,
-      );
-      dispatch.userJoinedGuild({
-        userId,
-        guildId: result.guildId,
-        guildDTO: toGuild(guild),
-        memberDTO: toGuildMember(memberDetailed.member, memberDetailed.user, memberDetailed.roleIds),
-        viewableChannelIds,
-      });
-      // Post the welcome message AFTER userJoinedGuild — the
-      // joiner needs the gateway subscription to this guild's
-      // channels in place before we dispatch the MESSAGE_CREATE
-      // for their greeting, or they won't see their own welcome.
-      // Best-effort; failure here doesn't roll back the join.
-      void welcome.postWelcomeMessage(result.guildId, userId);
-    }
+    // Idempotent: whoever is in already isn't announced again.
+    if (!result.alreadyMember) await announceJoin(result.guildId, userId);
 
     return c.json({
       guildId: result.guildId.toString(),

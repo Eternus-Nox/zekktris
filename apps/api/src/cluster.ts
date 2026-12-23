@@ -24,10 +24,10 @@
  * manual cleanup.
  */
 
-import Redis from 'ioredis';
 import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { env } from './env';
+import { Redis } from './lib/redis';
 import { log } from './log';
 
 const KEY_PREFIX = 'zekktris:cluster';
@@ -116,9 +116,13 @@ function startWorkerRenewal(slot: number, r: Redis): void {
                 const held = await r.get(key);
                 if (held === instanceId) {
                     await r.pexpire(key, LEASE_MS);
+                } else if (held === null) {
+                    // Redis came back empty, or was away for longer than the
+                    // lease. Nobody has the slot: claim it again.
+                    await r.set(key, instanceId, 'PX', LEASE_MS, 'NX');
                 } else {
                     log.error('worker-id lease lost — snowflakes may now collide', {
-                        slot, holder: held ?? 'expired',
+                        slot, holder: held,
                     });
                 }
             } catch {

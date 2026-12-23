@@ -10,6 +10,7 @@
  * header is sent — appropriate for register/login/preview-invite endpoints.
  */
 
+import { hasRunOut } from './accessToken';
 import type {
   AchievementsResponse,
   DmPetState,
@@ -73,6 +74,13 @@ export interface RestClientOptions {
    * this in production.
    */
   onTokenRefreshed?(accessToken: string): void;
+  /**
+   * Runs `renew` while no other tab of this browser does, and returns what it
+   * returns. All of them share one refresh cookie that works once, and a server
+   * that restarts makes all of them renew at the same moment. When it is this
+   * tab's turn, getToken() has to answer with what the others got meanwhile.
+   */
+  oneTabAtATime?<T>(renew: () => Promise<T>): Promise<T>;
   /**
    * Called when /auth/refresh answers 401 or 403 — i.e. the refresh
    * token itself is dead and no amount of retrying will bring the
@@ -339,11 +347,12 @@ export class RestClient {
    */
   private refreshInFlight: Promise<RefreshOutcome> | null = null;
 
-  private async tryRefresh(): Promise<RefreshOutcome> {
+  /** `had`: the token that doesn't work any more. */
+  private async tryRefresh(had: string | null): Promise<RefreshOutcome> {
     if (this.refreshInFlight) return this.refreshInFlight;
     this.refreshInFlight = (async () => {
       try {
-        return await this.refreshWithBackoff();
+        return await this.refreshWithBackoff(had);
       } finally {
         // Clear the lock so subsequent token expiries can refresh
         // again. We do this in `finally` so even thrown errors don't
@@ -360,12 +369,30 @@ export class RestClient {
    * ladder and gives up transiently — the caller keeps its credentials and the
    * next request will try again.
    */
-  private async refreshWithBackoff(): Promise<RefreshOutcome> {
-    let outcome = await this.refreshOnce();
+  private async refreshWithBackoff(had: string | null): Promise<RefreshOutcome> {
+    const inTurn = this.opts.oneTabAtATime ?? ((renew) => renew());
+    // Settled without us: another tab was faster, and its token is ours too. Or
+    // the person signed out (and maybe in again): an answer to a question from
+    // before that must not undo it.
+    const settled = (): RefreshOutcome | null => {
+      const now = this.opts.getToken();
+      return now === null || (now !== had && !hasRunOut(now)) ? { accessToken: now, fatal: false } : null;
+    };
+    const attempt = () =>
+      inTurn(async (): Promise<RefreshOutcome> => {
+        const before = settled();
+        if (before) return before;
+        const answer = await this.refreshOnce();
+        const after = settled();
+        if (after) return after;
+        if (answer.accessToken) this.opts.onTokenRefreshed?.(answer.accessToken);
+        return answer;
+      });
+    let outcome = await attempt();
     for (const delay of REFRESH_RETRY_DELAYS_MS) {
-      if (outcome.accessToken !== null || outcome.fatal) return outcome;
+      if (outcome.accessToken !== null || outcome.fatal || this.opts.getToken() === null) return outcome;
       await new Promise((resolve) => setTimeout(resolve, jittered(delay)));
-      outcome = await this.refreshOnce();
+      outcome = await attempt();
     }
     return outcome;
   }
@@ -410,9 +437,18 @@ export class RestClient {
       // captive portal), not that the session died.
       return { accessToken: null, fatal: false };
     }
-    if (!accessToken) return { accessToken: null, fatal: false };
-    this.opts.onTokenRefreshed?.(accessToken);
-    return { accessToken, fatal: false };
+    return { accessToken: accessToken || null, fatal: false };
+  }
+
+  /**
+   * For the gateway, whose token has run out or was refused. 'over': the
+   * session has ended, and onRefreshFailed has been told. 'later': nobody
+   * could be asked.
+   */
+  async renewToken(): Promise<'renewed' | 'over' | 'later'> {
+    const { accessToken, fatal } = await this.tryRefresh(this.opts.getToken());
+    if (fatal) this.opts.onRefreshFailed?.();
+    return accessToken ? 'renewed' : fatal ? 'over' : 'later';
   }
 
   private async request<T>(
@@ -539,7 +575,7 @@ export class RestClient {
         !path.startsWith('/auth/register') &&
         !path.startsWith('/auth/quick-login/redeem')
       ) {
-        const refresh = await this.tryRefresh();
+        const refresh = await this.tryRefresh(token);
         if (refresh.accessToken !== null) {
           // The replay sends the whole body again: its progress starts over.
           transport?.onUploadProgress?.(0, null);
@@ -667,9 +703,9 @@ export class RestClient {
   }
 
   // ── WebAuthn passkeys ───────────────────────────────────────────────────
-  // `options` is the @simplewebauthn options JSON; the web app feeds it to
-  // startRegistration/startAuthentication and posts the result back. Typed
-  // unknown here so the shared client carries no WebAuthn dependency.
+  // `options` is the WebAuthn options as JSON (binary fields in base64url). The
+  // web app's lib/webauthn.ts hands them to the browser and posts the answer
+  // back. Typed unknown: this package runs without a browser too.
   passkeyRegisterOptions(): Promise<{ challengeId: string; options: unknown }> {
     return this.request('POST', '/auth/passkey/register/options');
   }
@@ -1400,28 +1436,6 @@ export class RestClient {
   /** Revoke a subscription by its row id. */
   deletePushSubscription(id: string): Promise<{ ok: boolean }> {
     return this.request('DELETE', `/users/@me/push-subscriptions/${id}`);
-  }
-
-  // ── Native push (APNs on iOS, FCM on Android) ───────────────────────────
-  /**
-   * Register this device's native push token — an APNs token (platform 'ios')
-   * or an FCM registration token (platform 'android'). Idempotent on the token
-   * server-side. Rejects with 503 if the server has no matching push config —
-   * callers should swallow that (push just won't be available).
-   */
-  registerDeviceToken(input: {
-    token: string;
-    platform?: 'ios' | 'ios_voip' | 'android';
-    label?: string;
-  }): Promise<{
-    deviceToken: { id: string; platform: string; label: string | null; createdAt: string };
-  }> {
-    return this.request('POST', '/users/@me/device-tokens', input);
-  }
-
-  /** Unregister an APNs device token (e.g. on logout). */
-  unregisterDeviceToken(token: string): Promise<{ ok: boolean }> {
-    return this.request('DELETE', `/users/@me/device-tokens/${encodeURIComponent(token)}`);
   }
 
   // ── Threads ─────────────────────────────────────────────────────────────

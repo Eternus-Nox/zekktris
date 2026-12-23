@@ -61,11 +61,16 @@ export class FrameBudget {
   private tokens: number;
   private refilledAt: number;
 
+  private readonly perSecond: number;
+  private readonly burst: number;
+
   constructor(
-    private readonly perSecond = FRAME_BUDGET_PER_SECOND,
-    private readonly burst = FRAME_BUDGET_BURST,
+    perSecond = FRAME_BUDGET_PER_SECOND,
+    burst = FRAME_BUDGET_BURST,
     now = Date.now(),
   ) {
+    this.perSecond = perSecond;
+    this.burst = burst;
     this.tokens = burst;
     this.refilledAt = now;
   }

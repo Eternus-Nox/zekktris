@@ -23,7 +23,7 @@
  *   - Slot cap: 50 per guild (mirrors Discord's free-tier cap)
  */
 
-import { eq } from 'drizzle-orm';
+import { asc, eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { saveUploadedFile, deleteAttachmentFile } from './uploads';
@@ -70,7 +70,8 @@ export async function listGuildStickers(guildId: bigint) {
   return db
     .select()
     .from(schema.stickers)
-    .where(eq(schema.stickers.guildId, guildId));
+    .where(eq(schema.stickers.guildId, guildId))
+    .orderBy(asc(schema.stickers.id));
 }
 
 export async function getSticker(stickerId: bigint) {

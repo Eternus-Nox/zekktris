@@ -28,8 +28,10 @@ import {
 } from 'react';
 import { ApiError, GatewayClient, RestClient, type AuthSession, type SelfUser } from '@zekktris/client';
 import { clearDecryptedMediaCache } from '../lib/e2ee';
+import { oneTabAtATime } from '../lib/oneTabAtATime';
 import { syncWebPush } from '../lib/pushResync';
 import { setMonetization, setUserTier } from '../lib/voice';
+import { startAuthentication } from '../lib/webauthn';
 
 const TOKEN_STORAGE_KEY = 'zekktris.accessToken';
 const USER_STORAGE_KEY = 'zekktris.user';
@@ -134,6 +136,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       new RestClient({
         baseUrl: '/api/v1',
         getToken: () => tokenRef.current,
+        oneTabAtATime: (renew) =>
+          oneTabAtATime('zekktris.renew', () => {
+            // What another tab got while we waited. (The storage event that
+            // says so may still be on its way.)
+            const stored = safeGet(TOKEN_STORAGE_KEY);
+            if (stored && tokenRef.current) tokenRef.current = stored;
+            return renew();
+          }),
         onTokenRefreshed: (next) => {
           // Store the new access token in both the ref (so subsequent
           // requests use it immediately) and localStorage (so a hard
@@ -166,6 +176,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       new GatewayClient({
         url: gatewayUrl(),
         getToken: () => tokenRef.current,
+        renewToken: () => rest.renewToken(),
         // Light dev-only logging; production builds should keep this quiet.
         log: import.meta.env.DEV ? (lvl, msg, meta) => console[lvl === 'error' ? 'error' : 'log'](`[gw] ${msg}`, meta ?? '') : undefined,
       }),
@@ -306,14 +317,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     function onStorage(e: StorageEvent) {
       if (e.key !== TOKEN_STORAGE_KEY) return;
       if (e.newValue === null) {
-        if (tokenRef.current !== null) setToken(null, null);
+        // Only here. A tab that was put to sleep hears of it late, and what is
+        // stored by now may be the next account's.
+        if (tokenRef.current === null) return;
+        tokenRef.current = null;
+        clearDecryptedMediaCache();
+        setState({ token: null, user: null, hydrating: false });
       } else if (e.newValue !== tokenRef.current) {
         tokenRef.current = e.newValue;
       }
     }
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, [setToken]);
+  }, []);
 
   // ── Gateway lifecycle: only run when authenticated ────────────────────
 
@@ -439,10 +455,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const loginWithPasskey = useCallback<AuthContextValue['loginWithPasskey']>(async () => {
-    // Lazy-load the WebAuthn browser lib so it isn't in the main bundle.
-    const { startAuthentication } = await import('@simplewebauthn/browser');
     const { challengeId, options } = await rest.passkeyLoginOptions();
-    const response = await startAuthentication({ optionsJSON: options as never });
+    const response = await startAuthentication(options);
     const r = await rest.passkeyLoginVerify({ challengeId, response });
     sessionOriginRef.current = 'new';
     setToken(r.accessToken, r.user);
@@ -482,6 +496,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setState((prev) => {
         if (!prev.user) return prev;
         const next = { ...prev.user, ...patch };
+        // What we have already (the event about our own save): nothing to draw.
+        if ((Object.keys(patch) as Array<keyof SelfUser>).every((f) => next[f] === prev.user![f])) return prev;
         // Persist so a hard refresh keeps the change. The token is
         // unchanged, so we don't touch it.
         safeSet(USER_STORAGE_KEY, JSON.stringify(next));

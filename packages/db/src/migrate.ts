@@ -2,7 +2,7 @@
  * Migration runner
  * ----------------
  * Used in two contexts:
- *   1. Local dev / CI: `pnpm db:migrate` (runs the script as an entry point)
+ *   1. Local dev / CI: `pnpm db:migrate` (scripts/migrate.ts)
  *   2. Production: api container calls `runMigrations()` from its startup
  *      checks, so the operator sees the migration step tick green in the
  *      docker logs alongside everything else that has to be healthy before
@@ -14,10 +14,8 @@
  * Migrations are hand-written SQL files in ./migrations, each listed in
  * ./migrations/meta/_journal.json (drizzle-kit's snapshots stop at 0004, so
  * `drizzle-kit generate` / `push` must not be used — see README "Database").
- * The folder must ship alongside this module in any
- * deployment artifact; the resolver below derives its path from
- * `import.meta.url` so it works whether the package runs from source
- * (tsx) or from a build output.
+ * They are found next to the folder this code runs from: packages/db/src here,
+ * and bin/ in the API's image (apps/api/build.mjs).
  */
 
 import { drizzle } from 'drizzle-orm/postgres-js';
@@ -49,29 +47,3 @@ export async function runMigrations(databaseUrl: string): Promise<MigrationResul
     await client.end({ timeout: 5 });
   }
 }
-
-// ── CLI entrypoint ─────────────────────────────────────────────────────────
-// Only runs when invoked directly (e.g. `tsx packages/db/src/migrate.ts`),
-// not when imported. The check is import.meta.url === pathToFileURL(argv[1]).
-
-import { pathToFileURL } from 'node:url';
-import { argv } from 'node:process';
-
-const invokedDirectly = argv[1] && import.meta.url === pathToFileURL(argv[1]).href;
-if (invokedDirectly) {
-  const url = process.env.DATABASE_URL;
-  if (!url) {
-    console.error('DATABASE_URL is not set');
-    process.exit(1);
-  }
-  console.log('▶ Running database migrations…');
-  runMigrations(url)
-    .then((r) => {
-      console.log(`✓ Migrations applied in ${r.durationMs} ms`);
-    })
-    .catch((err) => {
-      console.error('✗ Migration failed:', err);
-      process.exit(1);
-    });
-}
-

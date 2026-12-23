@@ -593,8 +593,8 @@ export type NewSignupCode = typeof signupCodes.$inferInsert;
 // One row per browser/device the user has opted into Web Push from. The
 // `endpoint` is opaque per-browser (Chrome/Firefox/Safari each generate
 // their own URL) and serves as the unique identity for the subscription.
-// `p256dh` + `auth` are public key material the server signs payloads
-// with; `web-push` library wants both verbatim.
+// `p256dh` + `auth` are the browser's public key and secret: the server
+// encrypts each notification with them (apps/api/src/lib/webPush.ts).
 
 export const pushSubscriptions = pgTable(
   'push_subscriptions',
@@ -668,12 +668,11 @@ export type NewPushSubscription = typeof pushSubscriptions.$inferInsert;
 // apns_device_tokens  (native iOS push via APNs)
 // ───────────────────────────────────────────────────────────────────────────
 //
-// One row per iOS device the user has registered for native push from the
-// Capacitor app. Kept separate from `push_subscriptions` (browser Web Push)
-// because APNs uses an opaque device-token string and a different delivery
-// transport (HTTP/2 to Apple) — the two can't share a table or a send path,
-// and Web Push doesn't work inside the iOS WKWebView at all. The token is
-// unique server-wide so a device re-registering upserts cleanly.
+// One row per device the user has registered for native push from the app.
+// Kept separate from `push_subscriptions` (browser Web Push) because APNs uses
+// an opaque device-token string and a different delivery transport (HTTP/2 to
+// Apple) — the two can't share a table or a send path. The token is unique
+// server-wide so a device re-registering upserts cleanly.
 
 export const apnsDeviceTokens = pgTable(
   'apns_device_tokens',

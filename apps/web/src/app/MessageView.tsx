@@ -31,11 +31,10 @@ import { useToasts } from '../state/Toasts';
 import { MessageItem, replyPreviewText } from './MessageItem';
 import { PinPanel } from './PinPanel';
 import { SearchPanel } from './SearchPanel';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from '../lib/router';
 import { Hash, Paperclip, Camera, Pin, Search, CornerUpLeft, X, MessageSquare, Smile, BarChart, StickerSquare, Mic, Trash, Settings as SettingsIcon, Phone, PhoneOff, Archive, ArrowDown, ArrowUp, Calendar, ChevronDown, ChevronLeft, ChevronRight, CheckCircle, Lock, Timer, Users as UsersIcon } from '../lib/icons';
 import { effectiveOffset, formatLong, formatShort, isDisappearingNotice, serverNow, showsUnstartedTimer, timeoutUntil } from '../lib/disappearing';
 import { newestConfirmedId, planReadAck } from '../lib/readAck';
-import { isNative } from '../lib/native';
 import { SchedulePickerModal } from './SchedulePickerModal';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
@@ -149,7 +148,7 @@ export function MessageView({
   /** Opens the member list (mobile drawer). Renders an inline members
       button in the header for guild channels, so the order reads
       search · pin · members. Desktop shows the member column instead,
-      so the button is mobile-only (xl:hidden). */
+      so the button is there only below that (wide:hidden). */
   onOpenMembers?: () => void;
 }) {
   // Granular subscriptions (was `useAppState()`): the channel container now
@@ -517,9 +516,8 @@ export function MessageView({
   // the ack only goes out while the conversation can actually be seen: the
   // tab visible AND the window focused. visibilityState alone isn't enough:
   // the desktop app (backgroundThrottling off) reports 'visible' while
-  // minimized or closed to the tray. In the Capacitor shell the web view IS
-  // the app, so visibility is the signal there. `wake` re-runs the ack when
-  // focus / visibility comes back.
+  // minimized or closed to the tray. `wake` re-runs the ack when focus /
+  // visibility comes back.
   const [wake, setWake] = useState(0);
   useEffect(() => {
     const bump = () => setWake((n) => n + 1);
@@ -1271,7 +1269,7 @@ export function MessageView({
             <button
               type="button"
               onClick={() => onOpenMembers?.()}
-              className="xl:hidden w-8 h-8 flex items-center justify-center rounded transition-colors text-ink-3 hover:text-ink-1 hover:bg-bg-3"
+              className="wide:hidden w-8 h-8 flex items-center justify-center rounded transition-colors text-ink-3 hover:text-ink-1 hover:bg-bg-3"
               aria-label="Members"
               title="Members"
             >
@@ -2639,6 +2637,10 @@ function Scroller({
     forceSnapToBottomRef.current = false;
     stuckRef.current = false;
     toPresentRef.current = false;
+    // A chat opened by a link: the landing loads nothing either, as under a
+    // window swapped in (see the prepend detection).
+    triggerArmedRef.current = false;
+    armOnUserScrollRef.current = true;
     // +1 for the header item at index 0.
     vref.current?.scrollToIndex(gi + 1, { align: 'center' });
     jumpLandingAtRef.current = performance.now();
@@ -2781,6 +2783,11 @@ function Scroller({
     );
   }
 
+  // Only for the commit that brings the older page, not for as long as it loads:
+  // virtua took what went in at the end meanwhile (a message, a page of a jump
+  // window's gap) for rows at the start, and carried the reader past as many.
+  const olderGoIn = shiftPrepend && rowsChange(oldestIdRef.current, null, messages) === 'prepend';
+
   return (
     <div className="flex-1 min-h-0 relative">
       <div
@@ -2827,7 +2834,7 @@ function Scroller({
           receiptEndsList ? '' : 'pb-2'
         } ${bottomReady ? '' : 'opacity-0'}`}
       >
-        <Virtualizer ref={vref} scrollRef={ref} shift={shiftPrepend || trimShiftRef.current}>
+        <Virtualizer ref={vref} scrollRef={ref} shift={olderGoIn || trimShiftRef.current}>
           {[
             // Item 0: top-of-stream indicator (loading older / beginning).
             <div key="__top">
@@ -4216,13 +4223,12 @@ function DmHeaderName({ user, label }: { user: PublicUser; label: string }) {
 }
 
 /** Whether the user can see the open conversation right now: the tab is
-    visible and the window has focus (the Capacitor shell's web view is the
-    whole app, so visibility alone counts there). Gates DM read acks, which
-    start disappearing-message countdowns. */
+    visible and the window has focus. Gates DM read acks, which start
+    disappearing-message countdowns. */
 function conversationVisible(): boolean {
   if (typeof document === 'undefined') return false;
   if (document.visibilityState !== 'visible') return false;
-  return document.hasFocus() || isNative();
+  return document.hasFocus();
 }
 
 /**
@@ -4319,15 +4325,14 @@ function DmHeaderCallButton({ channel }: { channel: Channel }) {
     if (search.get('autojoin') !== '1') return;
     autojoinedForRef.current = channel.id;
     // Strip the param immediately so it isn't picked up by a
-    // re-render or a navigation refresh. replaceState doesn't
-    // trigger a React-router update, which is what we want — the
-    // route is already correct.
+    // re-render or a navigation refresh. Not through navigate: nothing
+    // has to be rendered for it, the screen is already right.
     search.delete('autojoin');
     const clean =
       window.location.pathname +
       (search.toString() ? `?${search.toString()}` : '') +
       window.location.hash;
-    window.history.replaceState({}, '', clean);
+    window.history.replaceState(window.history.state, '', clean);
     void start();
     // start is stable enough for our purposes — even if its
     // closure values drift between mount and effect run, start()
@@ -4370,7 +4375,6 @@ function DmHeaderCallButton({ channel }: { channel: Channel }) {
             wsUrl: r.wsUrl,
             sessionId: r.voiceState.sessionId,
             channelId: channel.id,
-            isDmCall: channel.type === 'dm',
             // Encrypt the call media when this 1:1 DM has E2EE on, using
             // the same shared key the DM uses for messages.
             ...(channel.type === 'dm' && channel.e2eeEnabled

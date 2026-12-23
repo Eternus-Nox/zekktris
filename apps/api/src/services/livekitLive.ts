@@ -45,15 +45,10 @@
  */
 
 import { eq, inArray } from 'drizzle-orm';
-import {
-  ParticipantInfo_State,
-  RoomServiceClient,
-  TrackSource,
-  TrackType,
-} from 'livekit-server-sdk';
-import type { ParticipantInfo, Room, TrackInfo } from 'livekit-server-sdk';
 import { db, schema } from '../db';
 import { env } from '../env';
+import { RoomServiceClient, TrackSource } from '../lib/livekit';
+import type { ParticipantInfo, Room, TrackInfo } from '../lib/livekit';
 import { classifyError, redactUrl, resolveHttpUrl, withTimeout } from './livekitDiagnostic';
 import { roomNameForRow } from './voice';
 
@@ -85,9 +80,7 @@ const APP_ONLY_ROW_CAP = 40;
 /** Simultaneous listParticipants calls. Enough to keep the fan-out short
  *  without turning an admin page-load into a burst against LiveKit Cloud. */
 const FANOUT_CONCURRENCY = 6;
-/** RoomServiceClient ClientOptions.requestTimeout — SECONDS, per the SDK's
- *  own type. See the constructor below; this is the easiest value in the file
- *  to get wrong. */
+/** RoomServiceClient's own limit on each call, in SECONDS. */
 const PER_CALL_TIMEOUT_S = 3;
 /** Outer guard on the single listRooms call, in MILLISECONDS. */
 const LIST_ROOMS_MS = 3500;
@@ -127,27 +120,6 @@ const CACHE_TTL_MS = 2000;
  *  thousand-element query. Ids past the cap simply render as `Unknown` plus
  *  the raw identity — degraded, never wrong. */
 const USER_LOOKUP_CAP = 500;
-
-// ── LiveKit protocol enums ──────────────────────────────────────────────────
-//
-// livekit-server-sdk re-exports ParticipantInfo_State, TrackType and
-// TrackSource from @livekit/protocol as real runtime values, so those are
-// imported above — the same way voice.ts already imports TrackSource.
-// ParticipantInfo_Kind and Encryption_Type are NOT re-exported, and
-// @livekit/protocol is not a direct dependency of apps/api (it arrives only
-// under livekit-server-sdk), so those two stay pinned here as local numbers.
-//
-// Every read below is an explicit `===`: ParticipantInfo_State.JOINING,
-// TrackType.AUDIO, TrackSource.UNKNOWN and Encryption_Type.NONE are all 0, so
-// a truthiness check on any of them is a bug.
-const P_KIND_STANDARD = 0;
-const P_KIND_INGRESS = 1;
-const P_KIND_EGRESS = 2;
-const P_KIND_SIP = 3;
-const P_KIND_AGENT = 4;
-
-/** Encryption.Type.NONE. Anything else means the client negotiated E2EE. */
-const ENCRYPTION_NONE = 0;
 
 // ── Room-name grammar, parse side ───────────────────────────────────────────
 // The generate side lives in voice.ts (roomNameForRow / mintLivekitToken) and
@@ -303,26 +275,26 @@ function parseSnowflake(s: string): bigint | null {
   return v > MAX_SNOWFLAKE ? null : v;
 }
 
-// ── Mapping helpers (explicit === against the enum values) ──────────────────
+// ── Mapping helpers (from LiveKit's names) ──────────────────────────────────
 //
-// The parameters stay `number` rather than the enum types on purpose: a newer
-// SFU can send a value the installed protocol package has no member for, and
-// each of these has a deliberate fallback for exactly that.
+// The parameters are plain strings on purpose: a newer SFU can send a name
+// that isn't known here, and each of these has a deliberate fallback for
+// exactly that.
 
-function mapState(state: number): LiveVoiceParticipant['state'] {
-  if (state === ParticipantInfo_State.ACTIVE) return 'active';
-  if (state === ParticipantInfo_State.JOINED) return 'joined';
-  if (state === ParticipantInfo_State.JOINING) return 'joining';
-  if (state === ParticipantInfo_State.DISCONNECTED) return 'disconnected';
+function mapState(state: string): LiveVoiceParticipant['state'] {
+  if (state === 'ACTIVE') return 'active';
+  if (state === 'JOINED') return 'joined';
+  if (state === 'JOINING') return 'joining';
+  if (state === 'DISCONNECTED') return 'disconnected';
   return 'joining';
 }
 
-function mapKind(kind: number): LiveVoiceParticipant['kind'] {
-  if (kind === P_KIND_STANDARD) return 'standard';
-  if (kind === P_KIND_INGRESS) return 'ingress';
-  if (kind === P_KIND_EGRESS) return 'egress';
-  if (kind === P_KIND_SIP) return 'sip';
-  if (kind === P_KIND_AGENT) return 'agent';
+function mapKind(kind: string): LiveVoiceParticipant['kind'] {
+  if (kind === 'STANDARD') return 'standard';
+  if (kind === 'INGRESS') return 'ingress';
+  if (kind === 'EGRESS') return 'egress';
+  if (kind === 'SIP') return 'sip';
+  if (kind === 'AGENT') return 'agent';
   // CONNECTOR/BRIDGE and anything the protocol adds later.
   return 'other';
 }
@@ -334,18 +306,17 @@ function mapTrack(t: TrackInfo): LiveVoiceTrack {
   else if (t.source === TrackSource.SCREEN_SHARE) source = 'screen';
   else if (t.source === TrackSource.SCREEN_SHARE_AUDIO) source = 'screen_audio';
 
-  // TrackType.AUDIO is 0, so this must be an explicit ===, never a truthiness
-  // test. DATA (2) and anything the protocol adds later fall through.
+  // DATA and anything the protocol adds later fall through.
   let kind: LiveVoiceTrack['kind'] = 'data';
-  if (t.type === TrackType.AUDIO) kind = 'audio';
-  else if (t.type === TrackType.VIDEO) kind = 'video';
+  if (t.type === 'AUDIO') kind = 'audio';
+  else if (t.type === 'VIDEO') kind = 'video';
 
-  const isVideo = t.type === TrackType.VIDEO;
+  const isVideo = t.type === 'VIDEO';
   return {
     source,
     kind,
     muted: t.muted,
-    encrypted: t.encryption !== ENCRYPTION_NONE,
+    encrypted: t.encryption !== 'NONE',
     // Dimensions only for video, and only when actually declared (0 = unset).
     // TrackInfo.name is deliberately NOT surfaced: it is unverified
     // client-supplied text and is routinely a device model string
@@ -520,12 +491,10 @@ async function buildSnapshot(): Promise<LiveVoiceSnapshot> {
     };
   }
 
-  // requestTimeout is SECONDS (ClientOptions), unlike withTimeout's
-  // milliseconds. Passing 5000 here would be an 83-minute timeout, i.e. none
-  // at all. This gives us real cancellation (the SDK aborts the fetch);
+  // timeoutMs gives us real cancellation (the client aborts the fetch);
   // withTimeout is only the outer guard that stops us WAITING.
   const svc = new RoomServiceClient(rawUrl, apiKey, apiSecret, {
-    requestTimeout: PER_CALL_TIMEOUT_S,
+    timeoutMs: PER_CALL_TIMEOUT_S * 1000,
   });
 
   let allRooms: Room[];
@@ -574,8 +543,8 @@ async function buildSnapshot(): Promise<LiveVoiceSnapshot> {
       try {
         const ps = await withTimeout(
           svc.listParticipants(room.name),
-          // Slightly wider than the SDK's own abort so its (cleaner, typed)
-          // timeout is what normally fires.
+          // Slightly wider than the client's own abort so its (cleaner,
+          // typed) timeout is what normally fires.
           PER_CALL_TIMEOUT_S * 1000 + 250,
           `LiveKit listParticipants(${room.name})`,
         );

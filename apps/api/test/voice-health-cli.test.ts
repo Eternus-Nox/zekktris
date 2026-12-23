@@ -30,7 +30,7 @@ interface Run {
 function runCli(env: Record<string, string | undefined>): Promise<Run> {
   const started = Date.now();
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--import', 'tsx/esm', 'scripts/voice-health.ts'], {
+    const child = spawn(process.execPath, ['--import', '@zekktris/tsconfig/run', 'scripts/voice-health.ts'], {
       cwd: apiDir,
       env: { ...process.env, LOG_LEVEL: 'warn', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -39,7 +39,7 @@ function runCli(env: Record<string, string | undefined>): Promise<Run> {
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
     child.stderr.on('data', (d) => (stderr += d));
-    // Far past the script's own 8 s cap plus a cold tsx start; only a hang
+    // Far past the script's own 8 s cap plus a cold start; only a hang
     // gets here.
     const killer = setTimeout(() => child.kill('SIGKILL'), 30_000);
     child.on('error', reject);
@@ -84,7 +84,7 @@ describe('scripts/voice-health.ts', () => {
     });
     const r = await runCli({ LIVEKIT_HTTP_URL: url });
     expect(r.code).toBe(0);
-    // stderr may carry the runtime's own warnings (tsx on a newer Node), but
+    // stderr may carry the runtime's own warnings (a newer Node has some), but
     // never the script's failure message.
     expect(r.stderr).not.toContain('voice-health:');
     const line = guardLine(r.stdout);

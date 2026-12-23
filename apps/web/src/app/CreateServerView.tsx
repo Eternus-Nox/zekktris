@@ -14,12 +14,15 @@
  */
 
 import { useRef, useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate, Link } from '../lib/router';
 import { ChevronLeft } from '../lib/icons';
 import { ApiError } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
+import { useToasts } from '../state/Toasts';
 import { Plus, Upload, Camera } from '../lib/icons';
+import { pictureToSend } from '../lib/pictureUpload';
+import { Banner } from './Banner';
 
 export function CreateServerView() {
   const { rest } = useAuth();
@@ -28,6 +31,7 @@ export function CreateServerView() {
     ? !state.supervision.restrictions.allowCreateGuild
     : false;
   const nav = useNavigate();
+  const toasts = useToasts();
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -37,24 +41,34 @@ export function CreateServerView() {
   const [importing, setImporting] = useState(false);
 
   // Optional server picture + banner (uploaded to the new guild after create).
+  // The files are ready to send: see pictureToSend.
   const [iconFile, setIconFile] = useState<File | null>(null);
   const [bannerFile, setBannerFile] = useState<File | null>(null);
   const [iconPreview, setIconPreview] = useState<string | null>(null);
   const [bannerPreview, setBannerPreview] = useState<string | null>(null);
+  const [readingImage, setReadingImage] = useState(false);
   const iconInputRef = useRef<HTMLInputElement | null>(null);
   const bannerInputRef = useRef<HTMLInputElement | null>(null);
 
-  function onPickImage(e: React.ChangeEvent<HTMLInputElement>, which: 'icon' | 'banner') {
-    const f = e.target.files?.[0];
+  async function onPickImage(e: React.ChangeEvent<HTMLInputElement>, which: 'icon' | 'banner') {
+    const picked = e.target.files?.[0];
     e.target.value = '';
-    if (!f) return;
-    const url = URL.createObjectURL(f);
-    if (which === 'icon') {
-      setIconFile(f);
-      setIconPreview(url);
-    } else {
-      setBannerFile(f);
-      setBannerPreview(url);
+    if (!picked) return;
+    setReadingImage(true);
+    try {
+      const f = await pictureToSend(picked);
+      const url = URL.createObjectURL(f);
+      if (which === 'icon') {
+        setIconFile(f);
+        setIconPreview(url);
+      } else {
+        setBannerFile(f);
+        setBannerPreview(url);
+      }
+    } catch (e) {
+      toasts.push(e instanceof ApiError ? e.message : 'Could not read that image', 'error');
+    } finally {
+      setReadingImage(false);
     }
   }
 
@@ -82,23 +96,21 @@ export function CreateServerView() {
         name: trimmedName,
         ...(trimmedDescription ? { description: trimmedDescription } : {}),
       });
-      // Upload the optional picture + banner to the new guild (non-fatal).
-      if (iconFile) {
-        try {
-          await rest.uploadGuildIcon(r.guild.id, iconFile);
-        } catch {
-          /* ignore — server still created fine */
-        }
-      }
-      if (bannerFile) {
-        try {
-          await rest.uploadGuildBanner(r.guild.id, bannerFile);
-        } catch {
-          /* ignore */
-        }
-      }
       await refreshGuilds();
       nav(`/channels/${r.guild.id}/${r.defaultChannelId}`);
+      // The optional picture + banner follow while the person looks around: a
+      // GIF can take a while. The server is there either way, so a failure is
+      // told and stops nothing.
+      if (!iconFile && !bannerFile) return;
+      toasts.push('Uploading your server’s pictures…', 'info');
+      const notSaved = (what: string) => (e: unknown) =>
+        toasts.push(
+          `The server was created, but its ${what} wasn’t saved. ${e instanceof ApiError ? e.message : 'The upload failed.'}`,
+          'error',
+        );
+      if (iconFile) await rest.uploadGuildIcon(r.guild.id, iconFile).catch(notSaved('picture'));
+      if (bannerFile) await rest.uploadGuildBanner(r.guild.id, bannerFile).catch(notSaved('banner'));
+      await refreshGuilds().catch(() => undefined);
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : 'Failed to create server');
       setPending(false);
@@ -146,7 +158,7 @@ export function CreateServerView() {
     }
   }
 
-  const busy = pending || importing;
+  const busy = pending || importing || readingImage;
 
   return (
     <div className="h-full bg-bg-1 text-ink-1 flex flex-col">
@@ -183,15 +195,15 @@ export function CreateServerView() {
                 onClick={() => bannerInputRef.current?.click()}
                 disabled={busy}
                 aria-label="Add server banner (optional)"
-                className="block w-full h-[151px] rounded-xl overflow-hidden ring-1 ring-line/50 hover:ring-accent transition-all disabled:opacity-60"
+                className="block w-full rounded-xl overflow-hidden ring-1 ring-line/50 hover:ring-accent transition-all disabled:opacity-60"
               >
-                {bannerPreview ? (
-                  <img src={bannerPreview} alt="" className="w-full h-full object-cover" />
-                ) : (
-                  <div className="w-full h-full bg-gradient-to-br from-accent/35 to-accent-2/25 flex items-center justify-center gap-1.5 text-xs font-semibold text-ink-2">
-                    <Upload size={14} /> Add banner (optional)
-                  </div>
-                )}
+                <Banner src={bannerPreview}>
+                  {!bannerPreview && (
+                    <div className="absolute inset-0 flex items-center justify-center gap-1.5 text-xs font-semibold text-ink-1">
+                      <Upload size={14} /> Add banner (optional)
+                    </div>
+                  )}
+                </Banner>
               </button>
               <button
                 type="button"
@@ -307,14 +319,14 @@ export function CreateServerView() {
         ref={iconInputRef}
         type="file"
         accept="image/*"
-        onChange={(e) => onPickImage(e, 'icon')}
+        onChange={(e) => void onPickImage(e, 'icon')}
         className="hidden"
       />
       <input
         ref={bannerInputRef}
         type="file"
         accept="image/*"
-        onChange={(e) => onPickImage(e, 'banner')}
+        onChange={(e) => void onPickImage(e, 'banner')}
         className="hidden"
       />
     </div>

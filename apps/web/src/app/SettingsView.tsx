@@ -17,17 +17,18 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { ApiError, type PasskeyInfo, type SessionInfo } from '@zekktris/client';
 import { passkeysAvailable } from '../lib/passkeyAvailable';
+import { startRegistration } from '../lib/webauthn';
 import { UserTag, StaffName } from '../lib/UserTag';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
 import { AchievementsShelf } from './AchievementsShelf';
+import { Banner } from './Banner';
 import { useParentalControlsEnabled, setParentalControlsEnabled } from '../lib/familyPrefs';
 import { useHideClanTags, setHideClanTags } from '../lib/displayPrefs';
 import { E2eeLinkPreviewsToggle } from './E2eeLinkPreviewsToggle';
 import { findOwnPushDevice } from '../lib/pushEndpoint';
 import { detectDeviceLabel, forgetWebPush, registerPushAgain, rememberWebPush } from '../lib/pushResync';
 import { TierBadge, TIER_META } from '../lib/TierBadge';
-import { isNative, requestNotificationPermission } from '../lib/native';
 import {
   getNotifyPrefs,
   setNotifyMessages,
@@ -35,7 +36,7 @@ import {
   subscribeNotifyPrefs,
 } from '../lib/notifyPrefs';
 import { useToasts } from '../state/Toasts';
-import { compressImage } from '../lib/compressImage';
+import { pictureToSend } from '../lib/pictureUpload';
 import {
   AlertTriangle,
   Camera,
@@ -49,7 +50,7 @@ import {
 } from '../lib/icons';
 import { DeviceIcon, deviceLabel } from '../lib/deviceInfo';
 import { DeviceApprovalSection } from './DeviceApproval';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { copyText } from '../lib/clipboard';
 import { qrEncode, qrToSvg } from '../lib/qr';
 import { THEMES, applyTheme, getStoredTheme, type ThemeId } from '../lib/theme';
@@ -116,6 +117,7 @@ import { MicLevelMeter } from '../lib/MicLevelMeter';
 import { useStepUpPassword } from '../lib/StepUpPassword';
 import { recordSelfUser, useSelfStatus } from '../lib/selfStatus';
 import { effectiveStatusOf } from '../lib/presenceActivity';
+import { TransferRing } from './UploadProgressViews';
 
 type Status = 'online' | 'idle' | 'dnd' | 'invisible';
 
@@ -311,6 +313,17 @@ export function SettingsView() {
   // value-seeding render so we don't fire a redundant save on open.
   const saveRef = useRef<(opts?: { silent?: boolean }) => Promise<void>>(async () => {});
   const didSeedRef = useRef(false);
+
+  // Changed on another device while this page is open: a field in which nothing
+  // was typed follows, or the auto-save would write the old text back.
+  const known = useRef({ displayName, bio });
+  useEffect(() => {
+    const before = known.current;
+    const now = { displayName: user?.displayName ?? '', bio: user?.bio ?? '' };
+    known.current = now;
+    setDisplayName((mine) => (mine === before.displayName ? now.displayName : mine));
+    setBio((mine) => (mine === before.bio ? now.bio : mine));
+  }, [user?.displayName, user?.bio]);
   /** Active settings tab. Four top-level categories, mirroring the iOS
    *  Settings tab bar:
    *    - profile     → avatar/banner, name, about me, status, notifications,
@@ -356,7 +369,8 @@ export function SettingsView() {
   // it's a one-shot multipart upload that mutates the user row by
   // itself. We hold a local preview URL via URL.createObjectURL so the
   // user sees the picked image immediately, even before the server
-  // response lands. Cleared after the upload finishes.
+  // response lands. Cleared after the upload finishes: by then the server
+  // has its own copy, or has refused it.
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
   const [bannerUploading, setBannerUploading] = useState(false);
@@ -403,32 +417,20 @@ export function SettingsView() {
   if (!user) return null;
 
   /**
-   * Upload a picked image as the user's avatar. Validates type +
-   * size client-side before sending so the user gets immediate
-   * feedback (the server enforces both anyway). The local preview is
-   * generated via URL.createObjectURL so the new avatar appears in
-   * the modal immediately, even before the multipart upload finishes
+   * Upload a picked image as the user's avatar. The server fits it to the
+   * spot; pictureToSend turns away what can't be used before anything is
+   * sent. The local preview is generated via URL.createObjectURL so the new
+   * avatar appears immediately, even before the multipart upload finishes
    * — the server response then replaces the preview with the canonical
    * /cdn/... URL via updateUser().
    */
   async function uploadAvatar(file: File) {
     if (!user || avatarUploading) return;
-    if (!/^image\/(png|jpe?g|gif|webp)$/i.test(file.type)) {
-      toasts.push('Avatar must be a PNG, JPEG, GIF, or WebP image', 'error');
-      return;
-    }
-    // Cap at 8 MB client-side. Server has its own limit via env, but
-    // bouncing here saves the upload bandwidth on egregiously large
-    // files.
-    if (file.size > 8 * 1024 * 1024) {
-      toasts.push('Avatar file is too large (max 8 MB)', 'error');
-      return;
-    }
     setAvatarUploading(true);
     const previewUrl = URL.createObjectURL(file);
     setAvatarPreview(previewUrl);
     try {
-      const r = await rest.uploadAvatar(await compressImage(file, { maxDimension: 512 }));
+      const r = await rest.uploadAvatar(await pictureToSend(file));
       updateUser(r.user);
       replaceUser({
         id: r.user.id,
@@ -441,12 +443,11 @@ export function SettingsView() {
       toasts.push('Avatar updated', 'success');
     } catch (e) {
       toasts.push(e instanceof ApiError ? e.message : 'Avatar upload failed', 'error');
-      // Drop the preview on failure so the UI reverts to the
-      // currently-saved avatar rather than leaving a stale local URL
-      // visible.
-      setAvatarPreview(null);
     } finally {
       setAvatarUploading(false);
+      // Back to what is saved: the server's copy of this one, or the
+      // avatar from before if it failed.
+      setAvatarPreview(null);
       // Free the blob URL once we no longer need it. We delay slightly
       // so the new <img> has time to swap to the server URL without
       // flashing to broken state.
@@ -469,7 +470,6 @@ export function SettingsView() {
         status: effectiveStatusOf(r.user),
         customStatus: r.user.customStatus,
       });
-      setAvatarPreview(null);
       toasts.push('Avatar removed', 'success');
     } catch (e) {
       toasts.push(e instanceof ApiError ? e.message : 'Could not remove avatar', 'error');
@@ -479,36 +479,24 @@ export function SettingsView() {
   }
 
   /**
-   * Banner upload mirrors the avatar path. Banner is purely cosmetic —
-   * shown on the profile card hero strip. Same content-type allow-list
-   * (server enforces too) and the same 8 MB client cap. We don't
-   * replaceUser() here because banners aren't part of the in-app
-   * `usersById` cache: the cache only mirrors fields that show up in
-   * member lists / message authors, and banners only render on the
-   * profile card which fetches the canonical user separately.
+   * Banner upload mirrors the avatar path. No replaceUser(): the profile
+   * card is the only other place with our banner, and it asks for the
+   * profile when it opens.
    */
   async function uploadBanner(file: File) {
     if (!user || bannerUploading) return;
-    if (!/^image\/(png|jpe?g|gif|webp)$/i.test(file.type)) {
-      toasts.push('Banner must be a PNG, JPEG, GIF, or WebP image', 'error');
-      return;
-    }
-    if (file.size > 8 * 1024 * 1024) {
-      toasts.push('Banner file is too large (max 8 MB)', 'error');
-      return;
-    }
     setBannerUploading(true);
     const previewUrl = URL.createObjectURL(file);
     setBannerPreview(previewUrl);
     try {
-      const r = await rest.uploadBanner(await compressImage(file, { maxDimension: 1500 }));
+      const r = await rest.uploadBanner(await pictureToSend(file));
       updateUser(r.user);
       toasts.push('Banner updated', 'success');
     } catch (e) {
       toasts.push(e instanceof ApiError ? e.message : 'Banner upload failed', 'error');
-      setBannerPreview(null);
     } finally {
       setBannerUploading(false);
+      setBannerPreview(null);
       setTimeout(() => URL.revokeObjectURL(previewUrl), 1500);
     }
   }
@@ -519,7 +507,6 @@ export function SettingsView() {
     try {
       const r = await rest.patchMe({ bannerUrl: null });
       updateUser(r.user);
-      setBannerPreview(null);
       toasts.push('Banner removed', 'success');
     } catch (e) {
       toasts.push(e instanceof ApiError ? e.message : 'Could not remove banner', 'error');
@@ -578,8 +565,9 @@ export function SettingsView() {
         status: effectiveStatusOf(r.user),
         customStatus: r.user.customStatus,
       });
-      setDisplayName(r.user.displayName);
-      setBio(r.user.bio ?? '');
+      // Unless something was typed since.
+      setDisplayName((mine) => (mine.trim() === patch.displayName ? r.user.displayName : mine));
+      setBio((mine) => (mine.trim() === patch.bio ? (r.user.bio ?? '') : mine));
 
       if (!opts?.silent) toasts.push('Settings saved', 'success');
     } catch (e) {
@@ -673,44 +661,31 @@ export function SettingsView() {
             changes the avatar. Remove lives on the Profile tab, so nothing is
             duplicated. */}
         <div className="-mx-4 sm:-mx-6 -mt-4 sm:-mt-6">
-          {/* FIXED height, not an aspect ratio. aspect-[16/6] scaled with the
-              panel width, so on a wide settings pane the banner ballooned to
-              ~340px and pushed the name/username below the fold — which read as
-              "the banner is too big and its text isn't showing". A fixed height
-              keeps the whole hero (banner + avatar + name) visible at any width.
-              Mirrors iOS, which also pins a fixed banner height rather than an
-              aspect ratio (MainView.swift:2285). */}
-          <div className="relative w-full h-[124px] sm:h-[148px] overflow-hidden bg-gradient-to-r from-accent/55 to-accent-2/45">
-            {(bannerPreview || user.bannerUrl) && (
-              <img
-                src={bannerPreview || user.bannerUrl || undefined}
-                alt=""
-                className="w-full h-full object-cover"
-              />
-            )}
+          <Banner src={bannerPreview || user.bannerUrl}>
             {/* Legibility scrim — iOS parity (MainView.swift:2290-2293). Fades
                 the banner into the page so the avatar and name always read,
                 whatever the banner image happens to be. */}
             <div
               aria-hidden
-              className="absolute inset-0 bg-gradient-to-b from-transparent to-bg-1/90"
+              className="absolute inset-x-0 bottom-0 h-[124px] sm:h-[148px] bg-gradient-to-b from-transparent to-bg-1/90"
             />
             <button
               type="button"
               onClick={() => heroBannerInput.current?.click()}
               disabled={bannerUploading}
-              className="absolute bottom-2 right-2 w-9 h-9 grid place-items-center rounded-full bg-black/50 text-white hover:bg-black/70 disabled:opacity-60 transition-colors"
+              className="absolute bottom-2 right-2 w-9 h-9 grid place-items-center rounded-full bg-black/50 text-white hover:bg-black/70 transition-colors"
               aria-label="Change banner"
             >
-              <Camera size={17} />
+              {bannerUploading ? <TransferRing fraction={null} size={20} strokeWidth={2} /> : <Camera size={17} />}
             </button>
-          </div>
-          <div className="px-4 sm:px-6 -mt-9 flex items-end gap-3">
+          </Banner>
+          {/* relative: in front of the banner it overlaps. */}
+          <div className="relative px-4 sm:px-6 -mt-9 flex items-end gap-3">
             <button
               type="button"
               onClick={() => heroAvatarInput.current?.click()}
               disabled={avatarUploading}
-              className="relative shrink-0 disabled:opacity-70"
+              className="relative shrink-0"
               aria-label="Change avatar"
             >
               <span
@@ -723,6 +698,11 @@ export function SettingsView() {
                 src={avatarPreview || user.avatarUrl}
                 className="absolute inset-0 w-[76px] h-[76px] rounded-full border-4 border-bg-1 object-cover"
               />
+              {avatarUploading && (
+                <span className="absolute inset-1 grid place-items-center rounded-full bg-black/50">
+                  <TransferRing fraction={null} size={30} />
+                </span>
+              )}
               <span className="absolute bottom-0 right-0 w-6 h-6 grid place-items-center rounded-full bg-accent text-white border-2 border-bg-1">
                 <Camera size={11} />
               </span>
@@ -744,8 +724,7 @@ export function SettingsView() {
           </div>
           {/* No "Upload Picture" pill here — the avatar itself is the button
               (it carries the accent camera badge and opens the same input), so
-              the pill was a second control for an identical action. Upload
-              progress now shows on the avatar via its disabled/opacity state. */}
+              the pill was a second control for an identical action. */}
           <input
             ref={heroBannerInput}
             type="file"
@@ -902,17 +881,16 @@ export function SettingsView() {
           </section>
 
           {/* ── Notifications (Web Push) ───────────────────────────────── */}
-          {/* Surfaced on the Capacitor native wrapper AND on installed PWAs
+          {/* Surfaced on installed PWAs
               (Add-to-Home-Screen on iOS / Android). Desktop browsers stay
               hidden because the section is most useful where it actually
               changes user behavior — phones. The display-mode media query is
               the standard signal for "installed PWA"; iOS uses the legacy
               navigator.standalone boolean. The inner component then handles
               all the per-platform support gates (iOS-needs-PWA, etc.). */}
-          {(isNative() ||
-            (typeof window !== 'undefined' &&
-              (window.matchMedia?.('(display-mode: standalone)').matches ||
-                (window.navigator as { standalone?: boolean }).standalone === true))) && (
+          {typeof window !== 'undefined' &&
+            (window.matchMedia?.('(display-mode: standalone)').matches ||
+              (window.navigator as { standalone?: boolean }).standalone === true) && (
             <section className="space-y-2">
               <div className="text-xs uppercase tracking-wider text-ink-3">Notifications</div>
               <NotificationSettings />
@@ -1329,28 +1307,6 @@ function VoiceDeviceSettings() {
 
   if (!devices) {
     return <p className="text-sm text-ink-3">Loading audio devices…</p>;
-  }
-
-  // Native iOS shell: the WebView doesn't expose per-device enumeration —
-  // iOS routes audio through the system. Surface the secure-context state
-  // here because voice (getUserMedia) only works over https.
-  if (isNative()) {
-    if (typeof window !== 'undefined' && !window.isSecureContext) {
-      return (
-        <p className="text-sm text-ink-3">
-          The app isn't running over a secure (https) connection, so the
-          microphone is unavailable. Make sure <code>server.url</code> in
-          capacitor.config.ts points to your <code>https://</code> site, then
-          run <code>npx cap sync ios</code> and rebuild.
-        </p>
-      );
-    }
-    return (
-      <p className="text-sm text-ink-3">
-        Zekktris uses your iPhone's default microphone and speaker (including
-        Bluetooth or AirPlay when connected). Audio routing is managed by iOS.
-      </p>
-    );
   }
 
   // Browsers without mediaDevices (very old, or insecure-context HTTP).
@@ -2458,8 +2414,7 @@ function NotificationSettings() {
       });
 
       // Extract keys + endpoint and POST. The browser auto-base64-URL-
-      // encodes the keys via getKey(); we re-encode to standard base64
-      // (the format web-push expects).
+      // encodes the keys via getKey(); we re-encode to standard base64.
       const json = sub.toJSON();
       await rest.subscribePush({
         endpoint: json.endpoint!,
@@ -2548,47 +2503,6 @@ function NotificationSettings() {
         'error',
       );
     }
-  }
-
-  if (isNative()) {
-    return (
-      <div className="flex items-center justify-between gap-3 p-3 bg-bg-2 border border-line rounded-md">
-        <div className="flex-1 min-w-0">
-          <div className="text-sm font-medium">Push notifications</div>
-          <div className="text-xs text-ink-3 mt-0.5">
-            Delivered through Apple for @mentions, DMs, and calls. Zekktris asks
-            for permission when you sign in — you can manage it anytime in the
-            iOS Settings app under Zekktris → Notifications.
-          </div>
-        </div>
-        <button
-          type="button"
-          disabled={pending}
-          onClick={async () => {
-            setPending(true);
-            try {
-              const perm = await requestNotificationPermission();
-              if (perm === 'granted') {
-                setSubscribed(true);
-                toasts.push('Notifications enabled', 'success');
-              } else {
-                toasts.push(
-                  perm === 'denied'
-                    ? 'Notifications are turned off. Enable them in iOS Settings → Zekktris → Notifications.'
-                    : 'Notification permission was dismissed.',
-                  'error',
-                );
-              }
-            } finally {
-              setPending(false);
-            }
-          }}
-          className="px-3 py-1.5 text-sm rounded-md bg-accent hover:bg-accent/90 text-white disabled:opacity-50 shrink-0"
-        >
-          {pending ? 'Enabling…' : 'Enable'}
-        </button>
-      </div>
-    );
   }
 
   if (!supported) {
@@ -2960,9 +2874,8 @@ function PasskeysSection() {
     if (!currentPassword) return;
     setAdding(true);
     try {
-      const { startRegistration } = await import('@simplewebauthn/browser');
       const { challengeId, options } = await rest.passkeyRegisterOptions();
-      const response = await startRegistration({ optionsJSON: options as never });
+      const response = await startRegistration(options);
       await rest.passkeyRegisterVerify({ challengeId, response, currentPassword });
       toasts.push('Passkey added', 'success');
       await refresh();

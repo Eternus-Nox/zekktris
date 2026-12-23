@@ -1,9 +1,8 @@
 /**
  * Firebase Cloud Messaging (FCM HTTP v1) — push for the native Android app
  * -----------------------------------------------------------------------
- * The Android Capacitor shell registers an FCM registration token (Web Push
- * can't run in the Android System WebView, same constraint APNs solves on
- * iOS). This module mints an OAuth access token from a Firebase service
+ * The Android app registers an FCM registration token (a native app has no Web
+ * Push). This module mints an OAuth access token from a Firebase service
  * account and delivers to the user's Android device tokens. It is the Android
  * sibling of services/apns.ts and plugs into push.ts the same way.
  *
@@ -22,11 +21,12 @@
  *   POST https://fcm.googleapis.com/v1/projects/<id>/messages:send
  */
 
-import { importPKCS8, SignJWT } from 'jose';
+import type { KeyObject } from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { runBounded, PUSH_FANOUT_CONCURRENCY } from '../lib/concurrency';
+import { privateKey, signWithKey } from '../lib/jwt';
 import type { PushPayload } from './push';
 import { FCM_MAX_DATA_BYTES, fitPushData, utf8Bytes } from './pushBudget';
 
@@ -35,7 +35,7 @@ const SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const ACCESS_TOKEN_SKEW_MS = 60 * 1000; // refresh a minute before expiry
 
 let configured = false;
-let signingKey: Awaited<ReturnType<typeof importPKCS8>> | null = null;
+let signingKey: KeyObject | null = null;
 let accessTokenCache: { token: string; expiresAt: number } | null = null;
 
 /** Normalise the env private key — accept raw PEM or base64-of-PEM, and
@@ -57,7 +57,7 @@ export async function initFcm(): Promise<boolean> {
     return false;
   }
   try {
-    signingKey = await importPKCS8(normalizePrivateKey(env.FCM_PRIVATE_KEY), 'RS256');
+    signingKey = privateKey(normalizePrivateKey(env.FCM_PRIVATE_KEY), 'RS256');
   } catch (err) {
     // eslint-disable-next-line no-console
     console.warn('FCM: cannot load FCM_PRIVATE_KEY:', (err as Error).message);
@@ -77,13 +77,12 @@ async function accessToken(): Promise<string> {
   }
   if (!signingKey) throw new Error('FCM signing key not loaded');
   const iat = Math.floor(now / 1000);
-  const assertion = await new SignJWT({ scope: SCOPE })
-    .setProtectedHeader({ alg: 'RS256', typ: 'JWT' })
-    .setIssuer(env.FCM_CLIENT_EMAIL as string)
-    .setAudience(TOKEN_ENDPOINT)
-    .setIssuedAt(iat)
-    .setExpirationTime(iat + 3600)
-    .sign(signingKey);
+  const assertion = signWithKey(
+    'RS256',
+    signingKey,
+    { scope: SCOPE, iss: env.FCM_CLIENT_EMAIL, aud: TOKEN_ENDPOINT, iat, exp: iat + 3600 },
+    { typ: 'JWT' },
+  );
 
   const res = await fetch(TOKEN_ENDPOINT, {
     method: 'POST',

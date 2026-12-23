@@ -17,11 +17,19 @@
 export class LongCheckAllowance {
   private readonly spent = new Map<string, { since: number; ms: number }>();
 
+  private readonly budgetMs: number;
+  private readonly windowMs: number;
+  private readonly maxKeys: number;
+
   constructor(
-    private readonly budgetMs: number,
-    private readonly windowMs: number,
-    private readonly maxKeys = 10_000,
-  ) {}
+    budgetMs: number,
+    windowMs: number,
+    maxKeys = 10_000,
+  ) {
+    this.budgetMs = budgetMs;
+    this.windowMs = windowMs;
+    this.maxKeys = maxKeys;
+  }
 
   /** Whether `key` has used up its budget for the window it is in. */
   exhausted(key: string, now: number): boolean {

@@ -16,7 +16,7 @@ import { Eye, EyeOff, Key, QrCode } from '../lib/icons';
 import { qrEncode, qrToSvg } from '../lib/qr';
 import { localDeviceLabel } from '../lib/deviceInfo';
 import { tokenRejected, useOneTimeUrlToken } from '../lib/urlToken';
-import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, ownAddress, useNavigate, useSearchParams } from '../lib/router';
 import { ApiError } from '@zekktris/client';
 import { useAuth } from './AuthContext';
 
@@ -373,11 +373,9 @@ export function LoginPage() {
   const [err, setErr] = useState<string | null>(null);
   const [searchParams] = useSearchParams();
   // `?next=` lets callers like the invite landing page bounce the
-  // user through login and back. We only honor same-origin paths
-  // (must start with "/") so a malicious link can't open-redirect
-  // a freshly-logged-in user to an external URL.
-  const rawNext = searchParams.get('next');
-  const nextPath = rawNext && rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/';
+  // user through login and back. Only within the app, so a malicious
+  // link can't send a freshly-logged-in user to another site.
+  const nextPath = ownAddress(searchParams.get('next'));
   // Surface a one-shot success message after a completed password
   // reset. The reset flow lands users here with ?reset=ok; we show
   // a small green banner so they know the action took effect.
@@ -874,8 +872,7 @@ export function RegisterPage() {
   // invite-only instances (the server enforces) — otherwise ignored.
   const [code, setCode] = useState(() => searchParams.get('code') ?? '');
   // Same ?next= treatment as LoginPage — same-origin paths only.
-  const rawNext = searchParams.get('next');
-  const nextPath = rawNext && rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/';
+  const nextPath = ownAddress(searchParams.get('next'));
 
   // Refs so pressing Enter walks down the form (email → username → display
   // name → password → repeat → submit) instead of submitting from the very
@@ -885,7 +882,7 @@ export function RegisterPage() {
   const passwordRef = useRef<HTMLInputElement>(null);
   const repeatRef = useRef<HTMLInputElement>(null);
   const enterTo =
-    (ref: RefObject<HTMLInputElement>): KeyboardEventHandler<HTMLInputElement> =>
+    (ref: RefObject<HTMLInputElement | null>): KeyboardEventHandler<HTMLInputElement> =>
     (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();

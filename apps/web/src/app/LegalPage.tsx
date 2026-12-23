@@ -11,7 +11,7 @@
  * [bracketed] placeholders (contact address, legal entity, jurisdiction,
  * voice/video provider), before relying on them for a public launch.
  */
-import { Link } from 'react-router-dom';
+import { Link } from '../lib/router';
 import { ZekktrisMark } from '../lib/ZekktrisMark';
 import { useSourceCodeUrl } from '../lib/sourceCode';
 

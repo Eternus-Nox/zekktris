@@ -59,12 +59,12 @@ describe.runIf(dbReady)('departure + channel-delete cascade cleanup', () => {
       parentId: text,
     });
 
-    const { cascadedChildIds } = await deleteChannel(category, owner);
+    const { cascaded } = await deleteChannel(category, owner);
 
     // The returned set includes BOTH the direct child text channel and the
     // grandchild thread so the client drops them all.
-    expect(cascadedChildIds).toContain(text);
-    expect(cascadedChildIds).toContain(thread);
+    expect(cascaded.map((ch) => ch.id)).toContain(text);
+    expect(cascaded.map((ch) => ch.id)).toContain(thread);
 
     const [threadRow] = await db
       .select({ deletedAt: schema.channels.deletedAt })

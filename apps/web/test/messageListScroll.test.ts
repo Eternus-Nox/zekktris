@@ -60,6 +60,10 @@ describe('rowsChange', () => {
     expect(rowsChange('1050', '1099', rows('1000', '1049', '1050', '1099'))).toBe('prepend');
     // Our own unsent row as the newest: still held.
     expect(rowsChange('1050', 'local-x', rows('1000', '1050', '1099', 'local-x'))).toBe('prepend');
+    // Whatever became of the newest row, for who asks about the start alone
+    // (virtua's shift): only these rows count, not what went in at the end.
+    expect(rowsChange('1050', null, rows('1000', '1050', '1100'))).toBe('prepend');
+    expect(rowsChange('1050', null, rows('1050', '1099', '1100'))).toBe('same');
   });
 
   it('is an older window when one around an older message takes the rows’ place', () => {

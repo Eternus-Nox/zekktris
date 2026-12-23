@@ -193,7 +193,8 @@ export async function getMemberRoleIds(guildId: bigint, userId: bigint): Promise
   const rows = await db
     .select({ roleId: schema.memberRoles.roleId })
     .from(schema.memberRoles)
-    .where(and(eq(schema.memberRoles.guildId, guildId), eq(schema.memberRoles.userId, userId)));
+    .where(and(eq(schema.memberRoles.guildId, guildId), eq(schema.memberRoles.userId, userId)))
+    .orderBy(asc(schema.memberRoles.roleId));
   return rows.map((r) => r.roleId);
 }
 

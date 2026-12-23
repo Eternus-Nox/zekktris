@@ -17,7 +17,7 @@
 
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { UserTag, staffShimmerColor } from '../lib/UserTag';
 import type { Channel, Message, MessageEmbed } from '@zekktris/client';
 import { ApiError } from '@zekktris/client';
@@ -280,6 +280,9 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
     const t = setTimeout(() => recheckMutateWindow((n) => n + 1), msLeft + 50);
     return () => clearTimeout(t);
   }, [isOwn, message.createdAt]);
+  // Kept as they are now by the state (USER_REPLACE). Not from usersById: that
+  // keeps whoever came first, so after a change we slept through it has the old
+  // picture, whose file is gone, and this message the new one.
   const author = message.author;
   // Webhook persona: when message.webhookId is set, the message was
   // posted via an incoming webhook. The author embedded in the DTO is

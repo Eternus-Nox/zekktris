@@ -41,6 +41,7 @@ import { toSelfUser, toPublicUser, toSession, toReadState } from '../lib/dto';
 import { clientHasNoAutomaticAway } from '../lib/legacyClients';
 import { dateOfBirthSchema } from '../lib/age';
 import { isSnowflake } from '@zekktris/shared/snowflake';
+import { parseMentions } from '../services/mentions';
 import * as readStates from '../services/readStates';
 import * as supervision from '../services/supervision';
 import * as messages from '../services/messages';
@@ -407,9 +408,7 @@ usersRouter.patch('/@me', requireAuth, validate('json', patchMeSchema), async (c
   // avatar can't both miss the cleanup (one row wins the UPDATE; the
   // other captured the same prior id and we'd lose track of the
   // intermediate file). Mirrors the pattern in POST /@me/avatar.
-  const { deleteAttachmentFile, parseCdnAttachmentId } = await import(
-    '../services/uploads'
-  );
+  const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
   let priorAvatarId: bigint | null = null;
   let priorBannerId: bigint | null = null;
   const updated = await db.transaction(async (tx) => {
@@ -446,13 +445,13 @@ usersRouter.patch('/@me', requireAuth, validate('json', patchMeSchema), async (c
   if (touchingAvatar && priorAvatarId !== null) {
     const newAvatarId = parseCdnAttachmentId(updated.avatarUrl);
     if (newAvatarId !== priorAvatarId) {
-      void deleteAttachmentFile(priorAvatarId);
+      void deleteUnusedFiles([priorAvatarId]);
     }
   }
   if (touchingBanner && priorBannerId !== null) {
     const newBannerId = parseCdnAttachmentId(updated.bannerUrl);
     if (newBannerId !== priorBannerId) {
-      void deleteAttachmentFile(priorBannerId);
+      void deleteUnusedFiles([priorBannerId]);
     }
   }
 
@@ -490,31 +489,8 @@ usersRouter.patch('/@me', requireAuth, validate('json', patchMeSchema), async (c
     body.bio !== undefined ||
     body.customStatus !== undefined;
   if (profileFieldChanged) {
-    const { listDmPeers } = await import('../services/dms');
-    const [memberRows, dmPeerIds] = await Promise.all([
-      db
-        .select({ guildId: schema.guildMembers.guildId })
-        .from(schema.guildMembers)
-        .where(eq(schema.guildMembers.userId, userId)),
-      listDmPeers(userId),
-    ]);
-    const { userUpdate } = await import('../gateway/dispatch');
-    userUpdate({
-      userId,
-      user: {
-        id: user.id.toString(),
-        username: user.username,
-        displayName: user.displayName,
-        avatarUrl: user.avatarUrl,
-        bio: user.bio,
-        customStatus: user.customStatus,
-        // Broadcast the same offline-for-invisible mask as presence.
-        status:
-          user.status === 'invisible' ? 'offline' : (user.status as 'online' | 'idle' | 'dnd' | 'offline'),
-      },
-      guildIds: memberRows.map((r) => r.guildId),
-      userIds: dmPeerIds,
-    });
+    const { announceProfile } = await import('../services/profileUpdates');
+    await announceProfile(user);
   }
 
   // A cosmetic change may unlock tagged / framed / signature_look. Only sync
@@ -613,7 +589,7 @@ usersRouter.patch(
 
 const setGuildOrderSchema = z.object({
   guildIds: z
-    .array(z.string().regex(/^[0-9]+$/, 'guild id must be numeric'))
+    .array(z.string().refine(isSnowflake, 'guild id must be numeric'))
     .max(500, 'too many guilds in order'),
 });
 
@@ -689,7 +665,7 @@ const setFoldersSchema = z.object({
         // folder has no colour: every one of them was refused.
         color: z.string().regex(FOLDER_COLOR_RE).nullish().transform((c) => c ?? null),
         guildIds: z
-          .array(z.string().regex(/^[0-9]+$/, 'guild id must be numeric'))
+          .array(z.string().refine(isSnowflake, 'guild id must be numeric'))
           .max(500),
       }),
     )
@@ -766,7 +742,7 @@ usersRouter.patch(
 // MessageItem component without special-casing.
 
 const mentionsListQuery = z.object({
-  before: z.string().regex(/^[0-9]+$/, 'before must be a numeric snowflake').optional(),
+  before: z.string().refine(isSnowflake, 'before must be a numeric snowflake').optional(),
   limit: z.coerce.number().int().min(1).max(50).optional(),
 });
 
@@ -823,9 +799,7 @@ usersRouter.get(
     const mentionedIds = new Set<string>();
     for (const m of enriched) {
       const content = (m as { content?: string | null }).content ?? '';
-      for (const match of content.matchAll(/<@!?(\d+)>/g)) {
-        if (match[1]) mentionedIds.add(match[1]);
-      }
+      for (const id of parseMentions(content).userIds) mentionedIds.add(id.toString());
     }
     const nameById = new Map<string, string>();
     if (mentionedIds.size > 0) {
@@ -898,7 +872,7 @@ usersRouter.post('/@me/mentions/clear', requireAuth, async (c) => {
 usersRouter.delete(
   '/@me/mentions/:messageId',
   requireAuth,
-  validate('param', z.object({ messageId: z.string().regex(/^\d+$/) })),
+  validate('param', z.object({ messageId: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
     const { messageId } = c.req.valid('param');
@@ -1928,41 +1902,14 @@ usersRouter.post(
         targetUserId: String(targetId),
       });
     }
-    const { sendFriendRequest } = await import('../services/relationships');
+    const { sendFriendRequest, notifyFriendRequest } = await import('../services/relationships');
     const newType = await sendFriendRequest(userId, targetId);
 
-    // Best-effort push notification to the target. Only fires for
-    // fresh requests — when the call resulted in a direct friendship
-    // (because the target had ALREADY sent us a request, and this
+    // Only fires for fresh requests — when the call resulted in a direct
+    // friendship (because the target had ALREADY sent us a request, and this
     // call auto-accepted it), no notification: both parties already
     // know each other intended this.
-    if (newType === 'outgoing_request') {
-      void (async () => {
-        try {
-          const sender = await db
-            .select({ displayName: schema.users.displayName, username: schema.users.username })
-            .from(schema.users)
-            .where(eq(schema.users.id, userId))
-            .limit(1);
-          const senderName =
-            sender[0]?.displayName ?? sender[0]?.username ?? 'Someone';
-          const { sendToUser } = await import('../services/push');
-          await sendToUser(targetId, {
-            title: senderName,
-            body: 'Sent you a friend request',
-            url: '/friends',
-            // Tag keyed by sender id so a re-request after a cancel
-            // replaces the previous notification instead of stacking
-            // two rings for the same person.
-            tag: `friend-request-${userId.toString()}`,
-            icon: '/icon-192.png',
-          });
-        } catch {
-          // Push is non-critical — never block the REST response on
-          // it.
-        }
-      })();
-    }
+    if (newType === 'outgoing_request') void notifyFriendRequest(userId, targetId);
 
     return c.json({ type: newType });
   },
@@ -2093,60 +2040,7 @@ usersRouter.put(
 //
 // Wraps the existing uploads service so the single multipart request
 // both stores the file AND updates the user row in one round-trip.
-// Validates the content type to images only — there's no use case for
-// non-image avatars and accepting other types would let users abuse
-// the avatar endpoint as a generic file host bypassing channel
-// permissions.
-
-const AVATAR_CONTENT_TYPES = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/gif',
-  'image/webp',
-]);
-
-// Per-route caps for avatar/banner uploads, INDEPENDENT of the (much larger)
-// generic MAX_UPLOAD_SIZE_MB. The clients already downscale + size-check before
-// upload, but the server is the trust boundary — a direct API call bypasses the
-// browser, so re-enforce here (also a decompression-bomb / storage-abuse guard).
-const AVATAR_MAX_BYTES = 8 * 1024 * 1024;
-const AVATAR_MAX_DIM = 4096; // px per side; a raw phone photo fits, absurd/bomb images don't
-const BANNER_MAX_BYTES = 8 * 1024 * 1024;
-const BANNER_MAX_DIM = 8000; // banners can be wide
-
-/**
- * Reject an avatar/banner upload that exceeds the byte cap, or — best-effort
- * via sharp — the pixel-dimension cap. sharp.metadata() parses only the header
- * (no full pixel decode) so a malformed/outsized image can't bomb us here; if
- * sharp isn't installed the byte cap still applies.
- */
-async function assertImageUploadWithinLimits(
-  file: File,
-  opts: { maxBytes: number; maxDim: number; label: string },
-): Promise<void> {
-  if (file.size > opts.maxBytes) {
-    throw errors.badRequest(
-      `${opts.label} is too large (max ${Math.round(opts.maxBytes / (1024 * 1024))} MB)`,
-    );
-  }
-  const { loadSharp } = await import('../services/imageCompression');
-  const sharp = await loadSharp();
-  if (!sharp) return;
-  let dims: { w: number; h: number } | null = null;
-  try {
-    const buf = Buffer.from(await file.arrayBuffer());
-    const meta = await sharp(buf, { limitInputPixels: false }).metadata();
-    dims = { w: meta.width ?? 0, h: meta.height ?? 0 };
-  } catch {
-    dims = null; // unreadable header — skip the dimension check
-  }
-  if (dims && (dims.w > opts.maxDim || dims.h > opts.maxDim)) {
-    throw errors.badRequest(
-      `${opts.label} dimensions are too large (max ${opts.maxDim}px per side; got ${dims.w}×${dims.h})`,
-    );
-  }
-}
+// Only pictures, cut and shrunk to the spot (services/spotPictures.ts).
 
 usersRouter.post('/@me/avatar', requireAuth, async (c) => {
   const userId = requireUserId(c);
@@ -2158,22 +2052,14 @@ usersRouter.post('/@me/avatar', requireAuth, async (c) => {
   if (!(file instanceof File)) {
     throw errors.badRequest('Missing file (expected multipart field "file")');
   }
-  if (!AVATAR_CONTENT_TYPES.has(file.type)) {
-    throw errors.badRequest('Avatar must be a PNG, JPEG, GIF, or WebP image');
-  }
-  await assertImageUploadWithinLimits(file, {
-    maxBytes: AVATAR_MAX_BYTES,
-    maxDim: AVATAR_MAX_DIM,
-    label: 'Avatar',
-  });
 
-  const { saveUploadedFile, deleteAttachmentFile, parseCdnAttachmentId } =
-    await import('../services/uploads');
+  const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
+  const { saveSpotPicture } = await import('../services/spotPictures');
 
   // Save the new file to disk BEFORE entering the transaction —
   // disk IO is slow and we don't want to hold the row lock for
   // the duration. The transaction below just swaps the URL.
-  const saved = await saveUploadedFile(file, { uploaderId: userId });
+  const saved = await saveSpotPicture(file, { spot: 'avatar', what: 'Avatar', userId });
 
   // Atomic swap. SELECT FOR UPDATE serializes concurrent uploads
   // on the same user row — without this, two parallel uploads
@@ -2208,43 +2094,11 @@ usersRouter.post('/@me/avatar', requireAuth, async (c) => {
   // somehow the new save reused the same id (shouldn't happen —
   // snowflakes are monotonic — but be defensive).
   if (priorAvatarId !== null && priorAvatarId !== saved.attachmentId) {
-    void deleteAttachmentFile(priorAvatarId);
+    void deleteUnusedFiles([priorAvatarId]);
   }
 
-  // Broadcast USER_UPDATE so connected clients (other tabs, other
-  // users in shared guilds, plus DM-only friends with no shared
-  // guild) see the new avatar live, without waiting for the next
-  // message this user sends to refresh their cached author payload.
-  // Three concurrent reads: guild membership, DM peer set, neither
-  // depending on the other.
-  const { listDmPeers } = await import('../services/dms');
-  const [memberRows, dmPeerIds] = await Promise.all([
-    db
-      .select({ guildId: schema.guildMembers.guildId })
-      .from(schema.guildMembers)
-      .where(eq(schema.guildMembers.userId, userId)),
-    listDmPeers(userId),
-  ]);
-  const { userUpdate } = await import('../gateway/dispatch');
-  userUpdate({
-    userId,
-    user: {
-      id: updated.id.toString(),
-      username: updated.username,
-      displayName: updated.displayName,
-      avatarUrl: updated.avatarUrl,
-      bio: updated.bio,
-      customStatus: updated.customStatus,
-      // Mask invisible→offline for the wire format. Same rule the
-      // PATCH /@me path uses; consistent across both emission points.
-      status:
-        updated.status === 'invisible'
-          ? 'offline'
-          : (updated.status as 'online' | 'idle' | 'dnd' | 'offline'),
-    },
-    guildIds: memberRows.map((r) => r.guildId),
-    userIds: dmPeerIds,
-  });
+  const { announceProfile } = await import('../services/profileUpdates');
+  await announceProfile(updated);
 
   return c.json({ user: toSelfUser(updated) });
 });
@@ -2265,24 +2119,16 @@ usersRouter.post('/@me/banner', requireAuth, async (c) => {
   if (!(file instanceof File)) {
     throw errors.badRequest('Missing file (expected multipart field "file")');
   }
-  if (!AVATAR_CONTENT_TYPES.has(file.type)) {
-    throw errors.badRequest('Banner must be a PNG, JPEG, GIF, or WebP image');
-  }
-  await assertImageUploadWithinLimits(file, {
-    maxBytes: BANNER_MAX_BYTES,
-    maxDim: BANNER_MAX_DIM,
-    label: 'Banner',
-  });
 
-  const { saveUploadedFile, deleteAttachmentFile, parseCdnAttachmentId } =
-    await import('../services/uploads');
+  const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
+  const { saveSpotPicture } = await import('../services/spotPictures');
 
   // Save outside the transaction (slow IO), then atomic swap with
   // SELECT FOR UPDATE — same pattern as the avatar path. Without
   // this, two concurrent banner uploads on the same user can both
   // capture the same priorBannerId, both UPDATE, and the loser's
   // file orphans on disk.
-  const saved = await saveUploadedFile(file, { uploaderId: userId });
+  const saved = await saveSpotPicture(file, { spot: 'banner', what: 'Banner', userId });
 
   const { updated, priorBannerId } = await db.transaction(async (tx) => {
     const [prior] = await tx
@@ -2302,35 +2148,11 @@ usersRouter.post('/@me/banner', requireAuth, async (c) => {
   });
 
   if (priorBannerId !== null && priorBannerId !== saved.attachmentId) {
-    void deleteAttachmentFile(priorBannerId);
+    void deleteUnusedFiles([priorBannerId]);
   }
 
-  const { listDmPeers } = await import('../services/dms');
-  const [memberRows, dmPeerIds] = await Promise.all([
-    db
-      .select({ guildId: schema.guildMembers.guildId })
-      .from(schema.guildMembers)
-      .where(eq(schema.guildMembers.userId, userId)),
-    listDmPeers(userId),
-  ]);
-  const { userUpdate } = await import('../gateway/dispatch');
-  userUpdate({
-    userId,
-    user: {
-      id: updated.id.toString(),
-      username: updated.username,
-      displayName: updated.displayName,
-      avatarUrl: updated.avatarUrl,
-      bio: updated.bio,
-      customStatus: updated.customStatus,
-      status:
-        updated.status === 'invisible'
-          ? 'offline'
-          : (updated.status as 'online' | 'idle' | 'dnd' | 'offline'),
-    },
-    guildIds: memberRows.map((r) => r.guildId),
-    userIds: dmPeerIds,
-  });
+  const { announceProfile } = await import('../services/profileUpdates');
+  await announceProfile(updated);
 
   return c.json({ user: toSelfUser(updated) });
 });
@@ -2344,7 +2166,7 @@ usersRouter.post('/@me/banner', requireAuth, async (c) => {
 // an unsaved message succeeds without error) so the client can fire
 // these freely from an optimistic toggle.
 
-const savedParam = z.object({ messageId: z.string().regex(/^\d+$/) });
+const savedParam = z.object({ messageId: snowflakeSchema });
 
 usersRouter.post(
   "/@me/saved/:messageId",
@@ -2383,7 +2205,7 @@ const savedListQuery = z.object({
     .superRefine((v, ctx) => {
       if (v === undefined) return;
       const [iso, mid] = v.split("_");
-      if (Number.isNaN(new Date(iso!).getTime()) || (mid !== undefined && !/^\d{1,20}$/.test(mid))) {
+      if (Number.isNaN(new Date(iso!).getTime()) || (mid !== undefined && !isSnowflake(mid))) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid cursor" });
       }
     }),
@@ -2464,7 +2286,7 @@ usersRouter.get(
     const messageIds = ids
       .split(",")
       .map((s) => s.trim())
-      .filter((s) => /^\d+$/.test(s))
+      .filter(isSnowflake)
       .map((s) => BigInt(s));
     if (messageIds.length === 0) return c.json({ savedIds: [] });
     const savedSvc = await import("../services/savedMessages");
@@ -2509,7 +2331,7 @@ usersRouter.get('/@me/scheduled-messages', requireAuth, async (c) => {
 usersRouter.delete(
   '/@me/scheduled-messages/:id',
   requireAuth,
-  validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
+  validate('param', z.object({ id: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
     const { id } = c.req.valid('param');
@@ -2564,35 +2386,8 @@ usersRouter.patch(
       throw e;
     }
 
-    // Fan out USER_UPDATE so other clients (the user's other tabs,
-    // members they share servers/DMs with) see the new username
-    // without a refresh.
-    const { userUpdate } = await import('../gateway/dispatch');
-    const memberRows = await db
-      .select({ guildId: schema.guildMembers.guildId })
-      .from(schema.guildMembers)
-      .where(eq(schema.guildMembers.userId, userId));
-    const dmPeerIds = await (async () => {
-      const dms = await import('../services/dms');
-      return dms.listDmPeers(userId);
-    })();
-    userUpdate({
-      userId,
-      user: {
-        id: result.user.id.toString(),
-        username: result.user.username,
-        displayName: result.user.displayName,
-        avatarUrl: result.user.avatarUrl,
-        bio: result.user.bio,
-        customStatus: result.user.customStatus,
-        status:
-          result.user.status === 'invisible'
-            ? 'offline'
-            : (result.user.status as 'online' | 'idle' | 'dnd' | 'offline'),
-      },
-      guildIds: memberRows.map((r) => r.guildId),
-      userIds: dmPeerIds,
-    });
+    const { announceProfile } = await import('../services/profileUpdates');
+    await announceProfile(result.user);
 
     return c.json({ user: toSelfUser(result.user) });
   },
@@ -2722,7 +2517,7 @@ usersRouter.post(
   '/@me/bots/:id/token',
   requireAuth,
   requireHumanSession,
-  validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
+  validate('param', z.object({ id: snowflakeSchema })),
   async (c) => {
     const ownerId = requireUserId(c);
     const { id } = c.req.valid('param');
@@ -2742,7 +2537,7 @@ usersRouter.patch(
   '/@me/bots/:id',
   requireAuth,
   requireHumanSession,
-  validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
+  validate('param', z.object({ id: snowflakeSchema })),
   validate('json', updateBotBody),
   async (c) => {
     const ownerId = requireUserId(c);
@@ -2758,7 +2553,7 @@ usersRouter.delete(
   '/@me/bots/:id',
   requireAuth,
   requireHumanSession,
-  validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
+  validate('param', z.object({ id: snowflakeSchema })),
   async (c) => {
     const ownerId = requireUserId(c);
     const { id } = c.req.valid('param');
@@ -2778,7 +2573,7 @@ usersRouter.put(
   '/@me/bots/:id/event-config',
   requireAuth,
   requireHumanSession,
-  validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
+  validate('param', z.object({ id: snowflakeSchema })),
   validate('json', botEventConfigBody),
   async (c) => {
     const ownerId = requireUserId(c);
@@ -2817,14 +2612,14 @@ const registerCommandBody = z.object({
   name: z.string().trim().min(1).max(32),
   description: z.string().trim().min(1).max(200),
   /** Omit for a global command; set to scope it to one guild. */
-  guildId: z.string().regex(/^\d+$/).optional(),
+  guildId: snowflakeSchema.optional(),
 });
 
 usersRouter.post(
   '/@me/bots/:id/commands',
   requireAuth,
   requireHumanSession,
-  validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
+  validate('param', z.object({ id: snowflakeSchema })),
   validate('json', registerCommandBody),
   async (c) => {
     const ownerId = requireUserId(c);
@@ -2846,7 +2641,7 @@ usersRouter.get(
   '/@me/bots/:id/commands',
   requireAuth,
   requireHumanSession,
-  validate('param', z.object({ id: z.string().regex(/^\d+$/) })),
+  validate('param', z.object({ id: snowflakeSchema })),
   async (c) => {
     const ownerId = requireUserId(c);
     const { id } = c.req.valid('param');
@@ -2860,7 +2655,7 @@ usersRouter.delete(
   '/@me/bots/:id/commands/:commandId',
   requireAuth,
   requireHumanSession,
-  validate('param', z.object({ id: z.string().regex(/^\d+$/), commandId: z.string().regex(/^\d+$/) })),
+  validate('param', z.object({ id: snowflakeSchema, commandId: snowflakeSchema })),
   async (c) => {
     const ownerId = requireUserId(c);
     const { commandId } = c.req.valid('param');

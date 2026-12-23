@@ -18,7 +18,7 @@ const ev = (over: Partial<PublishedEvent> = {}): PublishedEvent => ({
   ...over,
 });
 
-/** Minimal in-test stand-in for an ioredis client. */
+/** Minimal in-test stand-in for a Redis client. */
 function fakeRedis() {
   const listeners: Array<(ch: string, msg: string) => void> = [];
   const api = {
@@ -54,6 +54,7 @@ describe('audience codec', () => {
       { kind: 'dmRecipient', userId: 123n, channelId: 789n },
       { kind: 'guild', guildId: 456n },
       { kind: 'channel', channelId: 789n, guildId: 42n },
+      { kind: 'channel', channelId: 789n, guildId: 42n, butNot: 790n },
       { kind: 'channel', channelId: 789n, guildId: null }, // DM channel
       { kind: 'users', userIds: [1n, 2n, 3n] },
       { kind: 'presence', guildIds: [4n], dmChannelIds: [5n], userIds: [6n] },

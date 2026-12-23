@@ -80,9 +80,9 @@
  *
  * Nothing in here is ever logged: not the userCode, not the deviceCode.
  */
-import Redis from 'ioredis';
 import { createHash, randomBytes } from 'node:crypto';
 import { env } from '../env';
+import { Redis } from '../lib/redis';
 
 // req:  sha256(deviceCode) → JSON record (pending metadata)
 // uc:   userCode           → sha256(deviceCode)   [lookup/approve index]
@@ -519,7 +519,11 @@ class MemoryDeviceLoginStore implements DeviceLoginStore {
 }
 
 class RedisDeviceLoginStore implements DeviceLoginStore {
-  constructor(private readonly redis: Redis) {}
+  private readonly redis: Redis;
+
+  constructor(redis: Redis) {
+    this.redis = redis;
+  }
 
   async start(input: DeviceLoginStartInput): Promise<DeviceLoginStartResult> {
     const deviceCode = newDeviceCode();

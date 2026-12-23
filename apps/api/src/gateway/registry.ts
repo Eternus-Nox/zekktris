@@ -821,7 +821,10 @@ export class Registry {
         // The connection caches the set at IDENTIFY (and on guild join);
         // a member with VIEW_CHANNEL revoked on a single channel won't be
         // in the set and is correctly filtered out.
-        return conn.viewableGuildChannelIds.has(audience.channelId);
+        return (
+          conn.viewableGuildChannelIds.has(audience.channelId) &&
+          (audience.butNot === undefined || !conn.viewableGuildChannelIds.has(audience.butNot))
+        );
       case 'presence':
         // Presence never flows through the generic path (see onPublished →
         // deliverPresence). Listed for switch exhaustiveness only.

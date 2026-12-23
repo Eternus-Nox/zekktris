@@ -9,7 +9,7 @@
  *   1. Move the current FIELD_ENCRYPTION_KEY into FIELD_ENCRYPTION_KEYS_OLD.
  *   2. Set a freshly generated FIELD_ENCRYPTION_KEY (openssl rand -hex 32).
  *   3. Deploy. Everything still decrypts (primary fails, old key verifies).
- *   4. Run this script:  pnpm --filter @zekktris/api reencrypt-fields
+ *   4. Run this script:  docker compose exec api zekktris reencrypt-fields
  *      It rewrites every value still under an old key (or legacy plaintext)
  *      so it's encrypted under the new primary.
  *   5. Once it reports failed=0 and a re-run reports updated=0, drop the old
@@ -112,7 +112,7 @@ async function main(): Promise<void> {
   }
 }
 
-// Only auto-run when invoked directly (`tsx scripts/reencrypt-fields.ts`), not
+// Only auto-run when invoked directly (`zekktris reencrypt-fields`), not
 // when imported by a test.
 const invokedDirectly = process.argv[1] === fileURLToPath(import.meta.url);
 if (invokedDirectly) {

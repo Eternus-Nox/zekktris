@@ -123,17 +123,16 @@ function applyCdnHeaders(
 ): void {
   const lower = args.contentType.toLowerCase().split(';')[0]?.trim() ?? '';
   const safeInline = INLINE_SAFE_MIME.has(lower);
-  // Sanitize the filename for the Content-Disposition header. Strip
-  // double-quotes (would break the quoted-string) and control chars
-  // (Node refuses headers with CR/LF anyway but defense-in-depth).
-  // For non-ASCII names we'd want RFC 5987 `filename*=UTF-8''...`
-  // encoding; the current approach is a reasonable ASCII fallback.
+  // A header holds ASCII only. The real name goes after it as RFC 6266 has it;
+  // what would end the quotes or the line goes out of both.
   // eslint-disable-next-line no-control-regex
-  const sanitizedName = args.filename.replace(/[\x00-\x1f"\\]/g, '_');
+  const name = args.filename.replace(/[\x00-\x1f"\\]/g, '_');
+  const ascii = name.replace(/[^\x20-\x7e]/g, '_');
+  const names = `filename="${ascii}"` + (ascii === name ? '' : `; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)}`);
   const disposition = safeInline ? 'inline' : 'attachment';
   c.header('Content-Type', safeInline ? args.contentType : 'application/octet-stream');
   c.header('Content-Length', String(args.size));
-  c.header('Content-Disposition', `${disposition}; filename="${sanitizedName}"`);
+  c.header('Content-Disposition', `${disposition}; ${names}`);
   c.header('Cache-Control', args.cacheControl);
   // Prevent browsers from MIME-sniffing the body and overriding our
   // Content-Type — without nosniff a body that LOOKS like HTML can

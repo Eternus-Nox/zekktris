@@ -30,8 +30,9 @@ import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
 import { Users, ChevronLeft, ChevronRight } from '../lib/icons';
 import { ExpiredBadge, ExpiredMediaCard, EXPIRED_TITLE } from '../lib/mediaRetention';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { isEmailNotVerified, resendFailureText } from '../lib/emailVerification';
+import { Banner } from './Banner';
 
 /** Mirrors the server cap (supervision.MAX_CHILDREN_PER_PARENT). */
 const MAX_CHILDREN = 6;
@@ -153,14 +154,10 @@ function ContactProfileModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-sm bg-bg-1 border border-line rounded-lg overflow-hidden shadow-xl"
+        className="w-full max-w-sm max-h-[85vh] bg-bg-1 border border-line rounded-lg overflow-y-auto overflow-x-hidden scrollbar-thin shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="h-20 bg-bg-3 relative">
-          {profile?.bannerUrl && (
-            <img src={profile.bannerUrl} alt="" className="w-full h-full object-cover" />
-          )}
-        </div>
+        <Banner src={profile?.bannerUrl} />
         <div className="px-4 pb-4">
           <span
             className="relative overflow-hidden inline-grid place-items-center -mt-9 w-16 h-16 rounded-full border-4 border-bg-1 text-lg font-semibold text-white"

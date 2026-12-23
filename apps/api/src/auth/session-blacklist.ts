@@ -34,8 +34,8 @@
  * eventual revocation via token expiry — rather than locking everyone out).
  */
 
-import Redis from 'ioredis';
 import { env } from '../env';
+import { Redis } from '../lib/redis';
 
 const PREFIX = 'zekktris:revoked:session:';
 const keyFor = (sessionId: bigint): string => PREFIX + sessionId.toString();
@@ -55,7 +55,11 @@ export interface BlacklistStore {
 export class MemoryBlacklistStore implements BlacklistStore {
   private readonly map = new Map<string, number>(); // key -> expiry epoch ms
   private lastSweep = 0;
-  constructor(private readonly now: () => number = Date.now) {}
+  private readonly now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
 
   async add(key: string, ttlSeconds: number): Promise<void> {
     const now = this.now();
@@ -87,8 +91,7 @@ export class MemoryBlacklistStore implements BlacklistStore {
   }
 }
 
-/** The tiny slice of an ioredis client this store needs (lets tests inject a
- *  fake without matching ioredis's heavily-overloaded `set` signature). */
+/** The tiny slice of lib/redis.ts this store needs (lets tests inject a fake). */
 export interface RedisKV {
   set(key: string, value: string, mode: 'EX', ttlSeconds: number): Promise<unknown>;
   exists(key: string): Promise<number>;
@@ -96,10 +99,16 @@ export interface RedisKV {
 
 /** Redis-backed store. Both ops fail soft so Redis trouble never breaks auth. */
 export class RedisBlacklistStore implements BlacklistStore {
+  private readonly redis: RedisKV;
+  private readonly onError?: (err: unknown) => void;
+
   constructor(
-    private readonly redis: RedisKV,
-    private readonly onError?: (err: unknown) => void,
-  ) {}
+    redis: RedisKV,
+    onError?: (err: unknown) => void,
+  ) {
+    this.redis = redis;
+    this.onError = onError;
+  }
 
   async add(key: string, ttlSeconds: number): Promise<void> {
     try {
@@ -129,12 +138,12 @@ let redisClient: Redis | null = null;
 function getStore(): BlacklistStore {
   if (store) return store;
   if (env.REDIS_URL) {
-    // Fail-open requires commands to REJECT when Redis is unhealthy. With
-    // ioredis defaults (offline queue + unlimited retries) a command issued
-    // during an outage is queued forever — `await exists` never settles, and
-    // since isSessionBlacklisted is awaited inside requireAuth, EVERY
-    // authenticated request on the instance would hang. No offline queue,
-    // one retry, hard per-command timeout.
+    // Fail-open requires commands to REJECT when Redis is unhealthy. With the
+    // offline queue and unlimited retries a command issued during an outage
+    // is queued forever — `await exists` never settles, and since
+    // isSessionBlacklisted is awaited inside requireAuth, EVERY authenticated
+    // request on the instance would hang. No offline queue, one retry, hard
+    // per-command timeout.
     redisClient = new Redis(env.REDIS_URL, {
       maxRetriesPerRequest: 1,
       enableOfflineQueue: false,
@@ -142,8 +151,7 @@ function getStore(): BlacklistStore {
       lazyConnect: false,
     });
     // Swallow connection errors here; the per-op try/catch handles request-time
-    // failures (fail open). Without this listener ioredis would emit 'error' as
-    // an unhandled event and crash the process on a transient blip.
+    // failures (fail open).
     redisClient.on('error', () => {});
     store = new RedisBlacklistStore(redisClient);
   } else {

@@ -15,10 +15,9 @@
  *     pinning the original hostname, so DNS rebinding can't swap a
  *     public IP for a private one mid-flight.
  *   - Body size cap: 2 MB. Streamed read aborts past the cap.
- *   - Time cap: 5 seconds for connect + headers + body, enforced by one
- *     AbortController per call plus undici headers/body timeouts.
- *     NOT covered: the name lookup, once per redirect hop, which gives up
- *     by itself after five seconds (lib/resolveHost.ts).
+ *   - Time cap: 5 seconds for connect + headers + body, over all hops
+ *     (lib/publicHttp.ts). NOT covered: the name lookup, once per redirect
+ *     hop, which gives up by itself after five seconds (lib/resolveHost.ts).
  *   - Content-Type filter: only text/html (no other media types).
  *   - Redirect following: max 3 redirects, each re-validated for
  *     SSRF.
@@ -39,12 +38,13 @@
  *     crafted page).
  */
 
-import { Agent, fetch as undiciFetch } from 'undici';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { log } from '../log';
 import * as dispatch from '../gateway/dispatch';
+import { requestPublic, type PublicResponse, type RequestFailed } from '../lib/publicHttp';
 import { resolveHost } from '../lib/resolveHost';
+import { cutText } from '../lib/text';
 import type { MessageEmbedJson } from '@zekktris/db/schema';
 import { cachedResolveEmbed } from './embedCache';
 import { parseHtmlMeta, type HtmlMeta } from './htmlMeta';
@@ -53,6 +53,9 @@ import { parseHtmlMeta, type HtmlMeta } from './htmlMeta';
 
 const MAX_URLS_PER_MESSAGE = 5;
 const FETCH_TIMEOUT_MS = 5_000;
+/** Of those, for TCP + TLS. Not tighter: a slow-but-real origin needs room for
+    the full handshake. */
+const CONNECT_TIMEOUT_MS = 3_000;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 
@@ -296,135 +299,50 @@ export interface PublicFetchOptions {
  * nothing from the requesting client (cookies, auth, UA) is ever forwarded.
  *
  * Returns null on any failure (DNS miss, private IP, non-200, refused
- * Content-Type, body cap hit, timeout). Logs a debug line for ops
- * visibility but never throws — the caller should treat null as
+ * Content-Type, body cap hit, timeout). Logs a line for ops visibility, with
+ * the host but not the rest of the URL (it comes out of a message, and a
+ * link can be a secret), but never throws — the caller should treat null as
  * "give up on this URL".
  */
 export async function fetchPublic(
   rawUrl: string,
   opts: PublicFetchOptions,
 ): Promise<{ body: Buffer; finalUrl: URL; contentType: string } | null> {
-  let url: URL;
+  let current: URL;
   try {
-    url = new URL(rawUrl);
+    current = new URL(rawUrl);
   } catch {
-    log.info('embed fetch: invalid URL', { url: rawUrl });
+    log.info('embed fetch: invalid URL');
     return null;
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    log.info('embed fetch: non-http(s) scheme', { url: rawUrl, protocol: url.protocol });
+  if (current.protocol !== 'http:' && current.protocol !== 'https:') {
+    log.info('embed fetch: non-http(s) scheme', { protocol: current.protocol });
     return null;
   }
 
-  const deadline = Date.now() + FETCH_TIMEOUT_MS;
-  // ONE controller/timer for the WHOLE call — every hop's fetch AND its body
-  // read share this signal.
-  //
-  // This used to be armed per-hop and cleared in the `finally` of the fetch
-  // try-block. But `await fetch()` settles when the response HEADERS arrive,
-  // not when the body is consumed, so the clear fired before a single body
-  // byte was read and the signal was dead for the entire streaming phase. The
-  // only body-phase guard is the `Date.now() >= deadline` check inside the
-  // read loop, which is evaluated AFTER a chunk arrives — so a server that
-  // returns `200 text/html` and then sends nothing blocked `reader.read()`
-  // with no deadline at all, falling through to undici's 300 s default
-  // bodyTimeout. The header comment promising a 5 s total cap was simply
-  // false for the body, and any URL a user can get unfurled could pin a
-  // socket for five minutes.
-  //
-  // Deliberately never cleared: a fire after the body is read aborts an
-  // already-settled request, which is a no-op. unref() so the pending timer
-  // cannot hold the event loop open (or trip the open-handle tracker in tests).
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  timer.unref();
+  // One deadline for the whole call: every hop, and the body of the last one.
+  const deadline = performance.now() + FETCH_TIMEOUT_MS;
   let redirects = 0;
-  let current = url;
 
   while (true) {
+    const { hostname } = current;
     // Resolve hostname → IP. Reject if private. Re-resolves on each
     // hop because redirects can target a different host.
-    const resolved = await safeResolve(current.hostname);
+    const resolved = await safeResolve(hostname);
     if (!resolved) {
-      log.info('embed fetch: SSRF/DNS rejection', { url: current.href, hostname: current.hostname });
+      log.info('embed fetch: SSRF/DNS rejection', { hostname });
       return null;
     }
-    if (Date.now() >= deadline) {
-      log.info('embed fetch: deadline exceeded before connect', { url: current.href });
+    const timeoutMs = deadline - performance.now();
+    if (timeoutMs <= 0) {
+      log.info('embed fetch: deadline exceeded before connect', { hostname });
       return null;
     }
 
-    // DNS-rebinding defense: pin this fetch's TCP target to the IP
-    // we just resolved + validated. Without pinning, the underlying
-    // fetch implementation does its own DNS lookup at connect time,
-    // which on a TTL=0 fast-flux record could return a different IP
-    // (e.g. an internal address inside the server's private network)
-    // between our safeResolve check and the connect. The result would
-    // be a request to an internal service while the SSRF gate
-    // thought it was talking to the public one.
-    //
-    // The lookup override returns the validated IP regardless of
-    // hostname, so the TCP target is forced. TLS SNI and the HTTP
-    // Host header still use `current.hostname` because we pass the
-    // URL unchanged — only the lookup callback is replaced.
-    //
-    // The agent is created per-hop and torn down with destroy() in
-    // the finally block. Reusing it across hops would break when
-    // redirects change hosts (the pinned IP no longer matches the
-    // new hostname). connect.lookup is the documented hook for
-    // exactly this kind of guard.
-    const pinnedIp = resolved.ip;
-    const pinnedFamily = resolved.family;
-    const agent = new Agent({
-      // Belt-and-braces under the AbortController above. undici's defaults are
-      // headersTimeout 300 s / bodyTimeout 300 s, which is what the body read
-      // silently fell back to while the signal was being cleared too early.
-      // Enforcing the cap at the dispatcher too means a future refactor of the
-      // signal plumbing cannot re-open a 5-minute socket hold.
-      headersTimeout: FETCH_TIMEOUT_MS,
-      bodyTimeout: FETCH_TIMEOUT_MS,
-      connect: {
-        // Sub-budget for TCP + TLS out of the call's 5 s. undici's own default
-        // is 10 s, which alone would overrun the whole cap; the AbortController
-        // above would still stop it, this just fails faster and more clearly.
-        // Not tighter than 3 s: for https the timer clears on 'secureConnect',
-        // so this covers the full handshake and a slow-but-real origin needs
-        // room.
-        timeout: 3_000,
-        // undici's connector calls this with { all: true } and expects
-        // the result as an ARRAY of { address, family }. The legacy
-        // 3-arg dns.lookup form — callback(null, ip, family) — makes
-        // undici read `addresses[0].address` off a bare string, get
-        // undefined, and throw ERR_INVALID_IP_ADDRESS before connecting
-        // (which killed every link preview). Return the array form when
-        // `all` is set, and keep the legacy form as a fallback.
-        //
-        // It answers later, never at once. The system can refuse a connection
-        // on the spot, as it does IPv6 without a route; tls.connect() then
-        // throws halfway, and the error of a socket nobody was given ends the
-        // process.
-        lookup: (_hostname, opts, callback) =>
-          process.nextTick(() => {
-            if (opts?.all) {
-              (
-                callback as unknown as (
-                  err: null,
-                  addresses: Array<{ address: string; family: number }>,
-                ) => void
-              )(null, [{ address: pinnedIp, family: pinnedFamily }]);
-            } else {
-              callback(null, pinnedIp, pinnedFamily);
-            }
-          }),
-      },
-    });
-
-    let res: Response;
+    let res: PublicResponse;
     try {
-      res = (await undiciFetch(current.href, {
-        signal: controller.signal,
-        redirect: 'manual',
-        dispatcher: agent,
+      res = await requestPublic(current, {
+        method: 'GET',
         headers: {
           // Mimic the standard preview-bot pattern (Facebook/Slack/
           // Discord all use this shape). The Mozilla prefix is the
@@ -437,152 +355,87 @@ export async function fetchPublic(
           accept: opts.accept,
           'accept-language': 'en-US,en;q=0.9',
           // Allow gzip/deflate/br — most sites only serve gzipped HTML
-          // and reject uncompressed accept-encoding. undici decompresses
-          // transparently so we don't have to handle the encoded body.
+          // and reject uncompressed accept-encoding.
           'accept-encoding': 'gzip, deflate, br',
+          // What Node's own fetch would add. Bot rules go by such things.
+          'sec-fetch-mode': 'cors',
         },
-      })) as unknown as Response;
-    } catch (e) {
-      // undici wraps lower-level errors in TypeError("fetch failed").
-      // The actual cause (DNS/TLS/socket/etc) lives on `.cause`, and
-      // typically has a `.code` we can log to identify the layer.
-      const err = e as { message?: string; cause?: { message?: string; code?: string; errno?: number } };
-      log.info('embed fetch: network/abort error', {
-        url: current.href,
-        message: err.message ?? String(e),
-        causeMessage: err.cause?.message,
-        causeCode: err.cause?.code,
-        causeErrno: err.cause?.errno,
+        // DNS-rebinding defense: the connection goes to the IP we just
+        // resolved + validated. A second lookup at connect time could
+        // return a different IP on a TTL=0 fast-flux record (e.g. an
+        // internal address inside the server's private network), and the
+        // request would reach an internal service while the SSRF gate
+        // thought it was talking to the public one. TLS SNI and the HTTP
+        // Host header still use the name.
+        addresses: async () => [{ address: resolved.ip, family: resolved.family }],
+        connectMs: CONNECT_TIMEOUT_MS,
+        timeoutMs,
+        maxBody: opts.maxBytes,
       });
-      // Best-effort agent teardown so we don't leak the connection
-      // pool when fetch throws (DNS failure, abort, etc).
-      void agent.destroy().catch(() => undefined);
-      return null;
-    }
-
-    // Handle redirects manually (so we re-validate SSRF).
-    if (res.status >= 300 && res.status < 400) {
-      // Drain the response body so the agent's connection can be
-      // released back to the pool before we tear the agent down.
-      // Otherwise Node's open-handle tracker complains under tests
-      // and the connection sticks around longer than needed.
-      try {
-        await res.body?.cancel();
-      } catch {
-        // ignore
-      }
-      void agent.destroy().catch(() => undefined);
-      const loc = res.headers.get('location');
-      if (!loc) {
-        log.info('embed fetch: redirect without Location header', { url: current.href, status: res.status });
-        return null;
-      }
-      if (++redirects > MAX_REDIRECTS) {
-        log.info('embed fetch: too many redirects', { url: current.href });
-        return null;
-      }
-      try {
-        current = new URL(loc, current);
-      } catch {
-        log.info('embed fetch: invalid redirect target', { url: current.href, location: loc });
-        return null;
-      }
-      continue;
-    }
-
-    if (res.status !== 200) {
-      log.info('embed fetch: non-200 status', { url: current.href, status: res.status });
-      void agent.destroy().catch(() => undefined);
-      return null;
-    }
-    const ct = (res.headers.get('content-type') ?? '').toLowerCase();
-    if (!opts.acceptContentType(ct)) {
-      log.info('embed fetch: refused content type', { url: current.href, contentType: ct });
-      try { await res.body?.cancel(); } catch { /* ignore */ }
-      void agent.destroy().catch(() => undefined);
-      return null;
-    }
-    const declaredLength = Number(res.headers.get('content-length') ?? NaN);
-    if (!opts.allowPartial && declaredLength > opts.maxBytes) {
-      log.info('embed fetch: declared body over cap', { url: current.href, bytes: declaredLength });
-      try { await res.body?.cancel(); } catch { /* ignore */ }
-      void agent.destroy().catch(() => undefined);
-      return null;
-    }
-
-    // Stream the body up to opts.maxBytes, then abort.
-    if (!res.body) {
-      void agent.destroy().catch(() => undefined);
-      return null;
-    }
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    let cutShort = false;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          total += value.length;
-          if (total > opts.maxBytes) {
-            cutShort = true;
-            try {
-              await reader.cancel();
-            } catch {
-              // Best-effort cancel; if it throws we just bail.
-            }
-            break;
-          }
-          chunks.push(value);
-        }
-        if (Date.now() >= deadline) {
-          cutShort = true;
-          try {
-            await reader.cancel();
-          } catch {
-            // ignore
-          }
-          break;
-        }
-      }
     } catch (e) {
-      cutShort = true;
-      // SALVAGE what we already buffered (allowPartial callers only — an image
-      // cut short is useless). og:title / og:description / <title>
-      // all live in <head>, i.e. the first bytes of the stream, so a partial
-      // read is usually enough for a full card.
-      //
-      // This matters because the deadline now genuinely reaches the body read.
-      // Previously the abort signal was (wrongly) disarmed before the body
-      // phase, so the ONLY body-phase exit was the graceful
-      // `Date.now() >= deadline` check below, which cancels and breaks — and
-      // that path parses what it has. Arming the signal correctly made the
-      // abort win the race in the common case, which would have turned every
-      // slow-but-working origin into a null. Keeping the bytes preserves the
-      // old behaviour for exactly those sites while still capping the socket.
-      if (chunks.length > 0 && opts.allowPartial) {
-        log.debug?.('embed body read interrupted; parsing partial body', {
-          url: current.href,
-          bytes: total,
-          err: String(e),
-        });
-      } else {
-        log.debug?.('embed body read failed', { url: current.href, err: String(e) });
-        void agent.destroy().catch(() => undefined);
-        return null;
-      }
-    }
-    // Release the connection pool now that the body is fully read.
-    // Fire-and-forget — the cleanup doesn't need to complete before
-    // we return the body to the caller.
-    void agent.destroy().catch(() => undefined);
-    if (cutShort && !opts.allowPartial) {
-      log.info('embed fetch: body cut short', { url: current.href, bytes: total });
+      // ENOTFOUND, ECONNRESET, CERT_HAS_EXPIRED, timeout …
+      log.info('embed fetch: network error', { hostname, code: (e as RequestFailed).code });
       return null;
     }
-    const body = Buffer.concat(chunks);
-    return { body, finalUrl: current, contentType: ct };
+
+    try {
+      // Handle redirects manually (so we re-validate SSRF).
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.location;
+        if (!loc) {
+          log.info('embed fetch: redirect without Location header', {
+            hostname,
+            status: res.status,
+          });
+          return null;
+        }
+        if (++redirects > MAX_REDIRECTS) {
+          log.info('embed fetch: too many redirects', { hostname });
+          return null;
+        }
+        try {
+          current = new URL(loc, current);
+        } catch {
+          log.info('embed fetch: invalid redirect target', { hostname });
+          return null;
+        }
+        continue;
+      }
+
+      if (res.status !== 200) {
+        log.info('embed fetch: non-200 status', { hostname, status: res.status });
+        return null;
+      }
+      const ct = (res.headers['content-type'] ?? '').toLowerCase();
+      if (!opts.acceptContentType(ct)) {
+        log.info('embed fetch: refused content type', { hostname, contentType: ct });
+        return null;
+      }
+      const declaredLength = Number(res.headers['content-length'] ?? NaN);
+      if (!opts.allowPartial && declaredLength > opts.maxBytes) {
+        log.info('embed fetch: declared body over cap', { hostname, bytes: declaredLength });
+        return null;
+      }
+
+      const chunks: Buffer[] = [];
+      try {
+        for await (const chunk of res.body) chunks.push(chunk as Buffer);
+      } catch {
+        // Cut short by the byte cap, the deadline or the other side. SALVAGE
+        // what we already have (allowPartial callers only — an image cut
+        // short is useless). og:title / og:description / <title> all live in
+        // <head>, i.e. the first bytes of the stream, so a partial read is
+        // usually enough for a full card.
+        if (chunks.length === 0 || !opts.allowPartial) {
+          log.info('embed fetch: body cut short', { hostname });
+          return null;
+        }
+      }
+      return { body: Buffer.concat(chunks), finalUrl: current, contentType: ct };
+    } finally {
+      // Closes the connection, unless the body was read to its end.
+      res.body.destroy();
+    }
   }
 }
 
@@ -683,7 +536,7 @@ const MAX_URL_CHARS = 1024;
 
 function truncate(s: string, max: number): string {
   if (s.length <= max) return s;
-  return s.slice(0, max - 1) + '…';
+  return cutText(s, max - 1) + '…';
 }
 
 /**

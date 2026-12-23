@@ -15,33 +15,21 @@
  * pure; the side-effect-heavy code (calling REST, subscribing to gateway)
  * lives in the AppStateProvider's effects.
  *
- * If this grows past ~300 lines it's worth pulling out into a Zustand
- * store, but for the v1 surface a context+reducer is plenty and avoids
- * adding a dependency.
+ * The state itself lives outside React (lib/store.ts): a component is
+ * rendered when what it reads has changed, not on every action.
  */
 
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
-  useReducer,
   useRef,
   useState,
   type ReactNode,
 } from 'react';
-// Use the selector-aware context from `use-context-selector` instead
-// of React's built-in createContext/useContext. The created context's
-// Provider has the same JSX shape as React's, but consumers can use
-// useContextSelector(ctx, fn) to subscribe to only the slice their
-// component actually reads — re-rendering only when that slice
-// changes, not on every state mutation. The library falls back to
-// useContext compatibility for code paths that don't migrate yet,
-// so the existing useAppState() hook below keeps working as before
-// while new call sites (MessageItem, MemberList rows) opt into the
-// selector path via useAppStateSelector. The migration can proceed
-// incrementally — there are 84 useAppState call sites across the
-// web app and we don't need to refactor all of them at once.
-import { createContext, useContext, useContextSelector } from 'use-context-selector';
 import {
   GatewayEvent,
   ApiError,
@@ -75,7 +63,10 @@ import {
 } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useToasts } from './Toasts';
+import { navigate } from '../lib/router';
+import { ourselvesFromUpdate, userFromUpdate, type UserUpdateWire } from '../lib/userUpdate';
 import { serverBarChange, type ServerBar } from '../lib/serverBar';
+import { Store, useSelected, type Source } from '../lib/store';
 import { hydrateVoicePrefs, setVoicePrefsSyncer, getVoicePrefs } from '../lib/voicePrefs';
 // Static, unlike the lazy voice imports further down: hangUpCall must reach
 // voice.ts inside the click, before React re-renders. voice.ts imports
@@ -531,9 +522,7 @@ type Action =
       keepOlder?: boolean;
       /** windowSetStamp when the page was asked for (the heal). Changed since
        *  (a jump or the present replaced the window meanwhile), the page is
-       *  dropped. Checked here, where the state is never stale: stateRef is
-       *  only written on render, and a window dispatched but not yet rendered
-       *  is invisible there. */
+       *  dropped. Checked here, where it can't change in between. */
       front?: string;
       /** The row the page was asked around (the heal): gone from the list
        *  since, the page is dropped. Rows at or below it that the page doesn't
@@ -541,9 +530,7 @@ type Action =
        *  as a newer row the page didn't reach. */
       anchorId?: string;
       /** A first load in the background (the poll's, a refocus's, a
-       *  superseded jump's): dropped when the chat loaded meanwhile. A jump's
-       *  window landed in the render gap, before stateRef showed the chat
-       *  loaded, was otherwise replaced with the newest page. */
+       *  superseded jump's): dropped when the chat loaded meanwhile. */
       ifNotLoaded?: boolean;
     }
   /** The newest page fetched on a refocus (refreshChannelLatest), oldest
@@ -799,6 +786,7 @@ type Action =
   | { type: 'STAGE_PARTICIPANTS_SET'; channelId: string; participants: StageParticipant[] }
   | { type: 'ROLES_SET'; guildId: string; roles: Role[] }
   | { type: 'ROLE_UPSERT'; guildId: string; role: Role }
+  | { type: 'ROLE_REMOVE'; guildId: string; roleId: string }
   // ── Scheduled events ──────────────────────────────────────────────────
   // Full replace from a list fetch. Caller-supplied DTOs include
   // rsvpCounts + myRsvp.
@@ -1108,6 +1096,8 @@ function applyReactionDelta(
 /** The server-clock offset deadlines are compared with (lib/disappearing
     effectiveOffset): MESSAGE_EXPIRY's once known, else the HTTP Date
     header's lower bound, else null. */
+const selectExpiryDeadlines = (state: State): State['expiryDeadlines'] => state.expiryDeadlines;
+
 function clockOffsetOf(state: State): number | null {
   return effectiveOffset(state.serverClockOffsetMs, state.dateClockOffsetMs);
 }
@@ -2021,59 +2011,41 @@ function reducer(state: State, action: Action): State {
     }
 
     case 'USER_REPLACE': {
-      // Replace semantics: overwrite when the incoming row genuinely
-      // differs. We also propagate the new avatar/displayName into any
-      // cached GuildMember rows that reference this user. Members carry
-      // a `user: PublicUser` snapshot per role-rendering needs; without
-      // this update the MemberList would still show the old avatar
-      // until the next loadMembers().
-      //
-      // Early bail when the payload doesn't change anything we hold.
-      // USER_UPDATE fans out per-guild on the gateway, so for a user
-      // shared across N guilds we receive the same payload N times in
-      // quick succession. Without this check each delivery re-allocates
-      // a new top-level state and triggers every consumer of
-      // useAppState to re-render — for a payload-identical event.
-      const prev = state.usersById[action.user.id];
-      const userUnchanged =
-        prev !== undefined &&
-        prev.username === action.user.username &&
-        prev.displayName === action.user.displayName &&
-        prev.avatarUrl === action.user.avatarUrl &&
-        prev.customStatus === action.user.customStatus &&
-        prev.status === action.user.status;
-      if (userUnchanged) {
-        // Even if the user row didn't change, a guild-member's
-        // *embedded* user snapshot might be stale (e.g. we loaded
-        // members earlier than the user came into the cache). Walk
-        // membersByGuild only when that's actually possible — when
-        // prev is undefined we know we just inserted the user, so
-        // walking is necessary. When prev matches the incoming payload
-        // and the member-list snapshots are guaranteed to track
-        // usersById (they do — every MEMBER_UPSERT keeps them aligned
-        // and MEMBERS_SET seeds usersById from member rows), no
-        // further work is needed.
-        return state;
-      }
-      const next = { ...state.usersById, [action.user.id]: action.user };
-      let membersByGuild: Record<string, GuildMember[]> | null = null;
-      for (const [gid, members] of Object.entries(state.membersByGuild)) {
-        let dirty = false;
-        const updated = members.map((m) => {
-          if (m.userId !== action.user.id) return m;
-          dirty = true;
-          return { ...m, user: action.user };
-        });
-        if (dirty) {
-          if (!membersByGuild) membersByGuild = { ...state.membersByGuild };
-          membersByGuild[gid] = updated;
-        }
-      }
-      return {
-        ...state,
-        usersById: next,
-        membersByGuild: membersByGuild ?? state.membersByGuild,
+      // The incoming row is the new truth for what it carries. What it
+      // doesn't (a tag, a bot badge, a staff colour) stays. It goes into every
+      // copy of the person that something is drawn from, because the file
+      // behind the old picture is gone by now: member rows, the rows of the
+      // open chats, the DM list and header, the friends.
+      const { id } = action.user;
+      const follow = (user: PublicUser, to: Partial<PublicUser> = action.user): PublicUser =>
+        (Object.keys(to) as Array<keyof PublicUser>).every((f) => user[f] === to[f]) ? user : { ...user, ...to };
+      // The dots there have an event of their own, PRESENCE_UPDATE.
+      const { status: _status, ...look } = action.user;
+      void _status;
+      const known = state.usersById[id];
+      const user = known ? follow(known) : action.user;
+      const next = {
+        usersById: user === known ? state.usersById : { ...state.usersById, [id]: user },
+        membersByGuild: changeLists(state.membersByGuild, (m) => {
+          const to = m.userId === id ? follow(m.user) : m.user;
+          return to === m.user ? m : { ...m, user: to };
+        }),
+        messagesByChannel: changeLists(state.messagesByChannel, (m) => {
+          const to = m.author?.id === id ? follow(m.author, look) : m.author;
+          return to === m.author ? m : { ...m, author: to };
+        }),
+        dmChannels: changeEach(state.dmChannels, (c) => {
+          const to = c.recipients && changeEach(c.recipients, (r) => (r.id === id ? follow(r, look) : r));
+          return to === c.recipients ? c : { ...c, recipients: to };
+        }),
+        relationships: changeEach(state.relationships, (r) => {
+          const to = r.user.id === id ? follow(r.user, look) : r.user;
+          return to === r.user ? r : { ...r, user: to };
+        }),
       };
+      // Nothing new: no consumer has to render again.
+      const same = (Object.keys(next) as Array<keyof typeof next>).every((k) => next[k] === state[k]);
+      return same ? state : { ...state, ...next };
     }
 
     case 'MEMBERS_SET': {
@@ -2832,6 +2804,14 @@ function reducer(state: State, action: Action): State {
         rolesByGuild: { ...state.rolesByGuild, [action.guildId]: next },
       };
     }
+    case 'ROLE_REMOVE': {
+      const existing = state.rolesByGuild[action.guildId];
+      if (!existing?.some((r) => r.id === action.roleId)) return state;
+      return {
+        ...state,
+        rolesByGuild: { ...state.rolesByGuild, [action.guildId]: existing.filter((r) => r.id !== action.roleId) },
+      };
+    }
     case 'EVENTS_SET': {
       // Full replace after a list fetch. Same shape as ROLES_SET.
       return {
@@ -3249,7 +3229,45 @@ export type DmPetChange =
   | { kind: 'decline' }
   | { kind: 'rename'; name: string };
 
-const AppStateContext = createContext<AppStateValue | null>(null);
+type AppActions = Omit<AppStateValue, 'state'>;
+
+/** The state together with everything that loads or changes it, as the
+    components see them: one object for as long as neither has changed. */
+class AppStateSource implements Source<AppStateValue> {
+  private value: AppStateValue;
+  private readonly listeners = new Set<() => void>();
+
+  constructor(
+    private readonly store: Store<State, Action>,
+    private actions: AppActions,
+  ) {
+    this.value = { state: store.current, ...actions };
+  }
+
+  readonly get = (): AppStateValue => {
+    if (this.value.state !== this.store.current) this.value = { state: this.store.current, ...this.actions };
+    return this.value;
+  };
+
+  /** Others from now on (another account, another token). */
+  setActions(actions: AppActions): void {
+    if (actions === this.actions) return;
+    this.actions = actions;
+    this.value = { state: this.store.current, ...actions };
+    for (const tell of [...this.listeners]) tell();
+  }
+
+  readonly subscribe = (tell: () => void): (() => void) => {
+    this.listeners.add(tell);
+    const stop = this.store.subscribe(tell);
+    return () => {
+      this.listeners.delete(tell);
+      stop();
+    };
+  };
+}
+
+const AppStateContext = createContext<AppStateSource | null>(null);
 
 // Family notifications (flags, approval requests) are dispatched per-user
 // and fan out to EVERY active connection for that account — multiple tabs
@@ -3435,7 +3453,10 @@ async function prepareUpload(
 export function AppStateProvider({ children }: { children: ReactNode }) {
   const { rest, gateway, token, user, updateUser } = useAuth();
   const toasts = useToasts();
-  const [state, dispatch] = useReducer(reducer, initialState);
+  // Outside React, so that a change renders the components that show it and
+  // not this provider with everything it makes.
+  const [appStore] = useState(() => new Store(reducer, initialState));
+  const dispatch = appStore.dispatch;
 
   // Wipe all cached state when the signed-in identity changes.
   //
@@ -3462,14 +3483,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     // this tab starts with none hidden.
     clearPetBannerDismissals();
   }, [user?.id]);
-  // Mirror state into a ref so async callbacks can guard against re-
-  // entrancy without the closure pinning a stale value. React doesn't
-  // expose a "read latest state" primitive synchronously inside a
-  // useCallback that doesn't depend on state; this ref is the
-  // canonical workaround.
-  const stateRef = useRef(state);
-  stateRef.current = state;
-
   // Tracks whether the gateway has delivered its first READY for the
   // current auth session. Used by the READY handler below to distinguish
   // "initial connect (bootstrap effect already running)" from "reconnect
@@ -3628,8 +3641,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // Taken there, the jump loaded nothing, the chat stayed on its
       // skeleton, and a background first load later landed the newest page
       // over the jump.
-      const existing = stateRef.current.messagesByChannel[channelId];
-      if (stateRef.current.loadedChannels.has(channelId) && existing?.some((m) => m.id === messageId)) {
+      const existing = appStore.current.messagesByChannel[channelId];
+      if (appStore.current.loadedChannels.has(channelId) && existing?.some((m) => m.id === messageId)) {
         return { found: true };
       }
       windowAsks.started(channelId);
@@ -3714,14 +3727,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // list nothing trims while it is open. Rows that landed past the gap
       // are still followed below.
       const fillGap = opts?.fillGap ?? true;
-      const existing = stateRef.current.messagesByChannel[channelId];
+      const existing = appStore.current.messagesByChannel[channelId];
       // Nothing loaded yet → a normal first load is correct, in the
       // background: the reader's own (the open's, a jump's) comes first. So
       // for rows that never came with a load (the chat isn't loaded): a send
       // made while the open's jump was on its way (it then lands nowhere), or
       // live rows a closed chat gathered. Paged on from them, the chat stayed
       // on its skeleton for good, the reader's own message hidden.
-      const notLoaded = !stateRef.current.loadedChannels.has(channelId);
+      const notLoaded = !appStore.current.loadedChannels.has(channelId);
       if (!existing || existing.length === 0 || notLoaded) {
         await loadMessages(channelId, { background: true, ifNotLoaded: notLoaded });
         return;
@@ -3736,7 +3749,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       }
       // A tail-gapped chat whose frontier isn't the newest row pages from the
       // frontier: that fills the gap below a live row and lets the mark clear.
-      const cursor = reconcileCursor(stateRef.current, channelId, newest);
+      const cursor = reconcileCursor(appStore.current, channelId, newest);
       if (cursor.fromFrontier && fillGap) {
         const fr = await rest.listMessages(channelId, { after: cursor.after, limit: 50 });
         dispatch({ type: 'MESSAGES_MERGE', channelId, messages: fr.messages, from: cursor.after });
@@ -3759,8 +3772,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // flight, and sorted below a live row that landed meanwhile.
       const atFrontier =
         !cursor.fromFrontier &&
-        stateRef.current.tailGapped.has(channelId) &&
-        stateRef.current.tailFrontier[channelId] === after;
+        appStore.current.tailGapped.has(channelId) &&
+        appStore.current.tailFrontier[channelId] === after;
       // That page IS the gap filling in: held with the frontier's (fillGap).
       if (atFrontier && !fillGap) return;
       const r = await rest.listMessages(channelId, {
@@ -3813,19 +3826,19 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
    */
   const refreshChannelLatest = useCallback(
     async (channelId: string) => {
-      const existing = stateRef.current.messagesByChannel[channelId];
+      const existing = appStore.current.messagesByChannel[channelId];
       if (!existing || existing.length === 0) {
         // In the background: the reader's own window load comes first.
         await loadMessages(channelId, {
           background: true,
-          ifNotLoaded: !stateRef.current.loadedChannels.has(channelId),
+          ifNotLoaded: !appStore.current.loadedChannels.has(channelId),
         });
         return;
       }
       // A jump window's frontier (its newest row contiguous with the window),
       // not the newest row held: a live row above the gap is no anchor.
-      const frontier = stateRef.current.tailGapped.has(channelId)
-        ? (stateRef.current.tailFrontier[channelId] ?? null)
+      const frontier = appStore.current.tailGapped.has(channelId)
+        ? (appStore.current.tailFrontier[channelId] ?? null)
         : null;
       const r = await rest.listMessages(channelId, { limit: 50 });
       dispatch({
@@ -3869,8 +3882,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
    * round trip is unioned back by the reducer, so we don't re-implement that.
    * Optimistic `local-` placeholders are carried forward by the reducer too,
    * after the survivors, from the list as it is when the page lands: taken
-   * from stateRef here (written only on render), a placeholder its send's
-   * 201 had already swapped out came back as a second copy of the message.
+   * from the list as it was when the page was asked for, a placeholder its
+   * send's 201 had already swapped out came back as a second copy of the
+   * message.
    * No-op when nothing is loaded (a normal first open handles that) or only
    * optimistic rows exist.
    *
@@ -3884,7 +3898,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
    */
   const resyncChannelWindow = useCallback(
     async (channelId: string) => {
-      const existing = stateRef.current.messagesByChannel[channelId];
+      const existing = appStore.current.messagesByChannel[channelId];
       if (!existing || existing.length === 0) return;
       // The newest real row, by value, anchors the window; optimistic `local-`
       // rows the server cursor wouldn't understand are skipped.
@@ -3902,12 +3916,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // that replaced nothing (a jump to a row on screen, a send) leaves it:
       // the heal keeps every row above its page (keepOlder), the one jumped
       // to included. Checked again in the reducer, on state never stale.
-      const front = windowSetStamp(stateRef.current, channelId);
+      const front = windowSetStamp(appStore.current, channelId);
       for (let i = 0; i < 80 && windowAsks.loading(channelId); i++) {
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
       if (windowAsks.loading(channelId)) return;
-      if (windowSetStamp(stateRef.current, channelId) !== front) return;
+      if (windowSetStamp(appStore.current, channelId) !== front) return;
       const r = await rest.listMessages(channelId, {
         around: anchor,
         limit: 50,
@@ -3919,7 +3933,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // behind the present than that. See the doc comment.
       const anchorN = BigInt(anchor);
       const newerHalf = rows.filter((m) => /^\d+$/.test(m.id) && BigInt(m.id) > anchorN).length;
-      let behind = newerHalf >= HEAL_NEWER_HALF && !stateRef.current.tailGapped.has(channelId);
+      let behind = newerHalf >= HEAL_NEWER_HALF && !appStore.current.tailGapped.has(channelId);
       for (let i = 0; behind && i < HEAL_CATCHUP_PAGES; i++) {
         const after = newestConfirmedId(rows);
         if (!after) break;
@@ -3928,8 +3942,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         rows = [...rows, ...more.messages];
         behind = more.messages.length >= HEAL_CATCHUP_PAGE;
       }
-      if (windowSetStamp(stateRef.current, channelId) !== front) return;
-      if (!stateRef.current.messagesByChannel[channelId]?.some((m) => m.id === anchor)) return;
+      if (windowSetStamp(appStore.current, channelId) !== front) return;
+      if (!appStore.current.messagesByChannel[channelId]?.some((m) => m.id === anchor)) return;
       if (behind) {
         const latest = await rest.listMessages(channelId, { limit: 50 });
         dispatch({
@@ -3963,15 +3977,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
    */
   const loadOlderMessages = useCallback(
     async (channelId: string): Promise<{ added: number; dropped?: boolean }> => {
-      // Guard against re-entry. Reading the latest state via a closure
-      // is safe here because dispatch + state updates are synchronous
-      // within React's batching window.
-      if (stateRef.current.loadingOlder.has(channelId)) return { added: 0 };
-      if (stateRef.current.olderExhausted.has(channelId)) return { added: 0 };
-      const existing = stateRef.current.messagesByChannel[channelId];
+      // Guard against re-entry.
+      if (appStore.current.loadingOlder.has(channelId)) return { added: 0 };
+      if (appStore.current.olderExhausted.has(channelId)) return { added: 0 };
+      const existing = appStore.current.messagesByChannel[channelId];
       if (!existing || existing.length === 0) return { added: 0 };
       const oldestId = existing[0]!.id;
-      const front = windowFrontStamp(stateRef.current, channelId);
+      const front = windowFrontStamp(appStore.current, channelId);
 
       dispatch({ type: 'LOADING_OLDER_BEGIN', channelId });
       try {
@@ -3986,8 +3998,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // The window was replaced while the page was on its way (the reducer
         // drops it too): nothing went in, and the caller may ask again.
         if (
-          windowFrontStamp(stateRef.current, channelId) !== front ||
-          !stateRef.current.messagesByChannel[channelId]?.length
+          windowFrontStamp(appStore.current, channelId) !== front ||
+          !appStore.current.messagesByChannel[channelId]?.length
         ) {
           return { added: 0, dropped: true };
         }
@@ -4086,7 +4098,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
    */
   const setDmNickname = useCallback(
     async (userId: string, nickname: string | null) => {
-      const prev = stateRef.current.dmNicknames[userId] ?? null;
+      const prev = appStore.current.dmNicknames[userId] ?? null;
       dispatch({ type: 'DM_NICKNAME_SET', userId, nickname });
       try {
         if (nickname && nickname.trim()) await rest.setDmNickname(userId, nickname.trim());
@@ -4121,8 +4133,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     (channelId: string, opts?: HangUpCallOptions): Promise<boolean> =>
       runHangUpCall(
         {
-          state: stateRef.current,
-          getState: () => stateRef.current,
+          state: appStore.current,
+          getState: () => appStore.current,
           selfId: selfIdForVoice,
           dispatch,
           rest,
@@ -4207,7 +4219,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
    */
   const toggleSavedMessage = useCallback(
     async (messageId: string) => {
-      const wasSaved = stateRef.current.savedMessageIds.has(messageId);
+      const wasSaved = appStore.current.savedMessageIds.has(messageId);
       const nextSaved = !wasSaved;
       dispatch({ type: 'SAVED_TOGGLE', messageId, saved: nextSaved });
       try {
@@ -4322,7 +4334,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // notification centre have done their job — a poke's too, which no
       // ack would ever close (a poke creates no message).
       clearChannelNotifications(channelId);
-      const p = stateRef.current.pendingPokes[channelId];
+      const p = appStore.current.pendingPokes[channelId];
       if (!p || p.seen) return;
       bumpPokeEpoch(channelId);
       dispatch({ type: 'POKE_PENDING_SEEN', channelId });
@@ -4349,7 +4361,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
   const dismissPoke = useCallback(
     async (channelId: string) => {
-      const prev = stateRef.current.pendingPokes[channelId];
+      const prev = appStore.current.pendingPokes[channelId];
       bumpPokeEpoch(channelId);
       dispatch({ type: 'POKE_PENDING_REMOVE', channelId });
       // An older server's poke isn't kept there, so there's nothing to tell
@@ -4375,7 +4387,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     async (channelId: string) => {
       const r = await rest.listPokes(channelId);
       // The listing marked them seen on the server; say so here too.
-      if (stateRef.current.pendingPokes[channelId]) {
+      if (appStore.current.pendingPokes[channelId]) {
         bumpPokeEpoch(channelId);
         dispatch({ type: 'POKE_PENDING_SEEN', channelId });
       }
@@ -4409,7 +4421,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
   const saveDmTimer = useCallback(
     async (channelId: string, seconds: number | null) => {
-      const prev = stateRef.current.dmTimers[channelId];
+      const prev = appStore.current.dmTimers[channelId];
       bumpDmTimerEpoch(channelId);
       dispatch({ type: 'DM_TIMER_SET', channelId, seconds });
       try {
@@ -4421,7 +4433,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         // Revert — unless a DM_SETTINGS_UPDATE landed meanwhile; that one
         // is the server's word and stays.
-        if (stateRef.current.dmTimers[channelId] === seconds) {
+        if (appStore.current.dmTimers[channelId] === seconds) {
           bumpDmTimerEpoch(channelId);
           if (prev !== undefined) dispatch({ type: 'DM_TIMER_SET', channelId, seconds: prev });
           // Nothing known to go back to — ask the server.
@@ -4514,7 +4526,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // them (GET's canAct), and no event says so: re-read its pet. The
       // callers apply this once their REST change has answered, so the
       // fetch sees it.
-      for (const channelId of petDmIdsWithUser(stateRef.current, user.id)) {
+      for (const channelId of petDmIdsWithUser(appStore.current, user.id)) {
         void loadDmPet(channelId).catch(() => undefined);
       }
     },
@@ -4542,8 +4554,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       }),
     [rest],
   );
-  const expiryDeadlines = state.expiryDeadlines;
-  const clockOffsetMs = clockOffsetOf(state);
+  const expiryDeadlines = useSelected(appStore, selectExpiryDeadlines);
+  const clockOffsetMs = useSelected(appStore, clockOffsetOf);
   useEffect(() => {
     // Nothing counting down (every chat without disappearing messages).
     if (Object.keys(expiryDeadlines).length === 0) return;
@@ -4825,7 +4837,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // Disappearing messages: the server stamps the DM's timer on the row
         // at send time; mirror the known setting so the timer icon shows
         // before the echo (which carries the authoritative value).
-        expireAfterSeconds: stateRef.current.dmTimers[channelId] ?? null,
+        expireAfterSeconds: appStore.current.dmTimers[channelId] ?? null,
         createdAt: new Date().toISOString(),
         pending: true,
       };
@@ -4852,9 +4864,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       const send = pendingSendsRef.current.get(localId);
       if (!send || send.channelId !== channelId) return;
 
-      // Flip back to pending state visually. Read via stateRef (not the closure)
+      // Flip back to pending state visually. Read via appStore (not the closure)
       // so a stale callback instance can't miss the message in an old snapshot.
-      const existing = stateRef.current.messagesByChannel[channelId];
+      const existing = appStore.current.messagesByChannel[channelId];
       if (existing) {
         const target = existing.find((m) => m.id === localId);
         if (target) {
@@ -5049,7 +5061,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           // one firing). The server resolves it as well, and says so with
           // POKE_STATE; this is just sooner.
           if (selfId && m.authorId === selfId) {
-            if (ownMessageAnswers(stateRef.current.pendingPokes[m.channelId], m)) {
+            if (ownMessageAnswers(appStore.current.pendingPokes[m.channelId], m)) {
               bumpPokeEpoch(m.channelId);
             }
             dispatch({ type: 'POKE_OWN_MESSAGE', message: m });
@@ -5062,7 +5074,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // So are the Zekk Pet notices.
         if (isDisappearingNotice(m) || isPetNotice(m)) return;
 
-        const fresh = stateRef.current;
+        const fresh = appStore.current;
         // @everyone/@here counts as a mention too (own messages already
         // returned above, so this can't self-badge). mentionsEveryone is only
         // ever true on guild messages the recipient can see.
@@ -5176,10 +5188,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                 // was a full bundle reload: in-memory AppState and the
                 // gateway connection were torn down and re-bootstrapped
                 // just to switch channels.
-                if (path) {
-                  window.history.pushState({}, '', path);
-                  window.dispatchEvent(new PopStateEvent('popstate'));
-                }
+                if (path) navigate(path);
               } catch {
                 // ignore — focusing the window already happened
               }
@@ -5317,7 +5326,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // banner's streak count moved), and an open invite may be acceptable
         // again (its streak was rebuilt). The pet event doesn't cover that,
         // so refetch the eligibility and streak of a DM we've already loaded.
-        const fresh = stateRef.current;
+        const fresh = appStore.current;
         const petState = fresh.dmPets[d.channel_id];
         if (fresh.zekkPetEnabled && petState && (!petState.pet || petState.pet.status === 'invited')) {
           void loadDmPet(d.channel_id).catch(() => undefined);
@@ -5328,7 +5337,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       gateway.on<DmPetUpdatePayload>(GatewayEvent.DM_PET_UPDATE, (d) => {
         if (!d || typeof d.channelId !== 'string') return;
         const pet = d.pet && typeof d.pet === 'object' ? d.pet : null;
-        const loaded = d.channelId in stateRef.current.dmPets;
+        const loaded = d.channelId in appStore.current.dmPets;
         bumpDmPetEpoch(d.channelId);
         dispatch({ type: 'DM_PET_SET', channelId: d.channelId, pet });
         // Gone (declined, expired, ran away): may the DM adopt again?
@@ -5380,7 +5389,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // Pokes only ever land on 1:1 DMs, so there is no guild level to
         // inherit from.
         const muted = isChannelMuted(
-          stateRef.current.notificationOverrides,
+          appStore.current.notificationOverrides,
           d.channel_id,
           null,
         );
@@ -5407,10 +5416,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             title: d.initiator_name,
             body: `${d.emoji} ${pokeVerb(d.poke_type)}`,
             tag: `poke-${d.channel_id}`,
-            onClick: () => {
-              window.history.pushState({}, '', `/channels/@me/${d.channel_id}`);
-              window.dispatchEvent(new PopStateEvent('popstate'));
-            },
+            onClick: () => navigate(`/channels/@me/${d.channel_id}`),
           });
         }
         // What the poke leaves behind for someone who wasn't looking: the
@@ -5432,10 +5438,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           caption: 'Tap to open · tap the emoji to poke back',
           // Tap the toast → open the DM with the sender (the poke arrived on
           // their DM channel). Soft-nav (no full reload — keeps the gateway up).
-          onClick: () => {
-            window.history.pushState({}, '', `/channels/@me/${d.channel_id}`);
-            window.dispatchEvent(new PopStateEvent('popstate'));
-          },
+          onClick: () => navigate(`/channels/@me/${d.channel_id}`),
           // Tap the emoji → poke them back with the SAME variant.
           action: {
             label: d.emoji,
@@ -5479,6 +5482,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // Eagerly load channels so the user can navigate to it immediately.
         void loadChannels(g.id).catch(() => undefined);
       }),
+      // Its name, pictures or settings changed. The files of the old pictures
+      // are gone by now.
+      gateway.on<Guild>(GatewayEvent.GUILD_UPDATE, (g) => {
+        dispatch({ type: 'GUILD_UPSERT', guild: g });
+      }),
       gateway.on<{ id: string }>(GatewayEvent.GUILD_DELETE, (g) => {
         dispatch({ type: 'GUILD_REMOVE', guildId: g.id });
       }),
@@ -5500,13 +5508,19 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         dispatch({ type: 'MEMBER_REMOVE', guildId: d.guild_id, userId: d.user_id });
       }),
 
-      // GUILD_ROLE_UPDATE — role rename / recolor / permission edit. The
+      // Roles made, changed (rename / recolor / permission edit) and deleted. The
       // toRole() DTO carries a camelCase guildId. Member name colors and role
-      // pills read state.rolesByGuild; without this handler the frame is
+      // pills read state.rolesByGuild; without these handlers the frame is
       // dropped and the stale color persists (not even healed on reconnect —
       // see the loadRoles refetch in the READY resync below).
+      gateway.on<Role>(GatewayEvent.GUILD_ROLE_CREATE, (role) => {
+        dispatch({ type: 'ROLE_UPSERT', guildId: role.guildId, role });
+      }),
       gateway.on<Role>(GatewayEvent.GUILD_ROLE_UPDATE, (role) => {
         dispatch({ type: 'ROLE_UPSERT', guildId: role.guildId, role });
+      }),
+      gateway.on<{ guild_id: string; role_id: string }>(GatewayEvent.GUILD_ROLE_DELETE, (d) => {
+        dispatch({ type: 'ROLE_REMOVE', guildId: d.guild_id, roleId: d.role_id });
       }),
 
       // GUILD_EMOJIS_UPDATE — bulk replace of a guild's emoji list.
@@ -5582,43 +5596,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         if (self) selfStatusStore.set(self);
       }),
 
-      // USER_UPDATE — fired when a user's profile (display name, avatar,
-      // bio, custom status) changes. Server fans out to every guild the
-      // user is in plus their own connection. We replace the cached
-      // PublicUser; the reducer also propagates into cached
-      // GuildMember.user references so MemberList rows update without
-      // a re-fetch. Self-tab gets this too — useful for multi-tab
+      // USER_UPDATE — fired when a user's profile (names, pictures, bio,
+      // custom status) changes. Server fans out to every guild the
+      // user is in plus their own connection. The reducer also propagates
+      // into cached GuildMember.user references so MemberList rows update
+      // without a re-fetch. Self-tab gets this too — useful for multi-tab
       // sync (avatar uploaded on tab A → tab B's profile menu refreshes).
-      gateway.on<{
-        user: {
-          id: string;
-          username: string;
-          display_name: string;
-          avatar_url: string | null;
-          bio: string | null;
-          custom_status: string | null;
-          status: 'online' | 'idle' | 'dnd' | 'offline';
-        };
-      }>(GatewayEvent.USER_UPDATE, (d) => {
-        // Map snake_case wire format to the PublicUser camelCase shape
-        // the rest of the app uses. Bio is server-emitted but not
-        // part of PublicUser (it's SelfUser-only); we discard it
-        // here. Guarded against missing payload — the gateway
-        // shouldn't deliver an empty event but a stray bug elsewhere
-        // shouldn't crash this handler.
+      gateway.on<{ user: UserUpdateWire }>(GatewayEvent.USER_UPDATE, (d) => {
+        // A stray empty payload shouldn't crash this.
         if (!d?.user) return;
-        const u = d.user;
-        dispatch({
-          type: 'USER_REPLACE',
-          user: {
-            id: u.id,
-            username: u.username,
-            displayName: u.display_name,
-            avatarUrl: u.avatar_url,
-            customStatus: u.custom_status,
-            status: u.status,
-          },
-        });
+        dispatch({ type: 'USER_REPLACE', user: userFromUpdate(d.user) });
+        if (d.user.id === selfId) updateUser(ourselvesFromUpdate(d.user));
       }),
 
       // The order of the servers or the folders, changed on another device
@@ -5688,7 +5676,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // pet actions (GET's canAct), which no pet event covers. A DM that
         // isn't open re-reads its pet when it opens.
         const openChannelId = routeChannelId();
-        const fresh = stateRef.current;
+        const fresh = appStore.current;
         if (openChannelId && fresh.zekkPetEnabled && openChannelId in fresh.dmPets) {
           void loadDmPet(openChannelId).catch(() => undefined);
         }
@@ -5702,7 +5690,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // VOICE_STATE_UPDATE also fires for mute / deafen / video toggles, so
         // only an actual channel *transition* counts as an arrival or a
         // departure — otherwise every mute click in the room would blip.
-        const prevChannelId = stateRef.current.voiceStatesByUser[v.userId]?.channelId ?? null;
+        const prevChannelId = appStore.current.voiceStatesByUser[v.userId]?.channelId ?? null;
         const nextChannelId = v.channelId ?? null;
         if (selfId && v.userId !== selfId && prevChannelId !== nextChannelId) {
           void (async () => {
@@ -5859,10 +5847,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // GUILD_MEMBER_ADD we missed is recovered by re-pulling the
         // full member list. Channel-list refresh covers permission
         // changes that fired CHANNEL_CREATE / CHANNEL_DELETE during
-        // the gap. The keys-iteration uses stateRef (not state) so
+        // the gap. The keys-iteration uses appStore (not state) so
         // we read the live value at call time, not the stale closure
         // value from when this handler was registered.
-        const loaded = stateRef.current;
+        const loaded = appStore.current;
         const channelGuildIds = Object.keys(loaded.channelsByGuild);
         for (const gid of channelGuildIds) {
           void loadChannels(gid).catch(() => undefined);
@@ -5991,9 +5979,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     [rest, token],
   );
 
-  const value = useMemo<AppStateValue>(
+  const actions = useMemo<AppActions>(
     () => ({
-      state,
       pokeDmOpened,
       markPokeSeen,
       sendPoke,
@@ -6045,7 +6032,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       saveDmTimer,
       loadDmPet,
       changeDmPet,
-      state,
       refreshGuilds,
       loadChannels,
       rest,
@@ -6090,13 +6076,21 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  return <AppStateContext.Provider value={value}>{children}</AppStateContext.Provider>;
+  const [source] = useState(() => new AppStateSource(appStore, actions));
+  useLayoutEffect(() => source.setActions(actions), [source, actions]);
+  return <AppStateContext.Provider value={source}>{children}</AppStateContext.Provider>;
 }
 
+function useSource(): AppStateSource {
+  const source = useContext(AppStateContext);
+  if (!source) throw new Error('useAppState() must be used inside <AppStateProvider>');
+  return source;
+}
+
+const everything = (v: AppStateValue): AppStateValue => v;
+
 export function useAppState(): AppStateValue {
-  const ctx = useContext(AppStateContext);
-  if (!ctx) throw new Error('useAppState() must be used inside <AppStateProvider>');
-  return ctx;
+  return useSelected(useSource(), everything);
 }
 
 /**
@@ -6105,16 +6099,12 @@ export function useAppState(): AppStateValue {
  * loader/mutator callback) and the consuming component only re-renders
  * when the selector's returned value changes by reference equality.
  *
- * Why this exists: useAppState() re-renders every consumer on every
- * dispatch — the context value is memoized only on `state`, so any
- * reducer action fans a new value to every component subscribing
- * through useAppState. The default React context behavior is "any
- * change to the context value re-renders every consumer," and there's
- * no way around that without a selector library. For most components
- * this is fine, but for high-volume row components (MessageItem
- * rendered once per visible message; member rows in MemberList) it
- * causes app-wide re-render storms on every typing indicator,
- * presence event, or any other minor state mutation.
+ * Why this exists: useAppState() re-renders its component on every
+ * dispatch, whatever changed. For most components this is fine, but for
+ * high-volume row components (MessageItem rendered once per visible
+ * message; member rows in MemberList) it causes app-wide re-render storms
+ * on every typing indicator, presence event, or any other minor state
+ * mutation.
  *
  * Selector design notes:
  *  - The selector receives the WHOLE AppStateValue, not just `state`.
@@ -6133,15 +6123,7 @@ export function useAppState(): AppStateValue {
  *    selector subscriptions actually skip re-renders on no-op events.
  */
 export function useAppStateSelector<T>(selector: (v: AppStateValue) => T): T {
-  // The selector receives AppStateValue (not the AppStateValue | null
-  // declared on the context) because every render path that mounts a
-  // component using this hook is gated by AuthContext on the provider
-  // being present. We narrow at the call boundary with a single
-  // non-null assertion. Passing a wrapper that does the null check
-  // confuses TypeScript's inference of T through the nested function,
-  // which is why we don't do that — the slot-type assertion keeps
-  // the selector's return type flowing through cleanly.
-  return useContextSelector(AppStateContext, (v) => selector(v as AppStateValue));
+  return useSelected(useSource(), selector);
 }
 
 /**
@@ -6571,6 +6553,27 @@ function routeChannelId(): string | null {
     : null;
 }
 
+
+/** `list` with `change` made to each item, or `list` itself when that changes
+    none of them. */
+function changeEach<T>(list: T[], change: (item: T) => T): T[] {
+  let next: T[] | null = null;
+  list.forEach((item, i) => {
+    const to = change(item);
+    if (to !== item) (next ??= [...list])[i] = to;
+  });
+  return next ?? list;
+}
+
+/** The same for each of several lists. */
+function changeLists<T>(lists: Record<string, T[]>, change: (item: T) => T): Record<string, T[]> {
+  let next: Record<string, T[]> | null = null;
+  for (const [key, list] of Object.entries(lists)) {
+    const to = changeEach(list, change);
+    if (to !== list) (next ??= { ...lists })[key] = to;
+  }
+  return next ?? lists;
+}
 
 /**
  * Return dmChannels with `userId`'s recipient status updated, or the SAME

@@ -1024,7 +1024,9 @@ export async function loadAttachments(messageIds: bigint[]) {
         inArray(schema.attachments.messageId, messageIds),
         eq(schema.attachments.isThumbnail, false),
       ),
-    );
+    )
+    // As they were sent.
+    .orderBy(asc(schema.attachments.id));
   const map = new Map<bigint, schema.Attachment[]>();
   for (const r of rows) {
     const list = map.get(r.messageId);

@@ -3,15 +3,12 @@
  * ------------------------------------------------------
  * ops/livekit-guard.sh runs this inside the api container on every check:
  *
- *   docker exec -u node -w /app/apps/api -e LOG_LEVEL=warn zekktris-api \
- *     node --import tsx/esm scripts/voice-health.ts
+ *   docker exec -u node -e LOG_LEVEL=warn zekktris-api zekktris voice-health
  *
- * and an operator can run it the same way, or with
- * `docker compose exec -w /app/apps/api api node --import tsx/esm scripts/voice-health.ts`.
+ * and an operator can run it with `docker compose exec api zekktris voice-health`.
  * It lives in the container, not on the host, because the LiveKit secret does:
  * the ListRooms request is signed here, so no secret is ever on the host's
- * command line. Ships with the image through the Dockerfile's existing
- * `COPY apps/api/scripts`.
+ * command line.
  *
  * Output: one line on stdout, printed last, e.g.
  *

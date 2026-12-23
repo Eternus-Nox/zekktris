@@ -58,9 +58,6 @@ export function IncomingCallModal({ channel }: { channel: Channel }) {
 
   // Session-scoped decline; same pattern as the old strip.
   const declinedRef = useRef(false);
-  // Holds the latest accept() so the native CallKit "answered" listener
-  // (registered in an effect, before accept is defined) can invoke it.
-  const acceptRef = useRef<() => void>(() => {});
   const [, forceRender] = useState(0);
   const [busy, setBusy] = useState(false);
 
@@ -81,9 +78,7 @@ export function IncomingCallModal({ channel }: { channel: Channel }) {
   // Ringtone. Play the looping ring while the call is pending — i.e.
   // someone is calling (other present), we haven't joined (myInThis
   // false), and we haven't declined. Stop the instant any of those
-  // flip, and always stop on unmount. On native (Capacitor/CallKit)
-  // the system provides the ringer, so we skip the web ringtone there
-  // to avoid double-ringing.
+  // flip, and always stop on unmount.
   // Device-local "Incoming calls" toggle (Settings) gates the audible ring
   // and the call notification, mirroring the native app's notifyCalls switch.
   // Read at render: the decision is made when a call arrives (the normal
@@ -100,20 +95,8 @@ export function IncomingCallModal({ channel }: { channel: Channel }) {
   // restart the sound (a phantom re-ring).
   useEffect(() => {
     if (!ringing) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const { isNative } = await import('../lib/native');
-        if (isNative() || cancelled) return;
-      } catch {
-        // not native — proceed with the web ringtone
-      }
-      if (!cancelled) startRingtone();
-    })();
-    return () => {
-      cancelled = true;
-      stopRingtone();
-    };
+    startRingtone();
+    return () => stopRingtone();
   }, [ringing]);
 
   // Desktop pop-up (Electron only). Separate effect keyed ALSO on callerName so
@@ -122,118 +105,20 @@ export function IncomingCallModal({ channel }: { channel: Channel }) {
   // can't update body text in place; close + recreate is the only way.)
   useEffect(() => {
     if (!ringing) return;
-    let cancelled = false;
-    let callNotification: Notification | null = null;
-    void (async () => {
-      try {
-        const { isNative } = await import('../lib/native');
-        if (isNative() || cancelled) return;
-      } catch {
-        // not native
-      }
-      if (!cancelled) {
-        callNotification = showDesktopNotification({
-          title: 'Incoming call',
-          body: `${callerName} is calling…`,
-          tag: `call:${channel.id}`,
-          requireInteraction: true,
-        });
-      }
-    })();
+    const callNotification = showDesktopNotification({
+      title: 'Incoming call',
+      body: `${callerName} is calling…`,
+      tag: `call:${channel.id}`,
+      requireInteraction: true,
+    });
     return () => {
-      cancelled = true;
-      if (callNotification) {
-        try {
-          callNotification.close();
-        } catch {
-          // ignore
-        }
+      try {
+        callNotification?.close();
+      } catch {
+        // ignore
       }
     };
   }, [ringing, callerName, channel.id]);
-
-  // Native iOS CallKit presentation. When running inside the
-  // Capacitor shell, fire the system incoming-call UI so the
-  // phone rings + the locked-screen answer screen appears. The
-  // web modal below still renders as the in-app fallback for
-  // unlocked/foreground state and for browser users. End the
-  // CallKit session when the modal unmounts (call cleared).
-  useEffect(() => {
-    if (!other) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const { presentIncomingCall, isNative } = await import(
-          '../lib/native'
-        );
-        if (!isNative() || cancelled) return;
-        const callerName =
-          state.usersById[other.userId]?.displayName ??
-          state.usersById[other.userId]?.username ??
-          'Incoming call';
-        await presentIncomingCall({
-          callId: channel.id,
-          callerName,
-          // 1:1 DM calls are voice-only; the receiver upgrades to
-          // video after answering. CallKit's hasVideo flag controls
-          // whether the answer UI shows a video preview slot.
-          hasVideo: false,
-        });
-      } catch {
-        // ignore — fall back to in-app modal
-      }
-    })();
-    return () => {
-      cancelled = true;
-      void (async () => {
-        try {
-          const { endNativeCall, isNative } = await import('../lib/native');
-          if (!isNative()) return;
-          await endNativeCall(channel.id);
-        } catch {
-          // ignore
-        }
-      })();
-    };
-    // Re-run if the call participant changes (e.g. someone else joins
-    // a group), so the displayed caller name stays accurate.
-  }, [other, channel.id, state.usersById]);
-
-  // When the user answers from the native (CallKit) lock-screen UI, the
-  // ZekktrisCalls plugin fires `callAnswered`. Join the LiveKit room via the
-  // same path the in-app Answer button uses, so answering from the locked
-  // phone actually connects the call. No-op on web / without the plugin. The
-  // modal is already scoped to this DM channel, so the event's callId is
-  // ignored (it's a padded-UUID form of the channel id anyway).
-  useEffect(() => {
-    if (!other) return;
-    let cancelled = false;
-    let unsub: (() => void) | null = null;
-    void (async () => {
-      try {
-        const { onCallAnswered, isNative } = await import('../lib/native');
-        if (!isNative() || cancelled) return;
-        unsub = await onCallAnswered(() => {
-          acceptRef.current();
-        });
-        // If we were torn down while subscribing, unsubscribe now and null it
-        // so the cleanup below can't double-call.
-        if (cancelled) {
-          unsub();
-          unsub = null;
-        }
-      } catch {
-        // ignore — the in-app Answer button still works
-      }
-    })();
-    return () => {
-      cancelled = true;
-      if (unsub) {
-        unsub();
-        unsub = null;
-      }
-    };
-  }, [other, channel.id]);
 
   // Esc-to-decline. Bound at the document level (rather than the
   // modal element) because the modal mounts via Portal and focus may
@@ -305,7 +190,6 @@ export function IncomingCallModal({ channel }: { channel: Channel }) {
             wsUrl: r.wsUrl,
             sessionId: r.voiceState.sessionId,
             channelId: channel.id,
-            isDmCall: true,
             backgroundTitle: `Call with ${callerName}`,
             // This modal only renders for 1:1 DMs (guarded above). If the
             // DM is encrypted, key the call media with the same shared
@@ -371,12 +255,6 @@ export function IncomingCallModal({ channel }: { channel: Channel }) {
       forceRender((n) => n + 1);
     }
   }
-
-  // Keep the native CallKit "answered" listener pointed at the current
-  // accept() closure (runs each render the modal is visible).
-  acceptRef.current = () => {
-    void accept();
-  };
 
   return (
     <Portal>

@@ -29,6 +29,7 @@ import {
   createUser,
   createGuild,
   addMember,
+  addOverride,
   createDmChannel,
   addRelationship,
   cleanupAll,
@@ -154,6 +155,19 @@ describe.runIf(dbReady)('voice leave is scoped to its channel', () => {
 
     await hangUp(user, a);
     expect(await voiceChannelOf(user)).toBeNull();
+  });
+
+  it.each(['hidden from them', 'closed to them', 'deleted'])('nobody loses their call to an AFK channel that is %s', async (how) => {
+    const { guildId, user, a, b } = await guildWithCall();
+    await db.update(schema.guilds).set({ afkChannelId: b }).where(eq(schema.guilds.id, guildId));
+    if (how === 'deleted') await db.update(schema.channels).set({ deletedAt: new Date() }).where(eq(schema.channels.id, b));
+    else await addOverride(b, 'role', guildId, 0n, how === 'closed to them' ? P.CONNECT : P.VIEW_CHANNEL);
+    await db
+      .update(schema.voiceStates)
+      .set({ selfMute: true, selfMuteAt: new Date(Date.now() - 10 * 60_000) })
+      .where(eq(schema.voiceStates.userId, user));
+    await sweepAfkMutedMembers();
+    expect(await voiceChannelOf(user)).toBe(a);
   });
 
   it('after repeated moves, the first channel still names the call', async () => {

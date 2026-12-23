@@ -21,6 +21,7 @@ import { GatewayEvent } from '@zekktris/shared/events';
 import { eventBus } from './bus';
 import { registry } from './registry';
 import { log } from '../log';
+import { runBounded } from '../lib/concurrency';
 import type { Audience } from './types';
 import { dispatchFrame } from './types';
 import * as permissions from '../services/permissions';
@@ -28,7 +29,7 @@ import * as channelsSvc from '../services/channels';
 import * as voice from '../services/voice';
 import { db, schema } from '../db';
 import { and, eq } from 'drizzle-orm';
-import { toChannel, leftVoiceStateDTO, type SelfUserDTO } from '../lib/dto';
+import { toChannel, toVoiceState, leftVoiceStateDTO, type PublicUserDTO, type SelfUserDTO } from '../lib/dto';
 import type { PetDTO } from '../services/pets';
 
 /** Shared empty set for "no viewable channels in this guild" lookups. */
@@ -494,27 +495,21 @@ export function presenceUpdate(payload: {
 }
 
 /**
- * The user's profile changed (display name, bio, custom status, avatar).
+ * The user's profile changed (display name, bio, custom status, pictures):
+ * services/profileUpdates.ts.
  * Fired to every guild they belong to so co-members see the update
  * without waiting for the next message-they-send to refresh their
  * cached author payload. Self also receives it (to keep multi-tab
  * sessions in sync).
  *
  * Payload uses snake_case to match the rest of the gateway wire
- * format. We send the *full* updated PublicUser shape so clients
- * can do a single replace into state.usersById without merging.
+ * format. Clients keep what it doesn't carry (a tag, a bot badge).
  */
 export function userUpdate(payload: {
   userId: bigint;
-  user: {
-    id: string;
-    username: string;
-    displayName: string;
-    avatarUrl: string | null;
-    bio: string | null;
-    customStatus: string | null;
-    status: 'online' | 'idle' | 'dnd' | 'offline';
-  };
+  /** As others see them (toPublicUser): an invisible person's status stays
+      theirs. */
+  user: PublicUserDTO;
   guildIds: bigint[];
   /** User ids to ALSO receive this update directly — typically DM
       peers of the user, since they wouldn't otherwise get the event
@@ -526,15 +521,19 @@ export function userUpdate(payload: {
   // Wire payload mirrors the type the client expects from REST; we
   // emit `user` directly so the gateway handler can just dispatch
   // USER_UPSERT into the cache.
+  const { user } = payload;
   const wire = {
     user: {
-      id: payload.user.id,
-      username: payload.user.username,
-      display_name: payload.user.displayName,
-      avatar_url: payload.user.avatarUrl,
-      bio: payload.user.bio,
-      custom_status: payload.user.customStatus,
-      status: payload.user.status,
+      id: user.id,
+      username: user.username,
+      display_name: user.displayName,
+      avatar_url: user.avatarUrl,
+      banner_url: user.bannerUrl,
+      bio: user.bio,
+      custom_status: user.customStatus,
+      custom_status_emoji: user.customStatusEmoji,
+      custom_status_expires_at: user.customStatusExpiresAt,
+      status: user.status,
     },
   };
   // Recipients: the subject's guild co-members + the subject themselves (so a
@@ -1066,6 +1065,23 @@ export function voiceStateUpdate(args: {
 }
 
 /**
+ * Someone was moved to another voice channel of the same server, by a
+ * moderator or the AFK sweep. Who sees the new channel gets the change itself;
+ * for who sees only the old one, they have left. (Nobody gets both: to the
+ * moved person's app a "left" means: hang up.)
+ */
+export function voiceStateMoved(from: bigint, state: schema.VoiceState): void {
+  const { userId, guildId, channelId } = state;
+  publish(GatewayEvent.VOICE_STATE_UPDATE, leftVoiceStateDTO({ userId, guildId, channelId: from }), {
+    kind: 'channel',
+    channelId: from,
+    guildId,
+    butNot: channelId,
+  });
+  voiceStateUpdate({ guildId, channelId, voiceState: { ...toVoiceState(state), moved: true } });
+}
+
+/**
  * Deliver a voice-state update straight to a specific user's
  * connections. Used for 1:1 DM call ring/teardown: the channel-audience
  * fan-out depends on the recipient's connection being correctly indexed
@@ -1225,8 +1241,17 @@ async function refreshUserViewableChannels(args: {
  * Usually nobody is in voice, and this is one query.
  */
 async function evictFromHiddenVoice(guildId: bigint, userId?: bigint): Promise<void> {
-  const inVoice = await voice.listGuildVoiceChannels(guildId);
-  const users = userId === undefined ? [...inVoice.keys()] : inVoice.has(userId) ? [userId] : [];
+  const [inVoice, onStage] = await Promise.all([
+    voice.listGuildVoiceChannels(guildId),
+    db
+      .select({ userId: schema.stageParticipants.userId })
+      .from(schema.stageParticipants)
+      .innerJoin(schema.channels, eq(schema.channels.id, schema.stageParticipants.channelId))
+      .where(eq(schema.channels.guildId, guildId)),
+  ]);
+  const users = [...new Set([...inVoice.keys(), ...onStage.map((s) => s.userId)])].filter(
+    (user) => userId === undefined || user === userId,
+  );
   if (users.length === 0) return;
   const [[guild], viewable] = await Promise.all([
     db
@@ -1236,39 +1261,34 @@ async function evictFromHiddenVoice(guildId: bigint, userId?: bigint): Promise<v
       .limit(1),
     permissions.listViewableGuildChannelIdsForUsers(guildId, users),
   ]);
-  for (const user of users) {
-    const channelId = inVoice.get(user)!;
-    // The AFK sweep parks people there without asking whether they see it.
-    if (viewable.get(user)?.has(channelId) || channelId === guild?.afkChannelId) continue;
-    // Drops the voice_states row and the LiveKit participant.
-    const evicted = await voice.evictFromVoiceInGuild(user, guildId, channelId);
-    if (!evicted) continue;
-    // Only a stage has roster rows. Left there, they would show the person as
-    // on stage forever, and block their own next try to join.
-    const offStage = await db
-      .delete(schema.stageParticipants)
-      .where(
-        and(
-          eq(schema.stageParticipants.channelId, evicted.channelId),
-          eq(schema.stageParticipants.userId, user),
-        ),
-      )
-      .returning({ id: schema.stageParticipants.userId });
-    // To the whole guild: they have just lost the channel, so an event for
-    // those who see it would not reach them.
-    publish(GatewayEvent.VOICE_STATE_UPDATE, leftVoiceStateDTO({ userId: user, guildId }), {
-      kind: 'guild',
-      guildId,
-    });
-    if (offStage.length > 0) {
-      const stageSvc = await import('../services/stage');
-      const { toStageParticipant } = await import('../lib/dto');
-      stageParticipantsUpdate({
+  const sees = (user: bigint, channelId: bigint) => viewable.get(user)?.has(channelId) === true;
+  const hidden = users.filter((user) => {
+    const channelId = inVoice.get(user);
+    // Whoever is parked in the AFK channel may stay: nobody can speak there.
+    return channelId !== undefined && !sees(user, channelId) && channelId !== guild?.afkChannelId;
+  });
+  // Several at a time: LiveKit gets three seconds for each.
+  await runBounded(
+    hidden.map((user) => async () => {
+      // Drops the voice_states row and the LiveKit participant.
+      const evicted = await voice.evictFromVoiceInGuild(user, guildId, inVoice.get(user));
+      if (!evicted) return;
+      // To the whole guild: they have just lost the channel, so an event for
+      // those who see it would not reach them.
+      publish(GatewayEvent.VOICE_STATE_UPDATE, leftVoiceStateDTO({ userId: user, guildId }), {
+        kind: 'guild',
         guildId,
-        channelId: evicted.channelId,
-        participants: (await stageSvc.listParticipants(evicted.channelId)).map(toStageParticipant),
       });
-    }
+    }),
+    8,
+  );
+  if (onStage.length > 0) {
+    const { takeOffStages } = await import('../services/stage');
+    await takeOffStages(
+      { guildId, userId },
+      // Whoever has joined since wasn't looked at: they have just been let in.
+      { unless: (seat) => !viewable.has(seat.userId) || sees(seat.userId, seat.channelId) },
+    );
   }
 }
 

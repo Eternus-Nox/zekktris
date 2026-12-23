@@ -34,7 +34,8 @@ import { alias } from 'drizzle-orm/pg-core';
 import { db, isUniqueViolation, schema } from '../db';
 import { env } from '../env';
 import { nextSnowflake } from '../snowflake';
-import { newEmailSchema, usernameSchema, queryBooleanSchema } from '../lib/validation';
+import { newEmailSchema, usernameSchema, queryBooleanSchema, snowflakeSchema } from '../lib/validation';
+import { isSnowflake } from '@zekktris/shared/snowflake';
 import { dateOfBirthSchema } from '../lib/age';
 import { errors } from '../errors';
 import { log } from '../log';
@@ -44,7 +45,9 @@ import { revokeAllUserSessions } from '../auth/sessions';
 import * as voice from '../services/voice';
 import * as dispatch from '../gateway/dispatch';
 import { toAttachment } from '../lib/dto';
+import { decodedAgain, likeLiteral } from '../lib/text';
 import { MAINTENANCE_ACTIONS } from '../services/backupSnapshots';
+import { announceProfile } from '../services/profileUpdates';
 import {
   listStorageItems,
   deleteStorageItem,
@@ -490,7 +493,7 @@ adminRouter.post('/backup/restore', async (c) => {
 
 const listUsersQuery = z.object({
   q: z.string().max(100).optional(),
-  before: z.string().regex(/^[0-9]+$/).optional(),
+  before: snowflakeSchema.optional(),
   limit: z.coerce.number().int().min(1).max(50).optional(),
   /** Filter to banned users only. Useful for moderation review. */
   bannedOnly: queryBooleanSchema.optional(),
@@ -506,7 +509,7 @@ adminRouter.get('/users', validate('query', listUsersQuery), async (c) => {
   // which account an address belongs to.
   const isAdmin = staffIsAdmin(c);
   if (q.q && q.q.trim().length > 0) {
-    const pattern = `%${q.q.trim()}%`;
+    const pattern = `%${likeLiteral(q.q.trim())}%`;
     conds.push(
       isAdmin
         ? or(
@@ -612,7 +615,7 @@ adminRouter.get('/users', validate('query', listUsersQuery), async (c) => {
 // instance if it's the only admin). Other admins CAN ban each other
 // — by design; if you've trusted two admins, they can co-moderate.
 
-const userIdParam = z.object({ id: z.string().regex(/^[0-9]+$/) });
+const userIdParam = z.object({ id: snowflakeSchema });
 
 const banBody = z.object({ duration: z.enum(['1m', '3m', '6m', 'perm']).optional() });
 
@@ -878,33 +881,6 @@ async function loadTargetUser(targetId: bigint) {
   return u;
 }
 
-/** Fan a profile change (rename) out to everyone who can see the account. */
-async function broadcastUserUpdate(user: typeof schema.users.$inferSelect) {
-  const { userUpdate } = await import('../gateway/dispatch');
-  const { listDmPeers } = await import('../services/dms');
-  const memberRows = await db
-    .select({ guildId: schema.guildMembers.guildId })
-    .from(schema.guildMembers)
-    .where(eq(schema.guildMembers.userId, user.id));
-  userUpdate({
-    userId: user.id,
-    user: {
-      id: user.id.toString(),
-      username: user.username,
-      displayName: user.displayName,
-      avatarUrl: user.avatarUrl,
-      bio: user.bio,
-      customStatus: user.customStatus,
-      status:
-        user.status === 'invisible'
-          ? 'offline'
-          : (user.status as 'online' | 'idle' | 'dnd' | 'offline'),
-    },
-    guildIds: memberRows.map((r) => r.guildId),
-    userIds: await listDmPeers(user.id),
-  });
-}
-
 // GET /admin/users/:id — the full account record (ADMIN ONLY).
 adminRouter.get('/users/:id', validate('param', userIdParam), async (c) => {
   const targetId = BigInt(c.req.valid('param').id);
@@ -1061,7 +1037,7 @@ adminRouter.patch(
       throw e;
     }
     if (!updated) throw errors.notFound('User');
-    await broadcastUserUpdate(updated);
+    await announceProfile(updated);
     await auditStaff(c, 'staff_username_change', `Changed username @${u.username} → @${username}`, {
       userId: targetId,
     });
@@ -1223,8 +1199,8 @@ adminRouter.post('/users/:id/unmute', validate('param', userIdParam), async (c) 
 // Staff notes (ADMINS AND MODERATORS). A moderator can't read or write notes on
 // a staff account (same rule as ban), and may delete only their own notes.
 const noteIdParam = z.object({
-  id: z.string().regex(/^[0-9]+$/),
-  noteId: z.string().regex(/^[0-9]+$/),
+  id: snowflakeSchema,
+  noteId: snowflakeSchema,
 });
 const noteBody = z.object({ body: z.string().trim().min(1).max(2000) });
 
@@ -1523,7 +1499,7 @@ adminRouter.get('/guilds', validate('query', listGuildsQuery), async (c) => {
   const q = c.req.valid('query');
   const conds = [isNull(schema.guilds.deletedAt)];
   if (q.q && q.q.trim().length > 0) {
-    conds.push(ilike(schema.guilds.name, `%${q.q.trim()}%`));
+    conds.push(ilike(schema.guilds.name, `%${likeLiteral(q.q.trim())}%`));
   }
 
   const rows = await db
@@ -1638,14 +1614,14 @@ adminRouter.get('/storage', async (c) => {
 
 adminRouter.get('/storage/items', async (c) => {
   const pageRaw = c.req.query('page');
-  const page = pageRaw && /^\d+$/.test(pageRaw) ? parseInt(pageRaw, 10) : 1;
+  const page = pageRaw && /^\d{1,6}$/.test(pageRaw) ? parseInt(pageRaw, 10) : 1;
   const category = c.req.query('category') as
     | 'attachment' | 'avatar' | 'banner' | 'emoji' | 'sticker' | 'other' | 'unused' | 'all'
     | undefined;
   const sort = c.req.query('sort') === 'recent' ? 'recent' : 'size';
   const q = c.req.query('q') ?? undefined;
   const guildIdRaw = c.req.query('guildId');
-  const guildId = guildIdRaw && /^\d+$/.test(guildIdRaw) ? guildIdRaw : undefined;
+  const guildId = guildIdRaw && isSnowflake(guildIdRaw) ? guildIdRaw : undefined;
   const listing = await listStorageItems({ page, category: category ?? 'all', sort, q, guildId });
   return c.json(listing);
 });
@@ -1660,7 +1636,7 @@ adminRouter.get('/storage/items', async (c) => {
 
 adminRouter.delete('/storage/items/:id', async (c) => {
   const raw = c.req.param('id');
-  if (!/^\d+$/.test(raw)) throw errors.badRequest('Invalid storage item id');
+  if (!isSnowflake(raw)) throw errors.badRequest('Invalid storage item id');
   const deleted = await deleteStorageItem(BigInt(raw));
   return c.json({ deleted });
 });
@@ -1670,13 +1646,13 @@ adminRouter.delete('/storage/items/:id', async (c) => {
 // ───────────────────────────────────────────────────────────────────────────
 //
 // Downscales + re-encodes the stored image in the same format (URL
-// stays valid) to reclaim space. Requires `sharp` on the server; if it
+// stays valid) to reclaim space. Requires zk-media on the server; if it
 // isn't installed the action returns a clear error and nothing else is
 // affected.
 
 adminRouter.post('/storage/items/:id/compress', async (c) => {
   const raw = c.req.param('id');
-  if (!/^\d+$/.test(raw)) throw errors.badRequest('Invalid storage item id');
+  if (!isSnowflake(raw)) throw errors.badRequest('Invalid storage item id');
   try {
     const result = await compressStorageItem(BigInt(raw));
     return c.json(result);
@@ -1742,7 +1718,7 @@ adminRouter.post('/users/:id/logout', validate('param', userIdParam), async (c) 
 // operator wants to free the disk, the existing data cleanup tooling
 // (run-data-cleanup script) handles that.
 
-const guildIdParam = z.object({ id: z.string().regex(/^[0-9]+$/) });
+const guildIdParam = z.object({ id: snowflakeSchema });
 
 adminRouter.delete('/guilds/:id', validate('param', guildIdParam), async (c) => {
   const adminId = requireUserId(c);
@@ -1976,7 +1952,7 @@ adminRouter.get('/guilds/:id/peek', validate('param', guildIdParam), async (c) =
 });
 
 const peekMessagesQuery = z.object({
-  before: z.string().regex(/^[0-9]+$/).optional(),
+  before: snowflakeSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
 });
 
@@ -2118,7 +2094,7 @@ adminRouter.get(
 const securityEventsQuery = z.object({
   // 'staff' is a meta-filter matching every staff_* audit kind.
   kind: z.enum(['spam_limited', 'banned_word', 'watch_word', 'staff']).optional(),
-  before: z.string().regex(/^[0-9]+$/).optional(),
+  before: snowflakeSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
 });
 
@@ -2175,7 +2151,7 @@ adminRouter.post('/security/words/preset', async (c) => {
 });
 
 adminRouter.delete('/security/words/:word', async (c) => {
-  const word = decodeURIComponent(c.req.param('word'));
+  const word = decodedAgain(c.req.param('word'));
   const security = await import('../services/security');
   await security.removeBannedWord(word);
   return c.json({ words: await security.listBannedWords() });

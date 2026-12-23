@@ -62,6 +62,29 @@ export async function listAcceptedFriendIds(userId: bigint): Promise<bigint[]> {
   return rows.map((r) => r.targetId);
 }
 
+/** A push to whoever got a friend request. Never fails: nothing depends on it. */
+export async function notifyFriendRequest(senderId: bigint, targetId: bigint): Promise<void> {
+  try {
+    const [sender] = await db
+      .select({ displayName: schema.users.displayName, username: schema.users.username })
+      .from(schema.users)
+      .where(eq(schema.users.id, senderId))
+      .limit(1);
+    const { sendToUser } = await import('./push');
+    await sendToUser(targetId, {
+      title: sender?.displayName ?? sender?.username ?? 'Someone',
+      body: 'Sent you a friend request',
+      url: '/friends',
+      // Tag keyed by sender id so a re-request after a cancel replaces the
+      // previous notification instead of stacking two rings for the same person.
+      tag: `friend-request-${senderId.toString()}`,
+      icon: '/icon-192.png',
+    });
+  } catch {
+    // Push is non-critical.
+  }
+}
+
 /**
  * Send a friend request from `userId` to `targetId`. Idempotent — if
  * a row already exists, we resolve the conflict cleanly:

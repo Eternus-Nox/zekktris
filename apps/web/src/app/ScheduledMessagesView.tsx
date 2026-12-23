@@ -29,7 +29,7 @@ import { useAuth } from '../auth/AuthContext';
 import { useAppStateSelector } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
 import { Calendar, X, ChevronLeft } from '../lib/icons';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 
 interface ScheduledItem {
   id: string;

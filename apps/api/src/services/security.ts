@@ -16,12 +16,13 @@
  *     content snapshot for review.
  */
 
-import { and, desc, eq, like, lt } from 'drizzle-orm';
+import { and, asc, desc, eq, like, lt } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
 import { errors } from '../errors';
 import { foldForWordMatch } from '../lib/validation';
+import { cutText, wholeWords } from '../lib/text';
 
 // ── Config + word list caches (refreshed at most every 15s) ────────────────
 
@@ -84,9 +85,7 @@ export type WordSeverity = 'blocked' | 'watch';
 
 /** Compile a whole-word, case-insensitive matcher, or null for an empty list. */
 function compileWords(words: string[]): RegExp | null {
-  if (words.length === 0) return null;
-  const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return new RegExp(`\\b(${escaped.join('|')})\\b`, 'i');
+  return words.length === 0 ? null : wholeWords(words);
 }
 
 /**
@@ -100,7 +99,8 @@ async function loadWordMatchers(): Promise<{ blocked: RegExp | null; watch: RegE
   try {
     rows = await db
       .select({ word: schema.securityBannedWords.word, severity: schema.securityBannedWords.severity })
-      .from(schema.securityBannedWords);
+      .from(schema.securityBannedWords)
+      .orderBy(asc(schema.securityBannedWords.word));
   } catch {
     // Table/column missing — treat as an empty list; never block sends.
     wordsCacheAt = Date.now();
@@ -494,7 +494,7 @@ export async function checkBannedWords(args: {
         guildId: args.guildId,
         channelId: args.channelId,
         detail: `Blocked message containing banned word: "${(match[1] ?? match[0]).toLowerCase()}"`,
-        contentSnapshot: content.slice(0, 500),
+        contentSnapshot: cutText(content, 500),
       }).catch(() => {});
       throw errors.badRequest('Your message contains a word that is not allowed on this server.');
     }
@@ -511,7 +511,7 @@ export async function checkBannedWords(args: {
         guildId: args.guildId,
         channelId: args.channelId,
         detail: `Watch-word used: "${(watched[1] ?? watched[0]).toLowerCase()}"`,
-        contentSnapshot: content.slice(0, 500),
+        contentSnapshot: cutText(content, 500),
       }).catch(() => {});
     },
   };

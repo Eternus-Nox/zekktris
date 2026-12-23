@@ -710,8 +710,7 @@ probe_proxy() {
 probe_api() {
     [[ $A_RUNNING -eq 1 ]] || { PROBE_API=unavailable; return; }
     local out line sfu
-    out="$(timeout 25 docker exec -u node -w /app/apps/api -e LOG_LEVEL=warn "$API" \
-        node --import tsx/esm scripts/voice-health.ts 2>/dev/null)"
+    out="$(timeout 25 docker exec -u node -e LOG_LEVEL=warn "$API" zekktris voice-health 2>/dev/null)"
     line="$(printf '%s\n' "$out" | grep -E '^[[:space:]]*\{.*"sfu"[[:space:]]*:' | tail -1)"
     if [[ -z "$line" ]]; then PROBE_API=unavailable; return; fi
     sfu="$(lk_str "$line" sfu)"

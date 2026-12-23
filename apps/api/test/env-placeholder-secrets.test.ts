@@ -76,7 +76,7 @@ describe('startup', () => {
     return new Promise((resolve) => {
       execFile(
         process.execPath,
-        ['--import', 'tsx/esm', '--input-type=module', '-e', "await import('./src/env.ts')"],
+        ['--import', '@zekktris/tsconfig/run', '--input-type=module', '-e', "await import('./src/env.ts')"],
         { cwd: apiDir, env: { PATH: process.env.PATH ?? '', NODE_ENV: 'production', ...env }, timeout: 60_000 },
         (err, _stdout, stderr) => {
           const code = err ? (typeof err.code === 'number' ? err.code : null) : 0;

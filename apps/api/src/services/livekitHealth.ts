@@ -34,18 +34,18 @@
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { sql } from 'drizzle-orm';
-import { RoomServiceClient } from 'livekit-server-sdk';
 import { db, schema } from '../db';
 import { env } from '../env';
-import { classifyErrorCode, resolveHttpUrl, withTimeout, type SfuErrorCode } from './livekitDiagnostic';
-import { SFU_ADMIN_CLIENT_OPTIONS } from './voice';
+import type { RoomServiceClient } from '../lib/livekit';
+import { classifyErrorCode, withTimeout, type SfuErrorCode } from './livekitDiagnostic';
+import { sfuAdmin } from './voice';
 
 /** How far back a voice_states join still counts as "someone is connecting":
  *  twice the join token's 5-minute TTL (voice.ts). */
 export const RECENT_JOIN_MINUTES = 10;
 
-/** Our wait for ListRooms. Slightly wider than the SDK's own abort
- *  (SFU_ADMIN_CLIENT_OPTIONS, 3 s) so its cleaner, typed timeout is what
+/** Our wait for ListRooms. Slightly wider than the client's own abort
+ *  (sfuAdmin, 3 s) so its cleaner, typed timeout is what
  *  normally fires — the same pairing livekitLive.ts uses. */
 const LIST_ROOMS_MS = 3500;
 
@@ -104,11 +104,10 @@ export async function countVoiceStates(
 type SfuPart = Pick<VoiceHealth, 'sfu' | 'rooms' | 'participants' | 'publishers'>;
 type DbPart = Pick<VoiceHealth, 'db' | 'voiceStates' | 'recentJoins'>;
 
-async function probeSfu(httpUrl: string, apiKey: string, apiSecret: string): Promise<SfuPart> {
+async function probeSfu(svc: RoomServiceClient): Promise<SfuPart> {
   try {
-    // SFU_ADMIN_CLIENT_OPTIONS: requestTimeout in SECONDS, real cancellation
-    // (the SDK aborts the fetch). withTimeout is only the outer guard.
-    const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
+    // The client aborts its request by itself. withTimeout is only the outer
+    // guard.
     const rooms = await withTimeout(svc.listRooms(), LIST_ROOMS_MS, 'LiveKit listRooms');
     let participants = 0;
     let publishers = 0;
@@ -142,22 +141,19 @@ async function probeVoiceStates(): Promise<DbPart> {
  */
 export async function probeVoiceHealth(): Promise<VoiceHealth> {
   const startedAt = Date.now();
-  const apiKey = env.LIVEKIT_API_KEY;
-  const apiSecret = env.LIVEKIT_API_SECRET;
-  const httpUrl = resolveHttpUrl();
-  const configured = !!apiKey && !!apiSecret && !!httpUrl;
+  const svc = sfuAdmin();
 
   const [sfuPart, dbPart] = await Promise.all([
-    configured
-      ? probeSfu(httpUrl!, apiKey!, apiSecret!)
+    svc
+      ? probeSfu(svc)
       : Promise.resolve<SfuPart>({ sfu: 'unconfigured', rooms: null, participants: null, publishers: null }),
     probeVoiceStates(),
   ]);
   // Spelled out field by field (not spread) so this object can only ever hold
-  // what the interface promises — nothing from the SDK's Room objects, which
-  // carry room names and a TURN password, can ride along.
+  // what the interface promises — nothing from LiveKit's Room objects, which
+  // carry room names, can ride along.
   return {
-    configured,
+    configured: svc !== null,
     sfu: sfuPart.sfu,
     rooms: sfuPart.rooms,
     participants: sfuPart.participants,

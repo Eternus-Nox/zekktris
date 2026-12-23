@@ -4,6 +4,7 @@ import { registry } from '../src/gateway/registry';
 import { eventBus, type PublishedEvent } from '../src/gateway/bus';
 import { encodeAudience, decodeAudience } from '../src/gateway/redis-bus';
 import * as dispatch from '../src/gateway/dispatch';
+import type { PublicUserDTO } from '../src/lib/dto';
 
 /**
  * USER_UPDATE fan-out (unit — no DB).
@@ -52,14 +53,23 @@ function userFrames(
     .map((f) => (f as { d: Record<string, unknown> }).d);
 }
 
-const sampleUser = {
+const sampleUser: PublicUserDTO = {
   id: '1000',
   username: 'neo',
   displayName: 'Neo',
   avatarUrl: null,
+  bannerUrl: '/cdn/1/banner.webp',
   bio: null,
-  customStatus: null,
-  status: 'online' as const,
+  avatarDecoration: null,
+  status: 'online',
+  customStatus: 'in the matrix',
+  customStatusEmoji: '💊',
+  customStatusExpiresAt: null,
+  publicKey: null,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  isBot: false,
+  tagLabel: null,
+  tagColor: null,
 };
 
 describe('USER_UPDATE fan-out', () => {

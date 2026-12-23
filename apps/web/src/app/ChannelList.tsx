@@ -15,7 +15,7 @@
  */
 
 import { lazy, Suspense, useCallback, useMemo, useState, useSyncExternalStore } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { ApiError, type Channel, type Guild } from '@zekktris/client';
 import { useAppStateSelector, isChannelUnread, channelMentionCount, effectiveNotificationLevel } from '../state/AppState';
 import { useAuth } from '../auth/AuthContext';
@@ -26,6 +26,7 @@ import { useToasts } from '../state/Toasts';
 const GuildSettingsModal = lazy(() =>
   import('./GuildSettingsModal').then((m) => ({ default: m.GuildSettingsModal })),
 );
+import { Banner } from './Banner';
 import { GuildInfoCard } from './GuildInfoCard';
 import { ChannelCreateModal } from './ChannelCreateModal';
 import { ChannelEditModal } from './ChannelEditModal';
@@ -59,7 +60,7 @@ interface Props {
   activeChannelId: string | undefined;
   /** Opens the member list. On mobile this slides in the members drawer;
       on desktop the member column is always visible so the rail's members
-      button is mobile-only (xl:hidden). Mirrors the iOS channel-rail
+      button goes where the list is docked (wide:hidden). Mirrors the iOS channel-rail
       header where members sits next to the + button. */
   onOpenMembers?: () => void;
 }
@@ -187,26 +188,13 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
 
   return (
     <>
-      {/* Optional banner image. Sits above the header text strip; the
-          header itself stays a fixed-height row so the channel list
-          scroll-region position doesn't depend on whether a banner
-          is set. We use object-cover so portrait/landscape uploads
-          both crop sensibly; max-h prevents an absurdly tall image
-          from eating the visible channel list. */}
+      {/* Optional banner. Sits above the header text strip; the header
+          itself stays a fixed-height row so the channel list scroll-region
+          position doesn't depend on whether a banner is set. */}
       {guild.bannerUrl && (
-        /* Server banner — aspect-locked to 16:9, Discord's standard
-           channel-list-header banner ratio (a 960×540 source renders
-           at the same proportions on every sidebar width). At a
-           240px-wide sidebar this is 240×135. object-cover crops to
-           fit so the banner is always full-bleed regardless of the
-           uploaded image's native dimensions. */
-        <div className="relative aspect-[16/9] bg-bg-3 border-b border-line overflow-hidden shrink-0">
-          <img
-            src={guild.bannerUrl}
-            alt=""
-            className="absolute inset-0 w-full h-full object-cover"
-            draggable={false}
-          />
+        <div className="border-b border-line shrink-0">
+          {/* The key: or the last server's would stay until this one is loaded. */}
+          <Banner key={guild.id} src={guild.bannerUrl} />
         </div>
       )}
       {/* Header. Single button — clicking the name OR the chevron
@@ -275,7 +263,7 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
         <button
           type="button"
           onClick={() => onOpenMembers?.()}
-          className="xl:hidden shrink-0 w-8 h-8 flex items-center justify-center rounded text-ink-2 hover:text-ink-1 hover:bg-bg-3 transition-colors"
+          className="wide:hidden shrink-0 w-8 h-8 flex items-center justify-center rounded text-ink-2 hover:text-ink-1 hover:bg-bg-3 transition-colors"
           title="Members"
           aria-label="Members"
         >
@@ -673,7 +661,7 @@ function TextChannelRow({
       <button
         type="button"
         // Programmatic navigation instead of a <Link>. The previous
-        // implementation wrapped the row in a React Router <Link>,
+        // implementation wrapped the row in a <Link>,
         // which renders an <a> element. Anchor elements have
         // browser-level pointer/drag semantics that fought our
         // pointer-events-based drag implementation: even with

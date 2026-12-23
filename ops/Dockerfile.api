@@ -2,34 +2,40 @@
 #
 # Zekktris API
 # -----------
-# Two-stage build:
-#   1. `deps` installs node_modules using only the workspace manifest files,
-#      so the layer is cached unless package.json changes.
-#   2. `runtime` brings the source in on top of those deps and uses tsx to
-#      run TS directly. We avoid a tsc-output build step because Drizzle's
-#      migrations folder + the workspace symlinks make output bundling more
-#      finicky than it's worth at v1 scale, and tsx's startup cost is ~200ms
-#      which is fine for a long-lived service.
+# Three stages:
+#   1. `media` compiles zk-media, our own program that makes pictures smaller
+#      (rust/crates/zk-media).
+#   2. `build` turns the API and everything it uses into a few plain
+#      JavaScript files (apps/api/build.mjs).
+#   3. `runtime` is Node and those files: no package manager, no node_modules.
 #
-# The container's CMD is just `node --import tsx/esm src/index.ts` in
-# apps/api, run as the unprivileged `node` user (see ops/api-entrypoint.sh).
-# On boot, the API runs all startup checks inline — including database
-# migrations — before binding the HTTP port.
+# The container runs `node bin/index.js` as the unprivileged `node` user (see
+# ops/api-entrypoint.sh). On boot, the API runs all startup checks inline —
+# including database migrations — before binding the HTTP port.
 
-# ─── Stage 1: dependency install ───────────────────────────────────────────
-FROM node:20-alpine AS deps
+# ─── Stage 1: zk-media ─────────────────────────────────────────────────────
+FROM rust:1.100-alpine AS media
+WORKDIR /src
+# Only what zk-media is made of, so that nothing else makes it compile again.
+# The other programs of the workspace just have to look as if they were there.
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/crates/zk-core/Cargo.toml crates/zk-core/
+COPY rust/crates/zk-gateway/Cargo.toml crates/zk-gateway/
+COPY rust/crates/zk-load/Cargo.toml crates/zk-load/
+COPY rust/crates/zk-server/Cargo.toml crates/zk-server/
+RUN for c in zk-core zk-gateway zk-load zk-server; do mkdir crates/$c/src && echo 'fn main() {}' > crates/$c/src/main.rs; done \
+    && mv crates/zk-core/src/main.rs crates/zk-core/src/lib.rs
+COPY rust/crates/zk-media crates/zk-media
+RUN cargo build --release --locked -p zk-media && cp target/release/zk-media /zk-media
 
-# pnpm via corepack is the project's package manager; pin a known version so
-# Docker rebuilds get the same resolver behavior over time.
-ENV PNPM_VERSION=9.12.0
-RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
-
+# ─── Stage 2: build ────────────────────────────────────────────────────────
+FROM node:26-alpine AS build
+ENV PNPM_VERSION=12.30.1
+RUN npm install -g pnpm@${PNPM_VERSION}
 WORKDIR /app
 
-# Copy ONLY the manifest files needed to resolve the workspace graph for the
-# api app. Trying to be too clever with --filter installs and removing
-# unrelated packages can leave broken peer deps; copying the relevant
-# manifests and letting pnpm resolve normally is more reliable.
+# ONLY the manifest files needed to resolve the workspace graph for the api
+# app, so that this layer is cached unless one of them changes.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY apps/api/package.json apps/api/package.json
 COPY packages/db/package.json packages/db/package.json
@@ -40,11 +46,14 @@ COPY packages/tsconfig/package.json packages/tsconfig/package.json
 # manifests fails the build loudly instead of silently solving differently.
 RUN pnpm install --frozen-lockfile --filter @zekktris/api...
 
-# ─── Stage 2: runtime image ────────────────────────────────────────────────
-FROM node:20-alpine AS runtime
+COPY apps/api ./apps/api
+COPY packages/db ./packages/db
+COPY packages/shared ./packages/shared
+COPY packages/tsconfig ./packages/tsconfig
+RUN pnpm --filter @zekktris/api build
 
-ENV PNPM_VERSION=9.12.0
-RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
+# ─── Stage 3: runtime image ────────────────────────────────────────────────
+FROM node:26-alpine AS runtime
 
 # Tini ensures signals (SIGTERM from `docker compose down`) reach the node
 # process so the API's graceful shutdown handler runs and DB connections
@@ -53,31 +62,8 @@ RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
 RUN apk add --no-cache tini setpriv
 
 WORKDIR /app
-
-# Bring in the resolved node_modules and the workspace metadata.
-COPY --from=deps /app/node_modules ./node_modules
-COPY --from=deps /app/package.json ./package.json
-COPY --from=deps /app/pnpm-lock.yaml ./pnpm-lock.yaml
-COPY --from=deps /app/pnpm-workspace.yaml ./pnpm-workspace.yaml
-COPY --from=deps /app/tsconfig.base.json ./tsconfig.base.json
-
-# Per-package symlinked node_modules (pnpm hoists across the workspace).
-COPY --from=deps /app/apps/api/node_modules ./apps/api/node_modules
-COPY --from=deps /app/packages/db/node_modules ./packages/db/node_modules
-COPY --from=deps /app/packages/shared/node_modules ./packages/shared/node_modules
-
-# Source. We don't compile — tsx runs it directly. The migrations folder
-# must ship alongside the migrate.ts file because the runner derives its
-# path from import.meta.url.
-COPY apps/api/package.json ./apps/api/package.json
-COPY apps/api/src ./apps/api/src
-# Operator scripts run with `docker compose exec` (install.sh uses
-# scripts/create-admin.ts to make the first admin).
-COPY apps/api/scripts ./apps/api/scripts
-COPY apps/api/tsconfig.json ./apps/api/tsconfig.json
-COPY packages/db ./packages/db
-COPY packages/shared ./packages/shared
-COPY packages/tsconfig ./packages/tsconfig
+COPY --from=media /zk-media /usr/local/bin/zk-media
+COPY --from=build /app/apps/api/dist ./
 
 # Default uploads target. Mounted as a volume in compose so attachments
 # persist across container restarts.
@@ -99,16 +85,15 @@ ENV GIT_SHA=$GIT_SHA
 EXPOSE 3000
 
 # tini → entrypoint (hands the writable mounts to `node`, then setpriv) →
-# node, so SIGTERM reaches the API and shutdown is clean. This is the api's
-# `start` script, run directly: going through pnpm as `node` would need
-# corepack's cache, which lives in root's home. No USER line on purpose — the
-# entrypoint needs root for a moment, and `docker compose exec api …` stays
-# root as it always was.
+# node, so SIGTERM reaches the API and shutdown is clean. No USER line on
+# purpose — the entrypoint needs root for a moment, and `docker compose exec
+# api …` stays root as it always was.
 COPY ops/api-entrypoint.sh /usr/local/bin/zekktris-api-entrypoint
-RUN chmod 755 /usr/local/bin/zekktris-api-entrypoint
-WORKDIR /app/apps/api
+# Commands for the operator: docker compose exec api zekktris create-admin …
+COPY ops/zekktris.sh /usr/local/bin/zekktris
+RUN chmod 755 /usr/local/bin/zekktris-api-entrypoint /usr/local/bin/zekktris
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/zekktris-api-entrypoint"]
-CMD ["node", "--import", "tsx/esm", "src/index.ts"]
+CMD ["node", "--enable-source-maps", "bin/index.js"]
 
 # Container health is the READINESS probe /health/ready on port 3000 — it
 # exercises the DB (returns 503 when Postgres is unreachable), so `docker ps`

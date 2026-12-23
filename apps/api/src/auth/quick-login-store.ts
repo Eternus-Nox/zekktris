@@ -16,9 +16,9 @@
  * single-use (deleted on redeem), and its redemption is rate-limited per IP in
  * the route. Never logged.
  */
-import Redis from 'ioredis';
 import { randomBytes } from 'node:crypto';
 import { env } from '../env';
+import { Redis } from '../lib/redis';
 
 const CODE_PREFIX = 'zekktris:quicklogin:code:';
 const USER_PREFIX = 'zekktris:quicklogin:user:';
@@ -86,7 +86,11 @@ class MemoryQuickLoginStore implements QuickLoginStore {
 }
 
 class RedisQuickLoginStore implements QuickLoginStore {
-  constructor(private readonly redis: Redis) {}
+  private readonly redis: Redis;
+
+  constructor(redis: Redis) {
+    this.redis = redis;
+  }
   async create(userId: string): Promise<{ code: string; expiresIn: number }> {
     const prior = await this.redis.get(USER_PREFIX + userId);
     if (prior) await this.redis.del(CODE_PREFIX + prior);

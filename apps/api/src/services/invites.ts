@@ -13,10 +13,10 @@
  *   5. Write audit log.
  */
 
-import { customAlphabet } from 'nanoid';
 import { and, asc, eq, gt, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import { db, schema, isUniqueViolation } from '../db';
 import { errors, AppError } from '../errors';
+import { randomCode } from '../lib/ids';
 import { writeAudit } from './audit';
 import { assertJoinAllowed } from './raidProtection';
 import { seedGuildReadOnJoin } from './readStates';
@@ -25,7 +25,7 @@ import { INVITE_CODE_LENGTH } from '@zekktris/shared/constants';
 
 // Alphabet skips visually ambiguous chars (0/O, 1/l/I) to make codes readable.
 const inviteAlphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
-const generateCode = customAlphabet(inviteAlphabet, INVITE_CODE_LENGTH);
+const generateCode = (): string => randomCode(inviteAlphabet, INVITE_CODE_LENGTH);
 
 export interface CreateInviteInput {
   guildId: bigint;
@@ -58,7 +58,7 @@ export async function createInvite(input: CreateInviteInput) {
 
   const expiresAt = input.ttlSeconds ? new Date(Date.now() + input.ttlSeconds * 1000) : null;
 
-  // Retry once on collision (vanishingly unlikely with 8-char nanoid).
+  // Retry once on collision (vanishingly unlikely with 8 characters).
   for (let attempt = 0; attempt < 2; attempt++) {
     const code = generateCode();
     try {

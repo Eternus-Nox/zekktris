@@ -20,7 +20,6 @@
  *     kind is accepted under the other's scheme.
  */
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
-import { SignJWT, decodeJwt } from 'jose';
 import { and, eq } from 'drizzle-orm';
 import { DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
 import { createApp } from '../src/server';
@@ -30,6 +29,7 @@ import { signAccessToken, signIntentToken, INTENT_TOKEN_TTL_SECONDS } from '../s
 import { REFRESH_COOKIE_NAME } from '../src/auth/cookies';
 import { blacklistSession, __resetBlacklistStoreToMemory } from '../src/auth/session-blacklist';
 import { createBot } from '../src/services/bots';
+import { decodeJwt, makeJwt } from './helpers/jwt';
 import {
   createUser,
   createGuild,
@@ -135,14 +135,19 @@ async function craft(opts: {
   key?: Uint8Array;
   upl?: unknown;
 }): Promise<string> {
-  return new SignJWT(opts.upl === undefined ? { sid: opts.sid } : { sid: opts.sid, upl: opts.upl })
-    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-    .setSubject(opts.sub)
-    .setIssuedAt(Math.floor(Date.now() / 1000) - 60)
-    .setExpirationTime(opts.exp ?? Math.floor(Date.now() / 1000) + 3600)
-    .setIssuer('zekktris')
-    .setAudience(opts.aud ?? 'zekktris-intents')
-    .sign(opts.key ?? secret);
+  const now = Math.floor(Date.now() / 1000);
+  return makeJwt(
+    {
+      sid: opts.sid,
+      upl: opts.upl,
+      sub: opts.sub,
+      iat: now - 60,
+      exp: opts.exp ?? now + 3600,
+      iss: 'zekktris',
+      aud: opts.aud ?? 'zekktris-intents',
+    },
+    opts.key ?? secret,
+  );
 }
 
 describe.runIf(dbReady)('intent tokens', () => {

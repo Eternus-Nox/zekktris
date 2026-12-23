@@ -28,7 +28,7 @@ Five containers on one bridge network. Only `proxy` is publicly exposed.
               ▼                 ▼                    ▼
         ┌──────────┐     ┌──────────┐         ┌──────────────┐
         │   api    │     │  livekit │◀─UDP────│  client WebRTC│
-        │ Node+tsx │     │   SFU    │  7882    │  media        │
+        │   Node   │     │   SFU    │  7882    │  media        │
         │ Hono REST│     └──────────┘         └──────────────┘
         │ + WS     │
         └──┬────┬──┘
@@ -44,7 +44,7 @@ Five containers on one bridge network. Only `proxy` is publicly exposed.
 | Service | Image / build | Exposed | Role |
 |---|---|---|---|
 | `proxy` | `ops/Dockerfile.web` (Caddy + baked SPA) | host 80/443 (or 5550/5551) | TLS, reverse proxy, static SPA host |
-| `api` | `ops/Dockerfile.api` (Node 20 + tsx) | no | REST API + WebSocket gateway |
+| `api` | `ops/Dockerfile.api` (Node 26) | no | REST API + WebSocket gateway |
 | `db` | `postgres:16-alpine` | no | Primary data store |
 | `cache` | `redis:7-alpine` | no | Cross-replica gateway bus + session-revocation blacklist |
 | `livekit` | `livekit/livekit-server` | host network | WebRTC SFU for voice/video |
@@ -64,26 +64,31 @@ Five containers on one bridge network. Only `proxy` is publicly exposed.
 
 | Layer | Choice | Notes |
 |---|---|---|
-| API runtime | Node 20 + `tsx` | No bundling step — `tsx` runs the TS directly; sidesteps workspace-symlink + migrations-folder fragility |
+| API runtime | Node 26 | One bundled file without `node_modules` (`apps/api/build.mjs`). In development Node runs the TypeScript as it is (`packages/tsconfig/run.mjs`) |
 | HTTP / WS | [Hono](https://hono.dev) | REST routers + a `ws`-based WebSocket gateway |
 | DB | PostgreSQL 16 | Full-text search, JSON, real relational integrity |
 | ORM | [Drizzle](https://orm.drizzle.team) | SQL-first; migrations auto-applied on boot |
-| Cache / fanout | Redis 7 (`ioredis`) | Gateway pub/sub bus + shared session blacklist (both fail-soft) |
-| Realtime media | [LiveKit](https://livekit.io) | SFU; server SDK mints join tokens, client SDKs publish/subscribe |
-| Auth | JWT (`jose`, HS256) + `scrypt` | Access + rotating refresh tokens; 2FA via TOTP |
+| Cache / fanout | Redis 7 (`lib/redis.ts`) | Gateway pub/sub bus + shared session blacklist (both fail-soft) |
+| Realtime media | [LiveKit](https://livekit.io) | SFU; `lib/livekit.ts` signs join tokens and calls its API, client SDKs publish/subscribe |
+| Auth | JWT (`lib/jwt.ts`, HS256) + `scrypt` | Access + rotating refresh tokens; 2FA via TOTP; passkeys (`lib/webauthn.ts`) |
 | Validation | Zod | Schemas shared between client and server via `@zekktris/shared` |
-| Email | `nodemailer` (SMTP) | Verification, password reset, email-change |
-| Push | `web-push` (VAPID) + APNs | Web push and native iOS push |
-| Images | `sharp` | Dimension extraction, WebP recompression, decompression-bomb guard |
+| Email | SMTP (`lib/smtp.ts`) | Verification, password reset, email-change |
+| Push | VAPID (`lib/webPush.ts`) + APNs | Web push and native iOS push |
+| Images | `zk-media` (our own, Rust) | One process per picture: WebP recompression, profile pictures and banners cut to their spot, GIFs included |
 | Reverse proxy | Caddy | Auto-TLS, single TLS provisioning point |
-| Web client | React 18 + Vite + Tailwind | `react-router`, `use-context-selector` state, `livekit-client`, `tweetnacl-util` |
+| Web client | React 19 + Vite + Tailwind | own router (`lib/router.tsx`) and store (`lib/store.ts`), `livekit-client`, `virtua` |
 | iOS client | Native SwiftUI | URLSession + URLSessionWebSocketTask + LiveKit Swift SDK |
 | Desktop client | Electron | Thin shell over the web app |
-| Monorepo | pnpm workspaces + Turborepo | |
+| Monorepo | pnpm workspaces | A release has to be three days old before it is taken, and packages may not run install scripts (`pnpm-workspace.yaml`) |
+
+As little of it as possible is other people's code: what talks to Redis, mail
+servers, push services, LiveKit and passkeys is our own, on top of what Node has
+(`apps/api/src/lib/`). Ciphers and signatures always come from the platform
+(Node, browser, iOS, Android), never from us.
 
 The web client deliberately uses **no heavy state library** — state is a single
-reducer (`apps/web/src/state/AppState.tsx`) exposed through
-`use-context-selector` so components subscribe to narrow slices. Markdown is
+reducer (`apps/web/src/state/AppState.tsx`) in a small store of our own
+(`lib/store.ts`), so components subscribe to narrow slices. Markdown is
 rendered by a small in-house parser (no `react-markdown`), and there is no tRPC
 — the API is plain REST plus the gateway.
 
@@ -263,7 +268,7 @@ relationships.
 
 ## 7. Auth model
 
-- **Access token** — JWT (HS256, `jose`), 15 min default
+- **Access token** — JWT (HS256, `lib/jwt.ts`), 15 min default
   (`ACCESS_TOKEN_TTL_SECONDS`), carries `{ userId, sessionId }`, sent as
   `Authorization: Bearer`.
 - **Refresh token** — opaque random string, stored **hashed** in `sessions`,
@@ -315,7 +320,7 @@ only ever sees ciphertext).
 ## 9. Voice & video
 
 Voice channels, 1:1 DM calls, and stage channels run on **LiveKit**. The API
-mints scoped join tokens (`livekit-server-sdk`); clients connect with the
+mints scoped join tokens (`lib/livekit.ts`); clients connect with the
 LiveKit web/Swift SDK to publish mic/camera/screen and subscribe to others. A
 `voice_states` table is the source of truth for who's where, fanned out as
 `VOICE_STATE_UPDATE` / `STAGE_PARTICIPANTS_UPDATE`. A 45-second grace period
@@ -329,8 +334,12 @@ the roster.
 
 `multipart/form-data` uploads validate size/MIME, write to
 `${UPLOAD_DIR}/<id>/<random key>/<name>`, and return `{ id, url, size, contentType }`.
-Images get `width`/`height` extracted via `sharp` (with a decompression-bomb
-pixel cap) and are recompressed to WebP. Files are public-read by URL: the id
+Images get `width`/`height` read from their header (with a decompression-bomb
+pixel cap) and are recompressed to WebP by `zk-media` (`rust/crates/zk-media`,
+run once for each picture). Profile pictures, server pictures and banners are
+cut to the shape of their spot, square or 16:9, and made no larger than it needs
+(`services/spotPictures.ts`); a GIF becomes a WebP that still moves. Those from
+before are fitted once, after the first start (`services/oldPictures.ts`). Files are public-read by URL: the id
 can be guessed (it is a timestamp), the random key can't, so channel access is
 gated by *not handing out the URL* — Discord's model. Caddy serves `/cdn/*` straight off the shared
 `uploads` volume, falling back to the API for misses.
@@ -351,9 +360,8 @@ Configurable limits: `MAX_UPLOAD_SIZE_MB` (default 100), `MAX_FILES_PER_MESSAGE`
   and adds tray, close-to-tray, start-on-login, unread badges, zoom, and
   auto-updates.
 
-The web app also carries an optional Capacitor bridge layer (`src/lib/native.ts`)
-for running inside a native wrapper, but the supported, first-class mobile
-client is the native SwiftUI app.
+On phones the native apps are the supported clients (`ios-native`,
+`android-native`); the web app works in a phone's browser too.
 
 ---
 
@@ -392,6 +400,6 @@ pnpm --filter @zekktris/web dev         # http://localhost:5173 (proxies /api + 
 ```
 
 `pnpm typecheck` · `pnpm test` (Vitest; integration tests need a reachable
-Postgres) · `pnpm build` run across the workspace via Turborepo. Redis and
+Postgres) · `pnpm build` run across the workspace. Redis and
 LiveKit are optional in dev — without `REDIS_URL` the gateway uses an in-process
 bus; without LiveKit creds, voice is simply unavailable.

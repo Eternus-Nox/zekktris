@@ -16,8 +16,8 @@ export function boundedArray<T extends z.ZodTypeAny>(array: z.ZodArray<T>, max: 
     .superRefine((value, ctx) => {
       if (Array.isArray(value) && value.length > max) {
         ctx.addIssue({
-          code: z.ZodIssueCode.too_big,
-          type: 'array',
+          code: 'too_big',
+          origin: 'array',
           maximum: max,
           inclusive: true,
           message: `Array must contain at most ${max} element(s)`,

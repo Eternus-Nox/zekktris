@@ -30,6 +30,7 @@ vi.mock('../src/db', async (importOriginal) => {
       from: (table: unknown) =>
         Object.assign(Promise.resolve(rowsFor(table)), {
           limit: async () => rowsFor(table),
+          orderBy: async () => rowsFor(table),
         }),
     }),
   };

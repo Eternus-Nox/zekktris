@@ -76,7 +76,6 @@
  * this is skipped and the registry is the whole truth.
  */
 
-import Redis from 'ioredis';
 import { and, asc, eq, gt, inArray } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
@@ -84,6 +83,7 @@ import { log } from '../log';
 import { clusterInstanceId } from '../cluster';
 import { runBounded } from '../lib/concurrency';
 import { shownChosenStatus } from '../lib/dto';
+import { Redis } from '../lib/redis';
 import { touchLastSeen } from '../services/presence';
 import { listAcceptedFriendIds } from '../services/relationships';
 import * as dispatch from './dispatch';
@@ -334,8 +334,8 @@ export class PresenceEngine {
   /**
    * Resolves once the Redis client can take commands, or after `timeoutMs`
    * (callers then run into the usual failure handling). Without an offline
-   * queue ioredis REJECTS anything issued before it has connected, and the
-   * boot reset runs right after the client is created.
+   * queue it REJECTS anything issued before it has connected, and the boot
+   * reset runs right after the client is created.
    */
   async whenReady(timeoutMs = 5000): Promise<void> {
     const r = this.redis;

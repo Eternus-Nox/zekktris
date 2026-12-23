@@ -1,9 +1,9 @@
 /**
  * Push notifications service
  * --------------------------
- * Wraps the `web-push` library for sending notifications to subscribed
- * browsers/devices. Subscriptions are stored in `push_subscriptions` keyed
- * by endpoint URL (each browser issues its own).
+ * Sends notifications to subscribed browsers (lib/webPush.ts writes the
+ * messages). Subscriptions are stored in `push_subscriptions` keyed by
+ * endpoint URL (each browser issues its own).
  *
  * Lifecycle:
  *   1. Browser calls `pushManager.subscribe()` with our VAPID public key.
@@ -11,16 +11,17 @@
  *   3. Client POSTs that to `/users/@me/push-subscriptions`.
  *   4. Server stores it (upsert by endpoint), bound to the caller's session.
  *   5. When something pushable happens (mention, DM, friend request),
- *      we look up subscriptions and send via `webpush.sendNotification`.
+ *      we look up subscriptions and send to each (`sendWebPushOne`).
  *   6. If the gateway returns 410 Gone (subscription expired or
  *      browser revoked), we delete the row. Revoking the session it is
  *      bound to deletes it too (auth/sessions.ts); native APNs/FCM tokens
  *      follow the same rule.
  *
- * VAPID keys: `npx web-push generate-vapid-keys` produces a one-time
- * pair. Both pieces go in `.env` (`VAPID_PUBLIC_KEY` + `VAPID_PRIVATE_KEY`)
- * and never rotate; rotating means every subscriber needs to re-subscribe
- * because the browser-issued endpoint is bound to the public key.
+ * VAPID keys: install.sh makes a one-time pair; scripts/vapid-keys.ts makes
+ * one by hand. Both pieces go in `.env` (`VAPID_PUBLIC_KEY` +
+ * `VAPID_PRIVATE_KEY`) and never rotate; rotating means every subscriber needs
+ * to re-subscribe because the browser-issued endpoint is bound to the public
+ * key.
  *
  * Failures are non-fatal: a server with no VAPID keys configured silently
  * skips sends (and 503s the subscribe endpoint with a clear error). A
@@ -29,7 +30,6 @@
  */
 
 import { createHash } from 'node:crypto';
-import webpush from 'web-push';
 import { and, asc, desc, eq, exists, gt, inArray, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { db, schema } from '../db';
@@ -39,15 +39,18 @@ import { log } from '../log';
 import { nextSnowflake } from '../snowflake';
 import { runBounded, PUSH_FANOUT_CONCURRENCY } from '../lib/concurrency';
 import { postPublic } from '../lib/publicPost';
+import { vapidSigner, webPushRequest, type Vapid } from '../lib/webPush';
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 let configured = false;
+/** Set together with `configured`. */
+let vapid: Vapid;
 
 /**
- * Initialise web-push with the configured VAPID keys. Idempotent —
- * called from the api startup checks; subsequent service calls just
- * read the `configured` flag. Returns whether push is available.
+ * Read the configured VAPID keys. Idempotent — called from the api startup
+ * checks; subsequent service calls just read the `configured` flag. Returns
+ * whether push is available. Throws if a key isn't one.
  */
 export function initPush(): boolean {
   if (configured) return true;
@@ -55,11 +58,7 @@ export function initPush(): boolean {
     return false;
   }
   const contact = env.VAPID_CONTACT_EMAIL ?? 'admin@example.com';
-  webpush.setVapidDetails(
-    `mailto:${contact}`,
-    env.VAPID_PUBLIC_KEY,
-    env.VAPID_PRIVATE_KEY,
-  );
+  vapid = vapidSigner(`mailto:${contact}`, env.VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_KEY);
   configured = true;
   return true;
 }
@@ -654,8 +653,8 @@ function resting(endpoint: string): boolean {
  * prune/bump semantics can't drift between them. Never throws.
  *
  * The endpoint is whatever the subscriber sent, so it goes through postPublic
- * (lib/publicPost.ts) rather than web-push's own request, which had no time
- * limit and would connect to an internal address.
+ * (lib/publicPost.ts), which has a time limit and connects to no internal
+ * address.
  */
 async function sendWebPushOne(sub: WebPushSub, body: string): Promise<boolean> {
   if (resting(sub.endpoint)) return false;
@@ -663,20 +662,8 @@ async function sendWebPushOne(sub: WebPushSub, body: string): Promise<boolean> {
   let problem = 'unknown';
   const started = performance.now();
   try {
-    const request = webpush.generateRequestDetails(
-      { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-      body,
-    );
-    const headers: Record<string, string> = {};
-    for (const [name, value] of Object.entries(request.headers)) {
-      // fetch works the length out itself.
-      if (name.toLowerCase() !== 'content-length') headers[name] = String(value);
-    }
-    status = await postPublic(request.endpoint, {
-      headers,
-      body: request.body,
-      timeoutMs: WEB_PUSH_TIMEOUT_MS,
-    });
+    const request = webPushRequest(vapid, sub, body);
+    status = await postPublic(sub.endpoint, { ...request, timeoutMs: WEB_PUSH_TIMEOUT_MS });
   } catch (err) {
     problem = err instanceof Error ? err.name : 'unknown';
   }

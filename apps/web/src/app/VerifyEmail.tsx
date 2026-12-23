@@ -10,7 +10,7 @@
  *   the app. Signed out, it sends them to sign in and back first.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate, Link } from '../lib/router';
 import { useAuth } from '../auth/AuthContext';
 import { ApiError } from '@zekktris/client';
 import { tokenRejected, useOneTimeUrlToken } from '../lib/urlToken';

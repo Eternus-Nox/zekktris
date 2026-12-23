@@ -1,9 +1,9 @@
 /**
  * Email service
  * -------------
- * Outbound email via SMTP (nodemailer). Used currently for password
- * reset; the same transport is the one all future email features
- * will route through.
+ * Outbound email over SMTP: account mails (password reset, address
+ * confirmation and changes, guardian invitations). lib/mime.ts builds
+ * them, lib/smtp.ts hands them to the operator's mail server.
  *
  * Configuration. SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS,
  * SMTP_FROM, SMTP_SECURE — all in apps/api/src/env.ts. Missing
@@ -11,27 +11,25 @@
  * need email check `isEmailConfigured()` and return 503 with a
  * "this server hasn't enabled email" message in that case.
  *
- * Transport lifecycle. We lazy-init a single transporter on first
- * use and reuse it for every subsequent send. nodemailer's
- * transporter holds a connection pool internally, so this avoids
- * a per-send TCP+TLS handshake. We don't bother with an explicit
- * `verify()` call — the first real send will surface auth errors
- * the same way, and we don't want startup to crash if SMTP is
- * temporarily down.
+ * Transport lifecycle. One client, made on first use, for every send. It
+ * keeps its connections for a moment, so a run of mails doesn't pay for
+ * a TCP+TLS handshake each. Nothing is tried at startup — the first real
+ * send will surface auth errors the same way, and we don't want startup
+ * to crash if SMTP is temporarily down.
  *
  * Error handling. sendEmail() rejects on failure. Callers should
  * catch and surface a generic "email failed to send" — never
- * include the underlying SMTP error message in the response,
- * since it can leak server config (relay hostname, auth method,
- * etc.) to whoever triggered the send.
+ * include the underlying SMTP error message in the response: how
+ * this server sends its mail is no business of whoever triggered it.
  */
 
-import nodemailer, { type Transporter } from 'nodemailer';
 import { env } from '../env';
+import { buildMail } from '../lib/mime';
+import { MailClient } from '../lib/smtp';
 import { cleanNameText } from '../lib/validation';
 import { log } from '../log';
 
-let cachedTransport: Transporter | null = null;
+let cachedClient: MailClient | null = null;
 
 /**
  * True iff the operator has set the minimum required SMTP config
@@ -42,28 +40,23 @@ export function isEmailConfigured(): boolean {
   return Boolean(env.SMTP_HOST && env.SMTP_FROM);
 }
 
-function getTransport(): Transporter {
-  if (cachedTransport) return cachedTransport;
+function getClient(): MailClient {
+  if (cachedClient) return cachedClient;
   if (!env.SMTP_HOST || !env.SMTP_FROM) {
     // Belt-and-suspenders — callers should have guarded with
     // isEmailConfigured() already, but throw a clear error if
     // they didn't.
     throw new Error('Email is not configured (missing SMTP_HOST or SMTP_FROM)');
   }
-  cachedTransport = nodemailer.createTransport({
+  cachedClient = new MailClient({
     host: env.SMTP_HOST,
     port: env.SMTP_PORT,
     secure: env.SMTP_SECURE,
     // Auth is optional — some relays accept localhost-only or
-    // IP-allowlisted connections without credentials. Omit the
-    // auth object entirely in that case so nodemailer doesn't try
-    // to PLAIN/LOGIN with empty values (relay would reject).
-    auth: env.SMTP_USER ? { user: env.SMTP_USER, pass: env.SMTP_PASS } : undefined,
-    // Pool — reuse connections across sends for the lifetime of
-    // the process. nodemailer caps idle connections automatically.
-    pool: true,
+    // IP-allowlisted connections without credentials.
+    auth: env.SMTP_USER ? { user: env.SMTP_USER, pass: env.SMTP_PASS ?? '' } : undefined,
   });
-  return cachedTransport;
+  return cachedClient;
 }
 
 interface SendEmailArgs {
@@ -78,8 +71,9 @@ interface SendEmailArgs {
 
 /**
  * A failed send, for a log line: the error's kind and SMTP codes, never its
- * message, which can quote the recipient's address (a relay's "550 <…>:
- * Recipient address rejected").
+ * message. lib/smtp.ts keeps the relay's answer out of it ("550 <…>:
+ * Recipient address rejected" quotes the recipient), but what fails here can
+ * be something else, like the database before it.
  */
 export function mailErrorForLog(err: unknown): Record<string, unknown> {
   const e = (err ?? {}) as { name?: unknown; code?: unknown; responseCode?: unknown };
@@ -91,14 +85,8 @@ export function mailErrorForLog(err: unknown): Record<string, unknown> {
 }
 
 export async function sendEmail({ to, subject, text, html }: SendEmailArgs): Promise<void> {
-  const transport = getTransport();
-  await transport.sendMail({
-    from: env.SMTP_FROM,
-    to,
-    subject,
-    text,
-    html,
-  });
+  const client = getClient();
+  await client.send(buildMail({ from: env.SMTP_FROM ?? '', to, subject, text, html }));
   // The subject says which mail it was; the recipient's address stays out of
   // the logs. Subjects never carry user-chosen text.
   log.info('email sent', { subject });

@@ -29,6 +29,7 @@ import {
   computeMemberGuildPermissions,
   hasPermission,
 } from './permissions';
+import { likeLiteral } from '../lib/text';
 
 const PAGE_LIMIT = 24;
 const MAX_DESCRIPTION_LEN = 500;
@@ -109,10 +110,11 @@ export async function listDiscoverable(args: {
     // Unknown category strings are silently ignored — treated as no filter.
   }
   if (q.length > 0) {
+    const like = `%${likeLiteral(q)}%`;
     const textClause = or(
-      ilike(schema.guilds.name, `%${q}%`),
-      ilike(schema.guilds.description, `%${q}%`),
-      ilike(schema.guilds.discoveryDescription, `%${q}%`),
+      ilike(schema.guilds.name, like),
+      ilike(schema.guilds.description, like),
+      ilike(schema.guilds.discoveryDescription, like),
     );
     if (textClause) conds.push(textClause);
   }

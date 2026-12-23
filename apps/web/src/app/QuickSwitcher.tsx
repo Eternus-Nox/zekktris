@@ -26,7 +26,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { Portal } from '../lib/Portal';
 import { useAppState } from '../state/AppState';
 import { useAuth } from '../auth/AuthContext';

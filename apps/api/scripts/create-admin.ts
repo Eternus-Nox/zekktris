@@ -4,8 +4,7 @@
  * install.sh runs this inside the api container once the stack is healthy;
  * operators can run it by hand the same way:
  *
- *   docker compose exec -w /app/apps/api api \
- *     node --import tsx/esm scripts/create-admin.ts --email you@example.com
+ *   docker compose exec api zekktris create-admin --email you@example.com
  *
  * Options:
  *   --email <address>        required (except with --check)

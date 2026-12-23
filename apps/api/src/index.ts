@@ -76,8 +76,8 @@ async function main(): Promise<void> {
   // out across API replicas and to the external gateway. MUST run before
   // attachGateway() — the connection registry subscribes to whichever bus is
   // active at that moment — and before the first request: what a request
-  // published to the in-process bus would reach nobody. The Redis module (and
-  // ioredis) is only imported when actually enabled.
+  // published to the in-process bus would reach nobody. The Redis module is
+  // only imported when actually enabled.
   const external = env.GATEWAY === 'external';
   if (env.REDIS_URL) {
     const { createRedisEventBus } = await import('./gateway/redis-bus');
@@ -144,7 +144,7 @@ async function main(): Promise<void> {
   // Greppable build marker — `docker compose logs api | grep "zekktris build"`
   // confirms which version a running container is on. Bump on changes so
   // operators can verify a redeploy actually took.
-  log.info('zekktris build', { build: 'v2.144' });
+  log.info('zekktris build', { build: 'v2.145' });
 
   // ── Expired-session purge ──────────────────────────────────────────────
   // Expired session rows (logged-out devices, password-changed sessions,
@@ -259,8 +259,8 @@ async function main(): Promise<void> {
 
   // ── Image compression sweep timer ──────────────────────────────────────
   // Re-encodes image attachments older than COMPRESS_AFTER_DAYS at a
-  // lower quality target to reduce disk footprint. Requires the `sharp`
-  // npm package; gracefully no-ops if not installed. First run is
+  // lower quality target to reduce disk footprint. Does nothing without
+  // zk-media (lib/media.ts), which then has said so once. First run is
   // delayed 10 minutes after boot so the api is fully warmed before
   // we start CPU-bound image work. Internally capped to BATCH_LIMIT
   // rows per tick so a backlog can't stall the loop.
@@ -279,13 +279,7 @@ async function main(): Promise<void> {
               processed: r.processed,
               compressed: r.compressed,
               bytesSaved: r.bytesSaved,
-              sharpAvailable: r.sharpAvailable,
             });
-          } else if (!r.sharpAvailable) {
-            // Log this once per tick at debug so the operator knows
-            // why nothing's happening. Not warning-level because
-            // it's a valid configuration choice.
-            log.debug('image compression skipped — sharp not installed');
           }
         } catch (err) {
           log.error('image compression sweep failed', { err });
@@ -491,17 +485,12 @@ async function main(): Promise<void> {
       try {
         const { sweepAfkMutedMembers } = await import('./services/voice');
         const dispatch = await import('./gateway/dispatch');
-        const { toVoiceState } = await import('./lib/dto');
         const moves = await sweepAfkMutedMembers();
         if (moves.length === 0) return;
         log.info('AFK auto-move sweep', { moved: moves.length });
         for (const m of moves) {
           try {
-            dispatch.voiceStateUpdate({
-              guildId: m.guildId,
-              channelId: m.voiceState.channelId,
-              voiceState: { ...toVoiceState(m.voiceState), moved: true },
-            });
+            dispatch.voiceStateMoved(m.fromChannelId, m.voiceState);
           } catch (perMoveErr) {
             log.warn('AFK auto-move broadcast failed for one member', {
               userId: m.userId.toString(),
@@ -677,6 +666,15 @@ async function main(): Promise<void> {
   // Defer the first run so boot stays fast.
   leaderTimeout(runAttachmentGc, 5 * 60 * 1000);
   attachmentGcTimer = leaderInterval(runAttachmentGc, 60 * 60 * 1000);
+
+  // Pictures from before they were fitted to their spots, once.
+  leaderTimeout(() => {
+    void import('./services/oldPictures')
+      .then(({ fitOldPictures }) => fitOldPictures({ stopping: () => shuttingDown }))
+      .catch((err: unknown) => {
+        if (!shuttingDown) log.warn('fitting old pictures failed', { err: (err as Error).message });
+      });
+  }, 3 * 60_000);
 
   // ── Media-retention sweep (opt-in) ─────────────────────────────────────
   //

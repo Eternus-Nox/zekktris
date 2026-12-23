@@ -21,7 +21,7 @@
  * cheap improvement we can do later.
  */
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { ApiError, type Guild, type GuildFolder } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState, isChannelMuted } from '../state/AppState';

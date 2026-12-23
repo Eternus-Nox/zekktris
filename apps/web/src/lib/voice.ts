@@ -133,13 +133,9 @@ interface ConnectArgs {
       or the channel name. Omit to fall back to "Voice call". */
   backgroundTitle?: string;
   /** Channel id of the voice room. Threaded through for the self-move
-      detector (so a moderator-initiated move reconnects this device)
-      AND, for DM calls, used as the native CallKit call identifier.
+      detector (so a moderator-initiated move reconnects this device).
       Pass it for EVERY join. */
   channelId?: string;
-  /** True only for 1:1 DM calls. Gates the native CallKit registration
-      — CallKit should model DM calls, not guild-voice/stage joins. */
-  isDmCall?: boolean;
   /** End-to-end media encryption for a 1:1 DM call. Pass this ONLY
       for 1:1 DM calls whose DM has E2EE enabled (channel.e2eeEnabled
       === true). voice.ts looks up the locally-cached shared key for
@@ -222,17 +218,8 @@ function terminateE2eeWorker(): void {
  * server. False positive == kicked off your own call.
  */
 let activeSessionId: string | null = null;
-/** Channel id of the currently-connected voice call. Set on
-    connect, cleared on disconnect. Needed at disconnect time to
-    tell CallKit which call to terminate — without it the system
-    call UI would linger after our internal teardown. Set ONLY for
-    DM calls (the only thing CallKit should model), independently of
-    `connectedChannelId` below. */
-let activeChannelId: string | null = null;
-
 /** Channel id of the currently-connected voice room — set for EVERY
-    join (guild voice, stage, DM), unlike `activeChannelId` which is
-    DM-only. Drives the self-move detector. */
+    join (guild voice, stage, DM). Drives the self-move detector. */
 let connectedChannelId: string | null = null;
 
 /**
@@ -2571,7 +2558,7 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
 
   // Hung up during the setup above, right after the connect chime. The
   // join did finish, so this teardown is that session's one hangup chime
-  // (armed above); nothing below — wake lock, media session, CallKit — is
+  // (armed above); nothing below — wake lock, media session — is
   // set up for a call that is already over.
   if (gen !== hangupGen) {
     await performDisconnect();
@@ -2597,33 +2584,6 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
       else void hangUpVoice();
     },
   });
-
-  // Native iOS — register the outgoing call with CallKit. This
-  // is the load-bearing call for "locked-screen audio works":
-  // CallKit promotes our audio session to the elevated category
-  // that iOS keeps alive when the screen locks. Without this,
-  // wake-lock + media-session alone aren't enough; iOS strips mic
-  // access on lock regardless. No-op on web (existing wake-lock
-  // path stays in charge). Gated on `isDmCall` (not merely channelId):
-  // CallKit should model 1:1 DM calls only — registering a guild-voice
-  // or stage join as a CallKit "call" is wrong (and now that every join
-  // passes channelId for move detection, a bare channelId check would
-  // do exactly that).
-  if (args.channelId && args.isDmCall) {
-    activeChannelId = args.channelId;
-    void (async () => {
-      try {
-        const { reportOutgoingCall, isNative } = await import('./native');
-        if (!isNative()) return;
-        await reportOutgoingCall({
-          callId: args.channelId!,
-          calleeName: args.backgroundTitle ?? 'Voice call',
-        });
-      } catch {
-        // ignore — falls back to web wake-lock path
-      }
-    })();
-  }
 }
 
 // Loose structural types for LiveKit's remote participant + publication
@@ -2842,20 +2802,6 @@ async function performDisconnect(
   // forget — none of these can fail in a way that should block
   // disconnect cleanup.
   void exitCallBackgroundMode();
-  // Tell CallKit the call is over so iOS releases the elevated
-  // audio session and dismisses the system call UI. No-op on web.
-  // Capture the channel id BEFORE we clear active session refs.
-  const endedChannelId = activeChannelId;
-  void (async () => {
-    try {
-      const { endNativeCall, isNative } = await import('./native');
-      if (!isNative() || !endedChannelId) return;
-      await endNativeCall(endedChannelId);
-    } catch {
-      // ignore
-    }
-  })();
-  activeChannelId = null;
   connectedChannelId = null;
   // Clear pub/sub state so the UI's voice-view drops empty.
   publishSpeakers(new Set());

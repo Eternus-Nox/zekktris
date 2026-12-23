@@ -17,11 +17,12 @@
  * field returned from `joinVoice` is null with a note — clients can see
  * the participant count update, but no audio flows.
  */
-import { eq, and, or, inArray, isNull, isNotNull, lt, ne, sql } from 'drizzle-orm';
-import { AccessToken, RoomServiceClient, TrackSource } from 'livekit-server-sdk';
+import { asc, eq, and, or, inArray, isNull, isNotNull, lt, ne, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { errors } from '../errors';
+import { runBounded } from '../lib/concurrency';
+import { accessToken, RoomServiceClient, TrackSource } from '../lib/livekit';
 import { log } from '../log';
 import { nextSnowflake } from '../snowflake';
 import { ensureMember, hasPermission, computeMemberChannelPermissions, Permissions } from './permissions';
@@ -454,7 +455,7 @@ export async function mintLivekitToken(
       ? `dm-c${channelId.toString()}`
       : `g${guildId.toString()}-c${channelId.toString()}`;
 
-  const at = new AccessToken(apiKey, apiSecret, {
+  const token = accessToken(apiKey, apiSecret, {
     identity: userId.toString(),
     // TTL bounds the join handshake, not the connected session — LiveKit
     // only validates at join time, and refreshes tokens for connected
@@ -465,22 +466,19 @@ export async function mintLivekitToken(
     // so the TTL is exactly the window in which a kicked user's client
     // could rejoin the room directly. 5 minutes still leaves generous
     // slack for slow mic-permission prompts before connect.
-    ttl: '5m',
-  });
-  at.addGrant({
-    roomJoin: true,
-    room: roomName,
-    canPublish,
-    canSubscribe: true,
-    // No data-channel use yet; round 3 may enable for speaking-state pings.
-    canPublishData: false,
-    ...(publishSources ? { canPublishSources: publishSources } : {}),
+    ttlSeconds: 5 * 60,
+    video: {
+      roomJoin: true,
+      room: roomName,
+      canPublish,
+      canSubscribe: true,
+      // No data-channel use yet; round 3 may enable for speaking-state pings.
+      canPublishData: false,
+      ...(publishSources ? { canPublishSources: publishSources } : {}),
+    },
   });
 
-  return {
-    token: await at.toJwt(),
-    wsUrl,
-  };
+  return { token, wsUrl };
 }
 
 /**
@@ -531,44 +529,45 @@ export interface LeaveVoiceResult {
 }
 
 /**
- * Options for EVERY RoomServiceClient in this file, and for stage.ts's
- * promote/demote. requestTimeout is in SECONDS (the SDK's ClientOptions), and
- * the SDK aborts the fetch when it fires; left unset, livekit-server-sdk waits
- * 60 s. These LiveKit calls run inline: a decline, kick, ban, move, AFK sweep
- * or channel/guild delete awaits its removeParticipant before it echoes or
- * responds, a stage promote/demote its updateParticipant, and the gateway's
- * disconnect cleanup awaits isStillOnSfu. A stalled LiveKit HTTP API must cost
- * those seconds, not a minute. A timeout lands in each call's existing catch,
- * like any other LiveKit failure. 3 s is livekitLive.ts's PER_CALL_TIMEOUT_S;
- * a healthy API answers in milliseconds.
+ * LiveKit's admin interface; null where voice isn't set up. Its answers are
+ * waited for: a decline, kick, ban, move, AFK sweep or channel/guild delete
+ * awaits dropFromSfu before it echoes or responds, a stage promote/demote its
+ * updateParticipant, and the gateway's disconnect cleanup isStillOnSfu. So a
+ * stalled LiveKit gets three seconds (livekitLive.ts's PER_CALL_TIMEOUT_S); a
+ * healthy one answers in milliseconds.
  */
-export const SFU_ADMIN_CLIENT_OPTIONS = { requestTimeout: 3 };
+export function sfuAdmin(): RoomServiceClient | null {
+  const { LIVEKIT_API_KEY: key, LIVEKIT_API_SECRET: secret } = env;
+  const url = env.LIVEKIT_HTTP_URL ?? env.LIVEKIT_WS_URL;
+  return key && secret && url ? new RoomServiceClient(url, key, secret, { timeoutMs: 3000 }) : null;
+}
 
 /**
- * Best-effort SFU eviction for a single voice_states row — stops the
- * participant's audio/video flowing immediately instead of waiting out the
- * LiveKit token TTL (~1h). No-op when LiveKit is unconfigured. Used by every
- * FORCED removal (decline, kick, ban); a user's own self-leave doesn't need
- * it (their client disconnects from the room itself).
+ * Drop people from their LiveKit rooms, several at a time. Without it their
+ * sound would go on until their token runs out (about an hour). For FORCED
+ * removals (decline, kick, ban, delete); who leaves by themselves disconnects
+ * by themselves. A failure is only logged: usually they aren't in the room any
+ * more, and the row that is gone and the event tell their app anyway.
  */
-async function sfuRemoveParticipant(row: schema.VoiceState): Promise<void> {
-  const apiKey = env.LIVEKIT_API_KEY;
-  const apiSecret = env.LIVEKIT_API_SECRET;
-  const httpUrl =
-    env.LIVEKIT_HTTP_URL ??
-    env.LIVEKIT_WS_URL?.replace(/^wss?:/i, (m) =>
-      m.toLowerCase() === 'wss:' ? 'https:' : 'http:',
-    );
-  if (!apiKey || !apiSecret || !httpUrl) return;
-  try {
-    const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
-    await svc.removeParticipant(roomNameForRow(row), row.userId.toString());
-  } catch (err) {
-    log.warn?.('livekit removeParticipant failed (best-effort)', {
-      userId: row.userId.toString(),
-      err: (err as Error).message,
-    });
-  }
+export async function dropFromSfu(
+  rows: Array<Pick<schema.VoiceState, 'userId' | 'guildId' | 'channelId'>>,
+): Promise<void> {
+  const svc = sfuAdmin();
+  if (!svc) return;
+  await runBounded(
+    rows.map((row) => async () => {
+      try {
+        await svc.removeParticipant(roomNameForRow(row), row.userId.toString());
+      } catch (err) {
+        log.warn('livekit removeParticipant failed (best-effort)', {
+          userId: row.userId.toString(),
+          channelId: row.channelId.toString(),
+          err: (err as Error).message,
+        });
+      }
+    }),
+    8,
+  );
 }
 
 /**
@@ -587,37 +586,41 @@ async function sfuRemoveParticipant(row: schema.VoiceState): Promise<void> {
  *           its old behaviour; guessing "present" would strand real ghosts.
  */
 export async function isStillOnSfu(userId: bigint): Promise<boolean | null> {
-  const [row] = await db
-    .select()
-    .from(schema.voiceStates)
-    .where(eq(schema.voiceStates.userId, userId))
-    .limit(1);
-  if (!row) return false;
-  const apiKey = env.LIVEKIT_API_KEY;
-  const apiSecret = env.LIVEKIT_API_SECRET;
-  const httpUrl =
-    env.LIVEKIT_HTTP_URL ??
-    env.LIVEKIT_WS_URL?.replace(/^wss?:/i, (m) =>
-      m.toLowerCase() === 'wss:' ? 'https:' : 'http:',
-    );
-  if (!apiKey || !apiSecret || !httpUrl) return null;
-  try {
-    const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
-    await svc.getParticipant(roomNameForRow(row), userId.toString());
-    return true;
-  } catch (err) {
-    // Twirp NotFound: the room or the participant is gone — a positive
-    // answer, and the one that means eviction is correct. Anything else
-    // (timeout, refused, 5xx) is "don't know", which must not be read as
-    // "absent" either.
-    const e = err as { status?: number; code?: string };
-    if (e.status === 404 || e.code === 'not_found') return false;
-    log.warn?.('livekit presence check failed', {
-      userId: userId.toString(),
-      err: (err as Error).message,
-    });
-    return null;
+  const [calls, seats] = await Promise.all([
+    db
+      .select({ guildId: schema.voiceStates.guildId, channelId: schema.voiceStates.channelId })
+      .from(schema.voiceStates)
+      .where(eq(schema.voiceStates.userId, userId)),
+    // A seat on a stage has no voice row, and a room of its own.
+    db
+      .select({ guildId: schema.channels.guildId, channelId: schema.channels.id })
+      .from(schema.stageParticipants)
+      .innerJoin(schema.channels, eq(schema.channels.id, schema.stageParticipants.channelId))
+      .where(eq(schema.stageParticipants.userId, userId)),
+  ]);
+  const rooms = [...calls, ...seats].map(roomNameForRow);
+  if (rooms.length === 0) return false;
+  const svc = sfuAdmin();
+  if (!svc) return null;
+  let sure = true;
+  for (const room of rooms) {
+    try {
+      await svc.getParticipant(room, userId.toString());
+      return true;
+    } catch (err) {
+      // LiveKit's own not_found: the room or the participant is gone — a
+      // positive answer, and the one that means eviction is correct. Anything
+      // else (timeout, refused, 5xx, a 404 from some other server at that
+      // address) is "don't know", which must not be read as "absent" either.
+      if ((err as { code?: string }).code === 'not_found') continue;
+      sure = false;
+      log.warn?.('livekit presence check failed', {
+        userId: userId.toString(),
+        err: (err as Error).message,
+      });
+    }
   }
+  return sure ? false : null;
 }
 
 /**
@@ -628,7 +631,8 @@ export async function isStillOnSfu(userId: bigint): Promise<boolean | null> {
 async function bankVoiceSeconds(userId: bigint, joinedAt: Date | null): Promise<void> {
   if (!joinedAt) return;
   const secs = Math.floor((Date.now() - joinedAt.getTime()) / 1000);
-  if (secs <= 0) return;
+  // Longer than a day in one go: left over from a restart, not time spent.
+  if (secs <= 0 || secs > 24 * 60 * 60) return;
   await db
     .insert(schema.userVoiceStats)
     .values({ userId, joins: 0, totalSeconds: secs })
@@ -699,7 +703,7 @@ export async function leaveVoice(
   // Forced removal (decline/kick): the target isn't the one initiating, so
   // their client won't disconnect itself — kick them off the SFU or they
   // keep streaming/ringing until the token expires.
-  if (opts?.evictFromSfu) await sfuRemoveParticipant(priorState);
+  if (opts?.evictFromSfu) await dropFromSfu([priorState]);
 
   // Non-DM voice short-circuits — call-record bookkeeping is 1:1 only.
   if (priorState.guildId !== null) {
@@ -838,6 +842,8 @@ async function endDmCallBookkeeping(
     )
     .returning({ id: schema.channels.id });
   if (cleared.length === 0) return none;
+  // Nobody ended it for a day: left over from a restart. Nothing to say now.
+  if (Date.now() - channelRow.startedAt.getTime() > 2 * MAX_CALL_MS) return none;
 
   const { createSystemMessage } = await import('./messages');
   const systemCallMessage = await createSystemMessage({
@@ -894,6 +900,7 @@ export async function evictFromVoiceInGuild(
   /** Only if this is still the channel they are in. */
   channelId?: bigint,
 ): Promise<schema.VoiceState | null> {
+  if (channelId === undefined) await (await import('./stage')).takeOffStages({ userId, guildId });
   const [row] = await db
     .delete(schema.voiceStates)
     .where(
@@ -906,33 +913,7 @@ export async function evictFromVoiceInGuild(
     .returning();
   if (!row) return null;
 
-  // Best-effort SFU eviction. If LiveKit is unconfigured (self-hosted
-  // presence-only deployment) all three env vars are empty and we just
-  // return — the row delete + gateway broadcast above already inform
-  // the client.
-  const apiKey = env.LIVEKIT_API_KEY;
-  const apiSecret = env.LIVEKIT_API_SECRET;
-  const httpUrl = env.LIVEKIT_HTTP_URL ?? env.LIVEKIT_WS_URL?.replace(/^wss?:/i, (m) =>
-    m.toLowerCase() === 'wss:' ? 'https:' : 'http:',
-  );
-  if (apiKey && apiSecret && httpUrl) {
-    const roomName = roomNameForRow(row);
-    const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
-    try {
-      await svc.removeParticipant(roomName, userId.toString());
-    } catch (err) {
-      // Participant may not be currently connected (token issued but
-      // not yet redeemed, or already departed). LiveKit returns a
-      // 404-ish error; treat as success since the desired end-state
-      // is "user not in room" which is already true.
-      log.warn?.('livekit removeParticipant failed (treating as best-effort)', {
-        userId: userId.toString(),
-        guildId: guildId.toString(),
-        err: (err as Error).message,
-      });
-    }
-  }
-
+  await dropFromSfu([row]);
   return row;
 }
 
@@ -956,25 +937,7 @@ export async function evictFromAllVoice(
     .where(eq(schema.voiceStates.userId, userId))
     .returning();
   if (!row) return null;
-
-  const apiKey = env.LIVEKIT_API_KEY;
-  const apiSecret = env.LIVEKIT_API_SECRET;
-  const httpUrl = env.LIVEKIT_HTTP_URL ?? env.LIVEKIT_WS_URL?.replace(/^wss?:/i, (m) =>
-    m.toLowerCase() === 'wss:' ? 'https:' : 'http:',
-  );
-  if (apiKey && apiSecret && httpUrl) {
-    const roomName = roomNameForRow(row);
-    const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
-    try {
-      await svc.removeParticipant(roomName, userId.toString());
-    } catch (err) {
-      log.warn?.('livekit removeParticipant failed during instance ban (best-effort)', {
-        userId: userId.toString(),
-        err: (err as Error).message,
-      });
-    }
-  }
-
+  await dropFromSfu([row]);
   return row;
 }
 
@@ -990,7 +953,9 @@ export async function silencePersonAndBots(userId: bigint): Promise<void> {
     .select({ id: schema.users.id })
     .from(schema.users)
     .where(eq(schema.users.botOwnerId, userId));
+  const { takeOffStages } = await import('./stage');
   for (const id of [userId, ...bots.map((b) => b.id)]) {
+    await takeOffStages({ userId: id });
     const prior = await evictFromAllVoice(id);
     if (!prior) continue;
     const { guildId, channelId } = prior;
@@ -1017,39 +982,12 @@ export async function silencePersonAndBots(userId: bigint): Promise<void> {
 export async function evictAllVoiceInGuild(
   guildId: bigint,
 ): Promise<schema.VoiceState[]> {
+  await (await import('./stage')).takeOffStages({ guildId });
   const rows = await db
     .delete(schema.voiceStates)
     .where(eq(schema.voiceStates.guildId, guildId))
     .returning();
-  if (rows.length === 0) return [];
-
-  // Best-effort SFU eviction. If LiveKit isn't configured we
-  // skip — the row delete is the source of truth for our app's
-  // notion of voice presence.
-  const apiKey = env.LIVEKIT_API_KEY;
-  const apiSecret = env.LIVEKIT_API_SECRET;
-  const httpUrl = env.LIVEKIT_HTTP_URL ?? env.LIVEKIT_WS_URL?.replace(/^wss?:/i, (m) =>
-    m.toLowerCase() === 'wss:' ? 'https:' : 'http:',
-  );
-  if (apiKey && apiSecret && httpUrl) {
-    const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
-    // Sequential rather than parallel — a bulk delete-guild with
-    // many voice participants would otherwise hit LiveKit with N
-    // concurrent admin calls; we'd rather pace that.
-    for (const row of rows) {
-      const roomName = roomNameForRow(row);
-      try {
-        await svc.removeParticipant(roomName, row.userId.toString());
-      } catch (err) {
-        log.warn?.('livekit removeParticipant failed during guild delete (best-effort)', {
-          userId: row.userId.toString(),
-          guildId: row.guildId?.toString() ?? 'n/a',
-          err: (err as Error).message,
-        });
-      }
-    }
-  }
-
+  await dropFromSfu(rows);
   return rows;
 }
 
@@ -1068,12 +1006,12 @@ export async function evictAllVoiceInGuild(
  * LiveKit RemoveParticipant is best-effort per row, paced
  * sequentially to avoid hammering the SFU.
  */
-export async function evictAllVoiceInChannel(
-  channelId: bigint,
+export async function evictAllVoiceInChannels(
+  channelIds: bigint[],
 ): Promise<schema.VoiceState[]> {
   const rows = await db
     .delete(schema.voiceStates)
-    .where(eq(schema.voiceStates.channelId, channelId))
+    .where(inArray(schema.voiceStates.channelId, channelIds))
     .returning();
 
   // Stage roster cleanup — unconditional, harmless on non-stage
@@ -1081,33 +1019,9 @@ export async function evictAllVoiceInChannel(
   // voice_states was empty: a channel could in principle have
   // stage_participants rows for users who joined the roster but
   // hadn't yet connected to the LiveKit room.
-  await db
-    .delete(schema.stageParticipants)
-    .where(eq(schema.stageParticipants.channelId, channelId));
+  await (await import('./stage')).takeOffStages({ channelIds });
 
-  if (rows.length === 0) return [];
-
-  const apiKey = env.LIVEKIT_API_KEY;
-  const apiSecret = env.LIVEKIT_API_SECRET;
-  const httpUrl = env.LIVEKIT_HTTP_URL ?? env.LIVEKIT_WS_URL?.replace(/^wss?:/i, (m) =>
-    m.toLowerCase() === 'wss:' ? 'https:' : 'http:',
-  );
-  if (apiKey && apiSecret && httpUrl) {
-    const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
-    for (const row of rows) {
-      const roomName = roomNameForRow(row);
-      try {
-        await svc.removeParticipant(roomName, row.userId.toString());
-      } catch (err) {
-        log.warn?.('livekit removeParticipant failed during channel delete (best-effort)', {
-          userId: row.userId.toString(),
-          channelId: row.channelId.toString(),
-          err: (err as Error).message,
-        });
-      }
-    }
-  }
-
+  await dropFromSfu(rows);
   return rows;
 }
 
@@ -1237,17 +1151,20 @@ export async function listVoiceStatesForReady(args: {
 
 /** All users currently in this specific voice channel. */
 export async function listChannelVoiceStates(channelId: bigint): Promise<schema.VoiceState[]> {
-  return db.select().from(schema.voiceStates).where(eq(schema.voiceStates.channelId, channelId));
+  return db
+    .select()
+    .from(schema.voiceStates)
+    .where(eq(schema.voiceStates.channelId, channelId))
+    .orderBy(asc(schema.voiceStates.joinedAt), asc(schema.voiceStates.userId));
 }
 
 /**
  * Move a user from their current voice channel to another voice channel
  * in the same guild. Requires MOVE_MEMBERS on the source channel.
  *
- * Returns the updated voice_states row. Caller is responsible for
- * dispatching VOICE_STATE_UPDATE — the route layer does this after
- * the DB update so the target's client can detect "I was moved" and
- * reconnect to the new LiveKit room.
+ * Returns the updated voice_states row and the channel it was `from`.
+ * Caller is responsible for dispatch.voiceStateMoved: from it the target's
+ * client can tell "I was moved" and reconnects to the new LiveKit room.
  *
  * LiveKit eviction: we forcibly remove the target from their old
  * room so the audio stream stops. The new room's token is minted
@@ -1259,7 +1176,7 @@ export async function moveVoiceMember(args: {
   callerId: bigint;
   targetUserId: bigint;
   targetChannelId: bigint;
-}): Promise<schema.VoiceState> {
+}): Promise<{ from: bigint; state: schema.VoiceState }> {
   const { callerId, targetUserId, targetChannelId } = args;
 
   // 1. Target's current voice state. Must exist (you can't move
@@ -1279,7 +1196,7 @@ export async function moveVoiceMember(args: {
   }
   if (current.channelId === targetChannelId) {
     // No-op — already there. Idempotent success.
-    return current;
+    return { from: current.channelId, state: current };
   }
 
   // 2. Target channel must exist, be voice, and be in the same guild.
@@ -1354,32 +1271,10 @@ export async function moveVoiceMember(args: {
     throw errors.conflict('That member left or changed voice channels');
   }
 
-  // 5. Best-effort LiveKit eviction from the OLD room. Same pattern
-  //    as evictFromVoiceInGuild — if LiveKit isn't configured this
-  //    is a silent no-op (presence-only deployments).
-  const apiKey = env.LIVEKIT_API_KEY;
-  const apiSecret = env.LIVEKIT_API_SECRET;
-  const httpUrl =
-    env.LIVEKIT_HTTP_URL ??
-    env.LIVEKIT_WS_URL?.replace(/^wss?:/i, (m) =>
-      m.toLowerCase() === 'wss:' ? 'https:' : 'http:',
-    );
-  if (apiKey && apiSecret && httpUrl) {
-    const oldRoomName = roomNameForRow(current);
-    const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
-    try {
-      await svc.removeParticipant(oldRoomName, targetUserId.toString());
-    } catch (err) {
-      log.warn?.('livekit removeParticipant on move failed (best-effort)', {
-        userId: targetUserId.toString(),
-        oldChannelId: current.channelId.toString(),
-        newChannelId: targetChannelId.toString(),
-        err: (err as Error).message,
-      });
-    }
-  }
+  // 5. Out of the OLD room.
+  await dropFromSfu([current]);
 
-  return updated;
+  return { from: current.channelId, state: updated };
 }
 
 /**
@@ -1421,7 +1316,9 @@ export async function sweepAfkMutedMembers(): Promise<AfkAutoMove[]> {
       afkTimeoutSeconds: schema.guilds.afkTimeoutSeconds,
     })
     .from(schema.guilds)
-    .where(and(isNotNull(schema.guilds.afkChannelId), isNull(schema.guilds.deletedAt)));
+    // The setting outlives a channel that is deleted.
+    .innerJoin(schema.channels, and(eq(schema.channels.id, schema.guilds.afkChannelId), isNull(schema.channels.deletedAt)))
+    .where(isNull(schema.guilds.deletedAt));
   if (guildsWithAfk.length === 0) return [];
 
   const now = Date.now();
@@ -1449,6 +1346,10 @@ export async function sweepAfkMutedMembers(): Promise<AfkAutoMove[]> {
       );
 
     for (const cand of candidates) {
+      // Their app joins the AFK room by itself. Someone that refuses would be
+      // out of their call, and stay listed in the AFK channel.
+      const perms = await computeMemberChannelPermissions(afkChannelId, cand.userId);
+      if (!hasPermission(perms, Permissions.VIEW_CHANNEL) || !hasPermission(perms, Permissions.CONNECT)) continue;
       const newSessionId = nextSnowflake().toString();
       // Guard the update on the user STILL being in the channel we read,
       // so a concurrent leave/move doesn't get clobbered.
@@ -1471,31 +1372,6 @@ export async function sweepAfkMutedMembers(): Promise<AfkAutoMove[]> {
         .returning();
       if (!moved) continue;
 
-      // Best-effort SFU eviction from the OLD room. The client re-joins
-      // the AFK room via the normal join handshake when it receives the
-      // VOICE_STATE_UPDATE — and that join mints a non-publishing token
-      // because the target is the AFK channel.
-      const apiKey = env.LIVEKIT_API_KEY;
-      const apiSecret = env.LIVEKIT_API_SECRET;
-      const httpUrl =
-        env.LIVEKIT_HTTP_URL ??
-        env.LIVEKIT_WS_URL?.replace(/^wss?:/i, (m) =>
-          m.toLowerCase() === 'wss:' ? 'https:' : 'http:',
-        );
-      if (apiKey && apiSecret && httpUrl) {
-        const oldRoomName = roomNameForRow(cand);
-        const svc = new RoomServiceClient(httpUrl, apiKey, apiSecret, SFU_ADMIN_CLIENT_OPTIONS);
-        try {
-          await svc.removeParticipant(oldRoomName, cand.userId.toString());
-        } catch (err) {
-          log.warn?.('livekit removeParticipant on AFK auto-move failed (best-effort)', {
-            userId: cand.userId.toString(),
-            fromChannelId: cand.channelId.toString(),
-            err: (err as Error).message,
-          });
-        }
-      }
-
       moves.push({
         userId: cand.userId,
         guildId: g.id,
@@ -1505,6 +1381,10 @@ export async function sweepAfkMutedMembers(): Promise<AfkAutoMove[]> {
     }
   }
 
+  // Out of the OLD rooms. The client re-joins the AFK room via the normal join
+  // handshake when it receives the VOICE_STATE_UPDATE — and that join mints a
+  // non-publishing token because the target is the AFK channel.
+  await dropFromSfu(moves.map((m) => ({ ...m, channelId: m.fromChannelId })));
   return moves;
 }
 

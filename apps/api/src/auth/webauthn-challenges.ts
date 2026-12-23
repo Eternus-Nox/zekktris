@@ -17,9 +17,9 @@
  * land on different replicas), else an in-memory TTL map (correct for
  * single-node + tests).
  */
-import Redis from 'ioredis';
 import { randomBytes } from 'node:crypto';
 import { env } from '../env';
+import { Redis } from '../lib/redis';
 
 const PREFIX = 'zekktris:webauthn:challenge:';
 const TTL_SECONDS = 120;
@@ -54,7 +54,11 @@ class MemoryChallengeStore implements ChallengeStore {
 }
 
 class RedisChallengeStore implements ChallengeStore {
-  constructor(private readonly redis: Redis) {}
+  private readonly redis: Redis;
+
+  constructor(redis: Redis) {
+    this.redis = redis;
+  }
   async put(id: string, challenge: string): Promise<void> {
     await this.redis.set(PREFIX + id, challenge, 'EX', TTL_SECONDS);
   }

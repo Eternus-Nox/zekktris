@@ -291,17 +291,15 @@ export const envSchema = z.object({
     .transform((v) => v === 'true' || v === '1'),
   /**
    * Periodic image-compression sweep: re-encodes attachments older
-   * than 7 days at lower quality to reduce disk footprint. Requires
-   * the `sharp` npm package to be installed (intentionally NOT a
-   * hard dependency — operators who don't want native image deps can
-   * skip it and the sweep no-ops gracefully).
+   * than 7 days at lower quality to reduce disk footprint. Does nothing
+   * where zk-media isn't installed (lib/media.ts).
    *
    * IMAGE_COMPRESS_QUALITY: JPEG/WebP quality target (1-100). Default
    *   75 saves ~30-50% on typical phone-camera output without visible
    *   loss; photography-focused communities may prefer 85.
    * IMAGE_COMPRESS_SWEEP_INTERVAL_HOURS: how often to run.
    * IMAGE_COMPRESS_ENABLED: master off-switch; '0' or 'false' disables
-   *   the sweep even when sharp is available.
+   *   the sweep.
    */
   IMAGE_COMPRESS_QUALITY: z.coerce.number().int().min(1).max(100).default(75),
   IMAGE_COMPRESS_SWEEP_INTERVAL_HOURS: z.coerce.number().min(0.25).default(24),
@@ -374,7 +372,7 @@ export const envSchema = z.object({
   // push at runtime (subscribe endpoint returns 503, send is a no-op).
   // The contact email is included in the JWT VAPID claim — gateways
   // use it to reach the operator if their service abuses push.
-  // Generate keys with: `npx web-push generate-vapid-keys`
+  // install.sh makes the keys; by hand: scripts/vapid-keys.ts
   VAPID_PUBLIC_KEY: emptyAsUndefined(z.string().optional()),
   VAPID_PRIVATE_KEY: emptyAsUndefined(z.string().optional()),
   // `''` (docker-compose's `${VAPID_CONTACT_EMAIL:-}` default) must become
@@ -384,7 +382,7 @@ export const envSchema = z.object({
 
   // ── APNs (native iOS push) ──────────────────────────────────────────────
   // Token-based Apple Push Notification service for the native iOS app
-  // (Web Push doesn't work inside the Capacitor WKWebView). All four key
+  // (a native app has no Web Push). All four key
   // fields must be set to enable APNs; missing any disables it (send is a
   // no-op, the device-token endpoint 503s). Create the .p8 + Key ID at
   // developer.apple.com → Keys → enable "Apple Push Notifications service".
@@ -410,12 +408,12 @@ export const envSchema = z.object({
     return Boolean(v);
   }, z.boolean()),
 
-  // Firebase Cloud Messaging (FCM HTTP v1) for the native Android app — the
-  // Android Capacitor shell registers an FCM token (Web Push can't run in the
-  // Android System WebView). Supply a Firebase service account so the server
-  // can mint OAuth tokens and send. All three fields required to enable FCM;
-  // missing any disables it (send is a no-op, 'android' device-token register
-  // still succeeds so the column is filled, just never delivered).
+  // Firebase Cloud Messaging (FCM HTTP v1) for the native Android app, which
+  // registers an FCM token (a native app has no Web Push). Supply a Firebase
+  // service account so the server can mint OAuth tokens and send. All three
+  // fields required to enable FCM; missing any disables it (send is a no-op,
+  // 'android' device-token register still succeeds so the column is filled,
+  // just never delivered).
   // Get them from the Firebase console → Project settings → Service accounts →
   // "Generate new private key" (a JSON file with these three fields):
   //   FCM_PROJECT_ID    — the Firebase project id (== google-services project).

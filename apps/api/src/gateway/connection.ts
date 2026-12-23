@@ -21,7 +21,6 @@
  * keystroke from anyone in the guild.
  */
 
-import { nanoid } from 'nanoid';
 import type { WebSocket } from 'ws';
 import type { GatewayFrame } from '@zekktris/shared/events';
 import { GatewayOp } from '@zekktris/shared/events';
@@ -36,6 +35,7 @@ import {
 } from './types';
 import { ResumeBuffer, withSeq } from './resume';
 import { OUTBOUND_BUFFER_CAP_BYTES } from './frameBudget';
+import { randomId } from '../lib/ids';
 import { log } from '../log';
 
 /** Every HEARTBEAT_ACK is the same frame; serialize it once. */
@@ -43,7 +43,7 @@ const HEARTBEAT_ACK_JSON = JSON.stringify(heartbeatAckFrame());
 
 export class Connection {
   /** Stable id for this connection. Surfaced to the client as `session_id`. */
-  readonly id: string = nanoid();
+  readonly id: string = randomId();
 
   /**
    * Logical session id — what the client stores and presents on RESUME.
@@ -176,7 +176,11 @@ export class Connection {
   /** Optional cleanup hook the registry installs (unsubscribe from bus). */
   onCleanup: (() => void) | null = null;
 
-  constructor(public readonly ws: WebSocket) {}
+  readonly ws: WebSocket;
+
+  constructor(ws: WebSocket) {
+    this.ws = ws;
+  }
 
   // ── Lifecycle ────────────────────────────────────────────────────────────
 

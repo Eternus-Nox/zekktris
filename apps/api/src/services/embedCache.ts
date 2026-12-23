@@ -25,10 +25,10 @@
  * rather than an error or an empty preview.
  */
 
-import Redis from 'ioredis';
 import { createHash } from 'node:crypto';
 import type { MessageEmbedJson } from '@zekktris/db/schema';
 import { env } from '../env';
+import { Redis } from '../lib/redis';
 
 const PREFIX = 'zekktris:embed:v1:';
 

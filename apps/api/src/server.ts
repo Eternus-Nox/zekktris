@@ -55,6 +55,9 @@ export const UPLOAD_ROUTES: readonly RegExp[] = [
   /^\/api\/v1\/webhooks\/\d+\/avatar$/,
 ];
 
+/** One picture each (services/spotPictures.ts), never a stack of large files. */
+const ONE_PICTURE = /\/(?:avatar|icon|banner)$/;
+
 /** A multipart POST to an upload route. The content-type test is the one the
  *  multipart parsers use, so no other spelling gets the upload ceiling and
  *  then gets read as JSON. */
@@ -96,7 +99,12 @@ export function createApp() {
   const UPLOAD_BODY_LIMIT =
     env.MAX_UPLOAD_SIZE_MB * 1024 * 1024 * env.MAX_FILES_PER_MESSAGE +
     4 * 1024 * 1024; // multipart framing + payload_json overhead
-  app.use('*', limitBody((c) => (isUpload(c) ? UPLOAD_BODY_LIMIT : JSON_BODY_LIMIT)));
+  // Above what the picture itself may have, so that the route can say so.
+  const PICTURE_BODY_LIMIT = Math.min(64 * 1024 * 1024, UPLOAD_BODY_LIMIT);
+  app.use('*', limitBody((c) => {
+    if (!isUpload(c)) return JSON_BODY_LIMIT;
+    return ONE_PICTURE.test(c.req.path) ? PICTURE_BODY_LIMIT : UPLOAD_BODY_LIMIT;
+  }));
 
   // Multipart bodies from installed Android builds (bare `name=payload_json`
   // part names, which Node's form parser rejects) and a 400 instead of a 500

@@ -18,10 +18,8 @@
  *     directory and rename(2) over the original. On the same volume
  *     that's an atomic swap — a concurrent reader either sees the
  *     old file or the new one, never a half-written mess.
- *   - Sharp is optional: the only image library that handles all our
- *     formats well is sharp, which carries a sizable native binary.
- *     Dynamic import + try/catch means the API still runs (with
- *     compression disabled) on hosts that haven't installed it.
+ *   - zk-media is optional (lib/media.ts): without it the API runs with
+ *     compression disabled.
  *   - Bounded work per tick: process up to BATCH_LIMIT rows per call.
  *     A backlog of thousands of old files won't block the event loop
  *     for minutes — it'll just drain across many ticks.
@@ -40,6 +38,7 @@ import path from 'node:path';
 import { lt, isNull, and, eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
+import { canShrinkPictures, sameAgain } from '../lib/media';
 import { findStoredFileDir, storedFileDir, withStoredFileLock } from './uploads';
 
 /**
@@ -51,16 +50,6 @@ import { findStoredFileDir, storedFileDir, withStoredFileLock } from './uploads'
  * tradeoff favors disk savings.
  */
 const COMPRESS_AFTER_DAYS = 7;
-
-/**
- * Decompression-bomb cap for the periodic sweep's decode. The upload
- * boundary rejects oversized images, but this sweep also decodes already-
- * stored files (including any that predate the boundary check), so it caps
- * sharp's input independently. 100 MP — see MAX_INPUT_PIXELS in
- * services/uploads.ts for the full rationale; kept in sync here rather than
- * cross-imported, mirroring this file's standalone loadSharp().
- */
-const MAX_INPUT_PIXELS = 100_000_000;
 
 /**
  * Files smaller than this aren't worth compressing — re-encoding
@@ -88,71 +77,24 @@ const BATCH_LIMIT = 50;
  */
 const LOSSY_QUALITY = Number(env.IMAGE_COMPRESS_QUALITY ?? 75);
 
-interface SharpModule {
-  default: (
-    input: string | Buffer,
-    opts?: { limitInputPixels?: number | boolean },
-  ) => SharpInstance;
-}
-
-interface SharpInstance {
-  jpeg: (opts: { quality: number; mozjpeg?: boolean }) => SharpInstance;
-  webp: (opts: { quality: number }) => SharpInstance;
-  png: (opts: { compressionLevel: number; palette?: boolean }) => SharpInstance;
-  toBuffer: () => Promise<Buffer>;
-  // Header-only read (no pixel decode); used to enforce upload dimension caps.
-  metadata: () => Promise<{ width?: number; height?: number; format?: string }>;
-}
-
-let sharpLoadAttempted = false;
-let sharp: SharpModule['default'] | null = null;
-
-/**
- * Dynamically load sharp on first use. The module is large (~30MB
- * with prebuilt binaries) and requires native libvips, so we don't
- * make it a hard dependency. Operators who want compression install
- * sharp manually; everyone else gets the sweep but it no-ops.
- *
- * Cached after first attempt: if sharp isn't installed we don't
- * keep paying the import-error cost on every sweep tick.
- */
-export async function loadSharp(): Promise<SharpModule['default'] | null> {
-  if (sharpLoadAttempted) return sharp;
-  sharpLoadAttempted = true;
-  try {
-    // String alias on the specifier prevents bundlers from trying to
-    // resolve `sharp` at build time when it's not installed.
-    const mod = (await import(/* @vite-ignore */ 'sharp' as string)) as
-      | SharpModule
-      | { default: SharpModule['default'] };
-    sharp = ('default' in mod ? mod.default : (mod as SharpModule).default) ?? null;
-  } catch {
-    sharp = null;
-  }
-  return sharp;
-}
-
 /**
  * Run one batch of the compression sweep. Returns the number of rows
  * processed (whether or not they actually shrunk).
  *
  * Safe to call from any context — caught error paths catch all failure
- * modes (sharp missing, file missing, fs errors, db errors) so the
+ * modes (zk-media missing, file missing, fs errors, db errors) so the
  * periodic timer in index.ts never sees an unhandled rejection.
  */
 export async function runCompressionSweep(): Promise<{
   processed: number;
   compressed: number;
   bytesSaved: number;
-  sharpAvailable: boolean;
 }> {
-  const sharpFn = await loadSharp();
-  // When sharp isn't available we don't even fetch candidates — there's
+  // When zk-media isn't there we don't even fetch candidates — there's
   // nothing useful we'd do with them and we don't want to hammer the
-  // db every sweep for no reason. The route still returns
-  // sharpAvailable=false so the operator can see the state.
-  if (!sharpFn) {
-    return { processed: 0, compressed: 0, bytesSaved: 0, sharpAvailable: false };
+  // db every sweep for no reason.
+  if (!canShrinkPictures()) {
+    return { processed: 0, compressed: 0, bytesSaved: 0 };
   }
 
   const cutoff = new Date(Date.now() - COMPRESS_AFTER_DAYS * 24 * 60 * 60 * 1000);
@@ -209,7 +151,7 @@ export async function runCompressionSweep(): Promise<{
         if (!cur || cur.compressedAt !== null || cur.blobExpiredAt !== null) {
           return { compressed: false, newSize: row.size, bytesSaved: 0, stamp: false };
         }
-        const r = await processOne(sharpFn, cur);
+        const r = await processOne(cur);
         // Mark the row processed regardless of outcome. A row we
         // intentionally skipped (non-image, too small, animated GIF)
         // doesn't need to be re-evaluated tomorrow — its size won't change
@@ -247,7 +189,6 @@ export async function runCompressionSweep(): Promise<{
     processed: rows.length,
     compressed,
     bytesSaved,
-    sharpAvailable: true,
   };
 }
 
@@ -260,30 +201,19 @@ interface ProcessResult {
   stamp: boolean;
 }
 
-async function processOne(
-  sharpFn: SharpModule['default'],
-  row: {
-    id: bigint;
-    filename: string;
-    url: string;
-    contentType: string;
-    size: number;
-  },
-): Promise<ProcessResult> {
+async function processOne(row: {
+  id: bigint;
+  filename: string;
+  url: string;
+  contentType: string;
+  size: number;
+}): Promise<ProcessResult> {
   const noop: ProcessResult = { compressed: false, newSize: row.size, bytesSaved: 0, stamp: true };
 
-  // Skip non-image types. We could in principle re-encode videos /
-  // audio with ffmpeg too, but that's a separate tool and a separate
-  // can of worms (audio quality target, video keyframe spacing).
-  if (!row.contentType.startsWith('image/')) return noop;
-
-  // GIF: might be animated, sharp's animated path doesn't reliably
-  // produce smaller output. Skip.
-  if (row.contentType === 'image/gif') return noop;
-
-  // AVIF: already a state-of-the-art format. Re-encoding gains little
-  // and risks color-space issues across viewer ecosystems. Skip.
-  if (row.contentType === 'image/avif') return noop;
+  // What zk-media writes again: JPEG and WebP at our quality, PNG without loss
+  // and with a list of its colours where that is smaller. Not GIF (may be
+  // animated) or AVIF (little to gain), and not videos or audio.
+  if (!['image/jpeg', 'image/webp', 'image/png'].includes(row.contentType)) return noop;
 
   // Too small to be worth touching.
   if (row.size < COMPRESS_MIN_BYTES) return noop;
@@ -309,58 +239,28 @@ async function processOne(
     }
     if (!stat.isFile()) return noop;
 
-    let pipeline: SharpInstance;
-    try {
-      const img = sharpFn(diskPath, { limitInputPixels: MAX_INPUT_PIXELS });
-      if (row.contentType === 'image/jpeg') {
-        // mozjpeg gives 5-10% better compression than libjpeg-turbo
-        // at the same quality target. Enabled by default in modern
-        // sharp builds.
-        pipeline = img.jpeg({ quality: LOSSY_QUALITY, mozjpeg: true });
-      } else if (row.contentType === 'image/webp') {
-        pipeline = img.webp({ quality: LOSSY_QUALITY });
-      } else if (row.contentType === 'image/png') {
-        // PNG is lossless — we only get savings from better
-        // compression settings and an indexed palette where possible.
-        // compressionLevel: 9 = max zlib; palette: true converts to
-        // indexed PNG for images with <=256 colors (screenshots,
-        // diagrams, pixel art), often saving 50%+.
-        pipeline = img.png({ compressionLevel: 9, palette: true });
-      } else {
-        // Unknown image subtype; don't touch.
-        return noop;
-      }
-    } catch {
-      // sharp failed to open — corrupted file, unsupported variant,
-      // whatever. Don't recompress, but don't crash either.
-      return noop;
-    }
-
-    let outBuf: Buffer;
-    try {
-      outBuf = await pipeline.toBuffer();
-    } catch {
-      return noop;
-    }
+    // Null: animated, corrupted, an unsupported variant. Leave it.
+    const again = await sameAgain(await fs.readFile(diskPath), LOSSY_QUALITY);
+    if (!again) return noop;
 
     // Only swap if we actually saved bytes. A re-encode at our quality
     // target could legitimately produce a larger file (e.g. an already-
     // highly-compressed PNG re-encoded with a palette that doesn't
     // fit). Keep the original in that case.
-    if (outBuf.length >= row.size) {
+    if (again.data.length >= row.size) {
       return noop;
     }
 
     // Atomic swap: write the new bytes to a sibling tmp file, then
     // rename(2) over the original. Same-volume rename is atomic on
     // POSIX; readers either see the old file or the new one.
-    await fs.writeFile(tmpPath, outBuf);
+    await fs.writeFile(tmpPath, again.data);
     await fs.rename(tmpPath, diskPath);
 
     return {
       compressed: true,
-      newSize: outBuf.length,
-      bytesSaved: row.size - outBuf.length,
+      newSize: again.data.length,
+      bytesSaved: row.size - again.data.length,
       stamp: true,
     };
   } catch {

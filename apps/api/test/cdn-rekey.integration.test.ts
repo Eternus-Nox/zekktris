@@ -42,21 +42,14 @@ import {
   cleanupAll,
 } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { canShrinkPictures } from '../src/lib/media';
+import { png as makePng } from './helpers/pictures';
 
 const dbReady = await probeDb();
 if (!dbReady) {
   // eslint-disable-next-line no-console
   console.warn('[integration] skipping cdn re-key tests — no database reachable');
 }
-
-const sharpAvailable = await (async () => {
-  try {
-    await import(/* @vite-ignore */ ('sharp' as string));
-    return true;
-  } catch {
-    return false;
-  }
-})();
 
 // Attachment ids from 2060: far above anything another test file mints while
 // this one runs. Each pass here starts at that range (the covered mark is set
@@ -481,7 +474,7 @@ describe.runIf(dbReady)('cdn: re-key of older message attachments', () => {
     }
   });
 
-  it.runIf(sharpAvailable)(
+  it.runIf(canShrinkPictures())(
     "compression doesn't stamp a row whose file an interrupted re-key moved, and does once it's re-keyed",
     async () => {
       const { message } = await newMessage();
@@ -522,7 +515,7 @@ describe.runIf(dbReady)('cdn: re-key of older message attachments', () => {
     },
   );
 
-  it.runIf(sharpAvailable)('the compression sweep waits for the file lock the re-key holds', async () => {
+  it.runIf(canShrinkPictures())('the compression sweep waits for the file lock the re-key holds', async () => {
     const { message } = await newMessage();
     const id = nextId();
     await legacyFile(id, 'pic.png', 'not really a png');
@@ -561,13 +554,8 @@ describe.runIf(dbReady)('cdn: re-key of older message attachments', () => {
     await runCdnRekey();
   });
 
-  it.runIf(sharpAvailable)('admin compress waits for the file lock the re-key holds', async () => {
-    const sharp = (await import(/* @vite-ignore */ ('sharp' as string))).default;
-    const png: Buffer = await sharp({
-      create: { width: 640, height: 480, channels: 3, background: { r: 200, g: 40, b: 90 } },
-    })
-      .png()
-      .toBuffer();
+  it.runIf(canShrinkPictures())('admin compress waits for the file lock the re-key holds', async () => {
+    const png = makePng(640, 480, () => [200, 40, 90]);
     const { message } = await newMessage();
     const id = nextId();
     const key = newStorageKey();
@@ -606,15 +594,10 @@ describe.runIf(dbReady)('cdn: re-key of older message attachments', () => {
     expect((await row(id)).url).toBe(`/cdn/${id}/${key}/pic.webp`);
   });
 
-  it.runIf(sharpAvailable)(
+  it.runIf(canShrinkPictures())(
     "admin compress doesn't copy a file's key into an avatar that only names its id",
     async () => {
-      const sharp = (await import(/* @vite-ignore */ ('sharp' as string))).default;
-      const png: Buffer = await sharp({
-        create: { width: 640, height: 480, channels: 3, background: { r: 10, g: 120, b: 220 } },
-      })
-        .png()
-        .toBuffer();
+      const png = makePng(640, 480, () => [10, 120, 220]);
       const { message } = await newMessage();
       const id = nextId();
       const key = newStorageKey();

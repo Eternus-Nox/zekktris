@@ -8,6 +8,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 
 const h = vi.hoisted(() => ({
   posts: [] as string[],
+  last: null as { headers: Record<string, string>; body: Buffer } | null,
   /** The longest any post was allowed to take. */
   longest: 0,
   answer: (_url: string): Promise<number> => Promise.resolve(201),
@@ -15,8 +16,12 @@ const h = vi.hoisted(() => ({
   fcm: [] as bigint[][],
 }));
 vi.mock('../src/lib/publicPost', () => ({
-  postPublic: (url: string, init: { timeoutMs: number }) => {
+  postPublic: (
+    url: string,
+    init: { headers: Record<string, string>; body: Buffer; timeoutMs: number },
+  ) => {
     h.posts.push(url);
+    h.last = init;
     h.longest = Math.max(h.longest, init.timeoutMs);
     return h.answer(url);
   },
@@ -32,10 +37,11 @@ vi.mock('../src/services/fcm', async (importOriginal) => ({
   sendToUsersFcm: async (ids: bigint[]) => (h.fcm.push(ids), 0),
 }));
 
+import { createDecipheriv, createECDH, hkdfSync, randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
-import webpush from 'web-push';
 import { db, schema } from '../src/db';
 import { env } from '../src/env';
+import { generateVapidKeys } from '../src/lib/webPush';
 import { initPush, sendToUser, sendToUsers, upsertSubscription } from '../src/services/push';
 import { createSession } from '../src/auth/sessions';
 import { createUser, cleanupAll } from './seed';
@@ -47,22 +53,22 @@ if (!dbReady) {
   console.warn('[integration] skipping push-send tests — no database reachable');
 }
 
-// A real browser's key pair shape, or web-push refuses to encrypt for it.
+// A real browser's keys, or there is no encrypting for it.
 const KEYS = {
   p256dh: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM',
   auth: 'tBHItJI5svbpez7KI4CCXg',
 };
-async function browserOf(userId: bigint, name: string): Promise<string> {
+async function browserOf(userId: bigint, name: string, keys = KEYS): Promise<string> {
   const { session } = await createSession({ userId, userAgent: 'test', ipAddress: null });
   const endpoint = `https://push.example/${name}-${userId}`;
-  await upsertSubscription({ userId, sessionId: session.id, endpoint, ...KEYS });
+  await upsertSubscription({ userId, sessionId: session.id, endpoint, ...keys });
   return endpoint;
 }
 const PAYLOAD = { title: 'Hi', body: 'There' };
 
 describe.runIf(dbReady)('sending push notifications', () => {
   beforeAll(() => {
-    const keys = webpush.generateVAPIDKeys();
+    const keys = generateVapidKeys();
     env.VAPID_PUBLIC_KEY = keys.publicKey;
     env.VAPID_PRIVATE_KEY = keys.privateKey;
     initPush();
@@ -75,6 +81,40 @@ describe.runIf(dbReady)('sending push notifications', () => {
     vi.useRealTimers();
     await cleanupAll();
     await closeDb();
+  });
+
+  // web-push-lib.test.ts has the encryption itself, from every side.
+  it('posts what that browser can read, signed by this server', async () => {
+    const user = await createUser();
+    const browser = createECDH('prime256v1');
+    const auth = randomBytes(16);
+    const keys = { p256dh: browser.generateKeys('base64url'), auth: auth.toString('base64url') };
+    const endpoint = await browserOf(user, 'reads', keys);
+    await sendToUser(user, PAYLOAD);
+    expect(h.posts).toEqual([endpoint]);
+    const { headers, body } = h.last!;
+    expect(headers).toEqual({
+      TTL: '2419200',
+      Urgency: 'normal',
+      'Content-Type': 'application/octet-stream',
+      'Content-Encoding': 'aes128gcm',
+      Authorization: expect.stringMatching(new RegExp(`^vapid t=\\S+, k=${env.VAPID_PUBLIC_KEY}$`)),
+    });
+    const claims = Buffer.from(headers.Authorization!.split('.')[1]!, 'base64url').toString();
+    expect(JSON.parse(claims)).toMatchObject({
+      aud: 'https://push.example',
+      sub: `mailto:${env.VAPID_CONTACT_EMAIL ?? 'admin@example.com'}`,
+    });
+    const [salt, sender] = [body.subarray(0, 16), body.subarray(21, 86)];
+    const derive = (secret: Buffer, salted: Buffer, info: string | Buffer, length: number) =>
+      Buffer.from(hkdfSync('sha256', secret, salted, info, length));
+    const info = Buffer.concat([Buffer.from('WebPush: info\0'), browser.getPublicKey(), sender]);
+    const secret = derive(browser.computeSecret(sender), auth, info, 32);
+    const key = derive(secret, salt, 'Content-Encoding: aes128gcm\0', 16);
+    const open = createDecipheriv('aes-128-gcm', key, derive(secret, salt, 'Content-Encoding: nonce\0', 12));
+    open.setAuthTag(body.subarray(-16));
+    const text = open.update(body.subarray(86, -16), undefined, 'utf8') + open.final('utf8');
+    expect(text).toBe(`${JSON.stringify(PAYLOAD)}\u0002`);
   });
 
   it('counts every leg, and a gone browser is removed', async () => {

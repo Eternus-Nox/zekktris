@@ -32,7 +32,7 @@ import { useAppState } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
 import { Portal } from '../lib/Portal';
 import { X, Calendar, MapPin, Mic, ChevronLeft } from '../lib/icons';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from '../lib/router';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 
 interface MyEventItem {

@@ -3,6 +3,6 @@
   "compilerOptions": {
     "outDir": "dist"
   },
-  "include": ["src/**/*", "drizzle.config.ts"],
+  "include": ["src/**/*", "scripts/**/*"],
   "exclude": ["dist", "node_modules", "migrations"]
 }

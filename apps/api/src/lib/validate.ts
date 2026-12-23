@@ -1,31 +1,23 @@
 /**
  * validate
  * --------
- * Thin wrapper around @hono/zod-validator. Without this, validation failures
- * bypass our app-wide error handler and ship the bare ZodError shape to
- * clients — `{ success: false, error: { issues, name } }` — which doesn't
- * match our error envelope. Throwing makes the error pass through
- * `app.onError`, which our middleware re-formats into the standard
- * `{ error: { code, message, details } }` shape.
+ * Checks one part of a request with a zod schema and gives the route what the
+ * schema made of it:
  *
- * Usage:
- *   import { validate } from '../lib/validate';
  *   router.post('/x', validate('json', bodySchema), async (c) => {
  *     const body = c.req.valid('json');
  *     ...
  *   });
+ *
+ * A refusal is thrown, so that it goes through `app.onError` (middleware) and
+ * reaches clients in the same `{ error: { code, message, details } }` form as
+ * every other error.
  */
 
-import { zValidator } from '@hono/zod-validator';
-import type { ZodSchema } from 'zod';
+import type { ValidationTargets } from 'hono';
+import { validator } from 'hono/validator';
+import type { ZodSchema, output } from 'zod';
 
-type Target = 'json' | 'query' | 'param' | 'header' | 'form';
-
-export function validate<S extends ZodSchema>(target: Target, schema: S) {
-  return zValidator(target, schema, (result) => {
-    if (!result.success) {
-      // ZodError; caught by errorHandler and turned into VALIDATION_FAILED.
-      throw result.error;
-    }
-  });
+export function validate<T extends keyof ValidationTargets, S extends ZodSchema>(target: T, schema: S) {
+  return validator(target, (value): Promise<output<S>> => schema.parseAsync(value));
 }
