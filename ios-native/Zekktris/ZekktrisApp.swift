@@ -134,7 +134,9 @@ struct RootView: View {
                 RefreshCookieStore.capture()
             }
         }
-        .onChange(of: session.phase) { _, phase in
+        // The session is listed because the closures handed to the store below
+        // hold it weakly.
+        .onChange(of: session.phase) { [session] _, phase in
             switch phase {
             case .signedIn:
                 // The app lock, read LIVE: noteBecameActive() sets `locked`

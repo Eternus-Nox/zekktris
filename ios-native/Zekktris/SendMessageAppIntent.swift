@@ -53,10 +53,7 @@ struct SendMessageAppIntent: AppIntent {
         }
         if !recent.contains(dm.id) || sharedFirst {
             let fullName = dm.contactName ?? dm.name
-            try await requestConfirmation(
-                result: .result(dialog: "Send it to \(fullName)?"),
-                confirmationActionName: .send,
-            )
+            try await confirm("Send it to \(fullName)?")
         }
         // nil means the published entry predates the flag. Unknown is treated
         // as encrypted, never as plaintext.
@@ -71,6 +68,20 @@ struct SendMessageAppIntent: AppIntent {
         case .needsApp(let why), .failed(let why):
             return .result(dialog: "\(why)")
         }
+    }
+
+    /// Asks before anything is sent. "No" throws, which ends the intent.
+    private func confirm(_ question: IntentDialog) async throws {
+        if #available(iOS 18.0, *) {
+            try await requestConfirmation(actionName: .send, dialog: question)
+        } else {
+            try await confirmOnIOS17(question)
+        }
+    }
+
+    @diagnose(DeprecatedDeclaration, as: ignored, reason: "iOS 17 has no other way to ask in our own words")
+    private func confirmOnIOS17(_ question: IntentDialog) async throws {
+        try await requestConfirmation(result: .result(dialog: question), confirmationActionName: .send)
     }
 }
 

@@ -514,14 +514,15 @@ final class ShareComposer: ObservableObject {
             phase = .preparing(items.count > 1 ? Double(i) / Double(items.count) : nil)
             let input = MediaPrep.FileInput(url: item.url, filename: item.filename, contentType: item.contentType)
             let count = items.count
+            let report: @Sendable (Double) -> Void = { [weak self] fraction in
+                Task { @MainActor in
+                    // A late report must not pull a later phase back.
+                    guard case .preparing = self?.phase else { return }
+                    self?.phase = .preparing((Double(i) + fraction) / Double(count))
+                }
+            }
             let task = Task.detached(priority: .userInitiated) {
-                await MediaPrep.prepareFile(input, in: workDir, onProgress: { @Sendable fraction in
-                    Task { @MainActor [weak self] in
-                        // A late report must not pull a later phase back.
-                        guard case .preparing = self?.phase else { return }
-                        self?.phase = .preparing((Double(i) + fraction) / Double(count))
-                    }
-                })
+                await MediaPrep.prepareFile(input, in: workDir, onProgress: report)
             }
             prepTask = task
             let file = await task.value
@@ -579,12 +580,13 @@ final class ShareComposer: ObservableObject {
             files: prepared, key: target.isE2EE ? key : nil, caption: wireCaption,
             nonce: sendNonce, boundary: boundary, bodyURL: bodyURL)
         if target.isE2EE { phase = .encrypting(1, prepared.count) }
+        let report: @Sendable (Int, Int) -> Void = { [weak self] i, n in
+            Task { @MainActor in
+                if case .encrypting = self?.phase { self?.phase = .encrypting(i, n) }
+            }
+        }
         let task = Task.detached(priority: .userInitiated) {
-            try? ShareBodyPlan.write(plan, onFile: { @Sendable i, n in
-                Task { @MainActor [weak self] in
-                    if case .encrypting = self?.phase { self?.phase = .encrypting(i, n) }
-                }
-            })
+            try? ShareBodyPlan.write(plan, onFile: report)
         }
         writeTask = task
         let written = await task.value

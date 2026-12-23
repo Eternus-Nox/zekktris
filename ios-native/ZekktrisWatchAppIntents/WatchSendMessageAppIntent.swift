@@ -114,10 +114,7 @@ struct WatchSendMessageAppIntent: AppIntent {
         if WatchSiriNames.needsConfirmation(entityId: recipient.id, relayed: relayed, groups: groups) {
             // Logged before the question: a "No" ends perform by throwing.
             SiriBreadcrumbs.record(.appIntent, "perform", current ? "confirming" : "confirming-stale-name")
-            try await requestConfirmation(
-                result: .result(dialog: "Send it to \(fullName)?"),
-                confirmationActionName: .send,
-            )
+            try await confirm("Send it to \(fullName)?")
         }
         let answer = await WatchPokeAPI.sendMessageAnswer(
             baseURL: base, authorizations: authorizations, channelId: dm.id,
@@ -144,6 +141,20 @@ struct WatchSendMessageAppIntent: AppIntent {
         }
         // The name that was said, unless it no longer names this person.
         return .result(dialog: ok ? "Sent to \(current ? recipient.name : fullName)." : "That didn't send.")
+    }
+
+    /// Asks before anything is sent. "No" throws, which ends the intent.
+    private func confirm(_ question: IntentDialog) async throws {
+        if #available(watchOS 11.0, *) {
+            try await requestConfirmation(actionName: .send, dialog: question)
+        } else {
+            try await confirmOnWatchOS10(question)
+        }
+    }
+
+    @diagnose(DeprecatedDeclaration, as: ignored, reason: "watchOS 10 has no other way to ask in our own words")
+    private func confirmOnWatchOS10(_ question: IntentDialog) async throws {
+        try await requestConfirmation(result: .result(dialog: question), confirmationActionName: .send)
     }
 }
 
