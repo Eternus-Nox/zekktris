@@ -26,6 +26,8 @@ export interface Options {
 export class Twin {
   requests = 0;
   readonly found: string[] = [];
+  /** How often a kind of request got which answer. A story that is only refused shows little. */
+  readonly tally = new Map<string, number>();
   readonly world: World;
   readonly town: Town;
   private readonly first: boolean;
@@ -84,6 +86,9 @@ export class Twin {
     const { a: sideA, b: sideB } = this.sides;
     const now = Date.now();
     const [a, b] = await Promise.all([sideA.send(request), sideB.send(forB)]);
+    const why = (a.json as { error?: { message: string } } | undefined)?.error?.message ?? '';
+    const kind = `${request.method} ${request.path.replace(/\?.*/, '').replace(/\d{15,20}/g, ':id')} ${a.status} ${why.slice(0, 100)}`;
+    this.tally.set(kind, (this.tally.get(kind) ?? 0) + 1);
     const differences = this.comparison.answers(a, b, { a: now, b: now });
     const wrote = request.method !== 'GET' && a.status < 300;
     await Promise.all([sideA.settle(wrote), sideB.settle(wrote)]);

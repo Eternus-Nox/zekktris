@@ -10,7 +10,8 @@ type Work<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
 pub struct Route {
     pub method: Method,
     pub path: &'static str,
-    pub run: for<'a> fn(&'a Cx) -> Work<'a>,
+    /// `None`: Node answers, though another route here would fit as well.
+    pub run: Option<for<'a> fn(&'a Cx) -> Work<'a>>,
 }
 
 impl Route {
@@ -20,14 +21,12 @@ impl Route {
 }
 
 /// `GET "/api/v1/things/:thingId" => anyone(show)`: `anyone` finds out who
-/// asks, or refuses, and `show` is told.
+/// asks, or refuses, and `show` is told. `=> node` leaves it to Node.
 macro_rules! routes {
-    ($($method:ident $path:literal => $who:ident($route:path)),* $(,)?) => {
-        &[$($crate::routes::Route {
-            method: hyper::Method::$method,
-            path: $path,
-            run: |cx| Box::pin(async move { $route(cx, $who(cx).await?).await }),
-        }),*]
+    (@ node) => { None };
+    (@ $who:ident $route:path) => { Some(|cx| Box::pin(async move { $route(cx, $who(cx).await?).await })) };
+    ($($method:ident $path:literal => $who:ident $(($route:path))?),* $(,)?) => {
+        &[$($crate::routes::Route { method: hyper::Method::$method, path: $path, run: routes!(@ $who $($route)?) }),*]
     };
 }
 pub(crate) use routes;
@@ -45,7 +44,7 @@ impl Table {
 
     /// The route for a request, and what stands in its path for the names.
     pub fn find(&self, method: &Method, path: &str) -> Option<(&'static Route, Vec<(&'static str, String)>)> {
-        self.0.iter().filter(|r| r.method == *method).find_map(|r| Some((*r, names(r.path, path)?)))
+        self.0.iter().filter(|r| r.method == *method).find_map(|r| Some((*r, names(r.path, path)?))).filter(|(r, _)| r.run.is_some())
     }
 }
 
@@ -89,6 +88,8 @@ mod tests {
         GET "/users/2fa" => nobody(nothing),
         GET "/users/:userId/notes/:noteId" => nobody(nothing),
         PUT "/users/@me" => nobody(nothing),
+        PUT "/users/:userId" => nobody(nothing),
+        PUT "/users/@everyone" => node,
         GET "/notes/*text/ends" => nobody(nothing),
     ];
 
@@ -115,6 +116,8 @@ mod tests {
             assert_eq!(find(&format!("/notes/{text}/ends")), None, "{text}");
         }
         assert!(table.find(&Method::POST, "/users/@me").is_none());
+        assert!(table.find(&Method::PUT, "/users/@everybody").is_some());
+        assert!(table.find(&Method::PUT, "/users/@everyone").is_none());
     }
 
     #[test]

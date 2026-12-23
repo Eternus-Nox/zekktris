@@ -63,7 +63,7 @@ pub async fn change(route: &Route, cx: Cx) -> Answer {
 
 /// What there is to say. An error if something went wrong.
 async fn run(route: &Route, cx: &Arc<Cx>) -> Result<Reply, String> {
-    let run = route.run;
+    let run = route.run.ok_or("nothing here answers that")?;
     // As a task of its own: if it panics nothing else ends with it.
     let work = cx.tasks.run({
         let cx = cx.clone();

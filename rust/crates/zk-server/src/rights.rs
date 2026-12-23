@@ -2,9 +2,10 @@
 //! packages/shared/src/permissions.ts and apps/api/src/services/permissions.ts.
 
 use crate::lists::grouped;
-use crate::refusal::{Refusal, missing_permission, not_found};
+use crate::refusal::{Refusal, bad_request, missing_permission, not_found};
 use std::collections::{HashMap, HashSet};
 use tokio::try_join;
+use zk_core::bus::Audience;
 use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
@@ -16,8 +17,10 @@ pub struct Permission(i64, &'static str);
 pub const ADMINISTRATOR: Permission = Permission(1 << 0, "ADMINISTRATOR");
 pub const VIEW_CHANNEL: Permission = Permission(1 << 1, "VIEW_CHANNEL");
 pub const READ_MESSAGE_HISTORY: Permission = Permission(1 << 2, "READ_MESSAGE_HISTORY");
+pub const SEND_MESSAGES: Permission = Permission(1 << 3, "SEND_MESSAGES");
 pub const MANAGE_MESSAGES: Permission = Permission(1 << 4, "MANAGE_MESSAGES");
 pub const MANAGE_CHANNELS: Permission = Permission(1 << 10, "MANAGE_CHANNELS");
+pub const CREATE_INVITE: Permission = Permission(1 << 11, "CREATE_INVITE");
 pub const MANAGE_ROLES: Permission = Permission(1 << 12, "MANAGE_ROLES");
 pub const KICK_MEMBERS: Permission = Permission(1 << 13, "KICK_MEMBERS");
 pub const BAN_MEMBERS: Permission = Permission(1 << 14, "BAN_MEMBERS");
@@ -25,7 +28,9 @@ pub const MODERATE_MEMBERS: Permission = Permission(1 << 17, "MODERATE_MEMBERS")
 pub const MANAGE_GUILD: Permission = Permission(1 << 18, "MANAGE_GUILD");
 pub const VIEW_AUDIT_LOG: Permission = Permission(1 << 19, "VIEW_AUDIT_LOG");
 pub const MANAGE_WEBHOOKS: Permission = Permission(1 << 20, "MANAGE_WEBHOOKS");
+pub const MANAGE_EMOJIS: Permission = Permission(1 << 21, "MANAGE_EMOJIS");
 pub const MANAGE_INVITES: Permission = Permission(1 << 22, "MANAGE_INVITES");
+pub const MANAGE_EVENTS: Permission = Permission(1 << 32, "MANAGE_EVENTS");
 
 const ALL: i64 = (1 << 34) - 1;
 /// View, read, send, attach, embed, react, use emojis from elsewhere, mention
@@ -76,8 +81,7 @@ const MEMBER: Query = Query { name: "member", sql: "SELECT 1 FROM guild_members 
 
 /// To anyone else a server doesn't exist.
 pub async fn must_belong(db: &Connection, guild: Id, user: Id) -> Result<(), Refusal> {
-    let member = db.rows(&MEMBER, &[(&guild, Type::INT8), (&user, Type::INT8)]).await?;
-    if member.is_empty() { Err(not_found("Guild")) } else { Ok(()) }
+    if db.any(&MEMBER, [(&guild, Type::INT8), (&user, Type::INT8)]).await? { Ok(()) } else { Err(not_found("Guild")) }
 }
 
 row! {
@@ -180,6 +184,11 @@ impl Place {
     pub fn is_dm(&self) -> bool {
         self.guild_id.is_none() && ["dm", "group_dm"].contains(&self.kind.as_str())
     }
+
+    /// Everyone who sees it.
+    pub fn audience(&self) -> Audience {
+        Audience::Channel { channel_id: self.id, guild_id: self.guild_id, but_not: None }
+    }
 }
 
 row! {
@@ -267,6 +276,16 @@ pub async fn place(db: &Connection, channel: Id, user: Id) -> Result<Option<Plac
 /// The channel, also if it was deleted.
 pub async fn any_place(db: &Connection, channel: Id, user: Id) -> Result<Option<Place>, Failed> {
     Ok(places(db, &[channel], user).await?.pop())
+}
+
+/// A message in a forum or in a link nobody would ever see, and still the
+/// channel would count as unread.
+pub fn must_hold_messages(place: &Place) -> Result<(), Refusal> {
+    match place.kind.as_str() {
+        "guild_forum" => Err(bad_request("Forum channels only accept posts — use POST /channels/:forumId/posts")),
+        "guild_link" => Err(bad_request("Link channels are bookmarks — they don't carry messages")),
+        _ => Ok(()),
+    }
 }
 
 fn rights(f: &Found) -> i64 {

@@ -196,7 +196,8 @@ export async function markGuildRead(
         inArray(schema.channels.id, viewableChannelIds),
         isNotNull(schema.channels.lastMessageId),
       ),
-    );
+    )
+    .orderBy(schema.channels.id);
   if (channels.length === 0) return [];
   const updated = await db
     .insert(schema.readStates)
@@ -421,7 +422,7 @@ export async function clearAllMentions(
       .where(eq(schema.messageUserMentions.userId, userId)),
   ]);
 
-  return updated;
+  return updated.sort((a, b) => (a.channelId < b.channelId ? -1 : 1));
 }
 
 /**

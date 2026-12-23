@@ -196,7 +196,8 @@ export function town(world: World) {
     /** Only away from the keyboard, says an older app. */
     pete: person('pete', { status: 'idle', chosen_status: 'idle', chosen_status_auto: true, last_seen_at: w.at(-HOUR / 4) }),
     timo: person('timo', { allow_dms_from_server_members: true }),
-    otto: person('otto'),
+    /** Was muted for a while. */
+    otto: person('otto', { muted_at: w.at(-2 * HOUR), muted_until: w.at(-60_000) }),
     bea: person('bea', { dm_read_receipts_enabled: false }),
     dan: person('dan', { deleted_at: w.at(-60_000) }),
     kid: person('kid', { date_of_birth: '2012-06-01' }),
@@ -204,11 +205,13 @@ export function town(world: World) {
     stan: person('stan', { is_admin: true, staff_color: '#ff0000', staff_glow: true, show_subscription_tier: false }),
     moda: person('moda', { is_moderator: true, staff_color: '', staff_glow: true }),
     mute: person('mute', { muted_at: w.at(-60_000) }),
+    /** For a while. */
+    hush: person('hush', { muted_at: w.at(-60_000), muted_until: w.at(5 * HOUR) }),
     ban: person('ban', { banned_at: w.at(-60_000) }),
     /** Has signed out, with a token that is good for a while yet. */
     lena: person('lena'),
   };
-  const { olga, adam, mona, nick, nora, pete, timo, otto, bea, dan, kid, pam, stan, moda, mute, ban, lena } = people;
+  const { olga, adam, mona, nick, nora, pete, timo, otto, bea, dan, kid, pam, stan, moda, mute, hush, ban, lena } = people;
   w.redis.push(['SET', `zekktris:revoked:session:${lena.session}`, '1']);
   const key = `zkbot_${'k'.repeat(40)}${w.number}`;
   const hash = createHash('sha256').update(key).digest('hex');
@@ -240,7 +243,7 @@ export function town(world: World) {
   };
   const family = {
     gina: person('gina', { status: 'invisible', custom_status: 'watching' }),
-    gil: person('gil', { status: 'idle', custom_status: 'reading' }),
+    gil: person('gil', { status: 'idle', custom_status: 'reading', avatar_url: '/cdn/avatars/gil.webp' }),
     gus: person('gus'),
     kim: person('kim', { date_of_birth: born(15) }),
     /** 18 today. */
@@ -261,7 +264,7 @@ export function town(world: World) {
   for (const [guardian, child, status, initiated_by] of [
     [gina, kim, 'active', 'parent'], [gil, kim, 'active', 'child'], [pam, grown, 'active', 'parent'], [pam, almost, 'active', 'parent'],
     [pam, unsaid, 'active', 'parent'], [gus, unsaid, 'active', 'parent'], [gina, alone, 'pending', 'child'], [gil, alone, 'pending', 'parent'],
-    [gina, tiny, 'pending', 'parent'], [mona, toby, 'active', 'parent'], [bea, toby, 'active', 'parent'], [gina, almost, 'pending', 'child'], [pam, nora, 'revoked', 'parent'], [pam, otto, 'revoked', 'parent'],
+    [gina, tiny, 'pending', 'parent'], [mona, toby, 'active', 'parent'], [bea, toby, 'active', 'parent'], [gil, almost, 'pending', 'child'], [pam, nora, 'revoked', 'parent'], [pam, otto, 'revoked', 'parent'],
   ] as const) {
     w.add('parent_child_links', { parent_id: guardian.id, child_id: child.id, status, initiated_by, created_at: w.at(-HOUR) });
   }
@@ -269,7 +272,8 @@ export function town(world: World) {
   w.add('child_restrictions', { child_id: unsaid.id, ...no, allow_create_guild: false, dm_policy: 'none', filter_profanity: false });
   // From when somebody watched over them.
   w.add('child_restrictions', { child_id: alone.id, dm_policy: 'all', filter_profanity: false });
-  w.add('child_restrictions', { child_id: kim.id, allow_join_guilds: false, allow_messaging: false, dm_policy: 'all' });
+  w.add('child_restrictions', { child_id: kim.id, allow_join_guilds: false, allow_messaging: false, allow_video: false, dm_policy: 'all' });
+  w.add('child_restrictions', { child_id: toby.id, allow_stream: false });
   for (const [who, tier, source, expires_at] of [
     [olga, 'legend', 'gift', null], [adam, 'scout', 'founder', null], [mona, 'guardian', 'gift', w.at(-1000)], [stan, 'legend', 'gift', null], [timo, 'gold', 'gift', null],
     [pam, 'guardian', 'gift', w.at(HOUR)], [gina, 'scout', 'gift', null], [gil, 'legend', 'founder', null], [gus, 'guardian', 'founder', null], [almost, 'scout', 'gift', null],
@@ -296,6 +300,7 @@ export function town(world: World) {
     [timo, [], { communication_disabled_until: w.at(HOUR) }],
     [kid, []],
     [mute, []],
+    [hush, []],
     [ban, []],
     [bob, []],
     [dan, []],
@@ -381,6 +386,7 @@ export function town(world: World) {
     removed: said(nick, 'not to be seen', { deleted_at: w.at(-60_000) }),
     expired: said(nick, 'too late', { expire_after_seconds: 60, expires_at: w.at(-1000) }),
     expiring: said(nick, 'soon gone', { expire_after_seconds: 7200, expires_at: w.at(HOUR) }),
+    planted: said(nora, 'planting roses'),
   };
   w.attachment(messages.pictures, 'b.png', { width: 640, height: 480, thumbnail_url: '/cdn/t/b.webp' });
   w.attachment(messages.pictures, 'a "1" é.gif', { content_type: 'image/gif', size: 3_000_000_000 });
@@ -565,7 +571,7 @@ export function town(world: World) {
   const bots = [bob, owned('ofbanned', ban), owned('offreed', freed), owned('ofgone', dan), owned('ofbot', bob), owned('bannedbot', olga, { banned_at: w.at(-HOUR) }), owned('freedbot', olga, { banned_at: w.at(-HOUR), banned_until: w.at(-60_000) }), owned('gonebot', olga, { deleted_at: w.at(-HOUR) }), person('nobodysbot', { is_bot: true })];
   for (const bot of bots) {
     if (bot !== bob) w.member(garden, bot);
-    for (const [name, guild_id] of [['everywhere', null], ['here', garden], ['there', meadow]] as const) {
+    for (const [name, guild_id] of [['there', meadow], ['everywhere', null], ['here', garden]] as const) {
       w.add('bot_commands', { id: w.id(), bot_id: bot.id, guild_id, name, description: `Says "${name}"`, created_at: w.at(-HOUR) });
     }
   }
@@ -582,11 +588,14 @@ export function town(world: World) {
     off: event('Never', { status: 'canceled', creator_id: dan.id }),
     meadow: event('In the meadow', { guild_id: meadow }),
     lost: event('In a lost place', { guild_id: lost }),
+    tomorrow: event('Tomorrow', { start_at: w.at(24 * HOUR) }),
   };
-  for (let n = 0; n < 50; n++) event(`Day ${n}`, { start_at: w.at((100 - n) * HOUR) });
+  // More than are shown.
+  for (let n = 0; n < 50; n++) w.add('event_rsvps', { event_id: event(`Day ${n}`, { start_at: w.at((100 - n) * HOUR) }), user_id: nick.id, status: 'going' });
   for (const [which, who, status] of [
     [events.walk, nick, 'going'], [events.walk, nora, 'going'], [events.walk, mona, 'maybe'], [events.walk, dan, 'declined'], [events.walk, olga, 'going'],
     [events.club, nora, 'going'], [events.club, nick, 'maybe'], [events.talk, nick, 'declined'], [events.gone, nick, 'going'], [events.meadow, nick, 'maybe'],
+    [events.past, nick, 'going'], [events.off, nick, 'maybe'], [events.lost, nick, 'going'], [events.tomorrow, nick, 'going'], [events.walk, pam, 'going'],
   ] as const) {
     w.add('event_rsvps', { event_id: which, user_id: who.id, status, created_at: w.at(who === mona ? -2 * HOUR : -HOUR), updated_at: w.at(-60_000) });
   }
@@ -616,10 +625,12 @@ export function town(world: World) {
     silent: w.dm([nick, dan]),
     silentToo: w.dm([nick, ban]),
   };
-  for (const [dm, from, to] of [[dms.open, nora, nick], [dms.group, otto, nick], [dms.alone, nora, nora], [dms.blocked, timo, nora]] as const) {
+  for (const [dm, from, to] of [[dms.shy, nick, bea], [dms.open, nora, nick], [dms.group, otto, nick], [dms.alone, nora, nora], [dms.blocked, timo, nora]] as const) {
     w.add('message_user_mentions', { message_id: w.message(dm, from, `hello <@${to.id}>, and hello <#1>`), user_id: to.id });
   }
   w.message(dms.shy, nick, 'hello, your pet is hungry', { type: 'system_pet' });
+  // Where Bea isn't any more, and newer than what she may read.
+  w.add('message_user_mentions', { message_id: w.message(general, nora, `come back, <@${bea.id}>`), user_id: bea.id });
 
   // ── What people keep, have read, and are yet to say ──────────────────
   const read = [...Object.values(messages), secret, ...Object.values(forwards)];
@@ -661,12 +672,12 @@ export function town(world: World) {
     [dms.child, nick, kid], [dms.home, pam, kid], [dms.blocked, nora, timo], [dms.grown, nick, grown], [dms.unsaid, gus, unsaid], [dms.kim, nick, kim],
   ] as const) {
     poke(channel, a, b, 'wave');
-    poke(channel, b, a, 'wave');
+    poke(channel, b, a, channel === dms.kim ? 'fire' : 'wave');
   }
   for (const [owner, of, nickname] of [[nick, otto, 'é 🌷'], [nick, nora, 'No "no"'], [nora, nick, 'N']] as const) {
     w.add('dm_nicknames', { owner_id: owner.id, target_id: of.id, nickname });
   }
-  for (const [target_type, target_id, level] of [['channel', dms.open, 'all'], ['guild', garden, 'nothing'], ['channel', channels.general, 'mentions']] as const) {
+  for (const [target_type, target_id, level] of [['channel', dms.open, 'all'], ['guild', garden, 'nothing'], ['channel', channels.general, 'mentions'], ['guild', meadow, 'mentions']] as const) {
     w.add('notification_overrides', { user_id: nick.id, target_type, target_id, level });
   }
   w.add('dm_settings', { channel_id: dms.open, ttl_seconds_after_read: 7200 });

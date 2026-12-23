@@ -4,8 +4,9 @@
 use hyper::StatusCode;
 use serde::Serialize;
 use std::time::Duration;
-use zk_core::db::Failed;
+use zk_core::db::{Failed, Millis};
 use zk_core::json::Object;
+use zk_core::time;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -63,6 +64,15 @@ pub fn forbidden(message: &str) -> Refusal {
 pub fn missing_permission(names: &[&str]) -> Refusal {
     let details = Some(format!(r#"{{"required":["{}"]}}"#, names.join(r#"",""#)));
     Refusal { details, ..Refusal::new(StatusCode::FORBIDDEN, "MISSING_PERMISSIONS", "Missing required permissions") }
+}
+
+/// On the whole site, not in one server.
+pub fn muted(until: Option<Millis>) -> Refusal {
+    let (message, until) = match until {
+        Some(Millis(at)) => (format!("You're muted until {} and can't post or talk.", time::in_words(at)), format!(r#""{}""#, time::iso(at))),
+        None => ("You're muted and can't post or talk.".to_owned(), "null".to_owned()),
+    };
+    Refusal { details: Some(format!(r#"{{"until":{until}}}"#)), ..Refusal::new(StatusCode::FORBIDDEN, "INSTANCE_MUTED", message) }
 }
 
 /// `Channel` becomes "Channel not found".
@@ -130,6 +140,10 @@ mod tests {
         assert_eq!(wait.body(), r#"{"error":{"code":"RATE_LIMITED","message":"Too many requests","details":{"retryAfterSeconds":2}}}"#);
         assert_eq!((wait.wait, too_often(Duration::ZERO).wait), (Some(2), Some(1)));
         assert_eq!(not_found("Channel").body(), r#"{"error":{"code":"NOT_FOUND","message":"Channel not found"}}"#);
+        assert_eq!(
+            muted(Some(Millis(1_797_942_752_776))).body(),
+            r#"{"error":{"code":"INSTANCE_MUTED","message":"You're muted until Tue, 22 Dec 2026 12:32:32 GMT and can't post or talk.","details":{"until":"2026-12-22T12:32:32.776Z"}}}"#
+        );
         // What a query failed with is for the log alone.
         let failed = Refusal::from(Failed { query: "rights", code: "57014".into() });
         assert_eq!(failed.fault.as_deref(), Some("rights: 57014"));

@@ -19,6 +19,7 @@ const { values: options } = parseArgs({
     cover: { type: 'string', multiple: true, default: [] },
     show: { type: 'string', default: '20' },
     first: { type: 'boolean', default: false },
+    tally: { type: 'boolean', default: false },
   },
 });
 
@@ -76,6 +77,7 @@ try {
     console.log(`${found.length ? 'DIFFERENT' : 'the same '} ${story.name}: ${requests} requests, ${Date.now() - began} ms`);
     for (const one of found.slice(0, Number(options.show))) console.log(`  ${one}`);
     if (found.length > Number(options.show)) console.log(`  … and ${found.length - Number(options.show)} more`);
+    if (options.tally) for (const [kind, times] of [...twin.tally].sort()) console.log(`  ${String(times).padStart(5)} × ${kind}`);
     if (options.first && failed) break;
   }
   for (const column of comparison.clocks()) {

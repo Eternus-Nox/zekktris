@@ -94,7 +94,7 @@ const single: Story = {
     for (const who of [olga, nick, nora]) for (const path of [old, `${old}/reactions/z`]) await get(who, path);
     await get(nick, `/channels/${channels.general}/messages/${messages.poll}/reactions/${encodeURIComponent('🎉')}`);
     const liked = `/channels/${channels.general}/messages/${messages.liked}/reactions`;
-    for (const emoji of ['é', '👍👍', 'x'.repeat(64), 'x'.repeat(65), 'é'.repeat(40), '%', 'a/b', '.', '..', '%2e%2e', ' ', '+', '\u0000', ':wave:12', 'a?b', 'a;b', '1.5']) {
+    for (const emoji of ['é', '👍👍', 'x'.repeat(64), 'x'.repeat(65), `é${'x'.repeat(62)}`, `é${'x'.repeat(63)}`, 'é'.repeat(40), '%', 'a/b', '.', '..', '%2e%2e', ' ', '+', '\u0000', ':wave:12', 'a?b', 'a;b', '1.5']) {
       await get(nick, `${liked}/${encodeURIComponent(emoji)}`);
       await get(nick, `${liked}/${encodeURIComponent(encodeURIComponent(emoji))}`);
       await get(nick, `${liked}/${encodeURI(emoji)}`);
@@ -107,7 +107,7 @@ const looking: Story = {
   name: 'messages: looking for words',
   async tell({ get, town }) {
     const { nick, nora, garden, channels, dms, messages, thread } = town;
-    const words = ['hello', 'HELLO', 'numbers', '"number 5"', '"for number"', 'number -5', '-number', 'hello OR vote', 'the', ' ', '', "o'clock", '"', 'a & | ! ( : *', 'é', '🌷', '<b>', 'x'.repeat(200), 'x'.repeat(201), ' hello ', '\u00a0', 'soon'];
+    const words = ['hello', 'HELLO', 'rose', 'plants', 'numbers', '"number 5"', '"for number"', 'number -5', '-number', 'hello OR vote', 'the', ' ', '', "o'clock", '"', 'a & | ! ( : *', 'é', '🌷', '<b>', 'x'.repeat(200), 'x'.repeat(201), ' hello ', '\u00a0', 'soon'];
     for (const q of words.map(encodeURIComponent)) {
       for (const who of [nick, nora]) {
         for (const path of [`/channels/${channels.general}/messages`, `/channels/${channels.busy}/messages`, `/channels/${dms.shy}/messages`, `/guilds/${garden}/messages`, '/users/@me/dms']) await get(who, `${path}/search?q=${q}`);
@@ -127,7 +127,7 @@ const looking: Story = {
 const kept: Story = {
   name: 'messages: page after page of what was kept',
   async tell({ get, town }) {
-    const { nick, nora, otto, channels, messages, secret, dms } = town;
+    const { nick, nora, otto, bea, channels, messages, secret, dms } = town;
     for (const limit of [1, 3, 7, 100]) {
       for (const who of [nick, nora, otto]) {
         for (let cursor: string | null = ''; cursor !== null; ) {
@@ -136,6 +136,7 @@ const kept: Story = {
         }
       }
     }
+    for (const limit of [0, 101]) await get(nick, `/users/@me/saved?limit=${limit}`);
     const { json } = await get(nick, '/users/@me/saved?limit=2');
     const [at, id] = (json as { nextCursor: string }).nextCursor.split('_') as [string, string];
     for (const cursor of [at, `${at}_`, `${at}_0`, `${at}_${id}_1`, `${at}_x`, `${at}_-1`, `_${id}`, at.slice(0, 10), '2026', '1', '2026-02-30T00:00:00.000Z', '2026-13-01T00:00:00.000Z', `${at}_${'0'.repeat(80)}`, 'x'.repeat(81)]) {
@@ -145,7 +146,8 @@ const kept: Story = {
     for (const list of [ids, ids.toReversed(), [], ['x'], [` ${ids[0]} `, '', '-1', '1'.repeat(30), ids[1]!], ['1'.repeat(2000)], ['1'.repeat(2001)]]) {
       for (const who of [nick, nora]) await get(who, `/users/@me/saved/members?ids=${encodeURIComponent(list.join(','))}`);
     }
-    for (const query of [`before=${messages.poll}`, `before=${messages.poll}&limit=1`, 'limit=1', 'limit=3', 'limit=50', 'limit=51']) await get(nick, `/users/@me/mentions?${query}`);
+    for (const query of [`before=${messages.poll}`, `before=${messages.poll}&limit=1`, `before=${messages.mentions}`, 'limit=1', 'limit=3', 'limit=50', 'limit=51']) await get(nick, `/users/@me/mentions?${query}`);
+    for (const limit of [1, 2]) await get(bea, `/users/@me/mentions?limit=${limit}`);
     for (const channel of [channels.general, channels.busy, dms.open]) {
       const { json: files } = await get(nick, `/channels/${channel}/attachments?limit=3`);
       const last = (files as { attachments: Array<{ id: string }> }).attachments.at(-1)?.id ?? id;

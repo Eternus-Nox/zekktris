@@ -35,8 +35,9 @@ const closely: Story = {
 const pages: Story = {
   name: 'servers: page after page',
   async tell({ get, town }) {
-    const { olga, nick, mona, garden, roles, events } = town;
+    const { olga, nick, mona, garden, meadow, roles, events } = town;
     for (const query of ['limit=2', `after=${nick.id}`, `after=${nick.id}&limit=3`, 'limit=1000', 'limit=1001', 'after=0']) await get(nick, `/guilds/${garden}/members?${query}`);
+    await get(nick, `/guilds/${meadow}/members`);
     const { json } = await get(olga, `/guilds/${garden}/audit-log?limit=2`);
     const last = (json as { entries: Array<{ id: string }> }).entries.at(-1)!.id;
     const prefixes = ['member', 'member.', 'role', '%25', 'member_', 'x', '%5C', ''].map((text) => `actionPrefix=${text}`);

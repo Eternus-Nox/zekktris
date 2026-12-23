@@ -1250,7 +1250,8 @@ export async function startDisappearingTimers(
     });
   const started = updated
     .filter((r): r is typeof r & { expiresAt: Date } => r.expiresAt !== null)
-    .map((r) => ({ messageId: r.id, authorId: r.authorId, expiresAt: r.expiresAt }));
+    .map((r) => ({ messageId: r.id, authorId: r.authorId, expiresAt: r.expiresAt }))
+    .sort((a, b) => (a.messageId < b.messageId ? -1 : 1));
   const first = updated[0];
   // now() is the same for every row of one statement: recover it from any.
   const serverNow =

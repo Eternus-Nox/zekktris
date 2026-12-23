@@ -23,6 +23,16 @@ pub fn iso(unix_ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{ms:03}Z")
 }
 
+/// `Tue, 22 Dec 2026 07:05:09 GMT`, as JavaScript's `toUTCString` writes it.
+pub fn in_words(unix_ms: i64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let days = unix_ms.div_euclid(86_400_000);
+    let (year, month, day) = date(days);
+    let weekday = DAYS[days.rem_euclid(7) as usize];
+    format!("{weekday}, {day:02} {} {year:04} {} GMT", MONTHS[month as usize - 1], &iso(unix_ms)[11..19])
+}
+
 /// The other way round. `None` for a time written in another way, and for one
 /// that there isn't.
 pub fn from_iso(text: &str) -> Option<i64> {

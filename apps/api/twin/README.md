@@ -13,11 +13,12 @@ node --import @zekktris/tsconfig/run twin/run.ts --b-env RUST_AREAS=none        
   --only messages      # the stories with that in their name
   --cover routes/messages.ts   # then also: which lines of it no story has reached
   --first              # stop at the first difference
+  --tally              # how often each kind of request got which answer
 ```
 
 | File | |
 |---|---|
-| `stories/` | What is asked. A story has a town of its own and asks as the people in it |
+| `stories/` | What is asked. A story has a town of its own, may put `more` into it, and asks as the people in it |
 | `world.ts` | That town: one of everything. A case the code treats differently belongs in here |
 | `shake.ts` | One request again and again, each time with one thing wrong. Costs nothing: `{ shaken: true }` |
 | `side.ts` | One server with its database, its stand-in for Redis, its files. Triggers write down every change |

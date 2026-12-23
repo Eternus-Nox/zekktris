@@ -5,6 +5,7 @@ use crate::app::App;
 use crate::lists::{distinct, grouped, unless_none};
 use crate::people::{PublicUser, people};
 use crate::pictures::Pictures;
+use crate::rights::Place;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ use zk_core::row;
 row! {
     /// What the database says of a message by itself. The fields without a
     /// name in the apps are for us.
-    #[derive(Debug, Serialize)]
+    #[derive(Debug, Clone, Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Stored {
         pub id: Id,
@@ -79,9 +80,10 @@ macro_rules! there {
     };
 }
 
-/// The statement for [`Stored`] rows, around one that picks some of `messages`;
-/// `$more` is what is to come after the columns. What a forward says is the
-/// copy taken when it was made (see [`Forward`]).
+/// The statement for [`Stored`] rows, around one that picks some of `messages`,
+/// or changes them and returns them; `$more` is what is to come after the
+/// columns. What a forward says is the copy taken when it was made (see
+/// [`Forward`]).
 #[macro_export]
 macro_rules! stored_messages {
     ($picked:expr, $order:literal) => {
@@ -89,7 +91,10 @@ macro_rules! stored_messages {
     };
     ($picked:expr, $order:literal, $more:literal) => {
         concat!(
-            "SELECT m.id, m.channel_id, m.author_id, m.type::text AS kind, m.content, m.reply_to_id, m.pinned, m.edited_at, m.mentions_everyone,
+            "WITH m AS (",
+            $picked,
+            ")
+SELECT m.id, m.channel_id, m.author_id, m.type::text AS kind, m.content, m.reply_to_id, m.pinned, m.edited_at, m.mentions_everyone,
   ARRAY(SELECT user_id FROM message_user_mentions WHERE message_id = m.id ORDER BY user_id) AS mentioned_user_ids,
   ARRAY(SELECT role_id FROM message_role_mentions WHERE message_id = m.id ORDER BY role_id) AS mentioned_role_ids,
   m.embeds, m.sticker_id, m.forwarded_from_message_id, m.webhook_id, m.author_override_name, m.author_override_avatar,
@@ -103,9 +108,7 @@ macro_rules! stored_messages {
   coalesce(m.forwarded_created_at, source.created_at, m.created_at) AS source_created_at",
             $more,
             "
-FROM (",
-            $picked,
-            ") m
+FROM m
 LEFT JOIN polls poll ON poll.message_id = m.id
 LEFT JOIN messages source ON source.id = m.forwarded_from_message_id
 LEFT JOIN channels place ON place.id = source.channel_id
@@ -357,6 +360,25 @@ pub async fn messages(app: &App, db: &Connection, rows: Vec<Stored>, me: Id) -> 
             })
         })
         .collect()
+}
+
+const ONE: Query = Query {
+    name: "one message",
+    sql: stored_messages!(concat!("SELECT * FROM messages WHERE channel_id = $1 AND id = $2 AND ", there!("messages")), "m.id"),
+};
+
+pub async fn stored(db: &Connection, channel: Id, message: Id) -> Result<Option<Stored>, Failed> {
+    db.one(&ONE, [(&channel, Type::INT8), (&message, Type::INT8)]).await
+}
+
+/// Tells everyone in its channel that something about a message has changed.
+/// Not if it is gone meanwhile: the apps would show it again.
+pub async fn tell_how_it_looks(app: &App, db: &Connection, place: &Place, message: Id) -> Result<(), Failed> {
+    let stored = stored(db, place.id, message).await?;
+    if let Some(message) = messages(app, db, stored.into_iter().collect(), Id(0)).await?.first() {
+        app.publish("MESSAGE_UPDATE", &place.audience(), message);
+    }
+    Ok(())
 }
 
 /// A preview of a link, or what a webhook made. Whatever isn't there becomes

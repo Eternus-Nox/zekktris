@@ -3,8 +3,8 @@
 
 use crate::channels::{Channel, channel};
 use crate::refusal::{forbidden, not_found};
-use crate::request::{Answer, Cx, ok_with};
-use crate::rights::{MANAGE_ROLES, VIEW_CHANNEL, place, seen, view};
+use crate::request::{Answer, Cx, just_ok, ok_with};
+use crate::rights::{MANAGE_ROLES, SEND_MESSAGES, VIEW_CHANNEL, place, seen, view};
 use crate::routes::{Route, routes};
 use crate::signin::person;
 use crate::channels;
@@ -12,13 +12,14 @@ use serde::Serialize;
 use tokio::try_join;
 use zk_core::db::{Query, Type};
 use zk_core::id::Id;
-use zk_core::row;
+use zk_core::{row, time};
 
 pub const ROUTES: &[Route] = routes![
     GET "/api/v1/guilds/:guildId/channels" => person(list),
     GET "/api/v1/channels/:channelId" => person(show),
     GET "/api/v1/channels/:channelId/permissions" => person(overrides),
     GET "/api/v1/channels/:channelId/threads" => person(threads),
+    POST "/api/v1/channels/:channelId/typing" => person(typing),
 ];
 
 /// What is set on a category counts for the channels in it.
@@ -89,4 +90,37 @@ async fn threads(cx: &Cx, me: Id) -> Answer {
     }
     let threads: Vec<Channel> = db.all(&THREADS, [(&id, Type::INT8)]).await?;
     ok_with("threads", &threads)
+}
+
+/// Somebody invisible would give away that they are there. And in a DM nobody
+/// hears from someone they have blocked, or who has blocked them.
+const SHOWN: Query = Query {
+    name: "typing shown",
+    sql: "
+SELECT 1 FROM users u WHERE u.id = $2 AND u.status <> 'invisible' AND NOT EXISTS (
+  SELECT 1 FROM channels c JOIN dm_recipients other ON other.channel_id = c.id AND other.user_id <> $2
+  JOIN relationships r ON r.type = 'blocked' AND (r.user_id, r.target_id) IN (($2, other.user_id), (other.user_id, $2))
+  WHERE c.id = $1 AND c.type = 'dm'
+)",
+};
+
+async fn typing(cx: &Cx, me: Id) -> Answer {
+    #[derive(Serialize)]
+    struct TypingStart {
+        channel_id: Id,
+        guild_id: Option<Id>,
+        user_id: Id,
+        /// In seconds.
+        timestamp: u64,
+    }
+    let id = cx.path_id("channelId")?;
+    let db = cx.db.connection().await?;
+    let (place, shown) = try_join!(place(&db, id, me), db.any(&SHOWN, [(&id, Type::INT8), (&me, Type::INT8)]))?;
+    let place = place.filter(|p| p.guild_id.is_some() || p.is_dm() && p.belongs).ok_or_else(|| not_found("Channel"))?;
+    place.rights.must(SEND_MESSAGES)?;
+    if shown {
+        let event = TypingStart { channel_id: id, guild_id: place.guild_id, user_id: me, timestamp: time::unix_ms() / 1000 };
+        cx.publish("TYPING_START", &place.audience(), &event);
+    }
+    just_ok()
 }

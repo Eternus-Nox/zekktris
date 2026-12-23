@@ -137,6 +137,7 @@ async fn direct(client: &Client) -> Result<bool, Error> {
     Ok(told.ok() == Some(rows[0].try_get(0)?))
 }
 
+#[derive(Default)]
 struct Slot {
     line: Mutex<Option<Arc<Line>>>,
     busy: AtomicUsize,
@@ -219,6 +220,9 @@ impl Drop for Connection {
 
 /// Where the database is, and as what it knows us.
 pub fn address(url: &str, name: &str) -> Result<Config, &'static str> {
+    // Node takes a password with an @ in it as it is, the library only as %40.
+    let login = url.split(['/', '?']).nth(2).and_then(|place| place.rsplit_once('@')).map_or("", |(login, _)| login);
+    let url = url.replacen(login, &login.replace('@', "%40"), 1);
     let mut config: Config = url.parse().map_err(|_| "not a Postgres address")?;
     if config.get_ssl_mode() == SslMode::Require {
         return Err("a connection over TLS (sslmode=require) is not supported yet");
@@ -230,8 +234,7 @@ pub fn address(url: &str, name: &str) -> Result<Config, &'static str> {
 impl Db {
     /// Keeps `size` connections open from here on, on the current runtime.
     pub fn start(config: &Config, size: usize) -> Db {
-        let slot = || Slot { line: Mutex::default(), busy: AtomicUsize::new(0), broken: Notify::new() };
-        let db = Db { slots: (0..size).map(|_| slot()).collect(), connected: Arc::default(), transactions: None };
+        let db = Db { slots: (0..size).map(|_| Slot::default()).collect(), connected: Arc::default(), transactions: None };
         for at in 0..size {
             tokio::spawn(db.clone().keep(config.clone(), at));
         }
@@ -341,6 +344,10 @@ impl Db {
     pub async fn run<const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<(), Failed> {
         self.connection().await?.run(query, params).await
     }
+
+    pub async fn any<const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<bool, Failed> {
+        self.connection().await?.any(query, params).await
+    }
 }
 
 impl Connection {
@@ -372,6 +379,11 @@ impl Connection {
     /// For what it does, not for what it answers.
     pub async fn run<const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<(), Failed> {
         self.rows(query, &params).await.map(drop)
+    }
+
+    /// Whether anything comes back.
+    pub async fn any<const N: usize>(&self, query: &Query, params: [Param<'_>; N]) -> Result<bool, Failed> {
+        Ok(!self.rows(query, &params).await?.is_empty())
     }
 
     pub async fn rows(&self, query: &Query, params: Params<'_>) -> Result<Vec<Row>, Failed> {
@@ -521,6 +533,11 @@ mod tests {
         assert!(address("postgres://u:p@db/d?sslmode=disable", "x").is_ok());
         assert!(address("postgres://u:p@db/d?sslmode=require", "x").unwrap_err().contains("TLS"));
         assert!(address("mysql://x", "x").is_err());
+        for (url, password) in [("postgres://u:p@ss@db/d", "p@ss"), ("postgres://u:%40@@db:5432", "@@"), ("postgres://u:p@db/d?application_name=a@b", "p")] {
+            let config = address(url, "x").unwrap();
+            assert_eq!(config.get_password(), Some(password.as_bytes()));
+            assert_eq!(config.get_hosts(), [tokio_postgres::config::Host::Tcp("db".into())]);
+        }
     }
 
     #[tokio::test]

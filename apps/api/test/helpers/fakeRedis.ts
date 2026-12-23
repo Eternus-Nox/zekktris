@@ -514,6 +514,14 @@ const SCRIPTS = new Map<string, Script>([
       return spent > Number(cap) ? 0 : 1;
     },
   ],
+  // rust/crates/zk-server/src/ids.rs: keep the lease, if it is still ours
+  [
+    fold(`if redis.call('get', KEYS[1]) == ARGV[1] then
+            return redis.call('pexpire', KEYS[1], ARGV[2])
+          end
+          return 0`),
+    (call, key, [mine, ms]) => (call('GET', key) === mine ? call('PEXPIRE', key, ms!) : 0),
+  ],
 ]);
 
 /** The command at the front of `bytes`, or null while part of it is missing. */
