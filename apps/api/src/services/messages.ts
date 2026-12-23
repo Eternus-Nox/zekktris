@@ -16,7 +16,7 @@
  */
 
 import { and, asc, desc, eq, exists, gt, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm';
-import { db, schema } from '../db';
+import { db, schema, searchDb } from '../db';
 import { errors } from '../errors';
 import { log } from '../log';
 import { nextSnowflake } from '../snowflake';
@@ -39,6 +39,12 @@ export type DbHandle = Omit<Database, '$client'>;
  */
 export function notExpired(): SQL {
   return sql`(${schema.messages.expiresAt} IS NULL OR ${schema.messages.expiresAt} > now())`;
+}
+
+/** What somebody typed, as Postgres looks for it. Ten dashes are a line: it
+ *  would take each for a "not", and gives up after 32 of them. */
+export function searchFor(typed: string): SQL {
+  return sql`websearch_to_tsquery('english', regexp_replace(${typed}, '(-[[:space:]!&|()]*){10,}', ' ', 'g'))`;
 }
 
 // ── Slowmode ───────────────────────────────────────────────────────────────
@@ -1542,7 +1548,7 @@ export async function searchMessages(
   ];
   if (trimmed.length > 0) {
     conds.push(
-      sql`to_tsvector('english', ${schema.messages.content}) @@ websearch_to_tsquery('english', ${trimmed})`,
+      sql`to_tsvector('english', ${schema.messages.content}) @@ ${searchFor(trimmed)}`,
     );
   }
   if (filters.authorId !== undefined) conds.push(eq(schema.messages.authorId, filters.authorId));
@@ -1550,7 +1556,7 @@ export async function searchMessages(
   if (filters.before !== undefined) conds.push(lt(schema.messages.id, filters.before));
   if (filters.after !== undefined) conds.push(gt(schema.messages.id, filters.after));
 
-  return db
+  return searchDb
     .select()
     .from(schema.messages)
     .where(and(...conds))
@@ -1618,14 +1624,14 @@ export async function searchDirectMessages(
   ];
   if (trimmed.length > 0) {
     conds.push(
-      sql`to_tsvector('english', ${schema.messages.content}) @@ websearch_to_tsquery('english', ${trimmed})`,
+      sql`to_tsvector('english', ${schema.messages.content}) @@ ${searchFor(trimmed)}`,
     );
   }
   if (filters.authorId !== undefined) conds.push(eq(schema.messages.authorId, filters.authorId));
   if (filters.before !== undefined) conds.push(lt(schema.messages.id, filters.before));
   if (filters.after !== undefined) conds.push(gt(schema.messages.id, filters.after));
 
-  return db
+  return searchDb
     .select()
     .from(schema.messages)
     .where(and(...conds))

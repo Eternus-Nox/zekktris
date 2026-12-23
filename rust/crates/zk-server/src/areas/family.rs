@@ -51,7 +51,7 @@ SELECT l.parent_id = $1 AS of_guardian, l.status = 'active' AS active, l.initiat
   CASE WHEN l.child_id = $1 AND l.status = 'pending' AND l.initiated_by = 'child' THEN u.email END AS email,
   u.id, u.username, u.display_name, u.avatar_url,
   CASE WHEN u.status = 'invisible' THEN 'offline' ELSE u.status::text END AS status,
-  CASE WHEN u.status <> 'invisible' THEN u.custom_status END AS custom_status
+  CASE WHEN u.status NOT IN ('offline', 'invisible') THEN u.custom_status END AS custom_status
 FROM parent_child_links l JOIN users u ON u.id = CASE WHEN l.parent_id = $1 THEN l.child_id ELSE l.parent_id END
 WHERE (l.parent_id = $1 OR l.child_id = $1) AND l.status IN ('pending', 'active')
 ORDER BY l.created_at, u.id",

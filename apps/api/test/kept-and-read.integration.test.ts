@@ -7,8 +7,10 @@ import { signAccessToken } from '../src/auth/tokens';
 import { db, schema } from '../src/db';
 import { errorHandler } from '../src/middleware';
 import { usersRouter } from '../src/routes/users';
-import { backfillPendingDeliveries } from '../src/services/dms';
-import { addMember, cleanupAll, createChannel, createDmChannel, createGuild, createMessage, createUser } from './seed';
+import { backfillPendingDeliveries, markMessageDelivered } from '../src/services/dms';
+import { seedGuildReadOnJoin } from '../src/services/readStates';
+import { saveMessage } from '../src/services/savedMessages';
+import { addMember, addOverride, cleanupAll, createChannel, createDmChannel, createGuild, createMessage, createUser } from './seed';
 import { closeDb, probeDb } from './db-available';
 
 const dbReady = await probeDb();
@@ -86,6 +88,34 @@ describe.runIf(dbReady)('what someone keeps and has read', () => {
     expect((await get('/saved')).body.items).toHaveLength(0);
   });
 
+  it('keeps and shows nothing of a channel whose history they may not read', async () => {
+    const [owner, me] = [await createUser(), await createUser()];
+    const { guild, channel } = await serverWith(owner, me);
+    const [first, last] = [await createMessage(channel, { content: 'first' }), await createMessage(channel, { content: 'last' })];
+    await saveMessage(me, first);
+    const get = await signedIn(me);
+    expect((await get('/saved')).body.items).toHaveLength(1);
+    await addOverride(channel, 'role', guild, 0n, P.READ_MESSAGE_HISTORY);
+    expect((await get('/saved')).body.items).toHaveLength(0);
+    await expect(saveMessage(me, last)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('says nothing to whoever joins of the channels they do not see', async () => {
+    const [owner, me] = [await createUser(), await createUser()];
+    const { guild, channel } = await serverWith(owner);
+    const hidden = await createChannel(guild);
+    await addOverride(hidden, 'role', guild, 0n, P.VIEW_CHANNEL);
+    for (const id of [channel, hidden]) await db.update(schema.channels).set({ lastMessageId: await createMessage(id) }).where(eq(schema.channels.id, id));
+    await addMember(guild, me);
+    await seedGuildReadOnJoin(db, guild, me);
+    const get = await signedIn(me);
+    const told = async () => (await get('/read-states')).body.readStates.map((state: { channelId: string }) => state.channelId);
+    expect(await told()).toEqual([String(channel)]);
+    // Shown to them later, it has no old messages to catch up on.
+    await addOverride(hidden, 'member', me, P.VIEW_CHANNEL, 0n);
+    expect(await told()).toEqual([String(channel), String(hidden)]);
+  });
+
   it('takes nothing in the name of someone who is mentioned for a mention', async () => {
     const [me, other] = [await createUser(), await createUser()];
     await db.update(schema.users).set({ displayName: '<#1> <@&2> $& <@3>' }).where(eq(schema.users.id, other));
@@ -113,5 +143,16 @@ describe.runIf(dbReady)('what someone keeps and has read', () => {
     const stamped = (await told.both).flatMap((device) => device.stamped.map(({ messageId }) => String(messageId)));
     expect(stamped).toHaveLength(written.size);
     expect(new Set(stamped)).toEqual(written);
+  });
+
+  it('says "delivered" of nobody who is Invisible: that would tell that they are there', async () => {
+    const [me, other] = [await createUser(), await createUser()];
+    const messageId = await createMessage(await createDmChannel([me, other]), { authorId: other });
+    const choose = (chosenStatus: 'invisible' | 'online') => db.update(schema.users).set({ chosenStatus }).where(eq(schema.users.id, me));
+    await choose('invisible');
+    expect((await markMessageDelivered(messageId, me)).stamped).toBe(false);
+    expect((await backfillPendingDeliveries(me)).stamped).toEqual([]);
+    await choose('online');
+    expect((await backfillPendingDeliveries(me)).stamped).toMatchObject([{ messageId }]);
   });
 });

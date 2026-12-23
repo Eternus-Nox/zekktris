@@ -58,7 +58,7 @@ const pages: Story = {
 const discovery: Story = {
   name: 'servers: to join',
   async tell({ get, town }) {
-    const texts = ['', '%20', 'meadow', 'MEADOW', 'flower', '100%25', '_', 'come_in', '%5C', 'pond', 'nothing', '%20pond%20', '%C3%A9'].map((q) => `q=${q}`);
+    const texts = ['', '%20', 'meadow', 'MEADOW', 'flower', '100%25', '_', 'come_in', '%5C', 'pond', 'nothing', '%20pond%20', '%C3%A9', 'x'.repeat(200), 'x'.repeat(201)].map((q) => `q=${q}`);
     const categories = ['Music', 'music', '%20Music%20', 'Other', 'Gaming', 'Nothing', ''].map((category) => `category=${category}`);
     for (const query of ['', ...texts, ...categories, 'q=meadow&category=Music', 'q=pond&category=Other', 'offset=1', 'offset=24', 'offset=100000', 'offset=9007199254740991']) {
       await get(town.nick, `/discovery?${query}`);

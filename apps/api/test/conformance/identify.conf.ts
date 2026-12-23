@@ -257,6 +257,19 @@ describe('READY', () => {
     expect(await seenBy(A)).toEqual(unordered([inVoice(O, vault, G1), ...everybodySees]));
   });
 
+  it("D3 has no read state of a channel one can't see", async () => {
+    const { A, B, staff } = await createCast();
+    for (const user of [A, B]) {
+      await sql`INSERT INTO read_states (user_id, channel_id, last_message_id) VALUES (${user}, ${staff}, 7)`;
+    }
+    const readBy = async (userId: bigint) =>
+      (await world.connect(userId)).events('READY')[0]!.d.read_state;
+    expect(await readBy(A)).toEqual([
+      { channelId: String(staff), lastMessageId: '7', mentionCount: 0 },
+    ]);
+    expect(await readBy(B)).toEqual([]);
+  });
+
   it('D4 has empty lists for a new account, not null', async () => {
     const client = await world.connect(await createUser());
     expect(client.events('READY')[0]!.d).toMatchObject({

@@ -1,5 +1,6 @@
 //! "Delivered" under a direct message: noted when one of the recipient's
-//! devices has it, and told to its author.
+//! devices has it, and told to its author. Not while the recipient is
+//! Invisible: it would tell that they are there. A later sign-in catches up.
 
 use crate::bus::{Audience, Event};
 use zk_core::id::Id;
@@ -18,17 +19,21 @@ const WANTS_RECEIPTS: Query =
 const DELIVERED: Query = Query {
     name: "delivered",
     sql: "UPDATE messages SET delivered_at = now() WHERE id = $1 AND delivered_at IS NULL \
-          AND (author_id <> $2 OR author_id IS NULL) RETURNING id",
+          AND (author_id <> $2 OR author_id IS NULL) \
+          AND NOT EXISTS (SELECT 1 FROM users WHERE id = $2 AND chosen_status = 'invisible') RETURNING id",
 };
-/// The newest that waited for someone, all at once.
+/// The newest that waited for someone, all at once. Two of their devices may
+/// ask at the same moment: the second waits for the first, hence the condition
+/// twice.
 const ALL_DELIVERED: Query = Query {
     name: "all delivered",
     sql: "WITH pending AS (SELECT m.id FROM messages m \
           JOIN dm_recipients dr ON dr.channel_id = m.channel_id AND dr.user_id = $1 \
           JOIN channels c ON c.id = m.channel_id AND c.type = 'dm' \
+          JOIN users me ON me.id = $1 AND me.chosen_status <> 'invisible' \
           WHERE m.delivered_at IS NULL AND m.deleted_at IS NULL AND (m.author_id IS NULL OR m.author_id <> $1) \
           ORDER BY m.id DESC LIMIT 500) \
-          UPDATE messages SET delivered_at = now() WHERE id IN (SELECT id FROM pending) \
+          UPDATE messages SET delivered_at = now() WHERE id IN (SELECT id FROM pending) AND delivered_at IS NULL \
           RETURNING id, channel_id, author_id",
 };
 const STATUSES: Query = Query { name: "friends' statuses", sql: "SELECT id, status::text FROM users WHERE id = ANY($1)" };
@@ -81,7 +86,7 @@ impl Shard {
         }
     }
 
-    /// The same when a client is back in its session and missed something.
+    /// The same when a client that was here before has missed something.
     pub async fn dms_arrived_after_resume(self: &Rc<Self>, user: i64) {
         if let Ok(receipts) = self.wants_receipts(user).await {
             self.dms_arrived(user, receipts).await;
@@ -113,5 +118,99 @@ impl Shard {
             let data = format!(r#"{{"user_id":"{friend}","status":"{}","guild_id":null}}"#, status.name());
             self.tell(id, "PRESENCE_UPDATE", &data, Keep::No);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conn::Conn;
+    use crate::hub::{Device, Session, Snapshot};
+    use crate::presence::tests::shard;
+    use crate::request::Identify;
+    use crate::shard::SignIn;
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::LocalSet;
+    use tokio::time::{sleep, timeout};
+    use zk_core::db;
+    use zk_core::token::Claims;
+
+    #[tokio::test]
+    async fn two_devices_at_once_are_one_delivery() {
+        let rows = "WITH u AS (INSERT INTO users (id, email, username, display_name, password_hash) \
+                VALUES (201, '201', '201', '', ''), (202, '202', '202', '', '') ON CONFLICT DO NOTHING), \
+            c AS (INSERT INTO channels (id, type) VALUES (203, 'dm') ON CONFLICT DO NOTHING), \
+            r AS (INSERT INTO dm_recipients (channel_id, user_id) VALUES (203, 201), (203, 202) ON CONFLICT DO NOTHING) \
+            INSERT INTO messages (id, channel_id, author_id) VALUES (204, 203, 202) \
+            ON CONFLICT (id) DO UPDATE SET delivered_at = NULL";
+        let Some((shard, mut events)) = shard(rows).await else { return };
+        // Someone holds the message until both have found it waiting.
+        let other = Db::start(&db::for_tests().unwrap(), 1).connection().await.unwrap();
+        for sql in ["BEGIN", "SELECT FROM messages WHERE id = 204 FOR UPDATE"] {
+            other.rows(&Query { name: "hold", sql }, &[]).await.unwrap();
+        }
+        let let_go = async {
+            sleep(Duration::from_millis(200)).await;
+            other.rows(&Query { name: "let go", sql: "COMMIT" }, &[]).await.unwrap();
+        };
+        tokio::join!(shard.dms_arrived(201, true), shard.dms_arrived(201, true), let_go);
+        events.bring(r#""message_ids":["204"]"#).await;
+        let second = timeout(Duration::from_millis(100), events.bring("MESSAGE_DELIVERED"));
+        assert!(second.await.is_err());
+    }
+
+    /// Its first try to come back may have broken off after the RESUME was
+    /// refused, so this one looks like any other.
+    #[tokio::test]
+    async fn an_iphone_that_signs_in_learns_how_its_friends_are() {
+        let rows = "WITH u AS (INSERT INTO users (id, email, username, display_name, password_hash, status) \
+                VALUES (301, '301', '301', '', '', 'offline'), (302, '302', '302', '', '', 'dnd') ON CONFLICT DO NOTHING), \
+            s AS (INSERT INTO sessions (id, user_id, refresh_token_hash, expires_at) \
+                VALUES (303, 301, '303', now()) ON CONFLICT DO NOTHING) \
+            INSERT INTO relationships (user_id, target_id, type) VALUES (301, 302, 'friend') ON CONFLICT DO NOTHING";
+        let Some((shard, _)) = shard(rows).await else { return };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut phone = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let stream = listener.accept().await.unwrap().0;
+        let conn = Conn::new(stream, Ipv4Addr::LOCALHOST.into(), false, shard.flushing.clone(), 0, u64::MAX);
+        conn.signing();
+        let ask = SignIn::New(Identify { token: None, active: None, device: Some("ios".into()) });
+        let sign_in = async {
+            shard.finish_sign_in(conn, Claims { user: 301, sign_in: 303 }, ask).await;
+            let mut told = Vec::new();
+            while !String::from_utf8_lossy(&told).contains(r#"{"user_id":"302","status":"dnd","guild_id":null}"#) {
+                phone.read_buf(&mut told).await.unwrap();
+            }
+        };
+        timeout(Duration::from_secs(5), LocalSet::new().run_until(sign_in)).await.expect("told of the friend");
+    }
+
+    /// Messages on the bus were missed: one of them may have been about a
+    /// direct message.
+    #[tokio::test]
+    async fn loading_a_session_again_finds_what_waited() {
+        let rows = "WITH u AS (INSERT INTO users (id, email, username, display_name, password_hash) \
+                VALUES (401, '401', '401', '', ''), (402, '402', '402', '', '') ON CONFLICT DO NOTHING), \
+            s AS (INSERT INTO sessions (id, user_id, refresh_token_hash, expires_at) \
+                VALUES (403, 401, '403', now()) ON CONFLICT DO NOTHING), \
+            c AS (INSERT INTO channels (id, type) VALUES (404, 'dm') ON CONFLICT DO NOTHING), \
+            r AS (INSERT INTO dm_recipients (channel_id, user_id) VALUES (404, 401), (404, 402) ON CONFLICT DO NOTHING) \
+            INSERT INTO messages (id, channel_id, author_id) VALUES (405, 404, 402) \
+            ON CONFLICT (id) DO UPDATE SET delivered_at = NULL";
+        let Some((shard, mut events)) = shard(rows).await else { return };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let conn = Conn::new(stream, Ipv4Addr::LOCALHOST.into(), false, Rc::default(), 0, u64::MAX);
+        let (who, device) = (Claims { user: 401, sign_in: 403 }, Device { active: true, reports: true, may_set_away: false, phone: false, ios: false });
+        let id = shard.hub.borrow_mut().add(Session::new(who.user, who.sign_in, "s".into(), conn.clone(), device, Snapshot::default()));
+        conn.live(id, 0);
+        let load = async {
+            shard.load_again(id, who).await.unwrap();
+            events.bring(r#""message_ids":["405"]"#).await;
+        };
+        LocalSet::new().run_until(load).await;
     }
 }

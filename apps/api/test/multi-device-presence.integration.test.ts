@@ -1014,6 +1014,22 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     await phone.close();
   });
 
+  it('turning invisible looks like leaving: "last online" is that moment, and stays it', async () => {
+    const u = await createUser();
+    const phone = await connect(u, { active: true });
+    await expectStatus(u, 'online');
+    // Hours ago, as when they had connected then.
+    await db.update(schema.users).set({ lastSeenAt: new Date('2026-01-02T03:04:05Z') }).where(eq(schema.users.id, u));
+    const turned = Date.now();
+    await patchStatus(await tokenFor(u), 'invisible', 'manual');
+    await expectStatus(u, 'invisible');
+    const { lastSeenAt } = await row(u);
+    expect(lastSeenAt!.getTime()).toBeGreaterThanOrEqual(turned);
+    await phone.close();
+    await sleep(VOICE_GRACE_MS + 300);
+    expect((await row(u)).lastSeenAt).toEqual(lastSeenAt);
+  });
+
   it('dropping Invisible while disconnected reads offline and does not stamp "last online"', async () => {
     const u = await createUser();
     const frozen = new Date('2026-01-02T03:04:05Z');

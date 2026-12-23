@@ -285,10 +285,16 @@ impl Shard {
         self.keep_for_sign_ins(number, signal);
         match signal {
             Signal::GuildAdd { user, guild, channels } => {
+                // A later message says that they are gone. If everyone waited
+                // for each of them, someone who joins and leaves without end
+                // would hold the others up more and more.
+                if self.all.guilds.has_left_since(*guild, *user, number) {
+                    return;
+                }
                 // The API read this list before it sent the signal. If who
-                // sees what changed at about the same time, or someone left,
-                // the list may be from before that.
-                let doubtful = self.all.guilds.is_doubtful(*guild);
+                // sees what changed at about the same time, or they left, the
+                // list may be from before that.
+                let doubtful = self.all.guilds.is_doubtful(*guild, *user);
                 let needs = if doubtful { number } else { 0 };
                 let seat = Seat { view: View::new(channels.clone()), read_at: number - 1, needs };
                 self.hub.borrow_mut().guild_add(*user, *guild, &seat);
@@ -323,7 +329,7 @@ impl Shard {
                     spawn_local(self.clone().dm_arrived(*message, *channel, *author, *recipient));
                 }
             }
-            Signal::Tick => {}
+            Signal::Tick { .. } => {}
         }
     }
 
@@ -458,6 +464,9 @@ impl Shard {
         self.flushing.now();
         self.let_go(&conn);
         self.conns.borrow_mut().remove(&Rc::as_ptr(&conn));
+        if moving.is_none() {
+            conn.hang_up();
+        }
         if let Some((to, who, ask)) = moving {
             let (from, may_set_away, tried_to_resume) = (conn.from, conn.may_set_away, conn.tried_to_resume.get());
             let (opened_ms, sign_in_by) = (conn.opened_ms, conn.sign_in_by());
@@ -530,6 +539,7 @@ impl Shard {
             // Nothing counts any more but the answer to our close.
             let answered = matches!(incoming, Incoming::Close(_));
             if answered {
+                conn.flush(); // it may have sent its own first
                 conn.cut();
             }
             return Next::Then(if answered { Then::Stop } else { Then::GoOn });
@@ -803,4 +813,110 @@ async fn write_and_close(stream: TcpStream, answer: Vec<u8>) {
         Some(())
     })
     .await;
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::guilds::Guilds;
+    use crate::health::Step;
+    use crate::hub::{Device, Session, Snapshot};
+    use std::net::Ipv4Addr;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::task::LocalSet;
+    use zk_core::{db, redis};
+
+    /// One that reaches neither Postgres nor Redis.
+    pub fn shard() -> Rc<Shard> {
+        let set = |name: &str| {
+            let value = match name {
+                "DATABASE_URL" => "postgres://nobody@127.0.0.1:1/none",
+                "REDIS_URL" => "redis://127.0.0.1:1",
+                "JWT_SECRET" => "0123456789abcdef0123456789abcdef",
+                "GATEWAY_IDENTIFIES_PER_MINUTE_PER_USER" => "0",
+                _ => return None,
+            };
+            Some(value.to_owned())
+        };
+        let config = Config::read(set).unwrap();
+        let database = db::Db::start(&db::address(&config.database_url, "tests").unwrap(), 1);
+        let cache = redis::Redis::start(redis::Address::parse(&config.redis_url).unwrap());
+        let guilds = Guilds::start(database.clone(), Arc::default());
+        let timing = Default::default();
+        let all = Common::new(config, timing, String::new(), database, cache, guilds, Arc::default(), 9);
+        all.health.at(Step::Running);
+        Shard::new(0, Arc::new(all))
+    }
+
+    const REQUEST: &[u8] = b"GET /gateway HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    const CLOSE: &[u8] = &[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8];
+
+    /// The frame of a message of more than 125 bytes.
+    fn text(message: &str) -> Vec<u8> {
+        let [.., high, low] = message.len().to_be_bytes();
+        [&[0x81, 0xfe, high, low, 0, 0, 0, 0], message.as_bytes()].concat()
+    }
+
+    /// All a client is told that connects and sends these, one after the other.
+    async fn answers_to(sent: &[&[u8]]) -> String {
+        let told = async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            spawn_local(shard().welcome(stream, peer));
+            for bytes in [REQUEST].iter().chain(sent) {
+                client.write_all(bytes).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let mut told = Vec::new();
+            let end = timeout(Duration::from_secs(5), client.read_to_end(&mut told)).await;
+            end.expect("the connection ends").unwrap();
+            String::from_utf8_lossy(&told).into_owned()
+        };
+        LocalSet::new().run_until(told).await
+    }
+
+    #[tokio::test]
+    async fn a_refusal_arrives_though_the_client_closes_too() {
+        let told = answers_to(&[&[&text(&" ".repeat(200)), CLOSE].concat()]).await;
+        assert!(told.ends_with("malformed frame"), "{told}");
+    }
+
+    /// Someone who joins and leaves without end: nobody waits for the joins
+    /// that are over by the time they are looked at.
+    #[tokio::test]
+    async fn a_join_that_is_over_holds_nobody_up() {
+        let joins = async {
+            let shard = shard();
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let conn = Conn::new(stream, Ipv4Addr::LOCALHOST.into(), false, Rc::default(), 0, u64::MAX);
+            let device = Device { active: true, reports: true, may_set_away: false, phone: false, ios: false };
+            let session = Session::new(5, 1, "one".into(), conn, device, Snapshot::default());
+            shard.hub.borrow_mut().add(session);
+            shard.all.guilds.left(1, 5, 7);
+            // Without a database, looking at what they see takes long.
+            let holds_up = async |number| {
+                let join = Signal::GuildAdd { user: 5, guild: 1, channels: vec![10] };
+                timeout(Duration::from_millis(100), shard.signal(number, &join)).await.is_err()
+            };
+            assert!(!holds_up(6).await);
+            assert!(holds_up(8).await);
+        };
+        LocalSet::new().run_until(joins).await;
+    }
+
+    /// A sign-in waits ten seconds for a database that is away. Its client
+    /// doesn't have to.
+    #[tokio::test]
+    async fn a_closed_connection_ends_at_once() {
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIiwic2lkIjoiMSIsImlzcyI6Inpla2t0cmlzIiwiYXVkIjoiemVra3RyaXMtd2ViIiwiZXhwIjo0MTAyNDQ0ODAwfQ.\
+                     uB3izlPdjoSn3j-wkovykMbEpmmeIEOdlRG2h-DLvZ8";
+        let identify = format!(r#"{{"op":2,"d":{{"token":"{token}"}}}}"#);
+        let told = answers_to(&[&text(&identify), CLOSE]).await;
+        assert!(told.contains(HELLO) && !told.contains("\"op\":6"), "{told}");
+    }
 }

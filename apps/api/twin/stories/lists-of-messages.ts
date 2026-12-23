@@ -107,7 +107,7 @@ const looking: Story = {
   name: 'messages: looking for words',
   async tell({ get, town }) {
     const { nick, nora, garden, channels, dms, messages, thread } = town;
-    const words = ['hello', 'HELLO', 'rose', 'plants', 'numbers', '"number 5"', '"for number"', 'number -5', '-number', 'hello OR vote', 'the', ' ', '', "o'clock", '"', 'a & | ! ( : *', 'é', '🌷', '<b>', 'x'.repeat(200), 'x'.repeat(201), ' hello ', '\u00a0', 'soon'];
+    const words = ['hello', 'HELLO', 'rose', 'plants', 'numbers', '"number 5"', '"for number"', 'number -5', '-number', '-'.repeat(60), 'hello OR vote', 'the', ' ', '', "o'clock", '"', 'a & | ! ( : *', 'é', '🌷', '<b>', 'x'.repeat(200), 'x'.repeat(201), ' hello ', '\u00a0', 'soon'];
     for (const q of words.map(encodeURIComponent)) {
       for (const who of [nick, nora]) {
         for (const path of [`/channels/${channels.general}/messages`, `/channels/${channels.busy}/messages`, `/channels/${dms.shy}/messages`, `/guilds/${garden}/messages`, '/users/@me/dms']) await get(who, `${path}/search?q=${q}`);

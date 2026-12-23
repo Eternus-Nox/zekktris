@@ -2594,7 +2594,10 @@ messagesRouter.get(
     const q = c.req.valid('query');
     const channelId = BigInt(cid);
     const messageId = BigInt(mid);
-    await loadChannelContext(channelId, callerId);
+    const ctx = await loadChannelContext(channelId, callerId);
+    if (ctx.channelPerms !== null && !hasPermission(ctx.channelPerms, Permissions.READ_MESSAGE_HISTORY)) {
+      throw errors.missingPermissions(['READ_MESSAGE_HISTORY']);
+    }
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
 

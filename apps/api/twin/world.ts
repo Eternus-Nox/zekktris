@@ -237,7 +237,7 @@ export function town(world: World) {
     pete: person('pete', { status: 'idle', chosen_status: 'idle', chosen_status_auto: true, last_seen_at: w.at(-HOUR / 4) }),
     timo: person('timo', { allow_dms_from_server_members: true, ...SEEDED }),
     /** Was muted for a while. */
-    otto: person('otto', { muted_at: w.at(-2 * HOUR), muted_until: w.at(-60_000), ...SEEDED }),
+    otto: person('otto', { custom_status: 'asleep', custom_status_emoji: '💤', muted_at: w.at(-2 * HOUR), muted_until: w.at(-60_000), ...SEEDED }),
     bea: person('bea', { dm_read_receipts_enabled: false, ...SEEDED }),
     dan: person('dan', { deleted_at: w.at(-60_000) }),
     /** From before there were as many badges. */
@@ -285,7 +285,7 @@ export function town(world: World) {
   const family = {
     gina: person('gina', { status: 'invisible', custom_status: 'watching' }),
     gil: person('gil', { status: 'idle', custom_status: 'reading', avatar_url: '/cdn/avatars/gil.webp' }),
-    gus: person('gus'),
+    gus: person('gus', { custom_status: 'away' }),
     kim: person('kim', { date_of_birth: born(15) }),
     /** 18 today. */
     grown: person('grown', { date_of_birth: born(18) }),
@@ -605,6 +605,7 @@ export function town(world: World) {
     ['role.update', 'role', { actor_id: olga.id, target_id: roles.mod, changes: { name: ['Mod', 'Mods'], position: [1, 2.5], é: null } }],
     ['guild.update', 'guild', { actor_id: dan.id, changes: {} }],
     ['member_leave', 'member', { actor_id: null, changes: null }],
+    ...[general, channels.club, channels.fresh, channels.gone].map((channelId) => ['automod.rule_triggered', 'automod_rule', { actor_id: nora.id, changes: { ruleName: 'words', snippet: 'weed', channelId } }]),
   ] as Array<[string, string, Row]>) {
     kept('audit_log_entries', { action, target_type, ...more });
   }
@@ -617,6 +618,7 @@ export function town(world: World) {
   reported({ reporter_id: null, message_content: 'from nowhere' });
   reported({ target_type: 'user', target_user_id: dan.id, status: 'resolved', handled_by_id: mona.id, handled_at: w.at(-60_000), resolution_note: 'Done' });
   reported({ target_type: 'user', target_user_id: null, status: 'dismissed' });
+  reported({ target_type: 'user', target_user_id: mona.id });
   for (let n = 0; n < 50; n++) reported({ target_type: 'user', status: 'resolved', reason: `spam ${n}` });
   for (const [emoji, message_id, created] of [['🌷', hello, 1], ['🌻', hello, 1], ['a', messages.liked, 1], ['b', messages.liked, 2]] as const) {
     w.add('reaction_roles', { message_id, emoji, guild_id: garden, channel_id: general, role_id: roles.club, created_at: w.at(-created * HOUR) });

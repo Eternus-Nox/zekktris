@@ -5,7 +5,8 @@
 //! who was banned goes on reading. So every publisher numbers what it sends
 //! and says every few seconds how far it got, and here the numbers are
 //! checked. When one is missing, everyone is checked and loaded again
-//! ([`Shard::repair`]).
+//! ([`Shard::repair`]). So they are when a publisher falls silent without a
+//! goodbye: it may have died between saving a ban and announcing it.
 //!
 //! [`Shard::repair`]: crate::shard::Shard::repair
 
@@ -94,14 +95,21 @@ impl Counts {
         Verdict::Fine
     }
 
-    /// Now and then. Someone we knew before the line was cut and who hasn't
-    /// been heard since may have sent something in between.
+    /// It has said its last word.
+    fn forget(&mut self, who: &str) {
+        self.known.remove(who);
+    }
+
+    /// Now and then. Someone who has fallen silent may have left something
+    /// unsaid. Someone we knew before the line was cut and who hasn't been
+    /// heard since may have sent something in between.
     fn check(&mut self, now: u64) -> Verdict {
-        let waited_enough = self.back_ms.is_some_and(|back| now >= back + SILENCE_MS);
-        if !waited_enough {
-            if self.back_ms.is_none() {
-                self.known.retain(|_, p| p.heard_ms + 2 * SILENCE_MS > now);
-            }
+        let Some(back) = self.back_ms else {
+            let all = self.known.len();
+            self.known.retain(|_, p| p.heard_ms + 2 * SILENCE_MS > now);
+            return if self.known.len() == all { Verdict::Fine } else { Verdict::Gap };
+        };
+        if now < back + SILENCE_MS {
             return Verdict::Fine;
         }
         self.back_ms = None;
@@ -167,24 +175,30 @@ impl Feed {
         if message.from == self.all.me {
             return;
         }
-        let tick = matches!(message.body, Body::Signal(Signal::Tick));
-        let verdict = self.counts.hear(&message.from, message.count, tick, ticks_ms());
+        let tick = match message.body {
+            Body::Signal(Signal::Tick { last }) => Some(last),
+            _ => None,
+        };
+        let verdict = self.counts.hear(&message.from, message.count, tick.is_some(), ticks_ms());
         if verdict == Verdict::Again {
             return;
         }
         // Before it is delivered: what was lost came first.
         self.act(verdict);
-        if tick {
+        if let Some(last) = tick {
+            if last {
+                self.counts.forget(&message.from);
+            }
             return;
         }
         // What it changes is noted before its number can be seen: a sign-in on
         // another thread that sees the number counts on that.
         let number = self.all.position.next();
         match &message.body {
-            Body::Signal(Signal::Viewability { guild, .. }) => self.all.guilds.changed(*guild, number),
-            Body::Signal(Signal::GuildRemove { guild, .. } | Signal::GuildDrop { guild }) => {
-                self.all.guilds.left(*guild, number);
+            Body::Signal(Signal::Viewability { guild, .. } | Signal::GuildDrop { guild }) => {
+                self.all.guilds.changed(*guild, number);
             }
+            Body::Signal(Signal::GuildRemove { guild, user }) => self.all.guilds.left(*guild, *user, number),
             _ => {}
         }
         self.all.position.advance();
@@ -266,13 +280,21 @@ mod tests {
     }
 
     #[test]
-    fn a_publisher_that_stopped_is_forgotten() {
+    fn one_that_falls_silent_without_a_goodbye_is_a_gap() {
         let mut c = listening();
-        c.hear("a", Some(5), false, 1000);
-        assert_eq!(c.check(20_000), Fine);
-        assert!(c.known.contains_key("a"));
-        assert_eq!(c.check(32_000), Fine);
-        assert!(c.known.is_empty());
+        c.hear("stopped", Some(5), true, 1000);
+        c.forget("stopped");
+        c.hear("died", Some(5), false, 1000);
+        c.hear("runs", Some(5), false, 20_000);
+        assert_eq!(c.check(30_999), Fine);
+        assert_eq!(c.check(31_000), Gap);
+        assert_eq!(c.check(31_001), Fine);
+        assert_eq!(c.known.keys().collect::<Vec<_>>(), ["runs"]);
+        // The line being cut takes nothing away from a goodbye.
+        c.up(40_000);
+        c.hear("runs", Some(6), true, 41_000);
+        c.forget("runs");
+        assert_eq!(c.check(55_000), Fine);
     }
 
     #[test]

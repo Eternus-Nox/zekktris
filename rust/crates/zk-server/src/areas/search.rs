@@ -20,8 +20,9 @@ pub const ROUTES: &[Route] = routes![
 
 /// Where (`$1`), between which ids (`$2` and `$3`), by whom (`$4`), and with
 /// which words (`$5`): understood as English, `"in quotes"` for a phrase, `-not`
-/// for one that mustn't be there. A notice of the Zekk Pet is nothing that
-/// anyone wrote.
+/// for one that mustn't be there. Ten dashes are a line: Postgres would take
+/// each for a "not", and gives up after 32 of them. A notice of the Zekk Pet is
+/// nothing that anyone wrote.
 macro_rules! search {
     ($where:literal) => {
         stored_messages!(
@@ -29,7 +30,8 @@ macro_rules! search {
                 "SELECT * FROM messages WHERE ",
                 $where,
                 " AND id > $2 AND id < $3 AND ($4::int8 IS NULL OR author_id = $4)
-  AND ($5 = '' OR to_tsvector('english', content) @@ websearch_to_tsquery('english', $5)) AND type <> 'system_pet' AND ",
+  AND ($5 = '' OR to_tsvector('english', content) @@ websearch_to_tsquery('english', regexp_replace($5, '(-[[:space:]!&|()]*){10,}', ' ', 'g')))
+  AND type <> 'system_pet' AND ",
                 there!("messages"),
                 " ORDER BY id DESC LIMIT $6"
             ),
@@ -82,7 +84,7 @@ async fn in_a_channel(cx: &Cx, me: Id) -> Answer {
     let channel = cx.path_id("channelId")?;
     let wanted = Wanted::asked(cx)?;
 
-    let db = cx.db.connection().await?;
+    let db = cx.searches.connection().await?;
     readable(&db, channel, me).await?;
     let Some(wanted) = wanted else { return ok_with("messages", &NOTHING) };
     wanted.find(cx, &db, &IN_A_CHANNEL, (&channel, Type::INT8), me).await
@@ -90,7 +92,7 @@ async fn in_a_channel(cx: &Cx, me: Id) -> Answer {
 
 async fn in_dms(cx: &Cx, me: Id) -> Answer {
     let Some(wanted) = Wanted::asked(cx)? else { return ok_with("messages", &NOTHING) };
-    wanted.find(cx, &cx.db.connection().await?, &IN_DMS, (&me, Type::INT8), me).await
+    wanted.find(cx, &cx.searches.connection().await?, &IN_DMS, (&me, Type::INT8), me).await
 }
 
 /// In all channels where they may read what was written before.
@@ -108,9 +110,41 @@ async fn in_a_server(cx: &Cx, me: Id) -> Answer {
     };
     query.done()?;
 
-    let db = cx.db.connection().await?;
+    let db = cx.searches.connection().await?;
     let mut channels = view(&db, guild, me, Some(READ_MESSAGE_HISTORY)).await?.ok_or_else(|| not_found("Guild"))?.channels;
     channels.retain(|c| channel.is_none_or(|only| *c == only));
     let channels: Vec<Id> = channels.into_iter().collect();
     wanted.find(cx, &db, &IN_CHANNELS, (&channels, Type::INT8_ARRAY), me).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    use zk_core::db::{Db, for_tests};
+
+    #[tokio::test]
+    async fn many_at_once_hold_up_nobody_else() {
+        let Some(app) = App::for_tests() else { return };
+        let other = Db::start(&for_tests().unwrap(), 1).connection().await.unwrap();
+        let run = async |sql| other.rows(&Query { name: "test", sql }, &[]).await.unwrap();
+        // Until the end of this, no search can read a message.
+        run("BEGIN").await;
+        run("LOCK TABLE messages").await;
+        let search = |_| {
+            let head = hyper::Request::get("/?q=hello").body(()).unwrap().into_parts().0;
+            let cx = Cx::new(app.clone(), head, Vec::new(), crate::upload::Upload::none());
+            tokio::spawn(async move { in_dms(&cx, Id(1)).await })
+        };
+        let searches: Vec<_> = (0..20).map(search).collect();
+        sleep(Duration::from_millis(100)).await;
+        let quick = timeout(Duration::from_secs(1), app.db.rows(&Query { name: "quick", sql: "SELECT 1" }, &[])).await;
+        run("ROLLBACK").await;
+        assert!(quick.expect("without waiting for them").is_ok());
+        for search in searches {
+            assert_eq!(search.await.unwrap().ok().unwrap().body, r#"{"messages":[]}"#);
+        }
+    }
 }

@@ -1,9 +1,10 @@
 //! How far someone has read.
 
+use crate::lists::distinct;
 use crate::receipts;
 use crate::refusal::{bad_request, not_found};
 use crate::request::{Answer, Cx, ok_with};
-use crate::rights::{seen, view};
+use crate::rights::{seen, view, views};
 use serde::Serialize;
 use zk_core::bus::Audience;
 use zk_core::db::{Millis, Query, Type};
@@ -16,14 +17,25 @@ row! {
     pub struct ReadState { channel_id: Id, last_message_id: Option<Id>, mention_count: i32 }
 }
 
+row! {
+    struct Server { guild_id: Option<Id> }
+}
+
 const READ_STATES: Query = Query {
     name: "read states",
-    sql: "SELECT channel_id, last_message_id, mention_count FROM read_states WHERE user_id = $1 ORDER BY channel_id",
+    sql: "
+SELECT c.guild_id, r.channel_id, r.last_message_id, r.mention_count
+FROM read_states r JOIN channels c ON c.id = r.channel_id WHERE r.user_id = $1 ORDER BY r.channel_id",
 };
 
+/// Whoever joins a server gets one for each channel in it. Of those they can't
+/// see they aren't told.
 pub async fn read_states(cx: &Cx, me: Id) -> Answer {
-    let states: Vec<ReadState> = cx.db.all(&READ_STATES, [(&me, Type::INT8)]).await?;
-    ok_with("readStates", &states)
+    let db = cx.db.connection().await?;
+    let states: Vec<(Server, ReadState)> = db.all(&READ_STATES, [(&me, Type::INT8)]).await?;
+    let views = views(&db, &distinct(states.iter().map(|(server, _)| server.guild_id)), me).await?;
+    let sees = |server: &Server, channel: Id| server.guild_id.is_none_or(|guild| views.get(&guild).is_some_and(|v| v.channels.contains(&channel)));
+    ok_with("readStates", &states.iter().filter(|(server, state)| sees(server, state.channel_id)).map(|(_, state)| state).collect::<Vec<_>>())
 }
 
 impl ReadState {

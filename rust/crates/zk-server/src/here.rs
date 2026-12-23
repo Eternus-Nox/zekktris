@@ -117,13 +117,11 @@ fn finished(cx: &Cx, started: Instant, Reply { status, body, wait }: Reply) -> A
 mod tests {
     use super::*;
     use crate::app::App;
-    use crate::config::AppConfig;
     use crate::request::{Answer, nothing};
     use crate::routes::routes;
     use crate::upload::Upload;
     use tokio::time::sleep;
-    use zk_core::db::{Query, for_tests};
-    use zk_core::redis::Address;
+    use zk_core::db::Query;
 
     const SLOW: Query = Query { name: "slow", sql: "SELECT pg_sleep(8)" };
     const QUICK: Query = Query { name: "quick", sql: "SELECT 1" };
@@ -139,19 +137,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_that_hangs_holds_up_nobody_else() {
-        let Some(database) = for_tests() else { return };
-        let redis = Address::parse("redis://127.0.0.1:1").unwrap(); // nobody there
-        let config = AppConfig {
-            database,
-            redis,
-            jwt_secret: "x".into(),
-            public_url: String::new(),
-            registration: String::new(),
-            source_code: String::new(),
-            development: false,
-            nodes_number: None,
-        };
-        let app = Arc::new(App::start(config, &[]));
+        let Some(app) = App::for_tests() else { return };
         let head = hyper::Request::get("/slow").body(()).unwrap().into_parts().0;
         assert!(read(&ROUTES[0], Cx::new(app.clone(), head, Vec::new(), Upload::none())).await.is_none());
         sleep(Duration::from_millis(20)).await;

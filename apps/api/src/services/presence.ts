@@ -15,6 +15,8 @@
  *                connection closed, after the voice-eviction grace; written
  *                by the presence recompute, gateway/presence.ts) — the
  *                value that actually matters: the moment they went away.
+ *                To others, someone who turns invisible has just done the
+ *                same, so that writes it as well.
  *
  * NOT stamped on token refresh. `sessions.lastUsedAt` advances while a phone
  * sits idle in a pocket, so it answers "when did a token last refresh", not

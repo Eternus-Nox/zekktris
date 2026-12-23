@@ -566,6 +566,10 @@ mod tests {
         assert_eq!((a, b, c), (2, 3, 4));
         let bad = db.rows(&Query { name: "bad", sql: "SELECT * FROM nowhere WHERE x = 'secret'" }, &[]).await;
         assert_eq!(bad.unwrap_err(), Failed { query: "bad", code: "42P01".into() });
+        // One that breaks off after two rows leaves none of them to the next.
+        let off = db.rows(&Query { name: "off", sql: "SELECT 10 / (3 - n) FROM generate_series(1, 5) n" }, &[]).await;
+        assert_eq!(off.unwrap_err(), Failed { query: "off", code: "22012".into() });
+        assert_eq!(one(5).await, 6);
 
         let c = db.connection().await.unwrap();
         c.slots[0].broken.notify_one(); // as after a query that hung

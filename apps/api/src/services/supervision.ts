@@ -23,6 +23,7 @@ import { nextSnowflake } from '../snowflake';
 import { AppError, errors } from '../errors';
 import { RateLimiter } from '../lib/rateLimit';
 import { ageOnDate, adultCutoffDob, isMinorDob, ADULT_AGE, MINOR_GRACE_DAYS } from '../lib/age';
+import { looksOffline } from '../lib/dto';
 import { cutText } from '../lib/text';
 import { isCurrentlyBanned } from './instanceBans';
 import type { EmailVerificationLink } from './emailVerification';
@@ -68,7 +69,7 @@ const userSummary = {
 /** A userSummary row for the wire. Invisible reads as offline to the other
  *  side of a link, as it does everywhere else. */
 function summaryUser<U extends { id: bigint; status: string; customStatus: string | null }>(u: U) {
-  const hidden = u.status === 'invisible';
+  const hidden = looksOffline(u.status);
   return {
     ...u,
     id: String(u.id),

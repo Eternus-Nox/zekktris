@@ -17,9 +17,12 @@ const MEMBERSHIPS: Query = Query {
           WHERE gm.user_id = $1 GROUP BY gm.guild_id",
 };
 const DMS: Query = Query { name: "dms", sql: "SELECT channel_id FROM dm_recipients WHERE user_id = $1" };
+/// Nobody has so many without meaning to. Each takes 90 bytes of READY, which
+/// is kept for every connection of theirs that doesn't take it.
 const READ_STATES: Query = Query {
     name: "read states",
-    sql: "SELECT channel_id, last_message_id, mention_count FROM read_states WHERE user_id = $1",
+    sql: "SELECT c.guild_id, r.channel_id, r.last_message_id, r.mention_count \
+          FROM read_states r JOIN channels c ON c.id = r.channel_id WHERE r.user_id = $1 LIMIT 70000",
 };
 const FRIENDS: Query =
     Query { name: "friends", sql: "SELECT target_id FROM relationships WHERE user_id = $1 AND type = 'friend'" };
@@ -52,7 +55,8 @@ pub struct Person {
 }
 
 pub struct ReadState {
-    channel: i64,
+    pub guild: Option<i64>,
+    pub channel: i64,
     last_message: Option<i64>,
     mentions: i32,
 }
@@ -90,7 +94,7 @@ pub async fn load(db: &Db, who: Claims, now_ms: i64) -> Result<Result<Person, Re
         dms: first_column(&dms),
         read_states: read_states
             .iter()
-            .map(|r| ReadState { channel: r.get(0), last_message: r.get(1), mentions: r.get(2) })
+            .map(|r| ReadState { guild: r.get(0), channel: r.get(1), last_message: r.get(2), mentions: r.get(3) })
             .collect(),
         friends: first_column(&friends),
     }))
@@ -171,6 +175,7 @@ pub fn ready<'a>(
     person: &Person,
     guilds: impl Iterator<Item = i64>,
     dms: impl Iterator<Item = i64>,
+    read_states: impl Iterator<Item = &'a ReadState>,
     voice: impl Iterator<Item = &'a Voice>,
     on_ios: bool,
 ) -> String {
@@ -186,7 +191,7 @@ pub fn ready<'a>(
     write_list(o.key("guilds"), guilds, ids);
     write_list(o.key("private_channels"), dms, ids);
     let mut markers = String::with_capacity(person.read_states.len() * 90);
-    write_list(&mut markers, &person.read_states, |out, r| {
+    write_list(&mut markers, read_states, |out, r| {
         let mut o = Object::new(out);
         o.id("channelId", r.channel).maybe_id("lastMessageId", r.last_message).raw("mentionCount", r.mentions);
         o.end();

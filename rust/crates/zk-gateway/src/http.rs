@@ -1,6 +1,7 @@
 //! The HTTP request every connection starts with: the upgrade to a WebSocket,
 //! or a question about this server's health.
 
+use ahash::AHashSet;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sha1::{Digest as _, Sha1};
@@ -121,7 +122,9 @@ fn first_token(list: &str) -> Option<&str> {
     let is_token = |t: &str| {
         !t.is_empty() && t.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
     };
-    let different = tokens.iter().enumerate().all(|(i, t)| is_token(t) && !tokens[..i].contains(t));
+    // There can be thousands: too many to compare each with all before it.
+    let mut seen = AHashSet::new();
+    let different = tokens.iter().all(|t| is_token(t) && seen.insert(t));
     different.then(|| tokens[0])
 }
 
@@ -207,6 +210,19 @@ mod tests {
             String::from_utf8(answer(429, &[("Retry-After", "60")], "")).unwrap(),
             "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
         );
+    }
+
+    /// The longest request took tens of milliseconds, and anyone may send two
+    /// a second. This one is longer, to tell the two apart by the clock.
+    #[test]
+    fn a_long_list_of_subprotocols_takes_no_time() {
+        let names: Vec<String> = (0..100_000).map(|n| format!("{n:x}")).collect();
+        let offer = |list: String| read(&GOOD.replace("Origin: ", &format!("Sec-WebSocket-Protocol: {list}\r\nOrigin: ")));
+        let (long, again) = (offer(names.join(",")), offer(names.join(",") + ",0"));
+        let began = std::time::Instant::now();
+        assert!(text(long.accept()).contains("\r\nSec-WebSocket-Protocol: 0\r\n"));
+        assert!(text(again.accept()).starts_with("HTTP/1.1 400 "));
+        assert!(began.elapsed().as_secs() < 3);
     }
 
     #[test]

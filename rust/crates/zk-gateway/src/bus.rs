@@ -5,56 +5,17 @@
 //! which keeps half emoji, number formats and key order exactly as the apps
 //! have always received them.
 
+pub use zk_core::bus::{Audience, CHANNEL, OwnStatus};
 use zk_core::id::Id;
-use zk_core::json::{self, Object, write_list};
+use zk_core::json;
 use serde::Deserialize;
 use serde::de::Error as _;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::ops::Range;
 
-pub const CHANNEL: &str = "zekktris:gateway";
 /// Events for gateways, never for a client.
 const SIGNAL_PREFIX: &str = "_zk.internal.";
-
-/// Who an event is for.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum Audience {
-    User { user_id: Id },
-    /// One person, while they have that DM open.
-    DmRecipient { user_id: Id, channel_id: Id },
-    Users { user_ids: Vec<Id> },
-    Guild { guild_id: Id },
-    /// Those who can see the channel, or the people of a DM (no guild). With
-    /// `but_not` only those of them who can't see that other channel.
-    Channel { channel_id: Id, guild_id: Option<Id>, but_not: Option<Id> },
-    /// Everyone in any of the guilds, and these people, once each.
-    MultiUser { guild_ids: Vec<Id>, user_ids: Vec<Id> },
-    /// A change of status, told once per guild shared and once besides.
-    Presence {
-        guild_ids: Vec<Id>,
-        dm_channel_ids: Vec<Id>,
-        user_ids: Vec<Id>,
-        #[serde(rename = "self")]
-        own: Option<OwnStatus>,
-    },
-}
-
-/// The status someone picked, for their own connections alone: it says
-/// "invisible" where everyone else is told "offline". Never logged.
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OwnStatus {
-    pub user_id: Id,
-    pub chosen_status: String,
-}
-
-impl std::fmt::Debug for OwnStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "OwnStatus({})", self.user_id.0)
-    }
-}
 
 #[derive(Deserialize)]
 struct Envelope<'a> {
@@ -115,62 +76,12 @@ impl Event {
         let [user] = json::fields(self.data()?, ["user_id"])?;
         json::string(user?)?.parse().ok()
     }
-
-    /// The message that carries it, from process `me`.
-    pub fn message(&self, me: &str, count: u64) -> String {
-        let mut out = String::with_capacity(self.text.len() + 200);
-        let mut o = Object::new(&mut out);
-        o.text("i", me).text("t", &self.name);
-        if let Some(data) = self.data() {
-            o.raw("d", data);
-        }
-        self.audience.write(o.key("a"));
-        o.raw("n", count);
-        o.end();
-        out
-    }
 }
 
 /// Without what it says.
 impl std::fmt::Debug for Event {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} for {:?}", self.name, self.audience)
-    }
-}
-
-impl Audience {
-    fn write(&self, out: &mut String) {
-        let ids = |out: &mut String, ids: &[Id]| write_list(out, ids, |out, id| out.push_str(&format!("\"{}\"", id.0)));
-        let mut o = Object::new(out);
-        match self {
-            Audience::User { user_id } => _ = o.text("kind", "user").id("userId", user_id.0),
-            Audience::DmRecipient { user_id, channel_id } => {
-                o.text("kind", "dmRecipient").id("userId", user_id.0).id("channelId", channel_id.0);
-            }
-            Audience::Users { user_ids } => ids(o.text("kind", "users").key("userIds"), user_ids),
-            Audience::Guild { guild_id } => _ = o.text("kind", "guild").id("guildId", guild_id.0),
-            Audience::Channel { channel_id, guild_id, but_not } => {
-                o.text("kind", "channel").id("channelId", channel_id.0).maybe_id("guildId", guild_id.map(|g| g.0));
-                if let Some(other) = but_not {
-                    o.id("butNot", other.0);
-                }
-            }
-            Audience::MultiUser { guild_ids, user_ids } => {
-                ids(o.text("kind", "multiUser").key("guildIds"), guild_ids);
-                ids(o.key("userIds"), user_ids);
-            }
-            Audience::Presence { guild_ids, dm_channel_ids, user_ids, own } => {
-                ids(o.text("kind", "presence").key("guildIds"), guild_ids);
-                ids(o.key("dmChannelIds"), dm_channel_ids);
-                ids(o.key("userIds"), user_ids);
-                if let Some(own) = own {
-                    let mut o = Object::new(o.key("self"));
-                    o.id("userId", own.user_id.0).text("chosenStatus", &own.chosen_status);
-                    o.end();
-                }
-            }
-        }
-        o.end();
     }
 }
 
@@ -189,8 +100,9 @@ pub enum Signal {
     SessionDisconnect { user: i64, session: i64 },
     /// A DM was sent: note its delivery if its recipient is connected.
     DmDelivery { message: i64, channel: i64, author: i64, recipient: i64 },
-    /// Nothing happened, and the count of messages says so.
-    Tick,
+    /// Nothing happened, and the count of messages says so. After the last one
+    /// nothing will.
+    Tick { last: bool },
 }
 
 #[derive(Deserialize)]
@@ -229,6 +141,12 @@ struct Delivery {
     channel_id: Id,
     author_id: Id,
     recipient_id: Id,
+}
+
+#[derive(Deserialize)]
+struct Tick {
+    #[serde(default)]
+    last: bool,
 }
 
 fn ids(v: Vec<Id>) -> Vec<i64> {
@@ -278,7 +196,7 @@ fn signal(name: &str, data: Option<&str>) -> Result<Option<Signal>, serde_json::
                 recipient: d.recipient_id.0,
             }
         }
-        "tick" => Signal::Tick,
+        "tick" => Signal::Tick { last: serde_json::from_str::<Tick>(data)?.last },
         _ => return Ok(None),
     }))
 }
@@ -335,7 +253,8 @@ mod tests {
             read("dm_delivery", r#"{"messageId":"5","channelId":"4","authorId":"1","recipientId":"2"}"#),
             Signal::DmDelivery { message: 5, channel: 4, author: 1, recipient: 2 }
         );
-        assert_eq!(read("tick", "{}"), Signal::Tick);
+        assert_eq!(read("tick", "{}"), Signal::Tick { last: false });
+        assert_eq!(read("tick", r#"{"last":true}"#), Signal::Tick { last: true });
     }
 
     #[test]
@@ -360,25 +279,13 @@ mod tests {
         assert!(!format!("{:?}", parse(raw.into()).unwrap()).contains("invisible"));
     }
 
+    /// Down to the last byte, half emoji and all.
     #[test]
-    fn a_message_is_written_as_the_api_writes_it() {
-        for raw in [
-            r#"{"i":"A","t":"X","d":{"content":"\ud800 é","n":1e+21},"a":{"kind":"channel","channelId":"3","guildId":"2"},"n":7}"#,
-            r#"{"i":"A","t":"X","d":null,"a":{"kind":"channel","channelId":"3","guildId":null},"n":7}"#,
-            r#"{"i":"A","t":"X","d":{},"a":{"kind":"channel","channelId":"3","guildId":"2","butNot":"4"},"n":7}"#,
-            r#"{"i":"A","t":"X","d":[],"a":{"kind":"user","userId":"1"},"n":7}"#,
-            r#"{"i":"A","t":"X","d":[],"a":{"kind":"dmRecipient","userId":"1","channelId":"3"},"n":7}"#,
-            r#"{"i":"A","t":"X","d":[],"a":{"kind":"users","userIds":["1","2"]},"n":7}"#,
-            r#"{"i":"A","t":"X","d":[],"a":{"kind":"guild","guildId":"2"},"n":7}"#,
-            r#"{"i":"A","t":"X","d":[],"a":{"kind":"multiUser","guildIds":["2"],"userIds":[]},"n":7}"#,
-            r#"{"i":"A","t":"X","d":[],"a":{"kind":"presence","guildIds":["2"],"dmChannelIds":["3"],"userIds":["1"],"self":{"userId":"1","chosenStatus":"dnd"}},"n":7}"#,
-            r#"{"i":"A","t":"X","d":[],"a":{"kind":"presence","guildIds":[],"dmChannelIds":[],"userIds":[]},"n":7}"#,
-        ] {
-            let m = parse(raw.into()).unwrap();
-            let Body::Event(e) = m.body else { panic!() };
-            // `null` reads as no payload at all; no event sends one.
-            let want = raw.replace(r#""d":null,"#, "");
-            assert_eq!(e.message(&m.from, m.count.unwrap()), want);
+    fn a_payload_stays_as_it_came() {
+        for data in [r#"{"content":"\ud800 é","n":1e+21}"#, "[]", "2"] {
+            let raw = format!(r#"{{"i":"A","t":"X","d":{data},"a":{{"kind":"guild","guildId":"2"}},"n":7}}"#);
+            let Body::Event(e) = parse(raw).unwrap().body else { panic!() };
+            assert_eq!(e.data(), Some(data));
         }
         let own = Event::new("X", Audience::User { user_id: Id(1) }, "{}".into());
         assert_eq!(own.data(), Some("{}"));

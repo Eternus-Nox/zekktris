@@ -3,7 +3,7 @@
 use crate::people::people;
 use crate::refusal::{Refusal, bad_request, forbidden, not_found};
 use crate::request::{Answer, Cx, just_ok, ok_with};
-use crate::rights::{MANAGE_MESSAGES, seen};
+use crate::rights::{MANAGE_MESSAGES, readable, seen};
 use crate::there;
 use serde::Serialize;
 use zk_core::db::{Query, Type};
@@ -47,7 +47,7 @@ pub async fn who(cx: &Cx, me: Id) -> Answer {
     query.done()?;
 
     let db = cx.db.connection().await?;
-    seen(&db, channel, me).await?;
+    readable(&db, channel, me).await?;
     let asked = [(&channel as _, Type::INT8), (&message as _, Type::INT8), (&emoji as _, Type::TEXT), (&after as _, Type::INT8), (&limit as _, Type::INT8)];
     let reacted: Vec<Reacted> = db.all(&REACTED, asked).await?;
     if reacted.is_empty() {

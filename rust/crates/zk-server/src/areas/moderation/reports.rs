@@ -1,13 +1,13 @@
 //! What members tell the moderators of their server.
 
-use super::server_for;
+use super::{reader, server_for};
 use crate::lists::distinct;
 use crate::people::{PublicUser, people};
 use crate::refusal::{bad_request, not_found, too_often};
 use crate::request::{Answer, Cx, created, ok};
 use crate::rights::{
-    ADMINISTRATOR, BAN_MEMBERS, KICK_MEMBERS, MANAGE_GUILD, MANAGE_MESSAGES, MODERATE_MEMBERS, Permission, READ_MESSAGE_HISTORY, VIEW_CHANNEL,
-    must_belong, place, view,
+    BAN_MEMBERS, KICK_MEMBERS, MANAGE_GUILD, MANAGE_MESSAGES, MODERATE_MEMBERS, Permission, READ_MESSAGE_HISTORY, VIEW_CHANNEL,
+    must_belong, place,
 };
 use crate::rules::one_of;
 use serde::Serialize;
@@ -56,6 +56,7 @@ struct Report {
     target_user: Option<Arc<PublicUser>>,
 }
 
+/// Nobody is shown those about themselves, or who filed them.
 const REPORTS: Query = Query {
     name: "reports",
     sql: "
@@ -63,6 +64,7 @@ SELECT id, guild_id, reporter_id, target_type, target_user_id, message_id, chann
   handled_at, resolution_note, created_at
 FROM reports
 WHERE guild_id = $1 AND ($2 = 'all' OR status = $2) AND ($3::text IS NULL OR target_type = $3) AND id < $4
+  AND target_user_id IS DISTINCT FROM $6
 ORDER BY id DESC LIMIT $5",
 };
 
@@ -70,7 +72,10 @@ row! {
     struct Open { reports: i64 }
 }
 
-const OPEN: Query = Query { name: "open reports", sql: "SELECT count(*) AS reports FROM reports WHERE guild_id = $1 AND status = 'open'" };
+const OPEN: Query = Query {
+    name: "open reports",
+    sql: "SELECT count(*) AS reports FROM reports WHERE guild_id = $1 AND status = 'open' AND target_user_id IS DISTINCT FROM $2",
+};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,14 +94,11 @@ pub async fn all(cx: &Cx, me: Id) -> Answer {
     query.done()?;
 
     let (db, _) = server_for(cx, me, MODERATORS).await?;
-    let which = [(&guild as _, Type::INT8), (&status as _, Type::TEXT), (&about as _, Type::TEXT), (&before as _, Type::INT8), (&limit as _, Type::INT8)];
-    let (stored, open) = try_join!(db.all(&REPORTS, which), db.one(&OPEN, [(&guild, Type::INT8)]))?;
+    let which = [(&guild as _, Type::INT8), (&status as _, Type::TEXT), (&about as _, Type::TEXT), (&before as _, Type::INT8), (&limit as _, Type::INT8), (&me as _, Type::INT8)];
+    let (stored, open) = try_join!(db.all(&REPORTS, which), db.one(&OPEN, [(&guild, Type::INT8), (&me, Type::INT8)]))?;
     let (mut stored, open): (Vec<StoredReport>, Option<Open>) = (stored, open);
-    // What a reported message said is only for those who can read it where it
-    // was written.
     if stored.iter().any(|r| r.message_content.is_some()) {
-        let view = view(&db, guild, me, Some(READ_MESSAGE_HISTORY)).await?;
-        let reads = |channel: Option<Id>| view.as_ref().is_some_and(|v| v.rights.may(ADMINISTRATOR) || channel.is_some_and(|c| v.channels.contains(&c)));
+        let reads = reader(&db, guild, me).await?;
         for report in &mut stored {
             report.message_content.take_if(|_| !reads(report.channel_id));
         }

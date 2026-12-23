@@ -23,7 +23,7 @@ import { requireAuth, requireUserId } from '../auth/middleware';
 import { codedError } from '../lib/clientCodes';
 import { newEmailSchema, snowflakeSchema } from '../lib/validation';
 import { errors } from '../errors';
-import { toAttachment } from '../lib/dto';
+import { looksOffline, toAttachment } from '../lib/dto';
 import * as supervision from '../services/supervision';
 import * as dms from '../services/dms';
 import * as relationships from '../services/relationships';
@@ -158,8 +158,8 @@ familyRouter.get(
           username: row.target.username,
           displayName: row.target.displayName,
           avatarUrl: row.target.avatarUrl,
-          status: row.target.status === 'invisible' ? 'offline' : row.target.status,
-          customStatus: row.target.status === 'invisible' ? null : row.target.customStatus,
+          status: looksOffline(row.target.status) ? 'offline' : row.target.status,
+          customStatus: looksOffline(row.target.status) ? null : row.target.customStatus,
         },
       })),
     });

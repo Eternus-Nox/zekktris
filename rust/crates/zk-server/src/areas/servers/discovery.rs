@@ -65,7 +65,7 @@ const LOOKS: Limit = Limit { name: "discovery-list", most: 120, within: Duration
 
 pub async fn find(cx: &Cx, me: Id) -> Answer {
     let mut query = cx.query();
-    let words = query.maybe_text("q", 0..=usize::MAX);
+    let words = query.maybe_text("q", 0..=200);
     let category = query.maybe_text("category", 0..=usize::MAX);
     let offset = query.maybe_number("offset", 0..=i64::MAX).unwrap_or(0);
     query.done()?;

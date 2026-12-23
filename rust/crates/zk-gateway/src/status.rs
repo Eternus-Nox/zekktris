@@ -259,12 +259,12 @@ pub fn decide(row: Row, counts: Counts, o: Occasion) -> Decision {
     } else {
         effective(picked, counts.live, counts.active)
     };
-    let changed = status != row.status;
-    let came_or_went = row.status == Status::Offline || status == Status::Offline && row.status != Status::Invisible;
+    let there = |status: Status| status.to_others() != Status::Offline;
     Decision {
         row: Row { status, picked, automatic: row.automatic && !over },
-        write: changed || over,
-        stamp: changed && status != Status::Invisible && came_or_went,
+        write: status != row.status || over,
+        // As others see it: whoever turns invisible has gone, too.
+        stamp: there(status) != there(row.status),
         recheck: away && !over && (o.after_server_loss || o.recheck && o.partial),
         remember_session: away && o.partial && o.new_legacy_session,
     }

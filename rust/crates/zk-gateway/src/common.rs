@@ -5,13 +5,13 @@
 //! them, lives on one shard, so none of it needs a lock. An event goes to
 //! every shard, in the same order.
 
-use crate::bus::{Audience, Body, Event};
-use zk_core::id::Id;
+use crate::bus::{Body, Event};
+use zk_core::bus::Publisher;
 use crate::config::Config;
 use zk_core::db::Db;
 use crate::guilds::{Guilds, Position};
 use crate::health::Health;
-use zk_core::redis::{Commands, Redis};
+use zk_core::redis::Redis;
 use crate::shard::Moving;
 use zk_core::time::{ticks_ms, unix_ms};
 use zk_core::token::Verifier;
@@ -106,8 +106,7 @@ pub struct Common {
     pub health: Health,
     pub stopping: AtomicBool,
     pub most_connections: usize,
-    /// Events published so far, so other gateways notice when they miss one.
-    published: AtomicU64,
+    bus: Arc<Publisher>,
     shards: OnceLock<Vec<mpsc::UnboundedSender<ToShard>>>,
 }
 
@@ -124,6 +123,7 @@ impl Common {
         most_connections: usize,
     ) -> Common {
         Common {
+            bus: Publisher::start(redis.clone(), me.clone()),
             verifier: Verifier::new(&config.jwt_secret),
             gate: Gate::new(config.ready_per_second),
             timing,
@@ -136,7 +136,6 @@ impl Common {
             health: Health::default(),
             stopping: AtomicBool::new(false),
             most_connections,
-            published: AtomicU64::new(0),
             shards: OnceLock::new(),
             config,
         }
@@ -180,19 +179,12 @@ impl Common {
     }
 
     pub fn publish_elsewhere(&self, event: &Event) {
-        let number = self.published.fetch_add(1, Ordering::Relaxed) + 1;
-        self.put_on_bus(&event.message(&self.me, number));
+        self.bus.publish(&event.name, &event.audience, event.data().unwrap_or("null"));
     }
 
-    /// So that others notice when they have missed our last events.
-    pub fn publish_tick(&self) {
-        let tick = Event::new("_zk.internal.tick", Audience::User { user_id: Id(0) }, "{}".into());
-        self.put_on_bus(&tick.message(&self.me, self.published.load(Ordering::Relaxed)));
-    }
-
-    fn put_on_bus(&self, message: &str) {
-        // Sent now or not at all; nobody waits for the answer.
-        drop(self.redis.send(Commands::one(&["PUBLISH", crate::bus::CHANNEL, message]), Duration::ZERO));
+    /// Nothing more will be published.
+    pub async fn goodbye(&self) {
+        self.bus.goodbye().await;
     }
 
     /// Whether this is within a limit of so many a minute, counted in Redis
@@ -315,25 +307,6 @@ impl Gate {
     }
 }
 
-/// Text for something random and unguessable: `len` characters that are fine
-/// in a URL. (nanoid's alphabet; the length of a session id is 21.)
-pub fn random_text(len: usize) -> String {
-    const ALPHABET: &[u8; 64] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
-    let mut bytes = vec![0u8; len];
-    getrandom::fill(&mut bytes).expect("the system's random source");
-    bytes.iter().map(|b| char::from(ALPHABET[usize::from(b & 63)])).collect()
-}
-
-/// A random UUID (version 4).
-pub fn random_uuid() -> String {
-    let mut b = [0u8; 16];
-    getrandom::fill(&mut b).expect("the system's random source");
-    b[6] = b[6] & 0x0f | 0x40;
-    b[8] = b[8] & 0x3f | 0x80;
-    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
-}
-
 /// Says something at most once a minute, however often it happens.
 #[derive(Default)]
 pub struct Rarely(AtomicU64);
@@ -355,17 +328,6 @@ pub fn warn_rarely(rarely: &Rarely, message: &str, err: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn makes_ids_that_look_right() {
-        let a = random_text(21);
-        assert!(a.len() == 21 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
-        assert_ne!(a, random_text(21));
-        let u = random_uuid();
-        let shape: String = u.chars().map(|c| if c.is_ascii_hexdigit() { 'x' } else { c }).collect();
-        assert_eq!(shape, "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
-        assert!(u.as_bytes()[14] == b'4' && b"89ab".contains(&u.as_bytes()[19]));
-    }
 
     #[tokio::test(start_paused = true)]
     async fn the_gate_keeps_a_steady_rate() {

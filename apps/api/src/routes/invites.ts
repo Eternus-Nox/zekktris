@@ -17,7 +17,7 @@ import { validate } from '../lib/validate';
 import { snowflakeSchema } from '../lib/validation';
 import { toInvite, toInvitePreview } from '../lib/dto';
 import * as invites from '../services/invites';
-import { announceJoin } from '../services/joins';
+import { announceJoin, limitJoins } from '../services/joins';
 import {
   Permissions,
   assertGuildPermission,
@@ -63,6 +63,7 @@ invitesRouter.post(
   async (c) => {
     const userId = requireUserId(c);
     const { code } = c.req.valid('param');
+    await limitJoins(userId);
     const result = await invites.acceptInvite(code, userId);
 
     // Idempotent: whoever is in already isn't announced again.

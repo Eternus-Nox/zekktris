@@ -8,6 +8,7 @@ import { db, schema } from '../db';
 import { and, eq, desc, lt, isNull, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { errors } from '../errors';
+import type { AuditEntryWithActor } from './audit';
 import { nextSnowflake } from '../snowflake';
 import { Permissions, hasPermission } from '@zekktris/shared/permissions';
 import { computeMemberGuildPermissions, listViewableGuildChannelIds } from './permissions';
@@ -75,6 +76,9 @@ export async function createReport(input: CreateReportInput) {
 }
 
 export interface ListReportsOptions {
+  /** Leaves out the reports about this moderator: nobody handles those about
+   *  themselves, or learns who filed them. */
+  viewerId?: bigint;
   status?: ReportStatus | 'all';
   /** Filter to message-reports or user-reports. Omit for both. */
   targetType?: 'message' | 'user';
@@ -88,12 +92,15 @@ export interface ReportRow {
   target: schema.User | null;
 }
 
+const notAbout = (userId: bigint) => sql`${schema.reports.targetUserId} IS DISTINCT FROM ${userId}`;
+
 export async function listReports(
   guildId: bigint,
   opts: ListReportsOptions = {},
 ): Promise<ReportRow[]> {
   const limit = Math.max(1, Math.min(100, opts.limit ?? 50));
   const conds = [eq(schema.reports.guildId, guildId)];
+  if (opts.viewerId !== undefined) conds.push(notAbout(opts.viewerId));
   if (opts.status && opts.status !== 'all') {
     conds.push(eq(schema.reports.status, opts.status));
   }
@@ -117,11 +124,11 @@ export async function listReports(
   return rows.map((r) => ({ report: r.report, reporter: r.reporter, target: r.target }));
 }
 
-export async function countOpenReports(guildId: bigint): Promise<number> {
+export async function countOpenReports(guildId: bigint, viewerId: bigint): Promise<number> {
   const [r] = await db
     .select({ c: sql<number>`count(*)::int` })
     .from(schema.reports)
-    .where(and(eq(schema.reports.guildId, guildId), eq(schema.reports.status, 'open')));
+    .where(and(eq(schema.reports.guildId, guildId), eq(schema.reports.status, 'open'), notAbout(viewerId)));
   return Number(r?.c ?? 0);
 }
 
@@ -182,4 +189,24 @@ export function redactSnapshot<T extends { channelId: bigint | null; messageCont
   if (report.messageContent === null || access === 'all') return report;
   if (report.channelId !== null && access.has(report.channelId)) return report;
   return { ...report, messageContent: null };
+}
+
+/** The audit log as this reader may see it. AutoMod quotes there what it
+ *  caught (automod.rule_triggered, services/messageGates.ts), and that is the
+ *  channel's content as well. */
+export async function redactQuotes(
+  guildId: bigint,
+  viewerId: bigint,
+  rows: AuditEntryWithActor[],
+): Promise<AuditEntryWithActor[]> {
+  const changesOf = (row: AuditEntryWithActor) =>
+    (row.entry.changes ?? {}) as { snippet?: string; channelId?: string };
+  if (!rows.some((row) => changesOf(row).snippet !== undefined)) return rows;
+  const access = await snapshotAccessFor(guildId, viewerId);
+  if (access === 'all') return rows;
+  return rows.map((row) => {
+    const { snippet, ...rest } = changesOf(row);
+    if (snippet === undefined || access.has(BigInt(rest.channelId ?? 0))) return row;
+    return { ...row, entry: { ...row.entry, changes: rest } };
+  });
 }

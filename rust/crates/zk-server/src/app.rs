@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zk_core::bus::{Audience, Publisher};
 use zk_core::db::Db;
+use zk_core::random;
 use zk_core::redis::Redis;
 use zk_core::token::Verifier;
 
@@ -25,9 +26,13 @@ use zk_core::token::Verifier;
 const DATABASE_CONNECTIONS: usize = 4;
 /// Each of these has a connection to itself.
 const TRANSACTIONS: usize = 4;
+/// A search can take a second or more, and what comes after it on its
+/// connection waits. On these they hold up only each other.
+const FOR_SEARCHES: usize = 2;
 
 pub struct App {
     pub db: Db,
+    pub searches: Db,
     pub redis: Redis,
     pub bus: Arc<Publisher>,
     pub ids: Arc<Ids>,
@@ -46,7 +51,8 @@ impl App {
         let redis = Redis::start(config.redis);
         App {
             db: Db::start(&config.database, DATABASE_CONNECTIONS).with_transactions(&config.database, TRANSACTIONS),
-            bus: Publisher::start(redis.clone()),
+            searches: Db::start(&config.database, FOR_SEARCHES),
+            bus: Publisher::start(redis.clone(), random::uuid()),
             ids: Ids::start(redis.clone(), config.nodes_number),
             redis,
             verifier: Verifier::new(&config.jwt_secret),
@@ -84,6 +90,24 @@ impl App {
         self.routes.find(&head.method, head.uri.path()).filter(|(route, _)| {
             if route.only_reads() { body.is_end_stream() } else { self.ids.ready() && body.size_hint().lower() <= LARGEST_BODY }
         })
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// With the database for tests, when there is one. Nobody is at Redis.
+    pub fn for_tests() -> Option<Arc<App>> {
+        let config = AppConfig {
+            database: zk_core::db::for_tests()?,
+            redis: zk_core::redis::Address::parse("redis://127.0.0.1:1").unwrap(),
+            jwt_secret: "x".into(),
+            public_url: String::new(),
+            registration: String::new(),
+            source_code: String::new(),
+            development: false,
+            nodes_number: None,
+        };
+        Some(Arc::new(App::start(config, &[])))
     }
 }
 

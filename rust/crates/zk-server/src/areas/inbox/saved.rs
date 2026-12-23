@@ -4,7 +4,7 @@ use crate::lists::distinct;
 use crate::messages::{Message, Stored, messages};
 use crate::refusal::not_found;
 use crate::request::{Answer, Cx, just_ok, ok, ok_with};
-use crate::rights::{VIEW_CHANNEL, place, places};
+use crate::rights::{READ_MESSAGE_HISTORY, place, places};
 use crate::rules::text_as;
 use crate::{stored_messages, there};
 use serde::Serialize;
@@ -69,9 +69,9 @@ pub async fn saved(cx: &Cx, me: Id) -> Answer {
     rows.truncate(limit as usize);
     let next_cursor = rows.last().filter(|_| more).map(|(m, kept)| format!("{}_{}", time::iso(kept.saved_at.0), m.id));
 
-    // They may have lost sight of a channel since.
+    // They may no longer be allowed to read what is in a channel.
     let channels = distinct(rows.iter().map(|(m, _)| Some(m.channel_id)));
-    let places = places(&db, &channels, me).await?.into_iter().filter(|p| p.live && p.rights.may(VIEW_CHANNEL));
+    let places = places(&db, &channels, me).await?.into_iter().filter(|p| p.live && p.rights.may(READ_MESSAGE_HISTORY));
     let places: HashMap<Id, _> = places.map(|p| (p.id, p)).collect();
     rows.retain(|(m, _)| places.contains_key(&m.channel_id));
     let homes: Vec<Home> = rows
@@ -120,13 +120,13 @@ const SAVE: Query = Query {
     sql: "INSERT INTO saved_messages (user_id, message_id) SELECT $1, id FROM messages WHERE id = $2 ON CONFLICT DO NOTHING",
 };
 
-/// Only what they can see: whatever is saved can be read in the list.
+/// Only what they can read: whatever is saved is shown in the list.
 pub async fn save(cx: &Cx, me: Id) -> Answer {
     let message = cx.path_id("messageId")?;
     let db = cx.db.connection().await?;
     let missing = || not_found("Message");
     let found: Where = db.one(&WHERE, [(&message, Type::INT8)]).await?.ok_or_else(missing)?;
-    place(&db, found.channel_id, me).await?.filter(|p| p.rights.may(VIEW_CHANNEL)).ok_or_else(missing)?;
+    place(&db, found.channel_id, me).await?.filter(|p| p.rights.may(READ_MESSAGE_HISTORY)).ok_or_else(missing)?;
     db.run(&SAVE, [(&me, Type::INT8), (&message, Type::INT8)]).await?;
     just_ok()
 }

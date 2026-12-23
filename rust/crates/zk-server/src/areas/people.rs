@@ -177,7 +177,7 @@ const RELATIONSHIPS: Query = Query {
     sql: "
 SELECT r.type::text AS kind, r.created_at AS since, u.id, u.username, u.display_name, u.avatar_url,
   CASE WHEN u.status = 'invisible' THEN 'offline' ELSE u.status::text END AS status,
-  CASE WHEN u.status <> 'invisible' THEN u.custom_status END AS custom_status,
+  CASE WHEN u.status NOT IN ('offline', 'invisible') THEN u.custom_status END AS custom_status,
   CASE WHEN r.type = 'friend' THEN u.last_seen_at END AS last_seen_at
 FROM relationships r JOIN users u ON u.id = r.target_id
 WHERE r.user_id = $1 AND u.deleted_at IS NULL ORDER BY r.created_at DESC, r.target_id",

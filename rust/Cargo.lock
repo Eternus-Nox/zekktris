@@ -1895,7 +1895,6 @@ dependencies = [
  "ahash",
  "base64",
  "bytes",
- "getrandom 0.4.4",
  "hmac",
  "httparse",
  "itoa",

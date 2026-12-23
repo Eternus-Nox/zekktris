@@ -643,7 +643,7 @@ async function handleIdentify(conn: Connection, payload: IdentifyPayload | undef
       user: toSelfUser(user[0]),
       guilds: guildIdRows.map((r) => ({ id: r.guildId.toString() })),
       private_channels: dmChannelIdRows.map((r) => ({ id: r.channelId.toString() })),
-      read_state: readStateRows.map(toReadState),
+      read_state: readStates.inView(readStateRows, viewableByGuild).map(toReadState),
       voice_states: voiceStateRows.map(toVoiceState),
       // Clients switch to activity reporting (and stop PATCHing status
       // automatically) only when they see presence_activity, show the

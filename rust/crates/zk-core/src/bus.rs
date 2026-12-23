@@ -4,7 +4,6 @@
 use crate::id::Id;
 use crate::json::{Object, write_list};
 use crate::redis::{Commands, Failed, Redis, Reply};
-use crate::random;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -96,7 +95,6 @@ impl Audience {
 /// One process that publishes.
 pub struct Publisher {
     redis: Redis,
-    /// Another one every start: the count begins again.
     me: String,
     state: Mutex<State>,
 }
@@ -110,8 +108,9 @@ struct State {
 
 impl Publisher {
     /// Tells the others how it stands from here on, on the current runtime.
-    pub fn start(redis: Redis) -> Arc<Publisher> {
-        let publisher = Arc::new(Publisher { redis, me: random::uuid(), state: Mutex::default() });
+    /// `me` is another name every start: the count begins again.
+    pub fn start(redis: Redis, me: String) -> Arc<Publisher> {
+        let publisher = Arc::new(Publisher { redis, me, state: Mutex::default() });
         let ticking = publisher.clone();
         tokio::spawn(async move {
             let mut ticks = interval(TICK);
@@ -175,6 +174,26 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::{advance, pause, sleep};
 
+    #[test]
+    fn an_audience_is_written_as_the_api_writes_it() {
+        for as_sent in [
+            r#"{"kind":"user","userId":"9223372036854775807"}"#,
+            r#"{"kind":"dmRecipient","userId":"1","channelId":"3"}"#,
+            r#"{"kind":"users","userIds":["1","2"]}"#,
+            r#"{"kind":"guild","guildId":"2"}"#,
+            r#"{"kind":"channel","channelId":"3","guildId":"2"}"#,
+            r#"{"kind":"channel","channelId":"3","guildId":null}"#,
+            r#"{"kind":"channel","channelId":"3","guildId":"2","butNot":"4"}"#,
+            r#"{"kind":"multiUser","guildIds":["2"],"userIds":[]}"#,
+            r#"{"kind":"presence","guildIds":["2"],"dmChannelIds":["3"],"userIds":["1"],"self":{"userId":"1","chosenStatus":"dnd"}}"#,
+            r#"{"kind":"presence","guildIds":[],"dmChannelIds":[],"userIds":[]}"#,
+        ] {
+            let mut written = String::new();
+            serde_json::from_str::<Audience>(as_sent).unwrap().write(&mut written);
+            assert_eq!(written, as_sent);
+        }
+    }
+
     /// Gateways go by these numbers, and by the last word.
     #[tokio::test]
     async fn numbers_what_it_publishes_and_says_goodbye() {
@@ -195,7 +214,7 @@ mod tests {
         while !redis.is_up() {
             sleep(Duration::from_millis(1)).await;
         }
-        let publisher = Publisher::start(redis);
+        let publisher = Publisher::start(redis, "me".into());
         publisher.publish("ONE", &Audience::Guild { guild_id: Id(5) }, r#"{"x":1}"#);
         publisher.publish("TWO", &Audience::Users { user_ids: vec![Id(6), Id(7)] }, "2");
         publisher.goodbye().await;

@@ -212,13 +212,18 @@ impl Guild {
         let mut roles: Vec<i64> = role_ids.iter().copied().filter(|r| self.roles.contains_key(r)).collect();
         roles.sort_unstable();
         roles.dedup();
-        let who = Who { roles, member: self.named.contains(&user).then_some(user) };
+        let who = Who { roles, member: self.names(user).then_some(user) };
         if let Some(v) = self.known.get(&who) {
             return v.clone();
         }
         let view = self.work_out(&who);
         self.known.insert(who, view.clone());
         view
+    }
+
+    /// Whether an override here is for this person alone.
+    pub fn names(&self, user: i64) -> bool {
+        self.named.contains(&user)
     }
 
     /// Whether all these roles were there when the server was read. Nobody is
@@ -238,9 +243,12 @@ impl Guild {
             return self.everything.clone();
         }
         let mut visible = vec![false; self.channels.len()];
+        // A category does the same to every channel in it.
+        let mut inside: AHashMap<i64, i64> = AHashMap::new();
         for (i, c) in self.channels.iter().enumerate() {
             if c.follows().is_none() {
-                let p = c.parent.map_or(base, |parent| self.apply(base, parent, who));
+                let within = |parent| *inside.entry(parent).or_insert_with(|| self.apply(base, parent, who));
+                let p = c.parent.map_or(base, within);
                 visible[i] = self.apply(p, c.id, who) & SEES != 0;
             }
         }
@@ -388,6 +396,23 @@ mod tests {
         assert!(g.knows(&[1, 5, 6, 7]) && !g.knows(&[5, 8]));
         assert_eq!(Kind::from_db("guild_stage").name(), "guild_stage");
         assert_eq!(Kind::from_db("guild_hologram"), Kind::Text);
+    }
+
+    /// As much as a server can be given in one go. Whoever is connected on the
+    /// same thread waits while this is worked out.
+    #[test]
+    fn many_roles_on_a_category_take_no_time() {
+        let category = Channel { id: 10_000, kind: Kind::Category, parent: None };
+        let inside = |id| Channel { id, kind: Kind::Text, parent: Some(category.id) };
+        let shows = |target| Override { channel: category.id, role: true, target, allow: VIEW_CHANNEL, deny: 0 };
+        let channels = std::iter::once(category).chain((10_001..12_000).map(inside)).collect();
+        let mut g = Guild::new(1, 99, (1..1000).map(|r| (r, 0)), channels, (2..1000).map(shows));
+        let began = std::time::Instant::now();
+        for role in 2..500 {
+            assert_eq!(g.view(5, &[role]).len(), 2000);
+        }
+        assert!(began.elapsed().as_secs() < 5);
+        assert!(g.view(5, &[]).is_empty());
     }
 
     /// The same rules without any of the shortcuts: every role and every

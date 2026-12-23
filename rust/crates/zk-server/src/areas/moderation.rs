@@ -7,7 +7,7 @@ use crate::lists::distinct;
 use crate::people::{PublicUser, people};
 use crate::refusal::Refusal;
 use crate::request::{Answer, Cx, ok, ok_with};
-use crate::rights::{BAN_MEMBERS, MANAGE_ROLES, Permission, VIEW_AUDIT_LOG, in_server};
+use crate::rights::{ADMINISTRATOR, BAN_MEMBERS, MANAGE_ROLES, Permission, READ_MESSAGE_HISTORY, VIEW_AUDIT_LOG, in_server, view};
 use crate::routes::{Route, routes};
 use crate::signin::person;
 use serde::Serialize;
@@ -28,6 +28,13 @@ pub const ROUTES: &[Route] = routes![
     GET "/api/v1/guilds/:guildId/reports" => person(reports::all),
     POST "/api/v1/guilds/:guildId/reports" => person(reports::file),
 ];
+
+/// What a message said is only for those who can read it where it was written,
+/// also where it is quoted. Whether someone can, by the channel.
+async fn reader(db: &Connection, guild: Id, me: Id) -> Result<impl Fn(Option<Id>) -> bool, Refusal> {
+    let view = view(db, guild, me, Some(READ_MESSAGE_HISTORY)).await?;
+    Ok(move |channel: Option<Id>| view.as_ref().is_some_and(|v| v.rights.may(ADMINISTRATOR) || channel.is_some_and(|c| v.channels.contains(&c))))
+}
 
 /// The server in the path, for someone who may do one of these things in it.
 async fn server_for(cx: &Cx, me: Id, permissions: &[Permission]) -> Result<(Connection, Id), Refusal> {
@@ -88,6 +95,12 @@ row! {
         changes: Option<Json>,
         reason: Option<String>,
         created_at: Millis,
+        /// The changes without the message that AutoMod quotes in them, and
+        /// where that was written.
+        #[serde(skip)]
+        unquoted: Option<Json>,
+        #[serde(skip)]
+        quoted_from: Option<Id>,
     }
 }
 
@@ -98,7 +111,14 @@ struct Entry {
     actor: Option<Arc<PublicUser>>,
 }
 
-async fn with_actors(db: &Connection, stored: Vec<StoredEntry>) -> Result<Vec<Entry>, Refusal> {
+/// The entries as this reader may see them.
+async fn entries(db: &Connection, guild: Id, me: Id, mut stored: Vec<StoredEntry>) -> Result<Vec<Entry>, Refusal> {
+    if stored.iter().any(|e| e.unquoted.is_some()) {
+        let reads = reader(db, guild, me).await?;
+        for entry in stored.iter_mut().filter(|e| e.unquoted.is_some() && !reads(e.quoted_from)) {
+            entry.changes = entry.unquoted.take();
+        }
+    }
     let people = people(db, &distinct(stored.iter().map(|e| e.actor_id))).await?;
     Ok(stored.into_iter().map(|stored| Entry { actor: stored.actor_id.and_then(|id| people.get(&id).cloned()), stored }).collect())
 }
@@ -106,7 +126,9 @@ async fn with_actors(db: &Connection, stored: Vec<StoredEntry>) -> Result<Vec<En
 macro_rules! entries_of {
     ($rest:literal) => {
         concat!(
-            "SELECT id, guild_id, actor_id, action, target_type::text AS target_type, target_id, changes, reason, created_at
+            "SELECT id, guild_id, actor_id, action, target_type::text AS target_type, target_id, changes, reason, created_at,
+  CASE WHEN changes ? 'snippet' THEN changes - 'snippet' END AS unquoted,
+  CASE WHEN changes ? 'snippet' THEN (changes ->> 'channelId')::int8 END AS quoted_from
 FROM audit_log_entries WHERE guild_id = $1 ",
             $rest
         )
@@ -130,7 +152,7 @@ async fn audit_log(cx: &Cx, me: Id) -> Answer {
     let (db, _) = server_for(cx, me, &[VIEW_AUDIT_LOG]).await?;
     let which = [(&guild as _, Type::INT8), (&before as _, Type::INT8), (&actions as _, Type::TEXT), (&actor as _, Type::INT8), (&limit as _, Type::INT8)];
     let stored = db.all(&ENTRIES, which).await?;
-    ok_with("entries", &with_actors(&db, stored).await?)
+    ok_with("entries", &entries(&db, guild, me, stored).await?)
 }
 
 const MOST_ENTRIES: i64 = 10_000;
@@ -150,7 +172,7 @@ async fn whole_audit_log(cx: &Cx, me: Id) -> Answer {
     let (db, guild_id) = server_for(cx, me, &[VIEW_AUDIT_LOG]).await?;
     let stored: Vec<StoredEntry> = db.all(&ALL_ENTRIES, [(&guild_id, Type::INT8), (&MOST_ENTRIES, Type::INT8)]).await?;
     let truncated = stored.len() as i64 >= MOST_ENTRIES;
-    ok(&WholeLog { exported_at: Millis::now(), guild_id, truncated, entries: with_actors(&db, stored).await? })
+    ok(&WholeLog { exported_at: Millis::now(), guild_id, truncated, entries: entries(&db, guild_id, me, stored).await? })
 }
 
 // ── Roles for a reaction ────────────────────────────────────────────────────
