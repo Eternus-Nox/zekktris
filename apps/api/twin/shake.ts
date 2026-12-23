@@ -20,7 +20,8 @@ export function* shake(request: Request): Generator<Wrong> {
   const { method, path, headers, body } = request;
   const other = (what: string, change: Partial<Request>): Wrong => ({ what, request: { ...request, ...change } });
   const { authorization, ...rest } = headers;
-  if (authorization) {
+  if (typeof authorization === 'string') {
+    yield other('two tokens', { headers: { ...rest, authorization: [authorization, authorization] } });
     const [head, claims, sign] = authorization.replace('Bearer ', '').split('.');
     yield other('no token', { headers: rest });
     for (const wrong of ['', 'Bearer', 'Bearer ', 'Bearer x', 'Bot x', authorization.replace('Bearer', 'bearer'), authorization.replace(' ', '  '), `${authorization}x`, `Bearer ${head}.${claims}.`, `Bearer ${head}.${claims}`, `Bearer ${head}.${claims}A.${sign}`]) {
@@ -46,7 +47,7 @@ export function* shake(request: Request): Generator<Wrong> {
   yield other('a slash behind it', { path: [`${address}/`, query].filter((x) => x !== undefined).join('?') });
   yield other('two slashes', { path: path.replace('/v1/', '/v1//') });
   for (const wrong of ['HEAD', 'OPTIONS', 'TRACE', 'PROPFIND']) if (wrong !== method) yield other(wrong, { method: wrong, body: null });
-  if (!body || !headers['content-type']?.startsWith('application/json')) return;
+  if (!body || !String(headers['content-type']).startsWith('application/json')) return;
 
   for (const wrong of OTHER_BODIES) yield other(`body ${wrong}`, { body: Buffer.from(wrong) });
   yield other('not UTF-8', { body: Buffer.from([0x22, 0xff, 0x22]) });

@@ -11,10 +11,11 @@
  * Lifecycle:
  *   - preparePoll / insertPoll: caller needs SEND_MESSAGES on the channel
  *     (same gate as posting any message).
- *   - vote / removeVote: any guild member with VIEW_CHANNEL +
- *     SEND_MESSAGES — voting is a "writing" action so we keep it
- *     parallel to message-send permissions. Refused if the poll has
- *     already closed (closedAt set or expiresAt in the past).
+ *   - vote: any guild member with VIEW_CHANNEL + SEND_MESSAGES —
+ *     voting is a "writing" action so we keep it parallel to
+ *     message-send permissions. Refused if the poll has already closed
+ *     (closedAt set or expiresAt in the past).
+ *   - removeVote: whoever sees the channel, also once the poll is over.
  *   - endPoll: the poll's author (message authorId) OR anyone with
  *     MANAGE_MESSAGES on the channel can close early.
  *
@@ -250,6 +251,9 @@ export async function loadPollsForMessages(
 // ── Vote / unvote ──────────────────────────────────────────────────────────
 
 export interface VoteInput {
+  /** Where the caller says the poll is, and may take part. A poll that is
+   *  somewhere else doesn't exist for them. */
+  channelId: bigint;
   pollId: bigint;
   optionId: bigint;
   userId: bigint;
@@ -312,6 +316,7 @@ export async function vote(
       .innerJoin(schema.pollOptions, eq(schema.pollOptions.id, input.optionId))
       .where(and(
         eq(schema.polls.id, input.pollId),
+        eq(schema.messages.channelId, input.channelId),
         eq(schema.pollOptions.pollId, input.pollId),
         // Reject votes on polls whose parent message was deleted.
         // The poll row isn't cascade-deleted on soft-delete (FK
@@ -386,8 +391,10 @@ export async function vote(
   });
 }
 
-/** Remove a single vote. No-op if the row doesn't exist. */
-export async function removeVote(input: VoteInput): Promise<{ channelId: bigint; messageId: bigint }> {
+/** Remove a single vote. `removed` is false if there was none. */
+export async function removeVote(
+  input: VoteInput,
+): Promise<{ channelId: bigint; messageId: bigint; removed: boolean }> {
   return db.transaction(async (tx) => {
     const rows = await tx
       .select({ message: schema.messages })
@@ -395,6 +402,7 @@ export async function removeVote(input: VoteInput): Promise<{ channelId: bigint;
       .innerJoin(schema.messages, eq(schema.messages.id, schema.polls.messageId))
       .where(and(
         eq(schema.polls.id, input.pollId),
+        eq(schema.messages.channelId, input.channelId),
         // Same deleted-message filter as vote() — see comment there.
         isNull(schema.messages.deletedAt),
       ))
@@ -402,7 +410,7 @@ export async function removeVote(input: VoteInput): Promise<{ channelId: bigint;
     const row = rows[0];
     if (!row) throw errors.notFound('Poll');
 
-    await tx
+    const removed = await tx
       .delete(schema.pollVotes)
       .where(
         and(
@@ -410,8 +418,9 @@ export async function removeVote(input: VoteInput): Promise<{ channelId: bigint;
           eq(schema.pollVotes.optionId, input.optionId),
           eq(schema.pollVotes.userId, input.userId),
         ),
-      );
-    return { channelId: row.message.channelId, messageId: row.message.id };
+      )
+      .returning({ optionId: schema.pollVotes.optionId });
+    return { channelId: row.message.channelId, messageId: row.message.id, removed: removed.length > 0 };
   });
 }
 
@@ -434,12 +443,6 @@ export async function endPoll(
       .limit(1);
     const row = rows[0];
     if (!row) throw errors.notFound('Poll');
-    if (row.poll.closedAt) {
-      // Already closed — return the original close timestamp without
-      // bumping it. Idempotent close calls are a quality-of-life win
-      // for clients that may double-fire end-poll on rapid taps.
-      return { channelId: row.message.channelId, messageId: row.message.id };
-    }
 
     // DM recipient check — computeMemberChannelPermissions returns
     // broad perms for DM channels regardless of recipient status,
@@ -469,6 +472,12 @@ export async function endPoll(
     const isAuthor = row.message.authorId === actorId;
     if (!isAuthor && !hasPermission(perms, Permissions.MANAGE_MESSAGES)) {
       throw errors.missingPermissions(['MANAGE_MESSAGES']);
+    }
+    if (row.poll.closedAt) {
+      // Already closed — return the original close timestamp without
+      // bumping it. Idempotent close calls are a quality-of-life win
+      // for clients that may double-fire end-poll on rapid taps.
+      return { channelId: row.message.channelId, messageId: row.message.id };
     }
 
     await tx

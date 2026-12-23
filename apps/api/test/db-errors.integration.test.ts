@@ -1,9 +1,12 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
+import { createDb } from '@zekktris/db';
 import { db, schema, isUniqueViolation } from '../src/db';
+import { env } from '../src/env';
 import { nextSnowflake } from '../src/snowflake';
 import { cleanupAll, createUser } from './seed';
 import { closeDb, probeDb } from './db-available';
+import { createApp } from '../src/server';
 
 const dbReady = await probeDb();
 
@@ -43,5 +46,37 @@ describe.runIf(dbReady)('an error from the database', () => {
       expect(err.code).toBe('22P02');
       expect(String(err.stack)).not.toMatch(/params/);
     }
+  });
+
+  it('leaves nothing behind for the next question on that connection', async () => {
+    const id = await createUser();
+    const one = createDb(env.DATABASE_URL, { max: 1 });
+    const brokenOff = () => failure(() => one.db.execute(sql`SELECT 10 / (3 - n) FROM generate_series(1, 5) n`)); // after two rows
+    const who = one.db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, id));
+    try {
+      expect((await brokenOff()).code).toBe('22012');
+      const [user] = await who;
+      expect(user).toEqual({ id });
+
+      await brokenOff();
+      const plain = await one.db.execute(sql`SELECT n FROM generate_series(1, 3) n`);
+      expect([...plain]).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+      expect(plain.count).toBe(3);
+
+      await brokenOff();
+      expect(await one.db.transaction((tx) => tx.execute(sql`SELECT 7 AS n`)).then((rows) => [...rows])).toEqual([{ n: 7 }]);
+
+      await brokenOff();
+      expect(await one.db.select().from(schema.users).where(eq(schema.users.id, 1n))).toEqual([]);
+      expect(await who).toEqual([{ id }]);
+    } finally {
+      await one.client.end();
+    }
+  });
+
+  it('is a bad request if a text has a zero byte in it', async () => {
+    const answer = await createApp().request('/api/v1/invites/a%00b');
+    expect(answer.status).toBe(400);
+    expect(await answer.json()).toEqual({ error: { code: 'BAD_REQUEST', message: 'This text cannot be stored' } });
   });
 });

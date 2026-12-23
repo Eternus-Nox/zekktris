@@ -1315,6 +1315,12 @@ describe.runIf(dbReady)('GET /channels/:id/pins', () => {
     expect(text).not.toContain('launch date');
     // The gate it now matches.
     expect((await req('GET', `/channels/${ch}/messages`, noHistory)).status).toBe(403);
+
+    // Who reacted is told to the same people as the message.
+    await db.insert(schema.reactions).values({ messageId: pinned, userId: owner, emoji: '👍' });
+    const reacted = `/channels/${ch}/messages/${pinned}/reactions/${encodeURIComponent('👍')}`;
+    expect((await req('GET', reacted, reader)).status).toBe(200);
+    expect((await req('GET', reacted, noHistory)).status).toBe(403);
   });
 });
 

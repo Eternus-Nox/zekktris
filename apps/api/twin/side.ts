@@ -23,7 +23,8 @@ export interface Program {
 export interface Request {
   method: string;
   path: string;
-  headers: Record<string, string>;
+  /** More than one of a name as a list. */
+  headers: Record<string, string | string[]>;
   body: Buffer | Upload | null;
 }
 
@@ -128,6 +129,9 @@ export class Side {
     };
     const side = new Side(name, program, join(folder, `uploads-${name}`), url.href, await FakeRedis.start(), drop);
     await mkdir(side.uploads, { recursive: true });
+    // Old attachments have their keys (services/cdnRekey.ts): that job would
+    // begin in the middle of a story.
+    await side.sql`INSERT INTO instance_settings (key, value) VALUES ('cdn.attachment_rekey_v1.covered_below', ${'9223372036854775807'})`;
     await side.keepLog();
     return side;
   }
@@ -136,7 +140,7 @@ export class Side {
 
   /** `coverage`: a folder that gets, at the end, what was carried out. */
   async start(env: Record<string, string>, coverage?: string): Promise<void> {
-    this.port ||= await freePort();
+    this.port ||= await freePorts();
     // Nobody leads, so no job writes in the middle of a story.
     this.redis.call('SET', 'zekktris:cluster:leader', 'the twin run');
     const child = spawn(process.execPath, ['--import', '@zekktris/tsconfig/run', 'src/index.ts'], {
@@ -288,7 +292,9 @@ export class Side {
   }
 
   /** Insert what a story needs, unseen by the log and without checks. */
-  async insert(tables: Map<string, Row[]>): Promise<void> {
+  async insert({ tables, redis }: { tables: Map<string, Row[]>; redis: string[][] }): Promise<void> {
+    for (const command of redis) this.redis.call(...command);
+    this.redisBefore = this.redis.contents();
     await this.unseen(async (tx) => {
       for (const [table, rows] of tables) {
         // Whoever leaves a column out gets its default, so by columns.
@@ -373,11 +379,19 @@ async function inShort(file: string): Promise<string> {
   return bytes ? `${bytes.length} bytes, ${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}` : 'a folder';
 }
 
-async function freePort(): Promise<number> {
-  const server = createServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const { port } = server.address() as AddressInfo;
-  server.close();
-  await once(server, 'close');
-  return port;
+const given = new Set<number>();
+
+/** One, and the next one too: that is Node's when zk-server is in front. */
+async function freePorts(): Promise<number> {
+  for (;;) {
+    const first = createServer().listen(0, '127.0.0.1');
+    await once(first, 'listening');
+    const { port } = first.address() as AddressInfo;
+    const next = createServer().listen(port + 1, '127.0.0.1');
+    const both = await once(next, 'listening').then(() => true, () => false);
+    for (const server of both ? [first, next] : [first]) await once(server.close(), 'close');
+    if (!both || given.has(port) || given.has(port + 1)) continue;
+    given.add(port).add(port + 1);
+    return port;
+  }
 }

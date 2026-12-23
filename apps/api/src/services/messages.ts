@@ -15,8 +15,8 @@
  * in the route layer; this service trusts its caller.
  */
 
-import { and, asc, desc, eq, exists, gt, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm';
-import { db, schema } from '../db';
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm';
+import { db, schema, searchDb } from '../db';
 import { errors } from '../errors';
 import { log } from '../log';
 import { nextSnowflake } from '../snowflake';
@@ -39,6 +39,12 @@ export type DbHandle = Omit<Database, '$client'>;
  */
 export function notExpired(): SQL {
   return sql`(${schema.messages.expiresAt} IS NULL OR ${schema.messages.expiresAt} > now())`;
+}
+
+/** What somebody typed, as Postgres looks for it. Ten dashes are a line: it
+ *  would take each for a "not", and gives up after 32 of them. */
+export function searchFor(typed: string): SQL {
+  return sql`websearch_to_tsquery('english', regexp_replace(${typed}, '(-[[:space:]!&|()]*){10,}', ' ', 'g'))`;
 }
 
 // ── Slowmode ───────────────────────────────────────────────────────────────
@@ -1542,7 +1548,7 @@ export async function searchMessages(
   ];
   if (trimmed.length > 0) {
     conds.push(
-      sql`to_tsvector('english', ${schema.messages.content}) @@ websearch_to_tsquery('english', ${trimmed})`,
+      sql`to_tsvector('english', ${schema.messages.content}) @@ ${searchFor(trimmed)}`,
     );
   }
   if (filters.authorId !== undefined) conds.push(eq(schema.messages.authorId, filters.authorId));
@@ -1550,7 +1556,7 @@ export async function searchMessages(
   if (filters.before !== undefined) conds.push(lt(schema.messages.id, filters.before));
   if (filters.after !== undefined) conds.push(gt(schema.messages.id, filters.after));
 
-  return db
+  return searchDb
     .select()
     .from(schema.messages)
     .where(and(...conds))
@@ -1596,36 +1602,30 @@ export async function searchDirectMessages(
   // Query builder (same rationale as searchMessages above — the old raw
   // db.execute path 500'd with UNDEFINED_VALUE and returned snake_case rows
   // hydrateMessages couldn't read). Base predicate: not soft-deleted AND the
-  // caller is a recipient of the message's DM channel (correlated EXISTS,
-  // index-friendly via dm_recipients_user_idx). FTS stays raw `sql` to match
-  // the migration-0002 GIN index. Pet notices are left out, as in
-  // searchMessages.
+  // caller is a recipient of the message's DM channel. As an array, not as an
+  // EXISTS: for that one Postgres may walk back through everybody's messages.
+  // FTS stays raw `sql` to match the migration-0002 GIN index. Pet notices are
+  // left out, as in searchMessages.
+  const myDms = db
+    .select({ id: schema.dmRecipients.channelId })
+    .from(schema.dmRecipients)
+    .where(eq(schema.dmRecipients.userId, userId));
   const conds: SQL[] = [
     isNull(schema.messages.deletedAt),
     notExpired(),
     ne(schema.messages.type, 'system_pet'),
-    exists(
-      db
-        .select({ one: sql`1` })
-        .from(schema.dmRecipients)
-        .where(
-          and(
-            eq(schema.dmRecipients.channelId, schema.messages.channelId),
-            eq(schema.dmRecipients.userId, userId),
-          ),
-        ),
-    ),
+    sql`${schema.messages.channelId} = ANY(ARRAY(${myDms}))`,
   ];
   if (trimmed.length > 0) {
     conds.push(
-      sql`to_tsvector('english', ${schema.messages.content}) @@ websearch_to_tsquery('english', ${trimmed})`,
+      sql`to_tsvector('english', ${schema.messages.content}) @@ ${searchFor(trimmed)}`,
     );
   }
   if (filters.authorId !== undefined) conds.push(eq(schema.messages.authorId, filters.authorId));
   if (filters.before !== undefined) conds.push(lt(schema.messages.id, filters.before));
   if (filters.after !== undefined) conds.push(gt(schema.messages.id, filters.after));
 
-  return db
+  return searchDb
     .select()
     .from(schema.messages)
     .where(and(...conds))

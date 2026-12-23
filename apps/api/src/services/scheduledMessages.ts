@@ -143,7 +143,7 @@ export async function listForUser(
     .select()
     .from(schema.scheduledMessages)
     .where(eq(schema.scheduledMessages.authorId, authorId))
-    .orderBy(asc(schema.scheduledMessages.scheduledFor))
+    .orderBy(asc(schema.scheduledMessages.scheduledFor), asc(schema.scheduledMessages.id))
     .limit(limit);
 }
 

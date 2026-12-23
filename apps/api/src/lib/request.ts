@@ -34,8 +34,9 @@ import { env } from '../env';
 function resolveClientIp(
   header: (name: string) => string | undefined,
   peerAddress: () => string | null,
+  trusted = env.TRUST_PROXY,
 ): string | null {
-  if (env.TRUST_PROXY) {
+  if (trusted) {
     // X-Real-IP first: Caddy sets it to the real peer and strips any inbound
     // copy, so it is not client-spoofable.
     const xri = header('x-real-ip');
@@ -65,6 +66,9 @@ export function getClientIp(c: Context): string | null {
         return null;
       }
     },
+    // zk-server says whose request it passes on. Set in index.ts, for the port
+    // that only zk-server can reach.
+    env.TRUST_PROXY || (c.env as { fromZkServer?: boolean } | undefined)?.fromZkServer === true,
   );
 }
 

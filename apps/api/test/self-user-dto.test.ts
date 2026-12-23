@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { toSelfUser } from '../src/lib/dto';
+import { toPublicUser, toSelfUser } from '../src/lib/dto';
 import type { User } from '@zekktris/db';
 
 // Minimal User fixture — only the fields toSelfUser reads. Cast through unknown
@@ -80,5 +80,13 @@ describe('toSelfUser — chosen vs effective status', () => {
     );
     expect(picked.status).toBe('idle');
     expect(picked.chosenStatus).toBe('idle');
+  });
+});
+
+describe('toPublicUser', () => {
+  it('an invisible person looks like anyone who is offline', () => {
+    const seenAs = (status: 'invisible' | 'offline') =>
+      toPublicUser(fakeUser({ status, customStatus: 'at the lake', customStatusEmoji: '🏝️', customStatusExpiresAt: new Date() }));
+    expect(seenAs('invisible')).toEqual(seenAs('offline'));
   });
 });

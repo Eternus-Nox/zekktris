@@ -252,6 +252,7 @@ describe('RedisEventBus during a Redis outage', () => {
       await vi.advanceTimersByTimeAsync(5_000);
       expect(heard().map((m) => m.n)).toEqual([3]);
       await bus.close();
+      expect(heard()).toMatchObject([{ t: '_zk.internal.tick', d: { last: true }, n: 3 }]);
       await vi.advanceTimersByTimeAsync(20_000);
       expect(heard()).toEqual([]);
     } finally {

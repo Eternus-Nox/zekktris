@@ -5,12 +5,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
-import { db, schema } from '../src/db';
+import { client, db, schema } from '../src/db';
 import { log } from '../src/log';
 import { createApp } from '../src/server';
 import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
-import { addMember, assignRole, cleanupAll, createChannel, createGuild, createMessage, createRole, createUser } from './seed';
+import { addMember, assignRole, cleanupAll, createChannel, createDmChannel, createGuild, createMessage, createRole, createUser } from './seed';
 import { closeDb, probeDb } from './db-available';
 
 const dbReady = await probeDb();
@@ -124,6 +124,35 @@ describe.runIf(dbReady)('odd input', () => {
     }
     expect(await found(admin, '/admin/users', 'zq_', 'users')).toEqual(['zq_50%']);
     expect(await found(admin, '/admin/users', 'z__', 'users')).toEqual([]);
+    // To compare each listed server with a text of any length takes long.
+    expect((await call(member, 'GET', `/discovery?q=${'x'.repeat(201)}`)).status).toBe(400);
+  });
+
+  it('a line of dashes is nothing to look for, not that many a "not"', async () => {
+    await createMessage(await createDmChannel([owner, member]), { authorId: owner, content: 'zqline' });
+    await createMessage(channelId, { authorId: owner, content: 'zqline' });
+    for (const place of [`/channels/${channelId}/messages`, `/guilds/${guildId}/messages`, '/users/@me/dms']) {
+      for (const [q, found] of [['-'.repeat(200), 0], [`zqline ${'- '.repeat(40)}`, 1], ['zqline -zqline', 0]] as const) {
+        const { status, json } = await call(member, 'GET', `${place}/search?q=${encodeURIComponent(q)}`);
+        expect([status, json.messages?.length], `${place} ${q}`).toEqual([200, found]);
+      }
+    }
+  });
+
+  it('many searches at once hold up nobody else', async () => {
+    const other = await client.reserve();
+    // Until the end of this, no search can read a message.
+    await other`BEGIN`;
+    await other`LOCK TABLE messages`;
+    const searches = Array.from({ length: 40 }, () => call(member, 'GET', `/guilds/${guildId}/messages/search?q=hello`));
+    await new Promise((r) => setTimeout(r, 300));
+    const me = call(member, 'GET', '/users/@me').then(({ status }) => status);
+    const late = new Promise((r) => setTimeout(r, 2000, 'waited for the searches'));
+    const first = await Promise.race([me, late]);
+    await other`ROLLBACK`;
+    other.release();
+    expect(first).toBe(200);
+    for (const { status } of await Promise.all(searches)) expect(status).toBe(200);
   });
 
   it('a number that no column holds is refused', async () => {
@@ -143,6 +172,29 @@ describe.runIf(dbReady)('odd input', () => {
     const wrong = structuredClone(backup);
     wrong.channels[0].position = 2 ** 31;
     expect((await call(owner, 'POST', '/guilds/import', wrong)).status).toBe(400);
+  });
+
+  it('a year that Postgres does not know is refused in a cursor', async () => {
+    const saved = async (day: string) => (await call(member, 'GET', `/users/@me/saved?cursor=${encodeURIComponent(`${day}T00:00:00.000Z_5`)}`)).status;
+    for (const day of ['0000-01-01', '-000001-01-01', '+010000-01-01']) expect(await saved(day), day).toBe(400);
+    expect(await saved('0001-01-01')).toBe(200);
+  });
+
+  it('a backup brings in no channel that stands in anything but a category', async () => {
+    const backup = (await call(owner, 'GET', `/guilds/${guildId}/export`)).json;
+    const channel = (key: string, type: string, parentKey: string | null) => ({ ...backup.channels[0], key, name: key, type, parentKey });
+    backup.channels = [
+      channel('itself', 'guild_text', 'itself'), channel('text', 'guild_text', 'group'), channel('under text', 'guild_voice', 'text'),
+      channel('group', 'guild_category', null), channel('group in group', 'guild_category', 'group'), channel('a', 'guild_text', 'b'), channel('b', 'guild_text', 'a'),
+    ];
+    const copy = await call(owner, 'POST', '/guilds/import', backup);
+    expect(copy.status).toBe(201);
+    const { channels } = (await call(owner, 'GET', `/guilds/${copy.json.guild.id}/channels`)).json;
+    expect(channels).toHaveLength(7);
+    const held = channels.filter((c: any) => c.parentId).map((c: any) => [c.name, channels.find((p: any) => p.id === c.parentId).name]);
+    // Its owner can't be deleted while it exists.
+    await db.delete(schema.guilds).where(eq(schema.guilds.id, BigInt(copy.json.guild.id)));
+    expect(held).toEqual([['text', 'group']]);
   });
 
   it('a cut never leaves half an emoji: the entry in the audit log is kept', async () => {

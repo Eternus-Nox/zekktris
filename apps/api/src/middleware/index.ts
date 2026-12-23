@@ -3,6 +3,7 @@
  * ---------------
  * - requestId: assigns or honors X-Request-Id; sets it on context and response.
  * - accessLog: one log line per request with status, latency, method, path.
+ * - underWay: remembers the requests being answered, for allAnswered().
  * - errorHandler: turns thrown AppErrors into JSON responses; everything else
  *   becomes a 500 with the message hidden in production.
  *
@@ -13,6 +14,7 @@ import type { Context, MiddlewareHandler } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { ZodError } from 'zod';
 import { AppError, errors as e } from '../errors';
+import { isUnstorableText } from '../db';
 import { randomId } from '../lib/ids';
 import { log } from '../log';
 import { isProd } from '../env';
@@ -86,6 +88,23 @@ export const accessLog: MiddlewareHandler = async (c, next) => {
   else log.info('http', fields);
 };
 
+// ── underWay ───────────────────────────────────────────────────────────────
+
+const answering = new Set<Promise<void>>();
+
+export const underWay: MiddlewareHandler = async (_c, next) => {
+  const work = next().finally(() => answering.delete(work));
+  answering.add(work);
+  await work;
+};
+
+/** Waits for the requests under way. One goes on when its connection ends, and
+ *  may still have to tell what it changed: closing the server waits for the
+ *  connections only. */
+export async function allAnswered(): Promise<void> {
+  await Promise.allSettled(answering);
+}
+
 // ── errorHandler ───────────────────────────────────────────────────────────
 //
 // Hono's app.onError takes a (err, c) handler. We export the function and the
@@ -117,6 +136,8 @@ export function errorHandler(err: Error, c: Context): Response {
     if (typeof wait === 'number') c.header('Retry-After', String(Math.max(1, Math.ceil(wait))));
     return c.json(err.toResponseBody(), err.status as 400);
   }
+
+  if (isUnstorableText(err)) return c.json(e.badRequest('This text cannot be stored').toResponseBody(), 400);
 
   // Anything else is a bug. Log full detail; expose generic message in prod.
   log.error('unhandled error', { requestId: c.get('requestId'), err });

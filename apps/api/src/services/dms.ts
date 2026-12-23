@@ -24,6 +24,7 @@ import {
   disappearingNoticeText,
 } from '../lib/disappearing';
 import { toReadState } from '../lib/dto';
+import { RateLimiter } from '../lib/rateLimit';
 import {
   createSystemMessage,
   rollbackChannelWatermarks,
@@ -92,6 +93,11 @@ async function findExistingDM(userA: bigint, userB: bigint): Promise<bigint | nu
   return existing?.id ?? null;
 }
 
+// New channels for the same two people. One is needed only after somebody has
+// closed the last, and closing leaves the other person in the old channel: a
+// loop of the two would fill their list without end.
+const newDmsByPair = new RateLimiter(10, 24 * 60 * 60_000, 'dm-new');
+
 export async function getOrCreateDM(
   userA: bigint,
   userB: bigint,
@@ -127,12 +133,15 @@ export async function getOrCreateDM(
   const existingId = await findExistingDM(userA, userB);
   if (existingId !== null) return { channelId: existingId, created: false };
 
-  // Create new DM channel.
-  const channelId = nextSnowflake();
   // Canonical, order-independent key for the unordered pair so both
   // getOrCreateDM(A,B) and getOrCreateDM(B,A) contend on the same lock.
   const [lo, hi] = userA < userB ? [userA, userB] : [userB, userA];
   const pairKey = `dm:${lo}:${hi}`;
+  const limit = await newDmsByPair.consume(pairKey);
+  if (!limit.ok) throw errors.rateLimited(Math.ceil(limit.retryAfterMs / 1000));
+
+  // Create new DM channel.
+  const channelId = nextSnowflake();
   // Set to the winner's channel id if a concurrent caller created the DM first.
   let createdExisting: bigint | null = null;
   try {
@@ -277,7 +286,7 @@ export async function listMyDMs(userId: bigint) {
     .from(schema.dmRecipients)
     .innerJoin(schema.channels, eq(schema.channels.id, schema.dmRecipients.channelId))
     .where(eq(schema.dmRecipients.userId, userId))
-    .orderBy(desc(schema.channels.lastMessageId))
+    .orderBy(desc(schema.channels.lastMessageId), schema.channels.id)
     .then((rows) => rows.map((r) => r.channel));
 }
 
@@ -1007,7 +1016,8 @@ export async function getNicknameMap(ownerId: bigint): Promise<Record<string, st
   const rows = await db
     .select({ targetId: schema.dmNicknames.targetId, nickname: schema.dmNicknames.nickname })
     .from(schema.dmNicknames)
-    .where(eq(schema.dmNicknames.ownerId, ownerId));
+    .where(eq(schema.dmNicknames.ownerId, ownerId))
+    .orderBy(schema.dmNicknames.targetId);
   const out: Record<string, string> = {};
   for (const r of rows) out[r.targetId.toString()] = r.nickname;
   return out;
@@ -1060,6 +1070,12 @@ export async function getDmNotificationPrefsForChannel(
   for (const r of rows) out.set(r.userId, r.showContent);
   return out;
 }
+
+/** Those whose author is still there, the oldest first: an UPDATE returns them in any order. */
+const withAuthor = (rows: Array<{ id: bigint; authorId: bigint | null }>) =>
+  rows
+    .flatMap(({ id, authorId }) => (authorId === null ? [] : [{ messageId: id, authorId }]))
+    .sort((a, b) => (a.messageId < b.messageId ? -1 : 1));
 
 /**
  * Stamp `viewed_at = now()` on every message in `messageIds` that:
@@ -1124,10 +1140,7 @@ export async function markMessagesViewed(
       id: schema.messages.id,
       authorId: schema.messages.authorId,
     });
-  const stamped = updated
-    .filter((r): r is { id: bigint; authorId: bigint } => r.authorId !== null)
-    .map((r) => ({ messageId: r.id, authorId: r.authorId }));
-  return { stamped, viewedAt, viewerReceiptsEnabled };
+  return { stamped: withAuthor(updated), viewedAt, viewerReceiptsEnabled };
 }
 
 /**
@@ -1187,10 +1200,7 @@ export async function markMessagesViewedUpTo(
       id: schema.messages.id,
       authorId: schema.messages.authorId,
     });
-  const stamped = updated
-    .filter((r): r is { id: bigint; authorId: bigint } => r.authorId !== null)
-    .map((r) => ({ messageId: r.id, authorId: r.authorId }));
-  return { stamped, viewedAt, viewerReceiptsEnabled };
+  return { stamped: withAuthor(updated), viewedAt, viewerReceiptsEnabled };
 }
 
 /**
@@ -1383,6 +1393,10 @@ export async function notifyHeldReadMarkerIfWaiting(input: {
  * on it). The toggle gates only the MESSAGE_DELIVERED dispatch
  * and DTO surface; the caller uses the returned flag to decide.
  *
+ * Nothing is stamped while the recipient is Invisible: "Delivered" would tell
+ * the sender that they are there, as "is typing" would (routes/channels.ts).
+ * A later sign-in catches up.
+ *
  * Returns:
  *   - `stamped`: true if a stamp actually landed (false if already
  *     stamped or the message is gone)
@@ -1395,11 +1409,12 @@ export async function markMessageDelivered(
   recipientId: bigint,
 ): Promise<{ stamped: boolean; recipientReceiptsEnabled: boolean }> {
   const [recipient] = await db
-    .select({ enabled: schema.users.dmReadReceiptsEnabled })
+    .select({ enabled: schema.users.dmReadReceiptsEnabled, chosen: schema.users.chosenStatus })
     .from(schema.users)
     .where(eq(schema.users.id, recipientId))
     .limit(1);
   const recipientReceiptsEnabled = recipient?.enabled ?? true;
+  if (recipient?.chosen === 'invisible') return { stamped: false, recipientReceiptsEnabled };
 
   const updated = await db
     .update(schema.messages)
@@ -1518,6 +1533,7 @@ export async function sweepExpiredDmMessages(): Promise<number> {
  * Scoped to 1:1 DMs (`channels.type = 'dm'`) where the user is a
  * recipient. Honors the user's dmReadReceiptsEnabled toggle — if
  * receipts are off, no stamping happens and the function returns [].
+ * Nor does it while they are Invisible (see markMessageDelivered).
  *
  * Capped at 500 messages per backfill. A recipient who's been
  * offline for weeks with thousands of unread DMs would otherwise
@@ -1534,11 +1550,12 @@ export async function backfillPendingDeliveries(
   userReceiptsEnabled: boolean;
 }> {
   const [user] = await db
-    .select({ enabled: schema.users.dmReadReceiptsEnabled })
+    .select({ enabled: schema.users.dmReadReceiptsEnabled, chosen: schema.users.chosenStatus })
     .from(schema.users)
     .where(eq(schema.users.id, userId))
     .limit(1);
   const userReceiptsEnabled = user?.enabled ?? true;
+  if (user?.chosen === 'invisible') return { stamped: [], userReceiptsEnabled };
 
   // Single UPDATE driven by a CTE that walks the user's 1:1 DM
   // channels and finds rows the user didn't author with
@@ -1564,7 +1581,8 @@ export async function backfillPendingDeliveries(
       LIMIT 500
     )
     UPDATE messages SET delivered_at = now()
-    WHERE id IN (SELECT id FROM pending)
+    -- Asked again: another device that signs in at the same moment may have been first.
+    WHERE id IN (SELECT id FROM pending) AND delivered_at IS NULL
     RETURNING id, channel_id, author_id
   `);
   // Adapter normalization (postgres-js vs node-postgres) — same

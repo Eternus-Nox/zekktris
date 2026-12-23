@@ -3,10 +3,9 @@ import type { Story } from '../twin';
 const everyone: Story = {
   name: 'voice: everyone asks who is where',
   async tell({ get, town }) {
-    const people = Object.values(town).filter((one) => typeof one === 'object' && 'token' in one);
-    for (const who of people) {
+    for (const who of town.everyone) {
       await get(who, `/guilds/${town.garden}/voice/states`);
-      for (const channel of [...Object.values(town.channels), ...Object.values(town.dms), town.thread, town.area]) {
+      for (const channel of [...Object.values(town.channels), ...Object.values(town.dms), town.thread, ...Object.values(town.threads), town.area]) {
         await get(who, `/channels/${channel}/voice/states`);
         await get(who, `/channels/${channel}/stage`);
       }

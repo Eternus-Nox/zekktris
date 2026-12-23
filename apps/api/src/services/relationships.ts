@@ -21,7 +21,7 @@
  * sees a stale relationship row.
  */
 
-import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors, AppError } from '../errors';
 
@@ -486,7 +486,7 @@ export async function listRelationships(userId: bigint) {
         isNull(schema.users.deletedAt),
       ),
     )
-    .orderBy(sql`${schema.relationships.createdAt} desc`);
+    .orderBy(desc(schema.relationships.createdAt), schema.relationships.targetId);
   return rows;
 }
 

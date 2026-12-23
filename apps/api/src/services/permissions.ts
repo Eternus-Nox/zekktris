@@ -27,6 +27,7 @@
 import { and, eq, inArray, gte, isNull } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
+import { RateLimiter } from '../lib/rateLimit';
 import {
   ALL_PERMISSIONS,
   Permissions,
@@ -1239,6 +1240,15 @@ export async function assertChannelPermission(
       throw errors.missingPermissions(permissionNames(required.reduce((a, b) => a | b, 0n)));
     }
   }
+}
+
+// Each makes the gateways work out again what everyone in the server sees.
+const changesByUser = new RateLimiter(60, 10_000, 'permission-change');
+
+/** Before someone changes what a role or a member may do. */
+export async function limitPermissionChanges(userId: bigint): Promise<void> {
+  const r = await changesByUser.consume(userId.toString());
+  if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
 }
 
 // ── Hierarchy guards ───────────────────────────────────────────────────────

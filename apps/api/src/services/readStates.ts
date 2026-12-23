@@ -329,17 +329,32 @@ export async function readersAt(channelId: bigint, userIds: bigint[], messageId:
   return new Set(rows.map((r) => r.userId.toString()));
 }
 
-/** All read states for a user. Used by READY hydration. */
-export async function listMy(userId: bigint): Promise<ReadStateRow[]> {
-  const rows = await db
+/** All read states for a user, with the server of each channel (null: a DM). */
+export async function listMy(userId: bigint): Promise<Array<ReadStateRow & { guildId: bigint | null }>> {
+  return db
     .select({
       channelId: schema.readStates.channelId,
       lastMessageId: schema.readStates.lastMessageId,
       mentionCount: schema.readStates.mentionCount,
+      guildId: schema.channels.guildId,
     })
     .from(schema.readStates)
-    .where(eq(schema.readStates.userId, userId));
-  return rows;
+    .innerJoin(schema.channels, eq(schema.channels.id, schema.readStates.channelId))
+    .where(eq(schema.readStates.userId, userId))
+    .orderBy(schema.readStates.channelId);
+}
+
+/**
+ * Those of the channels one sees. Joining a server left one for each channel
+ * in it (seedGuildReadOnJoin): that a hidden one is there, and when somebody
+ * last wrote in it, is nothing they may know.
+ */
+export function inView<R extends { channelId: bigint; guildId: bigint | null }>(
+  rows: R[],
+  viewableByGuild: Map<bigint, bigint[]>,
+): R[] {
+  const viewable = new Set([...viewableByGuild.values()].flat());
+  return rows.filter((r) => r.guildId === null || viewable.has(r.channelId));
 }
 
 /**

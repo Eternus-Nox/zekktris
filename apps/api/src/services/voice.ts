@@ -530,8 +530,8 @@ export interface LeaveVoiceResult {
 
 /**
  * LiveKit's admin interface; null where voice isn't set up. Its answers are
- * waited for: a decline, kick, ban, move, AFK sweep or channel/guild delete
- * awaits dropFromSfu before it echoes or responds, a stage promote/demote its
+ * waited for: a decline, move, AFK sweep or channel/guild delete awaits
+ * dropFromSfu before it echoes or responds, a stage promote/demote its
  * updateParticipant, and the gateway's disconnect cleanup isStillOnSfu. So a
  * stalled LiveKit gets three seconds (livekitLive.ts's PER_CALL_TIMEOUT_S); a
  * healthy one answers in milliseconds.
@@ -913,7 +913,9 @@ export async function evictFromVoiceInGuild(
     .returning();
   if (!row) return null;
 
-  await dropFromSfu([row]);
+  // Not waited for: until the caller has told everyone, whoever was kicked
+  // goes on getting the server's messages.
+  void dropFromSfu([row]);
   return row;
 }
 

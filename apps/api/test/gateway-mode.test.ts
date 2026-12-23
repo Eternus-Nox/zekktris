@@ -11,10 +11,10 @@ const mode = (value: string | undefined) => envSchema.shape.GATEWAY.parse(value)
 
 describe('GATEWAY', () => {
   it('is this process unless the profile is named exactly', () => {
-    for (const v of [undefined, '', 'node', 'Rust-Gateway', 'rust-gateway2', ' rust-gateway', 'a, rust-gateway', 'rust']) {
+    for (const v of [undefined, '', 'node', 'Gateway', 'gateway2', ' gateway', 'a, gateway', 'gateway-canary', 'rust-gateway', 'rust']) {
       expect(mode(v), String(v)).toBe('node');
     }
-    for (const v of ['rust-gateway', 'a,rust-gateway', 'rust-gateway,b']) expect(mode(v), v).toBe('external');
+    for (const v of ['gateway', 'a,gateway', 'gateway,b']) expect(mode(v), v).toBe('external');
   });
 
   it('refuses to start without the Redis that carries the events', async () => {
@@ -26,7 +26,7 @@ describe('GATEWAY', () => {
           DATABASE_URL: 'postgres://test:test@127.0.0.1:5432/none',
           JWT_SECRET: 'a'.repeat(40),
           JWT_REFRESH_SECRET: 'b'.repeat(40),
-          GATEWAY: 'rust-gateway',
+          GATEWAY: 'gateway',
           ...extra,
         } as NodeJS.ProcessEnv;
         const args = ['--import', '@zekktris/tsconfig/run', '-e', "await import('./src/env.ts'); console.log('fine')"];

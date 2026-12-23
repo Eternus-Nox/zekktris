@@ -1267,7 +1267,6 @@ async function evictFromHiddenVoice(guildId: bigint, userId?: bigint): Promise<v
     // Whoever is parked in the AFK channel may stay: nobody can speak there.
     return channelId !== undefined && !sees(user, channelId) && channelId !== guild?.afkChannelId;
   });
-  // Several at a time: LiveKit gets three seconds for each.
   await runBounded(
     hidden.map((user) => async () => {
       // Drops the voice_states row and the LiveKit participant.

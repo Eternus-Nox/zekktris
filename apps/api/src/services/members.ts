@@ -141,7 +141,8 @@ export async function listMembers(
         eq(schema.memberRoles.guildId, guildId),
         inArray(schema.memberRoles.userId, userIds),
       ),
-    );
+    )
+    .orderBy(asc(schema.memberRoles.roleId));
 
   const rolesByUser = new Map<bigint, bigint[]>();
   for (const mr of memberRoleRows) {
@@ -175,7 +176,8 @@ export async function getMemberDetailed(guildId: bigint, userId: bigint) {
   const roleRows = await db
     .select({ roleId: schema.memberRoles.roleId })
     .from(schema.memberRoles)
-    .where(and(eq(schema.memberRoles.guildId, guildId), eq(schema.memberRoles.userId, userId)));
+    .where(and(eq(schema.memberRoles.guildId, guildId), eq(schema.memberRoles.userId, userId)))
+    .orderBy(asc(schema.memberRoles.roleId));
 
   return {
     member: row[0].member,

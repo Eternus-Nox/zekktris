@@ -125,7 +125,7 @@ export async function listGuildsForUser(userId: bigint) {
     .where(
       and(eq(schema.guildMembers.userId, userId), isNull(schema.guilds.deletedAt)),
     )
-    .orderBy(asc(schema.guildMembers.joinedAt));
+    .orderBy(asc(schema.guildMembers.joinedAt), asc(schema.guilds.id));
 
   return rows.map((r) => r.guild);
 }

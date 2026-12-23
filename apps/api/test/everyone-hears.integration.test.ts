@@ -167,7 +167,7 @@ describe.runIf(dbReady)('everybody hears of it', () => {
     for (const id of [me, friend]) await addMember(guildId, id);
     const seen = phone(friend, guildId, []);
     const set = (values: object) => db.update(schema.users).set(values).where(eq(schema.users.id, me));
-    await set({ bannerUrl: '/cdn/1/key/banner.webp', customStatus: 'at the lake', customStatusEmoji: '🏝️' });
+    await set({ status: 'online', bannerUrl: '/cdn/1/key/banner.webp', customStatus: 'at the lake', customStatusEmoji: '🏝️' });
 
     expect((await request('PATCH', '/users/@me', me, { bio: 'hello' })).status).toBe(200);
     expect(seen.got('USER_UPDATE').at(-1).user).toMatchObject({

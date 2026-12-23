@@ -23,6 +23,7 @@ import { nextSnowflake } from '../snowflake';
 import { AppError, errors } from '../errors';
 import { RateLimiter } from '../lib/rateLimit';
 import { ageOnDate, adultCutoffDob, isMinorDob, ADULT_AGE, MINOR_GRACE_DAYS } from '../lib/age';
+import { looksOffline } from '../lib/dto';
 import { cutText } from '../lib/text';
 import { isCurrentlyBanned } from './instanceBans';
 import type { EmailVerificationLink } from './emailVerification';
@@ -68,7 +69,7 @@ const userSummary = {
 /** A userSummary row for the wire. Invisible reads as offline to the other
  *  side of a link, as it does everywhere else. */
 function summaryUser<U extends { id: bigint; status: string; customStatus: string | null }>(u: U) {
-  const hidden = u.status === 'invisible';
+  const hidden = looksOffline(u.status);
   return {
     ...u,
     id: String(u.id),
@@ -657,7 +658,8 @@ export async function getActiveParentIds(childId: bigint, exec: DbHandle = db): 
         eq(schema.parentChildLinks.status, 'active'),
         or(isNull(schema.users.dateOfBirth), gt(schema.users.dateOfBirth, cutoff)),
       ),
-    );
+    )
+    .orderBy(schema.parentChildLinks.parentId);
   return rows.map((r) => r.parentId);
 }
 
@@ -768,7 +770,8 @@ export async function supervisionSummary(userId: bigint) {
         eq(schema.parentChildLinks.parentId, userId),
         inArray(schema.parentChildLinks.status, ['pending', 'active']),
       ),
-    );
+    )
+    .orderBy(schema.parentChildLinks.createdAt, schema.parentChildLinks.childId);
 
   const asChild = await db
     .select({
@@ -786,7 +789,8 @@ export async function supervisionSummary(userId: bigint) {
         eq(schema.parentChildLinks.childId, userId),
         inArray(schema.parentChildLinks.status, ['pending', 'active']),
       ),
-    );
+    )
+    .orderBy(schema.parentChildLinks.createdAt, schema.parentChildLinks.parentId);
 
   // Age-driven minor state (server-computed so the client does no clock math).
   const now = new Date();

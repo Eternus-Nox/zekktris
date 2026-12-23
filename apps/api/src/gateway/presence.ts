@@ -39,7 +39,7 @@
  * boot reset, resetPresenceOnBoot). It is serialized per user within a
  * process, writes with a compare-and-set on the row it read (a concurrent
  * PATCH or recompute that got in first makes it start over), stamps
- * lastSeenAt on transitions to/from offline, and broadcasts PRESENCE_UPDATE
+ * lastSeenAt on what others see as going or coming, and broadcasts PRESENCE_UPDATE
  * ('invisible' masked as 'offline') to the user's guilds, DM peers, friends
  * AND their own connections (whose frame alone also carries chosen_status).
  * Across replicas the compare-and-set is not enough — a recompute holding an
@@ -84,7 +84,6 @@ import { clusterInstanceId } from '../cluster';
 import { runBounded } from '../lib/concurrency';
 import { shownChosenStatus } from '../lib/dto';
 import { Redis } from '../lib/redis';
-import { touchLastSeen } from '../services/presence';
 import { listAcceptedFriendIds } from '../services/relationships';
 import * as dispatch from './dispatch';
 import { registry } from './registry';
@@ -520,16 +519,20 @@ export class PresenceEngine {
           }
           return next;
         }
+        // "Last online": the moment they came or went, as others see it. Whoever
+        // turns invisible goes: with the time of their last connect still there,
+        // friends could tell that it was no disconnect.
+        const cameOrWent = (toOthers(next) === 'offline') !== (toOthers(row.status) === 'offline');
         // Compare-and-set on exactly what we read: if another recompute (or a
         // chosen-status PATCH) got in between, this matches nothing and we
         // start over from fresh inputs instead of overwriting newer truth.
         const updated = await db
           .update(schema.users)
-          .set(
-            resetAutoIdle
-              ? { status: next, chosenStatus: chosen, chosenStatusAuto: false }
-              : { status: next },
-          )
+          .set({
+            status: next,
+            ...(resetAutoIdle && { chosenStatus: chosen, chosenStatusAuto: false }),
+            ...(cameOrWent && { lastSeenAt: new Date() }),
+          })
           .where(
             and(
               eq(schema.users.id, userId),
@@ -540,14 +543,6 @@ export class PresenceEngine {
           )
           .returning({ id: schema.users.id });
         if (updated.length === 0) continue;
-        // "Last online", as before: the moment they came or went VISIBLY. The
-        // stamp is gated on status <> 'invisible' in SQL (services/presence),
-        // which covers arriving invisible; leaving invisible → offline (they
-        // dropped Invisible while disconnected) was never a visible moment,
-        // so it must not stamp either.
-        if (changed && ((next === 'offline' && row.status !== 'invisible') || row.status === 'offline')) {
-          await touchLastSeen(userId);
-        }
         // Only the chosen status changed (an automatic away ended): others
         // see nothing new and the user's updated clients were already shown
         // 'online' as the pick, so no frame unless asked.

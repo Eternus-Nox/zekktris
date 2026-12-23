@@ -6,10 +6,10 @@
  * (natural query syntax: quoted "phrases", OR, and -exclusion) against the
  * GIN-indexed English text-search vector of message content.
  */
-import { db, schema } from '../db';
+import { schema, searchDb } from '../db';
 import { and, eq, desc, lt, gt, inArray, isNull, sql } from 'drizzle-orm';
 import { Permissions, listViewableGuildChannelIds } from './permissions';
-import { notExpired } from './messages';
+import { notExpired, searchFor } from './messages';
 
 export interface SearchMessagesOptions {
   query: string;
@@ -57,13 +57,13 @@ export async function searchGuildMessages(
     // Full-text match. Parameterized — websearch_to_tsquery safely parses
     // arbitrary user input (won't throw on stray operators the way
     // to_tsquery does).
-    sql`to_tsvector('english', ${schema.messages.content}) @@ websearch_to_tsquery('english', ${opts.query})`,
+    sql`to_tsvector('english', ${schema.messages.content}) @@ ${searchFor(opts.query)}`,
   ];
   if (opts.authorId != null) conds.push(eq(schema.messages.authorId, opts.authorId));
   if (opts.before != null) conds.push(lt(schema.messages.id, opts.before));
   if (opts.after != null) conds.push(gt(schema.messages.id, opts.after));
 
-  const rows = await db
+  const rows = await searchDb
     .select({ message: schema.messages, author: schema.users })
     .from(schema.messages)
     .leftJoin(schema.users, eq(schema.users.id, schema.messages.authorId))

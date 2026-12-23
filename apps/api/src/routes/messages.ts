@@ -24,6 +24,7 @@ import {
   messageContentSchema,
   messagePageLimitSchema,
   emojiSchema,
+  timeSchema,
 } from '../lib/validation';
 import { toMessage, toPublicUser, toReadState, toChannel, toPoll, toForwardSource, toSticker, toAttachment, type PollDTO, type StickerDTO } from '../lib/dto';
 import * as messages from '../services/messages';
@@ -2593,7 +2594,10 @@ messagesRouter.get(
     const q = c.req.valid('query');
     const channelId = BigInt(cid);
     const messageId = BigInt(mid);
-    await loadChannelContext(channelId, callerId);
+    const ctx = await loadChannelContext(channelId, callerId);
+    if (ctx.channelPerms !== null && !hasPermission(ctx.channelPerms, Permissions.READ_MESSAGE_HISTORY)) {
+      throw errors.missingPermissions(['READ_MESSAGE_HISTORY']);
+    }
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
 
@@ -3213,6 +3217,7 @@ messagesRouter.post(
       await enforceGuildParticipationGates(ctx.channel.guildId, userId);
     }
     const { channelId, messageId, authorId } = await polls.vote({
+      channelId: ctx.channel.id,
       pollId: BigInt(params.pollId),
       optionId: BigInt(params.optionId),
       userId,
@@ -3243,12 +3248,14 @@ messagesRouter.delete(
   async (c) => {
     const userId = requireUserId(c);
     const params = c.req.valid('param');
-    const { channelId, messageId } = await polls.removeVote({
+    const ctx = await loadChannelContext(BigInt(params.channelId), userId);
+    const { channelId, messageId, removed } = await polls.removeVote({
+      channelId: ctx.channel.id,
       pollId: BigInt(params.pollId),
       optionId: BigInt(params.optionId),
       userId,
     });
-    await broadcastPollUpdate(channelId, messageId);
+    if (removed) await broadcastPollUpdate(channelId, messageId);
     return c.body(null, 204);
   },
 );
@@ -3292,7 +3299,7 @@ messagesRouter.post(
 
 const scheduleMessageBody = z.object({
   content: z.string().min(1).max(4000),
-  scheduledFor: z.string().datetime(),
+  scheduledFor: timeSchema,
   replyToMessageId: snowflakeSchema.optional().nullable(),
 });
 

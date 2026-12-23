@@ -227,7 +227,8 @@ export async function takeOffStages(
           inArray(schema.stageParticipants.userId, here.map((s) => s.userId)),
         ),
       );
-    if (opts.evictFromSfu !== false) await dropFromSfu(here);
+    // Not waited for: a kick waits for us before it is announced.
+    if (opts.evictFromSfu !== false) void dropFromSfu(here);
     const { guildId } = here[0]!;
     if (!guildId) continue;
     dispatch.stageParticipantsUpdate({

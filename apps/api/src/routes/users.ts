@@ -37,7 +37,7 @@ import {
   revokeSession,
   revokeAllUserSessions,
 } from '../auth/sessions';
-import { toSelfUser, toPublicUser, toSession, toReadState } from '../lib/dto';
+import { looksOffline, toSelfUser, toPublicUser, toSession, toReadState } from '../lib/dto';
 import { clientHasNoAutomaticAway } from '../lib/legacyClients';
 import { dateOfBirthSchema } from '../lib/age';
 import { isSnowflake } from '@zekktris/shared/snowflake';
@@ -45,6 +45,7 @@ import { parseMentions } from '../services/mentions';
 import * as readStates from '../services/readStates';
 import * as supervision from '../services/supervision';
 import * as messages from '../services/messages';
+import { listViewableGuildChannelIdsByGuild } from '../services/permissions';
 import { containsListedWord } from '../services/security';
 import {
   bioSchema,
@@ -57,6 +58,7 @@ import {
   settableStatusSchema,
   snowflakeSchema,
   tagLabelSchema,
+  timeSchema,
   usernameSchema,
 } from '../lib/validation';
 
@@ -211,7 +213,7 @@ const patchMeSchema = z
     /** Optional auto-clear timestamp. The client treats any past
         timestamp as "no status," so setting this in the past is
         equivalent to clearing the status entirely. */
-    customStatusExpiresAt: z.union([z.string().datetime(), z.null()]).optional(),
+    customStatusExpiresAt: timeSchema.nullable().optional(),
     locale: z.string().min(2).max(35).optional(),
     /** Cosmetic avatar decoration id (a preset CSS ring/glow chosen on the
         client). A short id string, or null/'none' to clear. The client
@@ -742,7 +744,7 @@ usersRouter.patch(
 // MessageItem component without special-casing.
 
 const mentionsListQuery = z.object({
-  before: z.string().refine(isSnowflake, 'before must be a numeric snowflake').optional(),
+  before: snowflakeSchema.optional(),
   limit: z.coerce.number().int().min(1).max(50).optional(),
 });
 
@@ -811,10 +813,11 @@ usersRouter.get(
     }
     const resolved = enriched.map((m) => {
       const content = (m as { content?: string | null }).content ?? '';
-      const pretty = content
-        .replace(/<@!?(\d+)>/g, (_full, id: string) => `@${nameById.get(id) ?? 'user'}`)
-        .replace(/<@&\d+>/g, '@role')
-        .replace(/<#\d+>/g, '#channel');
+      // All at once: what a name contains is no mention.
+      const pretty = content.replace(/<(@!?|@&|#)(\d+)>/g, (_full, sign: string, id: string) => {
+        if (sign === '@&') return '@role';
+        return sign === '#' ? '#channel' : `@${nameById.get(id) ?? 'user'}`;
+      });
       return { ...(m as object), content: pretty };
     });
 
@@ -996,14 +999,16 @@ usersRouter.get('/@me/sessions', requireAuth, async (c) => {
 // GET /@me/read-states
 // ───────────────────────────────────────────────────────────────────────────
 //
-// Returns the user's full read-state set. The same data ships in the READY
-// gateway frame, but a REST endpoint is useful for explicit refreshes and
-// for clients that haven't connected the gateway yet.
+// Returns the user's read states in the channels they see. The same data ships
+// in the READY gateway frame, but a REST endpoint is useful for explicit
+// refreshes and for clients that haven't connected the gateway yet.
 
 usersRouter.get('/@me/read-states', requireAuth, async (c) => {
   const userId = requireUserId(c);
   const rows = await readStates.listMy(userId);
-  return c.json({ readStates: rows.map(toReadState) });
+  const guildIds = [...new Set(rows.flatMap((r) => r.guildId ?? []))];
+  const viewable = await listViewableGuildChannelIdsByGuild(guildIds, userId);
+  return c.json({ readStates: readStates.inView(rows, viewable).map(toReadState) });
 });
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1060,7 +1065,7 @@ usersRouter.get('/@me/events', requireAuth, async (c) => {
         isNull(schema.guilds.deletedAt),
       ),
     )
-    .orderBy(schema.scheduledEvents.startAt)
+    .orderBy(schema.scheduledEvents.startAt, schema.scheduledEvents.id)
     .limit(50);
 
   if (rows.length === 0) return c.json({ events: [] });
@@ -1773,8 +1778,8 @@ usersRouter.get('/@me/relationships', requireAuth, async (c) => {
         // apply). Emitting it raw here handed any friend the one bit that
         // Invisible exists to hide: "offline in the UI, but actually
         // connected right now."
-        status: r.target.status === 'invisible' ? 'offline' : r.target.status,
-        customStatus: r.target.status === 'invisible' ? null : r.target.customStatus,
+        status: looksOffline(r.target.status) ? 'offline' : r.target.status,
+        customStatus: looksOffline(r.target.status) ? null : r.target.customStatus,
         // "Last online" — FRIENDS ONLY. Someone with a pending request in
         // either direction, or someone you've blocked, has no presence
         // relationship with you and gets null. (Invisible needs no extra
@@ -2204,8 +2209,12 @@ const savedListQuery = z.object({
     .optional()
     .superRefine((v, ctx) => {
       if (v === undefined) return;
-      const [iso, mid] = v.split("_");
-      if (Number.isNaN(new Date(iso!).getTime()) || (mid !== undefined && !isSnowflake(mid))) {
+      // Only what listSavedMessages gives out, and that without the id.
+      const [iso, mid, ...more] = v.split("_");
+      const at = new Date(iso!);
+      // Postgres has no year 0, and refuses years with a sign.
+      const real = !Number.isNaN(at.getTime()) && at.toISOString() === iso && iso >= "0001";
+      if (!real || (mid !== undefined && !isSnowflake(mid)) || more.length > 0) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid cursor" });
       }
     }),

@@ -69,13 +69,26 @@ export const envSchema = z.object({
    *
    * The value is COMPOSE_PROFILES, which also starts the gateway's container
    * and points Caddy at it. All three have to agree, so nothing is trimmed or
-   * guessed here: with `a, rust-gateway` Compose starts the container, but
-   * Caddy goes on sending everyone to this process.
+   * guessed here: with `a, gateway` Compose starts the container, but Caddy
+   * goes on sending everyone to this process.
+   *
+   * Never `rust-gateway`: the versions 6a2f8f98 to 3d47c852 believed that name
+   * already, but had no gateway. Whoever went back to one of them would be left
+   * without live connections.
    */
   GATEWAY: z
     .string()
     .default('')
-    .transform((v) => (v.split(',').includes('rust-gateway') ? ('external' as const) : ('node' as const))),
+    .transform((v) => (v.split(',').includes('gateway') ? ('external' as const) : ('node' as const))),
+
+  /**
+   * What the Rust server answers instead of this process: names of areas with
+   * commas between them, or `none` to have it in front without an answer of its
+   * own (rust/docs/server.md). Empty, the default: it isn't started. It needs
+   * the Rust gateway (GATEWAY) and is left out without it: this process, holding
+   * the connections, would miss what follows a change made by another.
+   */
+  RUST_AREAS: z.string().default(''),
 
   // ── Observability ──────────────────────────────────────────────────────
   /**
@@ -607,7 +620,7 @@ function loadEnv(): Env {
     process.exit(1);
   }
   if (parsed.data.GATEWAY === 'external' && !parsed.data.REDIS_URL) {
-    console.error('✗ GATEWAY=rust-gateway needs REDIS_URL: that is how events reach the gateway.');
+    console.error('✗ GATEWAY=gateway needs REDIS_URL: that is how events reach the gateway.');
     process.exit(1);
   }
   return parsed.data;
@@ -618,3 +631,6 @@ export const env: Env = loadEnv();
 export const isProd = env.NODE_ENV === 'production';
 export const isDev = env.NODE_ENV === 'development';
 export const isTest = env.NODE_ENV === 'test';
+/** zk-server has PORT and passes on to this process (zkServer.ts). It makes ids
+ *  of its own, with the worker numbers from 512 on (cluster.ts). */
+export const behindZkServer = env.GATEWAY === 'external' && env.RUST_AREAS.trim() !== '' && env.WORKER_ID < 512;

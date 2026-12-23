@@ -6,17 +6,29 @@ import * as schema from './schema/index';
 export type DbSchema = typeof schema;
 
 /**
+ * postgres.js 3 doesn't count from 0 again after a statement that broke off
+ * between two rows: the next answer on that connection starts with as many
+ * holes, and `const [ban] = await …` finds nobody. Takes them out.
+ */
+function withoutHoles(rows: unknown): unknown {
+  if (Array.isArray(rows) && rows.length > 0 && !(0 in rows)) {
+    rows.splice(0, rows.findIndex((row) => row !== undefined));
+  }
+  return rows;
+}
+
+/**
  * Errors reach us as Postgres sent them. Drizzle would wrap each one: the code
  * we look at (23505, a name that is taken) would be one level down, and the
  * message would hold every value of the query, a password's hash or somebody's
  * mail address, on its way into a log.
  * (An internal method, so apps/api/test/db-errors.integration.test.ts watches it.)
  */
-(PgPreparedQuery.prototype as unknown as { queryWithCache: unknown }).queryWithCache = (
+(PgPreparedQuery.prototype as unknown as { queryWithCache: unknown }).queryWithCache = async (
   _query: string,
   _params: unknown[],
   run: () => Promise<unknown>,
-) => run();
+) => withoutHoles(await run());
 
 /**
  * Create a Drizzle client.

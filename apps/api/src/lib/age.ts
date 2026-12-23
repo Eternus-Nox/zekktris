@@ -50,7 +50,8 @@ export function isMinorDob(dob: string | null | undefined, on: Date = new Date()
 export function adultCutoffDob(on: Date = new Date()): string {
   const y = on.getUTCFullYear() - ADULT_AGE;
   const m = String(on.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(on.getUTCDate()).padStart(2, '0');
+  // There was no 29 February 18 years before one, and Postgres refuses such a date.
+  const d = String(on.getUTCMonth() === 1 ? Math.min(on.getUTCDate(), 28) : on.getUTCDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
 }
 

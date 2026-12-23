@@ -96,7 +96,7 @@ export async function listGuildInvites(guildId: bigint) {
     .select()
     .from(schema.invites)
     .where(eq(schema.invites.guildId, guildId))
-    .orderBy(asc(schema.invites.createdAt));
+    .orderBy(asc(schema.invites.createdAt), asc(schema.invites.code));
 }
 
 /**
@@ -304,10 +304,37 @@ export async function acceptInvite(
       }
     }
 
-    // Step 3: atomic redemption. The WHERE clause prevents two concurrent
+    // Re-check the ban immediately before insert: a ban can land between the
+    // step-2 check and now (the member PK doesn't guard against a concurrent
+    // ban). Under READ COMMITTED a committed ban is visible here.
+    const bannedNow = await tx
+      .select({ userId: schema.bans.userId })
+      .from(schema.bans)
+      .where(and(eq(schema.bans.guildId, invite.guildId), eq(schema.bans.userId, userId)))
+      .limit(1);
+    if (bannedNow[0]) throw errors.forbidden('You are banned from this guild');
+
+    // Step 3: in, unless another tap on the same link was faster. That one is
+    // waited for here, and it took the invite's use for both.
+    const joined = await tx
+      .insert(schema.guildMembers)
+      .values({
+        guildId: invite.guildId,
+        userId,
+        // If the guild has rules configured, the new member starts in
+        // 'pending' state and can't send/react/join voice until they
+        // POST onboarding/acknowledge. Otherwise they're immediately
+        // 'active' (the default).
+        membershipState: guildRulesContent ? 'pending' : 'active',
+      })
+      .onConflictDoNothing()
+      .returning({ userId: schema.guildMembers.userId });
+    if (!joined[0]) return { guildId: invite.guildId, channelId: invite.channelId, alreadyMember: true };
+
+    // Step 4: atomic redemption. The WHERE clause prevents two concurrent
     // accepts from both succeeding past max_uses, and it re-checks the
     // expiry — we read above without locking, so the row could have lapsed
-    // between the SELECT and now.
+    // between the SELECT and now. Throwing takes the membership back too.
     const now = new Date();
     const consumed = await tx
       .update(schema.invites)
@@ -325,28 +352,6 @@ export async function acceptInvite(
       .returning();
     if (consumed.length === 0) throw errors.notFound('Invite');
 
-    // Re-check the ban immediately before insert: a ban can land between the
-    // step-2 check and now (neither the consume above nor the member PK guards
-    // against a concurrent ban). Under READ COMMITTED a committed ban is visible
-    // here, and throwing rolls back the whole tx (including the consumed use) —
-    // closing the join-while-being-banned window.
-    const bannedNow = await tx
-      .select({ userId: schema.bans.userId })
-      .from(schema.bans)
-      .where(and(eq(schema.bans.guildId, invite.guildId), eq(schema.bans.userId, userId)))
-      .limit(1);
-    if (bannedNow[0]) throw errors.forbidden('You are banned from this guild');
-
-    // Step 4: insert member + audit.
-    await tx.insert(schema.guildMembers).values({
-      guildId: invite.guildId,
-      userId,
-      // If the guild has rules configured, the new member starts in
-      // 'pending' state and can't send/react/join voice until they
-      // POST onboarding/acknowledge. Otherwise they're immediately
-      // 'active' (the default).
-      membershipState: guildRulesContent ? 'pending' : 'active',
-    });
     await writeAudit({
       tx,
       guildId: invite.guildId,
@@ -412,13 +417,18 @@ export async function joinGuildByApproval(
       .limit(1);
     if (banned[0]) throw errors.forbidden('You are banned from this guild');
 
-    await tx.insert(schema.guildMembers).values({
-      guildId,
-      userId,
-      // Same onboarding gate as invite-accept: pending when the guild has
-      // rules configured, else active.
-      membershipState: guild.rulesContent ? 'pending' : 'active',
-    });
+    const joined = await tx
+      .insert(schema.guildMembers)
+      .values({
+        guildId,
+        userId,
+        // Same onboarding gate as invite-accept: pending when the guild has
+        // rules configured, else active.
+        membershipState: guild.rulesContent ? 'pending' : 'active',
+      })
+      .onConflictDoNothing()
+      .returning({ userId: schema.guildMembers.userId });
+    if (!joined[0]) return { guildId, alreadyMember: true };
     await writeAudit({
       tx,
       guildId,

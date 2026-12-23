@@ -31,9 +31,10 @@
  * message someone sees a little later; a lost signal is worse: someone who was
  * banned goes on reading. So each process numbers what it hands to the bus
  * (`n`, also what it had to drop) and says every few seconds how far it got
- * (`_zk.internal.tick`). The external gateway (rust/) checks the numbers and
- * loads everyone again when one is missing. This process, as a listener,
- * ignores them.
+ * (`_zk.internal.tick`), and once more when it stops. The external gateway
+ * (rust/) checks the numbers. It loads everyone again when one is missing, or
+ * when a process falls silent without that last word: it may have died between
+ * saving a ban and announcing it. This process, as a listener, ignores them.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -265,15 +266,18 @@ export class RedisEventBus implements EventBus {
 
   /** Say every few seconds how far we got, until `close`. */
   startTicking(everyMs = TICK_MS): void {
-    this.ticking ??= setInterval(() => {
-      if (this.pub.status !== undefined && this.pub.status !== 'ready') return;
-      const tick = { t: INTERNAL_TICK as never, d: {}, audience: { kind: 'user' as const, userId: 0n } };
-      // Nobody is told if it fails: the next one says the same.
-      Promise.resolve(
-        this.pub.publish(this.channel, serializeEvent(this.instanceId, tick, this.count)),
-      ).catch(() => undefined);
-    }, everyMs);
+    this.ticking ??= setInterval(() => void this.tick({}), everyMs);
     (this.ticking as { unref?: () => void }).unref?.();
+  }
+
+  private async tick(d: { last?: true }): Promise<void> {
+    if (this.pub.status !== undefined && this.pub.status !== 'ready') return;
+    const tick = { t: INTERNAL_TICK as never, d, audience: { kind: 'user' as const, userId: 0n } };
+    try {
+      await this.pub.publish(this.channel, serializeEvent(this.instanceId, tick, this.count));
+    } catch {
+      // Nobody is told: the next one says the same.
+    }
   }
 
   /** Resolves once events can be sent, or after `timeoutMs`. */
@@ -336,7 +340,10 @@ export class RedisEventBus implements EventBus {
   }
 
   async close(): Promise<void> {
-    if (this.ticking) clearInterval(this.ticking);
+    if (this.ticking) {
+      clearInterval(this.ticking);
+      await this.tick({ last: true });
+    }
     await Promise.allSettled([
       Promise.resolve(this.pub.quit?.()),
       Promise.resolve(this.sub?.quit?.()),

@@ -11,6 +11,8 @@ import {
   addMember,
   createRole,
   assignRole,
+  createChannel,
+  addOverride,
   cleanupAll,
 } from './seed';
 import { writeAudit, listAuditEntries } from '../src/services/audit';
@@ -117,6 +119,31 @@ describe.runIf(dbReady)('GET /guilds/:id/audit-log (route)', () => {
     expect(bmod.entries).toHaveLength(1);
     expect(bmod.entries[0]!.action).toBe('member.ban');
     expect(bmod.entries[0]!.actor?.id).toBe(mod.toString());
+  });
+
+  it('quotes what AutoMod caught only to those who can read it where it was written', async () => {
+    const owner = await createUser();
+    const observer = await createUser();
+    const g = await createGuild(owner, P.VIEW_CHANNEL | P.READ_MESSAGE_HISTORY);
+    for (const u of [owner, observer]) await addMember(g, u);
+    await assignRole(g, observer, await createRole(g, P.VIEW_AUDIT_LOG, 1));
+    const [open, hidden] = [await createChannel(g), await createChannel(g)];
+    await addOverride(hidden, 'role', g, 0n, P.VIEW_CHANNEL);
+    for (const channelId of [open, hidden]) {
+      const changes = { ruleName: 'words', snippet: `said in ${channelId}`, channelId, action: 'block' };
+      await writeAudit({ guildId: g, actorId: owner, action: 'automod.rule_triggered', targetType: 'automod_rule', changes });
+    }
+    const quotes = async (path: string, userId: bigint) => {
+      const res = await authedGet(`/guilds/${g}/audit-log${path}`, await tokenFor(userId));
+      const { entries } = (await res.json()) as { entries: Array<{ changes: Record<string, unknown> }> };
+      // The rest of the entry stays.
+      expect(entries.map((e) => e.changes.channelId).sort()).toEqual([String(open), String(hidden)].sort());
+      return entries.flatMap((e) => e.changes.snippet ?? []).sort();
+    };
+    for (const path of ['', '/export']) {
+      expect(await quotes(path, observer)).toEqual([`said in ${open}`]);
+      expect(await quotes(path, owner)).toEqual([`said in ${open}`, `said in ${hidden}`].sort());
+    }
   });
 
   it('service-level actorId filter narrows to a single actor', async () => {

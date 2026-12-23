@@ -75,7 +75,8 @@ export async function listOverrides(
       level: schema.notificationOverrides.level,
     })
     .from(schema.notificationOverrides)
-    .where(eq(schema.notificationOverrides.userId, userId));
+    .where(eq(schema.notificationOverrides.userId, userId))
+    .orderBy(schema.notificationOverrides.targetType, schema.notificationOverrides.targetId);
   return rows.map((r) => ({
     targetType: r.targetType,
     targetId: r.targetId.toString(),

@@ -11,9 +11,8 @@
  * without `cargo build --release -p zk-media`).
  */
 import { spawn } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { log } from '../log';
+import { rustProgram } from './rustProgram';
 
 /** Longer than the largest upload takes on a slow machine. */
 const TIMEOUT_MS = 60_000;
@@ -22,21 +21,9 @@ const TIMEOUT_MS = 60_000;
 const MAX_OUTPUT = 256 * 1024 * 1024;
 
 function find(): string | null {
-  const places = [
-    process.env.ZK_MEDIA,
-    '/usr/local/bin/zk-media',
-    fileURLToPath(new URL('../../../../rust/target/release/zk-media', import.meta.url)),
-  ];
-  for (const place of places) {
-    try {
-      if (place) accessSync(place, constants.X_OK);
-      if (place) return place;
-    } catch {
-      // Not there.
-    }
-  }
-  log.warn('zk-media was not found: pictures are stored as they are uploaded');
-  return null;
+  const place = rustProgram('zk-media');
+  if (!place) log.warn('zk-media was not found: pictures are stored as they are uploaded');
+  return place;
 }
 
 let program: string | null | undefined;
