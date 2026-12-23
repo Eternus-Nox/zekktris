@@ -15,6 +15,9 @@ import { and, asc, eq, gt } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { writeAudit } from './audit';
+import { holdMembership, purgeMemberGuildState } from './members';
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export async function listBans(
   guildId: bigint,
@@ -58,6 +61,8 @@ export async function banMember(input: BanInput): Promise<void> {
   // The role-hierarchy and "actor isn't banning the owner" checks live in
   // services/permissions.ts (assertCanManageMember), called by the route.
   await db.transaction(async (tx) => {
+    await holdMembership(tx, input.guildId, input.userId);
+
     // Drop the membership row. Tolerate "no row" — that just means the
     // user wasn't currently a member.
     await tx
@@ -73,7 +78,6 @@ export async function banMember(input: BanInput): Promise<void> {
     // guild_members, so the delete above leaves them behind — after an unban +
     // rejoin the user would silently regain their old roles (incl.
     // moderator/admin) AND any explicit channel overrides. Purge both here.
-    const { purgeMemberGuildState } = await import('./members');
     await purgeMemberGuildState(tx, input.guildId, input.userId);
 
     // Insert the ban. ON CONFLICT DO UPDATE so re-banning refreshes the
@@ -124,9 +128,14 @@ export async function unbanMember(input: {
   });
 }
 
-/** Helper for the join-via-invite flow: refuse to admit a banned user. */
-export async function isBanned(guildId: bigint, userId: bigint): Promise<boolean> {
-  const r = await db
+/** Before someone is let in. `tx` is the transaction that does it. */
+export async function assertNotBanned(tx: Tx, guildId: bigint, userId: bigint): Promise<void> {
+  await holdMembership(tx, guildId, userId);
+  if (await isBanned(guildId, userId, tx)) throw errors.forbidden('You are banned from this guild');
+}
+
+export async function isBanned(guildId: bigint, userId: bigint, tx?: Tx): Promise<boolean> {
+  const r = await (tx ?? db)
     .select({ userId: schema.bans.userId })
     .from(schema.bans)
     .where(and(eq(schema.bans.guildId, guildId), eq(schema.bans.userId, userId)))

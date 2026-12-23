@@ -23,8 +23,10 @@ import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { encryptField, decryptField } from '../lib/fieldCrypto';
 import { postPublic } from '../lib/publicPost';
+import { isBanned } from './bans';
 import { botInOrder, botOwner, ownerMayAct } from './botOwner';
 import { isCurrentlyBanned } from './instanceBans';
+import { holdMembership } from './members';
 
 const TOKEN_PREFIX = 'zkbot_';
 const TOKEN_BYTES = 32;
@@ -258,23 +260,15 @@ export async function addBotToGuild(args: {
     throw errors.forbidden('Only the bot’s owner can add it to a server.');
   }
 
-  // Already a member? Idempotent success.
-  const existing = await db
-    .select({ userId: schema.guildMembers.userId })
-    .from(schema.guildMembers)
-    .where(
-      and(
-        eq(schema.guildMembers.guildId, guildId),
-        eq(schema.guildMembers.userId, botId),
-      ),
-    )
-    .limit(1);
-  if (existing.length > 0) return;
-
-  await db.insert(schema.guildMembers).values({
-    guildId,
-    userId: botId,
-    membershipState: 'active',
+  await db.transaction(async (tx) => {
+    await holdMembership(tx, guildId, botId);
+    // Whoever may manage the server may not undo what those did who may ban.
+    if (await isBanned(guildId, botId, tx)) throw errors.forbidden('This bot is banned from this server');
+    // It may be in already.
+    await tx
+      .insert(schema.guildMembers)
+      .values({ guildId, userId: botId, membershipState: 'active' })
+      .onConflictDoNothing();
   });
 }
 

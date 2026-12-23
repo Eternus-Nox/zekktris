@@ -7,7 +7,7 @@
  * Accepting an invite is a transaction:
  *   1. Atomically increment `uses` (only if uses < maxUses, not expired).
  *      Same race-free pattern as signup_codes.
- *   2. Verify the user isn't banned from the guild.
+ *   2. Verify the user isn't banned from the guild (and can't be meanwhile).
  *   3. Verify the user isn't already a member (idempotent: just return).
  *   4. Insert guildMembers row.
  *   5. Write audit log.
@@ -18,7 +18,8 @@ import { db, schema, isUniqueViolation } from '../db';
 import { errors, AppError } from '../errors';
 import { randomCode } from '../lib/ids';
 import { writeAudit } from './audit';
-import { assertJoinAllowed } from './raidProtection';
+import { assertNotBanned } from './bans';
+import { assertJoinAllowed, refuseOneTooMany } from './raidProtection';
 import { seedGuildReadOnJoin } from './readStates';
 import * as supervision from './supervision';
 import { INVITE_CODE_LENGTH } from '@zekktris/shared/constants';
@@ -189,7 +190,7 @@ export async function acceptInvite(
   userId: bigint,
   opts?: { skipSupervisionCheck?: boolean },
 ) {
-  return db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
     // Step 0: read the invite (without consuming) to know the guild it
     // points at. We need this before checking membership. Join on
     // guilds so we can verify the target hasn't been soft-deleted —
@@ -199,26 +200,13 @@ export async function acceptInvite(
     // Same generic notFound surface as a missing invite to avoid
     // leaking the deletion state of admin-force-deleted guilds.
     const inviteRow = await tx
-      .select({
-        invite: schema.invites,
-        // Read rules_content alongside so we can decide whether this
-        // new member starts 'pending' or 'active' without a second
-        // round-trip.
-        rulesContent: schema.guilds.rulesContent,
-        // Raid-protection columns — gates enforced below.
-        minAccountAgeMinutes: schema.guilds.minAccountAgeMinutes,
-        requireVerifiedEmail: schema.guilds.requireVerifiedEmail,
-        raidModeEnabled: schema.guilds.raidModeEnabled,
-        joinRateLimitCount: schema.guilds.joinRateLimitCount,
-        joinRateLimitSeconds: schema.guilds.joinRateLimitSeconds,
-      })
+      .select({ invite: schema.invites, guild: schema.guilds })
       .from(schema.invites)
       .innerJoin(schema.guilds, eq(schema.guilds.id, schema.invites.guildId))
       .where(and(eq(schema.invites.code, code), isNull(schema.guilds.deletedAt)))
       .limit(1);
     if (!inviteRow[0]) throw errors.notFound('Invite');
-    const invite = inviteRow[0].invite;
-    const guildRulesContent = inviteRow[0].rulesContent;
+    const { invite, guild } = inviteRow[0];
 
     // Parental controls: a supervised child may be barred from this
     // server. Skipped when the parent is approving an earlier request.
@@ -266,53 +254,11 @@ export async function acceptInvite(
 
     // Step 2: ban check. We do this before consuming, too, so a banned
     // user clicking the link doesn't burn a slot.
-    const banned = await tx
-      .select({ userId: schema.bans.userId })
-      .from(schema.bans)
-      .where(
-        and(eq(schema.bans.guildId, invite.guildId), eq(schema.bans.userId, userId)),
-      )
-      .limit(1);
-    if (banned[0]) throw errors.forbidden('You are banned from this guild');
+    await assertNotBanned(tx, invite.guildId, userId);
 
-    // Raid protection: account-age / verified-email gates + raid-mode
-    // lockdown + join-rate auto-trigger. Done before consuming a use so a
-    // blocked join doesn't burn an invite slot. Skipped on the parent-
-    // approval path (that join was already vetted by a parent).
-    if (!opts?.skipSupervisionCheck) {
-      const [joiningUser] = await tx
-        .select({
-          createdAt: schema.users.createdAt,
-          emailVerified: schema.users.emailVerified,
-        })
-        .from(schema.users)
-        .where(eq(schema.users.id, userId))
-        .limit(1);
-      if (joiningUser) {
-        await assertJoinAllowed(
-          tx,
-          {
-            id: invite.guildId,
-            minAccountAgeMinutes: inviteRow[0].minAccountAgeMinutes,
-            requireVerifiedEmail: inviteRow[0].requireVerifiedEmail,
-            raidModeEnabled: inviteRow[0].raidModeEnabled,
-            joinRateLimitCount: inviteRow[0].joinRateLimitCount,
-            joinRateLimitSeconds: inviteRow[0].joinRateLimitSeconds,
-          },
-          joiningUser,
-        );
-      }
-    }
-
-    // Re-check the ban immediately before insert: a ban can land between the
-    // step-2 check and now (the member PK doesn't guard against a concurrent
-    // ban). Under READ COMMITTED a committed ban is visible here.
-    const bannedNow = await tx
-      .select({ userId: schema.bans.userId })
-      .from(schema.bans)
-      .where(and(eq(schema.bans.guildId, invite.guildId), eq(schema.bans.userId, userId)))
-      .limit(1);
-    if (bannedNow[0]) throw errors.forbidden('You are banned from this guild');
+    // Before consuming a use, so that a blocked join doesn't burn one. Skipped
+    // when a parent has approved the join.
+    if (!opts?.skipSupervisionCheck && !(await assertJoinAllowed(tx, guild, userId))) return guild.id;
 
     // Step 3: in, unless another tap on the same link was faster. That one is
     // waited for here, and it took the invite's use for both.
@@ -325,7 +271,7 @@ export async function acceptInvite(
         // 'pending' state and can't send/react/join voice until they
         // POST onboarding/acknowledge. Otherwise they're immediately
         // 'active' (the default).
-        membershipState: guildRulesContent ? 'pending' : 'active',
+        membershipState: guild.rulesContent ? 'pending' : 'active',
       })
       .onConflictDoNothing()
       .returning({ userId: schema.guildMembers.userId });
@@ -367,6 +313,7 @@ export async function acceptInvite(
 
     return { guildId: invite.guildId, channelId: invite.channelId, alreadyMember: false };
   });
+  return typeof result === 'bigint' ? refuseOneTooMany(result) : result;
 }
 
 /**
@@ -410,12 +357,7 @@ export async function joinGuildByApproval(
       .limit(1);
     if (existing[0]) return { guildId, alreadyMember: true };
 
-    const banned = await tx
-      .select({ userId: schema.bans.userId })
-      .from(schema.bans)
-      .where(and(eq(schema.bans.guildId, guildId), eq(schema.bans.userId, userId)))
-      .limit(1);
-    if (banned[0]) throw errors.forbidden('You are banned from this guild');
+    await assertNotBanned(tx, guildId, userId);
 
     const joined = await tx
       .insert(schema.guildMembers)

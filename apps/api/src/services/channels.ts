@@ -116,7 +116,8 @@ export async function createChannel(input: CreateChannelInput) {
         nsfw: input.nsfw ?? false,
         rateLimitPerUser: input.rateLimitPerUser ?? 0,
         linkUrl: input.linkUrl ?? null,
-        position: sql`(SELECT COALESCE(MAX(${schema.channels.position}), -1) + 1 FROM ${schema.channels} WHERE ${schema.channels.guildId} = ${input.guildId} AND ${parentCond})`,
+        // An imported server may have one at the very end of the numbers.
+        position: sql`(SELECT LEAST(COALESCE(MAX(${schema.channels.position}), -1), 2147483646) + 1 FROM ${schema.channels} WHERE ${schema.channels.guildId} = ${input.guildId} AND ${parentCond})`,
       })
       .returning();
   });

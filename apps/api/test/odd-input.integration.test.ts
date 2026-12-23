@@ -72,6 +72,19 @@ describe.runIf(dbReady)('odd input', () => {
     expect(list.json.mentions.map((m: any) => m.content)).toEqual(Array(3).fill('@Seed User @user @role'));
   });
 
+  it('a place further down than numbers go is refused, and one at their end keeps nobody from adding', async () => {
+    const roleId = await createRole(guildId, 0n);
+    for (const path of [`/channels/${channelId}`, `/guilds/${guildId}/roles/${roleId}`]) {
+      expect((await call(owner, 'PATCH', path, { position: 2 ** 31 })).status, path).toBe(400);
+      expect((await call(owner, 'PATCH', path, { position: 7 })).status, path).toBe(200);
+    }
+    // As a file with a server in it may say.
+    await db.update(schema.channels).set({ position: 2 ** 31 - 1 }).where(eq(schema.channels.id, channelId));
+    const more = await call(owner, 'POST', `/guilds/${guildId}/channels`, { type: 'guild_text', name: 'below' });
+    expect(more.status).toBe(201);
+    await db.update(schema.channels).set({ position: 0 }).where(eq(schema.channels.id, channelId));
+  });
+
   it('a percent sign is one', async () => {
     const messageId = await createMessage(channelId, { authorId: owner, content: 'x' });
     const at = `/channels/${channelId}/messages/${messageId}/reactions`;

@@ -22,7 +22,8 @@ import { and, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors, AppError } from '../errors';
 import { writeAudit } from './audit';
-import { assertJoinAllowed } from './raidProtection';
+import { assertNotBanned } from './bans';
+import { assertJoinAllowed, refuseOneTooMany } from './raidProtection';
 import { seedGuildReadOnJoin } from './readStates';
 import {
   Permissions,
@@ -311,7 +312,7 @@ export async function joinPublic(args: {
   guildId: bigint;
   userId: bigint;
 }): Promise<{ alreadyMember: boolean }> {
-  return db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
     // Verify the guild is discoverable + not deleted. Single SELECT.
     const rows = await tx
       .select()
@@ -326,18 +327,7 @@ export async function joinPublic(args: {
       .limit(1);
     if (!rows[0]) throw errors.notFound('Guild');
 
-    // Ban check.
-    const banned = await tx
-      .select({ userId: schema.bans.userId })
-      .from(schema.bans)
-      .where(
-        and(
-          eq(schema.bans.guildId, args.guildId),
-          eq(schema.bans.userId, args.userId),
-        ),
-      )
-      .limit(1);
-    if (banned[0]) throw errors.forbidden('You are banned from this guild');
+    await assertNotBanned(tx, args.guildId, args.userId);
 
     // Supervision: an unlinked minor (or a guardian-restricted child) can't
     // join servers, and a guardian's per-server block applies here too —
@@ -358,31 +348,7 @@ export async function joinPublic(args: {
       });
     }
 
-    // Raid protection — same gates as invite-accept.
-    const [joiningUser] = await tx
-      .select({
-        createdAt: schema.users.createdAt,
-        emailVerified: schema.users.emailVerified,
-      })
-      .from(schema.users)
-      .where(eq(schema.users.id, args.userId))
-      .limit(1);
-    if (joiningUser) {
-      await assertJoinAllowed(
-        tx,
-        {
-          id: args.guildId,
-          minAccountAgeMinutes: rows[0].minAccountAgeMinutes,
-          requireVerifiedEmail: rows[0].requireVerifiedEmail,
-          raidModeEnabled: rows[0].raidModeEnabled,
-          joinRateLimitCount: rows[0].joinRateLimitCount,
-          joinRateLimitSeconds: rows[0].joinRateLimitSeconds,
-        },
-        joiningUser,
-      );
-    }
-
-    // Idempotency.
+    // Whoever is in already doesn't join.
     const existing = await tx
       .select({ userId: schema.guildMembers.userId })
       .from(schema.guildMembers)
@@ -394,6 +360,8 @@ export async function joinPublic(args: {
       )
       .limit(1);
     if (existing[0]) return { alreadyMember: true };
+
+    if (!(await assertJoinAllowed(tx, rows[0], args.userId))) return null;
 
     const joined = await tx
       .insert(schema.guildMembers)
@@ -419,6 +387,7 @@ export async function joinPublic(args: {
     await seedGuildReadOnJoin(tx, args.guildId, args.userId);
     return { alreadyMember: false };
   });
+  return result ?? refuseOneTooMany(args.guildId);
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────

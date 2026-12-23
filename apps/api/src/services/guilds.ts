@@ -20,6 +20,7 @@ import { nextSnowflake } from '../snowflake';
 import { errors } from '../errors';
 import { log } from '../log';
 import { writeAudit } from './audit';
+import { purgeMemberGuildState } from './members';
 import { DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
 import { EVERYONE_ROLE_NAME } from '@zekktris/shared/constants';
 
@@ -397,7 +398,8 @@ export async function transferGuildOwnership(
       .select({ ownerId: schema.guilds.ownerId })
       .from(schema.guilds)
       .where(and(eq(schema.guilds.id, guildId), isNull(schema.guilds.deletedAt)))
-      .limit(1);
+      .limit(1)
+      .for('no key update');
     if (!guildRow[0]) throw errors.notFound('Guild');
     if (guildRow[0].ownerId !== currentOwnerId) {
       throw errors.forbidden('Only the current owner can transfer the guild');
@@ -409,7 +411,10 @@ export async function transferGuildOwnership(
       .where(
         and(eq(schema.guildMembers.guildId, guildId), eq(schema.guildMembers.userId, newOwnerId)),
       )
-      .limit(1);
+      .limit(1)
+      // They can't leave, or be thrown out, until it is theirs; then
+      // purgeMemberGuildState refuses it.
+      .for('share');
     if (!newMember[0]) {
       throw errors.badRequest('New owner must already be a member of the guild');
     }
@@ -453,9 +458,7 @@ export async function leaveGuild(guildId: bigint, userId: bigint): Promise<void>
 
     // Clear the leaver's role rows AND member-target channel overrides (neither
     // cascades off guild_members) so a later rejoin can't silently restore
-    // their old roles or explicit channel access. Dynamic import mirrors the
-    // getMemberDetailed pattern above (avoids a members↔guilds import cycle).
-    const { purgeMemberGuildState } = await import('./members');
+    // their old roles or explicit channel access.
     await purgeMemberGuildState(tx, guildId, userId);
 
     await writeAudit({

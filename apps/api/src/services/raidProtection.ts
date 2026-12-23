@@ -1,80 +1,63 @@
 /**
  * Raid protection
  * ---------------
- * Join-time gates (account age, verified email, hard lockdown) plus an
- * automatic raid-mode trigger driven by join rate. `assertJoinAllowed` runs
- * inside the join transaction (invite-accept / discovery-join) and throws a
- * FORBIDDEN AppError when a join should be refused. When the join-rate limit
- * trips it flips the guild into raid mode (in the same transaction) so the
- * surge is shut off immediately, then blocks the current join too.
+ * What a server asks of whoever wants to join it: an account of some age, a
+ * verified email address, and not to be in raid mode, in which nobody gets in.
+ * Someone turns that on by hand, or the server does it by itself when too many
+ * join in a short time.
  */
 import type { Database } from '@zekktris/db';
-import { and, eq, gte, sql } from 'drizzle-orm';
+import { and, eq, gte } from 'drizzle-orm';
 import { schema } from '../db';
 import { AppError } from '../errors';
+import { writeAudit } from './audit';
 
 type DbHandle = Omit<Database, '$client'>;
-
-/** The guild raid-protection columns plus its id. */
-export interface GuildJoinGate {
-  id: bigint;
-  minAccountAgeMinutes: number;
-  requireVerifiedEmail: boolean;
-  raidModeEnabled: boolean;
-  joinRateLimitCount: number | null;
-  joinRateLimitSeconds: number | null;
-}
-
-export interface JoiningUser {
-  createdAt: Date;
-  emailVerified: boolean;
-}
 
 function blocked(reason: string, message: string): never {
   throw new AppError('FORBIDDEN', message, { raidBlocked: reason });
 }
+const closed = (reason: string): never => blocked(reason, 'This server isn’t accepting new members right now');
 
-export async function assertJoinAllowed(
-  tx: DbHandle,
-  guild: GuildJoinGate,
-  user: JoiningUser,
-): Promise<void> {
-  // 1. Hard lockdown — refuse everyone.
-  if (guild.raidModeEnabled) {
-    blocked('raid_mode', 'This server isn’t accepting new members right now');
-  }
+/**
+ * Throws if this person may not join. False: they are one too many, and the
+ * server has just closed itself. That is part of `tx`, so `tx` has to end well,
+ * with nobody let in, and `refuseOneTooMany` comes after it.
+ */
+export async function assertJoinAllowed(tx: DbHandle, guild: schema.Guild, userId: bigint): Promise<boolean> {
+  if (guild.raidModeEnabled) closed('raid_mode');
 
-  // 2. Verified-email gate.
+  const [user] = await tx
+    .select({ createdAt: schema.users.createdAt, emailVerified: schema.users.emailVerified })
+    .from(schema.users)
+    .where(eq(schema.users.id, userId));
+  if (!user) return true;
   if (guild.requireVerifiedEmail && !user.emailVerified) {
     blocked('verified_email', 'This server requires a verified email address to join');
   }
-
-  // 3. Account-age gate.
-  if (guild.minAccountAgeMinutes > 0) {
-    const ageMinutes = (Date.now() - user.createdAt.getTime()) / 60_000;
-    if (ageMinutes < guild.minAccountAgeMinutes) {
-      blocked('account_age', 'Your account is too new to join this server');
-    }
+  const minutes = guild.minAccountAgeMinutes;
+  if (minutes > 0 && Date.now() - user.createdAt.getTime() < minutes * 60_000) {
+    blocked('account_age', 'Your account is too new to join this server');
   }
 
-  // 4. Join-rate auto-trigger. Count recent joins; if the surge exceeds the
-  //    configured threshold, enable raid mode and block this join too.
-  const count = guild.joinRateLimitCount;
-  const seconds = guild.joinRateLimitSeconds;
-  if (count != null && seconds != null && count > 0 && seconds > 0) {
-    const since = new Date(Date.now() - seconds * 1000);
-    const [row] = await tx
-      .select({ c: sql<number>`count(*)::int` })
-      .from(schema.guildMembers)
-      .where(
-        and(eq(schema.guildMembers.guildId, guild.id), gte(schema.guildMembers.joinedAt, since)),
-      );
-    if (Number(row?.c ?? 0) >= count) {
-      await tx
-        .update(schema.guilds)
-        .set({ raidModeEnabled: true, updatedAt: new Date() })
-        .where(eq(schema.guilds.id, guild.id));
-      blocked('raid_rate', 'This server isn’t accepting new members right now');
-    }
-  }
+  const { joinRateLimitCount: most, joinRateLimitSeconds: seconds } = guild;
+  if (!most || !seconds) return true;
+  // One join at a time: all who come at once would find room. The one before
+  // may have closed the server.
+  const here = eq(schema.guilds.id, guild.id);
+  const [now] = await tx.select({ raidModeEnabled: schema.guilds.raidModeEnabled }).from(schema.guilds).where(here).for('no key update');
+  if (now?.raidModeEnabled) closed('raid_mode');
+  const since = new Date(Date.now() - seconds * 1000);
+  const { guildId, joinedAt } = schema.guildMembers;
+  if ((await tx.$count(schema.guildMembers, and(eq(guildId, guild.id), gte(joinedAt, since)))) < most) return true;
+  await tx.update(schema.guilds).set({ raidModeEnabled: true, updatedAt: new Date() }).where(here);
+  await writeAudit({ tx, guildId: guild.id, actorId: null, action: 'guild.update', targetType: 'guild', targetId: guild.id, changes: { raidModeEnabled: true } });
+  return false;
+}
+
+export async function refuseOneTooMany(guildId: bigint): Promise<never> {
+  const [{ guildUpdate }, { toGuild }, { getGuild }] = await Promise.all([import('../gateway/dispatch'), import('../lib/dto'), import('./guilds')]);
+  const guild = await getGuild(guildId);
+  if (guild) guildUpdate(toGuild(guild), guildId);
+  return closed('raid_rate');
 }

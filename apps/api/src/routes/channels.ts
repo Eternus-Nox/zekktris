@@ -144,7 +144,7 @@ const patchChannelSchema = z
   .object({
     name: channelNameSchema.optional(),
     topic: channelTopicSchema.optional(),
-    position: z.number().int().min(0).optional(),
+    position: z.number().int().min(0).max(10_000).optional(),
     parentId: snowflakeSchema.nullable().optional(),
     nsfw: z.boolean().optional(),
     rateLimitPerUser: slowmodeSchema.optional(),
