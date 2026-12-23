@@ -403,9 +403,9 @@ messagesRouter.post(
     }
     // The poker's own devices drop the poke they just answered (after the
     // commit, so a refetch can't see it still pending).
-    if (answeredOwn) {
-      void pokesSvc.publishPokeState(userId, channelId).catch(() => undefined);
-    }
+    const told = answeredOwn
+      ? pokesSvc.publishPokeState(userId, channelId).catch(() => undefined)
+      : undefined;
 
     // Zekk Pet care: a poke completes the day's `poke` task, on the UTC day it
     // was handled. Fire-and-forget; a throttled poke (429 above) never gets
@@ -414,6 +414,7 @@ messagesRouter.post(
     // earn points and post a pet notice into the DM.
     void (async () => {
       const pets = await import('../services/pets');
+      await told;
       await pets.recordActivity({ channelId, authorId: userId, kind: 'poke', at: pokedAt });
     })()
       .catch((err) =>

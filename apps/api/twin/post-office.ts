@@ -101,7 +101,7 @@ export class PostOffice {
       return; // It changed its mind.
     }
     const body = Buffer.concat(parts);
-    const to = request.authority || String(request.headers.host);
+    const to = (request.authority || String(request.headers.host)).replace(/:443$/, '');
     const headers: { [name: string]: Json } = {};
     for (const [name, value] of Object.entries(request.headers)) if (SAYS_SOMETHING.test(name)) headers[name] = String(value);
     const letter: { [key: string]: Json } = { to, by: `HTTP/${request.httpVersion}`, method: request.method, path: request.url, headers };

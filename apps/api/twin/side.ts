@@ -70,7 +70,7 @@ export interface Effects {
   /** What is in the new ones, in short. */
   files: string[];
   /** Notifications, as Apple, Google and the browsers got them. */
-  letters: Json[];
+  letters: PostOffice['letters'];
   complaints: string[];
 }
 

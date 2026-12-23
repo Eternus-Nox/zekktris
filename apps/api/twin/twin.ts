@@ -93,14 +93,19 @@ export class Twin {
     const [a, b] = await Promise.all([sideA.send(request), sideB.send(forB)]);
     const why = (a.json as { error?: { message: string } } | undefined)?.error?.message ?? '';
     const kind = `${request.method} ${request.path.replace(/\?.*/, '').replace(/\d{15,20}/g, ':id')} ${a.status} ${why.slice(0, 100)}`;
-    this.tally.set(kind, (this.tally.get(kind) ?? 0) + 1);
+    this.count(kind);
     const differences = this.comparison.answers(a, b, { a: now, b: now });
     const wrote = request.method !== 'GET' && a.status < 300;
     await Promise.all([sideA.settle(wrote), sideB.settle(wrote)]);
     const [effectsA, effectsB] = await Promise.all([sideA.takeEffects(), sideB.takeEffects()]);
+    for (const { to } of effectsA.letters) this.count(`a letter to ${to}`);
     differences.push(...this.comparison.effects(effectsA, effectsB));
     for (const difference of differences) this.found.push(`${name}\n    ${difference}`);
     if (this.first && differences.length) throw new Enough();
     return a;
+  }
+
+  private count(kind: string): void {
+    this.tally.set(kind, (this.tally.get(kind) ?? 0) + 1);
   }
 }
