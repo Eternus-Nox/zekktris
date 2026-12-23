@@ -27,6 +27,7 @@ import type { Attachment } from '@zekktris/client';
 import { Download, Lock, Paperclip } from '../lib/icons';
 import { decryptedMediaURL, getKeyVersion, hasLocalKey, subscribeToKeyChanges } from '../lib/e2ee';
 import { useMediaDownloadProgress } from '../lib/mediaDownloadProgress';
+import { pictureBox } from '../lib/pictureBox';
 import { downloadStatusLabel } from '../lib/transferProgress';
 import {
   EXPIRED_TITLE,
@@ -45,6 +46,12 @@ const VIDEO_TYPES = /^video\//i;
     encrypted gallery. */
 const ENC_IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|heic|heif)$/i;
 const VIDEO_EXT = /\.(mp4|mov|m4v|webm|ogv|qt)$/i;
+
+/** A picture's tile. `pictureBox` gives it its size; a picture whose size isn't
+    known takes its own once it has loaded, within the same limits. */
+const TILE = 'block self-start max-w-[min(100%,24rem)]';
+const inTile = (a: Attachment) =>
+  `rounded-md border border-line object-contain ${a.width && a.height ? 'w-full h-full' : 'max-w-full max-h-80'}`;
 
 /** Recover a video MIME from a (decrypted) filename so a blob URL plays in
     a <video> element — the encrypted attachment's own type is octet-stream. */
@@ -138,15 +145,18 @@ function AttachmentList({
               // Original gone. Render the kept thumbnail, unclickable — the
               // lightbox would only have the dead `url` to open.
               return img.thumbnailUrl ? (
-                <span key={img.id} className="relative inline-block" title={EXPIRED_TITLE}>
+                <span
+                  key={img.id}
+                  className={`relative ${TILE}`}
+                  style={pictureBox(img)}
+                  title={EXPIRED_TITLE}
+                >
                   <img
                     src={img.thumbnailUrl}
                     alt={img.filename}
-                    width={img.width ?? undefined}
-                    height={img.height ?? undefined}
                     loading="lazy"
                     decoding="async"
-                    className="rounded-md max-w-sm max-h-80 border border-line object-contain"
+                    className={inTile(img)}
                   />
                   <ExpiredBadge />
                 </span>
@@ -165,7 +175,8 @@ function AttachmentList({
                 key={img.id}
                 type="button"
                 onClick={() => setLightboxIndex(openable.indexOf(img))}
-                className="block group/img"
+                className={`group/img ${TILE}`}
+                style={pictureBox(img)}
                 title={img.filename}
                 aria-label={`Open ${img.filename}`}
               >
@@ -174,11 +185,9 @@ function AttachmentList({
                   // lightbox (below) opens the full image.
                   src={img.thumbnailUrl ?? img.url}
                   alt={img.filename}
-                  width={img.width ?? undefined}
-                  height={img.height ?? undefined}
                   loading="lazy"
                   decoding="async"
-                  className="rounded-md max-w-sm max-h-80 border border-line group-hover/img:border-accent/60 transition-colors object-contain cursor-zoom-in"
+                  className={`group-hover/img:border-accent/60 transition-colors cursor-zoom-in ${inTile(img)}`}
                 />
               </button>
             );
@@ -245,19 +254,6 @@ function AttachmentList({
  * them. Mirrors the plain-image grouping; the decrypted bytes only ever live
  * in local blob URLs (revoked on unmount).
  */
-/** Reserve an encrypted image's slot from its (plaintext) dims so the row
- *  doesn't reflow when it decrypts. undefined when dims are unknown (old
- *  messages / non-image) → falls back to the fixed placeholder + natural img. */
-function encSlotStyle(
-  a: Attachment,
-  maxW = 384,
-  maxH = 320,
-): { width: number; height: number } | undefined {
-  if (!a.width || !a.height) return undefined;
-  const s = Math.min(maxW / a.width, maxH / a.height, 1);
-  return { width: Math.round(a.width * s), height: Math.round(a.height * s) };
-}
-
 function EncryptedImageGallery({
   attachments,
   channelId,
@@ -341,29 +337,18 @@ function EncryptedImageGallery({
         {attachments.map((a, i) => {
           const url = urls[i];
           const realName = a.filename.replace(/\.zke$/, '');
-          // Reserve the exact slot up front (when dims are known) so decrypt
-          // doesn't shove the rest of the conversation. The placeholder takes
-          // the image's own max-w-sm / max-h-80 caps along with the slot: they
-          // are rem (360x300 at the 15px root) where encSlotStyle caps at
-          // 384x320, so without them a portrait or square photo's row came out
-          // 20px taller as the placeholder than as the picture, and changed
-          // height every time the row was rebuilt (the virtual list remounts
-          // rows as they scroll back in).
-          const slot = encSlotStyle(a);
+          // The placeholder and the picture have the same box: a row that
+          // changed its height would do so every time it is rebuilt (the
+          // virtual list remounts rows as they scroll back in).
+          const box = pictureBox(a);
+          const placeholder = `rounded-md border border-line bg-bg-2 flex items-center justify-center text-ink-3 self-start ${box ? '' : 'w-40 h-40'}`;
           if (isBlobExpired(a)) {
             // The kept thumbnail decrypts exactly as before (own row, own
             // IV, own key lookup) — it just isn't clickable any more.
             if (url) {
               return (
-                <span key={a.id} className="relative inline-block" title={EXPIRED_TITLE}>
-                  <img
-                    src={url}
-                    alt={realName}
-                    loading="lazy"
-                    decoding="async"
-                    style={slot}
-                    className="rounded-md max-w-sm max-h-80 border border-line object-contain"
-                  />
+                <span key={a.id} className={`relative ${TILE}`} style={box} title={EXPIRED_TITLE}>
+                  <img src={url} alt={realName} loading="lazy" decoding="async" className={inTile(a)} />
                   <ExpiredBadge />
                 </span>
               );
@@ -373,8 +358,8 @@ function EncryptedImageGallery({
             return a.thumbnailUrl ? (
               <span
                 key={a.id}
-                className={`relative rounded-md border border-line bg-bg-2 flex items-center justify-center text-ink-3 ${slot ? 'max-w-sm max-h-80' : 'w-40 h-40'}`}
-                style={slot}
+                className={`relative ${placeholder}`}
+                style={box}
                 title={EXPIRED_TITLE}
               >
                 <Lock size={16} />
@@ -388,8 +373,8 @@ function EncryptedImageGallery({
             return (
               <span
                 key={a.id}
-                className={`rounded-md border border-line bg-bg-2 flex items-center justify-center text-ink-3 ${slot ? 'max-w-sm max-h-80' : 'w-40 h-40'}`}
-                style={slot}
+                className={placeholder}
+                style={box}
                 title="Encrypted image"
               >
                 <Lock size={16} />
@@ -402,7 +387,8 @@ function EncryptedImageGallery({
               key={a.id}
               type="button"
               onClick={() => setLightboxIndex(readyIdx)}
-              className="block group/img"
+              className={`group/img ${TILE}`}
+              style={box}
               title={realName}
               aria-label={`Open ${realName}`}
             >
@@ -411,8 +397,7 @@ function EncryptedImageGallery({
                 alt={realName}
                 loading="lazy"
                 decoding="async"
-                style={slot}
-                className="rounded-md max-w-sm max-h-80 border border-line group-hover/img:border-accent/60 transition-colors object-contain cursor-zoom-in"
+                className={`group-hover/img:border-accent/60 transition-colors cursor-zoom-in ${inTile(a)}`}
               />
             </button>
           );
@@ -479,11 +464,12 @@ function formatSize(bytes: number): string {
 /**
  * EncryptedAttachment — downloads the `.zke` payload, decrypts it with the
  * channel's shared key (same layout as iOS: iv(12) || ciphertext || tag),
- * and renders an inline image or video, or a download card with the real
- * filename. Without the key it shows a locked placeholder; entering the key
- * elsewhere re-renders via the key-version subscription.
+ * and renders an inline video, or a download card with the real filename
+ * (images are EncryptedImageGallery's). Without the key it shows a locked
+ * placeholder; entering the key elsewhere re-renders via the key-version
+ * subscription.
  *
- * Images and videos fetch when the row mounts, with the card saying how far
+ * Videos fetch when the row mounts, with the card saying how far
  * the download has got ("Downloading 42% · 14.7 of 35.0 MB", then
  * "Decrypting…" — lib/mediaDownloadProgress). Any other file waits for a
  * tap, like iOS's AttachmentFileChip: it used to download the whole .zke the
@@ -497,36 +483,26 @@ function EncryptedAttachment({
   channelId?: string;
 }) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
-  // Full-res decrypted URL for the lightbox (inline objectUrl is the thumbnail).
-  const [fullUrl, setFullUrl] = useState<string | null>(null);
   const realName = attachment.filename.replace(/\.zke$/, '');
-  const looksImage = /\.(png|jpe?g|gif|webp|avif)$/i.test(realName);
   const looksVideo = VIDEO_EXT.test(realName);
   // Server-side retention removed the full-size original. `attachment.url`
   // still reads like a valid path but no longer resolves, so every fetch
   // below has to fall back to the (kept) thumbnail or to nothing at all.
   const expired = isBlobExpired(attachment);
-  // A document (neither image nor video): fetched and decrypted on a tap.
-  const onDemand = !looksImage && !looksVideo && !expired;
+  // A document: fetched and decrypted on a tap.
+  const onDemand = !looksVideo && !expired;
   // 'idle': a document not asked for yet (key present).
   const [state, setState] = useState<'idle' | 'loading' | 'locked' | 'failed' | 'ready'>(
     onDemand ? 'idle' : 'loading',
   );
   const [keyVersion, setKeyVersion] = useState(getKeyVersion());
-  const [lightboxOpen, setLightboxOpen] = useState(false);
 
   useEffect(() => subscribeToKeyChanges(() => setKeyVersion(getKeyVersion())), []);
 
-  // What the inline view fetches. Images load the small thumbnail when
-  // present; the lightbox decrypts the full image on open (see below).
-  // Videos and documents use the full url. Once the original has expired
-  // the thumbnail is the ONLY thing we may fetch, whatever the media type —
-  // and if there isn't one, nothing.
-  const inlineSrc = expired
-    ? attachment.thumbnailUrl
-    : looksImage && attachment.thumbnailUrl
-      ? attachment.thumbnailUrl
-      : attachment.url;
+  // What the inline view fetches: the file itself. Once the original has
+  // expired the thumbnail is the ONLY thing we may fetch, and if there isn't
+  // one, nothing.
+  const inlineSrc = expired ? attachment.thumbnailUrl : attachment.url;
   // The download under way, shared with anyone else fetching the same file.
   const progress = useMediaDownloadProgress(channelId, state === 'loading' ? inlineSrc : null);
 
@@ -584,28 +560,6 @@ function EncryptedAttachment({
     };
   }, [inlineSrc, channelId, expired, looksVideo, realName, onDemand, keyVersion]);
 
-  // Decrypt the FULL image only when the lightbox opens (inline is the thumb).
-  // Never runs for an expired original — that lightbox is never opened.
-  useEffect(() => {
-    if (!lightboxOpen || !channelId || !looksImage || !attachment.thumbnailUrl || expired) return;
-    let cancelled = false;
-    void (async () => {
-      const url = await decryptedMediaURL(attachment.url, channelId);
-      if (!cancelled && url) setFullUrl(url);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    lightboxOpen,
-    attachment.url,
-    attachment.thumbnailUrl,
-    channelId,
-    expired,
-    looksImage,
-    keyVersion,
-  ]);
-
   // A document's tap: download + decrypt (with progress), then save it
   // under its real name. Tapping a decrypted one saves it again.
   async function downloadDocument() {
@@ -634,14 +588,17 @@ function EncryptedAttachment({
   if (expired) {
     if (state === 'ready' && objectUrl) {
       return (
-        <span className="relative inline-block" title={EXPIRED_TITLE}>
+        <span
+          className={`relative ${TILE}`}
+          style={pictureBox(attachment, '320px', '280px')}
+          title={EXPIRED_TITLE}
+        >
           <img
             src={objectUrl}
             alt={realName}
             loading="lazy"
             decoding="async"
-            style={encSlotStyle(attachment, 320, 280)}
-            className="max-w-[320px] max-h-[280px] rounded-lg border border-line object-contain"
+            className={inTile(attachment)}
           />
           <ExpiredBadge />
         </span>
@@ -708,40 +665,6 @@ function EncryptedAttachment({
           </span>
         )}
       </button>
-    );
-  }
-
-  if (state === 'ready' && objectUrl && looksImage) {
-    // No per-image E2EE lock — like iOS, the decrypted image shows no badge;
-    // the conversation-level lock by the DM (DMList) is the only E2EE signal.
-    // Clicking opens the same full-screen lightbox as a normal image — it just
-    // takes the decrypted object URL.
-    return (
-      <>
-        <button
-          type="button"
-          onClick={() => setLightboxOpen(true)}
-          className="block group/img"
-          title={realName}
-          aria-label={`Open ${realName}`}
-        >
-          <img
-            src={objectUrl}
-            alt={realName}
-            loading="lazy"
-            decoding="async"
-            style={encSlotStyle(attachment, 320, 280)}
-            className="max-w-[320px] max-h-[280px] rounded-lg border border-line object-contain group-hover/img:border-accent/60 transition-colors cursor-zoom-in"
-          />
-        </button>
-        {lightboxOpen && (
-          <ImageLightbox
-            src={fullUrl ?? objectUrl}
-            filename={realName}
-            onClose={() => setLightboxOpen(false)}
-          />
-        )}
-      </>
     );
   }
 

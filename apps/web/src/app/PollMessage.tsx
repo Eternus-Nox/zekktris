@@ -104,7 +104,7 @@ export function PollMessage({ channelId, messageId, poll: initial, authorId }: P
 
   return (
     <div className="mt-2 max-w-md border border-line rounded-lg bg-bg-2 p-3 space-y-2">
-      <div className="font-semibold text-sm text-ink-1 leading-snug">{snapshot.question}</div>
+      <div className="font-semibold text-sm text-ink-1 leading-snug break-words">{snapshot.question}</div>
 
       <ul className="space-y-1.5">
         {snapshot.options
@@ -156,7 +156,7 @@ export function PollMessage({ channelId, messageId, poll: initial, authorId }: P
                           <polyline points="20 6 9 17 4 12" />
                         </svg>
                       )}
-                      <span className="truncate">{opt.text}</span>
+                      <span className="min-w-0 line-clamp-2 break-words">{opt.text}</span>
                     </span>
                     <span className="text-xs text-ink-3 shrink-0 tabular-nums">
                       {opt.voteCount} · {pct}%

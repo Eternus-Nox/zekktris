@@ -162,16 +162,16 @@ export function PendingUploadAttachments({
             return (
               <span
                 key={a.id}
-                className="relative inline-block overflow-hidden rounded-md border border-line"
+                className="relative self-start max-w-[min(100%,24rem)] overflow-hidden rounded-md border border-line"
                 title={line}
               >
                 {/* The picked file itself (a blob: url): the same box the
-                    sent image will take (Attachments' max-w-sm max-h-80). */}
+                    sent image will take (lib/pictureBox). */}
                 <img
                   src={a.url}
                   alt=""
                   decoding="async"
-                  className="block max-w-sm max-h-80 object-contain"
+                  className="block max-w-full max-h-80 object-contain"
                 />
                 {/* The progressbar is the overlay alone: its children are
                     presentational, so the × stays a sibling. */}
