@@ -15,7 +15,7 @@ import { z } from 'zod';
 import { eq } from 'drizzle-orm';
 import type { Channel } from '@zekktris/db';
 import { requireAuth, requireUserId } from '../auth/middleware';
-import { validate } from '../lib/validate';
+import { mended, validate } from '../lib/validate';
 import { snowflakeSchema } from '../lib/validation';
 import { toChannel, leftVoiceStateDTO, toMessage } from '../lib/dto';
 import * as dms from '../services/dms';
@@ -503,7 +503,7 @@ dmsRouter.post(
     // No body, an empty one or anything but a JSON object reads as {}; a bad
     // colour throws a ZodError (400) here, before the rate limiter, so a
     // malformed request writes nothing and doesn't spend the hourly budget.
-    const raw = (await c.req.json().catch(() => ({}))) as unknown;
+    const raw: unknown = await c.req.json().then((sent) => mended(sent)).catch(() => ({}));
     const { color } = petInviteSchema.parse(
       raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {},
     );

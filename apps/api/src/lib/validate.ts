@@ -27,7 +27,7 @@ const DEEPEST = 127;
  * end. Postgres turns that into U+FFFD in a text and refuses it in JSON, so it
  * is turned into the same here, wherever it goes.
  */
-function mended(value: unknown, depth = 0): unknown {
+export function mended(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') return value.toWellFormed();
   if (typeof value !== 'object' || value === null) return value;
   if (depth === DEEPEST) throw errors.badRequest('Malformed JSON in request body');
