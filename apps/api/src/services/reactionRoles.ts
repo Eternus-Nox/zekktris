@@ -89,11 +89,13 @@ export async function createMapping(input: {
     });
 }
 
-export async function deleteMapping(messageId: bigint, emoji: string): Promise<boolean> {
+/** Only in this guild: whoever may do that here may not do it elsewhere. */
+export async function deleteMapping({ guildId, messageId, emoji }: { guildId: bigint; messageId: bigint; emoji: string }): Promise<boolean> {
   const rows = await db
     .delete(schema.reactionRoles)
     .where(
       and(
+        eq(schema.reactionRoles.guildId, guildId),
         eq(schema.reactionRoles.messageId, messageId),
         eq(schema.reactionRoles.emoji, emoji),
       ),
