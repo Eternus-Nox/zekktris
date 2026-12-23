@@ -143,6 +143,8 @@ async fn change(cx: &Cx, me: Id) -> Answer {
     ok_with("bot", as_people(&db, changed).await?.first().ok_or_else(|| not_found("Bot"))?)
 }
 
+const OWNS_A_SERVER: Query = Query { name: "does the bot own a server", sql: "SELECT 1 FROM guilds WHERE owner_id = $1 LIMIT 1" };
+
 /// What it wrote stays.
 const REMOVE: Query = Query { name: "remove a bot", sql: "DELETE FROM users WHERE id = $1" };
 
@@ -150,6 +152,9 @@ async fn remove(cx: &Cx, me: Id) -> Answer {
     let bot = cx.path_id("id")?;
     let db = cx.db.connection().await?;
     must_be_mine(&db, bot, me).await?;
+    if db.any(&OWNS_A_SERVER, [(&bot, Type::INT8)]).await? {
+        return Err(bad_request("This bot owns a server. Transfer or delete that server first."));
+    }
     db.run(&REMOVE, [(&bot, Type::INT8)]).await?;
     just_ok()
 }

@@ -165,6 +165,15 @@ export async function deleteBot(
   ownerId: bigint,
 ): Promise<void> {
   await loadOwnedBot(botId, ownerId);
+  // guilds.owner_id is ON DELETE RESTRICT.
+  const [owned] = await db
+    .select({ id: schema.guilds.id })
+    .from(schema.guilds)
+    .where(eq(schema.guilds.ownerId, botId))
+    .limit(1);
+  if (owned) {
+    throw errors.badRequest('This bot owns a server. Transfer or delete that server first.');
+  }
   // Hard delete the bot row. Cascades drop its memberships, messages
   // stay (authored content is preserved with the now-dangling author
   // id — same as any deleted user; the DTO layer renders a fallback).
@@ -271,11 +280,11 @@ export async function addBotToGuild(args: {
     .limit(1);
   if (existing.length > 0) return;
 
-  await db.insert(schema.guildMembers).values({
-    guildId,
-    userId: botId,
-    membershipState: 'active',
-  });
+  // Two of these at once are fine as well.
+  await db
+    .insert(schema.guildMembers)
+    .values({ guildId, userId: botId, membershipState: 'active' })
+    .onConflictDoNothing();
 }
 
 // ── Event delivery ────────────────────────────────────────────────────────

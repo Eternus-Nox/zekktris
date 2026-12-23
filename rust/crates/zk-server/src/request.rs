@@ -5,9 +5,9 @@ use crate::refusal::{Refusal, bad_request, internal, too_large};
 use crate::rules::Fields;
 use crate::upload::Upload;
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
-use hyper::StatusCode;
 use hyper::header::CONTENT_TYPE;
 use hyper::http::request::Parts;
+use hyper::{HeaderMap, StatusCode};
 use serde::{Serialize, Serializer};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -121,8 +121,7 @@ impl Cx {
     /// The JSON object that came with the request. In the way of Hono, on which
     /// Node is built: what isn't said to be JSON counts as an empty one.
     pub async fn body(&self) -> Result<Fields, Refusal> {
-        let kind = self.head.headers.get(CONTENT_TYPE).map_or("", |v| v.to_str().unwrap_or_default());
-        if !is_json(kind)? {
+        if !is_json(&content_type(&self.head.headers))? {
             return Ok(Fields::new(Vec::new()));
         }
         match self.json().await? {
@@ -154,6 +153,12 @@ impl Cx {
     }
 }
 
+/// As Node reads it: each byte a character, and a comma between two of them.
+fn content_type(headers: &HeaderMap) -> String {
+    let all = headers.get_all(CONTENT_TYPE).iter().map(|v| v.as_bytes().iter().map(|b| char::from(*b)).collect());
+    all.collect::<Vec<String>>().join(", ")
+}
+
 /// `application/json` and `application/…+json`, whatever is behind a semicolon.
 fn is_json(kind: &str) -> Result<bool, Refusal> {
     let mut quoted = false;
@@ -176,6 +181,7 @@ fn is_json(kind: &str) -> Result<bool, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::header::HeaderValue;
 
     /// As Hono's validator does it, asked with these.
     #[test]
@@ -189,6 +195,11 @@ mod tests {
         for kind in ["", "text/plain", "application/jsonp", "application/+json", "application/x json", "application/a/b+json", "text/json", "json", "multipart/form-data; boundary=json", "application/é+json"] {
             assert!(is_json(kind).is_ok_and(|is| !is), "{kind}");
         }
+        let mut headers = HeaderMap::new();
+        for kind in [&b"application/json"[..], b"text/plain; a=\xe9"] {
+            headers.append(CONTENT_TYPE, HeaderValue::from_bytes(kind).unwrap());
+        }
+        assert_eq!(content_type(&headers), "application/json, text/plain; a=é");
         for kind in ["application/json, application/json", "text/plain,", "application/json;a=\"x\",b"] {
             assert!(is_json(kind).is_err(), "{kind}");
         }

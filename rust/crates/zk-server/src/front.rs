@@ -15,7 +15,7 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
 use std::net::IpAddr;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -77,9 +77,19 @@ pub async fn serve(listener: TcpListener, door: Door, stop: impl Future<Output =
 
 async fn connection(stream: TcpStream, peer: IpAddr, door: Arc<Door>, mut stopping: watch::Receiver<bool>) {
     stream.set_nodelay(true).ok();
-    let service = service_fn(|request| {
-        let door = door.clone();
-        async move { Ok::<_, Infallible>(answer(&door, peer, request).await) }
+    let service = service_fn(|request: Request<Incoming>| {
+        let only_reads = request.method().is_safe();
+        let work = answer(door.clone(), peer, request);
+        let work: Pin<Box<dyn Future<Output = Answer> + Send>> = if only_reads {
+            Box::pin(work)
+        } else {
+            // Is done even if nobody waits for it any more, here and in Node.
+            // A client can hang up as soon as all is sent: hyper sees that
+            // before it asks for the answer, and drops it.
+            let work = tokio::spawn(work);
+            Box::pin(async { work.await.expect("no panic") })
+        };
+        async { Ok::<_, Infallible>(work.await) }
     });
     let mut connection = pin!(
         http1::Builder::new()
@@ -97,7 +107,7 @@ async fn connection(stream: TcpStream, peer: IpAddr, door: Arc<Door>, mut stoppi
     connection.await.ok();
 }
 
-async fn answer(door: &Door, peer: IpAddr, mut request: Request<Incoming>) -> Answer {
+async fn answer(door: Arc<Door>, peer: IpAddr, mut request: Request<Incoming>) -> Answer {
     // Node asks this now and then, to see whether we still answer
     // (apps/api/src/zkServer.ts).
     if request.uri().path() == "/health/rust" {
@@ -450,6 +460,16 @@ mod tests {
         drop(client);
         let ended = async { while node.write_all(&[7; 10_000]).await.is_ok() {} };
         assert!(timeout(Duration::from_secs(1), ended).await.is_ok(), "the download goes on");
+    }
+
+    #[tokio::test]
+    async fn does_what_was_asked_by_a_client_that_is_gone() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        say(&mut client, "POST / HTTP/1.1\nHost: a\nContent-Length: 5\n\nhello").await;
+        drop(client);
+        let node = timeout(Duration::from_secs(1), s.at_node.recv()).await;
+        hear(&mut node.expect("node hears nothing of it").unwrap(), "hello").await;
     }
 
     #[tokio::test]

@@ -154,6 +154,7 @@ const bots: Story = {
     await put(nick, `${its}/event-config`, { url: null });
 
     for (let n = 0; n < 26; n++) await post(town.adam, mine, { username: `many${n}_${world.number}`, displayName: 'Many' });
+    await post(olga, `/guilds/${garden}/transfer`, { newOwnerId: bots[0]!.id });
     for (const { id } of bots) await remove(olga, `${mine}/${id}`);
     await remove(nick, its, undefined, { shaken: true });
     for (const { id } of [bot, nick, { id: garden }]) await remove(nick, `${mine}/${id}`);
