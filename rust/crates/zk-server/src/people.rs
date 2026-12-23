@@ -4,7 +4,7 @@ use crate::lists::unless_none;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
-use zk_core::db::{Connection, Db, Failed, Millis, Query, Type};
+use zk_core::db::{Connection, Failed, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
@@ -90,10 +90,11 @@ row! {
     struct Name { name: String }
 }
 
-const NAME: Query = Query { name: "what someone is called", sql: "SELECT display_name AS name FROM users WHERE id = $1" };
+const NAME: Query =
+    Query { name: "what someone is called", sql: "SELECT coalesce(nullif(display_name, ''), username) AS name FROM users WHERE id = $1" };
 
-/// For a notification, which had better come without a name than not at all.
-pub async fn name_of(db: &Db, who: Id) -> String {
-    let found: Result<Option<Name>, Failed> = db.one(&NAME, [(&who, Type::INT8)]).await;
-    found.ok().flatten().map_or("Someone".into(), |n| n.name)
+/// To be said of them in a text.
+pub async fn name_of(db: &Connection, who: Id) -> Result<String, Failed> {
+    let found: Option<Name> = db.one(&NAME, [(&who, Type::INT8)]).await?;
+    Ok(found.map_or("Someone".into(), |n| n.name))
 }

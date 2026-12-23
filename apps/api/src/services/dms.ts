@@ -367,7 +367,8 @@ export async function listAllRecipients(channelId: bigint, exec: DbHandle = db):
   const r = await exec
     .select({ userId: schema.dmRecipients.userId })
     .from(schema.dmRecipients)
-    .where(eq(schema.dmRecipients.channelId, channelId));
+    .where(eq(schema.dmRecipients.channelId, channelId))
+    .orderBy(asc(schema.dmRecipients.userId));
   return r.map((row) => row.userId);
 }
 

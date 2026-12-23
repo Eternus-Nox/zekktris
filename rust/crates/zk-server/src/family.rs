@@ -71,10 +71,6 @@ pub async fn limits(db: &Connection, people: &[Id]) -> Result<HashMap<Id, Limits
     Ok(found.into_iter().map(|l| (l.whose, l)).collect())
 }
 
-row! {
-    struct Friend { id: Id }
-}
-
 const FRIENDS: Query = Query {
     name: "friends among them",
     sql: "SELECT target_id AS id FROM relationships WHERE user_id = $1 AND target_id = ANY($2) AND type = 'friend'",
@@ -87,7 +83,7 @@ pub async fn kept_apart(db: &Connection, me: Id, others: &[Id]) -> Result<HashSe
     }
     let everyone = [others, &[me]].concat();
     let (limits, friends) = try_join!(limits(db, &everyone), db.all(&FRIENDS, [(&me, Type::INT8), (&others, Type::INT8_ARRAY)]))?;
-    let friends: HashSet<Id> = friends.into_iter().map(|f: Friend| f.id).collect();
+    let friends: Vec<Id> = friends;
     let apart = |other: &Id| {
         let policies = [limits.get(&me), limits.get(other)].into_iter().flatten();
         let allowed = |l: &Limits| l.dm_policy == "all" || l.dm_policy == "friends" && friends.contains(other);

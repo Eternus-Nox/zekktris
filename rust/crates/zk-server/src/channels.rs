@@ -8,7 +8,7 @@ use zk_core::row;
 
 row! {
     /// Of a server. A DM has more.
-    #[derive(Debug, Serialize)]
+    #[derive(Debug, Clone, Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Channel {
         pub id: Id,

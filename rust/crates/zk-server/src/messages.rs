@@ -2,6 +2,7 @@
 //! hydrateMessages and lib/dto.ts).
 
 use crate::app::App;
+use crate::dms::audience;
 use crate::lists::{distinct, grouped, unless_none};
 use crate::people::{PublicUser, people};
 use crate::pictures::Pictures;
@@ -371,6 +372,65 @@ const ONE: Query = Query {
 
 pub async fn stored(db: &Connection, channel: Id, message: Id) -> Result<Option<Stored>, Failed> {
     db.one(&ONE, [(&channel, Type::INT8), (&message, Type::INT8)]).await
+}
+
+/// A message that we write, about something its author did.
+pub struct Notice<'a> {
+    pub channel: Id,
+    pub author: Id,
+    pub kind: &'a str,
+    /// Apps that don't know the kind show this.
+    pub text: &'a str,
+    /// From this the others make a text of their own.
+    pub about: Json,
+}
+
+const WRITE: Query = Query {
+    name: "write a notice",
+    sql: stored_messages!(
+        "INSERT INTO messages (id, channel_id, author_id, type, content, metadata) VALUES ($1, $2, $3, $4::text::message_type, $5, $6) RETURNING *",
+        "m.id"
+    ),
+};
+
+/// Nobody hears of it until it is [`posted`], after the commit.
+pub async fn write(app: &App, tx: &Connection, n: &Notice<'_>) -> Result<Stored, Failed> {
+    let id = app.ids.next();
+    let written = [
+        (&id as _, Type::INT8),
+        (&n.channel as _, Type::INT8),
+        (&n.author as _, Type::INT8),
+        (&n.kind as _, Type::TEXT),
+        (&n.text as _, Type::TEXT),
+        (&n.about as _, Type::JSONB),
+    ];
+    Ok(tx.one(&WRITE, written).await?.expect("an INSERT returns its row"))
+}
+
+/// Tells the people of a DM about something new in it.
+pub async fn posted(app: &App, db: &Connection, dm: Id, message: Stored) -> Result<(), Failed> {
+    for message in messages(app, db, vec![message], Id(0)).await? {
+        app.publish("MESSAGE_CREATE", &audience(dm), &message);
+    }
+    Ok(())
+}
+
+const LAST: Query =
+    Query { name: "move on the last message", sql: "UPDATE channels SET last_message_id = greatest(coalesce(last_message_id, 0), $2) WHERE id = $1" };
+
+const READ: Query = Query {
+    name: "whoever writes has read",
+    sql: "
+INSERT INTO read_states AS mark (user_id, channel_id, last_message_id, mention_count) VALUES ($1, $2, $3, 0)
+ON CONFLICT (user_id, channel_id) DO UPDATE SET
+  last_message_id = greatest(mark.last_message_id, excluded.last_message_id), mention_count = 0, updated_at = $4",
+};
+
+/// The newest one of its channel, and its author has read up to there. Never
+/// back: of two who write at once, the later one may be here first.
+pub async fn is_last(tx: &Connection, channel: Id, message: Id, author: Id) -> Result<(), Failed> {
+    tx.run(&LAST, [(&channel, Type::INT8), (&message, Type::INT8)]).await?;
+    tx.run(&READ, [(&author, Type::INT8), (&channel, Type::INT8), (&message, Type::INT8), (&Millis::now(), Type::TIMESTAMPTZ)]).await
 }
 
 /// Tells everyone in its channel that something about a message has changed.

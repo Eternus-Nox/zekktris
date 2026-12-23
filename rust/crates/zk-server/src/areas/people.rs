@@ -7,11 +7,11 @@ mod nicknames;
 mod settings;
 
 use crate::people::people;
-use crate::perks;
 use crate::refusal::{not_found, unauthenticated};
 use crate::request::{Answer, Cx, ok_with};
 use crate::routes::{Route, routes};
 use crate::signin::{anyone, person, sign_in};
+use crate::{open_to, perks};
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::try_join;
@@ -131,20 +131,13 @@ row! {
     struct Reach { can_message: bool, subscription_tier: Option<String> }
 }
 
-/// Whether one may write to them: not across a block, always among friends,
-/// otherwise if they are open to people from the same server.
 const REACH: Query = Query {
     name: "reach",
     sql: concat!(
         "
-SELECT u.id = $2 OR (
-    NOT EXISTS (SELECT 1 FROM relationships WHERE type = 'blocked' AND (user_id, target_id) IN ((u.id, $2), ($2, u.id)))
-    AND (
-      EXISTS (SELECT 1 FROM relationships WHERE type = 'friend' AND user_id = $2 AND target_id = u.id)
-      OR u.allow_dms_from_server_members
-        AND EXISTS (SELECT 1 FROM guild_members mine JOIN guild_members theirs USING (guild_id) WHERE mine.user_id = $2 AND theirs.user_id = u.id)
-    )
-  ) AS can_message,
+SELECT u.id = $2 OR ",
+        open_to!("$2"),
+        " AS can_message,
   CASE WHEN perks.titled AND (u.show_subscription_tier OR u.id = $2) THEN perks.tier END AS subscription_tier
 FROM users u ",
         perks!(),

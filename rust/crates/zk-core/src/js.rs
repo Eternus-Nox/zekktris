@@ -17,6 +17,18 @@ pub fn len16(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+/// The beginning of a text, as far as `most` of its `length` reaches. A
+/// character that would be cut in half is left out.
+pub fn cut16(text: &str, most: usize) -> &str {
+    let mut length = 0;
+    let fits = |c: &char| {
+        length += c.len_utf16();
+        length <= most
+    };
+    let end = text.chars().take_while(fits).map(char::len_utf8).sum();
+    &text[..end]
+}
+
 /// `Number(text)`. Hexadecimal and the like is exact up to 2^53, and no use of
 /// a number reaches further.
 pub fn number(text: &str) -> f64 {

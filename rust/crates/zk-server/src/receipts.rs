@@ -3,13 +3,49 @@
 
 use crate::app::App;
 use crate::lists::grouped;
-use crate::rights::Place;
 use serde::Serialize;
 use std::sync::Arc;
 use zk_core::bus::Audience;
 use zk_core::db::{Connection, Failed, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
+
+row! {
+    /// How far someone has read a channel.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ReadState { pub channel_id: Id, last_message_id: Option<Id>, mention_count: i32 }
+}
+
+impl ReadState {
+    /// To all of their devices.
+    pub fn tell(&self, app: &App, me: Id) {
+        app.publish("CHANNEL_ACK", &Audience::User { user_id: me }, self);
+    }
+}
+
+const BEHIND: Query = Query {
+    name: "mark behind a notice",
+    sql: "
+SELECT $2::bigint AS channel_id, mark.last_message_id, coalesce(mark.mention_count, 0) AS mention_count
+FROM (SELECT 1) one LEFT JOIN read_states mark ON mark.user_id = $1 AND mark.channel_id = $2
+WHERE EXISTS (
+  SELECT 1 FROM messages
+  WHERE channel_id = $2 AND id < $3 AND id > coalesce(mark.last_message_id, 0) AND deleted_at IS NULL AND type <> 'system_pet'
+    AND author_id IS DISTINCT FROM $1
+)",
+};
+
+/// An app takes whatever its user writes for a sign that they have read all
+/// before it. But a notice is in the name of someone who may not have: if
+/// something waits for them, their apps are told where they really are.
+pub async fn still_behind(app: &App, db: &Connection, dm: Id, notice: Id, author: Id) -> Result<(), Failed> {
+    let mark: Option<ReadState> = db.one(&BEHIND, [(&author, Type::INT8), (&dm, Type::INT8), (&notice, Type::INT8)]).await?;
+    if let Some(mark) = mark {
+        mark.tell(app, author);
+    }
+    Ok(())
+}
 
 row! {
     struct Viewed { author_id: Id, message_ids: Vec<Id> }
@@ -107,26 +143,23 @@ FROM started ORDER BY id",
 /// from when it disappears follows when it was read. In a group nobody else is.
 ///
 /// What fails is logged, and doesn't stop what it belongs to.
-pub async fn start_timers(app: &App, db: &Connection, place: &Place, up_to: Id, me: Id) {
+pub async fn start_timers(app: &App, db: &Connection, dm: Id, between_two: bool, up_to: Id, me: Id) {
     #[derive(Serialize)]
     struct MessageExpiry<'a> {
         channel_id: Id,
         expiries: &'a [Started],
         server_now: Millis,
     }
-    if !place.is_dm() {
-        return;
-    }
-    let started: Vec<Started> = match db.all(&START_TIMERS, [(&place.id, Type::INT8), (&up_to, Type::INT8), (&me, Type::INT8)]).await {
+    let started: Vec<Started> = match db.all(&START_TIMERS, [(&dm, Type::INT8), (&up_to, Type::INT8), (&me, Type::INT8)]).await {
         Ok(started) => started,
-        Err(why) => return log!(Warn, "disappearing timer start failed", channelId = place.id, err = why.to_string()),
+        Err(why) => return log!(Warn, "disappearing timer start failed", channelId = dm, err = why.to_string()),
     };
     let Some(&Started { now, tells, .. }) = started.first() else { return };
     let tell = |whom: Id, expiries: &[Started]| {
-        app.publish("MESSAGE_EXPIRY", &Audience::User { user_id: whom }, &MessageExpiry { channel_id: place.id, expiries, server_now: now });
+        app.publish("MESSAGE_EXPIRY", &Audience::User { user_id: whom }, &MessageExpiry { channel_id: dm, expiries, server_now: now });
     };
     tell(me, &started);
-    if place.kind == "dm" && tells {
+    if between_two && tells {
         for (author, theirs) in grouped(started, |s| s.author_id) {
             if let Some(author) = author {
                 tell(author, &theirs);

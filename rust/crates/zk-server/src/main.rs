@@ -31,6 +31,7 @@ mod names;
 mod outside;
 mod pass_on;
 mod people;
+mod pets;
 mod pictures;
 mod pokes;
 mod push;
@@ -43,6 +44,7 @@ mod rules;
 mod signin;
 mod start;
 mod upload;
+mod watch_words;
 mod words;
 
 #[global_allocator]

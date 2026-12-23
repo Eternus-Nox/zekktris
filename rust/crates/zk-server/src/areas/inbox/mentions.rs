@@ -1,8 +1,8 @@
 //! Where someone was mentioned.
 
-use super::read_marks::ReadState;
 use crate::lists::{distinct, unless_none};
 use crate::messages::{Message, Stored, messages};
+use crate::receipts::ReadState;
 use crate::request::{Answer, Cx, just_ok, ok_with};
 use crate::rights::views;
 use crate::{stored_messages, there};

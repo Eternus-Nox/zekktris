@@ -10,6 +10,7 @@
 //! Unless there is a pooler in between, like pgBouncer, which may hand each
 //! transaction to another server.
 
+use crate::id::Id;
 use crate::{json, time};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -90,6 +91,18 @@ impl<A: FromRow, B: FromRow> FromRow for (A, B) {
     }
     fn read(row: &Row, at: &mut usize) -> Result<Self, Error> {
         Ok((A::read(row, at)?, B::read(row, at)?))
+    }
+}
+
+/// For a statement that answers with nothing but ids.
+impl FromRow for Id {
+    fn columns() -> impl Iterator<Item = &'static str> {
+        ["id"].into_iter()
+    }
+    fn read(row: &Row, at: &mut usize) -> Result<Self, Error> {
+        let id = row.try_get(*at)?;
+        *at += 1;
+        Ok(id)
     }
 }
 
@@ -529,6 +542,58 @@ impl Serialize for Millis {
     }
 }
 
+/// A day in UTC, counted from 1970. The database and the apps have it as text:
+/// `2026-12-23`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Day(pub i64);
+
+const DAY: i64 = 24 * 60 * 60 * 1000;
+
+impl Day {
+    pub fn of(at: Millis) -> Day {
+        Day(at.0.div_euclid(DAY))
+    }
+    pub fn begins(self) -> Millis {
+        Millis(self.0 * DAY)
+    }
+    pub fn later(self, days: i64) -> Day {
+        Day(self.0 + days)
+    }
+}
+
+impl std::fmt::Display for Day {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&time::iso(self.begins().0)[..10])
+    }
+}
+
+impl<'a> FromSql<'a> for Day {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let day = <&str>::from_sql(ty, raw)?;
+        let begins = time::from_iso(&format!("{day}T00:00:00.000Z")).ok_or("not a day")?;
+        Ok(Day::of(Millis(begins)))
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TEXT
+    }
+}
+
+impl ToSql for Day {
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        self.to_string().to_sql(ty, out)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TEXT
+    }
+    tokio_postgres::types::to_sql_checked!();
+}
+
+impl Serialize for Day {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
 /// A `jsonb`, as it goes out to the apps.
 #[derive(Debug, Clone)]
 pub struct Json(pub Box<RawValue>);
@@ -778,6 +843,20 @@ mod tests {
         pooled.host("127.0.0.1").port(port).user(config.get_user().unwrap()).password(config.get_password().unwrap());
         pooled.dbname(config.get_dbname().unwrap());
         pooled
+    }
+
+    #[tokio::test]
+    async fn keeps_days_as_text() {
+        assert_eq!(Day::of(Millis(-1)).to_string(), "1969-12-31");
+        assert_eq!(serde_json::to_string(&Day::of(Millis(1_709_164_800_000)).later(1)).unwrap(), r#""2024-03-01""#);
+        let Some(config) = for_tests() else { return };
+        let db = Db::start(&config, 1);
+        let same = Query { name: "same", sql: "SELECT $1 AS day, $1 || '' = '2024-02-29' AS written" };
+        let day = Day(19_782);
+        let row = db.rows(&same, &[(&day, Type::TEXT)]).await.unwrap().remove(0);
+        assert_eq!((row.get::<_, Day>(0), row.get::<_, bool>(1)), (day, true));
+        let bad = db.rows(&same, &[(&"2024-02-30", Type::TEXT)]).await.unwrap().remove(0);
+        assert!(bad.try_get::<_, Day>(0).is_err());
     }
 
     #[tokio::test]

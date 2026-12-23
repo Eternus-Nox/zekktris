@@ -1,21 +1,13 @@
 //! How far someone has read.
 
 use crate::lists::distinct;
-use crate::receipts;
+use crate::receipts::{ReadState, start_timers, viewed_up_to};
 use crate::refusal::{bad_request, not_found};
 use crate::request::{Answer, Cx, ok_with};
 use crate::rights::{seen, view, views};
-use serde::Serialize;
-use zk_core::bus::Audience;
 use zk_core::db::{Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
-
-row! {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct ReadState { channel_id: Id, last_message_id: Option<Id>, mention_count: i32 }
-}
 
 row! {
     struct Server { guild_id: Option<Id> }
@@ -36,13 +28,6 @@ pub async fn read_states(cx: &Cx, me: Id) -> Answer {
     let views = views(&db, &distinct(states.iter().map(|(server, _)| server.guild_id)), me, None).await?;
     let sees = |server: &Server, channel: Id| server.guild_id.is_none_or(|guild| views.get(&guild).is_some_and(|v| v.channels.contains(&channel)));
     ok_with("readStates", &states.iter().filter(|(server, state)| sees(server, state.channel_id)).map(|(_, state)| state).collect::<Vec<_>>())
-}
-
-impl ReadState {
-    /// To all of their devices.
-    pub fn tell(&self, cx: &Cx, me: Id) {
-        cx.publish("CHANNEL_ACK", &Audience::User { user_id: me }, self);
-    }
 }
 
 /// Never back to an older message. The badge goes only if the mark moves on:
@@ -77,10 +62,12 @@ pub async fn read(cx: &Cx, me: Id) -> Answer {
         return Err(if elsewhere { bad_request("Message does not belong to this channel") } else { not_found("Message") });
     };
     state.tell(cx, me);
-    // Before the answer: whoever loads the messages next sees it on them.
-    receipts::start_timers(cx, &db, &place, message, me).await;
+    if place.is_dm() {
+        // Before the answer: whoever loads the messages next sees it on them.
+        start_timers(cx, &db, channel, place.kind == "dm", message, me).await;
+    }
     if place.kind == "dm" {
-        cx.tasks.run(receipts::viewed_up_to(cx.app(), channel, message, me));
+        cx.tasks.run(viewed_up_to(cx.app(), channel, message, me));
     }
     ok_with("readState", &state)
 }

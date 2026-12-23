@@ -61,10 +61,6 @@ async fn must_be_let_add_friends(db: &Connection, me: Id, other: Id) -> Result<(
     }
 }
 
-row! {
-    struct Found { id: Id }
-}
-
 const BY_NAME: Query = Query { name: "someone by name", sql: "SELECT id FROM users WHERE lower(username) = $1 AND deleted_at IS NULL LIMIT 1" };
 
 /// Someone banned or deleted could never answer. Which it was isn't said.
@@ -97,8 +93,8 @@ pub async fn ask(cx: &Cx, me: Id) -> Answer {
         (None, name) => {
             let name = name.unwrap_or_default();
             let name = js::trim(name.strip_prefix('@').unwrap_or(&name)).to_lowercase();
-            let found: Option<Found> = db.one(&BY_NAME, [(&name, Type::TEXT)]).await?;
-            found.ok_or_else(|| not_found("No user with that username"))?.id
+            let found: Option<Id> = db.one(&BY_NAME, [(&name, Type::TEXT)]).await?;
+            found.ok_or_else(|| not_found("No user with that username"))?
         }
     };
     if other == me {
@@ -124,24 +120,21 @@ pub async fn ask(cx: &Cx, me: Id) -> Answer {
             "outgoing_request"
         }
     };
+    let name = name_of(&tx, me).await?;
     tx.commit().await?;
     match now.mine.as_deref() {
-        None => tell_of_a_request(cx, me, other),
+        None => tell_of_a_request(cx, me, name, other),
         Some("incoming_request") => look_over_both(cx, me, other),
         _ => {}
     }
     ok_with("type", &becomes)
 }
 
-fn tell_of_a_request(cx: &Cx, me: Id, other: Id) {
-    let app = cx.app();
-    cx.tasks.run(async move {
-        let title = name_of(&app.db, me).await;
-        // One that was taken back and sent again takes the place of the first.
-        let tag = format!("friend-request-{me}");
-        let what = Notification { title, body: "Sent you a friend request".into(), url: "/friends".into(), tag, icon: Some("/icon-192.png"), ..Notification::default() };
-        notify(app, other, what).await;
-    });
+fn tell_of_a_request(cx: &Cx, me: Id, name: String, other: Id) {
+    // One that was taken back and sent again takes the place of the first.
+    let tag = format!("friend-request-{me}");
+    let what = Notification { title: name, body: "Sent you a friend request".into(), url: "/friends".into(), tag, icon: Some("/icon-192.png"), ..Notification::default() };
+    cx.tasks.run(notify(cx.app(), other, what));
 }
 
 /// There is a badge for having friends.
