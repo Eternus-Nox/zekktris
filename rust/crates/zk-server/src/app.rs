@@ -2,6 +2,7 @@
 
 use crate::about::About;
 use crate::areas;
+use crate::badges::Lately;
 use crate::config::AppConfig;
 use crate::family::Handles;
 use crate::ids::Ids;
@@ -42,6 +43,7 @@ pub struct App {
     pub handles: Handles,
     pub about: About,
     pub push: Push,
+    pub badges: Lately,
     pub tasks: Tasks,
     routes: Table,
     development: bool,
@@ -62,6 +64,7 @@ impl App {
             handles: Handles::new(&config.jwt_secret),
             about: About::new(config.public_url, config.registration, config.source_code),
             push: Push::new(config.push),
+            badges: Lately::default(),
             tasks: Tasks::default(),
             routes: Table::new(areas::named(areas)),
             development: config.development,

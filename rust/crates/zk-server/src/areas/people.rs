@@ -1,5 +1,6 @@
 //! Whoever asks, and the people they know (apps/api/src/routes/users.ts).
 
+mod badges;
 mod devices;
 mod nicknames;
 mod settings;
@@ -36,6 +37,8 @@ pub const ROUTES: &[Route] = routes![
     GET "/api/v1/users/@me/device-tokens" => person(devices::phones),
     POST "/api/v1/users/@me/device-tokens" => sign_in(devices::add_phone),
     DELETE "/api/v1/users/@me/device-tokens/*token" => person(devices::remove_phone),
+    GET "/api/v1/users/@me/achievements" => person(badges::mine),
+    GET "/api/v1/users/:userId/achievements" => person(badges::of),
     GET "/api/v1/users/:id" => person(show),
 ];
 

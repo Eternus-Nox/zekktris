@@ -13,6 +13,7 @@ mod about;
 mod app;
 mod areas;
 mod audit;
+mod badges;
 mod changes;
 mod channels;
 mod config;
