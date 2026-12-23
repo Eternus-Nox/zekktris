@@ -45,7 +45,8 @@ const againAndAgain: Story = {
   name: 'conversations: one with the same person, again and again',
   async tell({ get, post, delete: remove, town }) {
     const { olga, adam, timo } = town;
-    for (let n = 0; n < 12; n++) {
+    // Only she can: she takes nothing from strangers. Ten times a day.
+    for (let n = 0; n < 17; n++) {
       const [who, whom] = n % 3 ? [olga, timo] : [timo, olga];
       const { json } = await post(who, '/users/@me/channels', { recipientId: whom.id });
       const { channel } = json as { channel?: { id: string } };

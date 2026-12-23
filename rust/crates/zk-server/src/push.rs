@@ -182,10 +182,10 @@ async fn send_all(app: Arc<App>, lane: Lane, devices: Vec<Device>, what: Arc<Not
             let place = app.push.places[lane as usize].acquire().await;
             let outcome = app.push.send(&device, &what).await;
             drop(place);
-            if let Err(why) = note(&app.db.connection().await?, &device, outcome).await {
+            let noted = async { note(&app.db.connection().await?, &device, outcome).await };
+            if let Err(why) = noted.await {
                 log!(Warn, "push: cannot note what became of one", err = why.to_string());
             }
-            Ok::<(), Failed>(())
         });
     }
     under_way.join_all().await;

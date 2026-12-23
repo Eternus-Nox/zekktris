@@ -352,16 +352,16 @@ mod tests {
         slow(10);
         assert!(!sender.is_resting(address));
         sender.took(Id(1), address, long_ago, long_ago + TOO_SLOW);
-        [20, 30, 40].map(slow);
+        [20, 30, 40].into_iter().for_each(slow);
         // It has rested by now: once more.
         assert!(!sender.is_resting(address));
         sender.took(Id(1), address, Instant::now() - TOO_SLOW * 2, Instant::now());
         assert!(sender.is_resting(address) && sender.is_resting(address));
         for known in ["https://fcm.googleapis.com/fcm/send/x", "https://a-1.notify.windows.com/w"] {
-            [0, 10, 20, 30].map(|second| {
+            for second in [0, 10, 20, 30] {
                 let began = long_ago + Duration::from_secs(second);
                 sender.took(Id(1), known, began, began + TOO_SLOW * 2);
-            });
+            }
             assert!(is_known(known) && !sender.is_resting(known));
         }
         for other in ["http://fcm.googleapis.com/x", "https://fcm.googleapis.com:8443/x", "https://a.b.notify.windows.com/", "https://notify.windows.com/", "https://fcm.googleapis.com.example/"] {

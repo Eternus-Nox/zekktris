@@ -11,6 +11,9 @@ const others = (dm: string, town: Town) => {
   return [first, second ?? { [dms.silent]: dan, [dms.silentToo]: ban, [dms.alone]: town.nora }[dm] ?? nick] as const;
 };
 
+/** All it takes to reach a level. */
+const pointsFor = (level: number) => 25 * level + (5 * level * (level - 1)) / 2;
+
 /** One in every state, as far as the day goes. */
 function pets(world: World, town: Town): void {
   const { dms, kid, family } = town;
@@ -26,8 +29,7 @@ function pets(world: World, town: Town): void {
   // Ran out a day ago, and a day before it does.
   pet(dms.childOpen, 'invited', { created_at: world.at(-8 * 24 * 3_600_000) });
   pet(dms.unsaid, 'invited', { created_at: world.at(-6 * 24 * 3_600_000), color: 'none of ours' });
-  // One point below the next stage.
-  pet(dms.childFriend, 'active', { points: 25 * 15 + 5 * 15 * 14 - 1, level: 14, name: 'zkE2EE/ @everyone <@1> [x](y) \\' });
+  pet(dms.childFriend, 'active', { points: pointsFor(15) - 1, level: 14, name: 'zkE2EE/ @everyone <@1> [x](y) \\' });
   pet(dms.home, 'asleep', { points: 100, level: 3, last_fed_day: world.day(3), task_day: world.day(1), count_b: 4, tasks_done: 31 });
   pet(dms.grown, 'active', { points: 100, level: 3, last_fed_day: world.day(4) });
   // From tomorrow.
@@ -218,6 +220,26 @@ const caring: Story = {
   },
 };
 
+/** The first level of every stage, the one before and the one after. */
+const LEVELS = [1, 5, 10, 15, 25].flatMap((first) => [first - 1, first, first + 1]);
+const growing: Story = {
+  name: 'pets: one on the eve of every level',
+  more(world, { nora, olga, nick, otto }) {
+    for (const level of LEVELS) world.pet(world.dm([nora, olga]), [nora, olga], 'active', { level, points: pointsFor(level + 1) - 1 });
+    // As if it weren't theirs.
+    world.pet(world.dm([nora, olga]), [nick, otto], 'active', { points: 24 });
+  },
+  async tell({ get, post, again, town: { nora }, world }) {
+    const dms = world.tables.get('dm_recipients')!.filter((row) => row.user_id === nora.id).map((row) => row.channel_id as string).slice(-LEVELS.length - 1);
+    for (const dm of dms) {
+      await get(nora, `/users/@me/channels/${dm}/pet`);
+      await post(nora, `/channels/${dm}/poke`, { pokeType: 'poke' });
+      again(...LIMITS);
+      await get(nora, `/users/@me/channels/${dm}/pet`);
+    }
+  },
+};
+
 const petsShaken: Story = {
   name: 'pets: with something wrong',
   more(world, town) {
@@ -235,4 +257,4 @@ const petsShaken: Story = {
   },
 };
 
-export default [pokes, looks, adopting, caring, petsShaken] satisfies Story[];
+export default [pokes, looks, adopting, caring, growing, petsShaken] satisfies Story[];
