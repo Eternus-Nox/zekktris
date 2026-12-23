@@ -169,9 +169,16 @@ const automod: Story = {
 
 const reports: Story = {
   name: 'small changes: everyone reports',
+  more(world) {
+    const meadow = world.tables.get('guilds')!.find((row) => row.name === 'Meadow')!.id as string;
+    world.message(world.channel(meadow, 'guild_text', 'bees'), null, 'buzz');
+  },
   async tell({ get, post, town, world }) {
     const { garden, meadow, lost, olga, nick, nora, dan, messages, forwards, secret, family, thread, mona } = town;
     const all = `/guilds/${garden}/reports`;
+    // To those who aren't in charge of it, by someone who is in both servers.
+    const buzz = world.tables.get('messages')!.find((row) => row.content === 'buzz')!.id as string;
+    for (const guild of [garden, meadow]) await post(nora, `/guilds/${guild}/reports`, { targetType: 'message', messageId: buzz, reason: 'spam' });
     for (const who of everyone(town)) {
       await post(who, all, { targetType: 'message', messageId: secret, reason: 'spam' });
       await post(who, all, { targetType: 'user', targetUserId: nora.id, reason: 'harassment', details: 'See "there"' });
