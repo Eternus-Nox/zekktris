@@ -1,8 +1,8 @@
 import type { Story } from '../twin';
 import type { Town } from '../world';
 
-const asking = ({ olga, nick, nora, timo, otto, kid, mute, ban, lena, bob, stan, family }: Town) =>
-  [nick, nora, timo, otto, kid, family.unsaid, family.kim, family.alone, family.young, olga, stan, mute, bob, ban, lena, null];
+const asking = ({ olga, nick, nora, timo, otto, kid, mute, ban, lena, stan, family }: Town) =>
+  [nick, nora, timo, otto, kid, family.unsaid, family.kim, family.alone, family.young, olga, stan, mute, ban, lena, null];
 
 const asked = ({ olga, adam, mona, nick, nora, pete, timo, otto, bea, dan, kid, ban, bob, garden, family }: Town) =>
   [olga.id, adam.id, mona.id, nick.id, nora.id, pete.id, timo.id, otto.id, bea.id, dan.id, kid.id, ban.id, bob.id, family.unsaid.id, family.alone.id, garden];
@@ -96,4 +96,20 @@ const often: Story = {
   },
 };
 
-export default [requests, byName, answers, blocks, often] satisfies Story[];
+/** By itself: Node answers a bot on either side, and each program looks once a
+ *  minute by its own clock whether somebody has earned a badge. */
+const bot: Story = {
+  name: 'friends: a bot that wants some',
+  async tell({ get, post, put, delete: remove, again, town }) {
+    const { bob } = town;
+    for (const targetId of asked(town)) await post(bob, '/users/@me/relationships/friends', { targetId });
+    again('friend-request');
+    for (const id of asked(town)) await put(bob, `/users/@me/relationships/friends/${id}/accept`);
+    for (const id of asked(town)) await remove(bob, `/users/@me/relationships/friends/${id}`);
+    for (const targetId of asked(town)) await post(bob, '/users/@me/relationships/blocks', { targetId });
+    await get(bob, '/users/@me/relationships');
+    for (const id of asked(town)) await remove(bob, `/users/@me/relationships/blocks/${id}`);
+  },
+};
+
+export default [requests, byName, answers, blocks, often, bot] satisfies Story[];

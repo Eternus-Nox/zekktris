@@ -1,16 +1,16 @@
-//! DMs, as the one asking finds them (apps/api/src/services/dms.ts, streaks.ts,
-//! pokes.ts).
+//! DMs, as the one asking finds them (apps/api/src/services/dms.ts and
+//! streaks.ts).
 
 use crate::channels;
 use crate::channels::Channel;
-use crate::family::{guardians, kept_apart};
+use crate::family::guardians;
 use crate::lists::distinct;
 use crate::people::{PublicUser, is_false, people};
+use crate::pokes::{Poke, pokes};
 use serde::Serialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::try_join;
-use zk_core::db::{Connection, Failed, Millis, Query, Type};
+use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
@@ -64,7 +64,7 @@ ORDER BY c.last_message_id DESC, c.id",
 pub async fn dms(db: &Connection, me: Id) -> Result<Vec<Dm>, Failed> {
     let stored: Vec<(Channel, DmRow)> = db.all(&DMS, [(&me, Type::INT8)]).await?;
     let everyone = distinct(stored.iter().flat_map(|(_, s)| &s.others).chain([&me]).map(|id| Some(*id)));
-    let (people, guardians, mut pokes) = try_join!(people(db, &everyone), guardians(db, &everyone), pokes(db, me))?;
+    let (people, guardians, mut pokes) = try_join!(people(db, &everyone), guardians(db, &everyone), pokes(db, me, None))?;
     let dm = |(channel, mut row): (Channel, DmRow)| {
         let between_two = channel.kind == "dm";
         if between_two && row.others.first().is_some_and(|other| guardians.read_along(me, *other)) {
@@ -78,48 +78,4 @@ pub async fn dms(db: &Connection, me: Id) -> Result<Vec<Dm>, Failed> {
         }
     };
     Ok(stored.into_iter().map(dm).collect())
-}
-
-row! {
-    /// The last poke in a DM that wasn't answered.
-    #[derive(Debug, Serialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct Poke {
-        #[serde(skip)]
-        channel_id: Id,
-        id: Id,
-        poke_type: String,
-        emoji: String,
-        initiator_id: Id,
-        created_at: Millis,
-        /// How many there are.
-        count: i64,
-        /// All of them.
-        seen: bool,
-    }
-}
-
-/// From three days. Not from someone who has left the DM, nor across a block.
-const POKES: Query = Query {
-    name: "pokes",
-    sql: "
-SELECT DISTINCT ON (p.channel_id) p.channel_id, p.id, p.poke_type,
-  CASE p.poke_type WHEN 'heart' THEN '❤️' WHEN 'wave' THEN '👋' WHEN 'like' THEN '👍' WHEN 'fire' THEN '🔥' ELSE '👉' END AS emoji,
-  p.initiator_id, p.created_at, count(*) OVER of_the_dm AS count, bool_and(p.seen) OVER of_the_dm AS seen
-FROM pokes p
-WHERE p.recipient_id = $1 AND NOT p.resolved AND p.created_at > now() - interval '72 hours'
-  AND EXISTS (SELECT 1 FROM dm_recipients WHERE channel_id = p.channel_id AND user_id = p.initiator_id)
-  AND NOT EXISTS (
-    SELECT 1 FROM relationships WHERE type = 'blocked' AND (user_id, target_id) IN (($1, p.initiator_id), (p.initiator_id, $1))
-  )
-WINDOW of_the_dm AS (PARTITION BY p.channel_id)
-ORDER BY p.channel_id, p.id DESC",
-};
-
-/// By DM. One from someone they may not write with is left out: it couldn't be
-/// answered.
-async fn pokes(db: &Connection, me: Id) -> Result<HashMap<Id, Poke>, Failed> {
-    let pokes: Vec<Poke> = db.all(&POKES, [(&me, Type::INT8)]).await?;
-    let apart = kept_apart(db, me, &distinct(pokes.iter().map(|p| Some(p.initiator_id)))).await?;
-    Ok(pokes.into_iter().filter(|p| !apart.contains(&p.initiator_id)).map(|p| (p.channel_id, p)).collect())
 }

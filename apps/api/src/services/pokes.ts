@@ -283,6 +283,7 @@ export async function resolvePendingBetween(a: bigint, b: bigint): Promise<void>
       ),
     )
     .returning({ channelId: schema.pokes.channelId, recipientId: schema.pokes.recipientId });
+  rows.sort((x, y) => Number(x.recipientId - y.recipientId || x.channelId - y.channelId));
   const seen = new Set<string>();
   for (const r of rows) {
     const key = `${r.recipientId}:${r.channelId}`;

@@ -2,6 +2,7 @@
 
 mod badges;
 mod devices;
+mod friends;
 mod nicknames;
 mod settings;
 
@@ -27,6 +28,11 @@ pub const ROUTES: &[Route] = routes![
     PATCH "/api/v1/users/@me/guild-order" => person(settings::order_servers),
     PATCH "/api/v1/users/@me/guild-folders" => person(settings::sort_into_folders),
     GET "/api/v1/users/@me/relationships" => person(relationships),
+    POST "/api/v1/users/@me/relationships/friends" => person(friends::ask),
+    PUT "/api/v1/users/@me/relationships/friends/:targetId/accept" => person(friends::accept),
+    DELETE "/api/v1/users/@me/relationships/friends/:targetId" => person(friends::remove),
+    POST "/api/v1/users/@me/relationships/blocks" => person(friends::block),
+    DELETE "/api/v1/users/@me/relationships/blocks/:targetId" => person(friends::unblock),
     GET "/api/v1/users/@me/dm-nicknames" => person(nicknames::all),
     PUT "/api/v1/users/@me/dm-nicknames/:targetId" => person(nicknames::give),
     DELETE "/api/v1/users/@me/dm-nicknames/:targetId" => person(nicknames::take_back),

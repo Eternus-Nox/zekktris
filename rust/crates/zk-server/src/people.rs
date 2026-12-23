@@ -4,7 +4,7 @@ use crate::lists::unless_none;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
-use zk_core::db::{Connection, Failed, Millis, Query, Type};
+use zk_core::db::{Connection, Db, Failed, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
@@ -84,4 +84,16 @@ macro_rules! perks {
 pub async fn people(db: &Connection, ids: &[Id]) -> Result<HashMap<Id, Arc<PublicUser>>, Failed> {
     let found: Vec<PublicUser> = unless_none(ids, db.all(&PEOPLE, [(&ids, Type::INT8_ARRAY)])).await?;
     Ok(found.into_iter().map(|p| (p.id, Arc::new(p))).collect())
+}
+
+row! {
+    struct Name { name: String }
+}
+
+const NAME: Query = Query { name: "what someone is called", sql: "SELECT display_name AS name FROM users WHERE id = $1" };
+
+/// For a notification, which had better come without a name than not at all.
+pub async fn name_of(db: &Db, who: Id) -> String {
+    let found: Result<Option<Name>, Failed> = db.one(&NAME, [(&who, Type::INT8)]).await;
+    found.ok().flatten().map_or("Someone".into(), |n| n.name)
 }

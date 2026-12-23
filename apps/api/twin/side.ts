@@ -81,6 +81,21 @@ const HEARTBEAT = '_zk.internal.tick';
 /** Leases and the like, which each process renews when it is time. */
 const HOUSEKEEPING = /^zekktris:(cluster|gateway):/;
 
+/** Which of two people heard something first, nobody can tell. So whatever goes
+ *  to one person, right after what goes to another, is put in the order of the
+ *  people. */
+function byPerson(events: Json[]): Json[] {
+  const whose = (event: Json) => ((event as { a?: { kind?: string; userId?: string } }).a?.kind === 'user' ? (event as { a: { userId: string } }).a.userId : null);
+  const sorted: Json[] = [];
+  for (let at = 0; at < events.length; ) {
+    let end = at + 1;
+    if (whose(events[at]!) !== null) while (end < events.length && whose(events[end]!) !== null) end++;
+    sorted.push(...events.slice(at, end).sort((a, b) => (whose(a) ?? '').localeCompare(whose(b) ?? '')));
+    at = end;
+  }
+  return sorted;
+}
+
 export class Side {
   private process: ChildProcess | null = null;
   private port = 0;
@@ -326,7 +341,7 @@ export class Side {
     this.lettersRead = this.office.letters.length;
     const complaints = this.output.slice(this.outputRead).filter((line) => /"level":"error"|^\S*Error:/.test(line));
     this.outputRead = this.output.length;
-    return { events, rows, redis, files: newFiles.sort(), letters, complaints };
+    return { events: byPerson(events), rows, redis, files: newFiles.sort(), letters, complaints };
   }
 
   /** Insert what a story needs, unseen by the log and without checks. */
