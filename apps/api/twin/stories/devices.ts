@@ -85,6 +85,9 @@ const phones: Story = {
       await remove(who, `${PHONES}/${encodeURIComponent(`${who?.session}:x`)}`);
       await get(who, PHONES);
     }
+    // The first one has it.
+    await remove(nora, `${PHONES}/shared`);
+    await get(nick, PHONES);
     // A number that is a token, and no row's.
     await post(nora, PHONES, { token: '12345' });
     for (const token of ['12345', '12345', '0', 'x'.repeat(256), 'x'.repeat(257), 'a%2Fb', '%F0%9F%98%80'.repeat(20), '%00', '%20']) await remove(nora, `${PHONES}/${token}`);

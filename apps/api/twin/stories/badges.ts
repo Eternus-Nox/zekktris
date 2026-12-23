@@ -18,15 +18,19 @@ function career(world: World, town: Town, who: Person, less: number): void {
   const channel = w.channel(own, 'guild_text', 'talk');
   for (const one of crowd.slice(0, 24 - less)) w.member(own, one);
   w.guild(`${who.name} alone`, who);
-  w.member(w.guild(`${who.name} gone`, who, { deleted_at: w.at(-DAY) }), nick);
+  const gone = w.guild(`${who.name} gone`, who, { deleted_at: w.at(-DAY) });
+  for (const one of crowd.slice(0, 30)) w.member(gone, one);
 
   // Words: 500 in the small hours, 100 different days, each answered at once.
   const other = w.message(channel, nick, 'hello', { created_at: w.at(-200 * DAY) });
   const midnight = Date.parse(`${w.day(0)}T00:00:00Z`) - w.now;
   const said = (ms: number, more = {}) => w.message(channel, who, 'word', { created_at: w.at(ms), ...more });
   for (const n of many(500)) said(midnight - (1 + (n % (100 - less))) * DAY + 2 * HOUR + n);
-  for (const n of many(400)) said(midnight - (1 + (n % (100 - less))) * DAY + 5 * HOUR + n);
+  for (const n of many(397)) said(midnight - (1 + (n % (100 - less))) * DAY + 5 * HOUR + n);
   for (const n of many(100)) said(-200 * DAY + 10_000 - n, { type: 'reply', reply_to_id: other });
+  // Too late, and an answer to themselves.
+  said(-200 * DAY + 10_500, { type: 'reply', reply_to_id: other });
+  said(-200 * DAY + 5000, { type: 'reply', reply_to_id: said(-200 * DAY) });
   const late = midnight - 300 * DAY;
   // Neither of these counts, for one thing or for all.
   said(-200 * DAY + 10_001, { type: 'reply', reply_to_id: other, deleted_at: w.at(-DAY) });
@@ -126,6 +130,8 @@ function heaven(world: World, town: Town): void {
   stars.set(world, made);
   career(world, town, made.does, 0);
   career(world, town, made.nearly, 1);
+  // Who has only poked, and who has only been poked.
+  world.add('poke_tallies', { initiator_id: made.fresh.id, recipient_id: made.older.id, poke_count: 1 });
   for (const who of Object.values(made)) {
     world.dm([who, town.nick]);
     world.phone(who, 'ios', `9${who.id}`);

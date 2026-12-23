@@ -135,6 +135,8 @@ struct Line {
     /// Postgres itself is at the other end.
     direct: OnceCell<bool>,
     ready: Mutex<HashMap<&'static str, Statement>>,
+    /// Told when it has to go. Not its place: the next one there is a new one.
+    broken: Notify,
 }
 
 impl Line {
@@ -187,8 +189,6 @@ async fn direct(client: &Client) -> Result<bool, Error> {
 struct Slot {
     line: Mutex<Option<Arc<Line>>>,
     busy: AtomicUsize,
-    /// Told when the connection has to go.
-    broken: Notify,
 }
 
 #[derive(Clone)]
@@ -206,9 +206,10 @@ struct Transactions {
 }
 
 /// One of the connections. Queries sent on it at the same time go out
-/// together.
+/// together. If it is lost while whoever has it is busy with something else,
+/// another one takes its place.
 pub struct Connection {
-    slots: Arc<[Slot]>,
+    db: Db,
     at: usize,
     line: Arc<Line>,
     /// A query on it didn't work.
@@ -247,7 +248,7 @@ impl Drop for Transaction {
         let free = self.free.take();
         tokio::spawn(async move {
             if connection.run(&ROLLBACK, []).await.is_err() {
-                connection.slots[connection.at].broken.notify_one();
+                connection.line.broken.notify_one();
             }
             drop((connection, free));
         });
@@ -260,7 +261,7 @@ const ROLLBACK: Query = Query { name: "rollback", sql: "ROLLBACK" };
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.slots[self.at].busy.fetch_sub(1, Ordering::Relaxed);
+        self.db.slots[self.at].busy.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -315,12 +316,12 @@ impl Db {
             match timeout(CONNECT, config.connect(NoTls)).await {
                 Ok(Ok((client, connection))) => {
                     (told, wait) = (false, Duration::from_millis(100));
-                    let line = Line { client, in_transactions, direct: OnceCell::new(), ready: Mutex::default() };
-                    *slot.line.lock().expect("never poisoned") = Some(Arc::new(line));
+                    let line = Arc::new(Line { client, in_transactions, direct: OnceCell::new(), ready: Mutex::default(), broken: Notify::new() });
+                    *slot.line.lock().expect("never poisoned") = Some(line.clone());
                     self.connected.notify_waiters();
                     let why = tokio::select! {
                         ended = connection => ended.err().map_or("closed".into(), |e| reason(&e)),
-                        () = slot.broken.notified() => "a query hung".into(),
+                        () = line.broken.notified() => "a query hung".into(),
                     };
                     *slot.line.lock().expect("never poisoned") = None;
                     log!(Warn, "postgres: connection lost", err = why);
@@ -376,7 +377,7 @@ impl Db {
     }
 
     fn at(&self, at: usize, line: Arc<Line>) -> Connection {
-        Connection { slots: self.slots.clone(), at, line, failed: AtomicBool::new(false) }
+        Connection { db: self.clone(), at, line, failed: AtomicBool::new(false) }
     }
 
     pub async fn rows(&self, query: &Query, params: Params<'_>) -> Result<Vec<Row>, Failed> {
@@ -457,11 +458,14 @@ impl Connection {
         let begun = Instant::now();
         let mut statement_is_new = false;
         loop {
-            let Ok(rows) = timeout(PATIENCE, self.line.run(query, params, anew)).await else {
+            // A transaction ends with its connection.
+            let another = if self.line.client.is_closed() && !self.line.in_transactions { Some(self.db.connection().await?) } else { None };
+            let line = another.as_ref().map_or(&self.line, |c| &c.line);
+            let Ok(rows) = timeout(PATIENCE, line.run(query, params, anew)).await else {
                 // Whatever holds it up holds up every query behind it too:
                 // give the connection up, and stop the query at the server.
-                let cancel = self.line.client.cancel_token();
-                self.slots[self.at].broken.notify_one();
+                let cancel = line.client.cancel_token();
+                line.broken.notify_one();
                 tokio::spawn(async move { timeout(CONNECT, cancel.cancel_query(NoTls)).await });
                 return Err(failed("no answer".into()));
             };
@@ -686,10 +690,18 @@ mod tests {
         assert_eq!(one(5).await, 6);
 
         let c = db.connection().await.unwrap();
-        c.slots[0].broken.notify_one(); // as after a query that hung
+        for _ in 0..2 {
+            c.line.broken.notify_one(); // as after two queries that hung
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(c.line.client.is_closed());
+        let four = c.rows(&Query { name: "ask", sql: ask.sql }, &[(&3i64, Type::INT8)]).await; // on a new one
+        assert_eq!(four.unwrap()[0].get::<_, i64>(0), 4);
         drop(c);
+        let new = db.connection().await.unwrap();
         sleep(Duration::from_millis(20)).await;
-        assert_eq!(one(4).await, 5); // on a new connection
+        assert!(!new.line.client.is_closed()); // only the old one has to go
+        drop(new);
         assert_eq!(db.slots[0].busy.load(Ordering::Relaxed), 0);
     }
 
@@ -781,7 +793,7 @@ mod tests {
         assert!(fourth.run(&FAIL, []).await.is_err());
         assert_eq!(fourth.commit().await.unwrap_err().query, "commit");
         // The connection of the third breaks in the middle of it.
-        third.slots[third.at].broken.notify_one();
+        third.line.broken.notify_one();
         sleep(Duration::from_millis(20)).await;
         assert!(third.run(&LOCK, []).await.is_err());
         drop(third);

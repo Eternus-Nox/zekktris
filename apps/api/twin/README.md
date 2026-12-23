@@ -1,19 +1,21 @@
 # The twin run
 
 Two servers get the same requests, and everything that comes of them is compared: the answer with
-its headers, the events for the apps, every changed row, what Redis holds, the files, errors in the
-log. It is how a route that moves to Rust is shown to do what it did in Node. With the same server
+its headers, the events for the apps, every changed row, what Redis holds, the files, the
+notifications for phones and browsers, errors in the log. Nothing leaves this computer: a stand-in
+takes what is meant for Apple, Google and the browsers' makers. It is how a route that moves to Rust is shown to do what it did in Node. With the same server
 on both sides it finds nothing; that is its own test.
 
 ```sh
 cd apps/api            # needs a Postgres with an empty database of the current version (zk_tpl)
 node --import @zekktris/tsconfig/run twin/run.ts                     # this server against itself
 node --import @zekktris/tsconfig/run twin/run.ts --b ../../../old/apps/api      # against another version
-node --import @zekktris/tsconfig/run twin/run.ts --b-env RUST_AREAS=none         # with Rust in front of B
+node --import @zekktris/tsconfig/run twin/run.ts --b-env RUST_AREAS=none         # with Rust in front of B, built with:
+#   cd rust && cargo build --profile server -p zk-server --features stand-in
   --only messages      # the stories with that in their name
   --cover routes/messages.ts   # then also: which lines of it no story has reached
   --first              # stop at the first difference
-  --tally              # how often each kind of request got which answer
+  --tally              # how often each kind of request got which answer, and what else came of it
 ```
 
 | File | |

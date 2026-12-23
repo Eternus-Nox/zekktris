@@ -35,7 +35,10 @@ function pets(world: World, town: Town): void {
   pet(dms.blocked, 'active', { points: 3000, level: 26, last_fed_day: world.day(0), task_day: today, count_a: 3, count_b: 1, tasks_done: 1 });
   pet(dms.silent, 'active', { task_day: today, count_a: 1, tasks_done: 16 });
   pet(dms.silentToo, 'invited');
-  for (const [who, word] of [[kid, 'fluff'], [kid, 'daisy'], [family.kim, 'fluff'], [family.unsaid, '🌷']] as const) world.add('child_watch_words', { child_id: who.id, word });
+  // Nobody watches over the last two any more.
+  for (const [who, word] of [[kid, 'fluff'], [kid, 'fluffy daisy'], [kid, 'daisy'], [family.almost, 'fluff'], [family.kim, 'fluff'], [family.unsaid, '🌷'], [family.grown, 'fluff'], [town.nora, 'fluff']] as const) {
+    world.add('child_watch_words', { child_id: who.id, word });
+  }
 }
 
 const pokes: Story = {
@@ -174,14 +177,24 @@ const adopting: Story = {
 
 const caring: Story = {
   name: 'pets: everyone looks after one',
-  more: pets,
-  async tell({ get, post, patch, again, town }) {
-    const { nick, nora, kid, dms, mute } = town;
+  more(world, town) {
+    pets(world, town);
+    // Each has a word to be looked for, and the last two are both watched over.
+    const { bea, kid, family } = town;
+    for (const two of [[bea, family.grown], [bea, family.unsaid], [kid, family.almost]] as Array<[Person, Person]>) world.pet(world.dm(two), two, 'active');
+    for (const [who, whom] of [[kid, family.almost], [family.almost, kid]] as const) world.add('relationships', { user_id: who.id, target_id: whom.id, type: 'friend' });
+  },
+  async tell({ get, post, patch, again, town, world }) {
+    const { nick, nora, bea, kid, dms, mute, family } = town;
+    for (const [first, who] of [[bea, family.grown], [bea, family.unsaid], [kid, family.almost]] as const) {
+      const dm = newestOf(world, who);
+      for (const [n, one] of [first, who].entries()) await patch(one, `/users/@me/channels/${dm}/pet`, { name: `Fluffy 🌷 ${n}` });
+    }
     const pet = (dm: string, what = '') => `/users/@me/channels/${dm}/pet${what}`;
     for (const [dm, people] of inside(town)) {
       for (const [n, who] of people.entries()) {
         await get(who, pet(dm));
-        for (const name of [`Fluff ${n}`, ` Fluff  ${n}`, '🌷 DAISY', '']) await patch(who, pet(dm), { name });
+        for (const name of [`Fluff ${n}`, ` Fluff  ${n}`, '🌷 DAISY', 'Fluffy Daisy', '']) await patch(who, pet(dm), { name });
         await post(who, pet(dm, '/invite'), { color: 'forest' });
       }
       for (const who of people) await post(who, pet(dm, '/decline'));
@@ -197,6 +210,7 @@ const caring: Story = {
     again(...LIMITS);
     for (const name of ['@everyone and @here', '<@123>', '[Claim](https://x.io)', 'zkE2EE/1:', 'back\\slash]', 'e\u0301', '\u00e9', 'a\u0085b', 'a\u2028b', 'a\u00a0b', '\ufeffx']) await patch(nora, pet(dms.open), { name });
     again(...LIMITS);
+    for (const name of ['a\u2060b', 'c\u2064d', '\u061ce', '\u2066f', '\u2069', '\u206ag']) await patch(nick, pet(dms.open), { name });
     for (let n = 0; n < 12; n++) await patch(nora, pet(dms.open), { name: `Again ${n}` });
     await patch(mute, pet(dms.open), { name: 'x' });
     again(...LIMITS);
