@@ -4,7 +4,7 @@ use super::{in_path, seen_by_member};
 use crate::people::{PublicUser, people};
 use crate::refusal::bad_request;
 use crate::request::{Answer, Cx, just_ok, ok_with};
-use crate::rights::{must_belong, must_have_agreed};
+use crate::rights::must_have_agreed;
 use crate::rules::one_of;
 use serde::Serialize;
 use std::sync::Arc;
@@ -70,7 +70,6 @@ pub async fn give(cx: &Cx, me: Id) -> Answer {
     body.done()?;
 
     let db = cx.db.connection().await?;
-    must_belong(&db, guild, me).await?;
     must_have_agreed(&db, guild, me).await?;
     match seen_by_member(&db, (guild, id), me).await?.status.as_str() {
         "canceled" => return Err(bad_request("Cannot RSVP to a canceled event")),

@@ -21,7 +21,7 @@ const LEASE: Duration = Duration::from_secs(30);
 const SPARE: Duration = Duration::from_secs(5);
 const RENEW: Duration = Duration::from_secs(10);
 /// While none is ours.
-const AGAIN: Duration = Duration::from_millis(500);
+const AGAIN: Duration = Duration::from_millis(50);
 const PATIENCE: Duration = Duration::from_secs(2);
 
 const KEEP: &str = "
@@ -80,6 +80,9 @@ impl Ids {
         let mut number = OURS.start + u64::from(random::below((OURS.end - OURS.start) as u32));
         let mut told = false;
         loop {
+            while !redis.is_up() {
+                sleep(AGAIN).await;
+            }
             let begun = Instant::now();
             let kept = match keep(&redis, &me, number).await {
                 Ok(false) => claim(&redis, &me, number, nodes).await,

@@ -170,7 +170,7 @@ export class Side {
       });
     }
     const until = Date.now() + 10_000;
-    while (!(await this.isUp())) {
+    while (!(await this.isReady())) {
       if (child.exitCode !== null && this.output.some((line) => line.includes('EADDRINUSE'))) {
         // Another run took the port in between.
         this.port = this.output.length = 0;
@@ -201,6 +201,14 @@ export class Side {
     await this.dropDatabase();
     await this.redis.stop();
     await rm(this.uploads, { recursive: true, force: true });
+  }
+
+  /** Up, and with a number of its own for the ids it makes: until it has one,
+   *  a zk-server leaves to Node whatever changes something. */
+  private async isReady(): Promise<boolean> {
+    const asked = this.program.env.RUST_AREAS && this.program.env.RUST_AREAS !== 'none';
+    const numbered = [...this.redis.contents().keys()].some((key) => /^zekktris:cluster:worker:(5[1-9]\d|[6-9]\d\d|1\d{3})$/.test(key));
+    return (!asked || numbered) && this.isUp();
   }
 
   private async isUp(): Promise<boolean> {
