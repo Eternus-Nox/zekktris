@@ -19,6 +19,10 @@ describe('accessLog path redaction', () => {
       '/cdn/390696093681188864/[redacted]/cat.webp',
     );
     expect(redactPathForLog('/cdn/390696093681188864/cat.webp')).toBe('/cdn/390696093681188864/cat.webp');
+    // With the address of a phone go its notifications, and a code lets anyone in.
+    expect(redactPathForLog('/api/v1/users/@me/device-tokens/a1b2c3')).toBe('/api/v1/users/@me/device-tokens/[redacted]');
+    expect(redactPathForLog('/api/v1/users/@me/device-tokens')).toBe('/api/v1/users/@me/device-tokens');
+    expect(redactPathForLog('/api/v1/invites/aBcD1234')).toBe('/api/v1/invites/[redacted]');
     expect(redactPathForLog('/api/v1/channels/5/messages')).toBe('/api/v1/channels/5/messages');
   });
 

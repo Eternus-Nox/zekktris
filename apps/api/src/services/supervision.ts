@@ -895,6 +895,9 @@ const STRICT_RESTRICTIONS = {
  *   - no DOB (legacy account), unlinked       → null   (treated as adult)
  *   - 13–17, unlinked                         → STRICT (restrict heavily NOW)
  *
+ * A bot is held to what its owner is, or making one would be all it takes to
+ * write where a guardian doesn't want it.
+ *
  * Unlinked minors are restricted IMMEDIATELY on account creation — no grace
  * window. The only thing they can do is invite a guardian (the supervision
  * routes aren't gated by this). The 30-day counter is now purely informational
@@ -905,10 +908,11 @@ export async function getEffectiveRestrictions(
   exec: DbHandle = db,
 ): Promise<typeof schema.childRestrictions.$inferSelect | null> {
   const [u] = await exec
-    .select({ dateOfBirth: schema.users.dateOfBirth, createdAt: schema.users.createdAt })
+    .select({ dateOfBirth: schema.users.dateOfBirth, botOwnerId: schema.users.botOwnerId })
     .from(schema.users)
     .where(eq(schema.users.id, userId))
     .limit(1);
+  if (u?.botOwnerId) return getEffectiveRestrictions(u.botOwnerId, exec);
   const now = new Date();
   const dob = u?.dateOfBirth ?? null;
   const age = dob ? ageOnDate(dob, now) : null;

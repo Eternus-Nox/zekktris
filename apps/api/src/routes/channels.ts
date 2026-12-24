@@ -33,6 +33,8 @@ import * as invites from '../services/invites';
 import * as dms from '../services/dms';
 import * as voice from '../services/voice';
 import { getMember } from '../services/members';
+import { assertNotInstanceMuted } from '../services/instanceMutes';
+import { enforceGuildParticipationGates } from '../services/messageGates';
 import * as dispatch from '../gateway/dispatch';
 import {
   Permissions,
@@ -75,11 +77,15 @@ channelsRouter.get(
   },
 );
 
+/** The apps say it every three or four seconds at most. */
+const typingRl = new RateLimiter(10, 10_000, 'typing');
+
 channelsRouter.post(
   '/:channelId/typing',
   validate('param', z.object({ channelId: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
+    await assertNotInstanceMuted(userId);
     const channelId = BigInt(c.req.valid('param').channelId);
     // The invisible-status lookup depends only on userId, so start it in
     // parallel with the channel fetch instead of paying a fourth serial
@@ -100,6 +106,7 @@ channelsRouter.post(
     // someone could spam typing events into channels they can't see.
     if (channel.guildId) {
       await assertChannelPermission(channelId, userId, [Permissions.SEND_MESSAGES], channel);
+      await enforceGuildParticipationGates(channel.guildId, userId);
     } else if (channel.type === 'dm' || channel.type === 'group_dm') {
       await dms.ensureRecipient(channelId, userId);
       // A blocked user must not leak "is typing" to someone who blocked them
@@ -127,6 +134,8 @@ channelsRouter.post(
       return c.json({ ok: true });
     }
 
+    const rl = await typingRl.consume(`${userId}:${channelId}`);
+    if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
     dispatch.typingStart({
       channelId,
       guildId: channel.guildId,

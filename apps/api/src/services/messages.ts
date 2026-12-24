@@ -50,6 +50,15 @@ export function searchFor(typed: string): SQL {
 // ── Slowmode ───────────────────────────────────────────────────────────────
 
 /**
+ * What slowmode counts: also what its author has deleted since, or deleting
+ * would be the way around it, with a push to everyone mentioned each time. Not
+ * a send that was withdrawn (retireUnsentMessage): that one was never there.
+ */
+function wasSent(): SQL {
+  return sql`${schema.messages.deletedAt} IS DISTINCT FROM ${schema.messages.createdAt}`;
+}
+
+/**
  * Refuse the send if the caller posted in this channel within the rate
  * window. We use the snowflake id (which encodes the timestamp) instead of
  * created_at — same answer, no extra column needed for ordering.
@@ -68,7 +77,7 @@ export async function enforceSlowmode(
       and(
         eq(schema.messages.channelId, channelId),
         eq(schema.messages.authorId, userId),
-        isNull(schema.messages.deletedAt),
+        wasSent(),
       ),
     )
     .orderBy(desc(schema.messages.id))
@@ -168,7 +177,7 @@ export async function enforceForumPostSlowmode(
         eq(schema.channels.parentId, forumChannelId),
         eq(schema.channels.type, 'public_thread'),
         eq(schema.messages.authorId, userId),
-        isNull(schema.messages.deletedAt),
+        wasSent(),
         isNull(schema.channels.deletedAt),
       ),
     )
@@ -315,7 +324,8 @@ export async function findMessageByClientNonce(
  * statement, then moves the channel's watermark back as deleteMessage does.
  * The sender was told the send failed, so their Retry (same nonce) is stored
  * and sent as the only copy: the withdrawn one isn't listed, isn't counted by
- * slowmode or automod's repeat rule, and isn't the answer to a repeat (which
+ * slowmode (which knows it by its deletion at the moment it was made) or
+ * automod's repeat rule, and isn't the answer to a repeat (which
  * a deleted message with the nonce still on it would turn into a 409).
  * The mention badges it raised come down again too: createMessage counted it
  * for every user it @mentions, and nobody was ever sent it — left up, the
@@ -336,7 +346,7 @@ export async function findMessageByClientNonce(
 export async function retireUnsentMessage(messageId: bigint): Promise<bigint | null> {
   const [row] = await db
     .update(schema.messages)
-    .set({ clientNonce: null, deletedAt: new Date() })
+    .set({ clientNonce: null, deletedAt: sql`${schema.messages.createdAt}` })
     .where(and(eq(schema.messages.id, messageId), isNull(schema.messages.deletedAt)))
     .returning({ channelId: schema.messages.channelId, authorId: schema.messages.authorId });
   if (!row) return null;
@@ -587,7 +597,7 @@ export async function createMessage(input: CreateMessageInput): Promise<CreatedM
           and(
             eq(schema.messages.channelId, input.channelId),
             eq(schema.messages.authorId, input.authorId),
-            isNull(schema.messages.deletedAt),
+            wasSent(),
           ),
         )
         .orderBy(desc(schema.messages.id))

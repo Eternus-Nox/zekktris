@@ -61,12 +61,14 @@ export const requestId: MiddlewareHandler = async (c, next) => {
  * shape) carries its secret as a path segment, so logging the raw path would
  * write a usable credential on every webhook call. The id is kept so a log
  * line still identifies the webhook. An upload's random key (/cdn/<id>/<key>/
- * <name>) is all that guards a private photo, so it goes too.
+ * <name>) is all that guards a private photo, so it goes too, as do the
+ * address of a phone and the code of an invite, which lets anyone in.
  */
 export function redactPathForLog(path: string): string {
   return path
     .replace(/^(\/api\/webhooks\/[^/]+\/)[^/]+/i, '$1[redacted]')
-    .replace(/^(\/cdn\/\d+\/)[A-Za-z0-9_-]{22}(?=\/)/, '$1[redacted]');
+    .replace(/^(\/cdn\/\d+\/)[A-Za-z0-9_-]{22}(?=\/)/, '$1[redacted]')
+    .replace(/^(\/api\/v1\/(?:users\/@me\/device-tokens|invites)\/)[^/]+/i, '$1[redacted]');
 }
 
 export const accessLog: MiddlewareHandler = async (c, next) => {

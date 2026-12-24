@@ -35,6 +35,7 @@ import { assertNotInstanceMuted } from '../services/instanceMutes';
 import {
   E2EE_CIPHERTEXT_RE,
   assertChannelAcceptsMessages,
+  enforceDmParticipationGates,
   enforceGuildContentModeration,
   enforceGuildParticipationGates,
   enforceGuildSendGates,
@@ -2176,6 +2177,16 @@ messagesRouter.delete(
       channelId,
       guildId: ctx.channel.guildId ?? null,
     });
+    if (!isOwn && ctx.channel.guildId) {
+      await writeAudit({
+        guildId: ctx.channel.guildId,
+        actorId: userId,
+        action: 'message.delete',
+        targetType: 'message',
+        targetId: messageId,
+        changes: { channelId: cid, authorId: existing.authorId?.toString() ?? null },
+      });
+    }
     return c.json({ ok: true });
   },
 );
@@ -2299,6 +2310,7 @@ messagesRouter.put(
         await enforceGuildParticipationGates(ctx.channel.guildId, userId);
       }
     }
+    if (ctx.channel.type === 'dm') await enforceDmParticipationGates(channelId, userId);
     // Verify the message belongs to this channel — prevents reaction-on-other-channel attacks.
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
@@ -3216,6 +3228,7 @@ messagesRouter.post(
     if (!ctx.isDM && ctx.channel.guildId) {
       await enforceGuildParticipationGates(ctx.channel.guildId, userId);
     }
+    if (ctx.channel.type === 'dm') await enforceDmParticipationGates(ctx.channel.id, userId);
     const { channelId, messageId, authorId } = await polls.vote({
       channelId: ctx.channel.id,
       pollId: BigInt(params.pollId),
@@ -3272,8 +3285,15 @@ messagesRouter.post(
   async (c) => {
     const userId = requireUserId(c);
     const params = c.req.valid('param');
-    const { channelId, messageId } = await polls.endPoll(BigInt(params.pollId), userId);
-    await broadcastPollUpdate(channelId, messageId);
+    // Whoever has left, or lost sight of the channel, ends nothing in it:
+    // not even a poll of their own.
+    const ctx = await loadChannelContext(BigInt(params.channelId), userId);
+    const { channelId, messageId, ended } = await polls.endPoll({
+      channelId: ctx.channel.id,
+      pollId: BigInt(params.pollId),
+      userId,
+    });
+    if (ended) await broadcastPollUpdate(channelId, messageId);
     return c.body(null, 204);
   },
 );

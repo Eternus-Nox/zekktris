@@ -561,8 +561,8 @@ export async function kickMember(input: {
  *   1. First-time ack: member is 'pending', flip to 'active', stamp
  *      rules_acknowledged_at, write audit.
  *   2. Re-ack (admin updated rules): member is already 'active' but
- *      their previous ack went stale. Just stamp the new timestamp;
- *      no audit (re-acks aren't moderation-relevant).
+ *      their previous ack went stale (or there never was one). Just stamp
+ *      the new timestamp; no audit (re-acks aren't moderation-relevant).
  *
  * Returns true if we changed any state; false if there was nothing
  * to ack (e.g. member already current, or member not in the guild).
@@ -596,11 +596,10 @@ export async function acknowledgeRules(
     });
     return true;
   }
-  // Path 2: already active, but possibly stale. Stamp the timestamp
-  // unconditionally — if they weren't stale this is a harmless
-  // no-op (same value); if they were stale this clears the
-  // re-prompt. We don't audit re-acks; the audit log shouldn't be
-  // noisy with self-acknowledgments.
+  // Path 2: already active, but possibly stale: that clears the re-prompt.
+  // If they weren't stale nothing changes, and the caller tells nobody: each
+  // agreement goes out to the whole server. We don't audit re-acks; the audit
+  // log shouldn't be noisy with self-acknowledgments.
   const restamp = await db
     .update(schema.guildMembers)
     .set({ rulesAcknowledgedAt: now })
@@ -609,6 +608,8 @@ export async function acknowledgeRules(
         eq(schema.guildMembers.guildId, guildId),
         eq(schema.guildMembers.userId, userId),
         eq(schema.guildMembers.membershipState, 'active'),
+        sql`(${schema.guildMembers.rulesAcknowledgedAt} IS NULL OR ${schema.guildMembers.rulesAcknowledgedAt} <=
+          (SELECT rules_updated_at FROM guilds WHERE id = ${guildId}))`,
       ),
     )
     .returning({ userId: schema.guildMembers.userId });

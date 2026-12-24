@@ -9,7 +9,7 @@ import { eventBus } from '../src/gateway/bus';
 import { errorHandler } from '../src/middleware';
 import { messagesRouter } from '../src/routes/messages';
 import { nextSnowflake } from '../src/snowflake';
-import { addMember, cleanupAll, createChannel, createDmChannel, createGuild, createMessage, createUser } from './seed';
+import { addMember, addRelationship, cleanupAll, createChannel, createDmChannel, createGuild, createMessage, createUser } from './seed';
 import { closeDb, probeDb } from './db-available';
 
 const dbReady = await probeDb();
@@ -18,7 +18,7 @@ app.onError(errorHandler);
 app.route('/channels', messagesRouter);
 
 /** What the server answers, and how many hear of a change. */
-async function ask(who: bigint, method: 'POST' | 'DELETE', path: string) {
+async function ask(who: bigint, method: 'POST' | 'PUT' | 'DELETE', path: string) {
   const { session } = await createSession({ userId: who, userAgent: 'test', ipAddress: null });
   const authorization = `Bearer ${await signAccessToken({ userId: who, sessionId: session.id })}`;
   let updates = 0;
@@ -40,21 +40,23 @@ async function poll() {
   await db.insert(schema.pollOptions).values({ id: option, pollId: id, text: 'this', position: 0 });
   return {
     guild,
+    channel,
     owner,
     member,
     stranger,
     dm: await createDmChannel([member, stranger]),
     votes: () => db.$count(schema.pollVotes, eq(schema.pollVotes.pollId, id)),
     vote: (who: bigint, method: 'POST' | 'DELETE' = 'POST', at = channel) => ask(who, method, `/channels/${at}/polls/${id}/options/${option}/vote`),
+    end: (who: bigint, at = channel) => ask(who, 'POST', `/channels/${at}/polls/${id}/end`),
   };
 }
 
-describe.skipIf(!dbReady)('a vote', () => {
-  afterAll(async () => {
-    await cleanupAll();
-    await closeDb();
-  });
+afterAll(async () => {
+  await cleanupAll();
+  await closeDb();
+});
 
+describe.skipIf(!dbReady)('a vote', () => {
   it('is cast where the poll is, so whoever may not take part there cannot go round by a DM', async () => {
     const { guild, member, dm, vote, votes } = await poll();
     const { guildMembers: m } = schema;
@@ -77,5 +79,41 @@ describe.skipIf(!dbReady)('a vote', () => {
     expect(await vote(member, 'DELETE')).toMatchObject({ status: 204, updates: 1 });
     expect(await votes()).toBe(0);
     expect(await vote(member, 'DELETE')).toMatchObject({ status: 204, updates: 0 });
+  });
+
+  it('or a reaction reaches nobody across a block', async () => {
+    const [one, other] = [await createUser(), await createUser()];
+    const dm = await createDmChannel([one, other]);
+    const messageId = await createMessage(dm, { authorId: other });
+    const [id, option] = [nextSnowflake(), nextSnowflake()];
+    await db.insert(schema.polls).values({ id, messageId, question: 'Which?' });
+    await db.insert(schema.pollOptions).values({ id: option, pollId: id, text: 'this', position: 0 });
+    const vote = () => ask(one, 'POST', `/channels/${dm}/polls/${id}/options/${option}/vote`);
+    const react = () => ask(one, 'PUT', `/channels/${dm}/messages/${messageId}/reactions/${encodeURIComponent('👍')}/@me`);
+    expect(await vote()).toMatchObject({ status: 204, updates: 1 });
+    await addRelationship(other, one, 'blocked');
+    for (const refused of [await vote(), await react()]) {
+      expect(refused).toEqual({ status: 404, message: 'Channel not found', updates: 0 });
+    }
+    expect(await db.$count(schema.reactions, eq(schema.reactions.messageId, messageId))).toBe(0);
+  });
+});
+
+describe.skipIf(!dbReady)('the end of a poll', () => {
+  it('comes from whoever asked, or a moderator, as long as they see the channel', async () => {
+    const { guild, owner, member, channel, dm, end } = await poll();
+    expect(await end(member)).toMatchObject({ status: 403, updates: 0 });
+    // By another channel's path the poll isn't there.
+    expect(await end(owner, dm)).toMatchObject({ status: 404, updates: 0 });
+    expect(await end(owner)).toMatchObject({ status: 204, updates: 1 });
+    // Again and again is fine, but there is nothing to tell.
+    expect(await end(owner)).toMatchObject({ status: 204, updates: 0 });
+
+    const id = nextSnowflake();
+    await db.insert(schema.polls).values({ id, messageId: await createMessage(channel, { authorId: member }), question: 'Mine?' });
+    await db.delete(schema.guildMembers).where(and(eq(schema.guildMembers.guildId, guild), eq(schema.guildMembers.userId, member)));
+    expect(await ask(member, 'POST', `/channels/${channel}/polls/${id}/end`)).toEqual({ status: 404, message: 'Channel not found', updates: 0 });
+    const [still] = await db.select().from(schema.polls).where(eq(schema.polls.id, id));
+    expect(still!.closedAt).toBeNull();
   });
 });

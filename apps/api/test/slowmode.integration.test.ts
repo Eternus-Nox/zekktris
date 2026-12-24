@@ -1,5 +1,5 @@
 import { describe, it, expect, afterAll } from 'vitest';
-import { enforceSlowmode } from '../src/services/messages';
+import { deleteMessage, enforceSlowmode } from '../src/services/messages';
 import { createUser, createGuild, addMember, createChannel, createMessage, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
 
@@ -43,6 +43,12 @@ describe.runIf(dbReady)('slowmode enforcement (integration)', () => {
     const { owner, ch } = await fixture();
     await createMessage(ch, { authorId: owner, createdAt: new Date(Date.now() - 60_000) }); // 60s ago
     await expect(enforceSlowmode(ch, owner, 30)).resolves.toBeUndefined();
+  });
+
+  it('counts a message that its author has deleted', async () => {
+    const { owner, ch } = await fixture();
+    await deleteMessage(await createMessage(ch, { authorId: owner, createdAt: new Date(Date.now() - 1_000) }));
+    await expect(enforceSlowmode(ch, owner, 30)).rejects.toMatchObject({ code: 'RATE_LIMITED' });
   });
 
   it("only considers the caller's own messages", async () => {

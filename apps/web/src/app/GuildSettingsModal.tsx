@@ -3435,6 +3435,8 @@ function renderAuditEntrySummary(entry: AuditLogEntry): string {
     }
     case 'ban.remove':
       return 'Lifted a ban';
+    case 'message.delete':
+      return 'Deleted a message';
     case 'channel.create':
       return c?.name ? `Created channel #${c.name}` : 'Created a channel';
     case 'channel.update':

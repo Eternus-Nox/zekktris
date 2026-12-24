@@ -2720,7 +2720,7 @@ guildsRouter.patch(
     // Broadcast to the members who can see the event, with a delete to
     // those who could see it where it was when it moved. The reducer on
     // each client side applies the event shape but preserves their own
-    // rsvpCounts/myRsvp (which the broadcast can't speak to per-recipient).
+    // myRsvp (which the broadcast can't speak to per-recipient).
     events.publishEventUpdate(before, updated, dto);
     return c.json({ event: dto });
   },

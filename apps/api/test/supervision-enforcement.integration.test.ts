@@ -1,5 +1,6 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import { getEffectiveRestrictions, dmBlockedBySupervision } from '../src/services/supervision';
+import { createBot } from '../src/services/bots';
 import { getOrCreateDM } from '../src/services/dms';
 import { db, schema } from '../src/db';
 import { createUser, addRelationship, cleanupAll } from './seed';
@@ -45,6 +46,12 @@ describe.runIf(dbReady)('supervision enforcement (integration)', () => {
     expect(r!.allowCreateGuild).toBe(false);
     expect(r!.canAddFriends).toBe(false);
     expect(r!.dmPolicy).toBe('none');
+  });
+
+  it("holds a minor's bot to what the minor is held to", async () => {
+    const minor = await createUser({ dateOfBirth: dobForAge(15) });
+    const { bot } = await createBot({ ownerId: minor, username: `bot${minor}`, displayName: 'Bot' });
+    expect(await getEffectiveRestrictions(bot.id)).toMatchObject({ childId: minor, allowMessaging: false });
   });
 
   it('two adults can DM (no supervision constraint)', async () => {

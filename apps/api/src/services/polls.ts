@@ -424,12 +424,15 @@ export async function removeVote(
   });
 }
 
-/** End a poll early. Caller must be the message author or have MANAGE_MESSAGES. */
-export async function endPoll(
-  pollId: bigint,
-  actorId: bigint,
-): Promise<{ channelId: bigint; messageId: bigint }> {
-  const perms = await permissionsAtPoll(pollId, actorId);
+/** End a poll early. Caller must be the message author or have MANAGE_MESSAGES,
+    and see the channel (which the route has checked). `ended` is false if it
+    was over already. */
+export async function endPoll({
+  channelId,
+  pollId,
+  userId,
+}: Omit<VoteInput, 'optionId'>): Promise<{ channelId: bigint; messageId: bigint; ended: boolean }> {
+  const perms = await permissionsAtPoll(pollId, userId);
   return db.transaction(async (tx) => {
     const rows = await tx
       .select({ poll: schema.polls, message: schema.messages })
@@ -437,6 +440,7 @@ export async function endPoll(
       .innerJoin(schema.messages, eq(schema.messages.id, schema.polls.messageId))
       .where(and(
         eq(schema.polls.id, pollId),
+        eq(schema.messages.channelId, channelId),
         // Same deleted-message filter as vote() — see comment there.
         isNull(schema.messages.deletedAt),
       ))
@@ -444,47 +448,19 @@ export async function endPoll(
     const row = rows[0];
     if (!row) throw errors.notFound('Poll');
 
-    // DM recipient check — computeMemberChannelPermissions returns
-    // broad perms for DM channels regardless of recipient status,
-    // so a stranger with the pollId would otherwise pass the
-    // MANAGE_MESSAGES gate below. See the vote() comment for the
-    // full rationale.
-    const channelRow = await tx
-      .select({ guildId: schema.channels.guildId })
-      .from(schema.channels)
-      .where(eq(schema.channels.id, row.message.channelId))
-      .limit(1);
-    const isDm = channelRow[0] && channelRow[0].guildId === null;
-    if (isDm) {
-      const rec = await tx
-        .select({ userId: schema.dmRecipients.userId })
-        .from(schema.dmRecipients)
-        .where(
-          and(
-            eq(schema.dmRecipients.channelId, row.message.channelId),
-            eq(schema.dmRecipients.userId, actorId),
-          ),
-        )
-        .limit(1);
-      if (!rec[0]) throw errors.notFound('Poll');
-    }
-
-    const isAuthor = row.message.authorId === actorId;
+    const isAuthor = row.message.authorId === userId;
     if (!isAuthor && !hasPermission(perms, Permissions.MANAGE_MESSAGES)) {
       throw errors.missingPermissions(['MANAGE_MESSAGES']);
     }
-    if (row.poll.closedAt) {
-      // Already closed — return the original close timestamp without
-      // bumping it. Idempotent close calls are a quality-of-life win
-      // for clients that may double-fire end-poll on rapid taps.
-      return { channelId: row.message.channelId, messageId: row.message.id };
-    }
-
-    await tx
+    // Already closed — keep the original close timestamp. Idempotent
+    // close calls are a quality-of-life win for clients that may
+    // double-fire end-poll on rapid taps.
+    const ended = await tx
       .update(schema.polls)
       .set({ closedAt: new Date() })
-      .where(eq(schema.polls.id, pollId));
-    return { channelId: row.message.channelId, messageId: row.message.id };
+      .where(and(eq(schema.polls.id, pollId), isNull(schema.polls.closedAt)))
+      .returning({ id: schema.polls.id });
+    return { channelId, messageId: row.message.id, ended: ended.length > 0 };
   });
 }
 
