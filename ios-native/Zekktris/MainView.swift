@@ -4955,7 +4955,7 @@ struct AdminView: View {
     @AppStorage("zk.chatDiagnostics") private var chatDiagnostics = false
     /// A/B switch for the message list's old all-lazy layout — same key
     /// MessageListView reads.
-    @AppStorage("zk.chatLazyList") private var chatLazyList = false
+    @AppStorage("zk.chatOldList") private var oldMessageList = false
 
     /// Moderators get the restricted panel: Users / Servers / Security only,
     /// with the reduced action set inside each. The API enforces the same
@@ -5244,23 +5244,23 @@ struct AdminView: View {
     @ViewBuilder
     /// Device-local switches for chasing message-list bugs on a real phone:
     /// the diagnostics overlay (ChatDiagnosticsHUD in MessageViews — live list
-    /// state, an event timeline, and probes) and the A/B switch that puts the
-    /// list back on its old all-lazy layout for comparison.
+    /// state, an event timeline, and probes) and the way back to the list as it
+    /// was before ChatList.
     private var chatDiagnosticsToggle: some View {
         VStack(alignment: .leading, spacing: 12) {
             Toggle(isOn: $chatDiagnostics) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Chat diagnostics").font(.zkSans(15, weight: .semibold)).foregroundColor(Theme.ink1)
-                    Text("Shows a live readout over every chat, this device only. If a chat opens black or in the wrong place, tap Copy right away and send it. Then try Drag, Bottom, Tint and Rebuild, and note which one changes what you see.")
+                    Text("Shows a live readout over every chat, this device only. If a chat opens black or in the wrong place, tap Copy right away and send it. Then try the buttons beside it, and note which one changes what you see.")
                         .font(.zkSans(12)).foregroundColor(Theme.ink3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .tint(Theme.accent)
-            Toggle(isOn: $chatLazyList) {
+            Toggle(isOn: $oldMessageList) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Old lazy message list").font(.zkSans(15, weight: .semibold)).foregroundColor(Theme.ink1)
-                    Text("For comparison only, this device only. Builds every message row lazily, the way chats worked before the black-chat fix, so the same chat can be opened both ways. Leave this off.")
+                    Text("Old message list").font(.zkSans(15, weight: .semibold)).foregroundColor(Theme.ink1)
+                    Text("Only in case the new message list misbehaves, this device only. Brings back the list that could move by itself while older messages load. Leave this off.")
                         .font(.zkSans(12)).foregroundColor(Theme.ink3)
                         .fixedSize(horizontal: false, vertical: true)
                 }

@@ -474,6 +474,8 @@ struct VoiceMessageView: View {
         .frame(maxWidth: 260)
         .background(Theme.bg2)
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        // Playing, or paused on the way.
+        .keepsRow(player.playing || player.progress > 0)
         .task(id: MediaTaskKey(version: e2eeUnlockVersion, near: mediaNear)) {
             // Encrypted voice note: fetch + decrypt the audio, write it to a
             // temp file, and hand that URL to the player. Plaintext clips are

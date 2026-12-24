@@ -260,10 +260,15 @@ struct MessageListView: View {
     /// Staff-only diagnostics overlay (Admin → Overview → "Chat diagnostics").
     /// A device-local switch, off by default; see ChatDiagnosticsHUD.
     @AppStorage("zk.chatDiagnostics") private var chatDiagnostics = false
-    /// Staff-only A/B switch (Admin → Overview): put EVERY row back in the lazy
-    /// stack, the way the list was built before the black-chat fix, so the same
-    /// conversation can be opened both ways. Device-local, off by default.
-    @AppStorage("zk.chatLazyList") private var forceLazyList = false
+    /// Staff-only switch (Admin → Overview): the list as it was before
+    /// ChatList, with every row in a lazy stack. A way back for one release,
+    /// device-local and off by default; everything here that only the old
+    /// list uses goes with it.
+    @AppStorage("zk.chatOldList") private var oldMessageList = false
+    private let forceLazyList = true
+    /// Where the reader is in the list (ChatList), and the page's hand on it.
+    @State private var listPlace = ChatListPlace()
+    @State private var listHandle = ChatListHandle()
     /// Bumped by the overlay's "Rebuild" button: recreates the whole scroll view.
     @State private var listNonce = 0
     /// The overlay's "Tint" probe: paints the content container, which shows
@@ -453,6 +458,9 @@ struct MessageListView: View {
                 // The live copy: it has the salt and verifier to unlock with,
                 // which the route's snapshot lacks after a peer enables E2EE.
                 UnlockPanel(channel: store.liveCopy(of: channel))
+            } else if !oldMessageList {
+                messageList
+                    .background(Theme.bg1.opacity(0.9))
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -472,18 +480,7 @@ struct MessageListView: View {
                         // messages themselves (RowMemo): this view re-renders on
                         // ANY change to the store, a typing burst or a presence
                         // flush included, and none of those move a header.
-                        let memo = rowMemo.resolve(
-                            RowMemo.Key(version: store.messagesVersion, count: rows.count,
-                                        lastId: rows.last?.id,
-                                        unreadBoundary: store.unreadBoundaryId,
-                                        selfId: store.currentUserId,
-                                        // No receipt in a gapped window
-                                        // (dmReceiptAnchors).
-                                        receipts: ch.type == "dm" && !store.openWindowIsGapped,
-                                        minute: Int(Date().timeIntervalSince1970 / 60)),
-                            rows: rows,
-                            flags: { rowFlags(for: rows) },
-                            anchors: { dmReceiptAnchors(in: rows, channel: ch) })
+                        let memo = resolvedRows(rows, channel: ch)
                         let indexed = memo.indexed
                         let split = lazySplitIndex(in: rows)
                         // The row the eager part starts with, for the height
@@ -714,33 +711,7 @@ struct MessageListView: View {
                         let appended = new.count > old.count && new.lastId != old.lastId
                         // A long session's live appends grow the eager part.
                         if appended { boundEagerPart() }
-                        // A Zekk Pet notice is its actor's, not its author's
-                        // (web: appendScrollKind): the server's daily check
-                        // posts 'asleep' / 'ran_away' under user A with no
-                        // actor, which must not pull A down from history.
-                        let tailRow = store.messages.last
-                        let tailOwner: String? = tailRow.flatMap {
-                            ZekkPet.isNotice($0) ? $0.metadata?.actorId : ($0.authorId ?? $0.author?.id)
-                        }
-                        // Sent just now: our placeholder, or a send echoing its
-                        // nonce (a sticker, voice note or poll has no
-                        // placeholder; fetched before its own answer, it has no
-                        // nonce either, so any row of ours counts while one is
-                        // on its way). A webhook's post and a scheduled
-                        // message firing come under our name too, but nobody
-                        // sent them now — neither carries a nonce — and they
-                        // arrive like anyone's: no trip down (with its drop of
-                        // the history paged in) for whoever is reading up there.
-                        let liveSend = tailRow.map {
-                            ZekkPet.isNotice($0)
-                                || ($0.webhookId == nil
-                                    && ($0.sendState != nil || $0.nonce != nil
-                                        || store.sendsWithoutPlaceholder > 0))
-                        } ?? false
-                        let ownSend = appended
-                            && tailOwner != nil
-                            && tailOwner == store.currentUserId
-                            && liveSend
+                        let ownSend = appended && store.messages.last.map(sentJustNow) == true
                         // 2. The user's own send always lands on what they just
                         //    sent, and it ENDS a divider landing — they've engaged
                         //    with the bottom of the conversation.
@@ -926,8 +897,8 @@ struct MessageListView: View {
                         //
                         // Not while a jump settles (jumpSettling): the gate is
                         // shut by hand then, wherever the jump ends.
-                        if (!isNearBottom && !jumpSettling) || store.openWindowIsGapped {
-                            jumpToLatestButton(proxy)
+                        if awayFromEnd || store.openWindowIsGapped {
+                            jumpToLatestButton { jumpToLatest(proxy) }
                         }
                     }
                     .overlay(alignment: .topLeading) {
@@ -1017,6 +988,138 @@ struct MessageListView: View {
                                           peerName: store.dmDisplayTitle(channel)),
               !store.isPetBannerDismissed(channel.id, banner.kind) else { return nil }
         return banner
+    }
+
+    // MARK: The list
+
+    /// The chat's messages. ChatList measures every row before it gets its
+    /// place, so nothing that loads, arrives, grows or goes moves what the
+    /// reader is looking at.
+    private var messageList: some View {
+        let ch = channel
+        // The page is drawn once before openChannel makes this the open chat
+        // (it runs as the page appears), and again while it leaves and another
+        // one is open: the store's rows are that chat's then.
+        let open = store.selectedChannel?.id
+        let ours = store.messages.first.map { $0.channelId == ch.id } ?? (open == nil || open == ch.id)
+        let rows = ours ? store.messages : []
+        let memo = resolvedRows(rows, channel: ch)
+        let state = ChatListState(
+            items: memo.items,
+            opensAt: ch.isDM ? nil : store.unreadBoundaryId.flatMap(unreadLandingId),
+            spot: store.spotToShow,
+            remembered: !store.openFromServer,
+            gapped: store.openWindowIsGapped,
+            present: store.presentWindowToken,
+            jump: store.pendingScrollAnchorId.map {
+                ChatListJump(id: $0, centered: store.pendingScrollAnchorCentered)
+            },
+            hasOlder: store.hasMoreMessages,
+            loading: store.loadingMessages || store.loadingOlder || store.loadingNewer,
+            // Our own message ends the list: closer to the composer
+            // (receiptDrop). The band the numbers there are measured with has
+            // the rows' spacing above it.
+            roomBelow: Self.bottomSentinelHeight + ChatColumn.gap
+                - (ownMessageEndsList(rows, channel: ch) ? Self.receiptDrop : 0))
+        let calls = ChatListCalls(
+            place: { listPlace = $0 },
+            jumped: { store.finishJump(to: $0.id) },
+            stands: { store.noteSpot($0, in: ch.id) },
+            older: { await store.pageOlder(in: ch.id) },
+            newer: { await store.pageNewer(in: ch.id) })
+        listHandle.log = chatDiagnostics ? { [renderProbe] in renderProbe.log($0) } : nil
+        return ChatList(state: ours ? state : nil, calls: calls,
+                        handle: listHandle, tint: Theme.accent) { n in
+            let flags = memo.flags[n]
+            return ChatRow(
+                above: ChatRow.Above(
+                    date: flags.dateDivider ? dateDividerLabel(rows[n].createdAt) : nil,
+                    unread: flags.unreadDivider,
+                    header: flags.header),
+                data: rowData(for: rows[n], showHeader: flags.header, anchors: memo.anchors, channel: ch),
+                store: store,
+                session: session)
+        }
+        .overlay(alignment: store.openFromServer ? .bottom : .top) {
+            if open == ch.id, rows.isEmpty {
+                if store.openFromServer {
+                    emptyState.padding(.horizontal, 16).padding(.bottom, Self.bottomSentinelHeight)
+                } else {
+                    ProgressView().tint(Theme.accent).padding(.top, 32)
+                }
+            }
+        }
+        // The jump button rides on the list's lower edge, which is the
+        // composer's upper one: a reply bar, attachment chips or the keyboard
+        // carry it along. A plain `if`, without a transition: at the end it has
+        // to be gone from the hierarchy, not invisible, for it hovers 2pt
+        // above the send button and would take its taps.
+        .overlay(alignment: .bottomTrailing) {
+            if awayFromEnd || store.openWindowIsGapped {
+                jumpToLatestButton {
+                    // (The end of a window that stops short isn't the chat's:
+                    // the newest rows come in instead.)
+                    let gapped = store.openWindowIsGapped
+                    store.headForPresent()
+                    if !gapped { listHandle.goToEnd() }
+                }
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if chatDiagnostics {
+                ChatDiagnosticsHUD(
+                    snapshot: { listDiagnostics(fullLog: false) },
+                    copyText: { listDiagnostics(fullLog: true) },
+                    probes: [
+                        ("Bottom", { listHandle.goToEnd() }),
+                        ("Rebuild", { listNonce += 1 }),
+                    ])
+            }
+        }
+        .onChange(of: chatDiagnostics, initial: true) { _, on in
+            renderProbe.enabled = on
+            renderProbe.markOpened()
+        }
+        .id(listNonce)
+    }
+
+    /// The reader is up in the history: the jump button shows.
+    private var awayFromEnd: Bool {
+        oldMessageList ? !isNearBottom && !jumpSettling : !listPlace.atEnd
+    }
+
+    /// What the rows share, worked out again only when the messages change.
+    private func resolvedRows(_ rows: [Message], channel ch: Channel) -> RowMemo.Pass {
+        rowMemo.resolve(
+            RowMemo.Key(version: store.messagesVersion, count: rows.count,
+                        lastId: rows.last?.id,
+                        unreadBoundary: store.unreadBoundaryId,
+                        selfId: store.currentUserId,
+                        // No receipt in a gapped window (dmReceiptAnchors).
+                        receipts: ch.type == "dm" && !store.openWindowIsGapped,
+                        minute: Int(Date().timeIntervalSince1970 / 60)),
+            rows: rows,
+            items: {
+                rows.map {
+                    ChatListItem(id: $0.id, placeholder: $0.nonce,
+                                 incoming: isIncoming($0), sentHere: sentJustNow($0))
+                }
+            },
+            flags: { rowFlags(for: rows) },
+            anchors: { dmReceiptAnchors(in: rows, channel: ch) })
+    }
+
+    /// The diagnostics overlay's text.
+    private func listDiagnostics(fullLog: Bool) -> String {
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let events = fullLog ? renderProbe.events : Array(renderProbe.events.suffix(8))
+        return """
+        iOS \(UIDevice.current.systemVersion) · \(Self.deviceModel) · build \(build) · new list
+        ch …\(channel.id.suffix(4)) \(channel.isDM ? "dm" : "guild") e2ee:\(channel.isE2EE) locked:\(isLocked)
+        \(listHandle.state())
+        t+\(String(format: "%.1f", Date().timeIntervalSince(renderProbe.openedAt)))s
+        \(events.joined(separator: "\n"))
+        """
     }
 
     // MARK: Open landing
@@ -1821,14 +1924,34 @@ struct MessageListView: View {
     private func incomingCount(after lastId: String?) -> Int {
         let rows = store.messages
         guard let lastId, let i = rows.lastIndex(where: { $0.id == lastId }) else { return 0 }
-        let me = store.currentUserId
-        return rows[(i + 1)...].reduce(0) { n, m in
-            let author = m.authorId ?? m.author?.id
-            // Quiet notices don't announce themselves anywhere else either.
-            let quiet = DisappearingTimer.isNotice(m) || ZekkPet.isNotice(m)
-            let incoming = author != nil && (author != me || m.webhookId != nil)
-            return n + (incoming && !quiet ? 1 : 0)
-        }
+        return rows[(i + 1)...].reduce(0) { $0 + (isIncoming($1) ? 1 : 0) }
+    }
+
+    /// Someone else's message, or a webhook's. Quiet notices don't announce
+    /// themselves anywhere else either.
+    private func isIncoming(_ m: Message) -> Bool {
+        guard let author = m.authorId ?? m.author?.id,
+              !DisappearingTimer.isNotice(m), !ZekkPet.isNotice(m) else { return false }
+        return author != store.currentUserId || m.webhookId != nil
+    }
+
+    /// Ours, and sent from this device: our placeholder, or a send echoing
+    /// its nonce (a sticker, voice note or poll has no placeholder; fetched
+    /// before its own answer it has no nonce either, so any row of ours counts
+    /// while one is on its way). What we send from another device, a webhook's
+    /// post and a scheduled message come under our name too, but nobody sent
+    /// them here: they arrive like anyone's, and don't take a reader who is up
+    /// in the history down with them.
+    ///
+    /// A Zekk Pet notice is its actor's, not its author's (web:
+    /// appendScrollKind): the server's daily check posts 'asleep' / 'ran_away'
+    /// under user A with no actor, which must not pull A down from history.
+    private func sentJustNow(_ m: Message) -> Bool {
+        guard let me = store.currentUserId else { return false }
+        if ZekkPet.isNotice(m) { return m.metadata?.actorId == me }
+        return (m.authorId ?? m.author?.id) == me && m.webhookId == nil
+            && (m.sendState != nil
+                || m.nonce.map(store.sentHere.contains) ?? (store.sendsWithoutPlaceholder > 0))
     }
 
     /// Land at the bottom of a window that just REPLACED the rows (see
@@ -2428,11 +2551,12 @@ struct MessageListView: View {
     /// (nearBottomSlop, receiptDrop).
     /// In a gapped window the disc widens into a "Jump to present" capsule
     /// with the same height, fill, border, shadow and trailing edge.
-    private func jumpToLatestButton(_ proxy: ScrollViewProxy) -> some View {
+    private func jumpToLatestButton(_ jump: @escaping () -> Void) -> some View {
         let gapped = store.openWindowIsGapped
         // Arrivals below: appended while scrolled up, plus (gapped) the live
         // messages held back past the window's gap.
-        let count = newBelowCount + (gapped ? store.openWindowNewerCount : 0)
+        let count = (oldMessageList ? newBelowCount : listPlace.below)
+            + (gapped ? store.openWindowNewerCount : 0)
         let label = gapped ? "Jump to present" : "Jump to newest messages"
         // NOT a `Button`. A Button's tap is an ordinary gesture, so while the
         // list is still decelerating UIKit spends the first tap stopping the
@@ -2498,12 +2622,12 @@ struct MessageListView: View {
         }
         // Beats the scroll view's own gesture, so a tap lands while the list is
         // still decelerating instead of being spent stopping it.
-        .highPriorityGesture(TapGesture().onEnded { jumpToLatest(proxy) })
+        .highPriorityGesture(TapGesture().onEnded(jump))
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel(label)
         .accessibilityValue(count > 0 ? "\(count) new" : "")
-        .accessibilityAction { jumpToLatest(proxy) }
+        .accessibilityAction(.default, jump)
         // CONCENTRIC WITH THE SEND BUTTON, matching Android and web. The send
         // button's centre sits 39.5pt in from the trailing edge: 16 (the
         // composer's .padding(.horizontal, 16)) + 8 (the input row's
@@ -3386,7 +3510,7 @@ struct MessageListView: View {
     private var typingPillTrailingRoom: CGFloat {
         if store.openWindowIsGapped { return 184 }
         if ownMessageEndsList(store.messages, channel: channel) { return 100 }
-        if !isNearBottom && !jumpSettling { return 64 }
+        if awayFromEnd { return 64 }
         return 16
     }
 
@@ -3920,21 +4044,37 @@ struct MessageListView: View {
     private func rowFlags(for rows: [Message]) -> [RowFlags] {
         var flags: [RowFlags] = []
         flags.reserveCapacity(rows.count)
-        // Length of the uninterrupted same-author run ending at the current row
-        // (a date divider or a notice breaks it).
-        var runLength = 0
+        // Rows since the run last showed its author by count. Which rows do
+        // is settled when they are first drawn: counted anew from the run's
+        // first loaded row each time, a page that goes in above would move
+        // the names of a whole run about.
+        var since = 0
+        let settled = rowMemo.repeats
+        var repeats: [String: RowMemo.Repeat] = [:]
+        repeats.reserveCapacity(rows.count)
+        defer { rowMemo.repeats = repeats }
         for index in rows.indices {
             let current = rows[index]
             let dateDivider = shouldShowDateDivider(at: index, in: rows)
             let header: Bool
             if index == 0 {
-                runLength = 1
+                since = 0
+                repeats[current.id] = RowMemo.Repeat(above: nil, shows: true)
                 header = true
             } else {
                 let previous = rows[index - 1]
                 let continuesRun = previous.authorId == current.authorId
                     && !dateDivider && !isNoticeRow(previous)
-                runLength = continuesRun ? runLength + 1 : 1
+                let again: Bool
+                if !continuesRun {
+                    again = true
+                } else if let known = settled[current.id], known.above == previous.id {
+                    again = known.shows
+                } else {
+                    again = since + 1 == headerEveryNInRun
+                }
+                since = again ? 0 : since + 1
+                repeats[current.id] = RowMemo.Repeat(above: previous.id, shows: again)
                 header = dateDivider
                     // A notice (streak/call) just above broke the visual run, so
                     // re-show the author header even if the notice was posted
@@ -3953,7 +4093,7 @@ struct MessageListView: View {
                     || reactedOwnSettled(current)
                     // Same-author continuation: re-show the header on every Nth
                     // message of the run.
-                    || runLength % headerEveryNInRun == 1
+                    || again
             }
             flags.append(RowFlags(dateDivider: dateDivider,
                                   unreadDivider: shouldShowUnreadDivider(at: index, in: rows),
@@ -4150,6 +4290,8 @@ struct MessageRow: View, Equatable {
     private let gutter: CGFloat = 52
 
     @State private var showEdit = false
+    /// "Delete message?" is there, and open.
+    @State private var askingToDelete = false
     @State private var showDeleteConfirm = false
     @State private var showForward = false
     @State private var showReactionPicker = false
@@ -4159,6 +4301,8 @@ struct MessageRow: View, Equatable {
     // row's own context menu (see singleSavableImage / menuItems) instead of a
     // nested .imageActions menu that used to swallow the reaction menu.
     @State private var imageShareItem: ImageShareItem?
+    /// The picture for the share sheet is being fetched.
+    @State private var preparingShare = false
     // A masked link tapped in this row, waiting on "Leave Zekktris?"
     // (see linkOpenURL).
     @State private var showExternalLinkPrompt = false
@@ -4197,16 +4341,30 @@ struct MessageRow: View, Equatable {
                     react(emoji)
                 }
             }
-            .confirmationDialog("Delete message?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
-                Button("Delete", role: .destructive) {
-                    Task { await store.deleteMessage(message) }
+            // Only there while it is asked: a dialog in waiting follows its
+            // anchor about, and sixty of them cost more per frame of scrolling
+            // than all the rest of the rows. It opens once it is there: one
+            // that is new and open at once is lost while the menu closes.
+            .background {
+                if askingToDelete {
+                    Color.clear
+                        .confirmationDialog("Delete message?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+                            Button("Delete", role: .destructive) {
+                                Task { await store.deleteMessage(message) }
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        }
+                        .onAppear { showDeleteConfirm = true }
+                        .onChange(of: showDeleteConfirm) { _, shown in
+                            if !shown { askingToDelete = false }
+                        }
                 }
-                Button("Cancel", role: .cancel) {}
             }
             .fullScreenCover(item: $videoToPlay) { item in
                 VideoLightboxView(url: item.url)
             }
             .sheet(item: $imageShareItem) { ActivityItemsView(items: [$0.image]) }
+            .keepsRow(preparingShare)
             // The words of web's link-channel prompt; the host is the one the
             // link really opens, whatever its text says.
             .alert("Leave Zekktris?", isPresented: $showExternalLinkPrompt,
@@ -4394,7 +4552,7 @@ struct MessageRow: View, Equatable {
             Button { beginEdit() } label: {
                 Label("Edit", systemImage: "pencil")
             }
-            Button(role: .destructive) { showDeleteConfirm = true } label: {
+            Button(role: .destructive) { askingToDelete = true } label: {
                 Label("Delete", systemImage: "trash")
             }
         }
@@ -4411,7 +4569,11 @@ struct MessageRow: View, Equatable {
                 Task { if let i = await loadSingleImage(img) { await MainActor.run { UIPasteboard.general.image = i } } }
             } label: { Label("Copy Image", systemImage: "doc.on.doc") }
             Button {
-                Task { if let i = await loadSingleImage(img) { await MainActor.run { imageShareItem = ImageShareItem(image: i) } } }
+                preparingShare = true
+                Task {
+                    defer { preparingShare = false }
+                    if let i = await loadSingleImage(img) { imageShareItem = ImageShareItem(image: i) }
+                }
             } label: { Label("Share…", systemImage: "square.and.arrow.up") }
         }
     }
@@ -8195,6 +8357,7 @@ private struct SaveAllButton: View {
         }
         .buttonStyle(.plain)
         .disabled(busy)
+        .keepsRow(busy)
     }
 }
 
@@ -9318,6 +9481,7 @@ private struct AttachmentFileChip: View {
         .disabled(attachment.blobExpired)
         .accessibilityHint(loading ? "Cancels the download" : "")
         .quickLookPreview($previewURL)
+        .keepsRow(loading || previewURL != nil)
         .onChange(of: previewURL) { shown, now in
             // Dismissed: the temporary copy (plaintext, for an encrypted file)
             // has served its purpose.
@@ -9705,6 +9869,12 @@ struct EncryptedAttachmentView: View {
             // NSTemporaryDirectory); remove it when the row goes away.
             if let videoURL { try? FileManager.default.removeItem(at: videoURL) }
         }
+        // The whole video came down for that file, so the row stays with it:
+        // made anew, it would load everything again. One that is still coming
+        // is given up five screens away, or a fling past many videos would
+        // load them all.
+        .keepsRow(videoURL != nil)
+        .keepsRow(meter.active, within: 5)
         // Far off screen: let go of the decoded image — but only when its slot
         // is reserved from the dimensions sent with it, so the row keeps its
         // height and nothing on screen moves. Coming back repaints from
@@ -9765,8 +9935,8 @@ struct EncryptedAttachmentView: View {
                 // Video has no thumbnail — decrypt the full blob to a temp file,
                 // the download's progress shown on the way.
                 meter.begin()
+                defer { meter.end() }
                 let decrypted = await store.decryptedAttachmentData(attachment, in: channel, onProgress: meter.sink())
-                meter.end()
                 guard let data = decrypted else {
                     // Cancelled (the row went, or a relock moved the key's
                     // version on): not a failure — the next run takes over.
@@ -9778,7 +9948,17 @@ struct EncryptedAttachmentView: View {
                 let ext = (displayName as NSString).pathExtension.lowercased()
                 let tmp = FileManager.default.temporaryDirectory
                     .appendingPathComponent(OpenedFileCopies.playbackPrefix + UUID().uuidString + "." + (ext.isEmpty ? "mp4" : ext))
-                if (try? data.write(to: tmp)) != nil {
+                // (Not on the main thread: a long one takes a tenth of a second,
+                // in the middle of somebody's scrolling.)
+                let written = await Task.detached(priority: .userInitiated) {
+                    (try? data.write(to: tmp)) != nil
+                }.value
+                // The row went, or the chat was locked, in the meantime.
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: tmp)
+                    return
+                }
+                if written {
                     videoURL = tmp
                     loading = false
                 } else {
@@ -10826,21 +11006,66 @@ private final class RowMemo {
 
     struct Pass {
         let indexed: [(offset: Int, element: Message)]
+        let items: [ChatListItem]
         let flags: [RowFlags]
         let anchors: (latest: Message?, lastRead: Message?)
     }
 
+    /// Whether a row shows its author again by count, and under which row
+    /// that was settled (MessageListView.rowFlags).
+    struct Repeat {
+        let above: String?
+        let shows: Bool
+    }
+    var repeats: [String: Repeat] = [:]
+
     private var key: Key?
-    private var pass = Pass(indexed: [], flags: [], anchors: (nil, nil))
+    private var pass = Pass(indexed: [], items: [], flags: [], anchors: (nil, nil))
 
     func resolve(_ key: Key, rows: [Message],
+                 items: () -> [ChatListItem],
                  flags: () -> [RowFlags],
                  anchors: () -> (latest: Message?, lastRead: Message?)) -> Pass {
         if key != self.key {
             self.key = key
-            pass = Pass(indexed: Array(rows.enumerated()), flags: flags(), anchors: anchors())
+            pass = Pass(indexed: Array(rows.enumerated()), items: items(), flags: flags(), anchors: anchors())
         }
         return pass
+    }
+}
+
+/// A message as ChatList shows it, with the lines that stand above it.
+private struct ChatRow: ChatListRow {
+    struct Above: Equatable {
+        let date: String?
+        let unread: Bool
+        let header: Bool
+    }
+
+    let above: Above
+    let data: MessageRowData
+    let store: AppStore
+    let session: Session
+
+    static func == (a: ChatRow, b: ChatRow) -> Bool { a.above == b.above && a.data == b.data }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let date = above.date { DateDividerView(label: date) }
+            if above.unread { UnreadDividerView(themeId: data.themeId) }
+            MessageRow(store: store, data: data)
+                .equatable()
+                .padding(.top, above.header ? 10 : 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        // Each row is a hosting view of its own: what the app hands down from
+        // its root (ZekktrisApp) has to be handed on.
+        .environmentObject(store)
+        .environmentObject(session)
+        .environmentObject(store.voice)
+        .environment(\.font, .zkSans(15))
+        .tint(Theme.accent)
     }
 }
 

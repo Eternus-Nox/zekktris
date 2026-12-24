@@ -410,6 +410,16 @@ struct PokeHistoryEntry: Decodable, Identifiable {
 }
 
 extension Message {
+    /// The order of a chat. The server can write two messages in the same
+    /// moment; their ids say which came first. (One still being sent has no
+    /// such id and comes after them.)
+    static func olderFirst(_ a: Message, _ b: Message) -> Bool {
+        if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+        guard let one = UInt64(a.id) else { return false }
+        guard let other = UInt64(b.id) else { return true }
+        return one < other
+    }
+
     /// Build a client-side optimistic placeholder shown immediately on send,
     /// before the server confirms. Its `id` is the send nonce so the confirmed
     /// message (which echoes the same nonce) can replace it in place.

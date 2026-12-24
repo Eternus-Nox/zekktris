@@ -501,38 +501,48 @@ private struct ShimmerText: View {
     var glow: Bool = false
     let font: Font
     let lineLimit: Int?
-    @State private var phase: CGFloat = -1
+    /// Of the chat row it stands in; none anywhere else.
+    @Environment(ChatRowSeen.self) private var seen: ChatRowSeen?
 
     var body: some View {
         Text(text)
             .font(font)
             .lineLimit(lineLimit)
             .foregroundColor(base)
-            .overlay(
-                GeometryReader { geo in
-                    LinearGradient(
-                        gradient: Gradient(stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: Color.white.opacity(0.75), location: 0.5),
-                            .init(color: .clear, location: 1.0),
-                        ]),
-                        startPoint: .leading, endPoint: .trailing
-                    )
-                    .frame(width: max(geo.size.width, 1) * 0.55)
-                    .offset(x: phase * max(geo.size.width, 1) * 1.7)
-                    .allowsHitTesting(false)
-                }
-            )
+            .overlay {
+                if seen?.onScreen ?? true { Band() }
+            }
             .mask(Text(text).font(font).lineLimit(lineLimit))
             // Optional slight glow: a soft shadow of the glyph shapes in the
             // staff color, layered for a fuller halo (mirrors the web glow).
             .shadow(color: glow ? base.opacity(0.9) : .clear, radius: glow ? 3 : 0)
             .shadow(color: glow ? base.opacity(0.5) : .clear, radius: glow ? 7 : 0)
+    }
+
+    /// The highlight on its way across.
+    private struct Band: View {
+        @State private var phase: CGFloat = -1
+
+        var body: some View {
+            GeometryReader { geo in
+                LinearGradient(
+                    gradient: Gradient(stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: Color.white.opacity(0.75), location: 0.5),
+                        .init(color: .clear, location: 1.0),
+                    ]),
+                    startPoint: .leading, endPoint: .trailing
+                )
+                .frame(width: max(geo.size.width, 1) * 0.55)
+                .offset(x: phase * max(geo.size.width, 1) * 1.7)
+                .allowsHitTesting(false)
+            }
             .onAppear {
                 withAnimation(.linear(duration: 2.4).repeatForever(autoreverses: false)) {
                     phase = 1
                 }
             }
+        }
     }
 }
 

@@ -188,7 +188,11 @@ final class AppStore: ObservableObject {
 
     /// Active full-page rail destination (Discover / Admin / Settings…).
     /// Hosted inline on iPad/Mac (rail stays visible), full-screen on iPhone.
-    @Published var railPage: RailPage?
+    @Published var railPage: RailPage? {
+        // It covered the open chat, which can be read again. (Not at once:
+        // whoever closes it may be on their way to another chat.)
+        didSet { if railPage == nil, oldValue != nil { Task { resumeReading() } } }
+    }
 
     /// Open a rail page; tapping its icon again closes it (the wide
     /// layout's exit affordance — the back chevron is phone-only).
@@ -846,62 +850,77 @@ final class AppStore: ObservableObject {
                 // optimistic sends, which a replace does not.
                 //
                 // Drop any stale deep-link jump first: refreshOpenChannelLatest
-                // bails outright while pendingJumpMessageId != nil (:1972), and a
+                // bails outright while a jump is pending, and a
                 // notification tap means "show me the new message", not "hold my
                 // place at an old one".
-                pendingJumpMessageId = nil
-                Task {
-                    // Sitting in a window around an older message, the
-                    // merge below is a no-op (it would leave a hole between
-                    // that window and the latest page): replace the window
-                    // with the present instead, where the new message is.
-                    if openWindowIsGapped {
-                        await loadLatestWindow()
-                    } else {
+                pendingJump = nil
+                // In a guild, the answer goes back as a reply to it.
+                func beginReply(to id: String) {
+                    if !ch.isDM, let m = messages.first(where: { $0.id == id }) { replyingTo = m }
+                }
+                if let id = messageId, messages.contains(where: { $0.id == id }) {
+                    // Loaded: shown at once, not after the server's answer.
+                    showLoaded(id)
+                    beginReply(to: id)
+                    Task { await refreshOpenChannelLatest() }
+                } else if let id = messageId {
+                    replyJumpTo = id
+                    Task {
+                        // (Nothing to merge into a window that stops short.)
                         await refreshOpenChannelLatest()
-                    }
-                    if let messageId {
-                        pendingScrollAnchorId = messageId
-                        if !ch.isDM, let m = messages.first(where: { $0.id == messageId }) {
-                            replyingTo = m
+                        guard replyJumpTo == id, selectedChannel?.id == ch.id else { return }
+                        if messages.contains(where: { $0.id == id }) {
+                            showLoaded(id)
+                        } else {
+                            // Older than what is loaded, or newer: the merge
+                            // leaves a reader who is up in the history there
+                            // when they missed more than a page. The window
+                            // around it, then.
+                            pendingJump = (ch.id, id)
+                            await loadMessages(ch)
                         }
+                        beginReply(to: id)
                     }
+                } else {
+                    // Sitting in a window around an older message, the merge
+                    // is a no-op (it would leave a hole between that window
+                    // and the latest page): the present takes its place.
+                    Task { openWindowIsGapped ? await loadLatestWindow() : await refreshOpenChannelLatest() }
                 }
             } else if let messageId {
                 // Not open: loadMessages fetches a window AROUND this id, scrolls
                 // to it, and (guild) sets replyingTo once it's loaded. The route
                 // genuinely changes here, so the view remounts and .onAppear →
                 // openChannel → loadMessages runs.
-                pendingJumpMessageId = messageId
+                pendingJump = (ch.id, messageId)
                 if !ch.isDM { pendingReplyMessageId = messageId }
                 selectChannel(ch)
             } else {
                 selectChannel(ch)
             }
         }
-        if let dm = dms.first(where: { $0.id == channelId }) { open(dm); return }
-        if let ch = channels.first(where: { $0.id == channelId }) { open(ch); return }
+        if let ch = channelInMemory(channelId) { open(ch); return }
         Task {
-            await loadDMs()
-            if let dm = dms.first(where: { $0.id == channelId }) { open(dm); return }
-            if let ch = channels.first(where: { $0.id == channelId }) { open(ch); return }
-            // Guild text channel not in memory yet (cold launch, before any guild
-            // is selected — `channels` only holds the current guild's). Fetch the
-            // channel to learn its owning guild, switch to that guild, then open
-            // it. Without this, a tapped guild-channel notification fell through
-            // to the default landing instead of opening the channel.
-            guard let ch = try? await api.channel(id: channelId) else {
-                onUnresolved?()
-                return
-            }
-            if let gid = ch.guildId, !gid.isEmpty {
-                if guilds.isEmpty { await loadGuilds() }
-                if let guild = guilds.first(where: { $0.id == gid }) {
-                    selectGuild(guild)
-                }
-            }
-            open(ch)
+            if let ch = await reachChannel(channelId) { open(ch) } else { onUnresolved?() }
         }
+    }
+
+    private func channelInMemory(_ id: String) -> Channel? {
+        dms.first { $0.id == id } ?? channels.first { $0.id == id }
+    }
+
+    /// A channel that isn't in memory (`channels` only holds the current
+    /// guild's, none on a cold launch): fetched to learn its owning guild,
+    /// which is selected. nil if there is none for us, or no answer.
+    private func reachChannel(_ id: String) async -> Channel? {
+        await loadDMs()
+        if let ch = channelInMemory(id) { return ch }
+        guard let ch = try? await api.channel(id: id) else { return nil }
+        if let gid = ch.guildId, !gid.isEmpty {
+            if guilds.isEmpty { await loadGuilds() }
+            if let guild = guilds.first(where: { $0.id == gid }) { selectGuild(guild) }
+        }
+        return ch
     }
 
     func setTheme(_ id: String) {
@@ -1152,11 +1171,49 @@ final class AppStore: ObservableObject {
     /// (MessageRowData.isHighlighted). Cleared by flashMessage's timer.
     @Published private(set) var highlightedMessageId: String?
     private var highlightClearTask: Task<Void, Never>?
-    /// When set, the next channel load fetches messages AROUND this id (instead
-    /// of the most recent page) and then scrolls to it — used by "jump to
-    /// mention" and by a notification tap deep-linking to a specific message.
+    /// When set, the next load of that channel fetches messages AROUND this id
+    /// (instead of the most recent page) and then scrolls to it — used by "jump
+    /// to mention" and by a notification tap deep-linking to a specific message.
     /// Consumed by loadMessages.
-    var pendingJumpMessageId: String?
+    private var pendingJump: (channelId: String, messageId: String)?
+    /// That window is on its way (the number of its load). What a new
+    /// connection or a catch-up asks for meanwhile is the newest page, which
+    /// must not go in its place: a tap on a notification wakes the connection,
+    /// too, so they always came together, and whichever answered last won.
+    private var jumpLoad: Int?
+    /// The same for the newest page they asked for ("Jump to present").
+    private var presentLoad: Int?
+    /// Whatever loads rows of the open chat is numbered. An open and a jump
+    /// make the loads before them void.
+    private var loadsBegun = 0
+    private var firstLoadThatCounts = 0
+    private var loadsUnderWay: Set<Int> = []
+    private func voidLoads() {
+        firstLoadThatCounts = loadsBegun + 1
+        jumpLoad = nil
+        presentLoad = nil
+        if loadingMessages { loadingMessages = false }
+    }
+    /// By chat, for the open one and the remembered ones: the last row up to
+    /// which it is known to be whole, while it may lack some after it. (What
+    /// comes in live on a new connection can lie past messages that were
+    /// missed.) The catch-ups go on from this row, not from the newest one,
+    /// until they meet the present. No entry: nothing is missing.
+    private var wholeUpTo: [String: String] = [:]
+    private var openWholeUpTo: String? {
+        get { selectedChannel.flatMap { wholeUpTo[$0.id] } }
+        set { if let id = selectedChannel?.id { wholeUpTo[id] = newValue } }
+    }
+    /// Which pages were asked for before that connection, or before a live
+    /// message was held back at a gap, and so prove nothing about what came
+    /// since: the ones up to this number.
+    private var doubtedLoads = 0
+    /// The chat whose load failed and is being tried again: what fails then
+    /// doesn't start another round.
+    private var retryingLoadOf: String?
+    /// The row in front of which older history couldn't be fetched, last time
+    /// it was asked for.
+    private var olderFailedAt: String?
     /// Set from a notification tap in a GUILD channel: once the target message
     /// loads, the composer prefills a reply to it (so a response goes back as a
     /// reply to that user). DMs skip this — there's only one other person.
@@ -1195,6 +1252,51 @@ final class AppStore: ObservableObject {
     /// and that answer then lands on it in place — it would never be taken
     /// for the sender's own send. Not published: read when rows change.
     private(set) var sendsWithoutPlaceholder = 0
+    /// The nonces of the sends made on this device since the chat was opened.
+    /// The list takes the reader to what they just sent, but not down to what
+    /// they sent from another device, which comes under their name and with a
+    /// nonce, too, nor to one that was still on its way when they left.
+    private(set) var sentHere: Set<String> = []
+    /// Forwarded into the chat that opens next.
+    private var sentAhead: String?
+    private func newNonce() -> String {
+        let nonce = UUID().uuidString
+        sentHere.insert(nonce)
+        return nonce
+    }
+    /// The open chat's rows are the server's, no longer (only) the ones this
+    /// device remembered. The list chooses where an open begins again when
+    /// they come, and pages no older history in before.
+    @Published private(set) var openFromServer = false
+    /// Where the reader is in the open chat, for a list that takes the place
+    /// of the one they had: Face ID took the whole screen away, on an iPad a
+    /// page covered it. Opening the chat (selectChannel) begins anew. Not
+    /// published: only a new list reads it.
+    private(set) var openSpot: ChatListSpot?
+    /// The same for a list that is made anew. If the message is gone, the
+    /// next one has taken its place.
+    var spotToShow: ChatListSpot? {
+        guard case .row(let id, _)? = openSpot, id.allSatisfy(\.isNumber), messagesById[id] == nil,
+              let next = messages.first(where: { $0.id.allSatisfy(\.isNumber) && snowflakeGreater($0.id, than: id) })
+        else { return openSpot }
+        return .row(next.id, 0)
+    }
+    func noteSpot(_ spot: ChatListSpot, in channelId: String) {
+        if selectedChannel?.id == channelId { openSpot = spot }
+    }
+    /// Up in the history, and not to be taken away from there.
+    private var readerIsInHistory: Bool {
+        if case .row? = openSpot { return !oldMessageList }
+        return false
+    }
+    /// Further up than `page` goes.
+    private func readerIsAbove(_ page: [Message]) -> Bool {
+        guard readerIsInHistory, case .row(let id, _)? = openSpot,
+              let first = page.map(\.id).min(by: { snowflakeGreater($1, than: $0) }) else { return false }
+        return snowflakeGreater(first, than: id)
+    }
+    /// The way back to the list as it was before ChatList (Admin → Overview).
+    private var oldMessageList: Bool { UserDefaults.standard.bool(forKey: "zk.chatOldList") }
     @Published var searching = false
     @Published var searchResults: [Message] = []
     // Cross-DM search (spans every DM conversation) — separate from the
@@ -2155,6 +2257,7 @@ final class AppStore: ObservableObject {
         messages = []
         messageCache = [:]
         messageCacheLRU = []
+        wholeUpTo = [:]
         tailGappedChannelIds = []
         resetOpenWindowState()
         // Disappearing messages: this account's deadlines, timers and held read.
@@ -2243,6 +2346,9 @@ final class AppStore: ObservableObject {
         currentUserId = nil
         selectedGuild = nil
         selectedChannel = nil
+        openSpot = nil
+        sentHere = []
+        sentAhead = nil
         decrypted = [:]
         replyOriginals = [:]
         e2eeKeyCache = [:]
@@ -2357,6 +2463,16 @@ final class AppStore: ObservableObject {
         // Tell MainView this open is a cache hit (so it paints instantly) — it
         // then skips the route cross-fade and the conversation pops into place.
         openingCachedChannel = messageCache[channel.id] != nil
+        if !isShowingMessages(of: channel) {
+            openSpot = nil
+            if selectedChannel?.id == channel.id {
+                // Still selected, only covered by another page: then nothing
+                // loads by itself, and it would open at an old place in its
+                // history, or at the "New messages" of last time.
+                freezeUnreadBoundary(channel)
+                if openWindowIsGapped { Task { await loadLatestWindow() } }
+            }
+        }
         push(.messages(channel))
     }
     func openThreads(_ parent: Channel) { push(.threadList(parent)) }
@@ -2399,7 +2515,7 @@ final class AppStore: ObservableObject {
         if !stack.isEmpty { stack.removeLast() }
         // Leaving a channel cancels any not-yet-consumed "jump to mention" /
         // notification deep-link target, so it can't apply to the next channel.
-        pendingJumpMessageId = nil
+        pendingJump = nil
         pendingReplyMessageId = nil
         // Leaving ANY conversation closes the members view. Must run on every
         // pop (not just to root): a thread's people-icon tap sets showMembers
@@ -2427,6 +2543,7 @@ final class AppStore: ObservableObject {
         resetOpenWindowState()
         messages = []
         selectedChannel = nil
+        openSpot = nil
         pokesUnseenAtOpen = [:]
         typing = [:]
         replyingTo = nil
@@ -2435,7 +2552,7 @@ final class AppStore: ObservableObject {
         replyOriginals = [:]
         unreadBoundaryId = nil
     }
-    private func resetStack() { stack = []; threadList = []; showMembers = false; pendingJumpMessageId = nil; pendingReplyMessageId = nil }
+    private func resetStack() { stack = []; threadList = []; showMembers = false; pendingJump = nil; pendingReplyMessageId = nil }
 
     /// True when `channel`'s message list is the page on screen — not merely
     /// the selected channel, which outlives its view (showMentions keeps it).
@@ -2530,6 +2647,8 @@ final class AppStore: ObservableObject {
             // poll. The latest-window merge always pulls the true tail and upserts
             // it in (dedup-safe), so "go back into the DM and the new message is
             // there" holds even when only a notification told us about it.
+            if openSpot == nil { freezeUnreadBoundary(channel) }
+            resumeReading()
             Task { await refreshOpenChannelLatest() }
             return
         }
@@ -2547,6 +2666,15 @@ final class AppStore: ObservableObject {
         // snapshot, which reads the gap state of the rows it caches.)
         resetOpenWindowState()
         selectedChannel = channel
+        openSpot = nil
+        openFromServer = false
+        sentHere = sentAhead.map { [$0] } ?? []
+        sentAhead = nil
+        // What an earlier open of this very chat still waits for was another
+        // question (the window around a message, say).
+        voidLoads()
+        dropReplyJump()
+        if pendingJump?.channelId != channel.id { pendingJump = nil }
         // Seed the new one from cache so a revisited conversation paints on THIS
         // frame (no empty→spinner→fade). loadMessages still runs below to
         // refresh + merge server truth. Rows whose disappearing deadline
@@ -2559,7 +2687,7 @@ final class AppStore: ObservableObject {
         let uploading = uploadPlaceholders(in: channel.id, besides: messages)
         if !uploading.isEmpty {
             messages.append(contentsOf: uploading)
-            messages.sort { $0.createdAt < $1.createdAt }
+            messages.sort(by: Message.olderFirst)
         }
         // Drop decrypted E2EE plaintext from the channel we're leaving —
         // it otherwise stayed resident for the whole session (only relock/
@@ -2584,15 +2712,24 @@ final class AppStore: ObservableObject {
         hasMoreMessages = true
         loadingOlder = false
         pendingScrollAnchorId = nil
-        // Freeze the unread boundary (last-read id) before we ack on open, but
-        // only when the channel actually has unread messages past it.
-        if let prevRead = readStates[channel.id]?.lastMessageId,
-           let last = channel.lastMessageId, snowflakeGreater(last, than: prevRead) {
-            unreadBoundaryId = prevRead
-        } else {
-            unreadBoundaryId = nil
+        freezeUnreadBoundary(channel)
+        // Opened for one message (a notification, a mention) that is among
+        // the remembered rows: shown at once, not after the server's answer.
+        // That is the newest page then, as with any open, and the reader stays
+        // at this message.
+        if !oldMessageList, let id = pendingJump?.messageId, let m = messages.first(where: { $0.id == id }) {
+            pendingScrollAnchorId = id
+            pendingJump = nil
+            if pendingReplyMessageId == id {
+                pendingReplyMessageId = nil
+                replyingTo = m
+            }
         }
-        Task { await loadMessages(channel); await loadSavedMembership(messages.map { $0.id }); markChannelRead(channel) }
+        Task {
+            guard await loadMessages(channel), channel.id == selectedChannel?.id else { return }
+            markChannelRead(channel)
+            await loadSavedMembership(messages.map { $0.id })
+        }
         Task { await loadPins(channel) }
         // The DM's disappearing-messages timer, so the header badge and the
         // settings row know it without opening the settings sheet.
@@ -2601,6 +2738,17 @@ final class AppStore: ObservableObject {
         // previous DM's clock re-read first.
         schedulePetRefresh()
         if channel.type == "dm", zekkPetEnabled { Task { await loadDmPet(channel.id) } }
+    }
+
+    /// Freeze the unread boundary (last-read id) before we ack on open, but
+    /// only when the channel actually has unread messages past it.
+    private func freezeUnreadBoundary(_ channel: Channel) {
+        if let prevRead = readStates[channel.id]?.lastMessageId,
+           let last = channel.lastMessageId, snowflakeGreater(last, than: prevRead) {
+            unreadBoundaryId = prevRead
+        } else {
+            unreadBoundaryId = nil
+        }
     }
 
     /// THE presence resolver: one map, one answer, every surface.
@@ -3208,6 +3356,8 @@ final class AppStore: ObservableObject {
         defer { loadingChannels = false }
         do {
             let all = try await api.channels(guildId: guild.id)
+            // (Another server was chosen meanwhile.)
+            guard guild.id == selectedGuild?.id else { return }
             // Only this guild, sorted by the server-provided position.
             channels = all.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
             // Wide layout (iPad/Mac): land on the first text channel like the
@@ -3221,14 +3371,48 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func loadMessages(_ channel: Channel) async {
-        loadingMessages = true
-        defer { loadingMessages = false }
+    /// The newest page of the open chat, or the window around the message the
+    /// reader is to be taken to (pendingJump).
+    ///
+    /// Whoever is up in the history stays there, and so do the older rows they
+    /// paged in: this also runs while a chat is open (a new connection, a
+    /// message this app couldn't read), and the answer to an open's own load
+    /// can come long after they began to scroll. `replacing`: they asked for
+    /// the end of the chat, so nothing that was loaded has to stay.
+    ///
+    /// Returns false when it asked for nothing: a jump's window is on its way.
+    @discardableResult
+    func loadMessages(_ channel: Channel, replacing: Bool = false) async -> Bool {
         // "Jump to mention": load a window centered on the target id (instead of
         // the most recent page) and scroll to it once merged. Consumed up front
         // so it can't leak into a later, unrelated load.
-        let jumpId = pendingJumpMessageId
-        pendingJumpMessageId = nil
+        var jump: String?
+        if let pending = pendingJump, pending.channelId == channel.id {
+            jump = pending.messageId
+            pendingJump = nil
+        }
+        let jumpId = jump
+        if jumpId == nil, jumpLoad != nil, channel.id == selectedChannel?.id { return false }
+        loadsBegun += 1
+        let load = loadsBegun
+        if jumpId != nil || replacing {
+            jumpLoad = jumpId == nil ? nil : load
+            presentLoad = jumpId == nil ? load : nil
+            firstLoadThatCounts = load
+            dropReplyJump()
+        }
+        loadsUnderWay.insert(load)
+        loadingMessages = true
+        defer {
+            if jumpLoad == load { jumpLoad = nil }
+            if presentLoad == load { presentLoad = nil }
+            loadsUnderWay.remove(load)
+            loadingMessages = loadsUnderWay.contains { $0 >= firstLoadThatCounts }
+            // (No rows and no answer either: that is no empty chat. A send of
+            // ours is no row of the server's.)
+            if load >= firstLoadThatCounts, channel.id == selectedChannel?.id, Self.newest(of: messages) != nil { openFromServer = true }
+        }
+        let loadedThen = Set(messages.map(\.id))
         // Whatever this loads replaces the rows a buffered older page was
         // fetched to go in front of.
         invalidateOlderPrefetch()
@@ -3236,14 +3420,36 @@ final class AppStore: ObservableObject {
         let gapEpoch = tailGapEpoch
         do {
             let fetched = try await api.messages(channelId: channel.id, limit: 50, around: jumpId)
-            guard channel.id == selectedChannel?.id else { return }
+            guard channel.id == selectedChannel?.id, load >= firstLoadThatCounts else { return true }
+            // (What was asked for before this has nothing newer to say.)
+            firstLoadThatCounts = load
             // A jump's window ends about 25 rows past the target, so it may
             // stop short of the newest (see openWindowIsGapped).
             let gapped = jumpId.map {
                 !aroundWindowReachesNewest(fetched, around: $0, limit: 50, channelId: channel.id)
             } ?? false
             let wasGapped = openWindowIsGapped
-            let merged = installWindow(fetched, in: channel, keepingNewer: !gapped)
+            var olderStay = false
+            if jumpId == nil, !replacing, !oldMessageList {
+                // (Another catch-up has just made it one, for a reader who is
+                // up there.)
+                if wasGapped { return true }
+                let joins = !Self.latestLeavesGap(wholeRows, latest: fetched, pageSize: 50, kept: withoutExpired(fetched))
+                if !joins, readerIsAbove(fetched) {
+                    stopShortOfPresent(channel, before: fetched)
+                    return true
+                }
+                // (A page that isn't full goes back to the very first message:
+                // what is loaded from before it is gone from the server.)
+                olderStay = joins && readerIsInHistory && fetched.count >= 50
+            }
+            let hadMore = hasMoreMessages
+            let merged = installWindow(fetched, in: channel, loadedThen: gapped ? nil : loadedThen, keepingOlder: olderStay)
+            openFromServer = true
+            if gapped { openWholeUpTo = nil } else { reachedPresent(Self.newest(of: fetched), load: load) }
+            setOpenWindowGap(gapped, endingAt: fetched)
+            // (Past a gap nothing is read before it is loaded.)
+            if !gapped { markChannelRead(channel) }
             // The latest window: the loaded rows reach the server's newest
             // again. A jump's window may not: mark it until a latest-window
             // fetch tops it up (kept for every jump window, even one that
@@ -3254,7 +3460,6 @@ final class AppStore: ObservableObject {
             } else {
                 tailGappedChannelIds.insert(channel.id)
             }
-            setOpenWindowGap(gapped, endingAt: fetched)
             // The present replaced a gapped window (Jump to present, a send
             // from it, a reconnect's reload): the reader's place in it is
             // gone with its rows, so the list lands at the bottom. A jump
@@ -3278,6 +3483,8 @@ final class AppStore: ObservableObject {
             // never started.
             if let jumpId {
                 hasMoreMessages = Self.aroundWindowHasOlder(fetched, around: jumpId, limit: 50)
+            } else if olderStay {
+                hasMoreMessages = hadMore
             } else {
                 hasMoreMessages = fetched.count >= 50
             }
@@ -3286,7 +3493,7 @@ final class AppStore: ObservableObject {
             if let jumpId { pendingScrollAnchorId = jumpId }
             // Notification tap into a guild channel — prefill a reply to the
             // message we deep-linked to, now that it's loaded.
-            if let replyId = pendingReplyMessageId {
+            if let replyId = pendingReplyMessageId, replyId == jumpId {
                 pendingReplyMessageId = nil
                 if let m = messages.first(where: { $0.id == replyId }) { replyingTo = m }
             }
@@ -3308,7 +3515,8 @@ final class AppStore: ObservableObject {
                knownLatest.allSatisfy(\.isNumber),
                snowflakeGreater(knownLatest, than: after),
                let newer = try? await api.messages(channelId: channel.id, limit: 50, after: after),
-               channel.id == selectedChannel?.id {
+               channel.id == selectedChannel?.id, load >= firstLoadThatCounts, !openWindowIsGapped,
+               messages.contains(where: { $0.id == after }) {
                 // Nothing live past the newest loaded row: the newer id the
                 // store knows was deleted or disappeared before this device
                 // loaded it (in a group DM, another member's read started the
@@ -3321,11 +3529,13 @@ final class AppStore: ObservableObject {
                     moveLastMessageBack(channel.id, from: knownLatest, to: after)
                 }
                 let shown = Set(messages.map { $0.id })
-                for m in newer.sorted(by: { $0.createdAt < $1.createdAt }) { upsert(m) }
+                for m in newer.sorted(by: Message.olderFirst) { upsert(m) }
                 decryptVisible()
                 ackCaughtUpRows(channel, shownBefore: shown)
             }
         } catch {
+            // (Void: the load that counts has its own answer.)
+            guard load >= firstLoadThatCounts else { return true }
             // Access to the open channel was revoked (made private / deleted)
             // out from under us — the server denies the read. Pop out so its
             // stale on-screen history isn't left readable. (Defense-in-depth on
@@ -3344,19 +3554,36 @@ final class AppStore: ObservableObject {
                 // stays on screen and nothing retried until the 12s poll: the
                 // "I opened the chat and the new messages aren't there" gap.
                 // Retry shortly (twice), guarded on this channel still being
-                // open. reconcileOpenChannel falls back to a full load when
-                // nothing is loaded yet, and upserts are dedup-safe.
+                // open. reconcileOpenChannel does a full load when nothing is
+                // loaded yet. Otherwise the newest page, not what came after
+                // the newest row: that one may have come in live, past a hole
+                // this load was to fill.
+                //
+                // A jump (a tapped notification, on that same waking radio)
+                // stays one: whichever load comes next takes it along. With
+                // rows on screen only so long: every catch-up waits for it.
                 let cid = channel.id
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    guard let self, self.selectedChannel?.id == cid else { return }
-                    await self.reconcileOpenChannel()
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                    guard self.selectedChannel?.id == cid else { return }
-                    await self.reconcileOpenChannel()
+                if let jumpId, pendingJump == nil { pendingJump = (cid, jumpId) }
+                guard retryingLoadOf != cid else { return true }
+                retryingLoadOf = cid
+                Task {
+                    defer { if retryingLoadOf == cid { retryingLoadOf = nil } }
+                    for pause in [1_500_000_000, 2_500_000_000] as [UInt64] {
+                        try? await Task.sleep(nanoseconds: pause)
+                        guard selectedChannel?.id == cid else { return }
+                        if pendingJump?.channelId == cid {
+                            await loadMessages(channel)
+                        } else if messages.isEmpty {
+                            await reconcileOpenChannel()
+                        } else {
+                            await refreshOpenChannelLatest()
+                        }
+                    }
+                    if let jumpId, pendingJump?.messageId == jumpId, !messages.isEmpty { pendingJump = nil }
                 }
             }
         }
+        return true
     }
 
     /// Rows per page of older (and newer) history. The server's maximum
@@ -3425,9 +3652,12 @@ final class AppStore: ObservableObject {
     /// didn't: a buffered page that is already fetched is taken without a
     /// suspension, so loadingOlder goes true and back in one main-actor turn.
     @discardableResult
-    func loadOlderMessages() async -> Bool? {
+    func loadOlderMessages(_ count: Int? = nil, forOldList: Bool = true) async -> Bool? {
+        let count = count ?? Self.historyPageSize
+        // (Not a failed send of ours, which may stand in front of all others:
+        // the server knows no such message.)
         guard let channel = selectedChannel, !loadingOlder, !loadingMessages,
-              hasMoreMessages, let oldest = messages.first else { return nil }
+              hasMoreMessages, let oldest = messages.first(where: { $0.id.allSatisfy(\.isNumber) }) else { return nil }
         loadingOlder = true
         defer { loadingOlder = false }
         let older: [Message]
@@ -3435,31 +3665,65 @@ final class AppStore: ObservableObject {
             older = buffered
         } else {
             do {
-                older = try await api.messages(channelId: channel.id, limit: Self.historyPageSize, before: oldest.id)
+                older = try await api.messages(channelId: channel.id, limit: count, before: oldest.id)
             } catch {
-                errorText = (error as? APIError)?.message ?? error.localizedDescription
+                // (The new list asks again as the reader goes on. They are
+                // told once.)
+                if forOldList || olderFailedAt != oldest.id {
+                    errorText = (error as? APIError)?.message ?? error.localizedDescription
+                }
+                olderFailedAt = oldest.id
                 return false
             }
         }
+        olderFailedAt = nil
         // The rows this page goes in front of must still be the ones loaded.
         // Replaced while it was in flight (a jump, a reload, Jump to present),
         // they start somewhere else: put in front of them, the page would
         // leave a hole between the two that no paging reaches (Android's
         // Disappearing.prependOlderPage).
-        guard channel.id == selectedChannel?.id, messages.first?.id == oldest.id else { return false }
+        guard channel.id == selectedChannel?.id,
+              messages.first(where: { $0.id.allSatisfy(\.isNumber) })?.id == oldest.id else { return false }
         if older.isEmpty { hasMoreMessages = false; return false }
-        let sorted = older.sorted { $0.createdAt < $1.createdAt }
+        let sorted = older.sorted(by: Message.olderFirst)
         let existing = Set(messages.map { $0.id })
         let fresh = withoutExpired(sorted.filter { !existing.contains($0.id) })
         if fresh.isEmpty { hasMoreMessages = false; return false }
-        pendingScrollAnchorId = oldest.id
-        messages.insert(contentsOf: fresh, at: 0)
-        hasMoreMessages = older.count >= Self.historyPageSize
+        if forOldList { pendingScrollAnchorId = oldest.id }
+        if messages.first?.id == oldest.id {
+            messages.insert(contentsOf: fresh, at: 0)
+        } else {
+            messages = (fresh + messages).sorted(by: Message.olderFirst)
+        }
+        hasMoreMessages = older.count >= count
         decryptVisible()
-        if hasMoreMessages, let next = messages.first, next.id.allSatisfy(\.isNumber) {
+        if forOldList, hasMoreMessages, let next = messages.first, next.id.allSatisfy(\.isNumber) {
             startOlderPrefetch(channelId: channel.id, beforeId: next.id)
         }
         return true
+    }
+
+    /// The next page for the chat's list (ChatList), which asks as the reader
+    /// gets near the end of what is loaded, and only then: nothing is fetched
+    /// for later. nil: not asked.
+    func pageOlder(in channelId: String) async -> Bool? {
+        guard selectedChannel?.id == channelId else { return false }
+        return await loadOlderMessages(Self.pageSize, forOldList: false)
+    }
+
+    func pageNewer(in channelId: String) async -> Bool? {
+        guard selectedChannel?.id == channelId else { return false }
+        guard !loadingNewer, !loadingMessages else { return nil }
+        return await loadNewerMessages(Self.pageSize)
+    }
+
+    private static let pageSize = 50
+
+    /// The list took the reader to the row they asked for.
+    func finishJump(to id: String) {
+        guard pendingScrollAnchorId == id else { return }
+        pendingScrollAnchorId = nil
+        pendingScrollAnchorCentered = false
     }
 
     /// Drop the open conversation's rows before `id`, keeping it and every
@@ -3522,19 +3786,23 @@ final class AppStore: ObservableObject {
     /// again, and what it brought in is read. Returns whether rows went in
     /// (in the caller's main-actor turn, before the list has laid them out).
     @discardableResult
-    func loadNewerMessages() async -> Bool {
+    func loadNewerMessages(_ count: Int? = nil) async -> Bool {
+        let count = count ?? Self.historyPageSize
         guard let channel = selectedChannel, openWindowIsGapped, !loadingNewer, !loadingMessages,
               let after = gappedWindowEndId else { return false }
         loadingNewer = true
         defer { loadingNewer = false }
         let gapEpoch = tailGapEpoch
-        guard let newer = try? await api.messages(channelId: channel.id, limit: Self.historyPageSize, after: after),
+        loadsBegun += 1
+        let load = loadsBegun
+        guard let newer = try? await api.messages(channelId: channel.id, limit: count, after: after),
               channel.id == selectedChannel?.id, openWindowIsGapped,
               // The window it continues is still the one loaded (not
               // replaced, and not extended by another page meanwhile).
               gappedWindowEndId == after else { return false }
+        let reachesPresent = newer.count < count
         let shown = Set(messages.map { $0.id })
-        let fresh = withoutExpired(newer.sorted { $0.createdAt < $1.createdAt }
+        let fresh = withoutExpired(newer.sorted(by: Message.olderFirst)
             .filter { !shown.contains($0.id) })
         if !fresh.isEmpty {
             // Added then sorted: a send of ours at the window's end (in
@@ -3542,12 +3810,13 @@ final class AppStore: ObservableObject {
             // failed) stays below the rows that came before it.
             var next = messages
             next.append(contentsOf: fresh)
-            next.sort { $0.createdAt < $1.createdAt }
+            next.sort(by: Message.olderFirst)
             messages = next
             decryptVisible()
         }
-        if newer.count < Self.historyPageSize {
+        if reachesPresent {
             setOpenWindowGap(false, endingAt: [])
+            reachedPresent(Self.newest(of: newer) ?? after, load: load)
             noteTailReached(channel.id, epoch: gapEpoch)
         } else {
             // Still short of the present: the gap now starts after this page.
@@ -3564,14 +3833,13 @@ final class AppStore: ObservableObject {
     /// "Jump to present", a send from the window, a push tap for a new
     /// message. loadMessages does the replace (sends in flight stay), clears
     /// the gap and bumps presentWindowToken, which lands the list at the
-    /// bottom. Then the open conversation is read, as an open reads it: the
-    /// messages held back below the gap are on screen now.
+    /// bottom.
     func loadLatestWindow() async {
         guard let channel = selectedChannel else { return }
-        pendingJumpMessageId = nil
-        await loadMessages(channel)
-        guard channel.id == selectedChannel?.id, !openWindowIsGapped else { return }
-        markChannelRead(channel)
+        pendingJump = nil
+        voidLoads()
+        dropReplyJump()
+        await loadMessages(channel, replacing: true)
     }
 
     /// Sending from a gapped window: the message goes to the end of the
@@ -3579,8 +3847,34 @@ final class AppStore: ObservableObject {
     /// (concurrently — the send's optimistic row is kept by the replace and
     /// lands at the bottom of the latest page). Discord and Slack do the same.
     private func leaveGappedWindow(toSendIn channel: Channel) {
-        guard openWindowIsGapped, channel.id == selectedChannel?.id, !loadingMessages else { return }
-        Task { await loadLatestWindow() }
+        if channel.id == selectedChannel?.id { headForPresent() }
+    }
+
+    /// The reader goes to the end of the chat. What was still to take them
+    /// elsewhere no longer counts, and a window that stops short of the end
+    /// gives way to the newest page. (Which may be on its way already.)
+    func headForPresent() {
+        guard openWindowIsGapped else { return dropJumps() }
+        dropReplyJump()
+        pendingJump = nil
+        if presentLoad == nil { Task { await loadLatestWindow() } }
+    }
+
+    /// The reader goes to a message that is loaded, and there they stay.
+    private func showLoaded(_ id: String, centered: Bool = false) {
+        dropJumps()
+        pendingScrollAnchorCentered = centered
+        pendingScrollAnchorId = id
+    }
+
+    /// Nothing that is still loading is to take the reader elsewhere. (It may
+    /// have been this open's only load: another one takes its place.)
+    private func dropJumps() {
+        dropReplyJump()
+        pendingJump = nil
+        guard jumpLoad != nil || presentLoad != nil, let channel = selectedChannel else { return }
+        voidLoads()
+        Task { await loadMessages(channel) }
     }
 
     /// Whether a window fetched `around` a message reaches the conversation's
@@ -3622,37 +3916,42 @@ final class AppStore: ObservableObject {
     /// expiresAt) can't wipe them; rows whose deadline passed are dropped
     /// even if the sweep hasn't run yet.
     ///
-    /// `keepingNewer`: the window reaches the present, so rows that arrived
-    /// over the gateway while the fetch was in flight stay. Below a window
-    /// that stops short they would sit under a gap nothing fills.
+    /// `loadedThen`: the rows there were when this window was asked for. What
+    /// has come in since stays below it; of the others, whatever the window
+    /// doesn't hold is gone from the server. nil: the window stops short of
+    /// the present. Below it, new rows would sit under a gap nothing fills.
     @discardableResult
-    private func installWindow(_ page: [Message], in channel: Channel, keepingNewer: Bool) -> [Message] {
-        var merged = withoutExpired(page.sorted { $0.createdAt < $1.createdAt })
+    private func installWindow(_ page: [Message], in channel: Channel, loadedThen: Set<String>?,
+                               keepingOlder: Bool = false) -> [Message] {
+        var merged = withoutExpired(page.sorted(by: Message.olderFirst))
         // Keep anything that arrived over the gateway while the fetch was
         // in flight (it's in `messages` but not in the page) — replacing
         // the array outright dropped those rows.
         let fetchedIds = Set(merged.map { $0.id })
-        // Keep ONLY genuinely concurrent gateway arrivals — rows NEWER than
-        // the newest fetched message. With the per-channel cache now seeding
-        // `messages`, older seed rows must not be re-merged here, or a message
-        // deleted while the channel was closed (the delete event only mutates
-        // an OPEN channel) would resurrect. The seed paints instantly; this
-        // refresh replaces it with server truth for the latest window.
-        let cutoff = merged.last?.createdAt
+        // Keep ONLY genuinely concurrent gateway arrivals. With the
+        // per-channel cache now seeding `messages`, seed rows must not be
+        // re-merged here, or a message deleted while the channel was closed
+        // (the delete event only mutates an OPEN channel) would resurrect.
+        // The seed paints instantly; this refresh replaces it with server
+        // truth for the latest window.
+        // (From further up than the page goes nothing stays, unless the reader
+        // is there: a catch-up that ended before this page began leaves a
+        // hole between the two.)
+        let start = page.map(\.id).min(by: { snowflakeGreater($1, than: $0) })
+        let whole = keepingOlder ? Set(wholeRows.map(\.id)) : []
         let live = messages.filter {
             $0.channelId == channel.id && !fetchedIds.contains($0.id)
                 // ALWAYS keep in-flight / failed optimistic sends (sendState
-                // != nil), regardless of the createdAt cutoff — otherwise a
-                // resume-triggered refresh landing while a placeholder is
-                // on screen could drop it (a whole-second placeholder
-                // timestamp string-compares as older than a same-second
-                // server row with millis), making the send silently vanish.
+                // != nil) — otherwise a resume-triggered refresh landing
+                // while a placeholder is on screen could drop it, making the
+                // send silently vanish.
                 && ($0.sendState != nil
-                    || (keepingNewer && (cutoff == nil || $0.createdAt > cutoff!)))
+                    || (start.map { [id = $0.id] in snowflakeGreater($0, than: id) } == true
+                        ? whole.contains($0.id) : loadedThen?.contains($0.id) == false))
         }
         if !live.isEmpty {
             merged.append(contentsOf: withoutExpired(live))
-            merged.sort { $0.createdAt < $1.createdAt }
+            merged.sort(by: Message.olderFirst)
         }
         let replaced = messages
         messages = merged
@@ -3670,6 +3969,54 @@ final class AppStore: ObservableObject {
             decrypted = decrypted.filter { !gone.contains($0.key) }
         }
         return merged
+    }
+
+    /// More came while this app was away than the latest `page` holds, and the
+    /// reader is up in the history. They stay where they are: what is loaded
+    /// becomes a window that stops short of the newest message (see
+    /// openWindowIsGapped), from which they read on down, or jump, to it.
+    private func stopShortOfPresent(_ channel: Channel, before page: [Message]) {
+        let serverId: (String) -> Bool = { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
+        guard let first = page.map(\.id).filter(serverId).min(by: { snowflakeGreater($1, than: $0) }) else { return }
+        // What came in live since the connection is back lies past the gap.
+        let whole = Set(wholeRows.map(\.id))
+        messages.removeAll { serverId($0.id) && !(whole.contains($0.id) && snowflakeGreater(first, than: $0.id)) }
+        openWholeUpTo = nil
+        tailGappedChannelIds.insert(channel.id)
+        setOpenWindowGap(true, endingAt: messages)
+        openWindowNewerCount = page.filter { $0.authorId != currentUserId }.count
+    }
+
+    /// A new connection: nothing says what was missed before it.
+    private func doubtRows() {
+        doubtLoadsUnderWay()
+        for (id, rows) in messageCache where wholeUpTo[id] == nil && id != selectedChannel?.id {
+            wholeUpTo[id] = Self.newest(of: rows)
+        }
+        if openWholeUpTo == nil, !openWindowIsGapped { openWholeUpTo = Self.newest(of: messages) }
+    }
+
+    /// The loaded rows without those that may lie past missing ones.
+    private var wholeRows: [Message] {
+        guard let last = openWholeUpTo else { return messages }
+        return messages.filter { $0.id.allSatisfy(\.isNumber) && !snowflakeGreater($0.id, than: last) }
+    }
+
+    /// The rows are whole up to `newest`, which was the chat's newest message
+    /// when `load` was asked for. (In doubt, whatever came after it is asked
+    /// for at once.)
+    private func reachedPresent(_ newest: String?, load: Int) {
+        openWholeUpTo = load > doubtedLoads ? nil : newest
+        if openWholeUpTo != nil { Task { await reconcileOpenChannel() } }
+    }
+
+    /// Something isn't shown now that a load already under way may have been
+    /// answered without.
+    private func doubtLoadsUnderWay() { doubtedLoads = loadsBegun }
+
+    private static func newest(of rows: [Message]) -> String? {
+        rows.lazy.map(\.id).filter { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
+            .max(by: { snowflakeGreater($1, than: $0) })
     }
 
     /// Mark (or clear) the open window as gapped, with where the gap starts:
@@ -3694,6 +4041,7 @@ final class AppStore: ObservableObject {
         setOpenWindowGap(false, endingAt: [])
         openWindowNewerCount = 0
         loadingNewer = false
+        olderFailedAt = nil
         pendingScrollAnchorCentered = false
         highlightClearTask?.cancel()
         highlightClearTask = nil
@@ -3715,13 +4063,17 @@ final class AppStore: ObservableObject {
     }
 
     /// Rows back from the newest beyond which a LOADED reply target is
-    /// reached through a fresh window around it instead of in place. Landing
+    /// reached through a fresh window around it instead of in place, with the
+    /// old message list only (ChatList goes to any loaded row). Landing
     /// on a row in the lazy part of the list makes everything from it down
     /// eager (MessageListView.restoreAnchor), so hundreds of rows back that
     /// is hundreds of rows built and measured at once.
     private static let jumpInPlaceMaxRowsBack = 160
-    /// A reply jump's fetch is in flight: a second tap waits for it.
-    private var replyJumpInFlight = false
+    /// The message the reader tapped (a quote, a notification) and that isn't
+    /// loaded yet. Another one, a trip to the end, a send or another chat lets
+    /// go of it: it would take them away again.
+    private var replyJumpTo: String?
+    func dropReplyJump() { replyJumpTo = nil }
 
     /// A tap on a reply's quote: show the message it answers.
     ///  • Loaded (and not too far back): centre it and wash it.
@@ -3734,26 +4086,29 @@ final class AppStore: ObservableObject {
     func jumpToMessage(_ id: String) {
         guard let channel = selectedChannel else { return }
         if let index = messages.firstIndex(where: { $0.id == id }),
-           messages.count - index <= Self.jumpInPlaceMaxRowsBack {
-            pendingScrollAnchorCentered = true
-            pendingScrollAnchorId = id
+           !oldMessageList || messages.count - index <= Self.jumpInPlaceMaxRowsBack {
+            showLoaded(id, centered: true)
             flashMessage(id)
             return
         }
-        guard !replyJumpInFlight, !loadingMessages else { return }
-        replyJumpInFlight = true
+        guard replyJumpTo != id else { return }
+        replyJumpTo = id
+        let loadedThen = Set(messages.map(\.id))
+        loadsBegun += 1
+        let load = loadsBegun
         Task {
-            defer { replyJumpInFlight = false }
             let presenceBefore = presenceSnapshot()
             let fetched: [Message]
             do {
                 fetched = try await api.messages(channelId: channel.id, limit: 50, around: id)
             } catch {
+                guard replyJumpTo == id else { return }
+                replyJumpTo = nil
                 errorText = (error as? APIError)?.message ?? error.localizedDescription
                 return
             }
-            // A jump or a reload that started meanwhile owns the rows.
-            guard channel.id == selectedChannel?.id, !loadingMessages else { return }
+            guard replyJumpTo == id, channel.id == selectedChannel?.id else { return }
+            replyJumpTo = nil
             // `around` a deleted or expired message still returns its
             // neighbours, just not the message itself.
             guard fetched.contains(where: { $0.id == id }), !isExpiredLocally(id) else {
@@ -3767,13 +4122,18 @@ final class AppStore: ObservableObject {
                 return
             }
             invalidateOlderPrefetch()
-            pendingJumpMessageId = nil
+            // The newest page a new connection asked for doesn't replace it.
+            voidLoads()
+            pendingJump = nil
             let gapped = !aroundWindowReachesNewest(fetched, around: id, limit: 50, channelId: channel.id)
-            let merged = installWindow(fetched, in: channel, keepingNewer: !gapped)
+            let merged = installWindow(fetched, in: channel, loadedThen: gapped ? nil : loadedThen)
+            openFromServer = true
+            if gapped { openWholeUpTo = nil } else { reachedPresent(Self.newest(of: fetched), load: load) }
             // Marked like any jump's window in loadMessages (the read-state
             // rollback guard), until a latest-window fetch tops it up.
             tailGappedChannelIds.insert(channel.id)
             setOpenWindowGap(gapped, endingAt: fetched)
+            if !gapped { markChannelRead(channel) }
             seedPresence(merged.compactMap { $0.author }, before: presenceBefore)
             hasMoreMessages = Self.aroundWindowHasOlder(fetched, around: id, limit: 50)
             decryptVisible()
@@ -3806,35 +4166,45 @@ final class AppStore: ObservableObject {
         // timer gap, so the intended second safety-net reconcile still fires;
         // the +4s call, a later RESUMED, and the 12s poll all fall outside and
         // still run — the safety net is intact.
-        if reconcileInFlight { return }
+        //
+        // Nor in a window around an older message: "newer than the newest
+        // loaded" is the gap, not a catch-up. Filling it 50 rows a tick —
+        // each chunk followed down by a reader sitting at the window's bottom
+        // — was the chat that kept scrolling on its own after opening an old
+        // notification. The reader pages it in (loadNewerMessages) or jumps
+        // to the present.
+        if reconcileInFlight || openWindowIsGapped { return }
         if Date().timeIntervalSince(lastReconcileAt) < 1.2 { return }
         reconcileInFlight = true
         defer { reconcileInFlight = false; lastReconcileAt = Date() }
         // Cursor on the newest SERVER-confirmed message (a numeric snowflake);
         // skip optimistic placeholders, whose ids are send nonces the server
         // can't page from. The greatest id, not the last row: a row out of
-        // order must never move the cursor back. Nothing loaded yet → a
-        // normal load instead.
-        guard let afterId = messages.lazy.map(\.id).filter({ $0.allSatisfy(\.isNumber) })
-            .max(by: { snowflakeGreater($1, than: $0) }) else {
+        // order must never move the cursor back. (After a new connection the
+        // last one nothing is missing before: see wholeUpTo.) Nothing loaded
+        // yet → a normal load instead.
+        guard let afterId = Self.newest(of: wholeRows) ?? Self.newest(of: messages) else {
             let shown = Set(messages.map { $0.id })
             await loadMessages(channel)
             ackCaughtUpRows(channel, shownBefore: shown)
             return
         }
-        // A window around an older message: "newer than the newest loaded" is
-        // the gap, not a catch-up. Filling it 50 rows a tick — each chunk
-        // followed down by a reader sitting at the window's bottom — was the
-        // chat that kept scrolling on its own after opening an old
-        // notification. The reader pages it in (loadNewerMessages) or jumps
-        // to the present.
-        if openWindowIsGapped { return }
+        loadsBegun += 1
+        let load = loadsBegun
         do {
             let newer = try await api.messages(channelId: channel.id, limit: 50, after: afterId)
-            // (Or became one while this was in flight: a jump replaced the rows.)
-            guard channel.id == selectedChannel?.id, !newer.isEmpty, !openWindowIsGapped else { return }
+            // (Or became one while this was in flight. And if the rows were
+            // replaced, these may not be the next ones any more.)
+            guard channel.id == selectedChannel?.id, !openWindowIsGapped,
+                  messages.contains(where: { $0.id == afterId }) else { return }
+            if newer.count < 50 {
+                reachedPresent(Self.newest(of: newer) ?? afterId, load: load)
+            } else {
+                openWholeUpTo = Self.newest(of: newer)
+            }
+            guard !newer.isEmpty else { return }
             let shown = Set(messages.map { $0.id })
-            for m in newer.sorted(by: { $0.createdAt < $1.createdAt }) { upsert(m) }
+            for m in newer.sorted(by: Message.olderFirst) { upsert(m) }
             ackCaughtUpRows(channel, shownBefore: shown)
         } catch {
             // Best-effort background refresh — don't surface a toast.
@@ -3861,18 +4231,28 @@ final class AppStore: ObservableObject {
         // Don't fight an in-progress deep-link jump to an OLD message (that
         // loads a window AROUND the id); a latest-window merge would append a
         // disjoint block and yank the view. Every other case wants the latest.
-        if pendingJumpMessageId != nil { return }
+        if pendingJump?.channelId == channel.id || jumpLoad != nil { return }
         // The same for a window around an older message that is already
         // loaded (openWindowIsGapped): the reader is reading it, and the
         // latest page merged below it would sit under a hole nothing fills.
         // Its "Jump to present" (or a send) brings the present in.
         if openWindowIsGapped { return }
         let gapEpoch = tailGapEpoch
+        let loadedThen = Set(messages.map(\.id))
+        loadsBegun += 1
+        let load = loadsBegun
         guard let latest = try? await api.messages(channelId: channel.id, limit: 50) else { return }
-        guard channel.id == selectedChannel?.id, pendingJumpMessageId == nil, !openWindowIsGapped else { return }
+        guard channel.id == selectedChannel?.id, pendingJump?.channelId != channel.id,
+              jumpLoad == nil, !openWindowIsGapped, load >= firstLoadThatCounts else { return }
+        if !openFromServer { openFromServer = true }
         let shown = Set(messages.map { $0.id })
         let kept = withoutExpired(latest)
-        if Self.latestLeavesGap(messages, latest: latest, pageSize: 50, kept: kept) {
+        let leavesGap = Self.latestLeavesGap(wholeRows, latest: latest, pageSize: 50, kept: kept)
+        if leavesGap, readerIsAbove(latest) {
+            stopShortOfPresent(channel, before: latest)
+            return
+        }
+        if leavesGap {
             // More than a page was missed (a long suspension in a busy
             // channel): merged, the page would sit above the loaded rows
             // with a hole between them that no paging reaches — older paging
@@ -3881,13 +4261,16 @@ final class AppStore: ObservableObject {
             // paging walks back from the page into what was missed, and land
             // the list on it. Android's Disappearing.latestLeavesGap.
             invalidateOlderPrefetch()
-            installWindow(latest, in: channel, keepingNewer: true)
+            firstLoadThatCounts = load
+            installWindow(latest, in: channel, loadedThen: loadedThen)
             hasMoreMessages = true
             decryptVisible()
-            presentWindowToken &+= 1
+            // (ChatList knows whether its reader is at the end.)
+            if oldMessageList { presentWindowToken &+= 1 }
         } else {
-            for m in latest.sorted(by: { $0.createdAt < $1.createdAt }) { upsert(m) }
+            for m in latest.sorted(by: Message.olderFirst) { upsert(m) }
         }
+        reachedPresent(Self.newest(of: latest), load: load)
         noteTailReached(channel.id, epoch: gapEpoch)
         ackCaughtUpRows(channel, shownBefore: shown)
     }
@@ -3958,10 +4341,11 @@ final class AppStore: ObservableObject {
 
     /// Mark a channel read up to its newest known message and ack server-side.
     /// Held (not dropped) while the app isn't active or is under the app
-    /// lock, or while a locked DM's read would start disappearing timers;
-    /// setAppActive(true), noteAppUnlocked and unlockE2EE replay it.
+    /// lock, while another page covers the chat, or while a locked DM's read
+    /// would start disappearing timers; setAppActive(true), noteAppUnlocked,
+    /// the chat's reappearance and unlockE2EE replay it.
     func markChannelRead(_ channel: Channel) {
-        guard readsCountAsSeen, !readWouldStartUnseenTimers(channel) else {
+        guard readsCountAsSeen, isShowingMessages(of: channel), !readWouldStartUnseenTimers(channel) else {
             heldAckChannelIds.insert(channel.id)
             return
         }
@@ -3975,10 +4359,11 @@ final class AppStore: ObservableObject {
         // Use the newest CONFIRMED (numeric-id) message — an in-flight optimistic
         // send carries a UUID nonce as its id, which must never be written to
         // readStates or POSTed as the ack messageId. Mirrors reconcileOpenChannel.
-        let newestConfirmed = channel.id == selectedChannel?.id
-            ? messages.last(where: { $0.id.allSatisfy(\.isNumber) })?.id
-            : nil
-        let newest = newestConfirmed ?? channel.lastMessageId
+        // (Nor what this app knows of but couldn't load yet. If the server
+        // has no messages left, the one the list names is gone.)
+        let open = channel.id == selectedChannel?.id
+        let newestConfirmed = open ? messages.last(where: { $0.id.allSatisfy(\.isNumber) })?.id : nil
+        let newest = newestConfirmed ?? (open && !openFromServer ? nil : channel.lastMessageId)
         guard let last = newest, !last.isEmpty else { return }
         if let rs = readStates[channel.id], rs.lastMessageId == last, (rs.mentionCount ?? 0) == 0 {
             // Nothing new for the marker. But only an ack starts a
@@ -4124,7 +4509,7 @@ final class AppStore: ObservableObject {
     /// True when a channel has messages newer than the user's last ack.
     func isChannelUnread(_ channel: Channel) -> Bool {
         guard let last = channel.lastMessageId, !last.isEmpty else { return false }
-        if channel.id == selectedChannel?.id { return false }
+        if isShowingMessages(of: channel) { return false }
         guard let rs = readStates[channel.id], let read = rs.lastMessageId, !read.isEmpty else {
             return true
         }
@@ -5264,7 +5649,7 @@ final class AppStore: ObservableObject {
         // already cleared → message vanished with no bubble.
         guard !content.isEmpty else { return }
         noteInteraction()
-        let nonce = resendNonce ?? UUID().uuidString
+        let nonce = resendNonce ?? newNonce()
         leaveGappedWindow(toSendIn: channel)
 
         // For E2EE DMs, encrypt before sending; remember the plaintext so the
@@ -5439,7 +5824,7 @@ final class AppStore: ObservableObject {
     func sendSticker(_ sticker: Sticker) async {
         guard let channel = selectedChannel else { return }
         if channel.isE2EE { errorText = "Stickers aren't available in encrypted channels."; return }
-        let nonce = UUID().uuidString
+        let nonce = newNonce()
         leaveGappedWindow(toSendIn: channel)
         sendsWithoutPlaceholder += 1
         defer { sendsWithoutPlaceholder -= 1 }
@@ -5656,7 +6041,7 @@ final class AppStore: ObservableObject {
         isResend: Bool = false
     ) async -> Bool {
         guard !attachments.isEmpty else { return false }
-        let nonce = chosenNonce ?? UUID().uuidString
+        let nonce = chosenNonce ?? newNonce()
         leaveGappedWindow(toSendIn: channel)
         // The reply showing when Send was tapped. Text can be sent while this
         // upload runs, and that send takes (and clears) `replyingTo` or the
@@ -6098,7 +6483,7 @@ final class AppStore: ObservableObject {
     @discardableResult
     func sendVoiceMessage(fileURL: URL, duration: Int, waveform: String, in channel: Channel) async -> Bool {
         guard let data = try? Data(contentsOf: fileURL) else { errorText = "Couldn't read recording."; return false }
-        let nonce = UUID().uuidString
+        let nonce = newNonce()
         leaveGappedWindow(toSendIn: channel)
         // Read once, as in sendAttachments: text can be sent during the upload.
         let sentReplyId = replyingTo?.id
@@ -6244,11 +6629,15 @@ final class AppStore: ObservableObject {
             guard let victim = messageCacheLRU.first(where: { $0 != selectedChannel?.id }) else { break }
             messageCacheLRU.removeAll { $0 == victim }
             messageCache.removeValue(forKey: victim)
+            wholeUpTo.removeValue(forKey: victim)
             tailGappedChannelIds.remove(victim)
         }
     }
 
+    /// A message of the open chat was deleted. (A page the server read just
+    /// before can't bring it back: see expiryDeadlines.)
     private func removeMessage(id: String) {
+        expiryDeadlines[id] = serverNowDate()
         messages.removeAll { $0.id == id }
         decrypted[id] = nil
         if replyOriginals[id] != nil { replyOriginals[id] = nil }
@@ -6270,7 +6659,8 @@ final class AppStore: ObservableObject {
     /// lacks the field (the viewer's own first page is built before the read
     /// stamps it, MESSAGE_UPDATE broadcasts never carry it) can't wipe a known
     /// deadline. A passed deadline is remembered for `expiryRetain` so a
-    /// refetch racing the server sweep can't bring the row back.
+    /// refetch racing the server sweep can't bring the row back. (A deleted
+    /// message's is the moment it was deleted.)
     private var expiryDeadlines: [String: Date] = [:]
     private let expiryRetain: TimeInterval = 10 * 60
     /// Server clock minus this device's clock, from MESSAGE_EXPIRY's
@@ -6454,7 +6844,7 @@ final class AppStore: ObservableObject {
     /// composer hides the poll button there).
     func sendPoll(question: String, options: [String], multipleChoice: Bool, durationHours: Int) async {
         guard let channel = selectedChannel else { return }
-        let nonce = UUID().uuidString
+        let nonce = newNonce()
         leaveGappedWindow(toSendIn: channel)
         sendsWithoutPlaceholder += 1
         defer { sendsWithoutPlaceholder -= 1 }
@@ -7036,11 +7426,19 @@ final class AppStore: ObservableObject {
     }
 
 
-    /// Best-effort navigation to a mention's channel (works when it's already
-    /// loaded among the current guild's channels or the DM list).
+    /// To a mention's message, in whichever server it is.
     func openMention(_ mention: Mention) {
-        guard let ch = channels.first(where: { $0.id == mention.channelId })
-            ?? dms.first(where: { $0.id == mention.channelId }) else { return }
+        if let ch = channelInMemory(mention.channelId) { openMention(mention, in: ch); return }
+        Task {
+            if let ch = await reachChannel(mention.channelId) {
+                openMention(mention, in: ch)
+            } else {
+                errorText = "Original message isn't available"
+            }
+        }
+    }
+
+    private func openMention(_ mention: Mention, in ch: Channel) {
         // The mention's channel can still be SELECTED without its message list
         // being on screen: opening Mentions resets the stack but keeps
         // selectedChannel. Then nothing would navigate, and the anchor set
@@ -7053,20 +7451,20 @@ final class AppStore: ObservableObject {
         if selectedChannel?.id == ch.id {
             if messages.contains(where: { $0.id == mention.id }) {
                 // Already loaded — just scroll to it.
-                pendingScrollAnchorId = mention.id
+                showLoaded(mention.id)
             } else {
                 // Same channel but the mention is outside the loaded window —
                 // fetch a window AROUND it, then scroll. Drive loadMessages
                 // directly: selectChannel/openChannel is id-guarded and would
                 // NOT reload the already-open channel (leaving a silent no-op).
-                // loadMessages consumes pendingJumpMessageId as the `around:`
+                // loadMessages consumes pendingJump as the `around:`
                 // cursor and sets pendingScrollAnchorId once merged.
-                pendingJumpMessageId = mention.id
+                pendingJump = (ch.id, mention.id)
                 Task { await loadMessages(ch) }
             }
         } else {
             // Land ON the mentioned message: load a window around it, then scroll.
-            pendingJumpMessageId = mention.id
+            pendingJump = (ch.id, mention.id)
             selectChannel(ch)
         }
     }
@@ -8244,7 +8642,7 @@ final class AppStore: ObservableObject {
         if selectedChannel?.id == dm.id, case .messages(let open)? = stack.last, open.id == dm.id {
             showDMs(preservingSelection: true)
             notePokeDMOpened(dm.id)
-            pendingJumpMessageId = nil
+            pendingJump = nil
             Task { await refreshOpenChannelLatest() }
             return
         }
@@ -8406,9 +8804,18 @@ final class AppStore: ObservableObject {
     /// marker our own echo moved. The flag changes nothing outside DMs.
     func forwardMessage(_ message: Message, to channel: Channel) async {
         do {
+            let nonce = newNonce()
             _ = try await api.sendMessage(channelId: channel.id, content: "",
-                                          nonce: UUID().uuidString, forwardFromMessageId: message.id,
+                                          nonce: nonce, forwardFromMessageId: message.id,
                                           notARead: true)
+            if selectedChannel?.id == channel.id {
+                // Into this very chat: it ends with the forward, and that is
+                // where they go, as with any message they send.
+                headForPresent()
+                openSpot = .end
+            } else {
+                sentAhead = nonce
+            }
             selectChannel(channel)
         } catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
     }
@@ -8512,6 +8919,7 @@ final class AppStore: ObservableObject {
             // snapshot on a fresh IDENTIFY — was thrown away. The web client
             // consumes voice_states here too (VOICE_STATES_SET).
             applyReadyVoiceStates(data)
+            doubtRows()
             // Our chosen status may have been changed on another device while
             // this one was away. (Only the choice: READY's `effectiveStatus`
             // can predate this connection's own recompute, whose
@@ -8573,6 +8981,9 @@ final class AppStore: ObservableObject {
                             // no MESSAGE_CREATE acked it (disappearing
                             // countdowns start from the ack).
                             let shown = Set(messages.map { $0.id })
+                            // (A window around an old message stays: whoever
+                            // reads there goes on from it to the present.)
+                            guard !openWindowIsGapped else { return }
                             await loadMessages(c)
                             ackCaughtUpRows(c, shownBefore: shown)
                         } else {
@@ -8583,6 +8994,14 @@ final class AppStore: ObservableObject {
                     // never replayed: re-read the open DM's timer (header
                     // badge, send placeholder).
                     if c.isDM { Task { await refreshDmTimer(c.id) } }
+                } else if let g = selectedGuild {
+                    // Only its list of channels is open: what is new in them
+                    // was missed, too. (Not loadChannels, which opens the
+                    // first one in the wide layout.)
+                    Task {
+                        guard let all = try? await api.channels(guildId: g.id), g.id == selectedGuild?.id else { return }
+                        channels = all.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+                    }
                 }
                 // Presence deltas missed while suspended are unrecoverable
                 // (no resume/replay) — refetch members so guild status dots
@@ -8613,6 +9032,7 @@ final class AppStore: ObservableObject {
                     if cid == selectedChannel?.id, let c = selectedChannel {
                         Task {
                             let shown = Set(messages.map { $0.id })
+                            guard !openWindowIsGapped else { return }
                             await loadMessages(c)
                             ackCaughtUpRows(c, shownBefore: shown)
                         }
@@ -8690,6 +9110,7 @@ final class AppStore: ObservableObject {
                 // it would start a disappearing countdown for a row the
                 // reader can't see. Count it for "Jump to present" instead
                 // (not our own — from another device — nor a quiet notice).
+                doubtLoadsUnderWay()
                 let author = message.authorId ?? message.author?.id
                 if author != currentUserId, !isTimerNotice, !isPetNotice {
                     openWindowNewerCount += 1
@@ -9398,10 +9819,11 @@ final class AppStore: ObservableObject {
                 e2eeEmbedResolving.remove(message.id)
             }
             let incoming = preservingSelfState(message, from: messages[idx])
-            messages[idx] = incoming
+            // (A catch-up brings fifty rows, nearly all as they are.)
+            if incoming != messages[idx] { mutateMessage(at: idx) { $0 = incoming } }
         } else {
             messages.append(message)
-            messages.sort { $0.createdAt < $1.createdAt }
+            messages.sort(by: Message.olderFirst)
         }
         decryptOne(message)
     }
@@ -9607,7 +10029,7 @@ final class AppStore: ObservableObject {
         relockE2EE(channel.id)
         applyE2EEState(channelId: channel.id, enabled: false, salt: nil, verifier: nil)
         if selectedChannel?.id == channel.id {
-            await loadMessages(channel)
+            await loadMessages(channel, replacing: true)
         }
     }
 
