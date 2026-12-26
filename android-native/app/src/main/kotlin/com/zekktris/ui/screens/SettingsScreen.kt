@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -164,7 +165,7 @@ fun SettingsScreen(store: AppStore, state: AppState) {
     }
     BackHandler { store.closeSettings() }
 
-    Column(Modifier.fillMaxSize().background(p.bg0)) {
+    Column(Modifier.fillMaxSize().background(p.bg0).imePadding()) {
         // Header: rounded ink2 back chevron chip + centered title (iOS style).
         Box(Modifier.fillMaxWidth().statusBarsPadding().height(56.dp)) {
             Box(

@@ -202,7 +202,7 @@ fun InviteSheet(store: AppStore, state: AppState, guildId: String, onDismiss: ()
     var error by remember { mutableStateOf<String?>(null) }
 
     BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("INVITE PEOPLE", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
 
             val code = createdCode

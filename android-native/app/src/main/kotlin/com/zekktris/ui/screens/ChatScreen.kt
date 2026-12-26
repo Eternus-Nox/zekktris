@@ -1051,7 +1051,12 @@ private fun DmSettingsSheet(
                     e2eeErr?.let { Text(it, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 12.sp) }
                     PrimaryButton(if (e2eeBusy) "Unlocking…" else "Unlock", enabled = !e2eeBusy && e2eePw.isNotBlank()) {
                         e2eeBusy = true
-                        store.unlockE2EE(channelId, e2eePw) { ok -> e2eeBusy = false; if (ok) e2eePw = "" else e2eeErr = "Wrong password" }
+                        store.unlockE2EE(channelId, e2eePw) { ok ->
+                            e2eeBusy = false
+                            if (ok) e2eePw = "" else e2eeErr = "Wrong password"
+                            // Back to the chat, which can be read now.
+                            if (ok && atPassword) onDismiss()
+                        }
                     }
                 }
                 else -> {
@@ -4737,7 +4742,7 @@ private fun CreatePollSheet(store: AppStore, state: AppState, channelId: String,
     LaunchedEffect(hasArrived) { if (hasArrived) onDismiss() }
 
     BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
             Text("CREATE A POLL", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 11.sp)
             Spacer(Modifier.height(10.dp))
             FilledTextField(question, { question = it.take(300); error = null }, "Ask a question", Modifier.fillMaxWidth())
@@ -4837,8 +4842,8 @@ private fun ScheduleSheet(
         fmt.format(java.util.Date(whenMillis))
     }
 
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
             Text("SCHEDULE MESSAGE", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 11.sp)
             Spacer(Modifier.height(10.dp))
             if (trimmed.isEmpty()) {

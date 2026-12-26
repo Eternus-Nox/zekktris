@@ -450,7 +450,7 @@ private fun NicknameSheet(store: AppStore, state: AppState, user: PublicUser, on
     var err by remember { mutableStateOf<String?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1, opensFully = true) {
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("NICKNAME", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             Text("A nickname only you see, shown in place of ${user.bestName}'s name in direct messages.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 13.sp)
             FilledTextField(text, { text = it.take(32); err = null }, "Nickname", Modifier.fillMaxWidth(), below = 72.dp)
@@ -490,7 +490,7 @@ private fun ReportSheet(onSubmit: suspend (String, String) -> String?, onSent: (
     var err by remember { mutableStateOf<String?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("REPORT USER", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             Text("Reports go to this server's moderators. Choose a reason and describe what happened.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
             REPORT_REASONS.forEach { (value, label) ->
@@ -501,7 +501,7 @@ private fun ReportSheet(onSubmit: suspend (String, String) -> String?, onSent: (
                     Text(label, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp, modifier = Modifier.padding(start = 10.dp))
                 }
             }
-            FilledTextField(details, { details = it.take(1000) }, "Describe what happened", Modifier.fillMaxWidth().height(90.dp), singleLine = false, minLines = 3)
+            FilledTextField(details, { details = it.take(1000) }, "Describe what happened", Modifier.fillMaxWidth().height(90.dp), singleLine = false, minLines = 3, below = 92.dp)
             Text("${details.length}/1000", color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 11.sp, modifier = Modifier.align(Alignment.End))
             err?.let { Text(it, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 12.sp) }
             val ok = reason != null && details.isNotBlank() && !busy

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -28,17 +29,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zekktris.ui.theme.ZkInk
@@ -59,7 +63,8 @@ fun ScreenScaffold(
 ) {
     val p = ZkTheme.palette
     AbyssBackground {
-        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        // It ends above the keyboard, so what the keyboard covers can be scrolled to.
+        Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
             Box(Modifier.fillMaxWidth().height(56.dp)) {
                 Box(
                     Modifier
@@ -114,6 +119,8 @@ fun FilledTextField(
     modifier: Modifier = Modifier,
     singleLine: Boolean = true,
     minLines: Int = 1,
+    /** A longer text scrolls within the box, which stays above the keyboard as a whole. */
+    maxLines: Int = if (singleLine) 1 else 8,
     masked: Boolean = false,
     /** How much of what follows it stays in view as well while one types: its button, say. */
     below: Dp = 12.dp,
@@ -122,19 +129,32 @@ fun FilledTextField(
     val density = LocalDensity.current
     val keyboard = WindowInsets.ime
     val place = remember { BringIntoViewRequester() }
-    var size by remember { mutableStateOf(IntSize.Zero) }
+    var box by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var height by remember { mutableStateOf(0) }
     var isFocused by remember { mutableStateOf(false) }
+    // Whether it was to be seen before the keyboard came. That also comes back
+    // by itself, when a sheet closes: the page stays where it is then, if one
+    // has scrolled on from here.
+    var wasInView by remember { mutableStateOf(true) }
+    fun look() {
+        if (keyboard.getBottom(density) == 0) wasInView = box?.takeIf { it.isAttached }?.boundsInWindow()?.isEmpty == false
+    }
     // By itself, only the line of text comes out from under the keyboard.
     if (isFocused) LaunchedEffect(below) {
-        snapshotFlow { keyboard.getBottom(density) to size }.collectLatest { (height, box) ->
-            if (height > 0) place.bringIntoView(Rect(0f, 0f, box.width.toFloat(), box.height + with(density) { below.toPx() }))
+        snapshotFlow { keyboard.getBottom(density) to height }.collectLatest { (keys, tall) ->
+            // Once the keyboard rests and the page is laid out for it.
+            repeat(2) { withFrameNanos { } }
+            look()
+            val width = box?.size?.width ?: return@collectLatest
+            if (keys > 0 && wasInView) place.bringIntoView(Rect(0f, 0f, width.toFloat(), tall + with(density) { below.toPx() }))
         }
     }
     androidx.compose.foundation.layout.Box(
         modifier
             .bringIntoViewRequester(place)
-            .onSizeChanged { size = it }
-            .onFocusChanged { isFocused = it.hasFocus }
+            .onSizeChanged { height = it.height }
+            .onGloballyPositioned { box = it; look() }
+            .onFocusChanged { isFocused = it.hasFocus; if (isFocused) wasInView = true }
             .clip(RoundedCornerShape(10.dp))
             .background(p.bg3)
             .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -144,6 +164,7 @@ fun FilledTextField(
             onValueChange = onValueChange,
             singleLine = singleLine,
             minLines = minLines,
+            maxLines = maxLines,
             // Password fields: dot-mask + a KeyboardType.Password IME so the text
             // isn't shown and doesn't feed the keyboard's learning/autocorrect.
             visualTransformation = if (masked) androidx.compose.ui.text.input.PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,

@@ -211,7 +211,7 @@ fun GuildSettingsScreen(store: AppStore, state: AppState, guildId: String, onBac
                 SectionLabel("Server name", Modifier.padding(top = 4.dp))
                 FilledTextField(name, { name = it.take(100) }, "Server name", Modifier.fillMaxWidth())
                 SectionLabel("Description")
-                FilledTextField(description, { description = it.take(1000) }, "What's this server about?", Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
+                FilledTextField(description, { description = it.take(1000) }, "What's this server about?", Modifier.fillMaxWidth(), singleLine = false, minLines = 2, maxLines = 5)
                 SectionLabel("Rules")
                 FilledTextField(rules, { rules = it.take(10000) }, "Server rules (shown to new members)", Modifier.fillMaxWidth(), singleLine = false, minLines = 3)
                 PrimaryButton(if (busy) "Saving…" else if (savedFlash && !dirty) "Saved ✓" else "Save changes", enabled = dirty && !busy) {
@@ -345,7 +345,7 @@ fun EditChannelSheet(store: AppStore, state: AppState, channel: Channel, guildId
 
             if (!isCategory) {
                 SectionLabel("Topic")
-                FilledTextField(topic, { topic = it.take(1024) }, "What's this channel about?", Modifier.fillMaxWidth(), singleLine = false, minLines = 2)
+                FilledTextField(topic, { topic = it.take(1024) }, "What's this channel about?", Modifier.fillMaxWidth(), singleLine = false, minLines = 2, maxLines = 5)
 
                 if (categories.isNotEmpty()) {
                     SectionLabel("Category")
