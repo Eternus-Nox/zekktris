@@ -123,8 +123,8 @@ describe.runIf(ready)('the file of a picture', () => {
     const old = new Date(Date.now() - 2 * 3600_000);
     for (const url of [theirs, photo, unused]) await fs.utimes(folder(url), old, old);
     // The connection to the database breaks for one of the sweep's queries.
-    const select = db.select.bind(db);
-    vi.spyOn(db, 'select').mockImplementation(((fields: { url?: unknown }) => {
+    const select = db.selectDistinct.bind(db);
+    vi.spyOn(db, 'selectDistinct').mockImplementation(((fields: { url?: unknown }) => {
       if (fields?.url === schema.users.avatarUrl) throw new Error('CONNECTION_ENDED');
       return select(fields as never);
     }) as never);

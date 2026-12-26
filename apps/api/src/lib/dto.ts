@@ -570,6 +570,9 @@ export interface ChannelDTO {
       purely for UI affordance, the same way Discord shows the
       lock icon next to private channels. */
   restricted?: boolean;
+  /** What the caller may do in the channel, as a bitfield. Only in a
+      server's channel list, never in an event: that goes to everyone. */
+  permissions?: string;
   /** Set when the caller has VIEW_AUDIT_LOG and asked for them. */
   permissionOverrides?: PermissionOverrideDTO[];
   /** Set on DM/group-DM channels only. The list of users on the
@@ -955,7 +958,7 @@ export interface MessageDTO {
    * once a recipient has read it; null until then. NEVER set by toMessage —
    * gateway broadcasts go to the whole DM, and expiresAt minus the timer is
    * the read time. Only per-requester REST responses add it (message list,
-   * single GET; see withExpiresAt in routes/messages.ts), and only where the
+   * single GET; see forRequester in routes/messages.ts), and only where the
    * requester may know the read time. The live value goes out in
    * MESSAGE_EXPIRY.
    */

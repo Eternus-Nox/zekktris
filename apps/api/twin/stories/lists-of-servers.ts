@@ -1,3 +1,4 @@
+import { Permissions as P } from '@zekktris/shared/permissions';
 import type { Story } from '../twin';
 
 const LISTS = [
@@ -90,6 +91,19 @@ const shaken: Story = {
     await get(olga, `/invites/${town.invites[0]}`, { shaken: true });
   },
 };
+
+/** The list names every right of an administrator, though only one bit is set. */
+const inOne: Story = {
+  name: 'servers: administrators of one channel or category',
+  more(world, { channels, area, nick, nora }) {
+    world.override(channels.general, 'member', nick.id, P.ADMINISTRATOR, 0n);
+    world.override(area, 'member', nora.id, P.ADMINISTRATOR, 0n);
+  },
+  async tell({ get, town }) {
+    for (const who of [town.nick, town.nora, town.olga]) await get(who, `/guilds/${town.garden}/channels`);
+  },
+};
+
 /** Alone, for the many requests that nobody may make in a minute. */
 const discoveryShaken: Story = {
   name: 'servers: to join, with something wrong',
@@ -99,4 +113,4 @@ const discoveryShaken: Story = {
   },
 };
 
-export default [looks, closely, pages, discovery, shaken, discoveryShaken];
+export default [looks, closely, pages, discovery, shaken, inOne, discoveryShaken];

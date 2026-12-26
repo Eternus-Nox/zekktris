@@ -430,6 +430,9 @@ export interface Channel {
       lock glyph next to restricted channels in the rail. Optional
       since older API responses may not include the field. */
   restricted?: boolean;
+  /** What the current user may do in this channel, as a decimal bitfield.
+      Like `restricted` only in the answer of listGuildChannels. */
+  permissions?: string;
   /** DM/group-DM channels only. The OTHER recipients (excludes the
       requesting user). Used to render "DM with X" headers without a
       separate user-fetch round-trip. */
@@ -669,7 +672,10 @@ export interface Message {
    * (no duplicate "ghost" bubble when the gateway echo beats the REST
    * response). For a person (not a bot) it is also the send's idempotency
    * key, stored since migration 0139 (messages.client_nonce): a repeat is
-   * answered with the message the first try stored. Absent from the lists.
+   * answered with the message the first try stored. A channel's pages and the
+   * single GET have it on your own messages (servers from before 2026-12-26
+   * never do), search, pins and the other lists on none: a row that has it
+   * need not have been sent just now.
    */
   nonce?: string | null;
   /**

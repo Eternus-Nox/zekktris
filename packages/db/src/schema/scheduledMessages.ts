@@ -65,6 +65,8 @@ export const scheduledMessages = pgTable(
     // Partial — matches migration 0046's `WHERE attempts < 3`, which the
     // worker's claim query depends on. Declared here so a future
     // drizzle-kit generate/push doesn't recreate it without the predicate.
+    // For the deletion of a channel.
+    byChannel: index('scheduled_messages_channel_idx').on(t.channelId),
     dueIdx: index('idx_scheduled_messages_due')
       .on(t.scheduledFor)
       .where(sql`attempts < 3`),

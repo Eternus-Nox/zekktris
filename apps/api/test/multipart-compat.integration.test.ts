@@ -280,6 +280,48 @@ describe('multipartCompat', () => {
   });
 });
 
+describe('parseFormBody', () => {
+  it('takes no more than 20 at a time from one person', async () => {
+    const small = new Hono();
+    small.onError(errorHandler);
+    small.use('*', multipartCompat);
+    small.post('/:who', async (c) => {
+      c.set('userId' as never, BigInt(c.req.param('who')) as never);
+      return c.text(Object.keys(await parseFormBody(c)).join());
+    });
+    /** Its first part is there, and nothing more comes until `end`. */
+    const send = (who: number) => {
+      let end!: () => void;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(Buffer.from('--b\r\nContent-Disposition: form-data; name="a"\r\n\r\nx'));
+          end = () => {
+            controller.enqueue(Buffer.from('\r\n--b--\r\n'));
+            controller.close();
+          };
+        },
+      });
+      const headers = { 'content-type': 'multipart/form-data; boundary=b' };
+      const answer = Promise.resolve(small.request(`/${who}`, { method: 'POST', headers, body, duplex: 'half' } as RequestInit));
+      return { answer, end };
+    };
+    const theirs = Array.from({ length: 20 }, () => send(1));
+    await new Promise((r) => setTimeout(r, 20));
+    const refused = await send(1).answer;
+    expect([refused.status, refused.headers.get('retry-after')]).toEqual([429, '5']);
+    const other = send(2);
+    other.end();
+    expect(await (await other.answer).text()).toBe('a');
+    theirs[0]!.end();
+    expect((await theirs[0]!.answer).status).toBe(200);
+    const next = send(1);
+    next.end();
+    expect((await next.answer).status).toBe(200);
+    for (const one of theirs.slice(1)) one.end();
+    for (const one of theirs) expect((await one.answer).status).toBe(200);
+  });
+});
+
 describe.runIf(dbReady)('multipart uploads through createApp()', () => {
   afterAll(async () => {
     await cleanupAll();
@@ -479,6 +521,9 @@ describe.runIf(dbReady)('multipart uploads through createApp()', () => {
         contentType: `multipart/form-data; x="; boundary=short"; boundary=${long}`,
         body: openPart(long, dashes),
       },
+      // Written another way it is a form all the same.
+      { contentType: `Multipart/Form-Data ; boundary=${long}`, body: openPart(long, dashes) },
+      { contentType: 'multipart/form-data; boundary=""', body: dashes },
       // 256 chars, but over 256 bytes once the parser encodes them as UTF-8.
       ...WIDE_BOUNDARIES.map(({ contentType, boundary }) => ({
         contentType,

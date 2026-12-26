@@ -23,7 +23,7 @@ import { PARTICIPATION_PERMISSIONS } from './permissions';
 /** True when `perms` carries any bit a self-assignable role must not have.
     selfAssignRole grants a flagged role to any member with NO permission or
     hierarchy check, so it may only take part (PARTICIPATION_PERMISSIONS). */
-function carriesPrivilegedBits(perms: bigint): boolean {
+export function carriesPrivilegedBits(perms: bigint): boolean {
   return (perms & ~PARTICIPATION_PERMISSIONS) !== 0n;
 }
 
@@ -330,7 +330,8 @@ export async function reorderRoles(
       targetType: 'role',
       changes: { count: effective.length },
     });
-    return moved;
+    // As they stand in the list.
+    return moved.sort((a, b) => a.position - b.position || (a.id < b.id ? -1 : 1));
   });
 }
 

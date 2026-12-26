@@ -1293,10 +1293,8 @@ export async function approveRequest(parentId: bigint, requestId: bigint) {
 
   let joined: { guildId: bigint; alreadyMember: boolean } | null = null;
   if (req.type === 'friend' && req.targetUserId) {
-    const { sendFriendRequest, notifyFriendRequest } = await import('./relationships');
-    if ((await sendFriendRequest(req.childId, req.targetUserId)) === 'outgoing_request') {
-      void notifyFriendRequest(req.childId, req.targetUserId);
-    }
+    const { sendFriendRequest } = await import('./relationships');
+    await sendFriendRequest(req.childId, req.targetUserId);
   } else if (req.type === 'guild') {
     // Key the join on the STABLE guild id (resolved + stored when the child
     // made the request), NOT the mutable invite code — which may have been

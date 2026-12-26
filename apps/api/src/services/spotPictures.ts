@@ -58,9 +58,9 @@ export async function saveSpotPicture(
   // The name is part of the address that everyone gets. The one on the
   // person's own device is nobody's business.
   const store = (data: Uint8Array<ArrayBuffer>, type: string) =>
-    saveUploadedFile(new File([data], `${spot}.${type}`, { type: `image/${type}` }));
+    saveUploadedFile(new File([data], `${spot}.${type}`, { type: `image/${type}` }), { by: userId });
 
-  const made = await toSpot(bytes, SPOTS[spot], frames > 1);
+  const made = await toSpot(bytes, SPOTS[spot], frames > 1, userId);
   if (made && 'data' in made) return store(new Uint8Array(made.data), 'webp');
   if (made?.left === "can't be read") throw errors.badRequest('That image can’t be read. It may be damaged.');
   if (made?.left === 'too long') {

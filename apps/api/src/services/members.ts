@@ -71,6 +71,17 @@ export async function holdMembership(tx: Tx, guildId: bigint, userId: bigint): P
   );
 }
 
+/** For everyone who comes in, right after they did: nobody stays in a server
+ *  that is deleted at the same moment (services/purge.ts closeGuild). */
+export async function settleIn(tx: Tx, guildId: bigint): Promise<void> {
+  const [guild] = await tx
+    .select({ id: schema.guilds.id })
+    .from(schema.guilds)
+    .where(and(eq(schema.guilds.id, guildId), isNull(schema.guilds.deletedAt)))
+    .for('share');
+  if (!guild) throw errors.notFound('Guild');
+}
+
 export async function getMember(guildId: bigint, userId: bigint) {
   const row = await db
     .select()
@@ -420,6 +431,8 @@ export async function removeMemberRole(input: {
   }
 }
 
+const byId = (a: bigint, b: bigint) => (a < b ? -1 : 1);
+
 /**
  * Apply a member's role diff in one transaction: one insert for the roles
  * added, one delete for the roles removed, and one audit row per role that
@@ -471,7 +484,7 @@ export async function setMemberRoles(input: {
         .values(add.map((roleId) => ({ guildId: input.guildId, userId: input.userId, roleId })))
         .onConflictDoNothing()
         .returning({ roleId: schema.memberRoles.roleId });
-      added = rows.map((r) => r.roleId);
+      added = rows.map((r) => r.roleId).sort(byId);
     }
 
     let removed: bigint[] = [];
@@ -486,7 +499,7 @@ export async function setMemberRoles(input: {
           ),
         )
         .returning({ roleId: schema.memberRoles.roleId });
-      removed = rows.map((r) => r.roleId);
+      removed = rows.map((r) => r.roleId).sort(byId);
     }
 
     const changes = [

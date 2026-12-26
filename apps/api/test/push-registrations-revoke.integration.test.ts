@@ -370,6 +370,79 @@ describe.runIf(dbReady)('push registrations and taking access back', () => {
       expect(await kept(s.onA)).toEqual(both);
     });
 
+    // A tab that slept with a sign-out the server hadn't heard of: somebody
+    // else is signed in there by the time it tells.
+    it('logging out a session by its id: not the one that has the cookie since', async () => {
+      const s = await twoSessions();
+      const logOut = (session: bigint) =>
+        app.request('/auth/logout', {
+          method: 'POST',
+          headers: { cookie: `${REFRESH_COOKIE_NAME}=${s.b.refreshToken}`, 'x-ended-session': session.toString() },
+        });
+      const late = await logOut(s.a.sessionId);
+      expect(late.status).toBe(200);
+      expect(late.headers.get('set-cookie')).toBeNull();
+      expect(await kept(s.onB)).toEqual(both);
+      expect(await kept(s.onA)).toEqual(both);
+      expect((await call('GET', '/users/@me', s.b.token)).status).toBe(200);
+
+      const res = await logOut(s.b.sessionId);
+      expect(res.headers.get('set-cookie')).toMatch(new RegExp(`^${REFRESH_COOKIE_NAME}=;`));
+      expect(await kept(s.onB)).toEqual(neither);
+      expect((await call('GET', '/users/@me', s.b.token)).status).toBe(401);
+    });
+
+    // A sign-out that never arrived: the next person signs in with the cookie
+    // of the last one still in the browser.
+    it('somebody else signing in there: what the session registered that was signed out before', async () => {
+      const s = await twoSessions();
+      const next = await createUser();
+      await db
+        .update(schema.users)
+        .set({ passwordHash: await hashPassword('Next-Passw0rd!') })
+        .where(eq(schema.users.id, next));
+      const headers = (cookie: string, ended?: bigint) => ({
+        'content-type': 'application/json',
+        cookie: `${REFRESH_COOKIE_NAME}=${cookie}`,
+        ...(ended ? { 'x-ended-session': ended.toString() } : {}),
+      });
+      const signIn = (password: string, ended?: bigint) =>
+        app.request('/auth/login', {
+          method: 'POST',
+          headers: headers(s.b.refreshToken, ended),
+          body: JSON.stringify({ email: `u-${next}@test.local`, password }),
+        });
+
+      // Neither a wrong password ends it, nor a web app that was given a copy
+      // of the cookie, nor whoever has signed out of another one.
+      expect((await signIn('Wrong-Passw0rd!', s.b.sessionId)).status).toBe(401);
+      expect((await signIn('Next-Passw0rd!')).status).toBe(200);
+      expect((await signIn('Next-Passw0rd!', s.a.sessionId)).status).toBe(200);
+      expect(await kept(s.onB)).toEqual(both);
+      expect((await call('GET', '/users/@me', s.b.token)).status).toBe(200);
+
+      const res = await signIn('Next-Passw0rd!', s.b.sessionId);
+      expect(res.status).toBe(200);
+      expect(await kept(s.onB)).toEqual(neither);
+      expect(await kept(s.onA)).toEqual(both);
+      expect((await call('GET', '/users/@me', s.b.token)).status).toBe(401);
+      expect((await call('GET', '/users/@me', s.a.token)).status).toBe(200);
+      const { accessToken } = (await res.json()) as { accessToken: string };
+      expect((await call('GET', '/users/@me', accessToken)).status).toBe(200);
+      const cookie = new RegExp(`${REFRESH_COOKIE_NAME}=([^;]+)`).exec(res.headers.get('set-cookie') ?? '')?.[1];
+      expect((await app.request('/auth/refresh', { method: 'POST', headers: { cookie: `${REFRESH_COOKIE_NAME}=${cookie}` } })).status).toBe(200);
+
+      // Every way in: a code redeemed there ends that session in turn.
+      const { code } = (await (await call('POST', '/auth/quick-login/create', s.a.token)).json()) as { code: string };
+      const redeemed = await app.request('/auth/quick-login/redeem', {
+        method: 'POST',
+        headers: headers(s.a.refreshToken, s.a.sessionId),
+        body: JSON.stringify({ code }),
+      });
+      expect(redeemed.status).toBe(200);
+      expect(await kept(s.onA)).toEqual(neither);
+    });
+
     it('a refresh token caught being reused: what its session registered', async () => {
       const s = await twoSessions();
       // B's refresh token is rotated, and the superseded one turns up again

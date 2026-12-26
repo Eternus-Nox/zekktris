@@ -52,6 +52,17 @@ describe('readImageHeader', () => {
     expect(readImageHeader(moving)).toEqual({ format: 'webp', width: 30, height: 20, frames: 2 });
   });
 
+  it('goes by the largest frame of a GIF, for that is what gets decoded', () => {
+    const moving = gif(30, 20, 3);
+    const second = moving.indexOf(0x2c, moving.indexOf(Buffer.from([0x21, 0xf9]), 1000)); // some way in
+    expect(second).toBeGreaterThan(0);
+    moving.writeUInt16LE(5000, second + 5);
+    moving.writeUInt16LE(10, second + 7);
+    expect(readImageHeader(moving)).toEqual({ format: 'gif', width: 5000, height: 20, frames: 3 });
+    // Cut off in the middle of what a frame says about itself.
+    expect(readImageHeader(moving.subarray(0, second + 8))).toMatchObject({ width: 30, height: 20 });
+  });
+
   it('takes the whole picture from a file that is stored in tiles', () => {
     const heic = Buffer.concat([
       box('ftyp', Buffer.from('heic\0\0\0\0mif1heic')),

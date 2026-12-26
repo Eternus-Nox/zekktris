@@ -388,6 +388,13 @@ class Keys {
 
 type Carry = (keys: Keys, args: string[], call: (...parts: Array<string | number>) => FakeReply) => FakeReply;
 
+function count(keys: Keys, key: string, by: 1 | -1): number {
+  const value = Number(keys.read(key, isText) ?? '0') + by;
+  if (!Number.isInteger(value)) throw new Error('ERR value is not an integer or out of range');
+  keys.write(key, String(value));
+  return value;
+}
+
 const COMMANDS = new Map<string, Carry>(Object.entries<Carry>({
   PING: (_keys, [text]) => text ?? { status: 'PONG' },
   PUBLISH: () => 0, // see FakeRedis.publish
@@ -418,12 +425,8 @@ const COMMANDS = new Map<string, Carry>(Object.entries<Carry>({
   EXPIRE: (keys, [key, seconds]) => keys.expire(key!, Number(seconds) * 1000),
   PEXPIRE: (keys, [key, ms]) => keys.expire(key!, Number(ms)),
   PTTL: (keys, [key]) => keys.left(key!),
-  INCR: (keys, [key]) => {
-    const value = Number(keys.read(key!, isText) ?? '0') + 1;
-    if (!Number.isInteger(value)) throw new Error('ERR value is not an integer or out of range');
-    keys.write(key!, String(value));
-    return value;
-  },
+  INCR: (keys, [key]) => count(keys, key!, 1),
+  DECR: (keys, [key]) => count(keys, key!, -1),
   HGET: (keys, [key, field]) => keys.read(key!, isHash)?.get(field!) ?? null,
   HGETALL: (keys, [key]) => [...(keys.read(key!, isHash) ?? [])].flat(),
   HSET: (keys, [key, ...pairs]) => {
@@ -513,6 +516,24 @@ const SCRIPTS = new Map<string, Script>([
       if (spent >= Number(cap)) call('DEL', key);
       return spent > Number(cap) ? 0 : 1;
     },
+  ],
+  // rust/crates/zk-core/src/limits.rs: Node is asked instead, and counts it too
+  [
+    fold(`if redis.call('EXISTS', KEYS[1]) == 1 then
+            redis.call('DECR', KEYS[1])
+          end`),
+    (call, key) => {
+      if (call('EXISTS', key) === 1) call('DECR', key);
+      return null;
+    },
+  ],
+  // rust/crates/zk-server/src/ids.rs: keep the lease, if it is still ours
+  [
+    fold(`if redis.call('get', KEYS[1]) == ARGV[1] then
+            return redis.call('pexpire', KEYS[1], ARGV[2])
+          end
+          return 0`),
+    (call, key, [mine, ms]) => (call('GET', key) === mine ? call('PEXPIRE', key, ms!) : 0),
   ],
 ]);
 

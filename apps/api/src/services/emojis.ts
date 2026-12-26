@@ -24,7 +24,8 @@
 import { and, asc, eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
-import { saveUploadedFile } from './uploads';
+import { holdGuild } from './guilds';
+import { deleteAttachmentFile, saveUploadedFile } from './uploads';
 import { writeAudit } from './audit';
 
 export const EMOJI_CONTENT_TYPES = new Set<string>([
@@ -42,28 +43,12 @@ export const EMOJI_PER_GUILD_LIMIT = 50;
 
 export const EMOJI_NAME_RE = /^[a-z0-9_]{2,32}$/;
 
-export async function listGuildEmojis(guildId: bigint) {
-  return db
+export async function listGuildEmojis(guildId: bigint, handle: Pick<typeof db, 'select'> = db) {
+  return handle
     .select()
     .from(schema.guildEmojis)
     .where(eq(schema.guildEmojis.guildId, guildId))
     .orderBy(asc(schema.guildEmojis.id));
-}
-
-/**
- * Look up an emoji by URL. Used by the CDN handler's fall-through
- * branch — when we get a `/cdn/<id>/<file>` request that doesn't
- * match a message attachment OR an avatar, this is the third place
- * we check. Lighter than scanning by guildId since the URL is
- * unique-by-id anyway.
- */
-export async function getGuildEmojiByUrl(url: string) {
-  const r = await db
-    .select()
-    .from(schema.guildEmojis)
-    .where(eq(schema.guildEmojis.url, url))
-    .limit(1);
-  return r[0] ?? null;
 }
 
 interface CreateEmojiInput {
@@ -94,49 +79,56 @@ export async function createGuildEmoji(input: CreateEmojiInput) {
     );
   }
 
-  // Slot limit. We enforce in-app rather than via DB constraint so the
-  // error message can carry the limit number. Race-condition window
-  // (two parallel uploads both seeing N-1 of N) is acceptable; worst
-  // case the guild ends up with 51 emojis temporarily until someone
-  // notices and deletes one.
-  const existing = await listGuildEmojis(input.guildId);
+  assertRoomFor(input.name, await listGuildEmojis(input.guildId));
+
+  // Save the file to disk; saved.url has the public /cdn/<id>/<name>
+  // shape we want. We then write the row referencing that URL.
+  const saved = await saveUploadedFile(input.file, { isPicture: true, by: input.uploaderId });
+  const animated = input.file.type === 'image/gif';
+
+  try {
+    return await db.transaction(async (tx) => {
+      // Once more: others may have come at the same moment.
+      await holdGuild(tx, input.guildId);
+      assertRoomFor(input.name, await listGuildEmojis(input.guildId, tx));
+      const [row] = await tx
+        .insert(schema.guildEmojis)
+        .values({
+          id: saved.attachmentId,
+          guildId: input.guildId,
+          name: input.name,
+          url: saved.url,
+          animated,
+          uploadedBy: input.uploaderId,
+        })
+        .returning();
+      if (!row) throw errors.internal('Emoji insert returned no row');
+      await writeAudit({
+        tx,
+        guildId: input.guildId,
+        actorId: input.uploaderId,
+        action: 'emoji.create',
+        targetType: 'emoji',
+        targetId: row.id,
+        changes: { name: row.name },
+      });
+      return row;
+    });
+  } catch (err) {
+    await deleteAttachmentFile(saved.attachmentId);
+    throw err;
+  }
+}
+
+function assertRoomFor(name: string, existing: Array<{ name: string }>): void {
   if (existing.length >= EMOJI_PER_GUILD_LIMIT) {
     throw errors.badRequest(
       `Guild has reached the emoji limit (${EMOJI_PER_GUILD_LIMIT}). Delete one to add another.`,
     );
   }
-  if (existing.some((e) => e.name === input.name)) {
-    throw errors.conflict(`An emoji named ":${input.name}:" already exists in this guild`);
+  if (existing.some((e) => e.name === name)) {
+    throw errors.conflict(`An emoji named ":${name}:" already exists in this guild`);
   }
-
-  // Save the file to disk; saved.url has the public /cdn/<id>/<name>
-  // shape we want. We then write the row referencing that URL.
-  const saved = await saveUploadedFile(input.file);
-  const animated = input.file.type === 'image/gif';
-
-  const [row] = await db
-    .insert(schema.guildEmojis)
-    .values({
-      id: saved.attachmentId,
-      guildId: input.guildId,
-      name: input.name,
-      url: saved.url,
-      animated,
-      uploadedBy: input.uploaderId,
-    })
-    .returning();
-  if (!row) throw errors.internal('Emoji insert returned no row');
-
-  await writeAudit({
-    guildId: input.guildId,
-    actorId: input.uploaderId,
-    action: 'emoji.create',
-    targetType: 'emoji',
-    targetId: row.id,
-    changes: { name: row.name },
-  });
-
-  return row;
 }
 
 interface RenameEmojiInput {

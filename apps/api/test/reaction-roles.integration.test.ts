@@ -1,4 +1,11 @@
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, vi } from 'vitest';
+import { Hono } from 'hono';
+import { DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
+import { messagesRouter } from '../src/routes/messages';
+import { errorHandler } from '../src/middleware';
+import { createSession } from '../src/auth/sessions';
+import { signAccessToken } from '../src/auth/tokens';
+import * as dispatch from '../src/gateway/dispatch';
 import {
   lookupReactionRole,
   createMapping,
@@ -8,6 +15,7 @@ import {
 import {
   createUser,
   createGuild,
+  addMember,
   createRole,
   createChannel,
   createMessage,
@@ -84,5 +92,32 @@ describe.runIf(dbReady)('reaction roles (integration)', () => {
       channelId: channelId.toString(),
       roleId: role.toString(),
     });
+  });
+
+  it('shows everyone the role that a reaction gives, and that it is gone with it', async () => {
+    const owner = await createUser();
+    const guildId = await createGuild(owner, DEFAULT_EVERYONE_PERMISSIONS);
+    const channelId = await createChannel(guildId);
+    const messageId = await createMessage(channelId);
+    const role = await createRole(guildId, 0n, 1);
+    await createMapping({ messageId, emoji: '👍', guildId, channelId, roleId: role, createdBy: owner });
+    const member = await createUser();
+    await addMember(guildId, member);
+    const { session } = await createSession({ userId: member, userAgent: 'test', ipAddress: null });
+    const authorization = `Bearer ${await signAccessToken({ userId: member, sessionId: session.id })}`;
+    const app = new Hono();
+    app.onError(errorHandler);
+    app.route('/channels', messagesRouter);
+    const told = vi.spyOn(dispatch, 'guildMemberUpdate');
+    const react = async (method: string) => {
+      const res = await app.request(`/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent('👍')}/@me`, { method, headers: { authorization } });
+      expect(res.status).toBe(200);
+      return told.mock.lastCall as [{ userId: string; roleIds: string[] }, bigint] | undefined;
+    };
+
+    expect(await react('PUT')).toMatchObject([{ userId: member.toString(), roleIds: [role.toString()] }, guildId]);
+    expect(await react('DELETE')).toMatchObject([{ userId: member.toString(), roleIds: [] }, guildId]);
+    expect(told).toHaveBeenCalledTimes(2);
+    told.mockRestore();
   });
 });

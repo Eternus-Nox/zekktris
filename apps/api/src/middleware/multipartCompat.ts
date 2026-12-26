@@ -37,8 +37,9 @@ import { errors } from '../errors';
 
 export const multipartCompat: MiddlewareHandler = async (c, next) => {
   const contentType = c.req.header('content-type');
-  // The same test parseBody uses to decide a body is multipart.
-  if (contentType?.startsWith('multipart/form-data')) {
+  // The same test parseBody uses to decide a body is multipart. Whatever passes
+  // there and not here would be parsed without the limits below.
+  if (contentType?.split(';')[0]!.trim().toLowerCase() === 'multipart/form-data') {
     let parsed: Promise<FormData> | undefined;
     Object.defineProperty(c.req.bodyCache, 'formData', {
       // Hono's cache holds promises, and its readers check `bodyCache.formData`
@@ -72,13 +73,34 @@ export async function parseFormBody<O extends Partial<ParseBodyOptions> = {}>(
   c: Context,
   options?: O,
 ): Promise<BodyData<O>> {
+  const who = c.get('userId') as bigint | undefined;
+  if (who !== undefined) {
+    const theirs = onTheirWay.get(who) ?? 0;
+    if (theirs >= MOST_AT_ONCE) throw errors.rateLimited(5);
+    onTheirWay.set(who, theirs + 1);
+  }
   try {
     return await c.req.parseBody<O, BodyData<O>>(options);
   } catch (err) {
-    if (err instanceof TypeError) throw errors.badRequest('Malformed multipart body');
+    if (isUnreadable(err)) throw errors.badRequest('Malformed multipart body');
     throw err;
+  } finally {
+    if (who !== undefined) {
+      const rest = onTheirWay.get(who)! - 1;
+      if (rest) onTheirWay.set(who, rest);
+      else onTheirWay.delete(who);
+    }
   }
 }
+
+/** So many may be on their way from one person. What has come of each is held in
+    memory, also if nothing more of it comes. */
+const MOST_AT_ONCE = 20;
+const onTheirWay = new Map<bigint, number>();
+
+/** The parser rejects a body with a TypeError, or a URIError if a file name in
+ *  the `filename*=` form isn't properly escaped. */
+const isUnreadable = (err: unknown) => err instanceof TypeError || err instanceof URIError;
 
 // RFC 2046 caps a boundary at 70 characters, and the clients stay within it
 // (Ktor's is exactly 70). The form parser and the repair both find the boundary
@@ -118,9 +140,8 @@ async function parseMultipart(req: HonoRequest, contentType: string): Promise<Fo
   try {
     return await toFormData(chunks, contentType);
   } catch (err) {
-    // A TypeError is the parser rejecting the body. Anything else is not ours
-    // to reinterpret.
-    if (!(err instanceof TypeError)) throw err;
+    // Anything else is not ours to reinterpret.
+    if (!isUnreadable(err)) throw err;
   }
   const body = Buffer.concat(chunks);
   // The joined copy is all the repair needs; let the chunks go before the
@@ -131,7 +152,7 @@ async function parseMultipart(req: HonoRequest, contentType: string): Promise<Fo
     try {
       return await toFormData(repaired, contentType);
     } catch (err) {
-      if (!(err instanceof TypeError)) throw err;
+      if (!isUnreadable(err)) throw err;
     }
   }
   throw errors.badRequest('Malformed multipart body');
@@ -161,7 +182,7 @@ function toFormData(chunks: Uint8Array[], contentType: string): Promise<FormData
 }
 
 function boundaryOf(contentType: string): string | null {
-  const m = /;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+  const m = /;\s*boundary=(?:"([^"]*)"|([^;\s]+))/i.exec(contentType);
   return m?.[1] ?? m?.[2] ?? null;
 }
 

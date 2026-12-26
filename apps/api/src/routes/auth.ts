@@ -122,6 +122,49 @@ const deviceLoginPollByIp = new RateLimiter(600, 15 * 60_000, 'devicelogin-poll-
 const deviceLoginLookupByUser = new RateLimiter(20, 60_000, 'devicelogin-lookup-user');
 const deviceLoginDecideByUser = new RateLimiter(20, 60_000, 'devicelogin-decide-user');
 
+/**
+ * The session that was signed out in a browser, by its id. The cookie alone
+ * doesn't say: it is the browser's, for all of its tabs, and by the time we
+ * hear of a sign-out it can be the next person's.
+ */
+const ENDED_SESSION = 'x-ended-session';
+
+/**
+ * Ends the session that the browser or app has a cookie of. False if that is
+ * another one than the page has named.
+ */
+async function endSessionOfCookie(c: Context): Promise<boolean> {
+  const token = readRefreshCookie(c);
+  if (!token) return true;
+  const session = await findActiveSessionByRefreshToken(token);
+  // A refresh still on its way back when the tab signed out has replaced
+  // this token already. Its session is the one being signed out all the
+  // same; left alone it stayed valid for a month, and kept its push.
+  const id = session?.id ?? (await detectRefreshTokenReuse(token))?.sessionId;
+  if (id === undefined) return true;
+  const named = c.req.header(ENDED_SESSION);
+  if (named !== undefined && named !== id.toString()) return false;
+  await revokeSession(id);
+  return true;
+}
+
+/**
+ * Signs this browser or app in. If somebody signed out there and we haven't
+ * heard of it yet, their session ends with that: its cookie, by which it could
+ * still be ended, is replaced. (Not without being told: Safari gives a copy of
+ * its cookie to a web app that is put on the Home Screen, and stays signed in.)
+ */
+async function signIn(c: Context, userId: bigint): Promise<string> {
+  if (c.req.header(ENDED_SESSION) !== undefined) await endSessionOfCookie(c);
+  const { session, refreshToken } = await createSession({
+    userId,
+    userAgent: getUserAgent(c),
+    ipAddress: getClientIp(c),
+  });
+  setRefreshCookie(c, refreshToken);
+  return signAccessToken({ userId, sessionId: session.id });
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // POST /register
 // ───────────────────────────────────────────────────────────────────────────
@@ -164,7 +207,6 @@ const registerSchema = z.object({
 authRouter.post('/register', validate('json', registerSchema), async (c) => {
   const body = c.req.valid('json');
   const ip = getClientIp(c);
-  const ua = getUserAgent(c);
 
   if (ip) {
     const r = await registerByIp.consume(ip);
@@ -249,17 +291,7 @@ authRouter.post('/register', validate('json', registerSchema), async (c) => {
       if (await promoteIfBootstrapAdmin(user.id)) verifiedUser = { ...verifiedUser, isAdmin: true };
     }
 
-    const { session, refreshToken } = await createSession({
-      userId: user.id,
-      userAgent: ua,
-      ipAddress: ip,
-    });
-    const accessToken = await signAccessToken({
-      userId: user.id,
-      sessionId: session.id,
-    });
-
-    setRefreshCookie(c, refreshToken);
+    const accessToken = await signIn(c, user.id);
     log.info('user registered', { userId: user.id.toString(), username: user.username });
 
     return c.json(
@@ -309,7 +341,6 @@ const loginSchema = z.object({
 authRouter.post('/login', validate('json', loginSchema), async (c) => {
   const body = c.req.valid('json');
   const ip = getClientIp(c);
-  const ua = getUserAgent(c);
 
   // Rate-limit before doing the work. Per-email blocks credential stuffing
   // even if attackers rotate IPs.
@@ -385,17 +416,7 @@ authRouter.post('/login', validate('json', loginSchema), async (c) => {
   // doesn't lock themselves out by mistyping a few times.
   await loginByEmail.reset(body.email);
 
-  const { session, refreshToken } = await createSession({
-    userId: user.id,
-    userAgent: ua,
-    ipAddress: ip,
-  });
-  const accessToken = await signAccessToken({
-    userId: user.id,
-    sessionId: session.id,
-  });
-
-  setRefreshCookie(c, refreshToken);
+  const accessToken = await signIn(c, user.id);
   log.info('user login', { userId: user.id.toString() });
 
   return c.json({
@@ -500,13 +521,7 @@ authRouter.post(
       throw errors.forbidden('This account has been disabled');
     }
 
-    const { session, refreshToken } = await createSession({
-      userId: user.id,
-      userAgent: getUserAgent(c),
-      ipAddress: getClientIp(c),
-    });
-    const accessToken = await signAccessToken({ userId: user.id, sessionId: session.id });
-    setRefreshCookie(c, refreshToken);
+    const accessToken = await signIn(c, user.id);
     log.info('quick-login redeemed', { userId: user.id.toString() });
     return c.json({
       user: toSelfUser(user),
@@ -626,13 +641,7 @@ authRouter.post(
       }
     }
 
-    const { session, refreshToken } = await createSession({
-      userId: user.id,
-      userAgent: getUserAgent(c),
-      ipAddress: getClientIp(c),
-    });
-    const accessToken = await signAccessToken({ userId: user.id, sessionId: session.id });
-    setRefreshCookie(c, refreshToken);
+    const accessToken = await signIn(c, user.id);
     log.info('device-login approved session issued', { userId: user.id.toString() });
     return c.json({
       status: 'approved' as const,
@@ -1082,19 +1091,10 @@ authRouter.post('/intent-token', requireAuth, requireHumanSession, async (c) => 
 // ───────────────────────────────────────────────────────────────────────────
 
 authRouter.post('/logout', async (c) => {
-  const token = readRefreshCookie(c);
-  if (token) {
-    const session = await findActiveSessionByRefreshToken(token);
-    // A refresh still on its way back when the tab signed out has replaced
-    // this token already. Its session is the one being signed out all the
-    // same; left alone it stayed valid for a month, and kept its push.
-    const id = session?.id ?? (await detectRefreshTokenReuse(token))?.sessionId;
-    if (id !== undefined) await revokeSession(id);
-  }
-  // Always clear the cookie — even if it was already invalid. The client's
+  // Clear the cookie even if it was already invalid. The client's
   // expectation post-logout is "I have no session", not "the server says
   // my session was already gone".
-  clearRefreshCookie(c);
+  if (await endSessionOfCookie(c)) clearRefreshCookie(c);
   return c.json({ ok: true });
 });
 
@@ -1955,7 +1955,6 @@ authRouter.post('/passkey/login/options', async (c) => {
 // 4) Login verify (anonymous) — verify the assertion, then mint a session.
 authRouter.post('/passkey/login/verify', validate('json', passkeyLoginVerifySchema), async (c) => {
   const ip = getClientIp(c);
-  const ua = getUserAgent(c);
   if (ip) {
     const r = await passkeyLoginByIp.consume(ip);
     if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
@@ -1997,9 +1996,7 @@ authRouter.post('/passkey/login/verify', validate('json', passkeyLoginVerifySche
   // wrongly block passkey login — matches /login + /quick-login/redeem.
   if (!user || user.deletedAt || isCurrentlyBanned(user)) throw errors.invalidCredentials();
 
-  const { session, refreshToken } = await createSession({ userId: user.id, userAgent: ua, ipAddress: ip });
-  const accessToken = await signAccessToken({ userId: user.id, sessionId: session.id });
-  setRefreshCookie(c, refreshToken);
+  const accessToken = await signIn(c, user.id);
   return c.json({ user: toSelfUser(user), accessToken, expiresIn: env.ACCESS_TOKEN_TTL_SECONDS });
 });
 

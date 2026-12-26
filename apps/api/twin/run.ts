@@ -19,6 +19,7 @@ const { values: options } = parseArgs({
     cover: { type: 'string', multiple: true, default: [] },
     show: { type: 'string', default: '20' },
     first: { type: 'boolean', default: false },
+    tally: { type: 'boolean', default: false },
   },
 });
 
@@ -33,6 +34,8 @@ const env: Record<string, string> = {
   JWT_SECRET: secret,
   JWT_REFRESH_SECRET: randomBytes(32).toString('hex'),
   FIELD_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+  // Or Rust would ask Node as well, and give its answer where the two differ.
+  RUST_PROOF: 'off',
 };
 // The server's own code, used here to read what it wrote, wants them as well.
 const admin = new URL(process.env.DATABASE_URL ?? 'postgres://test:test@127.0.0.1:5432/postgres');
@@ -65,7 +68,7 @@ try {
   for (const [i, story] of stories.entries()) {
     const world = new World(now, i + 1, secret);
     const twin = new Twin({ a, b }, comparison, world, town(world), options.first);
-    story.more?.(world);
+    story.more?.(world, twin.town);
     await Promise.all([a.insert(world), b.insert(world)]);
     const began = Date.now();
     await story.tell(twin).catch((why: unknown) => {
@@ -76,6 +79,7 @@ try {
     console.log(`${found.length ? 'DIFFERENT' : 'the same '} ${story.name}: ${requests} requests, ${Date.now() - began} ms`);
     for (const one of found.slice(0, Number(options.show))) console.log(`  ${one}`);
     if (found.length > Number(options.show)) console.log(`  … and ${found.length - Number(options.show)} more`);
+    if (options.tally) for (const [kind, times] of [...twin.tally].sort()) console.log(`  ${String(times).padStart(5)} × ${kind}`);
     if (options.first && failed) break;
   }
   for (const column of comparison.clocks()) {

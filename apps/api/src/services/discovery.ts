@@ -24,12 +24,9 @@ import { errors, AppError } from '../errors';
 import { writeAudit } from './audit';
 import { assertNotBanned } from './bans';
 import { assertJoinAllowed, refuseOneTooMany } from './raidProtection';
+import { settleIn } from './members';
 import { seedGuildReadOnJoin } from './readStates';
-import {
-  Permissions,
-  computeMemberGuildPermissions,
-  hasPermission,
-} from './permissions';
+import { Permissions, assertGuildPermission } from './permissions';
 import { likeLiteral } from '../lib/text';
 
 const PAGE_LIMIT = 24;
@@ -231,14 +228,7 @@ interface SetDiscoverableInput {
 export async function setDiscoverable(
   input: SetDiscoverableInput,
 ): Promise<schema.Guild> {
-  // Permission gate. Owner is implicit; non-owners need MANAGE_GUILD.
-  const guild = await getGuildOrThrow(input.guildId);
-  if (guild.ownerId !== input.actorId) {
-    const perms = await computeMemberGuildPermissions(input.guildId, input.actorId);
-    if (!hasPermission(perms, Permissions.MANAGE_GUILD)) {
-      throw errors.missingPermissions(['MANAGE_GUILD']);
-    }
-  }
+  await assertGuildPermission(input.guildId, input.actorId, Permissions.MANAGE_GUILD);
 
   let cleanedDesc: string | null | undefined = input.discoveryDescription;
   if (cleanedDesc !== undefined && cleanedDesc !== null) {
@@ -274,9 +264,9 @@ export async function setDiscoverable(
   const [row] = await db
     .update(schema.guilds)
     .set(updates)
-    .where(eq(schema.guilds.id, input.guildId))
+    .where(and(eq(schema.guilds.id, input.guildId), isNull(schema.guilds.deletedAt)))
     .returning();
-  if (!row) throw errors.internal('Guild update returned no row');
+  if (!row) throw errors.notFound('Guild');
 
   await writeAudit({
     guildId: input.guildId,
@@ -327,8 +317,6 @@ export async function joinPublic(args: {
       .limit(1);
     if (!rows[0]) throw errors.notFound('Guild');
 
-    await assertNotBanned(tx, args.guildId, args.userId);
-
     // Supervision: an unlinked minor (or a guardian-restricted child) can't
     // join servers, and a guardian's per-server block applies here too —
     // same gates as invite-accept.
@@ -361,6 +349,7 @@ export async function joinPublic(args: {
       .limit(1);
     if (existing[0]) return { alreadyMember: true };
 
+    await assertNotBanned(tx, args.guildId, args.userId);
     if (!(await assertJoinAllowed(tx, rows[0], args.userId))) return null;
 
     const joined = await tx
@@ -384,20 +373,9 @@ export async function joinPublic(args: {
       targetId: args.userId,
       changes: { via: 'discovery' },
     });
+    await settleIn(tx, args.guildId);
     await seedGuildReadOnJoin(tx, args.guildId, args.userId);
     return { alreadyMember: false };
   });
   return result ?? refuseOneTooMany(args.guildId);
-}
-
-// ── Helpers ──────────────────────────────────────────────────────────────
-
-async function getGuildOrThrow(guildId: bigint): Promise<schema.Guild> {
-  const r = await db
-    .select()
-    .from(schema.guilds)
-    .where(and(eq(schema.guilds.id, guildId), isNull(schema.guilds.deletedAt)))
-    .limit(1);
-  if (!r[0]) throw errors.notFound('Guild');
-  return r[0];
 }

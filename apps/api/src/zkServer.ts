@@ -43,7 +43,7 @@ export function startZkServer(takeOver: () => void, checkEveryMs = 5_000): void 
       // Its standard input ends with this process, however that ends, and it
       // stops then.
       stdio: ['pipe', 'inherit', 'inherit'],
-      env: { ...process.env, NODE_ADDRESS: `127.0.0.1:${OWN_PORT}` },
+      env: { ...process.env, NODE_ADDRESS: `127.0.0.1:${OWN_PORT}`, ZK_MEDIA: rustProgram('zk-media') ?? '' },
     });
     child = now;
     now.stdin.on('error', () => undefined);

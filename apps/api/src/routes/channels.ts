@@ -13,6 +13,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { eq } from 'drizzle-orm';
+import { ALL_PERMISSIONS } from '@zekktris/shared/permissions';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { requireAuth, requireUserId } from '../auth/middleware';
@@ -654,13 +655,16 @@ guildChannelsRouter.post(
     await assertGuildPermission(guildId, userId, Permissions.MANAGE_CHANNELS);
 
     const body = c.req.valid('json');
+    const parentId = body.parentId == null ? null : BigInt(body.parentId);
+    // As for moving one there. Or it could end up where its maker can't even see it.
+    if (parentId !== null) assertManagesCategory(await computeMemberGuildChannelAccess(guildId, userId), parentId);
     const channel = await channels.createChannel({
       guildId,
       actorId: userId,
       type: body.type,
       name: body.name,
       topic: body.topic ?? null,
-      parentId: body.parentId === undefined || body.parentId === null ? null : BigInt(body.parentId),
+      parentId,
       nsfw: body.nsfw,
       rateLimitPerUser: body.rateLimitPerUser,
       linkUrl: body.linkUrl ?? null,
@@ -697,12 +701,11 @@ guildChannelsRouter.get(
     // shared reconcileCategoryVisibility post-processor. Admins
     // (owner / ADMINISTRATOR) still see everything via the
     // resolver's short-circuit branch.
-    const { listViewableGuildChannelIds } = await import(
-      '../services/permissions'
-    );
-    const viewableIds = await listViewableGuildChannelIds(guildId, userId);
-    const viewable = new Set(viewableIds.map((id) => id.toString()));
-    const list = all.filter((ch) => viewable.has(ch.id.toString()));
+    //
+    // It also says what the caller may do, in the server and in each
+    // channel, so that an app offers nothing that would be refused.
+    const access = await computeMemberGuildChannelAccess(guildId, userId);
+    const list = all.filter((ch) => access.listed.has(ch.id));
 
     // Look up which channels in the viewable set have any permission
     // overrides — used purely as a UI hint so the client can render
@@ -730,8 +733,13 @@ guildChannelsRouter.get(
     }
     void sql; // silence unused if drizzle reshapes the helper api
     return c.json({
+      permissions: access.server.toString(),
       channels: list.map((ch) => {
         const dto = toChannel(ch);
+        const may = access.perms.get(ch.id) ?? 0n;
+        // An administrator in this channel alone may do all in it: every right
+        // by name, for an app that looks at them one by one.
+        dto.permissions = (hasPermission(may, Permissions.ADMINISTRATOR) ? ALL_PERMISSIONS : may).toString();
         // Self-overrides → restricted
         if (restrictedSet.has(ch.id.toString())) {
           dto.restricted = true;
@@ -859,6 +867,15 @@ function accessAllows(access: GuildChannelAccess, channelId: bigint, bits: bigin
   return hasPermission(access.perms.get(channelId) ?? 0n, bits);
 }
 
+/** What it takes to put a channel into a category, or to take one out. */
+function assertManagesCategory(access: GuildChannelAccess, categoryId: bigint): void {
+  // One missing from the caller's channel list answers like one that doesn't exist.
+  if (!access.listed.has(categoryId)) throw errors.notFound('Parent channel');
+  if (!accessAllows(access, categoryId, Permissions.VIEW_CHANNEL | Permissions.MANAGE_CHANNELS)) {
+    throw errors.missingPermissions(['MANAGE_CHANNELS']);
+  }
+}
+
 /**
  * Moving a channel to another category swaps which category's overrides
  * apply to it. It needs VIEW_CHANNEL + MANAGE_CHANNELS on the category it
@@ -906,14 +923,7 @@ async function assertCanReparent(
     ) {
       continue;
     }
-    if (!access.listed.has(parentId)) {
-      // A category missing from the caller's channel list answers like one
-      // that doesn't exist.
-      throw errors.notFound('Parent channel');
-    }
-    if (!accessAllows(access, parentId, Permissions.VIEW_CHANNEL | Permissions.MANAGE_CHANNELS)) {
-      throw errors.missingPermissions(['MANAGE_CHANNELS']);
-    }
+    assertManagesCategory(access, parentId);
   }
   if (!sides.some((id) => access.overridden.has(id))) return;
 

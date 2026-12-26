@@ -8,7 +8,7 @@ import { db, schema } from '../src/db';
 import { errorHandler } from '../src/middleware';
 import { usersRouter } from '../src/routes/users';
 import { backfillPendingDeliveries, markMessageDelivered } from '../src/services/dms';
-import { seedGuildReadOnJoin } from '../src/services/readStates';
+import { seedGuildReadOnJoin, unreadBadgeCounts } from '../src/services/readStates';
 import { saveMessage } from '../src/services/savedMessages';
 import { addMember, addOverride, cleanupAll, createChannel, createDmChannel, createGuild, createMessage, createUser } from './seed';
 import { closeDb, probeDb } from './db-available';
@@ -114,6 +114,23 @@ describe.runIf(dbReady)('what someone keeps and has read', () => {
     // Shown to them later, it has no old messages to catch up on.
     await addOverride(hidden, 'member', me, P.VIEW_CHANNEL, 0n);
     expect(await told()).toEqual([String(channel), String(hidden)]);
+  });
+
+  it('counts no mentions for the app icon in a server that one has left, or that is gone', async () => {
+    const [owner, me] = [await createUser(), await createUser()];
+    const here = await serverWith(owner, me);
+    const left = await serverWith(owner, me);
+    const dm = await createDmChannel([owner, me]);
+    for (const [channelId, mentionCount] of [[here.channel, 1], [left.channel, 10], [dm, 100]] as const) {
+      await db.insert(schema.readStates).values({ userId: me, channelId, mentionCount });
+    }
+    const badge = async () => (await unreadBadgeCounts([me, owner])).get(String(me));
+    expect(await badge()).toBe(111);
+    await db.delete(schema.guildMembers).where(and(eq(schema.guildMembers.guildId, left.guild), eq(schema.guildMembers.userId, me)));
+    expect(await badge()).toBe(101);
+    // Closed for everyone, and not emptied yet.
+    await db.update(schema.channels).set({ deletedAt: new Date() }).where(eq(schema.channels.guildId, here.guild));
+    expect(await badge()).toBe(100);
   });
 
   it('takes nothing in the name of someone who is mentioned for a mention', async () => {

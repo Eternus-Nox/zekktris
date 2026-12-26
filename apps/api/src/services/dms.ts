@@ -367,7 +367,8 @@ export async function listAllRecipients(channelId: bigint, exec: DbHandle = db):
   const r = await exec
     .select({ userId: schema.dmRecipients.userId })
     .from(schema.dmRecipients)
-    .where(eq(schema.dmRecipients.channelId, channelId));
+    .where(eq(schema.dmRecipients.channelId, channelId))
+    .orderBy(asc(schema.dmRecipients.userId));
   return r.map((row) => row.userId);
 }
 
@@ -770,7 +771,8 @@ export async function disableE2eeAndPurge(
             ),
           ),
         ),
-      );
+      )
+      .orderBy(asc(schema.messages.id));
     const purgedMessageIds = encryptedRows.map((r) => r.id);
     if (purgedMessageIds.length > 0) {
       await tx
@@ -1029,6 +1031,12 @@ export async function setNickname(
   targetId: bigint,
   nickname: string,
 ): Promise<void> {
+  const [target] = await db
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .where(eq(schema.users.id, targetId))
+    .limit(1);
+  if (!target) throw errors.notFound('User');
   await db
     .insert(schema.dmNicknames)
     .values({ ownerId, targetId, nickname, updatedAt: new Date() })
@@ -1259,7 +1267,8 @@ export async function startDisappearingTimers(
     });
   const started = updated
     .filter((r): r is typeof r & { expiresAt: Date } => r.expiresAt !== null)
-    .map((r) => ({ messageId: r.id, authorId: r.authorId, expiresAt: r.expiresAt }));
+    .map((r) => ({ messageId: r.id, authorId: r.authorId, expiresAt: r.expiresAt }))
+    .sort((a, b) => (a.messageId < b.messageId ? -1 : 1));
   const first = updated[0];
   // now() is the same for every row of one statement: recover it from any.
   const serverNow =

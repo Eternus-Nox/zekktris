@@ -41,6 +41,12 @@ describe.runIf(dbReady)('bans (integration)', () => {
     expect(await isBanned(g, target)).toBe(true);
   });
 
+  it('banMember of an account that does not exist is NOT_FOUND', async () => {
+    const owner = await createUser();
+    const g = await createGuild(owner, 0n);
+    await expect(banMember({ guildId: g, userId: 7n, actorId: owner })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
   it('re-banning upserts the reason/moderator rather than failing', async () => {
     const owner = await createUser();
     const mod = await createUser();

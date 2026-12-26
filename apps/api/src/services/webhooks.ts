@@ -155,36 +155,18 @@ export async function createWebhook(input: CreateWebhookInput): Promise<schema.W
   const id = nextSnowflake();
   const token = generateToken();
 
-  // Wrap the DB insert + audit write so any underlying Postgres error
-  // (missing column, FK violation, enum mismatch, etc.) gets logged
-  // with full context AND surfaces a meaningful AppError to the
-  // client instead of being masked as a generic 500. Without this
-  // wrapping the prod error handler would mask the real cause and
-  // make the bug invisible from logs at the route level.
-  let row: schema.Webhook | undefined;
-  try {
-    [row] = await db
-      .insert(schema.webhooks)
-      .values({
-        id,
-        channelId: input.channelId,
-        guildId,
-        name,
-        avatarUrl,
-        token,
-        createdBy: input.actorId,
-      })
-      .returning();
-  } catch (err) {
-    log.error('webhook insert failed', {
-      err,
-      channelId: input.channelId.toString(),
-      guildId: guildId.toString(),
-      actorId: input.actorId.toString(),
-    });
-    const msg = err instanceof Error ? err.message : String(err);
-    throw errors.internal(`Webhook create failed: ${msg}`);
-  }
+  const [row] = await db
+    .insert(schema.webhooks)
+    .values({
+      id,
+      channelId: input.channelId,
+      guildId,
+      name,
+      avatarUrl,
+      token,
+      createdBy: input.actorId,
+    })
+    .returning();
   if (!row) throw errors.internal('Webhook insert returned no row');
 
   try {
@@ -236,13 +218,9 @@ export async function deleteWebhook(webhookId: bigint, actorId: bigint): Promise
   if (!wh) throw errors.notFound('Webhook');
   await assertManageWebhooks(wh.channelId, actorId);
   await db.delete(schema.webhooks).where(eq(schema.webhooks.id, webhookId));
-  // Drop the avatar file too if it was CDN-hosted, so deleting a webhook
-  // doesn't leave its picture orphaned on disk.
-  if (wh.avatarUrl) {
-    const { parseCdnAttachmentId, deleteUnusedFiles } = await import('./uploads');
-    const id = parseCdnAttachmentId(wh.avatarUrl);
-    if (id !== null) void deleteUnusedFiles([id]);
-  }
+  // Its picture goes too, unless one of its messages still shows it.
+  const { deleteUnusedPictures } = await import('./uploads');
+  void deleteUnusedPictures([wh.avatarUrl]);
   await writeAudit({
     guildId: wh.guildId,
     actorId,
@@ -283,14 +261,10 @@ export async function patchWebhook(input: PatchWebhookInput): Promise<schema.Web
     .returning();
   if (!updated) throw errors.internal('Webhook update returned no row');
 
-  // Clean up the previous avatar file if it was CDN-hosted and actually
-  // changed, so replacing or clearing a webhook picture doesn't orphan the
-  // old image on disk. External (http) avatar URLs aren't ours to delete —
-  // parseCdnAttachmentId returns null for those, so they're left alone.
-  if ('avatarUrl' in update && wh.avatarUrl && wh.avatarUrl !== updated.avatarUrl) {
-    const { parseCdnAttachmentId, deleteUnusedFiles } = await import('./uploads');
-    const priorId = parseCdnAttachmentId(wh.avatarUrl);
-    if (priorId !== null) void deleteUnusedFiles([priorId]);
+  // The old picture goes, unless one of its messages still shows it.
+  if ('avatarUrl' in update && wh.avatarUrl !== updated.avatarUrl) {
+    const { deleteUnusedPictures } = await import('./uploads');
+    void deleteUnusedPictures([wh.avatarUrl]);
   }
 
   await writeAudit({

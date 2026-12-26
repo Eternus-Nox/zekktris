@@ -776,11 +776,9 @@ export async function listViewableGuildChannelIdsForUsers(
       if (hasPermission(perms, Permissions.VIEW_CHANNEL)) viewable.add(c.id);
     }
     // Second pass: a thread is viewable iff its parent channel is viewable.
-    for (const c of channels) {
-      if (c.type === 'public_thread' && c.parentId && viewable.has(c.parentId)) {
-        viewable.add(c.id);
-      }
-    }
+    // (All looked up before any is added: a thread is no parent.)
+    const threads = channels.filter((c) => c.type === 'public_thread' && c.parentId && viewable.has(c.parentId));
+    for (const c of threads) viewable.add(c.id);
     // MANAGE_CHANNELS holders keep empty categories visible so they
     // can place new channels into them from the sidebar; everyone
     // else gets the prune (an empty category looks broken otherwise).
@@ -1011,6 +1009,8 @@ export async function listViewableGuildChannelIdsByGuild(
 
 /** What computeMemberGuildChannelAccess returns. */
 export interface GuildChannelAccess {
+  /** Their permissions in the guild as a whole, before any override. */
+  server: bigint;
   /** Effective permissions in each live channel of the guild. */
   perms: Map<bigint, bigint>;
   /** The channels the member's channel list shows — the same set
@@ -1049,7 +1049,7 @@ export async function computeMemberGuildChannelAccess(
 ): Promise<GuildChannelAccess> {
   const perms = new Map<bigint, bigint>();
   const m = await loadMember(guildId, userId);
-  if (!m) return { perms, listed: new Set(), ...NOTHING_GAINED };
+  if (!m) return { server: 0n, perms, listed: new Set(), ...NOTHING_GAINED };
 
   const channels = await db
     .select({
@@ -1067,9 +1067,9 @@ export async function computeMemberGuildChannelAccess(
   });
   if (m.isOwner || hasPermission(guildPerms, Permissions.ADMINISTRATOR)) {
     for (const c of channels) perms.set(c.id, ALL_PERMISSIONS);
-    return { perms, listed: new Set(perms.keys()), ...NOTHING_GAINED };
+    return { server: ALL_PERMISSIONS, perms, listed: new Set(perms.keys()), ...NOTHING_GAINED };
   }
-  if (channels.length === 0) return { perms, listed: new Set(), ...NOTHING_GAINED };
+  if (channels.length === 0) return { server: guildPerms, perms, listed: new Set(), ...NOTHING_GAINED };
 
   // Overrides of every channel and of its parent. A parent that is no longer
   // live still counts, as it does in computeMemberChannelPermissions.
@@ -1170,9 +1170,9 @@ export async function computeMemberGuildChannelAccess(
     if (c.type === 'public_thread' && c.parentId) continue; // second pass
     perms.set(c.id, resolve(bucketsOf(c.id), bucketsOf(c.parentId)));
   }
-  for (const c of channels) {
-    if (c.type === 'public_thread' && c.parentId) perms.set(c.id, perms.get(c.parentId) ?? 0n);
-  }
+  // All looked up before any is set: a thread is no parent.
+  const threads = channels.flatMap((c) => (c.type === 'public_thread' && c.parentId ? [[c.id, perms.get(c.parentId) ?? 0n] as const] : []));
+  for (const [id, may] of threads) perms.set(id, may);
 
   const viewable = channels
     .filter((c) => hasPermission(perms.get(c.id) ?? 0n, Permissions.VIEW_CHANNEL))
@@ -1182,7 +1182,7 @@ export async function computeMemberGuildChannelAccess(
       preserveEmptyCategories: hasPermission(guildPerms, Permissions.MANAGE_CHANNELS),
     }),
   );
-  return { perms, listed, overridden: new Set(overrides.map((ov) => ov.channelId)), moveGains };
+  return { server: guildPerms, perms, listed, overridden: new Set(overrides.map((ov) => ov.channelId)), moveGains };
 }
 
 // ── Assertion helpers (throw on failure) ───────────────────────────────────

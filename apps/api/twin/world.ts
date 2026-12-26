@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { Permissions as P, DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
 import { SNOWFLAKE_EPOCH_MS, TIMESTAMP_SHIFT, WORKER_SHIFT } from '@zekktris/shared/snowflake';
 import { signHs256 } from '../src/lib/jwt';
+import { subscriber } from './post-office';
 import type { Row } from './side';
 
 export interface Person {
@@ -18,17 +19,24 @@ export interface Person {
 }
 
 const HOUR = 3_600_000;
+/** What stands between the id and the name in the address of a file. */
+export const KEY = 'AbCdEfGhIjKlMnOpQrSt-_';
+/** Has had their badges counted: whatever comes now is news. */
+const SEEDED = { achievements_seeded: true, achievements_catalog: 1 };
 
 export class World {
   readonly tables = new Map<string, Row[]>();
   /** What Redis is told. */
   readonly redis: string[][] = [];
+  /** Uploads that are there already, by their place in the folder. */
+  readonly files: string[] = [];
   /** When the run began. */
   readonly now: number;
   /** Which world of this run it is. */
   readonly number: number;
   private readonly secret: string;
   private made = 0;
+  private pictures = 0;
 
   constructor(now: number, number: number, secret: string) {
     this.now = now;
@@ -119,9 +127,12 @@ export class World {
   message(channel: string, author: Person | null, content: string, more: Row = {}): string {
     const id = this.id();
     const row = { id, channel_id: channel, author_id: author?.id ?? null, content, created_at: this.at(this.tick()) };
-    this.add('messages', { ...row, ...more });
+    // Most apps send a token of their own with a message. Only its author is told.
+    const token = author && BigInt(id) % 3n ? { client_nonce: `sent-${id}` } : {};
+    this.add('messages', { ...row, ...token, ...more });
     const place = this.tables.get('channels')?.find((one) => one.id === channel);
-    if (place) place.last_message_id = id;
+    // A notice about a pet never makes a DM unread.
+    if (place && more.type !== 'system_pet') place.last_message_id = id;
     return id;
   }
 
@@ -132,10 +143,64 @@ export class World {
     return id;
   }
 
+  /** Something uploaded a while ago. Its address, or the one of `id`. Older
+   *  ones have no key. */
+  picture(id = this.id()): string {
+    const place = `${id}/${this.pictures++ % 3 === 1 ? '' : `${KEY}/`}a.png`;
+    this.files.push(place);
+    return `/cdn/${place}`;
+  }
+
+  /** A day in UTC, as text. */
+  day(ago: number): string {
+    return this.at(-ago * 24 * HOUR).slice(0, 10);
+  }
+
+  /** How long two have written to each other every day. */
+  streak(channel: string, [a, b]: readonly [Person, Person], streak: number, last_counted_day: string | null, more: Row = {}): void {
+    const [low, high] = BigInt(a.id) < BigInt(b.id) ? [a, b] : [b, a];
+    const row = { channel_id: channel, user_a_id: low.id, user_b_id: high.id, streak, last_counted_day, updated_at: this.at(-HOUR), ...more };
+    const rows = this.tables.get('dm_streaks')?.filter((one) => one.channel_id !== channel) ?? [];
+    this.tables.set('dm_streaks', [...rows, row]);
+  }
+
+  pet(channel: string, [a, b]: readonly [Person, Person], status: 'invited' | 'active' | 'asleep', more: Row = {}): void {
+    const [low, high] = BigInt(a.id) < BigInt(b.id) ? [a, b] : [b, a];
+    this.add('dm_pets', {
+      channel_id: channel, user_a_id: low.id, user_b_id: high.id, status, invited_by: a.id, created_at: this.at(-72 * HOUR), updated_at: this.at(-HOUR),
+      ...(status === 'invited' ? {} : { adopted_at: this.at(-72 * HOUR), last_fed_day: this.day(1) }), ...more,
+    });
+  }
+
+  /** Someone in a call. */
+  talks(who: Person, channel: string, more: Row = {}): void {
+    const guild_id = this.tables.get('channels')!.find((row) => row.id === channel)!.guild_id;
+    this.add('voice_states', { user_id: who.id, channel_id: channel, guild_id, session_id: `s${who.id}`, joined_at: this.at(this.tick()), ...more });
+  }
+
+  /** Someone on a stage, or in front of it. */
+  sits(who: Person, stage: string, more: Row = {}): void {
+    this.add('stage_participants', { channel_id: stage, user_id: who.id, joined_at: this.at(this.tick()), ...more });
+  }
+
   react(message: string, emoji: string, ...people: Person[]): void {
     for (const { id: user_id } of people) {
       this.add('reactions', { message_id: message, user_id, emoji, created_at: this.at(this.tick()) });
     }
+  }
+
+  /** Somewhere they get notifications. How the token begins says how that ends:
+   *  see `APPLE_SAYS` and `GOOGLE_SAYS` in post-office.ts. */
+  phone(who: Person, platform: 'ios' | 'ios_voip' | 'android', token: string, more: Row = {}): string {
+    const row = { id: this.id(), user_id: who.id, session_id: who.session, platform, token: `${token}${this.number}`, label: platform, created_at: this.at(-HOUR), last_used_at: this.at(-HOUR) };
+    return this.add('apns_device_tokens', { ...row, ...more }).id;
+  }
+
+  /** The same for a browser. `says` is what its push service answers. */
+  browser(who: Person, says: string, more: Row = {}, host = 'push.203-0-113-7.test'): string {
+    const id = this.id();
+    const row = { id, user_id: who.id, session_id: who.session, ...subscriber, endpoint: `https://${host}/${says}/${id}`, label: 'Browser', created_at: this.at(-HOUR), last_used_at: this.at(-HOUR) };
+    return this.add('push_subscriptions', { ...row, ...more }).id;
   }
 
   /** The rows of `table` in the opposite order. An answer that lists them as
@@ -175,7 +240,7 @@ export function town(world: World) {
       allow_dms_from_server_members: true,
       last_seen_at: w.at(-60_000),
     }),
-    mona: person('mona', { status: 'idle', chosen_status: 'idle' }),
+    mona: person('mona', { status: 'idle', chosen_status: 'idle', ...SEEDED }),
     nick: person('nick', {
       status: 'invisible',
       chosen_status: 'invisible',
@@ -190,25 +255,30 @@ export function town(world: World) {
       dob_locked: false,
       notify_achievements: false,
       achievements_public: false,
+      ...SEEDED,
     }),
     /** Was on the staff once. */
-    nora: person('nora', { staff_color: '#00ff00', staff_glow: true, last_seen_at: w.at(-HOUR / 3), notify_reactions: false }),
+    nora: person('nora', { staff_color: '#00ff00', staff_glow: true, last_seen_at: w.at(-HOUR / 3), notify_reactions: false, ...SEEDED }),
     /** Only away from the keyboard, says an older app. */
     pete: person('pete', { status: 'idle', chosen_status: 'idle', chosen_status_auto: true, last_seen_at: w.at(-HOUR / 4) }),
-    timo: person('timo', { allow_dms_from_server_members: true }),
-    otto: person('otto', { custom_status: 'asleep', custom_status_emoji: '💤' }),
-    bea: person('bea', { dm_read_receipts_enabled: false }),
+    timo: person('timo', { allow_dms_from_server_members: true, ...SEEDED }),
+    /** Was muted for a while. */
+    otto: person('otto', { custom_status: 'asleep', custom_status_emoji: '💤', muted_at: w.at(-2 * HOUR), muted_until: w.at(-60_000), ...SEEDED }),
+    bea: person('bea', { dm_read_receipts_enabled: false, ...SEEDED }),
     dan: person('dan', { deleted_at: w.at(-60_000) }),
-    kid: person('kid', { date_of_birth: '2012-06-01' }),
+    /** From before there were as many badges. */
+    kid: person('kid', { date_of_birth: '2012-06-01', achievements_seeded: true }),
     pam: person('pam'),
     stan: person('stan', { is_admin: true, staff_color: '#ff0000', staff_glow: true, show_subscription_tier: false }),
     moda: person('moda', { is_moderator: true, staff_color: '', staff_glow: true }),
     mute: person('mute', { muted_at: w.at(-60_000) }),
+    /** For a while. */
+    hush: person('hush', { muted_at: w.at(-60_000), muted_until: w.at(5 * HOUR) }),
     ban: person('ban', { banned_at: w.at(-60_000) }),
     /** Has signed out, with a token that is good for a while yet. */
     lena: person('lena'),
   };
-  const { olga, adam, mona, nick, nora, pete, timo, otto, bea, dan, kid, pam, stan, moda, mute, ban, lena } = people;
+  const { olga, adam, mona, nick, nora, pete, timo, otto, bea, dan, kid, pam, stan, moda, mute, hush, ban, lena } = people;
   w.redis.push(['SET', `zekktris:revoked:session:${lena.session}`, '1']);
   const key = `zkbot_${'k'.repeat(40)}${w.number}`;
   const hash = createHash('sha256').update(key).digest('hex');
@@ -278,6 +348,33 @@ export function town(world: World) {
     w.add('subscriptions', { user_id: who.id, tier, source, expires_at });
   }
 
+  // ── Where they get notifications ─────────────────────────────────────
+  w.phone(nick, 'ios', 'a1b2');
+  w.phone(nick, 'ios_voip', 'c3d4');
+  w.phone(nick, 'android', 'nick:a');
+  w.browser(nick, '201');
+  w.phone(nora, 'android', 'nora:a');
+  w.phone(nora, 'android', 'gone:n');
+  w.browser(nora, '201');
+  w.browser(nora, '410');
+  w.phone(bea, 'ios', 'dead');
+  w.phone(bea, 'ios', 'beef');
+  w.browser(bea, '201', {}, 'push.10-0-0-7.test');
+  w.phone(otto, 'ios', 'bad0');
+  w.phone(otto, 'ios', 'bad1');
+  w.phone(otto, 'android', 'gone2:o');
+  w.browser(otto, '404');
+  w.phone(mona, 'ios', 'bad2');
+  w.phone(mona, 'android', 'bad0:m');
+  w.browser(mona, '302');
+  w.phone(olga, 'ios', 'bad3');
+  w.phone(olga, 'android', 'bad1:o');
+  w.browser(olga, '500');
+  w.phone(timo, 'android', 'bad2:t');
+  w.phone(timo, 'android', 'bad3:t');
+  w.phone(kid, 'ios', 'f00d', { session_id: null });
+  for (const who of [pete, pam, dan, ban, mute, family.gus, family.unsaid]) w.phone(who, 'ios', `0${who.id}`);
+
   // ── The server ───────────────────────────────────────────────────────
   const garden = w.guild('Garden', olga, { description: 'Flowers "and" more', icon_url: '/cdn/icons/garden.webp' });
   const roles = {
@@ -297,6 +394,7 @@ export function town(world: World) {
     [timo, [], { communication_disabled_until: w.at(HOUR) }],
     [kid, []],
     [mute, []],
+    [hush, []],
     [ban, []],
     [bob, []],
     [dan, []],
@@ -305,7 +403,7 @@ export function town(world: World) {
     w.member(garden, who, theirs, more);
   }
   /** One for each right that few have, and none of them has another. */
-  const clerks = (['KICK_MEMBERS', 'BAN_MEMBERS', 'MODERATE_MEMBERS', 'MANAGE_GUILD', 'MANAGE_ROLES', 'MANAGE_CHANNELS', 'MANAGE_WEBHOOKS', 'MANAGE_INVITES', 'VIEW_AUDIT_LOG'] as const).map((right) => {
+  const clerks = (['KICK_MEMBERS', 'BAN_MEMBERS', 'MODERATE_MEMBERS', 'MANAGE_GUILD', 'MANAGE_ROLES', 'MANAGE_CHANNELS', 'MANAGE_WEBHOOKS', 'MANAGE_INVITES', 'VIEW_AUDIT_LOG', 'MANAGE_EMOJIS', 'MANAGE_EVENTS'] as const).map((right) => {
     const clerk = person(right.toLowerCase());
     w.member(garden, clerk, [w.role(garden, right, P[right], 1)]);
     return clerk;
@@ -345,6 +443,8 @@ export function town(world: World) {
   w.override(channels.fresh, 'role', roles.quiet, 0n, P.SEND_MESSAGES);
   w.override(channels.fresh, 'member', nora.id, P.READ_MESSAGE_HISTORY, 0n);
   w.override(channels.gone, 'role', garden, 0n, P.SEND_MESSAGES);
+  // Two reasons to be refused at once.
+  for (const channel of [channels.forum, channels.link]) w.override(channel, 'role', roles.quiet, 0n, P.SEND_MESSAGES);
 
   // ── What was said ────────────────────────────────────────────────────
   const { general } = channels;
@@ -612,6 +712,8 @@ export function town(world: World) {
     /** With a child, whose guardian reads along. */
     child: w.dm([nick, kid], 'dm', { e2ee_enabled: true, e2ee_salt: 'c2FsdA==', e2ee_verifier: 'dg==', e2ee_purge_proof_hash: 'p' }),
     childOpen: w.dm([nora, kid]),
+    /** Whom the other one has left. */
+    childAlone: w.dm([kid], 'dm', { e2ee_enabled: true, e2ee_salt: 'c2FsdA==', e2ee_verifier: 'dg==' }),
     childGroup: w.dm([nora, nick, kid], 'group_dm', { e2ee_enabled: true, e2ee_salt: 'c2FsdA==' }),
     childFriend: w.dm([bea, kid]),
     home: w.dm([pam, kid], 'dm', { e2ee_enabled: true, e2ee_salt: 'c2FsdA==', e2ee_verifier: 'dg==', e2ee_purge_proof_hash: 'p' }),
@@ -619,6 +721,8 @@ export function town(world: World) {
     unsaid: w.dm([gus, unsaid]),
     kim: w.dm([nick, kim]),
     blocked: w.dm([nora, timo]),
+    /** In a group they hear each other all the same. */
+    foes: w.dm([nora, timo], 'group_dm', { name: 'Foes', dm_owner_id: nora.id }),
     /** Nobody has written there. */
     silent: w.dm([nick, dan]),
     silentToo: w.dm([nick, ban]),
@@ -641,6 +745,8 @@ export function town(world: World) {
   for (const [n, channel_id] of [...Object.values(channels), ...Object.values(dms)].entries()) {
     w.add('read_states', { user_id: nick.id, channel_id, last_message_id: n % 3 ? hello : null, mention_count: n });
   }
+  // Has read all there is so far, and was mentioned before that.
+  for (const { id, last_message_id } of w.tables.get('channels')!) if (last_message_id) w.add('read_states', { user_id: nora.id, channel_id: id, last_message_id, mention_count: 2 });
   const file = { url: '/cdn/1/a.png', filename: 'a "b" é.png', contentType: 'image/png', size: 5.5 };
   for (let n = 0; n < 52; n++) {
     const row = { id: w.id(), channel_id: general, content: `later ${n}`, scheduled_for: w.at(Math.floor(n / 2) * HOUR), created_at: w.at(-HOUR) };
@@ -688,9 +794,11 @@ export function town(world: World) {
     w.message(channel, nick, 'delivered', { delivered_at: stamps.delivered_at });
     w.message(channel, nick, 'soon gone', { ...stamps, expire_after_seconds: 7200, expires_at: w.at(HOUR) });
     w.message(channel, other, 'soon gone too', { ...stamps, expire_after_seconds: 7200, expires_at: w.at(HOUR) });
+    w.message(channel, null, 'from someone who is gone');
     w.message(channel, other, 'new for nick', { delivered_at: stamps.delivered_at });
     w.message(channel, other, 'and a timed one', { expire_after_seconds: 30 });
     w.message(channel, nick, '', { type: 'system_call', metadata: { call: { startedAt: w.at(-HOUR), endedAt: w.at(-HOUR / 2) } } });
+    w.message(channel, other, 'your pet has been fed', { type: 'system_pet' });
   }
   w.message(dms.group, nick, 'read by one of them', stamps);
   w.message(dms.group, nick, 'soon gone', { ...stamps, expire_after_seconds: 7200, expires_at: w.at(HOUR) });
@@ -701,15 +809,7 @@ export function town(world: World) {
   w.message(dms.alone, nick, 'read before they left', { ...stamps, expire_after_seconds: 7200, expires_at: w.at(HOUR) });
 
   // ── Who is talking ───────────────────────────────────────────────────
-  const talks = (who: Person, channel: string, more: Row = {}) =>
-    w.add('voice_states', {
-      user_id: who.id,
-      channel_id: channel,
-      guild_id: channel === dms.open ? null : garden,
-      session_id: `s${who.id}`,
-      joined_at: w.at(w.tick()),
-      ...more,
-    });
+  const talks = w.talks.bind(w);
   talks(nick, channels.voice, { self_deaf: true });
   talks(mona, channels.voice, { self_mute: true, self_mute_at: w.at(-60_000) });
   // At the same moment.
@@ -720,15 +820,15 @@ export function town(world: World) {
   talks(kid, channels.stage);
   talks(otto, dms.open);
   for (const [who, speaks, asks, joined] of [[olga, true, false, 1], [kid, false, true, 1], [pete, false, false, 0]] as const) {
-    w.add('stage_participants', { channel_id: channels.stage, user_id: who.id, is_speaker: speaks, hand_raised: asks, joined_at: w.at(joined) });
+    w.sits(who, channels.stage, { is_speaker: speaks, hand_raised: asks, joined_at: w.at(joined) });
   }
-  w.add('stage_participants', { channel_id: channels.goneStage, user_id: mute.id, joined_at: w.at(0) });
+  w.sits(mute, channels.goneStage, { joined_at: w.at(0) });
 
   for (const table of [
     'reactions', 'message_user_mentions', 'poll_votes', 'poll_options', 'attachments', 'voice_states', 'stage_participants', 'guild_members', 'member_roles',
     'roles', 'permission_overrides', 'bans', 'automod_rules', 'reaction_roles', 'invites', 'webhooks', 'bot_commands', 'scheduled_events', 'event_rsvps',
     'guild_emojis', 'stickers', 'relationships', 'dm_recipients', 'parent_child_links', 'subscriptions', 'pokes', 'dm_nicknames', 'notification_overrides', 'users',
-    'saved_messages', 'read_states', 'scheduled_messages', 'messages', 'channels',
+    'saved_messages', 'read_states', 'scheduled_messages', 'messages', 'channels', 'push_subscriptions', 'apns_device_tokens',
   ]) {
     w.turn(table);
   }

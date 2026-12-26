@@ -144,6 +144,9 @@ export const flaggedMessages = pgTable(
   (t) => ({
     // Parent dashboard: "this child's flags, newest first".
     byChild: index('flagged_messages_child_idx').on(t.childId, t.createdAt),
+    // For the deletion of messages and channels.
+    byMessage: index('flagged_messages_message_idx').on(t.messageId),
+    byChannel: index('flagged_messages_channel_idx').on(t.channelId),
   }),
 );
 

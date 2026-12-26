@@ -193,6 +193,68 @@ describe.runIf(dbReady)('odd input', () => {
     expect(await saved('0001-01-01')).toBe(200);
   });
 
+  it('nor in a time', async () => {
+    const never = '0000-01-01T00:00:00.000Z';
+    const event = { name: 'Never', startAt: '2100-01-01T00:00:00.000Z', endAt: '2100-01-02T00:00:00.000Z', locationKind: 'external', locationText: 'here' };
+    const made = await call(owner, 'POST', `/guilds/${guildId}/events`, event);
+    expect(made.status).toBe(201);
+    for (const [method, path, body] of [
+      ['PATCH', '/users/@me', { customStatusExpiresAt: never }],
+      ['POST', `/guilds/${guildId}/events`, { ...event, startAt: never }],
+      ['PATCH', `/guilds/${guildId}/events/${made.json.event.id}`, { startAt: never }],
+      ['POST', `/channels/${channelId}/scheduled-messages`, { content: 'x', scheduledFor: never }],
+    ] as const) {
+      const refused = await call(owner, method, path, body);
+      expect([refused.status, refused.json.error.details.issues.map((i: any) => i.message)], path).toEqual([400, ['Invalid ISO datetime']]);
+    }
+  });
+
+  it('whoever and whatever does not exist is not found', async () => {
+    const bot = await call(owner, 'POST', '/users/@me/bots', { username: `odd_${Date.now()}`, displayName: 'Odd' });
+    expect(bot.status).toBe(200);
+    const command = { name: 'play', description: 'plays' };
+    for (const [method, path, body, what] of [
+      ['PUT', '/users/@me/dm-nicknames/7', { nickname: 'Nobody' }, 'User'],
+      ['POST', `/guilds/${guildId}/reports`, { targetType: 'user', targetUserId: '7', reason: 'spam' }, 'User'],
+      ['POST', `/users/@me/bots/${bot.json.bot.id}/commands`, { ...command, guildId: '7' }, 'Guild'],
+    ] as const) {
+      const refused = await call(owner, method, path, body);
+      expect([refused.status, refused.json], path).toMatchObject([404, { error: { code: 'NOT_FOUND', message: `${what} not found` } }]);
+    }
+    // There is no channel 0 either: the event needs one.
+    const nowhere = { name: 'x', startAt: '2100-01-01T00:00:00.000Z', locationKind: 'voice_channel', locationChannelId: '0' };
+    expect((await call(owner, 'POST', `/guilds/${guildId}/events`, nowhere)).status).toBe(400);
+  });
+
+  it('a stranger learns nothing about a server from its settings', async () => {
+    const stranger = await createUser();
+    for (const id of [guildId, 7n]) expect((await call(stranger, 'PATCH', `/guilds/${id}/discovery`, { discoverable: true })).status).toBe(403);
+  });
+
+  it('what the database complains about is not told', async () => {
+    const insert = db.insert.bind(db);
+    const broken = vi.spyOn(db, 'insert').mockImplementation(((table: any) => {
+      if (table === schema.webhooks) throw new Error('column "secret" of the database');
+      return insert(table);
+    }) as typeof db.insert);
+    const complaint = vi.spyOn(log, 'error').mockImplementation(() => {});
+    const failed = await call(owner, 'POST', `/channels/${channelId}/webhooks`, { name: 'Hook' });
+    broken.mockRestore();
+    // Under this heading nobody but the log hears of it, in production.
+    expect(complaint.mock.calls.map(([what]) => what)).toContain('unhandled error');
+    complaint.mockRestore();
+    expect(failed.status).toBe(500);
+  });
+
+  it('a poll that is over is as closed to those who may not end it as an open one', async () => {
+    const author = await createUser();
+    await addMember(guildId, author);
+    const sent = await call(author, 'POST', `/channels/${channelId}/messages`, { content: '', poll: { question: 'Now?', options: ['yes', 'no'], durationHours: 1 } });
+    expect(sent.status).toBe(201);
+    const end = async (user: bigint) => (await call(user, 'POST', `/channels/${channelId}/polls/${sent.json.message.poll.id}/end`)).status;
+    expect([await end(member), await end(author), await end(author), await end(owner), await end(member)]).toEqual([403, 204, 204, 204, 403]);
+  });
+
   it('a backup brings in no channel that stands in anything but a category', async () => {
     const backup = (await call(owner, 'GET', `/guilds/${guildId}/export`)).json;
     const channel = (key: string, type: string, parentKey: string | null) => ({ ...backup.channels[0], key, name: key, type, parentKey });

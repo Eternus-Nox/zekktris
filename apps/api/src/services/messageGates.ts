@@ -29,6 +29,47 @@ import type { schema } from '../db';
  *  to SKIP a check (moderation of a forward snapshot once did). */
 export const E2EE_CIPHERTEXT_RE = /^zkE2EE\/\d+:/;
 
+type EncryptableChannel = Pick<schema.Channel, 'id' | 'type' | 'e2eeEnabled'>;
+
+/** Is this DM end-to-end encrypted right now? A 1:1 DM is not while
+ *  supervision keeps it readable, whatever it was set to. */
+export async function isEncryptedDm(
+  channel: EncryptableChannel,
+  userId: bigint,
+): Promise<boolean> {
+  if (!channel.e2eeEnabled) return false;
+  if (channel.type !== 'dm') return true;
+  const { getOtherRecipient } = await import('./dms');
+  // Whose peer has left is asked about alone: supervised, they write readable.
+  const other = (await getOtherRecipient(channel.id, userId)) ?? userId;
+  return supervision.isE2eeAllowedBetween(userId, other);
+}
+
+/**
+ * Nothing readable goes into an encrypted DM. The apps encrypt by what they
+ * know of the chat, and that can be old: encryption was turned on while the
+ * app was asleep, or the send came from a notification, Siri or the watch. It
+ * was typed as private, and stored here readable nobody would have noticed.
+ * Refused, it is shown as not sent, and goes out encrypted the next time.
+ */
+export async function assertNothingReadable(
+  channel: EncryptableChannel,
+  userId: bigint,
+  sent: { content: string; filenames?: readonly string[]; hasPoll?: boolean },
+): Promise<void> {
+  const isReadable =
+    (sent.content !== '' && !E2EE_CIPHERTEXT_RE.test(sent.content)) ||
+    (sent.filenames ?? []).some((name) => !/\.zke$/i.test(name)) ||
+    sent.hasPoll === true;
+  if (isReadable && (await isEncryptedDm(channel, userId))) {
+    throw new AppError(
+      'FORBIDDEN',
+      'This conversation is encrypted now. Open it again, then send.',
+      { reason: 'encrypted' },
+    );
+  }
+}
+
 /**
  * Request-shape check for every path that creates a message row directly in
  * a GUILD channel (live send, scheduled create and fire): forums hold posts
@@ -370,4 +411,5 @@ export async function enforceScheduledFireGates(args: {
       }
     }
   }
+  await assertNothingReadable(channel, authorId, { content });
 }

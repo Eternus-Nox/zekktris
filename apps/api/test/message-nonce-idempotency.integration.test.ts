@@ -1386,4 +1386,54 @@ describe.runIf(dbReady)('idempotent message sends (nonce)', () => {
     await messages.createMessage({ id: nextSnowflake(), channelId: ch, authorId: member, content: `and <@${bob}>`, guildId: g, allowEveryoneMention: false });
     expect(await bobsBadge()).toBe(1);
   });
+
+  it("a channel's pages and a single message give a nonce back, to its sender alone", async () => {
+    const a = await createUser();
+    const b = await createUser();
+    const dm = await createDmChannel([a, b]);
+    const authA = await bearer(a);
+    const authB = await bearer(b);
+    vi.spyOn(push, 'sendToUsers').mockResolvedValue(0);
+    const updates = vi.spyOn(dispatch, 'messageUpdate');
+    const first = String((await post(authA, dm, { content: 'pears one', nonce: 'a-1' })).message!.id);
+    const theirs = String((await post(authB, dm, { content: 'pears two', nonce: 'b-1' })).message!.id);
+    const without = String((await post(authA, dm, { content: 'pears three' })).message!.id);
+    const last = String((await post(authA, dm, { content: 'pears four', nonce: 'a-2' })).message!.id);
+    const get = async (authorization: string, path: string) => {
+      const res = await app.request(`/channels/${dm}/${path}`, { headers: { authorization } });
+      expect(res.status).toBe(200);
+      return (await res.json()) as { messages: Array<Record<string, unknown>>; message: Record<string, unknown> };
+    };
+    const nonces = async (authorization: string, path: string) =>
+      Object.fromEntries((await get(authorization, path)).messages.map((m) => [m.id, 'nonce' in m ? m.nonce : 'absent']));
+
+    const toA = { [first]: 'a-1', [theirs]: 'absent', [without]: 'absent', [last]: 'a-2' };
+    const toB = { [first]: 'absent', [theirs]: 'b-1', [without]: 'absent', [last]: 'absent' };
+    for (const page of ['messages', `messages?around=${theirs}`]) {
+      expect(await nonces(authA, page)).toEqual(toA);
+      expect(await nonces(authB, page)).toEqual(toB);
+    }
+    expect(await nonces(authA, `messages?after=${without}`)).toEqual({ [last]: 'a-2' });
+    expect(await nonces(authA, `messages?before=${theirs}`)).toEqual({ [first]: 'a-1' });
+    expect((await get(authA, `messages/${first}`)).message.nonce).toBe('a-1');
+    expect((await get(authB, `messages/${first}`)).message).not.toHaveProperty('nonce');
+    expect((await get(authA, `messages/${without}`)).message).not.toHaveProperty('nonce');
+
+    // Nor anywhere else: what finds a message there isn't waiting for a send.
+    await db.update(schema.messages).set({ pinned: true }).where(eq(schema.messages.id, BigInt(first)));
+    for (const list of ['messages/search?q=pears', 'pins']) {
+      const found = (await get(authA, list)).messages;
+      expect(found.map((m) => m.id)).toContain(first);
+      expect(found.some((m) => 'nonce' in m)).toBe(false);
+    }
+    // An edit goes to everyone in the chat.
+    const edit = await app.request(`/channels/${dm}/messages/${first}`, {
+      method: 'PATCH',
+      headers: { authorization: authA, 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'pears, edited' }),
+    });
+    expect(edit.status).toBe(200);
+    expect(updates).toHaveBeenCalledTimes(1);
+    expect(updates.mock.calls[0]![0].messageDTO).not.toHaveProperty('nonce');
+  });
 });

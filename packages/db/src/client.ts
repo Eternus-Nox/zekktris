@@ -46,6 +46,10 @@ export function createDb(connectionString: string, options?: postgres.Options<{}
     max: 20,
     idle_timeout: 30,
     connect_timeout: 10,
+    // Between two tries to connect. The library's own pause grows to 20 s, and
+    // counts what all connections together have failed: after three seconds
+    // without a database some people waited that long for it.
+    backoff: () => 0.25 + Math.random() / 4,
     prepare: false, // pgbouncer-friendly default; flip on for direct connections
     ...options,
   });

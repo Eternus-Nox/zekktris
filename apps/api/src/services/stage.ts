@@ -213,6 +213,7 @@ export async function takeOffStages(
           who.guildId !== undefined ? eq(schema.channels.guildId, who.guildId) : undefined,
         ),
       )
+      .orderBy(schema.stageParticipants.channelId)
   ).filter((seat) => !opts.unless?.(seat));
   if (seats.length === 0) return;
   const dispatch = await import('../gateway/dispatch');

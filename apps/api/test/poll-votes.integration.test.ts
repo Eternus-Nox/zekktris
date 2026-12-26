@@ -81,6 +81,14 @@ describe.skipIf(!dbReady)('a vote', () => {
     expect(await vote(member, 'DELETE')).toMatchObject({ status: 204, updates: 0 });
   });
 
+  it('can be cast and taken back so many times in ten seconds, each by themself', async () => {
+    const { owner, member, vote } = await poll();
+    const answers = [];
+    for (let n = 0; n < 32; n++) answers.push((await vote(member, n % 2 ? 'DELETE' : 'POST')).status);
+    expect(answers).toEqual([...Array<number>(30).fill(204), 429, 429]);
+    expect((await vote(owner)).status).toBe(204);
+  });
+
   it('or a reaction reaches nobody across a block', async () => {
     const [one, other] = [await createUser(), await createUser()];
     const dm = await createDmChannel([one, other]);

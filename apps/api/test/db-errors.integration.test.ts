@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
+import { Hono } from 'hono';
 import { createDb } from '@zekktris/db';
 import { db, schema, isUniqueViolation } from '../src/db';
 import { env } from '../src/env';
+import { errorHandler } from '../src/middleware';
 import { nextSnowflake } from '../src/snowflake';
 import { cleanupAll, createUser } from './seed';
 import { closeDb, probeDb } from './db-available';
@@ -72,6 +74,17 @@ describe.runIf(dbReady)('an error from the database', () => {
     } finally {
       await one.client.end();
     }
+  });
+
+  it('is not found if what a new row belongs to has just been deleted', async () => {
+    const app = new Hono();
+    app.onError(errorHandler);
+    app.post('/', async (c) => {
+      await db.insert(schema.guildMembers).values({ guildId: 1n, userId: 1n });
+      return c.json({});
+    });
+    const answer = await app.request('/', { method: 'POST' });
+    expect([answer.status, await answer.json()]).toEqual([404, { error: { code: 'NOT_FOUND', message: 'This was just deleted' } }]);
   });
 
   it('is a bad request if a text has a zero byte in it', async () => {

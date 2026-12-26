@@ -3,12 +3,11 @@
  * in between: B with zk-server in front of it.
  */
 import { setTimeout as sleep } from 'node:timers/promises';
+import { BOUNDARY } from '../form';
 import type { Upload } from '../side';
 import type { Story } from '../twin';
 
 const MB = 1024 * 1024;
-/** Node takes none that is shorter than 27 characters. */
-const BOUNDARY = '-- the end of a part of the twin run --'.replaceAll(' ', '-');
 
 /** A file in a form, `rate` MB a second. */
 function file(size: number, { rate = 200, chunked = false, stopAt = Infinity, field = 'file' } = {}): {

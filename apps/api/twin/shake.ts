@@ -9,6 +9,12 @@ import type { Request } from './side';
 const NOT_IDS = ['0', '1', '01', '-1', 'abc', '1.5', '1e3', '0x10', '%20', '%00', '%F0%9F%8C%B7', '9223372036854775807', '9223372036854775808', '99999999999999999999', '123456789012345678901234'];
 const NOT_NUMBERS = ['', 'abc', '-1', '0', '1', '1.5', '1e1', '0x10', '+5', '%205', '5%20', '100', '101', '99999999999', 'null', 'NaN', 'Infinity', '%D9%A3'];
 const OTHER_VALUES: Json[] = [null, '', ' ', 'x', 'x'.repeat(5000), 'a\u0000b', '\ud83c', '🌷', 0, -1, 1.5, 1e21, true, false, [], {}, ['x'], '0', '99999999999999999999'];
+const nested = (levels: number) => '['.repeat(levels) + ']'.repeat(levels);
+/** As they stand in the body: JSON.stringify writes none of them. */
+const OTHER_TEXTS = [
+  '1e400', '-0', '01', '1.', '1E2', '12345678901234567891', '"\\ud83c\\ud83c"', '"\\udf37\\ud83c"', '"\\uD83C\\uDF37\\u200b"', '"\t"', '"\\x"', "'x'", 'undefined', '[1,]',
+  '{"\\ud83c":1,"\\udf37":2}', '{"a":1,"b":3,"a":2}', '{"__proto__":{"x":1}}', '{"2":1,"1":2,"b":3,"a":4}', ...[125, 126, 127, 128, 5000].map(nested),
+];
 const OTHER_BODIES = ['', ' ', 'null', '[]', '"x"', '1', '{', '{}', '{"a":1}}', '\ufeff{}', '{"__proto__":{"x":1}}'];
 
 export interface Wrong {
@@ -57,25 +63,35 @@ export function* shake(request: Request): Generator<Wrong> {
   const { 'content-type': _type, ...untyped } = headers;
   yield other('a body of no type', { headers: untyped });
   yield other('no body', { body: null });
-  for (const { where, value } of changes(JSON.parse(body.toString()) as Json)) {
-    yield other(where, { body: Buffer.from(JSON.stringify(value)) });
+  const good = JSON.parse(body.toString()) as Json;
+  for (const wrong of [{}, -1.5, 'x'.repeat(5000)]) {
+    // Which is complained about first.
+    yield other(`everything ${JSON.stringify(wrong).slice(0, 10)}`, { body: Buffer.from(JSON.stringify(Object.fromEntries(Object.keys(good as object).map((key) => [key, wrong])))) });
+  }
+  for (const { where, value, text } of changes(good)) {
+    yield other(where, { body: Buffer.from(JSON.stringify(value).replace(JSON.stringify(HERE), () => text ?? '')) });
   }
 }
 
+/** Stands where a text will. */
+const HERE = 'here it goes';
+
 /** One value inside exchanged, or left out, at every depth. */
-function* changes(value: Json, at = 'body'): Generator<{ where: string; value: Json }> {
+function* changes(value: Json, at = 'body'): Generator<{ where: string; value: Json; text?: string }> {
   if (Array.isArray(value)) {
     yield { where: `${at}, an entry too many`, value: [...value, ...value] };
     for (const [i, one] of value.entries()) {
-      for (const inner of changes(one, `${at}[${i}]`)) yield { where: inner.where, value: value.with(i, inner.value) };
+      for (const inner of changes(one, `${at}[${i}]`)) yield { ...inner, value: value.with(i, inner.value) };
     }
   } else if (typeof value === 'object' && value !== null) {
     yield { where: `${at}, something unknown in it`, value: { ...value, unknown: 1 } };
     for (const [key, one] of Object.entries(value)) {
       const { [key]: _gone, ...rest } = value;
       yield { where: `no ${at}.${key}`, value: rest };
-      for (const inner of changes(one, `${at}.${key}`)) yield { where: inner.where, value: { ...value, [key]: inner.value } };
+      for (const inner of changes(one, `${at}.${key}`)) yield { ...inner, value: { ...value, [key]: inner.value } };
     }
   }
-  if (at !== 'body') for (const wrong of OTHER_VALUES) yield { where: `${at} = ${JSON.stringify(wrong).slice(0, 30)}`, value: wrong };
+  if (at === 'body') return;
+  for (const wrong of OTHER_VALUES) yield { where: `${at} = ${JSON.stringify(wrong).slice(0, 30)}`, value: wrong };
+  for (const text of OTHER_TEXTS) yield { where: `${at} = ${text.slice(0, 30)} (${text.length})`, value: HERE, text };
 }

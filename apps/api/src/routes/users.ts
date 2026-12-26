@@ -16,7 +16,7 @@ import { validate } from '../lib/validate';
 import { parseFormBody } from '../middleware/multipartCompat';
 import { RateLimiter } from '../lib/rateLimit';
 import { z } from 'zod';
-import { and, eq, inArray, isNull, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors, AppError } from '../errors';
 import { log } from '../log';
@@ -410,9 +410,8 @@ usersRouter.patch('/@me', requireAuth, validate('json', patchMeSchema), async (c
   // avatar can't both miss the cleanup (one row wins the UPDATE; the
   // other captured the same prior id and we'd lose track of the
   // intermediate file). Mirrors the pattern in POST /@me/avatar.
-  const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
-  let priorAvatarId: bigint | null = null;
-  let priorBannerId: bigint | null = null;
+  const { deleteUnusedPictures } = await import('../services/uploads');
+  const replaced: Array<string | null> = [];
   const updated = await db.transaction(async (tx) => {
     if (touchingAvatar || touchingBanner) {
       const [prior] = await tx
@@ -425,8 +424,8 @@ usersRouter.patch('/@me', requireAuth, validate('json', patchMeSchema), async (c
         .for('update')
         .limit(1);
       if (!prior) throw errors.notFound('User');
-      if (touchingAvatar) priorAvatarId = parseCdnAttachmentId(prior.avatarUrl);
-      if (touchingBanner) priorBannerId = parseCdnAttachmentId(prior.bannerUrl);
+      if (touchingAvatar && prior.avatarUrl !== update.avatarUrl) replaced.push(prior.avatarUrl);
+      if (touchingBanner && prior.bannerUrl !== update.bannerUrl) replaced.push(prior.bannerUrl);
     }
     const [u] = await tx
       .update(schema.users)
@@ -437,25 +436,8 @@ usersRouter.patch('/@me', requireAuth, validate('json', patchMeSchema), async (c
     return u;
   });
 
-  // Best-effort cleanup AFTER commit. If the patch nulled or replaced
-  // the avatar/banner URL and the previous value was a /cdn/ reference,
-  // delete the previous file. parseCdnAttachmentId returns null for
-  // external URLs (gravatar, admin SQL fix-ups) so those are skipped.
-  // Also defensive: if the new URL parses to the same id (shouldn't
-  // happen for the clearing case where new=null, but possible if
-  // someone PATCHes with the same URL), skip the delete.
-  if (touchingAvatar && priorAvatarId !== null) {
-    const newAvatarId = parseCdnAttachmentId(updated.avatarUrl);
-    if (newAvatarId !== priorAvatarId) {
-      void deleteUnusedFiles([priorAvatarId]);
-    }
-  }
-  if (touchingBanner && priorBannerId !== null) {
-    const newBannerId = parseCdnAttachmentId(updated.bannerUrl);
-    if (newBannerId !== priorBannerId) {
-      void deleteUnusedFiles([priorBannerId]);
-    }
-  }
+  // AFTER the commit. An address that isn't ours is left alone.
+  void deleteUnusedPictures(replaced);
 
   // A chosen-status change: recompute the effective status (e.g. chosen
   // 'online' while every device is idle reads 'idle'; with no live connection
@@ -1907,16 +1889,8 @@ usersRouter.post(
         targetUserId: String(targetId),
       });
     }
-    const { sendFriendRequest, notifyFriendRequest } = await import('../services/relationships');
-    const newType = await sendFriendRequest(userId, targetId);
-
-    // Only fires for fresh requests — when the call resulted in a direct
-    // friendship (because the target had ALREADY sent us a request, and this
-    // call auto-accepted it), no notification: both parties already
-    // know each other intended this.
-    if (newType === 'outgoing_request') void notifyFriendRequest(userId, targetId);
-
-    return c.json({ type: newType });
+    const { sendFriendRequest } = await import('../services/relationships');
+    return c.json({ type: await sendFriendRequest(userId, targetId) });
   },
 );
 
@@ -2059,7 +2033,7 @@ usersRouter.post('/@me/avatar', requireAuth, async (c) => {
     throw errors.badRequest('Missing file (expected multipart field "file")');
   }
 
-  const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
+  const { deleteUnusedPictures } = await import('../services/uploads');
   const { saveSpotPicture } = await import('../services/spotPictures');
 
   // Save the new file to disk BEFORE entering the transaction —
@@ -2076,7 +2050,7 @@ usersRouter.post('/@me/avatar', requireAuth, async (c) => {
   // second transaction's "prior" reflects the FIRST transaction's
   // committed URL, so it correctly identifies and deletes that
   // file when its own UPDATE makes it stale.
-  const { updated, priorAvatarId } = await db.transaction(async (tx) => {
+  const { updated, replaced } = await db.transaction(async (tx) => {
     const [prior] = await tx
       .select({ avatarUrl: schema.users.avatarUrl })
       .from(schema.users)
@@ -2090,18 +2064,12 @@ usersRouter.post('/@me/avatar', requireAuth, async (c) => {
       .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt)))
       .returning();
     if (!u) throw errors.notFound('User');
-    return { updated: u, priorAvatarId: parseCdnAttachmentId(prior.avatarUrl) };
+    return { updated: u, replaced: prior.avatarUrl };
   });
 
-  // Best-effort: delete the previous avatar's on-disk file now that
-  // the row points at the new one. Skip if the previous URL was
-  // null or didn't match the /cdn/<id>/... shape (e.g. an external
-  // gravatar URL set via an admin SQL fix-up), and skip if
-  // somehow the new save reused the same id (shouldn't happen —
-  // snowflakes are monotonic — but be defensive).
-  if (priorAvatarId !== null && priorAvatarId !== saved.attachmentId) {
-    void deleteUnusedFiles([priorAvatarId]);
-  }
+  // Now that the row points at the new one. An address that isn't ours is
+  // left alone.
+  void deleteUnusedPictures([replaced]);
 
   const { announceProfile } = await import('../services/profileUpdates');
   await announceProfile(updated);
@@ -2126,17 +2094,16 @@ usersRouter.post('/@me/banner', requireAuth, async (c) => {
     throw errors.badRequest('Missing file (expected multipart field "file")');
   }
 
-  const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
+  const { deleteUnusedPictures } = await import('../services/uploads');
   const { saveSpotPicture } = await import('../services/spotPictures');
 
   // Save outside the transaction (slow IO), then atomic swap with
   // SELECT FOR UPDATE — same pattern as the avatar path. Without
   // this, two concurrent banner uploads on the same user can both
-  // capture the same priorBannerId, both UPDATE, and the loser's
-  // file orphans on disk.
+  // replace the same banner, and the loser's file orphans on disk.
   const saved = await saveSpotPicture(file, { spot: 'banner', what: 'Banner', userId });
 
-  const { updated, priorBannerId } = await db.transaction(async (tx) => {
+  const { updated, replaced } = await db.transaction(async (tx) => {
     const [prior] = await tx
       .select({ bannerUrl: schema.users.bannerUrl })
       .from(schema.users)
@@ -2150,12 +2117,10 @@ usersRouter.post('/@me/banner', requireAuth, async (c) => {
       .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt)))
       .returning();
     if (!u) throw errors.notFound('User');
-    return { updated: u, priorBannerId: parseCdnAttachmentId(prior.bannerUrl) };
+    return { updated: u, replaced: prior.bannerUrl };
   });
 
-  if (priorBannerId !== null && priorBannerId !== saved.attachmentId) {
-    void deleteUnusedFiles([priorBannerId]);
-  }
+  void deleteUnusedPictures([replaced]);
 
   const { announceProfile } = await import('../services/profileUpdates');
   await announceProfile(updated);
@@ -2763,15 +2728,8 @@ usersRouter.delete(
       );
     }
 
-    // Servers this user deleted back when deletion was only a flag: the rows
-    // are still there, still holding an owner_id RESTRICT reference, and their
-    // content was never removed. Purge them properly on the way past.
-    const { purgeAccount, purgeGuild } = await import('../services/purge');
-    const stale = await db
-      .select({ id: schema.guilds.id })
-      .from(schema.guilds)
-      .where(and(eq(schema.guilds.ownerId, userId), isNotNull(schema.guilds.deletedAt)));
-    for (const g of stale) await purgeGuild(g.id);
+    const { purgeAccount, purgeFlaggedGuilds } = await import('../services/purge');
+    await purgeFlaggedGuilds(userId);
 
     // Step 4 — boot every session and live socket before the row disappears.
     await revokeAllUserSessions(userId);

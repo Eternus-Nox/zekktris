@@ -226,6 +226,27 @@ describe.runIf(dbReady)('a moderator denied VIEW_CHANNEL on a channel', () => {
     expect((await channelRow(f.general)).parentId).toBeNull();
   });
 
+  it('makes channels only in a category they manage, as they move them only there', async () => {
+    const f = await fixture();
+    const make = (userId: bigint, parentId: bigint) =>
+      req('POST', `/guilds/${f.g}/channels`, userId, { type: 'guild_text', name: 'new', parentId: parentId.toString() });
+    const inside = async (parentId: bigint) =>
+      (await db.select().from(schema.channels).where(eq(schema.channels.parentId, parentId))).filter((c) => c.name === 'new').length;
+
+    const hidden = await make(f.mod, f.staffCat);
+    expect(hidden.status).toBe(404);
+    expect(((await hidden.json()) as { error: { message: string } }).error.message).toBe('Parent channel not found');
+    const theirs = await channel(f.g, { type: 'guild_category', position: 3 });
+    expect((await make(f.mod, theirs)).status).toBe(201);
+    const others = await channel(f.g, { type: 'guild_category', position: 4 });
+    await addOverride(others, 'role', f.modRole, 0n, P.MANAGE_CHANNELS);
+    const refused = await make(f.mod, others);
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe('MISSING_PERMISSIONS');
+    expect((await make(f.owner, f.staffCat)).status).toBe(201);
+    expect([await inside(f.staffCat), await inside(theirs), await inside(others)]).toEqual([1, 1, 0]);
+  });
+
   it('cannot type, mint invites or create webhooks in it', async () => {
     const f = await fixture();
     expect((await req('POST', `/channels/${f.staff}/typing`, f.mod)).status).toBe(403);

@@ -196,6 +196,8 @@ const roleReorderRl = new RateLimiter(30, 10_000, 'role-reorder');
 // Creating a server (or restoring one from a backup, which may carry up to
 // 1000 roles and 2000 channels) is rare for a real person.
 const guildCreateRl = new RateLimiter(20, 60 * 60_000, 'guild-create');
+/** Each is up to 8 MB, held here until it was read. */
+const guildExportRl = new RateLimiter(10, 10 * 60_000, 'guild-export');
 
 async function consumeOrThrow(rl: RateLimiter, key: bigint): Promise<void> {
   const r = await rl.consume(key.toString());
@@ -266,7 +268,8 @@ guildsRouter.post('/', validate('json', createGuildSchema), async (c) => {
 // GET  /guilds/:guildId/export  → full config + images as a JSON backup
 // POST /guilds/import           → rebuild a backup as a NEW guild (clone)
 //
-// Export needs MANAGE_GUILD on the source. Import is a guild *creation* —
+// Export needs ADMINISTRATOR on the source, for the channels that others can't
+// see are in it too. Import is a guild *creation* —
 // it mints a brand-new guild owned by the caller and never touches the
 // source — so it's gated like create (incl. the supervision restriction)
 // rather than against any existing guild.
@@ -277,7 +280,8 @@ guildsRouter.get(
   async (c) => {
     const userId = requireUserId(c);
     const guildId = BigInt(c.req.valid('param').guildId);
-    await assertGuildPermission(guildId, userId, Permissions.MANAGE_GUILD);
+    await assertGuildPermission(guildId, userId, Permissions.ADMINISTRATOR);
+    await consumeOrThrow(guildExportRl, userId);
     const backup = await guildBackup.exportGuild(guildId);
     return c.json(backup);
   },
@@ -316,7 +320,7 @@ const guildBackupSchema = z.object({
         key: keyString,
         isEveryone: z.boolean(),
         name: z.string().min(1).max(100),
-        color: int32(),
+        color: colorSchema,
         position: int32(),
         permissions: numericBigintString,
         hoist: z.boolean(),
@@ -376,7 +380,17 @@ const guildBackupSchema = z.object({
   }),
 });
 
-guildsRouter.post('/import', validate('json', guildBackupSchema), async (c) => {
+/** The create-server flow sends the name the user typed, so that it wins over
+ *  the one in the template or backup. */
+const importQuerySchema = z.object({
+  name: z
+    .string()
+    .transform((name) => name.trim() || undefined)
+    .pipe(guildNameSchema.optional())
+    .optional(),
+});
+
+guildsRouter.post('/import', validate('query', importQuerySchema), validate('json', guildBackupSchema), async (c) => {
   const userId = requireUserId(c);
   const body = c.req.valid('json');
 
@@ -389,13 +403,10 @@ guildsRouter.post('/import', validate('json', guildBackupSchema), async (c) => {
   }
   await consumeOrThrow(guildCreateRl, userId);
 
-  // Optional name override (?name=). The create-server flow sends the name
-  // the user typed so it wins over the template/backup file's stored name.
-  const nameOverride = c.req.query('name')?.trim() || undefined;
   const { guildId, defaultChannelId } = await guildBackup.importGuild(
     userId,
     body as guildBackup.GuildBackup,
-    nameOverride,
+    c.req.valid('query').name,
   );
   const guild = await guilds.getGuild(guildId);
   if (!guild) throw errors.internal('Guild restore lost');
@@ -725,43 +736,9 @@ guildsRouter.delete(
       throw errors.forbidden('Only the owner can delete a guild');
     }
 
-    // Capture the member list BEFORE the delete so we can broadcast
-    // GUILD_DELETE to everyone who was a member. Without this,
-    // connected members keep seeing the deleted guild in their
-    // sidebar until they refresh or reconnect — the latent bug I
-    // flagged in round 7's admin-delete work. The admin force-delete
-    // path in routes/admin.ts already does this correctly; the
-    // owner path was missing it.
-    //
-    // We read the rows here rather than inside deleteGuild() so the
-    // service stays purely about the DB state change and the
-    // gateway-broadcast concern lives in the route layer (matches
-    // the rest of this codebase — services don't dispatch).
-    const memberRows = await db
-      .select({ userId: schema.guildMembers.userId })
-      .from(schema.guildMembers)
-      .where(eq(schema.guildMembers.guildId, guildId));
-
-    // Evict every user currently in voice within this guild. Without
-    // this, LiveKit tokens stay valid up to ~1 hour and participants
-    // keep streaming audio in rooms that belong to a guild that no
-    // longer exists. Per-user dispatches let each client tear down
-    // its local voice UI. Run BEFORE deleteGuild so the voice_states
-    // FK to guilds is still intact at delete time (although ON DELETE
-    // CASCADE on the FK would handle this, the LiveKit-side removeParticipant
-    // needs the channel ids which we wouldn't have post-cascade).
-    const evicted = await voice.evictAllVoiceInGuild(guildId);
-    for (const vs of evicted) {
-      dispatch.voiceStateUpdate({
-        guildId,
-        channelId: vs.channelId,
-        voiceState: leftVoiceStateDTO({ userId: vs.userId, guildId, channelId: vs.channelId }),
-      });
-    }
-
-    // Recorded BEFORE the purge: security_events.guild_id references guilds.id,
-    // so this insert would fail once the row is gone — and purgeGuild stamps the
-    // server's name onto exactly these rows on its way past, so the record still
+    // Recorded BEFORE the deletion: security_events.guild_id references
+    // guilds.id, so this insert would fail once the row is gone — and the
+    // server's name is stamped onto exactly these rows, so the record still
     // reads properly afterwards. Deleting a server must not erase the fact that
     // it existed.
     try {
@@ -779,14 +756,7 @@ guildsRouter.delete(
       log.error('guild self-delete audit log failed', { err });
     }
 
-    await guilds.deleteGuild(guildId, userId);
-
-    const { guildDeletedBroadcast } = await import('../gateway/dispatch');
-    guildDeletedBroadcast({
-      guildId,
-      memberIds: memberRows.map((r) => r.userId),
-    });
-
+    await guilds.deleteGuild(guildId);
     return c.json({ ok: true });
   },
 );
@@ -812,7 +782,7 @@ guildsRouter.post(
       throw errors.badRequest('Missing file (expected multipart field "file")');
     }
 
-    const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
+    const { deleteUnusedPictures } = await import('../services/uploads');
     const { saveSpotPicture } = await import('../services/spotPictures');
 
     // Save outside the transaction (slow IO), then atomic swap
@@ -823,7 +793,7 @@ guildsRouter.post(
     // same fix.
     const saved = await saveSpotPicture(file, { spot: 'avatar', what: 'Icon', userId });
 
-    const { updated, priorIconId } = await db.transaction(async (tx) => {
+    const { updated, replaced } = await db.transaction(async (tx) => {
       const [prior] = await tx
         .select({ iconUrl: schema.guilds.iconUrl })
         .from(schema.guilds)
@@ -849,12 +819,10 @@ guildsRouter.post(
         targetId: guildId,
         changes: { iconUrl: saved.url },
       });
-      return { updated: u, priorIconId: parseCdnAttachmentId(prior.iconUrl) };
+      return { updated: u, replaced: prior.iconUrl };
     });
 
-    if (priorIconId !== null && priorIconId !== saved.attachmentId) {
-      void deleteUnusedFiles([priorIconId]);
-    }
+    void deleteUnusedPictures([replaced]);
 
     const dto = toGuild(updated);
     dispatch.guildUpdate(dto, guildId);
@@ -876,13 +844,13 @@ guildsRouter.post(
       throw errors.badRequest('Missing file (expected multipart field "file")');
     }
 
-    const { deleteUnusedFiles, parseCdnAttachmentId } = await import('../services/uploads');
+    const { deleteUnusedPictures } = await import('../services/uploads');
     const { saveSpotPicture } = await import('../services/spotPictures');
 
     // Same atomic-swap pattern as the icon path above.
     const saved = await saveSpotPicture(file, { spot: 'banner', what: 'Banner', userId });
 
-    const { updated, priorBannerId } = await db.transaction(async (tx) => {
+    const { updated, replaced } = await db.transaction(async (tx) => {
       const [prior] = await tx
         .select({ bannerUrl: schema.guilds.bannerUrl })
         .from(schema.guilds)
@@ -905,12 +873,10 @@ guildsRouter.post(
         targetId: guildId,
         changes: { bannerUrl: saved.url },
       });
-      return { updated: u, priorBannerId: parseCdnAttachmentId(prior.bannerUrl) };
+      return { updated: u, replaced: prior.bannerUrl };
     });
 
-    if (priorBannerId !== null && priorBannerId !== saved.attachmentId) {
-      void deleteUnusedFiles([priorBannerId]);
-    }
+    void deleteUnusedPictures([replaced]);
 
     const dto = toGuild(updated);
     dispatch.guildUpdate(dto, guildId);
@@ -2064,6 +2030,14 @@ guildsRouter.post(
     if (targetUserId !== null && targetUserId === userId) {
       throw errors.badRequest('You can’t report yourself');
     }
+    if (body.targetType === 'user') {
+      const [target] = await db
+        .select({ id: schema.users.id })
+        .from(schema.users)
+        .where(eq(schema.users.id, targetUserId!))
+        .limit(1);
+      if (!target) throw errors.notFound('User');
+    }
 
     const row = await reports.createReport({
       guildId,
@@ -2494,6 +2468,14 @@ const rsvpStatusSchema = z.enum(['going', 'maybe', 'declined']);
 // Coerce ISO strings to Date; reject malformed.
 const isoDateSchema = timeSchema.transform((s) => new Date(s));
 
+/** What the upload gave out, or a picture somewhere else, which people see
+ *  through the media proxy. */
+const eventImageSchema = z
+  .string()
+  .max(2048)
+  .refine((url) => url.startsWith('/cdn/') || z.url().safeParse(url).success, 'Invalid URL')
+  .nullable();
+
 const createEventSchema = z.object({
   name: eventNameSchema,
   description: eventDescriptionSchema.nullable().optional(),
@@ -2502,7 +2484,7 @@ const createEventSchema = z.object({
   locationKind: locationKindSchema,
   locationChannelId: snowflakeSchema.nullable().optional(),
   locationText: z.string().max(500).nullable().optional(),
-  imageUrl: z.string().url().nullable().optional(),
+  imageUrl: eventImageSchema.optional(),
 });
 
 const updateEventSchema = z
@@ -2515,7 +2497,7 @@ const updateEventSchema = z
     locationChannelId: snowflakeSchema.nullable().optional(),
     locationText: z.string().max(500).nullable().optional(),
     status: eventStatusSchema.optional(),
-    imageUrl: z.string().url().nullable().optional(),
+    imageUrl: eventImageSchema.optional(),
   })
   .refine((v) => Object.keys(v).length > 0, { message: 'At least one field is required' });
 
@@ -2648,7 +2630,8 @@ guildsRouter.post(
       startAt: body.startAt,
       endAt: body.endAt,
       locationKind: body.locationKind,
-      locationChannelId: body.locationChannelId ? BigInt(body.locationChannelId) : null,
+      // There is no channel 0.
+      locationChannelId: body.locationChannelId ? BigInt(body.locationChannelId) || null : null,
       locationText: body.locationText,
       imageUrl: body.imageUrl,
     });
@@ -2697,7 +2680,7 @@ guildsRouter.patch(
       locationChannelId:
         body.locationChannelId !== undefined
           ? body.locationChannelId
-            ? BigInt(body.locationChannelId)
+            ? BigInt(body.locationChannelId) || null
             : null
           : undefined,
       locationText: body.locationText,
@@ -2869,7 +2852,7 @@ guildsRouter.post(
     }
 
     const { saveUploadedFile } = await import('../services/uploads');
-    const saved = await saveUploadedFile(file);
+    const saved = await saveUploadedFile(file, { isPicture: true, by: userId });
     // Return just the URL. The caller embeds this in createEvent;
     // no DB row to update here since there's no event yet.
     return c.json({ url: saved.url });
@@ -2902,13 +2885,12 @@ guildsRouter.post(
     const eventsService = await import('../services/events');
     await eventsService.getVisibleEvent(guildId, eventId, userId);
 
-    const { saveUploadedFile, deleteUnusedFiles, parseCdnAttachmentId } =
-      await import('../services/uploads');
+    const { saveUploadedFile, deleteUnusedPictures } = await import('../services/uploads');
 
     // Save outside the transaction (slow IO). Atomic swap inside.
-    const saved = await saveUploadedFile(file);
+    const saved = await saveUploadedFile(file, { isPicture: true, by: userId });
 
-    const { updated, priorImageId } = await db.transaction(async (tx) => {
+    const { updated, replaced } = await db.transaction(async (tx) => {
       const [prior] = await tx
         .select({ imageUrl: schema.scheduledEvents.imageUrl })
         .from(schema.scheduledEvents)
@@ -2932,13 +2914,10 @@ guildsRouter.post(
         targetId: eventId,
         changes: { imageUrl: saved.url },
       });
-      return { updated: u, priorImageId: parseCdnAttachmentId(prior.imageUrl) };
+      return { updated: u, replaced: prior.imageUrl };
     });
 
-    // Best-effort cleanup of the prior file.
-    if (priorImageId !== null && priorImageId !== saved.attachmentId) {
-      void deleteUnusedFiles([priorImageId]);
-    }
+    void deleteUnusedPictures([replaced]);
 
     // Broadcast + compose response DTO with enriched creator data.
     const { toScheduledEvent: toScheduledEventDTO } = await import('../lib/dto');

@@ -58,6 +58,24 @@ export function isUniqueViolation(err: unknown): boolean {
   );
 }
 
+/** What a new row belongs to went a moment ago (SQLSTATE 23503). */
+export function isOrphan(err: unknown): boolean {
+  return (err as { code?: string }).code === '23503';
+}
+
+/** Of two transactions that wait for each other, Postgres takes one back
+ *  (SQLSTATE 40P01). For what has to happen all the same. */
+export async function despiteDeadlocks<T>(run: () => Promise<T>): Promise<T> {
+  for (let tried = 1; ; tried++) {
+    try {
+      return await run();
+    } catch (err) {
+      if (tried === 5 || (err as { code?: string }).code !== '40P01') throw err;
+      await new Promise((resolve) => setTimeout(resolve, 50 * tried));
+    }
+  }
+}
+
 /** A text with a zero byte in it, which Postgres can't hold. */
 export function isUnstorableText(err: unknown): boolean {
   return ['22021', '22P05'].includes((err as { code?: string }).code ?? '');

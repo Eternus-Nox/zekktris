@@ -14,7 +14,7 @@ import type { Context, MiddlewareHandler } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { ZodError } from 'zod';
 import { AppError, errors as e } from '../errors';
-import { isUnstorableText } from '../db';
+import { isOrphan, isUnstorableText } from '../db';
 import { randomId } from '../lib/ids';
 import { log } from '../log';
 import { isProd } from '../env';
@@ -140,6 +140,7 @@ export function errorHandler(err: Error, c: Context): Response {
   }
 
   if (isUnstorableText(err)) return c.json(e.badRequest('This text cannot be stored').toResponseBody(), 400);
+  if (isOrphan(err)) return c.json(new AppError('NOT_FOUND', 'This was just deleted').toResponseBody(), 404);
 
   // Anything else is a bug. Log full detail; expose generic message in prod.
   log.error('unhandled error', { requestId: c.get('requestId'), err });

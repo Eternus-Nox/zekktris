@@ -15,8 +15,8 @@
  * server images...) keep their older /cdn/<id>/<name> URLs; message
  * attachments saved then are moved under a key once, after boot
  * (services/cdnRekey.ts), and their old URL stops working. A file is only
- * served at the exact URL stored for it (attachment row, avatar, emoji,
- * sticker, guild image).
+ * served at the exact URL stored for it (its attachment row, or wherever it is
+ * shown as a picture).
  *
  * Caching is `private`: browsers keep their copy for a year, shared caches
  * such as Cloudflare keep none, so a deleted or moderated file stops being
@@ -26,7 +26,7 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { stream } from 'hono/streaming';
-import { eq, or } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { validate } from '../lib/validate';
 import { snowflakeSchema } from '../lib/validation';
 import { db, schema } from '../db';
@@ -176,6 +176,11 @@ async function serveCdnFile(
   key: string | null,
   name: string,
 ): Promise<Response> {
+  // It would lead into another folder. Anyone may name any address as their picture.
+  if (name.includes('/')) throw errors.notFound('Attachment');
+  // The disk first. The questions to the database look at everyone's picture,
+  // and anybody can ask for files that aren't there.
+  if (!(await uploads.isStored(attachmentId, name, key))) throw errors.notFound('Attachment');
   // Look up attachment + parent message + channel.
   const rows = await db
     .select({
@@ -191,58 +196,16 @@ async function serveCdnFile(
   const r = rows[0];
 
   if (!r) {
-    // Avatars, banners, emoji, stickers and guild images share the
-    // /cdn/<id>/... URL space (and ${UPLOAD_DIR}/<id>/ on disk) but have no
-    // attachment row. They are found by their stored URL. Rebuilding it from
-    // the decoded name with encodeURIComponent gives the exact form the
-    // upload flow stored, so a name with spaces, `&` or `+` still matches.
-    const requestedUrl = uploads.cdnUrlFor(attachmentId, key, name);
-
-    // ── User avatar / banner ────────────────────────────────────────────
-    // Public: any client showing a profile needs the image, and `<img>`
-    // requests can't carry auth. Matching bannerUrl too is what makes
-    // `<img src={user.bannerUrl}>` return a body.
-    const userRows = await db
-      .select({ id: schema.users.id })
-      .from(schema.users)
-      .where(
-        or(eq(schema.users.avatarUrl, requestedUrl), eq(schema.users.bannerUrl, requestedUrl)),
-      )
-      .limit(1);
-    if (userRows[0]) {
-      // Avatar/banner content type isn't stored anywhere — the upload
-      // routes restrict to png/jpg/gif/webp, so the extension is reliable.
-      return sendStoredFile(c, attachmentId, key, name, avatarContentTypeFromName(name));
+    // Pictures of people, servers, emojis and so on have no attachment row:
+    // they are found by the address stored for them. Rebuilt from the decoded
+    // name with encodeURIComponent it is exactly what the upload stored, so a
+    // name with spaces, `&` or `+` still matches.
+    if (!(await uploads.isPictureAt(attachmentId, uploads.cdnUrlFor(attachmentId, key, name)))) {
+      throw errors.notFound('Attachment');
     }
-
-    // ── Emoji ───────────────────────────────────────────────────────────
-    // Public CDN — no membership check (browsers can't auth img tags).
-    const { getGuildEmojiByUrl } = await import('../services/emojis');
-    if (await getGuildEmojiByUrl(requestedUrl)) {
-      return sendStoredFile(c, attachmentId, key, name, avatarContentTypeFromName(name));
-    }
-
-    // ── Sticker ─────────────────────────────────────────────────────────
-    // Same shape as emoji. A future "replace image" feature must allocate a
-    // new URL to stay cache-coherent.
-    const { getStickerByUrl } = await import('../services/stickers');
-    if (await getStickerByUrl(requestedUrl)) {
-      return sendStoredFile(c, attachmentId, key, name, avatarContentTypeFromName(name));
-    }
-
-    // ── Guild icon / banner ─────────────────────────────────────────────
-    // Uploaded via POST /guilds/:id/icon and /banner. Public-read like
-    // avatars: any client showing a server tile needs the image.
-    const guildImageRows = await db
-      .select({ id: schema.guilds.id })
-      .from(schema.guilds)
-      .where(or(eq(schema.guilds.iconUrl, requestedUrl), eq(schema.guilds.bannerUrl, requestedUrl)))
-      .limit(1);
-    if (guildImageRows[0]) {
-      return sendStoredFile(c, attachmentId, key, name, avatarContentTypeFromName(name));
-    }
-
-    throw errors.notFound('Attachment');
+    // What kind it is isn't stored. Those uploads take png, jpg, gif and webp
+    // only, so the extension says it.
+    return sendStoredFile(c, attachmentId, key, name, avatarContentTypeFromName(name));
   }
 
   // ── Message attachment ──────────────────────────────────────────────

@@ -15,7 +15,7 @@ import { z } from 'zod';
 import { eq } from 'drizzle-orm';
 import type { Channel } from '@zekktris/db';
 import { requireAuth, requireUserId } from '../auth/middleware';
-import { validate } from '../lib/validate';
+import { mended, parseJson, validate } from '../lib/validate';
 import { snowflakeSchema } from '../lib/validation';
 import { toChannel, leftVoiceStateDTO, toMessage } from '../lib/dto';
 import * as dms from '../services/dms';
@@ -48,9 +48,11 @@ async function dmChannelDTOsByRecipient(channel: Channel) {
   const users = await dms.loadAllRecipientUsers(channel.id);
   // A supervised pair can't actually go E2EE — report it suppressed. The check
   // is symmetric in its two users, so one call covers both sides of a 1:1 DM.
+  // Whose peer has left is asked about alone.
+  const [one, other = one] = users;
   const suppressed =
-    channel.type === 'dm' && users.length === 2
-      ? !(await supervision.isE2eeAllowedBetween(users[0]!.id, users[1]!.id))
+    channel.type === 'dm' && one && other
+      ? !(await supervision.isE2eeAllowedBetween(one.id, other.id))
       : false;
   return users.map((u) => ({
     userId: u.id,
@@ -124,7 +126,7 @@ dmsRouter.get('/', async (c) => {
   return c.json({
     channels: list.map((ch) => {
       const recips = recipientsByChannel.get(ch.id.toString()) ?? [];
-      const suppressed = ch.type === 'dm' && recips[0] ? !e2eeAllowed(userId, recips[0].id) : false;
+      const suppressed = ch.type === 'dm' && !e2eeAllowed(userId, recips[0]?.id ?? userId);
       const dto = toChannel(ch, null, recips, suppressed) as unknown as Record<string, unknown>;
       const streak = streaks.get(ch.id.toString()) ?? 0;
       if (streak > 0) dto.streak = streak;
@@ -503,7 +505,7 @@ dmsRouter.post(
     // No body, an empty one or anything but a JSON object reads as {}; a bad
     // colour throws a ZodError (400) here, before the rate limiter, so a
     // malformed request writes nothing and doesn't spend the hourly budget.
-    const raw = (await c.req.json().catch(() => ({}))) as unknown;
+    const raw = await c.req.text().then((sent) => mended(parseJson(sent))).catch(() => ({}));
     const { color } = petInviteSchema.parse(
       raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {},
     );
@@ -662,7 +664,7 @@ dmsRouter.put(
     const channelForCheck = await channelsSvc.getChannel(channelId);
     if (channelForCheck?.type === 'dm') {
       const others = await dms.loadOtherRecipients(channelId, userId);
-      if (others[0] && !(await supervision.isE2eeAllowedBetween(userId, others[0].id))) {
+      if (!(await supervision.isE2eeAllowedBetween(userId, others[0]?.id ?? userId))) {
         throw errors.forbidden(
           'End-to-end encryption is unavailable for this conversation while it is supervised.',
         );

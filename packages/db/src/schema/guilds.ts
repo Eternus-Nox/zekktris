@@ -285,6 +285,15 @@ export const bans = pgTable(
   }),
 );
 
+/** Servers that are gone for everyone and still have to be emptied
+ *  (services/purge.ts). */
+export const guildRemovals = pgTable('guild_removals', {
+  guildId: bigint('guild_id', { mode: 'bigint' })
+    .primaryKey()
+    .references(() => guilds.id, { onDelete: 'cascade' }),
+  begunAt: timestamp('begun_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 // ───────────────────────────────────────────────────────────────────────────
 // invites
 // ───────────────────────────────────────────────────────────────────────────
@@ -450,6 +459,9 @@ export const auditLogEntries = pgTable(
     // (guild_id, created_at) index can't serve ORDER BY id, so without this
     // Postgres does a full guild-scoped Sort per page.
     guildIdIdx: index('audit_log_guild_id_idx').on(t.guildId, t.id),
+    // For the SET NULL when an account or a bot is deleted, and for the badge
+    // that asks how somebody came to their servers.
+    actorIdx: index('audit_log_actor_idx').on(t.actorId),
   }),
 );
 

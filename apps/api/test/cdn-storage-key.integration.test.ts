@@ -21,7 +21,7 @@ import {
 import { createUser, createGuild, createChannel, createMessage, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
 import { canShrinkPictures } from '../src/lib/media';
-import { png as makePng } from './helpers/pictures';
+import { gif as makeGif, png as makePng } from './helpers/pictures';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -161,7 +161,7 @@ describe.runIf(dbReady)('cdn: random storage keys + private caching', () => {
   it('guild backups carry a keyed icon across export and import', async () => {
     const owner = await createUser();
     const g = await createGuild(owner);
-    const bytes = new Uint8Array([71, 73, 70, 56, 57, 97, 1, 2, 3]);
+    const bytes = new Uint8Array(makeGif(3, 2, 2));
     const saved = await saveUploadedFile(new File([bytes], 'server icon.gif', { type: 'image/gif' }));
     track(saved.attachmentId);
     await db.update(schema.guilds).set({ iconUrl: saved.url }).where(eq(schema.guilds.id, g));

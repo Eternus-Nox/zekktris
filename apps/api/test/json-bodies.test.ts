@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { validate } from '../src/lib/validate';
@@ -32,6 +32,20 @@ describe('JSON that apps send', () => {
     for (const levels of [128, 5000]) {
       const { status, body } = await send(nested(levels));
       expect([status, body.error?.message]).toEqual([400, 'Malformed JSON in request body']);
+    }
+  });
+
+  it('has no more values than anything here needs, for each takes many times its length', async () => {
+    const lists = (n: number) => `{ "value": [${Array(n).fill('[]').join()}] }`;
+    expect((await send(lists(140_000))).status).toBe(200);
+    // Long is something else: a picture in a file is one value.
+    expect((await send(`{ "value": "${'x'.repeat(7_000_000)}" }`)).status).toBe(200);
+    for (const body of [lists(2_600_000), `{ "value": [${Array(300_001).fill(0).join()}] }`]) {
+      const parsed = vi.spyOn(JSON, 'parse');
+      const answer = await app.request('/', { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8' }, body });
+      expect(parsed).not.toHaveBeenCalled();
+      parsed.mockRestore();
+      expect([answer.status, await answer.json()]).toEqual([400, { error: { code: 'BAD_REQUEST', message: 'Malformed JSON in request body' } }]);
     }
   });
 });

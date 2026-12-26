@@ -245,6 +245,20 @@ export function foldForWordMatch(text: string): string {
   return text.replace(MATCH_INVISIBLE, '').normalize('NFKC').replace(MATCH_INVISIBLE, '');
 }
 
+/** The first so many characters, as zod counts them. */
+const firstOf = (text: string, most: number) => (text.length <= most ? text : Array.from(text).slice(0, most).join(''));
+
+/** For what comes in a file. By the rules above, but what breaks them is put
+ *  right instead of refused. */
+export function nameFromFile(name: string | null, most: number, otherwise: string): string {
+  const onOneLine = cleanNameText((name ?? '').replace(/[\t\n\r\u2028\u2029]+/g, ' '));
+  const tidy = cleanNameText(firstOf(onOneLine, most));
+  return hasVisibleChar(tidy) ? tidy : otherwise;
+}
+
+export const textFromFile = (text: string | null, most: number): string | null =>
+  text === null ? null : firstOf(stripUnsafeChars(text), most);
+
 /** Capitalize the first character of a display name ("john" → "John").
  *  No-op when the first char isn't a lowercase letter (digit, symbol, emoji,
  *  or already capital), and surrogate-safe so an emoji-first name isn't

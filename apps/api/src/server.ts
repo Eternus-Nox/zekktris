@@ -80,6 +80,8 @@ export function createApp() {
   // Keep API responses out of client disk caches unless the route says
   // otherwise. See middleware/noStore.ts.
   app.use('/api/*', noStoreByDefault);
+  // A file that isn't there: nobody on the way is to remember that.
+  app.use('/cdn/*', noStoreByDefault);
 
   // ── Request body size limit ────────────────────────────────────────────
   // Bound how many bytes any single request body may carry, so a malicious
@@ -122,7 +124,7 @@ export function createApp() {
       cors({
         origin: ['http://localhost:5173', 'http://127.0.0.1:5173'],
         credentials: true,
-        allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
+        allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Ended-Session'],
         exposeHeaders: ['X-Request-Id'],
       }),
     );

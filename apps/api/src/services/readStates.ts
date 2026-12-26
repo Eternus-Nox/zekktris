@@ -23,7 +23,7 @@
  * so the storage path is end-to-end ready for the increment to land later.
  */
 
-import { and, eq, inArray, isNull, isNotNull, lt, or, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, isNotNull, lt, or, sql } from 'drizzle-orm';
 import type { Database } from '@zekktris/db';
 import { db, schema } from '../db';
 import { errors } from '../errors';
@@ -196,7 +196,8 @@ export async function markGuildRead(
         inArray(schema.channels.id, viewableChannelIds),
         isNotNull(schema.channels.lastMessageId),
       ),
-    );
+    )
+    .orderBy(schema.channels.id);
   if (channels.length === 0) return [];
   const updated = await db
     .insert(schema.readStates)
@@ -435,7 +436,7 @@ export async function clearAllMentions(
       .where(eq(schema.messageUserMentions.userId, userId)),
   ]);
 
-  return updated;
+  return updated.sort((a, b) => (a.channelId < b.channelId ? -1 : 1));
 }
 
 /**
@@ -480,13 +481,30 @@ export async function unreadBadgeCounts(userIds: bigint[]): Promise<Map<string, 
     )
     .groupBy(schema.dmRecipients.userId);
 
+  // The count stays when someone leaves the server, and for a while when the
+  // server itself goes.
   const mentionSum = db
     .select({
       userId: schema.readStates.userId,
       n: sql<number>`coalesce(sum(${schema.readStates.mentionCount}), 0)::int`,
     })
     .from(schema.readStates)
-    .where(inArray(schema.readStates.userId, userIds))
+    .innerJoin(schema.channels, eq(schema.channels.id, schema.readStates.channelId))
+    .leftJoin(
+      schema.guildMembers,
+      and(
+        eq(schema.guildMembers.guildId, schema.channels.guildId),
+        eq(schema.guildMembers.userId, schema.readStates.userId),
+      ),
+    )
+    .where(
+      and(
+        inArray(schema.readStates.userId, userIds),
+        gt(schema.readStates.mentionCount, 0),
+        isNull(schema.channels.deletedAt),
+        or(isNull(schema.channels.guildId), isNotNull(schema.guildMembers.userId)),
+      ),
+    )
     .groupBy(schema.readStates.userId);
 
   const [dmRows, mentionRows] = await Promise.all([dmUnread, mentionSum]);

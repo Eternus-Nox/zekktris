@@ -11,6 +11,7 @@
  * without `cargo build --release -p zk-media`).
  */
 import { spawn } from 'node:child_process';
+import { behindZkServer } from '../env';
 import { log } from '../log';
 import { rustProgram } from './rustProgram';
 
@@ -40,9 +41,9 @@ export interface MadePicture {
 }
 
 /** WebP, upright, without anything the camera wrote into the file, and with no
-    side longer than `side`. */
-export const toWebp = async (file: Buffer, { side, quality }: { side: number; quality: number }): Promise<MadePicture | null> =>
-  made(await run(few, ['webp', side, quality], file));
+    side longer than `side`. `by`: whose it is. */
+export const toWebp = async (file: Buffer, { side, quality }: { side: number; quality: number }, by?: bigint): Promise<MadePicture | null> =>
+  made(await inTurn(by, () => run(few, ['webp', side, quality], file)));
 
 /** The same format and size again, with less in it. */
 export const sameAgain = async (file: Buffer, quality: number): Promise<MadePicture | null> =>
@@ -60,10 +61,25 @@ export type LeftAlone = { left: string };
 
 /** The middle of a picture in the shape of a spot, no larger than the spot, as
     WebP. The only one of these that takes pictures that move; they still do. */
-export const toSpot = (file: Buffer, spot: Spot, moves: boolean): Promise<MadePicture | LeftAlone | null> =>
-  run(moves ? one : few, ['fit', spot.width, spot.height, 90, spot.moving, 75], file);
+export const toSpot = (file: Buffer, spot: Spot, moves: boolean, by?: bigint): Promise<MadePicture | LeftAlone | null> =>
+  inTurn(by, () => run(moves ? one : few, ['fit', spot.width, spot.height, 90, spot.moving, 75], file));
 
 const made = (answer: MadePicture | LeftAlone | null) => (answer && 'data' in answer ? answer : null);
+
+const lastOf = new Map<bigint, Promise<unknown>>();
+
+/** Of each person one at a time. Whoever sends forty large pictures would
+    otherwise hold up everybody else's until all of them are done. */
+async function inTurn<T>(who: bigint | undefined, work: () => Promise<T>): Promise<T> {
+  if (who === undefined) return work();
+  const mine = (lastOf.get(who) ?? Promise.resolve()).then(work, work);
+  lastOf.set(who, mine);
+  try {
+    return await mine;
+  } finally {
+    if (lastOf.get(who) === mine) lastOf.delete(who);
+  }
+}
 
 /** Lets so many run at once. The rest wait, first come, first served. */
 function lane(most: number) {
@@ -82,8 +98,9 @@ function lane(most: number) {
   };
 }
 
-/** A 100-megapixel photo takes most of a gigabyte while it is read. */
-const few = lane(2);
+/** A 100-megapixel photo takes most of a gigabyte while it is read. With
+    zk-server in front of this process, each of the two takes one at a time. */
+const few = lane(behindZkServer ? 1 : 2);
 /** One that moves takes seconds. Photos don't wait behind it. */
 const one = lane(1);
 

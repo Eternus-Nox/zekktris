@@ -82,13 +82,17 @@ export const envSchema = z.object({
     .transform((v) => (v.split(',').includes('gateway') ? ('external' as const) : ('node' as const))),
 
   /**
-   * What the Rust server answers instead of this process: names of areas with
-   * commas between them, or `none` to have it in front without an answer of its
-   * own (rust/docs/server.md). Empty, the default: it isn't started. It needs
-   * the Rust gateway (GATEWAY) and is left out without it: this process, holding
-   * the connections, would miss what follows a change made by another.
+   * What the Rust server answers instead of this process: `all`, names of areas
+   * with commas between them, or `none` to have it in front without an answer of
+   * its own (rust/docs/server.md). Empty, the default, or `off`: it isn't
+   * started. It needs the Rust gateway (GATEWAY) and is left out without it: this
+   * process, holding the connections, would miss what follows a change made by
+   * another. scripts/rust.sh sets both.
    */
-  RUST_AREAS: z.string().default(''),
+  RUST_AREAS: z
+    .string()
+    .default('')
+    .transform((v) => v.trim().replace(/^off$/, '')),
 
   // ── Observability ──────────────────────────────────────────────────────
   /**
@@ -496,9 +500,10 @@ export const envSchema = z.object({
   // max_connections (default 100). One replica → 20 is plenty; with several
   // replicas, lower this / raise max_connections / front with pgBouncer.
   DB_POOL_MAX: z.coerce.number().int().positive().default(20),
-  // Prepared statements. OFF by default for pgBouncer transaction-pooling
-  // safety; set true when connecting directly to Postgres for a query
-  // plan-caching speedup.
+  // Prepared statements for the raw `sql` helper of the driver. OFF by default
+  // for pgBouncer transaction-pooling safety. Drizzle never asks for prepared
+  // statements, and nearly every query goes through it: setting this true
+  // makes next to no difference.
   DB_PREPARED: z
     .string()
     .default('false')
@@ -633,4 +638,4 @@ export const isDev = env.NODE_ENV === 'development';
 export const isTest = env.NODE_ENV === 'test';
 /** zk-server has PORT and passes on to this process (zkServer.ts). It makes ids
  *  of its own, with the worker numbers from 512 on (cluster.ts). */
-export const behindZkServer = env.GATEWAY === 'external' && env.RUST_AREAS.trim() !== '' && env.WORKER_ID < 512;
+export const behindZkServer = env.GATEWAY === 'external' && env.RUST_AREAS !== '' && env.WORKER_ID < 512;

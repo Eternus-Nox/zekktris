@@ -230,6 +230,40 @@ describe.runIf(dbReady)('new achievements (integration)', () => {
     expect(byId(await achievementsForUser(newcomer), 'welcome_committee').earned).toBe(false);
   });
 
+  it('welcome_committee: several arrivals in a row, and those that do not count', async () => {
+    const [owner, greeter, other] = [await createUser(), await createUser(), await createUser()];
+    const people = await Promise.all(Array.from({ length: 6 }, () => createUser()));
+    const g = await createGuild(owner);
+    const [hall, silent] = [await createChannel(g), await createChannel(g)];
+    const comes = (authorId: bigint | null, more = {}) => createMessage(hall, { authorId, type: 'system_join', content: '', ...more });
+    const says = (authorId: bigint, more = {}) => createMessage(hall, { authorId, content: 'hello', ...more });
+    const greeted = async (who: bigint) => byId(await achievementsForUser(who), 'welcome_committee').value;
+    const [a, b, c, d, e, f] = people as [bigint, bigint, bigint, bigint, bigint, bigint];
+
+    // Three at once, between them something that nobody sees or that isn't said.
+    await comes(a);
+    await says(other, { deletedAt: new Date() });
+    await comes(b);
+    await createMessage(hall, { authorId: other, type: 'system_pin', content: '' });
+    await comes(c, { deletedAt: new Date() });
+    await comes(d);
+    await says(greeter, { type: 'reply' });
+    expect(await greeted(greeter)).toBe(3);
+    // Somebody else was first, the greeter came themself, one had been here
+    // before, one closed their account.
+    await comes(e);
+    await says(other);
+    await comes(greeter);
+    await comes(a);
+    await comes(null);
+    await says(greeter);
+    expect([await greeted(greeter), await greeted(other)]).toEqual([4, 1]);
+    // Greeted in no other channel, and nobody has said anything since.
+    await createMessage(silent, { authorId: f, type: 'system_join', content: '' });
+    await comes(f);
+    expect([await greeted(greeter), await greeted(other), await greeted(f)]).toEqual([4, 1, 0]);
+  });
+
   it('off_the_record (E2EE DM), discovered (audit), guardian_angel (link)', async () => {
     const u = await createUser();
     const peer = await createUser();

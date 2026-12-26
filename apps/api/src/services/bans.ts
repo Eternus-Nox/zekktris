@@ -61,6 +61,9 @@ export async function banMember(input: BanInput): Promise<void> {
   // The role-hierarchy and "actor isn't banning the owner" checks live in
   // services/permissions.ts (assertCanManageMember), called by the route.
   await db.transaction(async (tx) => {
+    const { users } = schema;
+    const [account] = await tx.select({ id: users.id }).from(users).where(eq(users.id, input.userId)).limit(1);
+    if (!account) throw errors.notFound('User');
     await holdMembership(tx, input.guildId, input.userId);
 
     // Drop the membership row. Tolerate "no row" — that just means the

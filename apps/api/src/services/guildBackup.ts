@@ -21,18 +21,28 @@
  * guildId by mapping to the new guild id rather than a new role id.
  */
 
+import type { Readable } from 'node:stream';
 import { db, schema } from '../db';
 import { eq, and, isNull, inArray, ne } from 'drizzle-orm';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { writeAudit } from './audit';
-import { EVERYONE_ROLE_NAME } from '@zekktris/shared/constants';
+import {
+  CHANNEL_NAME_MAX_LENGTH,
+  CHANNEL_TOPIC_MAX_LENGTH,
+  EVERYONE_ROLE_NAME,
+  GUILD_DESCRIPTION_MAX_LENGTH,
+  ROLE_NAME_MAX_LENGTH,
+  SLOWMODE_MAX_SECONDS,
+} from '@zekktris/shared/constants';
 import {
   saveUploadedFile,
   openAttachmentForRead,
   parseCdnAttachmentId,
 } from './uploads';
-import { cutText } from '../lib/text';
+import { readImageHeader } from '../lib/imageHeader';
+import { nameFromFile, textFromFile } from '../lib/validation';
+import { carriesPrivilegedBits } from './roles';
 
 export const BACKUP_FORMAT = 'zekktris.guild-backup' as const;
 export const BACKUP_VERSION = 1 as const;
@@ -130,6 +140,12 @@ function contentTypeFromName(filename: string): string {
   }
 }
 
+/** With two of that size there is room for all the rest: a file of more than
+ *  8 MB can't be brought back (server.ts). */
+const MAX_IMAGE_BYTES = 2.5 * 1024 * 1024;
+
+const olderFirst = (a: { id: bigint }, b: { id: bigint }) => (a.id < b.id ? -1 : 1);
+
 /** Read a `/cdn/<id>/<filename>` image off disk and base64-encode it.
  *  Returns null for missing/unreadable/non-cdn URLs — a backup with a
  *  dropped image is still a valid backup. */
@@ -140,9 +156,19 @@ async function readImage(url: string | null): Promise<BackupImage | null> {
   const m = url.match(/^\/cdn\/\d+\/(.+)$/);
   // A newer file's stored name is "<key>/<name>" (uploads.cdnUrlFor): opened
   // with its key, kept in the backup by its name alone.
-  const stored = m && m[1] ? decodeURIComponent(m[1]) : 'image';
+  let stored = 'image';
+  try {
+    if (m?.[1]) stored = decodeURIComponent(m[1]);
+  } catch {
+    // Not an address that we gave out.
+    return null;
+  }
   const opened = await openAttachmentForRead(id, stored);
   if (!opened) return null;
+  if (opened.size > MAX_IMAGE_BYTES) {
+    (opened.stream as Readable).destroy();
+    return null;
+  }
   const filename = stored.slice(stored.lastIndexOf('/') + 1) || 'image';
   const chunks: Buffer[] = [];
   for await (const chunk of opened.stream) {
@@ -156,8 +182,9 @@ async function readImage(url: string | null): Promise<BackupImage | null> {
   };
 }
 
-/** Build a full backup document for a guild. Caller must have already
- *  checked MANAGE_GUILD. Assumes the guild exists (throws notFound if not).
+/** Build a full backup document for a guild. Hidden channels are in it too, so
+ *  the caller must have checked ADMINISTRATOR. Assumes the guild exists
+ *  (throws notFound if not).
  *
  *  `includeImages` (default true) controls whether icon/banner bytes are
  *  embedded. Instance-level backups pass false for a lean config-only bundle
@@ -178,7 +205,7 @@ export async function exportGuild(
     .select()
     .from(schema.roles)
     .where(eq(schema.roles.guildId, guildId));
-  roleRows.sort((a, b) => a.position - b.position);
+  roleRows.sort((a, b) => a.position - b.position || olderFirst(a, b));
 
   const channelRows = (
     await db
@@ -190,7 +217,7 @@ export async function exportGuild(
   ).filter((c): c is typeof c & { type: BackupChannelType } =>
     (BACKUP_CHANNEL_TYPES as readonly string[]).includes(c.type),
   );
-  channelRows.sort((a, b) => a.position - b.position);
+  channelRows.sort((a, b) => a.position - b.position || olderFirst(a, b));
 
   const channelIds = channelRows.map((c) => c.id);
   const roleIdSet = new Set(roleRows.map((r) => r.id.toString()));
@@ -206,6 +233,7 @@ export async function exportGuild(
               eq(schema.permissionOverrides.targetType, 'role'),
             ),
           )
+          .orderBy(schema.permissionOverrides.channelId, schema.permissionOverrides.targetId)
       : [];
 
   const key = (id: bigint) => id.toString();
@@ -276,7 +304,7 @@ export async function exportGuild(
 /** Reconstruct a base64 backup image as a freshly-stored upload, returning
  *  its new /cdn/ url. Runs OUTSIDE the import transaction (slow IO); an
  *  orphaned file on a failed import is reclaimed by the attachment GC. */
-async function restoreImage(img: BackupImage | null): Promise<string | null> {
+async function restoreImage(img: BackupImage | null, by: bigint): Promise<string | null> {
   if (!img) return null;
   let buf: Buffer;
   try {
@@ -284,11 +312,12 @@ async function restoreImage(img: BackupImage | null): Promise<string | null> {
   } catch {
     return null;
   }
-  if (buf.length === 0) return null;
+  // Without a picture that nobody could see the file is still good.
+  if (!readImageHeader(buf)) return null;
   const file = new File([new Uint8Array(buf)], img.filename || 'image', {
     type: img.contentType || 'application/octet-stream',
   });
-  const saved = await saveUploadedFile(file);
+  const saved = await saveUploadedFile(file, { isPicture: true, by });
   return saved.url;
 }
 
@@ -298,7 +327,7 @@ async function restoreImage(img: BackupImage | null): Promise<string | null> {
  * zod schema; this layer enforces the relational invariants (key remapping,
  * @everyone, channel-ref types).
  *
- * `nameOverride`, when provided (trimmed, non-empty), replaces the name
+ * `nameOverride`, when provided (checked like any name), replaces the name
  * stored in the backup. The create-server flow uses this so the name the
  * user typed wins over whatever the template/backup file was called.
  */
@@ -318,10 +347,19 @@ export async function importGuild(
   if (!backup.roles.some((r) => r.isEveryone)) {
     throw errors.badRequest('Backup is missing its base @everyone role');
   }
+  const twice = (names: string[]) => new Set(names).size < names.length;
+  if (
+    backup.roles.filter((r) => r.isEveryone).length > 1 ||
+    twice(backup.roles.map((r) => r.key)) ||
+    twice(backup.channels.map((c) => c.key)) ||
+    twice(backup.overrides.map((o) => JSON.stringify([o.channelKey, o.roleKey])))
+  ) {
+    throw errors.badRequest('Backup has the same thing in it twice');
+  }
 
   // Pre-store images before opening the transaction.
-  const iconUrl = await restoreImage(backup.images.icon);
-  const bannerUrl = await restoreImage(backup.images.banner);
+  const iconUrl = await restoreImage(backup.images.icon, userId);
+  const bannerUrl = await restoreImage(backup.images.banner, userId);
 
   const guildId = nextSnowflake();
   const everyoneRoleId = guildId; // invariant: @everyone id === guild id
@@ -340,7 +378,7 @@ export async function importGuild(
   // lowest-position text channel (ties broken by key for determinism).
   const firstText = backup.channels
     .filter((c) => c.type === 'guild_text')
-    .sort((a, b) => a.position - b.position || a.key.localeCompare(b.key))[0];
+    .sort((a, b) => a.position - b.position || (a.key < b.key ? -1 : 1))[0];
   const defaultChannelId = firstText ? channelIdByKey.get(firstText.key) ?? null : null;
 
   // Resolve guild-level channel references, validating the afk target is
@@ -355,20 +393,25 @@ export async function importGuild(
     if (!afkCh || afkCh.type !== 'guild_voice') afkChannelId = null;
   }
 
-  const trimmedOverride = nameOverride?.trim();
+  // Anybody could take such a role for themselves, whoever the file is from.
+  const powerful = new Set(backup.overrides.filter((o) => carriesPrivilegedBits(BigInt(o.allow))).map((o) => o.roleKey));
+
+  // What the routes would refuse is put right: the file is good all the same.
+  const rulesContent = textFromFile(backup.guild.rulesContent, 10_000);
   await db.transaction(async (tx) => {
     await tx.insert(schema.guilds).values({
       id: guildId,
-      name: trimmedOverride && trimmedOverride.length > 0 ? cutText(trimmedOverride, 100) : backup.guild.name,
-      description: backup.guild.description,
+      name: nameOverride ?? backup.guild.name,
+      description: textFromFile(backup.guild.description, GUILD_DESCRIPTION_MAX_LENGTH),
       iconUrl,
       bannerUrl,
       ownerId: userId,
-      afkTimeoutSeconds: backup.guild.afkTimeoutSeconds,
+      afkTimeoutSeconds: Math.min(Math.max(backup.guild.afkTimeoutSeconds, 60), 3600),
       welcomeMessageEnabled: backup.guild.welcomeMessageEnabled,
-      welcomeMessageTemplate: backup.guild.welcomeMessageTemplate,
-      rulesContent: backup.guild.rulesContent,
-      rulesUpdatedAt: backup.guild.rulesContent ? new Date() : null,
+      welcomeMessageTemplate: textFromFile(backup.guild.welcomeMessageTemplate, 1000),
+      rulesContent,
+      rulesUpdatedAt: rulesContent ? new Date() : null,
+      updatedAt: new Date(),
     });
 
     for (const r of backup.roles) {
@@ -377,16 +420,16 @@ export async function importGuild(
       await tx.insert(schema.roles).values({
         id,
         guildId,
-        name: r.isEveryone ? EVERYONE_ROLE_NAME : r.name,
+        name: r.isEveryone ? EVERYONE_ROLE_NAME : nameFromFile(r.name, ROLE_NAME_MAX_LENGTH, 'Role'),
         color: r.color,
         position: r.position,
         permissions: BigInt(r.permissions),
         hoist: r.hoist,
         mentionable: r.mentionable,
-        selfAssignable: r.selfAssignable,
+        selfAssignable: r.selfAssignable && !carriesPrivilegedBits(BigInt(r.permissions)) && !powerful.has(r.key),
         // Only @everyone is managed; cloned custom roles are normal roles.
         managed: r.isEveryone,
-        description: r.description,
+        description: textFromFile(r.description, 200),
       });
     }
 
@@ -406,11 +449,11 @@ export async function importGuild(
         id,
         guildId,
         type: ch.type,
-        name: ch.name,
-        topic: ch.topic,
+        name: nameFromFile(ch.name, CHANNEL_NAME_MAX_LENGTH, 'channel'),
+        topic: textFromFile(ch.topic, CHANNEL_TOPIC_MAX_LENGTH),
         position: ch.position,
         nsfw: ch.nsfw,
-        rateLimitPerUser: ch.rateLimitPerUser,
+        rateLimitPerUser: Math.min(ch.rateLimitPerUser, SLOWMODE_MAX_SECONDS),
         linkUrl: ch.linkUrl,
         parentId: ch.parentKey && categories.has(ch.parentKey) && ch.type !== 'guild_category' ? channelIdByKey.get(ch.parentKey) : null,
       });

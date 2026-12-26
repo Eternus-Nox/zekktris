@@ -50,6 +50,8 @@ export const scheduledEvents = pgTable(
   (t) => ({
     guildStartIdx: index('scheduled_events_guild_start_idx').on(t.guildId, t.startAt),
     activeIdx: index('scheduled_events_active_idx').on(t.status, t.startAt),
+    // For the deletion of a channel.
+    byChannel: index('scheduled_events_channel_idx').on(t.locationChannelId),
   }),
 );
 

@@ -1396,6 +1396,7 @@ export async function purgeChannel(channelId: bigint): Promise<bigint[]> {
     .select({ id: schema.messages.id })
     .from(schema.messages)
     .where(and(eq(schema.messages.channelId, channelId), isNull(schema.messages.deletedAt)))
+    .orderBy(schema.messages.id)
     .limit(MAX_PURGE_BATCH);
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r.id);

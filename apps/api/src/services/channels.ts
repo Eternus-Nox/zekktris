@@ -27,6 +27,8 @@ import { assertCanManageRole, computeMemberGuildPermissions, PARTICIPATION_PERMI
 type Channel = typeof schema.channels.$inferSelect;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
+const olderFirst = (a: { id: bigint }, b: { id: bigint }) => (a.id < b.id ? -1 : 1);
+
 export type GuildChannelType =
   | 'guild_text'
   | 'guild_category'
@@ -50,7 +52,7 @@ export interface CreateChannelInput {
 }
 
 export async function createChannel(input: CreateChannelInput) {
-  if (input.type === 'guild_category' && input.parentId) {
+  if (input.type === 'guild_category' && input.parentId != null) {
     throw errors.badRequest('Categories cannot have a parent');
   }
   // Link channels need a URL; non-link channels must not carry one
@@ -78,7 +80,7 @@ export async function createChannel(input: CreateChannelInput) {
     // time (as a move): otherwise the category could be deleted in between,
     // leaving the new channel live under it.
     await holdLayout(tx, input.guildId);
-    if (input.parentId) {
+    if (input.parentId != null) {
       const parent = await tx
         .select({ id: schema.channels.id, type: schema.channels.type, guildId: schema.channels.guildId })
         .from(schema.channels)
@@ -505,7 +507,8 @@ export async function reorderChannels(input: {
     if (reparented.some((r) => parentNow.has(r.channel.id) && parentNow.get(r.channel.id) !== r.parentId)) {
       throw errors.conflict(MOVED_MEANWHILE);
     }
-    return updated;
+    // As they stand in the list.
+    return updated.sort((a, b) => a.position - b.position || olderFirst(a, b));
   });
 
   if (updatedRows.length > 0) {
@@ -577,7 +580,7 @@ export async function deleteChannel(channelId: bigint, actorId: bigint): Promise
     // pointing at a deleted channel, no UI bucket to render in,
     // but still appearing in listViewableGuildChannelIds and
     // contributing to permission-refresh diffs.
-    const cascaded = await tx
+    const cascaded = (await tx
       .update(schema.channels)
       .set({ deletedAt: now })
       .where(
@@ -586,7 +589,7 @@ export async function deleteChannel(channelId: bigint, actorId: bigint): Promise
           isNull(schema.channels.deletedAt),
         ),
       )
-      .returning({ id: schema.channels.id, type: schema.channels.type });
+      .returning({ id: schema.channels.id, type: schema.channels.type })).sort(olderFirst);
 
     // Second level: when the deleted channel is a CATEGORY, its direct
     // children are text/voice/forum channels which THEMSELVES parent threads
@@ -606,7 +609,7 @@ export async function deleteChannel(channelId: bigint, actorId: bigint): Promise
           ),
         )
         .returning({ id: schema.channels.id, type: schema.channels.type });
-      cascaded.push(...grandchildren);
+      cascaded.push(...grandchildren.sort(olderFirst));
     }
 
     // Delete invites pointing at the deleted channel (and any cascaded

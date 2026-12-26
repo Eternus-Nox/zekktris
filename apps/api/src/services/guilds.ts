@@ -24,6 +24,8 @@ import { purgeMemberGuildState } from './members';
 import { DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
 import { EVERYONE_ROLE_NAME } from '@zekktris/shared/constants';
 
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 export interface CreateGuildInput {
   ownerId: bigint;
   name: string;
@@ -103,6 +105,17 @@ export async function createGuild(input: CreateGuildInput): Promise<CreateGuildR
   });
 
   return { guildId, everyoneRoleId, defaultChannelId };
+}
+
+/** For whoever counts what a server has before adding to it: one after the
+ *  other, until the end of the transaction. */
+export async function holdGuild(tx: Tx, guildId: bigint): Promise<void> {
+  const [guild] = await tx
+    .select({ id: schema.guilds.id })
+    .from(schema.guilds)
+    .where(and(eq(schema.guilds.id, guildId), isNull(schema.guilds.deletedAt)))
+    .for('no key update');
+  if (!guild) throw errors.notFound('Guild');
 }
 
 export async function getGuild(guildId: bigint) {
@@ -193,13 +206,12 @@ export async function updateGuild(
   const touchingIcon = patch.iconUrl !== undefined;
   const touchingBanner = patch.bannerUrl !== undefined;
 
-  // Capture prior icon/banner ids inside a transaction so two concurrent
+  // Capture the prior icon/banner inside a transaction so two concurrent
   // patches that both rotate the icon can't both miss the cleanup.
   // Mirrors the pattern in POST /:guildId/icon. The cleanup fires
   // AFTER commit, best-effort.
-  const { deleteUnusedFiles, parseCdnAttachmentId } = await import('./uploads');
-  let priorIconId: bigint | null = null;
-  let priorBannerId: bigint | null = null;
+  const { deleteUnusedPictures } = await import('./uploads');
+  const replaced: Array<string | null> = [];
   // Members auto-activated as a side effect of clearing rules.
   // Captured in the transaction so we can include the count in the
   // audit entry and surface it to the caller for a toast.
@@ -225,8 +237,8 @@ export async function updateGuild(
         .for('update')
         .limit(1);
       if (!prior) throw errors.notFound('Guild');
-      if (touchingIcon) priorIconId = parseCdnAttachmentId(prior.iconUrl);
-      if (touchingBanner) priorBannerId = parseCdnAttachmentId(prior.bannerUrl);
+      if (touchingIcon && prior.iconUrl !== patch.iconUrl) replaced.push(prior.iconUrl);
+      if (touchingBanner && prior.bannerUrl !== patch.bannerUrl) replaced.push(prior.bannerUrl);
     }
     const [u] = await tx
       .update(schema.guilds)
@@ -286,21 +298,7 @@ export async function updateGuild(
     });
   }
 
-  // Best-effort cleanup of orphaned files. Skip when the new URL parses
-  // to the same id as prior (unchanged patch on that field) or when
-  // prior was external.
-  if (touchingIcon && priorIconId !== null) {
-    const newIconId = parseCdnAttachmentId(updated.iconUrl);
-    if (newIconId !== priorIconId) {
-      void deleteUnusedFiles([priorIconId]);
-    }
-  }
-  if (touchingBanner && priorBannerId !== null) {
-    const newBannerId = parseCdnAttachmentId(updated.bannerUrl);
-    if (newBannerId !== priorBannerId) {
-      void deleteUnusedFiles([priorBannerId]);
-    }
-  }
+  void deleteUnusedPictures(replaced);
 
   // Post-commit broadcast fan-out for auto-activated members. Each
   // affected member's connected clients receive a guildMemberUpdate
@@ -344,40 +342,39 @@ export async function updateGuild(
 }
 
 /**
- * Soft-delete a guild and revoke all member rows. We don't DELETE the guild
- * row immediately — keeping it around with deletedAt set means audit log
- * entries (which FK to guildId) stay intact for forensic purposes.
+ * Delete a server: it is gone for everyone at once, and everything that was in
+ * it goes after that (services/purge.ts).
  *
- * Channels, messages, roles, etc. cascade-delete via their FKs once the
- * guild row is hard-deleted by the periodic purge (deferred to v1.x).
+ * The guild's OWN audit log dies with the guild (audit_log_entries.guild_id
+ * cascades), so there is nothing to write there. The instance-level record
+ * that survives is written by the CALLER, before this runs, so that the
+ * server's name gets onto it.
  */
-export async function deleteGuild(guildId: bigint, actorId: bigint): Promise<void> {
-  const [existing] = await db
-    .select({ id: schema.guilds.id })
-    .from(schema.guilds)
-    .where(and(eq(schema.guilds.id, guildId), isNull(schema.guilds.deletedAt)))
-    .limit(1);
+export async function deleteGuild(guildId: bigint): Promise<void> {
+  const { closeGuild, emptySoon } = await import('./purge');
+  const closed = await closeGuild(guildId);
+  if (!closed?.wasOpen) throw errors.notFound('Guild');
 
-  if (!existing) throw errors.notFound('Guild');
+  const dispatch = await import('../gateway/dispatch');
+  try {
+    // Only now: nobody can come in any more. Else people would keep talking in
+    // rooms of a server that no longer exists; with the event each app closes
+    // its call.
+    const { evictAllVoiceInGuild } = await import('./voice');
+    const { leftVoiceStateDTO } = await import('../lib/dto');
+    for (const { userId, channelId } of await evictAllVoiceInGuild(guildId)) {
+      dispatch.voiceStateUpdate({
+        guildId,
+        channelId,
+        voiceState: leftVoiceStateDTO({ userId, guildId, channelId }),
+      });
+    }
+  } catch (err) {
+    log.error('ending the calls of a deleted server failed', { guildId: guildId.toString(), err });
+  }
+  dispatch.guildDeletedBroadcast({ guildId, memberIds: closed.memberIds });
 
-  // Deleting a server removes it, rather than flagging it. Until this changed,
-  // `deleted_at` was all that happened: every message, member, role and
-  // attachment row stayed in the database forever and only the files were
-  // eventually reclaimed by the GC.
-  //
-  // The guild's OWN audit log dies with the guild (audit_log_entries.guild_id
-  // cascades), so there is nothing to write there. The instance-level record
-  // that survives a purge is written by the CALLER, before this runs — see
-  // routes/guilds.ts and routes/admin.ts, and the ordering note in
-  // services/purge.ts.
-  const { purgeGuild } = await import('./purge');
-  const purged = await purgeGuild(guildId);
-  log.info('guild purged', {
-    guildId: guildId.toString(),
-    actorId: actorId.toString(),
-    messages: purged.messages,
-    files: purged.files,
-  });
+  await emptySoon([{ guildId, pictures: closed.pictures }]);
 }
 
 /**

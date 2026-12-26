@@ -761,15 +761,8 @@ adminRouter.delete('/users/:id', validate('param', userIdParam), async (c) => {
     .limit(1);
   if (!target) throw errors.notFound('User');
 
-  // Servers this user deleted back when deletion was only a flag: still
-  // present, still holding an owner_id RESTRICT reference, content never
-  // removed. Purge them properly.
-  const { purgeAccount, purgeGuild } = await import('../services/purge');
-  const stale = await db
-    .select({ id: schema.guilds.id })
-    .from(schema.guilds)
-    .where(and(eq(schema.guilds.ownerId, targetId), isNotNull(schema.guilds.deletedAt)));
-  for (const g of stale) await purgeGuild(g.id);
+  const { purgeAccount, purgeFlaggedGuilds } = await import('../services/purge');
+  await purgeFlaggedGuilds(targetId);
 
   // Boot them before the row disappears.
   await revokeAllUserSessions(targetId);
@@ -1709,76 +1702,26 @@ adminRouter.post('/users/:id/logout', validate('param', userIdParam), async (c) 
 //
 // Distinct from the owner-initiated delete in routes/guilds.ts. The
 // admin path skips the ownership check (the operator can delete any
-// guild on the instance) and uses the admin's own userId as the
-// audit actor.
-//
-// Soft delete — same mechanism as the owner path. The guild row stays
-// in the DB with deleted_at set so audit log queries that join
-// through it still work; every list/lookup honors deleted_at. If the
-// operator wants to free the disk, the existing data cleanup tooling
-// (run-data-cleanup script) handles that.
+// guild on the instance) and notes it in the staff log. The deletion
+// itself is the same: services/guilds.ts deleteGuild.
 
 const guildIdParam = z.object({ id: snowflakeSchema });
 
 adminRouter.delete('/guilds/:id', validate('param', guildIdParam), async (c) => {
-  const adminId = requireUserId(c);
   const guildId = BigInt(c.req.valid('param').id);
 
-  // Capture the member list BEFORE the delete so we can broadcast the
-  // GUILD_DELETE event to everyone who was a member. The
-  // guildDeletedBroadcast helper needs the member IDs to also strip
-  // guild membership from each member's gateway connection snapshot.
-  const memberRows = await db
-    .select({ userId: schema.guildMembers.userId })
-    .from(schema.guildMembers)
-    .where(eq(schema.guildMembers.guildId, guildId));
-
-  // Name for the audit trail (soft delete keeps the row, but the log line
-  // should read well without a join).
-  const nameRows = await db
+  const [guild] = await db
     .select({ name: schema.guilds.name })
     .from(schema.guilds)
-    .where(eq(schema.guilds.id, guildId))
-    .limit(1);
+    .where(and(eq(schema.guilds.id, guildId), isNull(schema.guilds.deletedAt)));
+  if (!guild) throw errors.notFound('Guild');
 
-  // Evict every user currently in voice within this guild before
-  // the delete lands. Without this, LiveKit tokens stay valid up
-  // to ~1 hour and participants keep streaming audio in rooms that
-  // belong to a guild that no longer exists. Per-user dispatches
-  // let each client tear down its local voice UI. Same fix as the
-  // owner-delete path in routes/guilds.ts.
-  const { evictAllVoiceInGuild } = await import('../services/voice');
-  const { leftVoiceStateDTO } = await import('../lib/dto');
-  const evicted = await evictAllVoiceInGuild(guildId);
-
-  // BEFORE the purge: the event references guilds.id, and purgeGuild snapshots
-  // the server's name onto it on the way past (see services/purge.ts).
-  await auditStaff(
-    c,
-    'staff_guild_delete',
-    `Deleted server "${nameRows[0]?.name ?? guildId}"`,
-    { guildId },
-  );
+  // BEFORE the deletion: the event references guilds.id, and the server's name
+  // is put onto it on the way past (see services/purge.ts).
+  await auditStaff(c, 'staff_guild_delete', `Deleted server "${guild.name}"`, { guildId });
 
   const { deleteGuild } = await import('../services/guilds');
-  await deleteGuild(guildId, adminId);
-
-  const { voiceStateUpdate, guildDeletedBroadcast } = await import('../gateway/dispatch');
-  for (const vs of evicted) {
-    voiceStateUpdate({
-      guildId,
-      channelId: vs.channelId,
-      voiceState: leftVoiceStateDTO({
-        userId: vs.userId,
-        guildId,
-        channelId: vs.channelId,
-      }),
-    });
-  }
-  guildDeletedBroadcast({
-    guildId,
-    memberIds: memberRows.map((r) => r.userId),
-  });
+  await deleteGuild(guildId);
 
   return c.json({ ok: true });
 });

@@ -12,9 +12,10 @@
  *
  * What a purge does now, and the three rules that shape it:
  *
- *   1. A deleted server is GONE. The guild row is hard-deleted and the FK
- *      cascade takes channels, messages, attachments, roles, members, invites,
- *      emojis, stickers and webhooks with it. The files come off disk here
+ *   1. A deleted server is GONE: at once for everyone, and then its content in
+ *      small steps, because a big one takes minutes. At the end the guild row
+ *      is hard-deleted, and the FK cascade takes what is left with it (roles,
+ *      invites, emojis, stickers, the audit log). The files come off disk here
  *      rather than waiting for the GC sweep.
  *
  *   2. A deleted account keeps its DM conversations, under the old username.
@@ -39,13 +40,13 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { and, eq, inArray, isNotNull, or, sql } from 'drizzle-orm';
-import { db, schema } from '../db';
+import { and, desc, eq, inArray, isNotNull, isNull, lt, or } from 'drizzle-orm';
+import { db, despiteDeadlocks, schema } from '../db';
 import { errors } from '../errors';
 import { log } from '../log';
 import { rollbackChannelWatermarks } from './messages';
 import { dropPetsForUser } from './pets';
-import { deleteAttachmentFile, deleteUnusedFiles, parseCdnAttachmentId } from './uploads';
+import { deleteAttachmentFile, deleteUnusedPictures } from './uploads';
 
 /** Messages are deleted in batches so one huge account or server can't hold a
  *  single statement (and its locks) open for minutes. */
@@ -73,11 +74,6 @@ async function removeFiles(ids: Iterable<bigint>): Promise<number> {
   return n;
 }
 
-function collectCdnId(into: Set<bigint>, url: string | null | undefined): void {
-  const id = parseCdnAttachmentId(url);
-  if (id) into.add(id);
-}
-
 /**
  * The address a deleted account's row is left holding. The random part is
  * what matters: users.email is unique, and a plain `deleted-<id>@deleted.invalid`
@@ -90,83 +86,176 @@ function tombstoneEmail(userId: bigint): string {
 }
 
 /**
- * Hard-delete a guild and everything under it.
- *
- * Ordering matters: the moderation snapshot has to be written while the rows
- * still point at the guild, and the attachment ids have to be read while the
- * messages still exist — after the cascade there is nothing left to join.
+ * A server is gone for everyone, in one short step: every right in it comes
+ * from being a member. What is in it stays until `emptyGuild` has taken it out.
  */
+export async function closeGuild(
+  guildId: bigint,
+): Promise<{ wasOpen: boolean; memberIds: bigint[]; pictures: Set<string | null> } | null> {
+  return despiteDeadlocks(() =>
+    db.transaction(async (tx) => {
+      // Before the members: whoever comes in at this moment looks at this row
+      // at the end (services/members.ts settleIn), and one waits for the other.
+      const [guild] = await tx
+        .select({ name: schema.guilds.name, deletedAt: schema.guilds.deletedAt })
+        .from(schema.guilds)
+        .where(eq(schema.guilds.id, guildId))
+        .for('no key update');
+      if (!guild) return null;
+      const now = new Date();
+      await tx
+        .update(schema.guilds)
+        .set({ deletedAt: guild.deletedAt ?? now })
+        .where(eq(schema.guilds.id, guildId));
+      await tx.insert(schema.guildRemovals).values({ guildId }).onConflictDoNothing();
+      // A webhook posts without being a member.
+      await tx
+        .update(schema.channels)
+        .set({ deletedAt: now })
+        .where(and(eq(schema.channels.guildId, guildId), isNull(schema.channels.deletedAt)));
+      // Keep the moderation trail readable after the server is gone.
+      await tx
+        .update(schema.reports)
+        .set({ guildName: guild.name })
+        .where(eq(schema.reports.guildId, guildId));
+      await tx
+        .update(schema.securityEvents)
+        .set({ guildName: guild.name })
+        .where(eq(schema.securityEvents.guildId, guildId));
+
+      const members = await tx
+        .delete(schema.guildMembers)
+        .where(eq(schema.guildMembers.guildId, guildId))
+        .returning({ userId: schema.guildMembers.userId, avatarUrl: schema.guildMembers.avatarUrl });
+      const pictures = new Set(members.map((m) => m.avatarUrl));
+      return { wasOpen: guild.deletedAt === null, memberIds: members.map((m) => m.userId), pictures };
+    }),
+  );
+}
+
+/** One server at a time: a big one keeps a connection busy for minutes. */
+let lastInLine: Promise<unknown> = Promise.resolve();
+const beingEmptied = new Map<bigint, Promise<PurgeResult>>();
+
+/**
+ * Everything that is left of a closed server. In small steps, so that nobody
+ * else waits for a big one. `pictures` go too, unless something else shows them.
+ */
+export function emptyGuild(guildId: bigint, pictures: Set<string | null> = new Set()): Promise<PurgeResult> {
+  let emptied = beingEmptied.get(guildId);
+  if (!emptied) {
+    emptied = lastInLine
+      .then(() => takeOut(guildId, pictures))
+      .finally(() => beingEmptied.delete(guildId));
+    beingEmptied.set(guildId, emptied);
+    lastInLine = emptied.catch(() => undefined);
+  }
+  return emptied;
+}
+
+async function takeOut(guildId: bigint, pictures: Set<string | null>): Promise<PurgeResult> {
+  const result: PurgeResult = { messages: 0, files: 0 };
+
+  // Before the channels: a webhook goes with its own.
+  const { guilds, guildEmojis, stickers, webhooks } = schema;
+  const urls = await Promise.all([
+    db.select({ url: guilds.iconUrl }).from(guilds).where(eq(guilds.id, guildId)),
+    db.select({ url: guilds.bannerUrl }).from(guilds).where(eq(guilds.id, guildId)),
+    db.select({ url: guildEmojis.url }).from(guildEmojis).where(eq(guildEmojis.guildId, guildId)),
+    db.select({ url: stickers.url }).from(stickers).where(eq(stickers.guildId, guildId)),
+    db.select({ url: webhooks.avatarUrl }).from(webhooks).where(eq(webhooks.guildId, guildId)),
+  ]);
+  for (const { url } of urls.flat()) pictures.add(url);
+
+  // The newest first: a thread goes before its channel, and a reply before what
+  // it answers. The other way round each would first be made to point nowhere.
+  const channels = await db
+    .select({ id: schema.channels.id })
+    .from(schema.channels)
+    .where(eq(schema.channels.guildId, guildId))
+    .orderBy(desc(schema.channels.id));
+  for (const channel of channels) {
+    for (let before: bigint | undefined; ; ) {
+      const ids = (
+        await db
+          .select({ id: schema.messages.id })
+          .from(schema.messages)
+          .where(
+            and(
+              eq(schema.messages.channelId, channel.id),
+              // Else each step would first go past all that is deleted already.
+              before === undefined ? undefined : lt(schema.messages.id, before),
+            ),
+          )
+          .orderBy(desc(schema.messages.id))
+          .limit(BATCH)
+      ).map((m) => m.id);
+      if (ids.length === 0) break;
+      const files = await db
+        .select({ id: schema.attachments.id })
+        .from(schema.attachments)
+        .where(inArray(schema.attachments.messageId, ids));
+      await despiteDeadlocks(() => db.delete(schema.messages).where(inArray(schema.messages.id, ids)));
+      result.messages += ids.length;
+      result.files += await removeFiles(files.map((f) => f.id));
+      before = ids.at(-1);
+    }
+    await despiteDeadlocks(() => db.delete(schema.channels).where(eq(schema.channels.id, channel.id)));
+  }
+
+  await despiteDeadlocks(() => db.delete(guilds).where(eq(guilds.id, guildId)));
+  result.files += await deleteUnusedPictures(pictures);
+  log.info('guild purged', { guildId: guildId.toString(), ...result });
+  return result;
+}
+
+/** So long someone waits for closed servers to be empty. A big one goes on by
+ *  itself. */
+const EMPTY_WITHIN_MS = 5_000;
+
+export async function emptySoon(closed: Array<{ guildId: bigint; pictures: Set<string | null> }>): Promise<void> {
+  const emptied = closed.map(({ guildId, pictures }) =>
+    emptyGuild(guildId, pictures).catch((err: unknown) => {
+      // finishRemovals takes it up again.
+      log.warn('a deleted server is not empty yet', { guildId: guildId.toString(), err });
+    }),
+  );
+  await Promise.race([
+    Promise.all(emptied),
+    new Promise<void>((resolve) => void setTimeout(resolve, EMPTY_WITHIN_MS).unref()),
+  ]);
+}
+
+/** Deletes a server with everything in it, to the end. */
 export async function purgeGuild(guildId: bigint): Promise<PurgeResult> {
-  const [guild] = await db
-    .select({
-      name: schema.guilds.name,
-      iconUrl: schema.guilds.iconUrl,
-      bannerUrl: schema.guilds.bannerUrl,
-    })
-    .from(schema.guilds)
-    .where(eq(schema.guilds.id, guildId))
-    .limit(1);
-  if (!guild) return { messages: 0, files: 0 };
+  const closed = await closeGuild(guildId);
+  return closed ? emptyGuild(guildId, closed.pictures) : { messages: 0, files: 0 };
+}
 
-  // 1. Keep the moderation trail readable after the server is gone.
-  await db
-    .update(schema.reports)
-    .set({ guildName: guild.name })
-    .where(eq(schema.reports.guildId, guildId));
-  await db
-    .update(schema.securityEvents)
-    .set({ guildName: guild.name })
-    .where(eq(schema.securityEvents.guildId, guildId));
+/** Deleted servers that were still being emptied when that process ended. */
+export async function finishRemovals(): Promise<void> {
+  const left = await db
+    .select({ guildId: schema.guildRemovals.guildId })
+    .from(schema.guildRemovals)
+    .where(lt(schema.guildRemovals.begunAt, new Date(Date.now() - 60 * 60 * 1000)));
+  for (const { guildId } of left) await emptyGuild(guildId);
+}
 
-  // 2. Everything on disk that belongs to this server.
-  const files = new Set<bigint>();
-  const pictures = new Set<bigint>();
-  collectCdnId(pictures, guild.iconUrl);
-  collectCdnId(pictures, guild.bannerUrl);
-
-  const attachmentRows = await db
-    .select({ id: schema.attachments.id })
-    .from(schema.attachments)
-    .innerJoin(schema.messages, eq(schema.messages.id, schema.attachments.messageId))
-    .innerJoin(schema.channels, eq(schema.channels.id, schema.messages.channelId))
-    .where(eq(schema.channels.guildId, guildId));
-  for (const row of attachmentRows) files.add(row.id);
-
-  const emojiRows = await db
-    .select({ url: schema.guildEmojis.url })
-    .from(schema.guildEmojis)
-    .where(eq(schema.guildEmojis.guildId, guildId));
-  for (const row of emojiRows) collectCdnId(pictures, row.url);
-
-  const stickerRows = await db
-    .select({ url: schema.stickers.url })
-    .from(schema.stickers)
-    .where(eq(schema.stickers.guildId, guildId));
-  for (const row of stickerRows) collectCdnId(pictures, row.url);
-
-  const memberAvatarRows = await db
-    .select({ url: schema.guildMembers.avatarUrl })
-    .from(schema.guildMembers)
-    .where(and(eq(schema.guildMembers.guildId, guildId), isNotNull(schema.guildMembers.avatarUrl)));
-  for (const row of memberAvatarRows) collectCdnId(pictures, row.url);
-
-  const webhookRows = await db
-    .select({ url: schema.webhooks.avatarUrl })
-    .from(schema.webhooks)
-    .where(and(eq(schema.webhooks.guildId, guildId), isNotNull(schema.webhooks.avatarUrl)));
-  for (const row of webhookRows) collectCdnId(pictures, row.url);
-
-  const [counted] = await db
-    .select({ n: sql<number>`COUNT(*)::int` })
-    .from(schema.messages)
-    .innerJoin(schema.channels, eq(schema.channels.id, schema.messages.channelId))
-    .where(eq(schema.channels.guildId, guildId));
-
-  // 3. One statement; Postgres cascades the rest.
-  await db.delete(schema.guilds).where(eq(schema.guilds.id, guildId));
-
-  const removed = (await removeFiles(files)) + (await deleteUnusedFiles(pictures));
-  return { messages: counted?.n ?? 0, files: removed };
+/** Servers this person deleted back when deletion was only a flag: all that was
+ *  in them is still there. Those that are being emptied now go by themselves. */
+export async function purgeFlaggedGuilds(ownerId: bigint): Promise<void> {
+  const { guilds, guildRemovals } = schema;
+  const flagged = await db
+    .select({ id: guilds.id })
+    .from(guilds)
+    .leftJoin(guildRemovals, eq(guildRemovals.guildId, guilds.id))
+    .where(and(eq(guilds.ownerId, ownerId), isNotNull(guilds.deletedAt), isNull(guildRemovals.guildId)));
+  const closed: Array<{ guildId: bigint; pictures: Set<string | null> }> = [];
+  for (const { id: guildId } of flagged) {
+    const guild = await closeGuild(guildId);
+    if (guild) closed.push({ guildId, pictures: guild.pictures });
+  }
+  await emptySoon(closed);
 }
 
 /**
@@ -194,7 +283,8 @@ async function purgeServerMessages(userId: bigint): Promise<PurgeResult> {
       .where(inArray(schema.attachments.messageId, ids));
     for (const row of attachmentRows) files.add(row.id);
 
-    await db.delete(schema.messages).where(inArray(schema.messages.id, ids));
+    // One of these servers may be going away at this moment.
+    await despiteDeadlocks(() => db.delete(schema.messages).where(inArray(schema.messages.id, ids)));
     messages += ids.length;
     // A channel whose newest message was theirs keeps a watermark naming a
     // row that is gone: unread forever, and an ack of it 404s. Move it back
@@ -249,10 +339,6 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
       ),
     );
   await db.delete(schema.pollVotes).where(eq(schema.pollVotes.userId, userId));
-
-  const profileFiles = new Set<bigint>();
-  collectCdnId(profileFiles, user.avatarUrl);
-  collectCdnId(profileFiles, user.bannerUrl);
 
   await db.transaction(async (tx) => {
     // ── What others change about the person ──────────────────────────────
@@ -413,6 +499,6 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
     });
   }
 
-  result.files += await deleteUnusedFiles(profileFiles);
+  result.files += await deleteUnusedPictures([user.avatarUrl, user.bannerUrl]);
   return result;
 }

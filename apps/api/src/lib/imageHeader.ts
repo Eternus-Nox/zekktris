@@ -99,7 +99,7 @@ function onItsSide(block: Buffer): boolean {
 
 function gif(b: Buffer): ImageHeader {
   const table = (flags: number) => (flags & 0x80 ? 3 << ((flags & 7) + 1) : 0);
-  let frames = 0;
+  let [width, height, frames] = [b.readUInt16LE(6), b.readUInt16LE(8), 0];
   // Blocks of up to 255 bytes, each after its length, until an empty one.
   const skip = (at: number) => {
     while (at < b.length && b[at] !== 0) at += b[at]! + 1;
@@ -108,11 +108,16 @@ function gif(b: Buffer): ImageHeader {
   for (let at = 13 + table(b.readUInt8(10)); at < b.length; ) {
     if (b[at] === 0x2c) {
       frames++;
+      if (at + 9 <= b.length) {
+        // It may be larger than the picture says, and is decoded all the same.
+        width = Math.max(width, b.readUInt16LE(at + 5));
+        height = Math.max(height, b.readUInt16LE(at + 7));
+      }
       at = skip(at + 11 + table(b[at + 9] ?? 0));
     } else if (b[at] === 0x21) at = skip(at + 2);
     else break; // the end, or not a GIF any more
   }
-  return { format: 'gif', width: b.readUInt16LE(6), height: b.readUInt16LE(8), frames: Math.max(1, frames) };
+  return { format: 'gif', width, height, frames: Math.max(1, frames) };
 }
 
 function webp(b: Buffer): ImageHeader | null {

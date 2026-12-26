@@ -116,10 +116,11 @@ export { Permissions };
 export async function createMessage(
   channelId: bigint,
   opts: {
-    authorId?: bigint;
+    /** `null`: they have closed their account. */
+    authorId?: bigint | null;
     createdAt?: Date;
     content?: string;
-    type?: 'default' | 'reply' | 'system_join' | 'system_call' | 'system_disappearing' | 'system_pet';
+    type?: 'default' | 'reply' | 'system_join' | 'system_call' | 'system_disappearing' | 'system_pet' | 'system_pin';
     expireAfterSeconds?: number | null;
     viewedAt?: Date | null;
     expiresAt?: Date | null;

@@ -311,8 +311,12 @@ export async function achievementsForUser(userId: bigint): Promise<Achievement[]
           AND ${schema.parentChildLinks.status} = 'active'
       )`,
       // "First to greet a newcomer": the user authored the first regular
-      // message following someone ELSE's welcome (system_join rows are rare —
-      // one per member join — so the LATERAL-ish correlated scan is bounded).
+      // message following someone ELSE's welcome. Only channels they wrote in
+      // are looked at, and each arrival once: in a channel for welcomes
+      // thousands of them stand below each other, and looking for the next
+      // regular message from every single one took 12 s with 20,000.
+      // `latest` is the last of those who came one after the other, `next`
+      // whoever wrote then, `prior` the regular message before them.
       // COUNT(DISTINCT author) — one credit per NEWCOMER greeted, not per join
       // EVENT, so a single alt cycling in and out is worth exactly one. See
       // the farmability note on the WELCOME_TIERS ladder below.
@@ -326,17 +330,39 @@ export async function achievementsForUser(userId: bigint): Promise<Achievement[]
       // that way would mean deleting a whole account per join, which is far
       // more expensive than the rejoin loop this DISTINCT exists to stop.
       welcomes: sql<number>`(
-        SELECT COUNT(DISTINCT COALESCE(sj.author_id::text, 'gone:' || sj.id::text))
-        FROM ${schema.messages} sj
-        WHERE sj.type = 'system_join'
-          AND sj.deleted_at IS NULL
-          AND sj.author_id IS DISTINCT FROM ${userId}
-          AND (
-            SELECT m.author_id FROM ${schema.messages} m
-            WHERE m.channel_id = sj.channel_id AND m.id > sj.id
-              AND m.deleted_at IS NULL AND m.type IN ('default', 'reply')
+        SELECT COUNT(DISTINCT COALESCE(greeted.author_id::text, 'gone:' || greeted.id::text))
+        FROM (
+          SELECT DISTINCT m.channel_id FROM ${schema.messages} m
+          WHERE m.author_id = ${userId} AND m.type IN ('default', 'reply')
+        ) wrote_in
+        CROSS JOIN LATERAL (
+          SELECT sj.id, sj.author_id
+          FROM ${schema.messages} latest
+          CROSS JOIN LATERAL (
+            SELECT m.author_id, m.type FROM ${schema.messages} m
+            WHERE m.channel_id = latest.channel_id AND m.id > latest.id
+              AND m.deleted_at IS NULL AND m.type IN ('default', 'reply', 'system_join')
             ORDER BY m.id ASC LIMIT 1
-          ) = ${userId}
+          ) next
+          CROSS JOIN LATERAL (
+            SELECT COALESCE((
+              SELECT m.id FROM ${schema.messages} m
+              WHERE m.channel_id = latest.channel_id AND m.id < latest.id
+                AND m.deleted_at IS NULL AND m.type IN ('default', 'reply')
+              ORDER BY m.id DESC LIMIT 1
+            ), 0) AS id
+          ) prior
+          JOIN ${schema.messages} sj
+            ON sj.channel_id = latest.channel_id AND sj.id > prior.id AND sj.id <= latest.id
+          WHERE latest.channel_id = wrote_in.channel_id
+            AND latest.type = 'system_join' AND latest.deleted_at IS NULL
+            AND next.type <> 'system_join' AND next.author_id = ${userId}
+            AND sj.type = 'system_join' AND sj.deleted_at IS NULL
+          -- Channel by channel: the planner would rather go through all
+          -- arrivals of the instance.
+          OFFSET 0
+        ) greeted
+        WHERE greeted.author_id IS DISTINCT FROM ${userId}
       )`,
       voiceJoins: sql<number>`COALESCE((
         SELECT ${schema.userVoiceStats.joins} FROM ${schema.userVoiceStats}

@@ -17,7 +17,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { errors, AppError } from '../errors';
 import { requireAuth, requireUserId } from '../auth/middleware';
-import { validate } from '../lib/validate';
+import { parseJson, validate } from '../lib/validate';
 import { parseFormBody } from '../middleware/multipartCompat';
 import {
   snowflakeSchema,
@@ -26,7 +26,7 @@ import {
   emojiSchema,
   timeSchema,
 } from '../lib/validation';
-import { toMessage, toPublicUser, toReadState, toChannel, toPoll, toForwardSource, toSticker, toAttachment, type PollDTO, type StickerDTO } from '../lib/dto';
+import { toMessage, toPublicUser, toGuildMember, toReadState, toChannel, toPoll, toForwardSource, toSticker, toAttachment, type PollDTO, type StickerDTO } from '../lib/dto';
 import * as messages from '../services/messages';
 import * as polls from '../services/polls';
 import * as embeds from '../services/embeds';
@@ -35,10 +35,12 @@ import { assertNotInstanceMuted } from '../services/instanceMutes';
 import {
   E2EE_CIPHERTEXT_RE,
   assertChannelAcceptsMessages,
+  assertNothingReadable,
   enforceDmParticipationGates,
   enforceGuildContentModeration,
   enforceGuildParticipationGates,
   enforceGuildSendGates,
+  isEncryptedDm,
 } from '../services/messageGates';
 import * as stickers from '../services/stickers';
 import * as reactions from '../services/reactions';
@@ -93,6 +95,10 @@ const dmSendLimiter = new RateLimiter(20, 10_000, 'dm-send');
 // limits edits: a MANAGE_MESSAGES holder may edit their own messages at any
 // age. 30 edits in 10 s is far past what a person does; fail-open on Redis.
 const messageEditLimiter = new RateLimiter(30, 10_000, 'message-edit');
+
+// Voting and taking a vote back, together. Each goes out to everybody in the
+// channel with the whole message, so somebody clicking in a loop is felt by all.
+const pollVoteLimiter = new RateLimiter(30, 10_000, 'poll-vote');
 
 export const messagesRouter = new Hono();
 messagesRouter.use('*', requireAuth);
@@ -404,9 +410,9 @@ messagesRouter.post(
     }
     // The poker's own devices drop the poke they just answered (after the
     // commit, so a refetch can't see it still pending).
-    if (answeredOwn) {
-      void pokesSvc.publishPokeState(userId, channelId).catch(() => undefined);
-    }
+    const told = answeredOwn
+      ? pokesSvc.publishPokeState(userId, channelId).catch(() => undefined)
+      : undefined;
 
     // Zekk Pet care: a poke completes the day's `poke` task, on the UTC day it
     // was handled. Fire-and-forget; a throttled poke (429 above) never gets
@@ -415,6 +421,7 @@ messagesRouter.post(
     // earn points and post a pet notice into the DM.
     void (async () => {
       const pets = await import('../services/pets');
+      await told;
       await pets.recordActivity({ channelId, authorId: userId, kind: 'poke', at: pokedAt });
     })()
       .catch((err) =>
@@ -669,7 +676,7 @@ messagesRouter.post(
       let parsed: unknown = {};
       if (typeof jsonStr === 'string' && jsonStr.length > 0) {
         try {
-          parsed = JSON.parse(jsonStr);
+          parsed = parseJson(jsonStr);
         } catch {
           throw errors.badRequest('payload_json is not valid JSON');
         }
@@ -707,7 +714,7 @@ messagesRouter.post(
         throw errors.badRequest('thumbnail without a matching attachment');
       }
     } else {
-      const json = (await c.req.json().catch(() => ({}))) as unknown;
+      const json = await c.req.text().then(parseJson).catch(() => ({}));
       payload = sendMessageSchema.parse(json);
     }
     // An intent token can't forward: a forward copies a message from any
@@ -911,6 +918,11 @@ messagesRouter.post(
         }
       }
     }
+    await assertNothingReadable(ctx.channel, userId, {
+      content: payload.content,
+      filenames: files.map((f) => f.name),
+      hasPoll: !!payload.poll,
+    });
 
     const allowEveryone = ctx.isDM
       ? true
@@ -1102,6 +1114,7 @@ messagesRouter.post(
                 encryptedThumb: thumbFiles[i] ?? null,
                 makeServerThumbnail: !thumbFiles[i],
                 capMbOverride: capMb, // per-tier size cap, resolved once above
+                by: userId,
               }),
             ),
           )
@@ -1641,17 +1654,12 @@ messagesRouter.post(
         // text, or any attachment) settles it. Otherwise it is if E2EE is on
         // for the DM and supervision doesn't suppress it — a supervised pair
         // must stay plaintext, so a notification Reply there must not
-        // encrypt (the send would be refused). That needs a supervision
-        // read, so it's only made for a plaintext send into a DM flagged
-        // encrypted, which is rare.
-        let conversationE2ee = false;
-        if (isDM && !messagePush.isEncryptedMessage(payload.content, pushAttachments)) {
-          if (ctx.channel.e2eeEnabled) {
-            const other = ctx.channel.type === 'dm' ? targetUserIds[0] : undefined;
-            conversationE2ee =
-              other === undefined ? true : await supervision.isE2eeAllowedBetween(userId, other);
-          }
-        }
+        // encrypt (the send would be refused). (A forward, say: nothing typed
+        // or picked goes readable into an encrypted DM.)
+        const conversationE2ee =
+          isDM &&
+          !messagePush.isEncryptedMessage(payload.content, pushAttachments) &&
+          (await isEncryptedDm(ctx.channel, userId));
         const pushFor = messagePush.buildMessagePush({
           isDM,
           isGroupDM,
@@ -1857,7 +1865,7 @@ messagesRouter.get(
     const ownExpiryVisible = await ownExpiryVisibleInDm(ctx, userId);
     const hydrated = await messages.hydrateMessages(rows, userId);
     return c.json({
-      messages: hydrated.map((dto, i) => withExpiresAt(dto, rows[i]!, userId, ownExpiryVisible)),
+      messages: hydrated.map((dto, i) => forRequester(dto, rows[i]!, userId, ownExpiryVisible)),
     });
   },
 );
@@ -1969,10 +1977,10 @@ messagesRouter.get(
     const m = await messages.getMessage(channelId, messageId);
     if (!m) throw errors.notFound('Message');
 
-    // Asked for only where it is needed (see withExpiresAt).
+    // Asked for only where it is needed (see forRequester).
     const ownExpiryVisible = m.authorId === userId && (await ownExpiryVisibleInDm(ctx, userId));
     const [dto] = await messages.hydrateMessages([m], userId);
-    return c.json({ message: withExpiresAt(dto!, m, userId, ownExpiryVisible) });
+    return c.json({ message: forRequester(dto!, m, userId, ownExpiryVisible) });
   },
 );
 
@@ -2059,6 +2067,8 @@ messagesRouter.patch(
         );
       }
     }
+    // And the other way round in an encrypted DM, same as send.
+    await assertNothingReadable(ctx.channel, userId, { content: c.req.valid('json').content });
 
     const allowEveryone = ctx.isDM
       ? true
@@ -2278,6 +2288,14 @@ messagesRouter.post(
 // DELETE /.../reactions                                     — clear all (mod)
 // GET    /...:emoji                                         — list reactors
 
+/** Someone's role came or went with a reaction of theirs: the channels it opens
+ *  to them, and what everyone sees of it (their colour, their place in the list). */
+async function announceRoles(guildId: bigint, userId: bigint): Promise<void> {
+  await dispatch.applyMemberRoleChange({ userId, guildId });
+  const now = await membersSvc.getMemberDetailed(guildId, userId);
+  if (now) dispatch.guildMemberUpdate(toGuildMember(now.member, now.user, now.roleIds), guildId);
+}
+
 messagesRouter.put(
   '/:channelId/messages/:messageId/reactions/:emoji/@me',
   validate(
@@ -2415,16 +2433,7 @@ messagesRouter.put(
               roleId,
               actorId: userId,
             });
-            // Refresh the user's gateway viewable-channel cache so
-            // any channels unlocked by the new role appear in their
-            // sidebar without requiring a reconnect. The explicit
-            // PATCH /guilds/:guildId/members/:userId route does
-            // the same after a role change; reaction-role grants
-            // need it too.
-            await dispatch.applyMemberRoleChange({
-              userId,
-              guildId: ctx.channel.guildId,
-            });
+            await announceRoles(ctx.channel.guildId, userId);
           }
         } catch {
           // ignored — see service comment for rationale
@@ -2477,15 +2486,7 @@ messagesRouter.delete(
               roleId,
               actorId: userId,
             });
-            // Refresh the user's gateway viewable-channel cache so
-            // any channels the revoked role had unlocked drop out
-            // of their sidebar without requiring a reconnect.
-            // Without this, the user keeps seeing channels they
-            // can no longer post in until they refresh.
-            await dispatch.applyMemberRoleChange({
-              userId,
-              guildId: ctx.channel.guildId,
-            });
+            await announceRoles(ctx.channel.guildId, userId);
           }
         } catch {
           // ignored
@@ -2753,21 +2754,33 @@ messagesRouter.post(
 // ── helpers ────────────────────────────────────────────────────────────────
 
 /**
- * Disappearing messages: add `expiresAt` to a per-requester REST DTO (message
- * list, single GET — never a broadcast; toMessage leaves it out). Present for
- * anyone but the author; for the author only when `ownExpiryVisible` — a 1:1
- * DM whose other recipient has read receipts on — because expiresAt minus
- * the timer is the reader's read time. Hidden means the key is absent, never
- * a null that would itself say "not read yet".
+ * What a per-requester REST DTO (message list, single GET — never a
+ * broadcast; toMessage leaves both out) says beyond what everyone gets.
+ *
+ * `nonce`, on the requester's own messages: the token they sent it with. A
+ * client whose send was stored, but whose answer and echo were both lost (a
+ * connection gone for longer than a session can be resumed), knows by it that
+ * the message is the one it still shows as unsent. Never on anyone else's: it
+ * means something only to its author.
+ *
+ * `expiresAt`, of disappearing messages: present for anyone but the author;
+ * for the author only when `ownExpiryVisible` — a 1:1 DM whose other recipient
+ * has read receipts on — because expiresAt minus the timer is the reader's
+ * read time. Hidden means the key is absent, never a null that would itself
+ * say "not read yet".
  */
-function withExpiresAt<T extends object>(
+function forRequester<T extends object>(
   dto: T,
-  m: Pick<schema.Message, 'authorId' | 'expiresAt'>,
+  m: Pick<schema.Message, 'authorId' | 'clientNonce' | 'expiresAt'>,
   requesterId: bigint,
   ownExpiryVisible: boolean,
-): T | (T & { expiresAt: string | null }) {
-  if (m.authorId === requesterId && !ownExpiryVisible) return dto;
-  return { ...dto, expiresAt: m.expiresAt ? m.expiresAt.toISOString() : null };
+): T & { nonce?: string; expiresAt?: string | null } {
+  const own = m.authorId === requesterId;
+  return {
+    ...dto,
+    ...(own && m.clientNonce ? { nonce: m.clientNonce } : {}),
+    ...(own && !ownExpiryVisible ? {} : { expiresAt: m.expiresAt ? m.expiresAt.toISOString() : null }),
+  };
 }
 
 /** ownExpiryVisible for a single message: the requester's 1:1 DM peer has
@@ -3217,6 +3230,8 @@ messagesRouter.post(
   ),
   async (c) => {
     const userId = requireUserId(c);
+    const voteRl = await pollVoteLimiter.consume(userId.toString());
+    if (!voteRl.ok) throw errors.rateLimited(Math.ceil(voteRl.retryAfterMs / 1000));
     // Instance mute (staff action): no poll vote while muted. See services/instanceMutes.
     await assertNotInstanceMuted(userId);
     const params = c.req.valid('param');
@@ -3260,6 +3275,8 @@ messagesRouter.delete(
   ),
   async (c) => {
     const userId = requireUserId(c);
+    const voteRl = await pollVoteLimiter.consume(userId.toString());
+    if (!voteRl.ok) throw errors.rateLimited(Math.ceil(voteRl.retryAfterMs / 1000));
     const params = c.req.valid('param');
     const ctx = await loadChannelContext(BigInt(params.channelId), userId);
     const { channelId, messageId, removed } = await polls.removeVote({
@@ -3347,6 +3364,7 @@ messagesRouter.post(
         throw errors.missingPermissions(['SEND_MESSAGES']);
       }
     }
+    await assertNothingReadable(ctx.channel, userId, { content: body.content });
 
     const scheduledSvc = await import('../services/scheduledMessages');
     const row = await scheduledSvc.createScheduled({

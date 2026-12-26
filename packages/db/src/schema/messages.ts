@@ -226,6 +226,12 @@ export const messages = pgTable(
     expiresAtIdx: index('messages_expires_at_idx')
       .on(t.expiresAt)
       .where(sql`expires_at IS NOT NULL AND deleted_at IS NULL`),
+    /** Whether something still shows the picture that a webhook had when it
+     *  wrote: by the number in its address, /cdn/<number>/..., and no more than
+     *  a number can have, as anything can stand there. Matches migration 0146. */
+    overrideAvatarIdx: index('messages_override_avatar_idx')
+      .on(sql`left(split_part(author_override_avatar, '/', 3), 20)`)
+      .where(sql`author_override_avatar LIKE '/cdn/%' AND deleted_at IS NULL`),
     /** (channel_id, id): "X joined" notices, for the achievement check that
      *  counts who greeted a newcomer first. Partial: one per join. Matches
      *  migration 0144. */
@@ -369,6 +375,8 @@ export const reactions = pgTable(
     pk: primaryKey({ columns: [t.messageId, t.userId, t.emoji] }),
     /** For aggregating reactions per message. */
     messageEmojiIdx: index('reactions_message_emoji_idx').on(t.messageId, t.emoji),
+    /** For the cascade when an account or a bot is deleted. */
+    userIdx: index('reactions_user_idx').on(t.userId),
   }),
 );
 

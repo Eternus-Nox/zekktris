@@ -30,6 +30,9 @@ export const reactionRoles = pgTable(
   (t) => ({
     pk: primaryKey({ columns: [t.messageId, t.emoji] }),
     guildIdx: index('reaction_roles_guild_idx').on(t.guildId),
+    byRole: index('reaction_roles_role_idx').on(t.roleId),
+    // For the deletion of a channel.
+    byChannel: index('reaction_roles_channel_idx').on(t.channelId),
   }),
 );
 

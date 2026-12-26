@@ -15,6 +15,7 @@ import { errorHandler } from '../src/middleware';
 import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
 import {
+  addBotToGuild,
   createBot,
   deliverMessageEventToBots,
   invokeBotCommand,
@@ -23,6 +24,7 @@ import {
 } from '../src/services/bots';
 import { getInstanceMute } from '../src/services/instanceMutes';
 import { enforceScheduledFireGates } from '../src/services/messageGates';
+import { transferGuildOwnership } from '../src/services/guilds';
 import { executeWebhook } from '../src/services/webhooks';
 import { nextSnowflake } from '../src/snowflake';
 import { addMember, createChannel, createGuild, createUser, cleanupAll } from './seed';
@@ -95,6 +97,41 @@ describe.runIf(dbReady)('bots belong to people', () => {
       .where(eq(schema.users.botOwnerId, BigInt(bot.id)));
     expect(rows).toEqual([{ id: its.bot.id }]);
     expect((await call('GET', '/users/@me/bots', person)).status).toBe(200);
+  });
+
+  // guilds.owner_id is ON DELETE RESTRICT: this was a 500.
+  it('keeps a bot that owns a server', async () => {
+    const owner = await createUser();
+    const { session } = await createSession({ userId: owner, userAgent: 'test', ipAddress: null });
+    const person = `Bearer ${await signAccessToken({ userId: owner, sessionId: session.id })}`;
+    const { bot } = await createBot({ ownerId: owner, username: `heir_${owner}`, displayName: 'Heir' });
+    const g = await createGuild(owner, P.VIEW_CHANNEL);
+    for (const u of [owner, bot.id]) await addMember(g, u);
+    await transferGuildOwnership(g, owner, bot.id);
+    const refused = await call('DELETE', `/users/@me/bots/${bot.id}`, person);
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ error: { message: expect.stringContaining('owns a server') } });
+    await transferGuildOwnership(g, bot.id, owner);
+    expect((await call('DELETE', `/users/@me/bots/${bot.id}`, person)).status).toBe(200);
+  });
+
+  // The second of two clicks looked before the first one's row was there: a 500.
+  it('may be added twice at the same time', async () => {
+    const owner = await createUser();
+    const { bot } = await createBot({ ownerId: owner, username: `twice_${owner}`, displayName: 'Twice' });
+    const g = await createGuild(owner, P.VIEW_CHANNEL);
+    await addMember(g, owner);
+    const { second } = await db.transaction(async (first) => {
+      const [me] = await first.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+      await first.insert(schema.guildMembers).values({ guildId: g, userId: bot.id });
+      const second = addBotToGuild({ botId: bot.id, guildId: g, actorId: owner });
+      await vi.waitFor(async () => {
+        const waiting = await db.execute(sql`SELECT 1 FROM pg_stat_activity WHERE ${me!.pid}::int = ANY(pg_blocking_pids(pid))`);
+        expect(waiting).toHaveLength(1);
+      });
+      return { second };
+    });
+    await second;
   });
 
   // Only the token looked at the owner. The callback went on getting every

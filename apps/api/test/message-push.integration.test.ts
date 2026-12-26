@@ -12,8 +12,8 @@
  *     Reply encrypts instead of leaking plaintext into the encrypted DM;
  *   - with previews on, an encrypted photo carries `e2eeImageUrl` (its
  *     encrypted thumbnail), never `imageUrl`;
- *   - a plaintext send into an encrypted DM is still an encrypted
- *     conversation, unless supervision suppresses E2EE for the pair.
+ *   - a forward into an encrypted DM is still an encrypted conversation, and
+ *     a plaintext send where supervision suppresses E2EE for the pair isn't.
  */
 import { describe, it, expect, afterAll, afterEach, vi } from 'vitest';
 import { Hono } from 'hono';
@@ -27,7 +27,7 @@ import { signAccessToken } from '../src/auth/tokens';
 import { enableE2ee } from '../src/services/dms';
 import type { PushPayload } from '../src/services/push';
 import * as push from '../src/services/push';
-import { createUser, createDmChannel, addRelationship, cleanupAll } from './seed';
+import { createUser, createDmChannel, createMessage, addRelationship, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
 
 // Capture each recipient's payload instead of sending it.
@@ -211,9 +211,13 @@ describe.runIf(dbReady)('message push payloads through the send route (integrati
     expect(await pushFor(b)).toMatchObject({ title: 'Ari', body: '🎤 Voice message', data: { isE2EE: true } });
   });
 
-  it('a plaintext send into an encrypted DM: still an encrypted conversation (hidden, isE2EE true)', async () => {
+  it('a forward into an encrypted DM: still an encrypted conversation (hidden, isE2EE true)', async () => {
     const { a, b, dm } = await pair({ e2ee: true });
-    expect((await sendForm(a, dm, form({ content: 'plain words' }))).status).toBe(201);
+    const { dm: elsewhere } = await pair();
+    await db.insert(schema.dmRecipients).values({ channelId: elsewhere, userId: a });
+    const source = await createMessage(elsewhere, { authorId: a, content: 'plain words' });
+    const forward = form({ content: '', forwardFromMessageId: source.toString() });
+    expect((await sendForm(a, dm, forward)).status).toBe(201);
     expect((await pushFor(b)).data).toEqual({ channelId: dm.toString(), messageId: expect.any(String), isE2EE: true });
   });
 

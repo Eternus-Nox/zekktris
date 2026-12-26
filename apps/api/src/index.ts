@@ -143,7 +143,7 @@ async function main(): Promise<void> {
   const stopGatewayJobs = startGatewayJobs();
   // The migrations have run by now, and this process can answer.
   if (behindZkServer) startZkServer(() => servers.push(listen(open)));
-  else if (env.RUST_AREAS.trim()) log.warn('RUST_AREAS is left out: it needs the Rust gateway, and a WORKER_ID below 512 (docs/GATEWAY.md)');
+  else if (env.RUST_AREAS) log.warn('RUST_AREAS is left out: it needs the Rust gateway, and a WORKER_ID below 512 (docs/GATEWAY.md)');
 
   log.info('server listening', {
     host: env.HOST,
@@ -679,6 +679,14 @@ async function main(): Promise<void> {
   leaderTimeout(runAttachmentGc, 5 * 60 * 1000);
   attachmentGcTimer = leaderInterval(runAttachmentGc, 60 * 60 * 1000);
 
+  // Deleted servers that weren't empty yet when their process ended.
+  const runGuildRemovals = () =>
+    void import('./services/purge')
+      .then(({ finishRemovals }) => finishRemovals())
+      .catch((err) => log.error('emptying deleted servers failed', { err }));
+  leaderTimeout(runGuildRemovals, 5 * 60 * 1000);
+  const guildRemovalTimer = leaderInterval(runGuildRemovals, 60 * 60 * 1000);
+
   // Pictures from before they were fitted to their spots, once.
   leaderTimeout(() => {
     void import('./services/oldPictures')
@@ -788,6 +796,7 @@ async function main(): Promise<void> {
     clearInterval(scheduledMsgTimer);
     clearInterval(threadArchiveSweepTimer);
     if (attachmentGcTimer) clearInterval(attachmentGcTimer);
+    clearInterval(guildRemovalTimer);
     if (retentionTimer) clearInterval(retentionTimer);
     // Stops the re-key between two attachments; awaited before the database
     // closes, below, so the one in hand finishes.

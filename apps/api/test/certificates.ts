@@ -6,11 +6,10 @@ import { generateKeyPairSync, randomBytes, sign, type KeyObject } from 'node:cry
 
 const der = (tag: number, ...content: Buffer[]): Buffer => {
   const body = Buffer.concat(content);
-  const length = Buffer.alloc(3);
-  if (body.length < 128) return Buffer.concat([Buffer.from([tag, body.length]), body]);
-  length.writeUInt8(0x82);
-  length.writeUInt16BE(body.length, 1);
-  return Buffer.concat([Buffer.from([tag]), length, body]);
+  const { length } = body;
+  // As short as it can be written: some take no other form.
+  const size = length < 0x80 ? [length] : length < 0x100 ? [0x81, length] : [0x82, length >> 8, length & 0xff];
+  return Buffer.concat([Buffer.from([tag, ...size]), body]);
 };
 const sequence = (...content: Buffer[]): Buffer => der(0x30, ...content);
 const oid = (hex: string): Buffer => der(0x06, Buffer.from(hex, 'hex'));

@@ -82,7 +82,7 @@ export interface RestClientOptions {
    */
   oneTabAtATime?<T>(renew: () => Promise<T>): Promise<T>;
   /**
-   * Called when /auth/refresh answers 401 or 403 — i.e. the refresh
+   * Called when /auth/refresh answers 401 — i.e. the refresh
    * token itself is dead and no amount of retrying will bring the
    * session back. The host should treat this as a hard logout: clear
    * stored tokens, navigate to login.
@@ -94,6 +94,12 @@ export interface RestClientOptions {
    * into "it logged me out again".
    */
   onRefreshFailed?(): void;
+  /**
+   * The id of a session that was signed out here and that the server may not
+   * have heard of. Named wherever the server may end it, for the cookie alone
+   * can be another session's by then.
+   */
+  endedSession?(): string | null;
 }
 
 export class ApiError extends Error {
@@ -134,7 +140,7 @@ function friendlyHttpMessage(status: number): string {
 interface RefreshOutcome {
   /** The rotated access token, or null if this attempt didn't get one. */
   accessToken: string | null;
-  /** True only for 401/403 from /auth/refresh: the refresh token is dead. */
+  /** True only for a 401 from /auth/refresh: the refresh token is dead. */
   fatal: boolean;
 }
 
@@ -339,6 +345,21 @@ export class RestClient {
     }
   }
 
+  private refusalListeners = new Set<(refusal: ApiError) => void>();
+
+  /**
+   * Hears every error the server answers with, just before the request that got
+   * it fails: for what an answer says about more than its own request (that a
+   * chat is encrypted by now, whatever was sent, edited or scheduled there).
+   * Returns the unsubscribe function.
+   */
+  onRefusal(listener: (refusal: ApiError) => void): () => void {
+    this.refusalListeners.add(listener);
+    return () => {
+      this.refusalListeners.delete(listener);
+    };
+  }
+
   /**
    * Single in-flight refresh promise — coalesces concurrent 401s into
    * one /auth/refresh call. Without this, ten parallel API calls all
@@ -414,8 +435,9 @@ export class RestClient {
       // good — we simply couldn't ask.
       return { accessToken: null, fatal: false };
     }
-    // The only two answers that actually mean "this session is over".
-    if (res.status === 401 || res.status === 403) return { accessToken: null, fatal: true };
+    // The only answer that actually means "this session is over". (Our server
+    // has no other for it: a 403 is something on the way.)
+    if (res.status === 401) return { accessToken: null, fatal: true };
     if (!res.ok) {
       // 409 = another tab won the rotation race, or we're retrying a refresh
       // whose response was lost; 5xx = the api is restarting or a proxy
@@ -581,7 +603,7 @@ export class RestClient {
           transport?.onUploadProgress?.(0, null);
           return this.request<T>(method, path, body, extraHeaders, true, transport);
         }
-        // Only a 401/403 from /auth/refresh proves the session is gone. A
+        // Only a 401 from /auth/refresh proves the session is gone. A
         // network blip, a 5xx mid-deploy, or a lost rotation race must NOT wipe
         // the user's credentials — we let this one request fail and keep the
         // tokens, so the next call (or the next retry) can recover.
@@ -602,12 +624,14 @@ export class RestClient {
         !err && parsed && typeof parsed === 'object'
           ? (parsed as Record<string, unknown>)
           : undefined;
-      throw new ApiError(
+      const refusal = new ApiError(
         res.status,
         err?.code ?? 'UNKNOWN',
         err?.message ?? friendlyHttpMessage(res.status),
         err?.details ?? topLevelDetails,
       );
+      for (const listener of [...this.refusalListeners]) listener(refusal);
+      throw refusal;
     }
     return parsed as T;
   }
@@ -625,15 +649,20 @@ export class RestClient {
         otherwise. */
     code?: string;
   }): Promise<AuthSession> {
-    return this.request('POST', '/auth/register', input);
+    return this.request('POST', '/auth/register', input, this.ended());
   }
 
   login(input: { email: string; password: string; code?: string }): Promise<AuthSession> {
-    return this.request('POST', '/auth/login', input);
+    return this.request('POST', '/auth/login', input, this.ended());
   }
 
-  logout(): Promise<{ ok: boolean }> {
-    return this.request('POST', '/auth/logout');
+  logout(signal?: AbortSignal): Promise<{ ok: boolean }> {
+    return this.request('POST', '/auth/logout', undefined, this.ended(), false, { signal });
+  }
+
+  private ended(): HeadersInit | undefined {
+    const session = this.opts.endedSession?.();
+    return session ? { 'X-Ended-Session': session } : undefined;
   }
 
   // ── Quick login (log in on another device) ──────────────────────────────
@@ -659,7 +688,7 @@ export class RestClient {
       (same envelope as login; the server also sets the refresh cookie).
       @deprecated use pollDeviceLogin. */
   redeemQuickLoginCode(code: string): Promise<AuthSession> {
-    return this.request('POST', '/auth/quick-login/redeem', { code });
+    return this.request('POST', '/auth/quick-login/redeem', { code }, this.ended());
   }
 
   // ── Device-approval login ("approve this login on your phone") ──────────
@@ -683,7 +712,7 @@ export class RestClient {
   /** [public] Ask for the outcome, presenting the SECRET deviceCode. Never
       throws for pending/denied/expired — check `status`. */
   pollDeviceLogin(deviceCode: string): Promise<DeviceLoginPollResult> {
-    return this.request('POST', '/auth/device-login/poll', { deviceCode });
+    return this.request('POST', '/auth/device-login/poll', { deviceCode }, this.ended());
   }
   /** [authed] On the logged-in phone: what is this code asking for? Feed the
       returned metadata to the approval screen — it is the only defence against
@@ -723,7 +752,7 @@ export class RestClient {
     return this.request('POST', '/auth/passkey/login/options');
   }
   passkeyLoginVerify(input: { challengeId: string; response: unknown }): Promise<AuthSession> {
-    return this.request('POST', '/auth/passkey/login/verify', input);
+    return this.request('POST', '/auth/passkey/login/verify', input, this.ended());
   }
   listPasskeys(): Promise<{ passkeys: PasskeyInfo[] }> {
     return this.request('GET', '/auth/passkey');
@@ -1174,7 +1203,9 @@ export class RestClient {
 
   // ── Channels ────────────────────────────────────────────────────────────
 
-  listGuildChannels(guildId: string): Promise<{ channels: Channel[] }> {
+  /** `permissions`: what the current user may do in the server as a whole.
+      Older servers leave it out. */
+  listGuildChannels(guildId: string): Promise<{ channels: Channel[]; permissions?: string }> {
     return this.request('GET', `/guilds/${guildId}/channels`);
   }
 
@@ -2165,38 +2196,15 @@ export class RestClient {
    *
    * Accepts: PNG / JPEG / GIF / WebP. Same content-type set as
    * guild icon upload.
-   *
-   * Hand-built fetch rather than the JSON `request` helper — that
-   * one JSON.stringify's the body, which mangles FormData. Headers
-   * are left bare so the browser sets the multipart boundary
-   * automatically.
    */
-  async uploadEventImage(
+  uploadEventImage(
     guildId: string,
     eventId: string,
     file: File,
   ): Promise<{ event: ScheduledEvent }> {
-    const form = new FormData();
-    form.append('file', file);
-    const fetchImpl = this.opts.fetch ?? fetch;
-    const res = await fetchImpl(
-      `${this.opts.baseUrl}/guilds/${guildId}/events/${eventId}/image`,
-      {
-        method: 'POST',
-        credentials: 'include',
-        body: form,
-      },
-    );
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}) as Record<string, unknown>);
-      throw new ApiError(
-        res.status,
-        (body.code as string) ?? 'UPLOAD_FAILED',
-        (body.message as string) ?? 'Upload failed',
-        body.detail as Record<string, unknown> | undefined,
-      );
-    }
-    return res.json() as Promise<{ event: ScheduledEvent }>;
+    const fd = new FormData();
+    fd.append('file', file);
+    return this.request('POST', `/guilds/${guildId}/events/${eventId}/image`, fd);
   }
 
   /**
@@ -2208,31 +2216,10 @@ export class RestClient {
    * Same content-type whitelist as the per-event endpoint.
    * Requires MANAGE_EVENTS in the target guild.
    */
-  async uploadEventImagePrecreate(
-    guildId: string,
-    file: File,
-  ): Promise<{ url: string }> {
-    const form = new FormData();
-    form.append('file', file);
-    const fetchImpl = this.opts.fetch ?? fetch;
-    const res = await fetchImpl(
-      `${this.opts.baseUrl}/guilds/${guildId}/event-image-uploads`,
-      {
-        method: 'POST',
-        credentials: 'include',
-        body: form,
-      },
-    );
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}) as Record<string, unknown>);
-      throw new ApiError(
-        res.status,
-        (body.code as string) ?? 'UPLOAD_FAILED',
-        (body.message as string) ?? 'Upload failed',
-        body.detail as Record<string, unknown> | undefined,
-      );
-    }
-    return res.json() as Promise<{ url: string }>;
+  uploadEventImagePrecreate(guildId: string, file: File): Promise<{ url: string }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    return this.request('POST', `/guilds/${guildId}/event-image-uploads`, fd);
   }
 
   /**

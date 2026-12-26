@@ -23,7 +23,7 @@ export function png(width: number, height: number, colour: (x: number, y: number
   const per = colour(0, 0).length;
   const rows = Buffer.alloc(height * (1 + width * per));
   for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) rows.set(colour(x, y) as number[], y * (1 + width * per) + 1 + x * per);
+    for (let x = 0; x < width; x++) rows.set(colour(x, y) as readonly number[], y * (1 + width * per) + 1 + x * per);
   }
   const head = Buffer.alloc(13);
   head.writeUInt32BE(width, 0);

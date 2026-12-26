@@ -26,6 +26,7 @@
 import { asc, eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
+import { holdGuild } from './guilds';
 import { saveUploadedFile, deleteAttachmentFile } from './uploads';
 import { writeAudit } from './audit';
 
@@ -66,8 +67,8 @@ function validateDescription(desc: string | null | undefined): string | null {
 
 // ── Reads ────────────────────────────────────────────────────────────────
 
-export async function listGuildStickers(guildId: bigint) {
-  return db
+export async function listGuildStickers(guildId: bigint, handle: Pick<typeof db, 'select'> = db) {
+  return handle
     .select()
     .from(schema.stickers)
     .where(eq(schema.stickers.guildId, guildId))
@@ -79,18 +80,6 @@ export async function getSticker(stickerId: bigint) {
     .select()
     .from(schema.stickers)
     .where(eq(schema.stickers.id, stickerId))
-    .limit(1);
-  return r[0] ?? null;
-}
-
-/** Look up by URL — used by the CDN handler's fall-through (4th branch
-    after attachment / avatar / emoji). Lighter than scanning by id
-    because the URL itself is unique-by-id (snowflake-keyed path). */
-export async function getStickerByUrl(url: string) {
-  const r = await db
-    .select()
-    .from(schema.stickers)
-    .where(eq(schema.stickers.url, url))
     .limit(1);
   return r[0] ?? null;
 }
@@ -118,11 +107,47 @@ export async function createSticker(input: CreateStickerInput) {
     );
   }
 
-  // Slot + duplicate-name check. Same race-condition stance as emojis:
-  // two parallel uploads can both see N-1 of N and both succeed; we
-  // accept the rare "51 stickers" outcome rather than wrap with a
-  // lock.
-  const existing = await listGuildStickers(input.guildId);
+  assertRoomFor(name, await listGuildStickers(input.guildId));
+
+  const saved = await saveUploadedFile(input.file, { isPicture: true, by: input.uploaderId });
+  const animated = input.file.type === 'image/gif' || input.file.type === 'image/apng';
+
+  try {
+    return await db.transaction(async (tx) => {
+      // Once more: others may have come at the same moment.
+      await holdGuild(tx, input.guildId);
+      assertRoomFor(name, await listGuildStickers(input.guildId, tx));
+      const [row] = await tx
+        .insert(schema.stickers)
+        .values({
+          id: saved.attachmentId,
+          guildId: input.guildId,
+          name,
+          description,
+          url: saved.url,
+          animated,
+          uploadedBy: input.uploaderId,
+        })
+        .returning();
+      if (!row) throw errors.internal('Sticker insert returned no row');
+      await writeAudit({
+        tx,
+        guildId: input.guildId,
+        actorId: input.uploaderId,
+        action: 'sticker.create',
+        targetType: 'sticker',
+        targetId: row.id,
+        changes: { name: row.name },
+      });
+      return row;
+    });
+  } catch (err) {
+    await deleteAttachmentFile(saved.attachmentId);
+    throw err;
+  }
+}
+
+function assertRoomFor(name: string, existing: Array<{ name: string }>): void {
   if (existing.length >= STICKER_PER_GUILD_LIMIT) {
     throw errors.badRequest(
       `Guild has reached the sticker limit (${STICKER_PER_GUILD_LIMIT}). Delete one to add another.`,
@@ -131,46 +156,6 @@ export async function createSticker(input: CreateStickerInput) {
   if (existing.some((s) => s.name === name)) {
     throw errors.conflict(`A sticker named "${name}" already exists in this guild`);
   }
-
-  const saved = await saveUploadedFile(input.file);
-  const animated = input.file.type === 'image/gif' || input.file.type === 'image/apng';
-
-  let row;
-  try {
-    [row] = await db
-      .insert(schema.stickers)
-      .values({
-        id: saved.attachmentId,
-        guildId: input.guildId,
-        name,
-        description,
-        url: saved.url,
-        animated,
-        uploadedBy: input.uploaderId,
-      })
-      .returning();
-  } catch (e) {
-    // Roll back the on-disk file if the row insert fails. Without
-    // this we'd accumulate orphan blobs every time someone hit the
-    // unique-name constraint.
-    await deleteAttachmentFile(saved.attachmentId);
-    throw e;
-  }
-  if (!row) {
-    await deleteAttachmentFile(saved.attachmentId);
-    throw errors.internal('Sticker insert returned no row');
-  }
-
-  await writeAudit({
-    guildId: input.guildId,
-    actorId: input.uploaderId,
-    action: 'sticker.create',
-    targetType: 'sticker',
-    targetId: row.id,
-    changes: { name: row.name },
-  });
-
-  return row;
 }
 
 // ── Patch (rename / re-describe) ─────────────────────────────────────────

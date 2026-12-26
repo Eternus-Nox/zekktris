@@ -29,12 +29,13 @@
 import { randomBytes } from 'node:crypto';
 import { promises as fs, type Dirent } from 'node:fs';
 import path from 'node:path';
-import { sql } from 'drizzle-orm';
+import { and, eq, isNull, like, sql, type SQL } from 'drizzle-orm';
+import type { PgColumn } from 'drizzle-orm/pg-core';
 import { env } from '../env';
 import { errors } from '../errors';
 import { readImageHeader } from '../lib/imageHeader';
 import { canShrinkPictures, toWebp } from '../lib/media';
-import { cutText, likeLiteral } from '../lib/text';
+import { likeLiteral } from '../lib/text';
 import { nextSnowflake } from '../snowflake';
 
 /** A storage key: 16 CSPRNG bytes as base64url (22 characters). */
@@ -228,6 +229,11 @@ export async function saveUploadedFile(
      *  (min(env, configured cap for the uploader's membership tier)). Omitted
      *  (webhooks, emojis/stickers, guild assets) → the env cap applies. */
     uploaderId?: bigint | null;
+    /** Whose file it is: of each person one picture at a time is made
+     *  smaller (lib/media.ts). */
+    by?: bigint;
+    /** Everyone is to see it as a picture, whatever it is called. */
+    isPicture?: boolean;
     /** Pre-resolved per-tier cap (MB). When set, the subscription read is
      *  skipped entirely — used by callers saving MANY files for the same
      *  uploader in one request (e.g. a multi-photo message) so the tier is
@@ -329,8 +335,10 @@ export async function saveUploadedFile(
   // Reject abusive images from the HEADER, before we decode or store
   // anything. Only raster images are checked; non-images are opaque blobs
   // we never decode. See assertImageWithinPixelLimit for the cap rationale.
-  if (/^image\//i.test(contentType)) {
-    assertImageWithinPixelLimit(buf);
+  if (opts.isPicture || /^image\//i.test(contentType)) {
+    const isKnown = assertImageWithinPixelLimit(buf);
+    // Phones may know that kind, and then nobody has checked its size.
+    if (opts.isPicture && !isKnown) throw errors.badRequest('That image can’t be read. It may be damaged.');
   }
 
   const dir = path.join(env.UPLOAD_DIR, attachmentId.toString(), storageKey);
@@ -348,7 +356,7 @@ export async function saveUploadedFile(
   // Content-Type still gets the 1920px downscale + WebP re-encode instead of
   // being stored at full resolution.
   if (/^image\/(jpeg|png)$/i.test(contentType)) {
-    const webp = await toWebp(buf, { side: 1920, quality: 80 });
+    const webp = await toWebp(buf, { side: 1920, quality: 80 }, opts.by);
     if (webp && webp.data.length < buf.length) {
       buf = webp.data;
       safeName = `${safeName.replace(/\.[^.]+$/, '')}.webp`;
@@ -385,7 +393,7 @@ export async function saveUploadedFile(
   if (opts.encryptedThumb) {
     thumbnail = await saveUploadedFile(opts.encryptedThumb);
   } else if (opts.makeServerThumbnail && /^image\//i.test(contentType)) {
-    const thumb = await toWebp(buf, { side: 480, quality: 70 });
+    const thumb = await toWebp(buf, { side: 480, quality: 70 }, opts.by);
     if (thumb) {
       thumbnail = await saveUploadedFile(
         new File([new Uint8Array(thumb.data)], 'thumb.webp', { type: 'image/webp' }),
@@ -408,8 +416,7 @@ export async function saveUploadedFile(
 
 /**
  * Replace path separators, control chars, and other dangerous bytes with
- * underscores. Also trims length so a pathological filename can't blow up
- * directory traversal protections.
+ * underscores, and cut a name that no disk would take.
  */
 export function sanitizeFilename(input: string): string {
   // Drop any path components — even ones that look benign (".." / "/foo").
@@ -420,10 +427,39 @@ export function sanitizeFilename(input: string): string {
     .replace(/[\x00-\x1f<>:"|?*\\/]+/g, '_')
     .replace(/^\.+/, '_') // no leading dot — refuse hidden files
     .trim();
-  const final = cleaned.length === 0 ? 'untitled' : cleaned;
-  // Cap at 255 (FAT32-style limit; any modern fs will accept this).
-  return cutText(final, 255);
+  return shortened(cleaned.length === 0 ? 'untitled' : cleaned);
 }
+
+/** Linux takes names of up to 255 bytes, in which there is room for only 85
+ *  Japanese letters. One is left for a `.png` that becomes a `.webp`. */
+const MAX_NAME_BYTES = 254;
+
+/** Cuts a long name before what tells its kind: `.png`, or `.mov.zke`. */
+function shortened(name: string): string {
+  if (Buffer.byteLength(name) <= MAX_NAME_BYTES) return name;
+  const kind = /(?:\.[A-Za-z0-9]{1,10}){0,2}$/.exec(name)![0];
+  const rest = Buffer.from(name.slice(0, name.length - kind.length));
+  let end = MAX_NAME_BYTES - kind.length;
+  while ((rest[end]! & 0xc0) === 0x80) end--;
+  return rest.toString('utf8', 0, end) + kind;
+}
+
+/** Where a stored file is, and how large; null if it isn't there. */
+async function storedFile(attachmentId: bigint, filename: string, key: string | null): Promise<{ path: string; size: number } | null> {
+  if (key !== null && !isStorageKey(key)) return null;
+  const idDir = path.resolve(env.UPLOAD_DIR, attachmentId.toString());
+  const diskPath = key ? path.resolve(idDir, key, filename) : path.resolve(idDir, filename);
+  // Defense-in-depth: filenames are sanitized at upload and callers validate
+  // against DB-stored values, but refuse any resolved path that escapes this
+  // attachment's own directory regardless — guards against a future
+  // unsanitized DB write.
+  if (!diskPath.startsWith(idDir + path.sep)) return null;
+  const stat = await fs.stat(diskPath).catch(() => null);
+  return stat?.isFile() ? { path: diskPath, size: stat.size } : null;
+}
+
+export const isStored = async (attachmentId: bigint, filename: string, key: string | null): Promise<boolean> =>
+  (await storedFile(attachmentId, filename, key)) !== null;
 
 /**
  * Open an attachment for streaming back to a client. Returns null if the
@@ -437,23 +473,11 @@ export async function openAttachmentForRead(
   filename: string,
   key: string | null = null,
 ): Promise<{ stream: NodeJS.ReadableStream; size: number } | null> {
-  if (key !== null && !isStorageKey(key)) return null;
-  const idDir = path.resolve(env.UPLOAD_DIR, attachmentId.toString());
-  const diskPath = key ? path.resolve(idDir, key, filename) : path.resolve(idDir, filename);
-  // Defense-in-depth: filenames are sanitized at upload and callers validate
-  // against DB-stored values, but refuse any resolved path that escapes this
-  // attachment's own directory regardless — guards against a future
-  // unsanitized DB write.
-  if (!diskPath.startsWith(idDir + path.sep)) return null;
-  try {
-    const stat = await fs.stat(diskPath);
-    if (!stat.isFile()) return null;
-    // Use a regular stream — no need to load the full file into memory.
-    const { createReadStream } = await import('node:fs');
-    return { stream: createReadStream(diskPath), size: stat.size };
-  } catch {
-    return null;
-  }
+  const file = await storedFile(attachmentId, filename, key);
+  if (!file) return null;
+  // Use a regular stream — no need to load the full file into memory.
+  const { createReadStream } = await import('node:fs');
+  return { stream: createReadStream(file.path), size: file.size };
 }
 
 /** Best-effort delete of an attachment's on-disk file. Doesn't throw on miss. */
@@ -513,14 +537,7 @@ export function parseCdnAttachmentId(url: string | null | undefined): bigint | n
  * and delete the just-uploaded file before the entity update commits.
  *
  * The referenced set comes from:
- *   - users.avatarUrl, users.bannerUrl
- *   - guilds.iconUrl, guilds.bannerUrl
- *   - guildMembers.avatarUrl  (per-guild override)
- *   - scheduledEvents.imageUrl
- *   - guildEmojis.url
- *   - stickers.url
- *   - webhooks.avatarUrl
- *   - channels.dmIconUrl
+ *   - every column in picturePlaces()
  *   - attachments.url  (message attachments — counted only while the owning
  *                       message AND its channel are live; a soft-deleted
  *                       channel/message releases its media for reclamation)
@@ -540,6 +557,56 @@ export type StorageCategory =
   | 'other'
   | 'unused';
 
+interface PicturePlace {
+  is: StorageCategory;
+  column: PgColumn;
+  /** Where the file with that number is shown, or any of ours. */
+  shows: (id?: bigint) => SQL | undefined;
+}
+
+/** Every column that holds the address of a picture. */
+async function picturePlaces(): Promise<PicturePlace[]> {
+  const { schema: s } = await import('../db');
+  const place = (is: StorageCategory, column: PgColumn): PicturePlace => ({
+    is,
+    column,
+    shows: (id) => like(column, id === undefined ? '/cdn/%' : `/cdn/${id}/%`),
+  });
+  const wrote = s.messages.authorOverrideAvatar;
+  return [
+    place('avatar', s.users.avatarUrl),
+    place('banner', s.users.bannerUrl),
+    place('other', s.guilds.iconUrl),
+    place('banner', s.guilds.bannerUrl),
+    place('avatar', s.guildMembers.avatarUrl),
+    place('other', s.scheduledEvents.imageUrl),
+    place('emoji', s.guildEmojis.url),
+    place('sticker', s.stickers.url),
+    place('avatar', s.webhooks.avatarUrl),
+    place('other', s.channels.dmIconUrl),
+    {
+      // What a webhook looked like when it wrote. As the index has it.
+      ...place('avatar', wrote),
+      shows: (id) =>
+        and(
+          id === undefined ? undefined : sql`left(split_part(${wrote}, '/', 3), 20) = ${id.toString()}`,
+          like(wrote, '/cdn/%'),
+          isNull(s.messages.deletedAt),
+        ),
+    },
+  ];
+}
+
+/** Whether someone has a picture at that address of ours. */
+export async function isPictureAt(id: bigint, url: string): Promise<boolean> {
+  const { db } = await import('../db');
+  for (const { column, shows } of await picturePlaces()) {
+    const found = await db.select({ url: column }).from(column.table).where(and(eq(column, url), shows(id))).limit(1);
+    if (found[0]) return true;
+  }
+  return false;
+}
+
 /**
  * Build a map of attachment id (string) -> category for every file
  * currently referenced anywhere in the DB. Shared by the GC sweep and
@@ -551,7 +618,6 @@ export type StorageCategory =
  */
 async function buildReferencedAttachmentMap(only?: bigint): Promise<Map<string, StorageCategory>> {
   const { db, schema } = await import('../db');
-  const { and, eq, isNull, like } = await import('drizzle-orm');
   const map = new Map<string, StorageCategory>();
   const setIf = (id: string, cat: StorageCategory) => {
     if (!map.has(id)) map.set(id, cat);
@@ -579,28 +645,10 @@ async function buildReferencedAttachmentMap(only?: bigint): Promise<Map<string, 
     );
   for (const r of attRows) setIf(r.id.toString(), 'attachment');
 
-  // URL-bearing columns, each tagged with the category it represents.
-  type Puller = {
-    cat: StorageCategory;
-    run: () => Promise<Array<{ url: string | null }>>;
-  };
-  const wanted = (column: Parameters<typeof like>[0]) => (only === undefined ? undefined : like(column, `/cdn/${only}/%`));
-  const pullers: Puller[] = [
-    { cat: 'avatar', run: () => db.select({ url: schema.users.avatarUrl }).from(schema.users).where(wanted(schema.users.avatarUrl)) },
-    { cat: 'banner', run: () => db.select({ url: schema.users.bannerUrl }).from(schema.users).where(wanted(schema.users.bannerUrl)) },
-    { cat: 'other', run: () => db.select({ url: schema.guilds.iconUrl }).from(schema.guilds).where(wanted(schema.guilds.iconUrl)) },
-    { cat: 'banner', run: () => db.select({ url: schema.guilds.bannerUrl }).from(schema.guilds).where(wanted(schema.guilds.bannerUrl)) },
-    { cat: 'avatar', run: () => db.select({ url: schema.guildMembers.avatarUrl }).from(schema.guildMembers).where(wanted(schema.guildMembers.avatarUrl)) },
-    { cat: 'other', run: () => db.select({ url: schema.scheduledEvents.imageUrl }).from(schema.scheduledEvents).where(wanted(schema.scheduledEvents.imageUrl)) },
-    { cat: 'emoji', run: () => db.select({ url: schema.guildEmojis.url }).from(schema.guildEmojis).where(wanted(schema.guildEmojis.url)) },
-    { cat: 'sticker', run: () => db.select({ url: schema.stickers.url }).from(schema.stickers).where(wanted(schema.stickers.url)) },
-    { cat: 'avatar', run: () => db.select({ url: schema.webhooks.avatarUrl }).from(schema.webhooks).where(wanted(schema.webhooks.avatarUrl)) },
-    { cat: 'other', run: () => db.select({ url: schema.channels.dmIconUrl }).from(schema.channels).where(wanted(schema.channels.dmIconUrl)) },
-  ];
-  for (const p of pullers) {
-    for (const r of await p.run()) {
-      const id = parseCdnAttachmentId(r.url);
-      if (id) setIf(id.toString(), p.cat);
+  for (const { is, column, shows } of await picturePlaces()) {
+    for (const { url } of await db.selectDistinct({ url: column }).from(column.table).where(shows(only))) {
+      const id = parseCdnAttachmentId(url as string);
+      if (id) setIf(id.toString(), is);
     }
   }
   return map;
@@ -612,22 +660,52 @@ async function buildReferencedAttachmentSet(only?: bigint): Promise<Set<string>>
 }
 
 /**
- * Deletes the files behind pictures that were replaced or taken away, except
- * what something else still shows: anyone may name any address as their
- * picture, that of a photo in someone else's message too. Doesn't throw; what
- * it leaves goes with the sweep. Returns how many went.
+ * Deletes the files behind pictures that were replaced or taken away, by their
+ * addresses, except what something else still shows. Anyone may name any
+ * address as their picture, that of a photo in someone else's message too; only
+ * the file goes that the whole address leads to, so that nobody can have one
+ * deleted whose number they guess. Doesn't throw; what it leaves goes with the
+ * sweep. Returns how many went.
  */
-export async function deleteUnusedFiles(ids: Iterable<bigint>): Promise<number> {
-  const all = [...ids];
-  if (all.length === 0) return 0;
+export async function deleteUnusedPictures(urls: Iterable<string | null | undefined>): Promise<number> {
+  const files = new Map<string, bigint>();
+  let gone = 0;
   try {
-    const used = await buildReferencedAttachmentSet(all.length === 1 ? all[0] : undefined);
-    const unused = all.filter((id) => !used.has(id.toString()));
-    for (const id of unused) await deleteAttachmentFile(id);
-    return unused.length;
+    for (const url of urls) {
+      const file = fileAt(url);
+      // The disk first: to find out who else shows one is to look at everyone's
+      // pictures, and anybody can make up addresses.
+      if (file && (await fs.stat(file.path).then(() => true, () => false))) files.set(file.path, file.id);
+    }
+    if (files.size === 0) return 0;
+    const used = await buildReferencedAttachmentSet(files.size === 1 ? [...files.values()][0] : undefined);
+    for (const [file, id] of files) {
+      if (used.has(id.toString())) continue;
+      await fs.rm(file, { recursive: true, force: true });
+      // Only if that was all.
+      await fs.rmdir(path.dirname(file)).catch(() => undefined);
+      gone++;
+    }
   } catch (err) {
     console.warn('replaced pictures were left for the sweep', err);
-    return 0;
+  }
+  return gone;
+}
+
+/** What to delete for an address of ours: the folder that its key names, or of
+ *  an older one without a key the file itself. */
+function fileAt(url: string | null | undefined): { id: bigint; path: string } | null {
+  const id = parseCdnAttachmentId(url);
+  if (id === null) return null;
+  const folder = path.join(env.UPLOAD_DIR, id.toString());
+  const key = storageKeyOfCdnUrl(url);
+  if (key) return { id, path: path.join(folder, key) };
+  try {
+    const name = decodeURIComponent(/^\/cdn\/\d+\/([^/]+)$/.exec(url!)?.[1] ?? '');
+    const isNone = ['', '.', '..'].includes(name) || name.includes('/') || isStorageKey(name);
+    return isNone ? null : { id, path: path.join(folder, name) };
+  } catch {
+    return null; // not an address that we gave out
   }
 }
 
@@ -1006,12 +1084,12 @@ export function exceedsPixelLimit(
  * total pixel count the file's header declares — width × height × animation
  * frames — exceeds MAX_INPUT_PIXELS. The frame multiply also catches
  * many-frame GIF/APNG/animated-WebP bombs, where each frame is modest but the
- * sum is not. A header we can't read is stored as an opaque file, which
- * nothing here ever decodes.
+ * sum is not. False for a header we can't read: such a file is opaque, and
+ * nothing here ever decodes it.
  */
-function assertImageWithinPixelLimit(buf: Buffer): void {
+function assertImageWithinPixelLimit(buf: Buffer): boolean {
   const header = readImageHeader(buf);
-  if (!header) return;
+  if (!header) return false;
   const { width: w, height: h, frames } = header;
   if (exceedsPixelLimit(w, h, frames)) {
     const mp = Math.round(MAX_INPUT_PIXELS / 1_000_000);
@@ -1020,6 +1098,7 @@ function assertImageWithinPixelLimit(buf: Buffer): void {
         `${frames > 1 ? ` × ${frames} frames` : ''} exceeds the ${mp} megapixel limit)`,
     );
   }
+  return true;
 }
 
 /**
@@ -1046,7 +1125,6 @@ async function rewriteFileReferences(
   height: number | null,
 ): Promise<void> {
   const { schema } = await import('../db');
-  const { eq, like } = await import('drizzle-orm');
   const idStr = id.toString();
   const newUrl = cdnUrlFor(id, key, newName);
   const prefix = `${likeLiteral(key ? `/cdn/${idStr}/${key}/` : `/cdn/${idStr}/`)}%`;
@@ -1066,17 +1144,11 @@ async function rewriteFileReferences(
     })
     .where(eq(schema.attachments.id, id));
 
-  // URL-bearing columns — same set the referenced-map scanner reads.
-  await tx.update(schema.users).set({ avatarUrl: newUrl }).where(like(schema.users.avatarUrl, prefix));
-  await tx.update(schema.users).set({ bannerUrl: newUrl }).where(like(schema.users.bannerUrl, prefix));
-  await tx.update(schema.guilds).set({ iconUrl: newUrl }).where(like(schema.guilds.iconUrl, prefix));
-  await tx.update(schema.guilds).set({ bannerUrl: newUrl }).where(like(schema.guilds.bannerUrl, prefix));
-  await tx.update(schema.guildMembers).set({ avatarUrl: newUrl }).where(like(schema.guildMembers.avatarUrl, prefix));
-  await tx.update(schema.scheduledEvents).set({ imageUrl: newUrl }).where(like(schema.scheduledEvents.imageUrl, prefix));
-  await tx.update(schema.guildEmojis).set({ url: newUrl }).where(like(schema.guildEmojis.url, prefix));
-  await tx.update(schema.stickers).set({ url: newUrl }).where(like(schema.stickers.url, prefix));
-  await tx.update(schema.webhooks).set({ avatarUrl: newUrl }).where(like(schema.webhooks.avatarUrl, prefix));
-  await tx.update(schema.channels).set({ dmIconUrl: newUrl }).where(like(schema.channels.dmIconUrl, prefix));
+  for (const { column, shows } of await picturePlaces()) {
+    await tx.execute(
+      sql`UPDATE ${column.table} SET ${sql.identifier(column.name)} = ${newUrl} WHERE ${and(shows(id), like(column, prefix))}`,
+    );
+  }
 }
 
 /**

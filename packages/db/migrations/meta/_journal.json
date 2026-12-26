@@ -1009,6 +1009,27 @@
       "when": 1786328330000,
       "tag": "0144_system_join_index",
       "breakpoints": true
+    },
+    {
+      "idx": 144,
+      "version": "7",
+      "when": 1786414730000,
+      "tag": "0145_deletion_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 145,
+      "version": "7",
+      "when": 1786501130000,
+      "tag": "0146_guild_removals",
+      "breakpoints": true
+    },
+    {
+      "idx": 146,
+      "version": "7",
+      "when": 1786587530000,
+      "tag": "0147_departure_indexes",
+      "breakpoints": true
     }
   ]
 }

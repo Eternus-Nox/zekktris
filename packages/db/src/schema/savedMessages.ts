@@ -50,6 +50,7 @@ export const savedMessages = pgTable(
       t.userId,
       t.savedAt,
     ),
+    byMessage: index('saved_messages_message_idx').on(t.messageId),
   }),
 );
 

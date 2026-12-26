@@ -34,7 +34,7 @@ import {
   cleanupAll,
   Permissions,
 } from './seed';
-import { probeDb, closeDb } from './db-available';
+import { probeDb, closeDb, holdAlone } from './db-available';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -747,7 +747,12 @@ describe.runIf(dbReady)('disappearing messages: per-message timer + read paths (
     const aRead = connect(read.lo, [read.dm]);
     const aPlain = connect(plain.lo, [plain.dm]);
 
-    expect(await sweepStreakWarnings()).toBeGreaterThanOrEqual(3);
+    const done = await holdAlone('streak warnings');
+    try {
+      expect(await sweepStreakWarnings()).toBeGreaterThanOrEqual(3);
+    } finally {
+      await done();
+    }
 
     // Each DM got its warning, authored by userA, and A's marker didn't move.
     const w = await warningIn(waiting.dm);

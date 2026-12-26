@@ -194,6 +194,7 @@ export const permissionOverrides = pgTable(
   },
   (t) => ({
     pk: primaryKey({ columns: [t.channelId, t.targetType, t.targetId] }),
+    byTarget: index('permission_overrides_target_idx').on(t.targetId),
   }),
 );
 
@@ -249,6 +250,8 @@ export const readStates = pgTable(
   },
   (t) => ({
     pk: primaryKey({ columns: [t.userId, t.channelId] }),
+    // For the deletion of a channel.
+    byChannel: index('read_states_channel_idx').on(t.channelId),
   }),
 );
 
@@ -463,7 +466,11 @@ export const dmNotificationPrefs = pgTable(
     showContent: boolean('show_content').notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => ({ pk: primaryKey({ columns: [t.userId, t.channelId] }) }),
+  (t) => ({
+    pk: primaryKey({ columns: [t.userId, t.channelId] }),
+    // For the deletion of a channel.
+    byChannel: index('dm_notification_prefs_channel_idx').on(t.channelId),
+  }),
 );
 
 // ───────────────────────────────────────────────────────────────────────────

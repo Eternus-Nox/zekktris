@@ -295,18 +295,25 @@ export async function sweepStreakWarnings(): Promise<number> {
  */
 async function pushStreakWarning(
   channelId: bigint,
-  recipients: bigint[],
+  recipients: [bigint, bigint],
   body: string,
 ): Promise<void> {
   try {
     const { resolveLevelsBulk } = await import('./notifications');
     const { sendToUser } = await import('./push');
+    const { isEncryptedDm } = await import('./messageGates');
     const levels = await resolveLevelsBulk(recipients, channelId, null);
     const allowed = recipients.filter(
       (id) => (levels.get(id.toString()) ?? 'all') !== 'nothing',
     );
     if (allowed.length === 0) return;
     const badges = await unreadBadgeCounts(allowed);
+    const [channel] = await db
+      .select()
+      .from(schema.channels)
+      .where(eq(schema.channels.id, channelId));
+    if (!channel) return;
+    const isE2EE = await isEncryptedDm(channel, recipients[0]);
     const url = `/channels/@me/${channelId.toString()}`;
     await Promise.all(
       allowed.map((id) =>
@@ -319,7 +326,8 @@ async function pushStreakWarning(
           tag: channelId.toString(),
           kind: 'message',
           badge: badges.get(id.toString()) ?? 0,
-          data: { channelId: channelId.toString(), isE2EE: false },
+          // Tells the Reply action to encrypt, as a message's own push does.
+          data: { channelId: channelId.toString(), isE2EE },
         }),
       ),
     );
