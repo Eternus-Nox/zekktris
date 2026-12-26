@@ -527,7 +527,19 @@ object Disappearing {
     fun prependOlderPage(rows: List<Message>, before: String, page: List<Message>): List<Message>? {
         if (rows.firstOrNull { !it.id.startsWith("pending-") }?.id != before) return null
         val have = rows.mapTo(HashSet()) { it.id }
-        return page.filter { it.id !in have } + rows
+        val older = page.filter { it.id !in have }
+        // (A failed send whose message is in the page got through after all.)
+        return older + rows.filter { row -> older.none { it.id != row.id && isRowOf(row, it) } }
+    }
+
+    /**
+     * Whether [id] is from before everything loaded, with more of that to come:
+     * in front of [rows] it would have a hole below it that no paging fills. A
+     * send repeated long after can be answered with such a message.
+     */
+    fun isBeforeWindow(rows: List<Message>, id: String, hasMoreOlder: Boolean): Boolean {
+        val oldest = rows.firstOrNull { isServerId(it.id) } ?: return false
+        return hasMoreOlder && isServerId(id) && compareIds(id, oldest.id) < 0
     }
 
     // ── Row order ─────────────────────────────────────────────────────────
@@ -556,9 +568,9 @@ object Disappearing {
      */
     fun upsertRow(rows: List<Message>, msg: Message): List<Message> {
         // The optimistic row an echo retires goes wherever it is, even when
-        // the id's row is there too: a catch-up (its rows carry no nonce) can
-        // bring the row before its echo, and the copy then stayed "Sending…"
-        // below every later message.
+        // the id's row is there too: a catch-up can bring the row before its
+        // echo (without a nonce, from a server older than 2026-12-26), and the
+        // copy then stayed "Sending…" below every later message.
         val next = rows.filterNotTo(mutableListOf()) { it.id != msg.id && isRowOf(it, msg) }
         val same = next.indexOfFirst { it.id == msg.id }
         if (same >= 0) return next.apply { this[same] = msg }

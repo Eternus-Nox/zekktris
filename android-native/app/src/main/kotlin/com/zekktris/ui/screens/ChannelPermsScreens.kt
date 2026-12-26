@@ -17,7 +17,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,6 +40,7 @@ import com.zekktris.data.model.Permissions
 import com.zekktris.data.model.PermissionOverride
 import com.zekktris.data.model.ReactionRoleMapping
 import com.zekktris.data.model.Role
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.EmojiPickerSheet
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.PrimaryButton
@@ -167,7 +167,6 @@ fun ChannelPermissionsScreen(store: AppStore, state: AppState, channel: Channel,
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PermOverrideSheet(store: AppStore, channelId: String, role: Role, guildId: String, existing: PermissionOverride?, onDone: () -> Unit, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -178,7 +177,7 @@ private fun PermOverrideSheet(store: AppStore, channelId: String, role: Role, gu
     var error by remember { mutableStateOf<String?>(null) }
     val finish: (String?) -> Unit = { reason -> busy = false; error = reason; if (reason == null) onDone() }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text((if (role.id == guildId) "@everyone" else role.name).uppercase(), color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             Permissions.groupOrder.forEach { group ->

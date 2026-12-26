@@ -19,12 +19,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -47,9 +49,10 @@ fun LoginScreen(
     val p = ZkTheme.palette
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }
     var showForgot by remember { mutableStateOf(false) }
     val needs2FA = state.pending2FAEmail != null
+    var code by remember(needs2FA) { mutableStateOf("") }
+    var recovery by remember(needs2FA) { mutableStateOf(false) }
 
     AbyssBackground(contentAlignment = Alignment.Center) {
         Column(
@@ -69,7 +72,11 @@ fun LoginScreen(
                 fontSize = 26.sp,
             )
             Text(
-                text = if (needs2FA) "Enter your authenticator code." else "Log in on ${com.zekktris.data.Config.serverDisplayName}.",
+                text = when {
+                    recovery -> "Enter one of your recovery codes."
+                    needs2FA -> "Enter your authenticator code."
+                    else -> "Log in on ${com.zekktris.data.Config.serverDisplayName}."
+                },
                 color = ZkInk.ink3,
                 fontSize = 14.sp,
                 modifier = Modifier.padding(top = 6.dp, bottom = 24.dp),
@@ -98,15 +105,26 @@ fun LoginScreen(
                         .padding(top = 12.dp),
                 )
             } else {
-                OutlinedTextField(
-                    value = code,
-                    onValueChange = { code = it; store.clearAuthError() },
-                    label = { Text("6-digit code") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    colors = zkFieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                // A recovery code has letters, and the keyboard for digits none.
+                key(recovery) {
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = { code = it; store.clearAuthError() },
+                        label = { Text(if (recovery) "Recovery code" else "6-digit code") },
+                        singleLine = true,
+                        keyboardOptions = if (recovery) {
+                            KeyboardOptions(
+                                capitalization = KeyboardCapitalization.Characters,
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Ascii,
+                            )
+                        } else {
+                            KeyboardOptions(keyboardType = KeyboardType.Number)
+                        },
+                        colors = zkFieldColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
 
             state.authError?.let {
@@ -168,6 +186,20 @@ fun LoginScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("Forgot your password?", color = ZkInk.ink3)
+                }
+            }
+
+            if (needs2FA) {
+                TextButton(
+                    onClick = { recovery = !recovery; code = ""; store.clearAuthError() },
+                    enabled = !state.authBusy,
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                ) {
+                    Text(
+                        if (recovery) "Use your authenticator app" else "Use a recovery code",
+                        color = p.accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
 

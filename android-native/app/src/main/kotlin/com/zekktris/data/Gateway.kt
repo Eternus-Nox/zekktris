@@ -66,6 +66,11 @@ class Gateway(
     private val _state = MutableStateFlow(ConnState.Disconnected)
     val state = _state.asStateFlow()
 
+    /** How often a connection has come about. While one lasts, we hear of
+     *  every change; not of what changed in between. */
+    @Volatile var connection = 0
+        private set
+
     private val json = api.json
 
     // resume state
@@ -115,10 +120,13 @@ class Gateway(
         runJob = scope.launch(Dispatchers.Default) { runLoop() }
     }
 
+    /** For good: whoever comes next begins afresh, the same person too. */
     fun stop() {
         intentionallyClosed = true
         runJob?.cancel()
         runJob = null
+        sessionId = null
+        lastSeq = null
         _state.value = ConnState.Disconnected
     }
 
@@ -268,6 +276,7 @@ class Gateway(
                 liveSession = this
                 // An activity change reported while we were (re)connecting.
                 flushPresence()
+                connection += 1
                 _state.value = ConnState.Connected
             }
             "RESUMED" -> {
@@ -276,6 +285,7 @@ class Gateway(
                 resetBackoff()
                 liveSession = this
                 flushPresence()
+                connection += 1
                 _state.value = ConnState.Connected
             }
         }

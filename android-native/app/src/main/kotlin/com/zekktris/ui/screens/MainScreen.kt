@@ -12,8 +12,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -27,13 +29,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -49,7 +56,12 @@ import com.zekktris.ui.theme.ZkTheme
 @Composable
 fun MainScreen(store: AppStore, state: AppState) {
     Box(Modifier.fillMaxSize()) {
-        when {
+        // How high the bar of a minimized call is. It has the lower end of the
+        // screen to itself, with the system's buttons: everything else ends above it.
+        var callBar by remember { mutableStateOf(0) }
+        val inCall = state.activeVoiceChannelId != null || state.activeStageChannelId != null
+        val taken = if (inCall) with(LocalDensity.current) { callBar.toDp() } else 0.dp
+        Box(Modifier.fillMaxSize().padding(bottom = taken).consumeWindowInsets(PaddingValues(bottom = taken))) { when {
             state.showSettings -> {
                 BackHandler { store.closeSettings() }
                 SettingsScreen(store, state)
@@ -82,33 +94,36 @@ fun MainScreen(store: AppStore, state: AppState) {
                 BackHandler { store.closeChannel() }
                 ChatScreen(store, state)
             }
-            else -> HomeShell(store, state)
-        }
+            else -> HomeShell(store, state, callBar = if (inCall) callBar else 0)
+        } }
 
         // Voice call: a full-screen view (expanded) or a floating "in voice"
         // bar (minimized) while still connected.
-        var voiceExpanded by remember(state.activeVoiceChannelId) { mutableStateOf(true) }
+        var voiceExpanded by rememberSaveable(state.activeVoiceChannelId) { mutableStateOf(true) }
         if (state.activeVoiceChannelId != null) {
             if (voiceExpanded) {
-                VoiceCallScreen(store, state, onMinimize = { voiceExpanded = false })
+                OnTop { VoiceCallScreen(store, state, onMinimize = { voiceExpanded = false }) }
             } else {
-                VoiceMiniBar(store, state, onExpand = { voiceExpanded = true }, modifier = Modifier.align(Alignment.BottomCenter))
+                VoiceMiniBar(store, state, onExpand = { voiceExpanded = true }, modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged { callBar = it.height })
             }
         }
 
         // Stage channel: same expanded/minimized pattern (mutually exclusive with
         // plain voice — AppStore enforces one LiveKit room at a time).
-        var stageExpanded by remember(state.activeStageChannelId) { mutableStateOf(true) }
+        var stageExpanded by rememberSaveable(state.activeStageChannelId) { mutableStateOf(true) }
         if (state.activeStageChannelId != null) {
             if (stageExpanded) {
-                StageCallScreen(store, state, onMinimize = { stageExpanded = false })
+                OnTop { StageCallScreen(store, state, onMinimize = { stageExpanded = false }) }
             } else {
-                StageMiniBar(store, state, onExpand = { stageExpanded = true }, modifier = Modifier.align(Alignment.BottomCenter))
+                StageMiniBar(store, state, onExpand = { stageExpanded = true }, modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged { callBar = it.height })
             }
         }
 
+        val callPage = state.activeVoiceChannelId != null && voiceExpanded || state.activeStageChannelId != null && stageExpanded
+        LaunchedEffect(callPage) { store.onCallPage(callPage) }
+
         // Ringing incoming call sits on top of everything.
-        if (state.incomingCall != null) IncomingCallScreen(store, state)
+        if (state.incomingCall != null) OnTop { IncomingCallScreen(store, state) }
 
         // User profile card (opened from avatars, member rows, etc.).
         state.profileUser?.let { ProfileSheet(store, state, it, onDismiss = { store.closeProfile() }) }
@@ -138,6 +153,15 @@ fun MainScreen(store: AppStore, state: AppState) {
             AchievementBannerView(banner = banner, onDismiss = { store.dismissAchievementBanner() }, modifier = Modifier.align(Alignment.TopCenter))
         }
     }
+}
+
+/** A page over the others. The keyboard goes, which would cover its buttons, and
+ *  no tap beside them gets through to what is below. */
+@Composable
+private fun OnTop(page: @Composable () -> Unit) {
+    val focus = LocalFocusManager.current
+    LaunchedEffect(Unit) { focus.clearFocus() }
+    Box(Modifier.fillMaxSize().pointerInput(Unit) {}) { page() }
 }
 
 /**

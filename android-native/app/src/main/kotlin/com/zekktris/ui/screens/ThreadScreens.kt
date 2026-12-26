@@ -17,9 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -39,6 +37,7 @@ import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.data.model.Channel
 import com.zekktris.data.model.Message
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
@@ -46,13 +45,12 @@ import com.zekktris.ui.theme.ZkStatus
 import com.zekktris.ui.theme.ZkTheme
 
 /** Threads under a text channel — tap to open (a thread is a channel). */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ThreadsSheet(store: AppStore, channelId: String, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
     var threads by remember { mutableStateOf<List<Channel>?>(null) }
     LaunchedEffect(channelId) { threads = store.threadsFor(channelId) }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().heightIn(max = 520.dp).padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
             Text("THREADS", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp, modifier = Modifier.padding(top = 4.dp, bottom = 6.dp))
             val list = threads

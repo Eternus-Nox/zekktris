@@ -551,6 +551,37 @@ class DisappearingTest {
         assertNull(Disappearing.prependOlderPage(emptyList(), "200", range(150, 199)))
     }
 
+    /** A send whose answer and echo were both lost shows once, wherever its
+     *  message turns up: pages carry the nonce of the asker's own messages. */
+    @Test fun aLostSendsMessageInAnOlderPageEndsItsBubble() {
+        fun range(from: Int, to: Int) = (from..to).map { msg(it.toString()) }
+        val failed = Message(id = "pending-a", channelId = "c1", createdAt = "", authorId = "me", nonce = "a")
+        val other = failed.copy(id = "pending-b", nonce = "b")
+        val landed = msg("199", authorId = "me").copy(nonce = "a")
+        assertEquals(
+            listOf("198", "199", "200", "201", "pending-b"),
+            ids(Disappearing.prependOlderPage(range(200, 201) + failed + other, "200", range(198, 198) + landed)!!),
+        )
+        // Someone else's with the same nonce doesn't.
+        val theirs = msg("199").copy(nonce = "a")
+        assertEquals(
+            listOf("199", "200", "pending-a"),
+            ids(Disappearing.prependOlderPage(range(200, 200) + failed, "200", listOf(theirs))!!),
+        )
+    }
+
+    /** A repeated send can be answered with a message stored long before: put
+     *  in front of the loaded rows it would hide what lies between. */
+    @Test fun anAnswerFromBeforeTheWindowIsNotPutInFrontOfIt() {
+        val rows = listOf(msg("200"), msg("201"), Message(id = "pending-a", channelId = "c1", createdAt = "", nonce = "a"))
+        assertTrue(Disappearing.isBeforeWindow(rows, "199", hasMoreOlder = true))
+        assertFalse("the start is loaded: nothing lies between", Disappearing.isBeforeWindow(rows, "199", hasMoreOlder = false))
+        assertFalse(Disappearing.isBeforeWindow(rows, "200", hasMoreOlder = true))
+        assertFalse(Disappearing.isBeforeWindow(rows, "202", hasMoreOlder = true))
+        assertFalse("nothing is loaded", Disappearing.isBeforeWindow(rows.takeLast(1), "199", hasMoreOlder = true))
+        assertTrue("999 is before 1000", Disappearing.isBeforeWindow(listOf(msg("1000")), "999", hasMoreOlder = true))
+    }
+
     /** A window fetched around a jump target has older history behind it when
      *  its half up to the target came back full — read the same from both
      *  server shapes, and never from the page's size alone. */

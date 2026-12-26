@@ -4,6 +4,7 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.zekktris.ZekApp
 import com.zekktris.data.Pokes
+import kotlinx.coroutines.runBlocking
 
 /**
  * FCM entry point. The server sends Android pushes DATA-ONLY, so this runs for
@@ -19,8 +20,11 @@ class ZekMessagingService : FirebaseMessagingService() {
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
+        val app = applicationContext as? ZekApp
+        // Nobody's (see also [NotificationHelper.close]).
+        if (app != null && !runBlocking { app.api.isSignedIn() }) return
         val data = message.data
-        val store = (applicationContext as? ZekApp)?.store
+        val store = app?.store
         // Settings' "Messages & mentions" / "Incoming calls" switches. Data-only
         // pushes mean the OS draws nothing on its own, so this is the ONLY place
         // those toggles can be honoured — without the read they're write-only.

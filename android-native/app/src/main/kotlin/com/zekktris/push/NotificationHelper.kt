@@ -43,6 +43,25 @@ object NotificationHelper {
      *  each — side by side, inside the ~10 s FCM gives the whole message. */
     private const val MEDIA_TIMEOUT_MS = 4_000L
 
+    /** Somebody has signed out here. What comes in from then on may still be
+     *  theirs, until this phone is registered for the next one ([open]). */
+    private const val CLOSED = "zk.push.closed"
+
+    private fun prefs(context: Context) = context.getSharedPreferences("zk_prefs", Context.MODE_PRIVATE)
+
+    /** None is shown any more, nor any that is up. */
+    fun close(context: Context) = synchronized(this) {
+        prefs(context).edit().putBoolean(CLOSED, true).apply()
+        NotificationManagerCompat.from(context).cancelAll()
+    }
+
+    fun open(context: Context) = synchronized(this) { prefs(context).edit().remove(CLOSED).apply() }
+
+    /** One can take a while to make: whoever it was for may be gone by now. */
+    private fun post(context: Context, tag: String, id: Int, builder: NotificationCompat.Builder) = synchronized(this) {
+        if (!prefs(context).getBoolean(CLOSED, false)) NotificationManagerCompat.from(context).notify(tag, id, builder.build())
+    }
+
     /** Low-importance channel for the ongoing-call foreground-service notification. */
     const val CALL_CHANNEL_ID = "zk_call"
 
@@ -253,8 +272,7 @@ object NotificationHelper {
             )
         }
 
-        NotificationManagerCompat.from(context)
-            .notify(channelId ?: "zekktris", NOTIFICATION_ID, builder.build())
+        post(context, channelId ?: "zekktris", NOTIFICATION_ID, builder)
         // This replaced the conversation's notification. Without a photo of
         // its own (a text message, or one whose photo couldn't be had), the
         // photo the old one showed is read by nothing now: it goes, with the
@@ -315,7 +333,7 @@ object NotificationHelper {
             .setContentIntent(open)
             .addAction(R.drawable.ic_stat_notify, "Poke back", pokeBack)
         if (note != null) builder.setOnlyAlertOnce(true).setSilent(true)
-        NotificationManagerCompat.from(context).notify(pokeTag(channelId), POKE_NOTIFICATION_ID, builder.build())
+        post(context, pokeTag(channelId), POKE_NOTIFICATION_ID, builder)
     }
 
     /** Take down [channelId]'s poke notification (answered, dismissed, or
@@ -393,7 +411,7 @@ object NotificationHelper {
             builder.setColor(ZkThemePrefs.accentArgb(context))
         }
 
-        NotificationManagerCompat.from(context).notify("call-$channelId", CALL_NOTIFICATION_ID, builder.build())
+        post(context, "call-$channelId", CALL_NOTIFICATION_ID, builder)
     }
 
     /** Dismiss the incoming-call ring for [channelId] (answered / declined / ended). */

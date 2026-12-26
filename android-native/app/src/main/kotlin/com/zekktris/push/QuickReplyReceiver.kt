@@ -35,7 +35,7 @@ class QuickReplyReceiver : BroadcastReceiver() {
         val pending = goAsync()
         store.sendQuickReply(channelId, text, isE2EE) {
             // The reply landed (or failed) — dismiss the notification either way;
-            // a failed send stays queued optimistically and surfaces in-app.
+            // the words of one that failed are in the chat's text box.
             // Best-effort, so the broadcast is always finished: a throw from
             // the notification manager here would otherwise crash the process
             // and leave goAsync() unfinished (as in PokeBackReceiver).

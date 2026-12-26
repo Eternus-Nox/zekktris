@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,12 +20,12 @@ import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Numbers
 import androidx.compose.material.icons.filled.VolumeUp
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
+import com.zekktris.ui.components.BottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -46,6 +45,7 @@ import androidx.compose.ui.zIndex
 import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.ChannelOrderEntry
+import com.zekktris.data.ChannelMoves
 import com.zekktris.data.model.Channel
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
@@ -76,7 +76,6 @@ import kotlin.math.roundToInt
  */
 private val ROW_HEIGHT = 48.dp
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReorderChannelsSheet(
     store: AppStore,
@@ -176,7 +175,7 @@ fun ReorderChannelsSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
         Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
             Text(
                 "Reorder Channels",
@@ -191,79 +190,82 @@ fun ReorderChannelsSheet(
                 )
             }
             Column(
-                Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
             ) {
                 rows.forEachIndexed { index, ch ->
-                    val isDragging = draggingId == ch.id
-                    val underCategory = rows.take(index).any { it.isCategory }
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(ROW_HEIGHT)
-                            .zIndex(if (isDragging) 1f else 0f)
-                            .offset { IntOffset(0, if (isDragging) dragOffset.roundToInt() else 0) }
-                            .padding(horizontal = 12.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isDragging) p.bg3 else p.bg2)
-                            .padding(horizontal = 8.dp)
-                            .pointerInput(ch.id, rows.size) {
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = {
-                                        draggingId = ch.id
-                                        dragOffset = 0f
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    },
-                                    onDrag = { change, drag ->
-                                        change.consume()
-                                        dragOffset += drag.y
-                                        // One step per row height crossed; stop
-                                        // accumulating at an end so the row
-                                        // can't drift off the list.
-                                        while (dragOffset >= rowPx) {
-                                            if (step(ch.id, down = true)) dragOffset -= rowPx
-                                            else { dragOffset = rowPx; break }
-                                        }
-                                        while (dragOffset <= -rowPx) {
-                                            if (step(ch.id, down = false)) dragOffset += rowPx
-                                            else { dragOffset = -rowPx; break }
-                                        }
-                                    },
-                                    onDragEnd = {
-                                        draggingId = null
-                                        dragOffset = 0f
-                                        commit()
-                                    },
-                                    onDragCancel = {
-                                        draggingId = null
-                                        dragOffset = 0f
-                                    },
-                                )
-                            },
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (underCategory && !ch.isCategory) Spacer(Modifier.width(16.dp))
-                        Icon(
-                            when {
-                                ch.isCategory -> Icons.Filled.Folder
-                                ch.isVoice -> Icons.Filled.VolumeUp
-                                else -> Icons.Filled.Numbers
-                            },
-                            contentDescription = null,
-                            tint = ZkInk.ink3,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            if (ch.isCategory) (ch.name ?: "Category").uppercase() else (ch.name ?: "channel"),
-                            color = if (ch.isCategory) ZkInk.ink2 else ZkInk.ink1,
-                            fontFamily = ZkSans,
-                            fontWeight = if (ch.isCategory) FontWeight.SemiBold else FontWeight.Normal,
-                            fontSize = if (ch.isCategory) 12.sp else 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Icon(Icons.Filled.DragHandle, contentDescription = null, tint = ZkInk.ink3, modifier = Modifier.size(18.dp))
+                    // Keyed: a drag goes on only while the row stays its channel's.
+                    key(ch.id) {
+                        val isDragging = draggingId == ch.id
+                        val underCategory = rows.take(index).any { it.isCategory }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(ROW_HEIGHT)
+                                .zIndex(if (isDragging) 1f else 0f)
+                                .offset { IntOffset(0, if (isDragging) dragOffset.roundToInt() else 0) }
+                                .padding(horizontal = 12.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isDragging) p.bg3 else p.bg2)
+                                .padding(horizontal = 8.dp)
+                                .pointerInput(ch.id, rows.size) {
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = {
+                                            draggingId = ch.id
+                                            dragOffset = 0f
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        },
+                                        onDrag = { change, drag ->
+                                            change.consume()
+                                            dragOffset += drag.y
+                                            // One step per row height crossed; stop
+                                            // accumulating at an end so the row
+                                            // can't drift off the list.
+                                            while (dragOffset >= rowPx) {
+                                                if (step(ch.id, down = true)) dragOffset -= rowPx
+                                                else { dragOffset = rowPx; break }
+                                            }
+                                            while (dragOffset <= -rowPx) {
+                                                if (step(ch.id, down = false)) dragOffset += rowPx
+                                                else { dragOffset = -rowPx; break }
+                                            }
+                                        },
+                                        onDragEnd = {
+                                            draggingId = null
+                                            dragOffset = 0f
+                                            commit()
+                                        },
+                                        onDragCancel = {
+                                            draggingId = null
+                                            dragOffset = 0f
+                                        },
+                                    )
+                                },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (underCategory && !ch.isCategory) Spacer(Modifier.width(16.dp))
+                            Icon(
+                                when {
+                                    ch.isCategory -> Icons.Filled.Folder
+                                    ch.isVoice -> Icons.Filled.VolumeUp
+                                    else -> Icons.Filled.Numbers
+                                },
+                                contentDescription = null,
+                                tint = ZkInk.ink3,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (ch.isCategory) (ch.name ?: "Category").uppercase() else (ch.name ?: "channel"),
+                                color = if (ch.isCategory) ZkInk.ink2 else ZkInk.ink1,
+                                fontFamily = ZkSans,
+                                fontWeight = if (ch.isCategory) FontWeight.SemiBold else FontWeight.Normal,
+                                fontSize = if (ch.isCategory) 12.sp else 15.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(Icons.Filled.DragHandle, contentDescription = null, tint = ZkInk.ink3, modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
             }
@@ -279,7 +281,7 @@ fun ReorderChannelsSheet(
 /** Flatten the tree the way the sidebar renders it: top-level channels first,
  *  then each category followed by its own channels. */
 private fun flattenTree(channels: List<Channel>): List<Channel> {
-    val sorted = channels.sortedWith(compareBy({ it.position ?: 0 }, { it.id }))
+    val sorted = channels.sortedWith(ChannelMoves.byPlace)
     val out = mutableListOf<Channel>()
     out += sorted.filter { !it.isCategory && !it.isThread && it.parentId == null }
     sorted.filter { it.isCategory }.forEach { cat ->

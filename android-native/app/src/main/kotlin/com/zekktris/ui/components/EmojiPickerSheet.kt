@@ -12,8 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -41,7 +39,7 @@ import com.zekktris.ui.theme.ZkTheme
  * `:name:` shortcode for custom emoji. [serverEmojis] is (name, absoluteImageUrl).
  * The caller decides what to do on pick (insert / react) and when to dismiss.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EmojiPickerSheet(
     onDismiss: () -> Unit,
@@ -60,7 +58,7 @@ fun EmojiPickerSheet(
         onPick(glyph)
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
         Text(title, color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
         FilledTextField(query, { query = it }, "Search emoji", Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
         LazyColumn(Modifier.fillMaxWidth().fillMaxHeight(0.72f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

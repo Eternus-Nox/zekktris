@@ -43,13 +43,14 @@ val LocalHideTags = staticCompositionLocalOf { HideTagsController(false) {} }
  *  lifecycle). `setEnabled(true)` verifies a biometric first so the user can't
  *  lock themselves out; `unlock()` fails open if biometrics are unavailable. */
 class AppLockController(
+    val isLocked: Boolean,
     val enabled: Boolean,
     val supported: Boolean,
     val setEnabled: (Boolean) -> Unit,
     val unlock: () -> Unit,
 )
 
-val LocalAppLock = staticCompositionLocalOf { AppLockController(false, false, {}, {}) }
+val LocalAppLock = staticCompositionLocalOf { AppLockController(false, false, false, {}, {}) }
 
 /** The 12 selectable themes (id → display label), matching iOS `ZKThemes`. */
 val ZK_THEMES: List<Pair<String, String>> = listOf(

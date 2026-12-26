@@ -25,9 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -49,6 +47,7 @@ import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.data.model.Permissions
 import com.zekktris.data.model.Role
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.PrimaryButton
 import com.zekktris.ui.components.ScreenScaffold
 import com.zekktris.ui.components.SectionLabel
@@ -111,7 +110,6 @@ fun RolesListScreen(store: AppStore, state: AppState, guildId: String, onBack: (
 
 /** Create or edit a role: name, color palette, hoist / mentionable /
  *  self-assignable, and the full permission grid. Mirrors iOS RoleEditSheet. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RoleEditSheet(store: AppStore, guildId: String, role: Role?, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -124,7 +122,7 @@ fun RoleEditSheet(store: AppStore, guildId: String, role: Role?, onDismiss: () -
     var permBits by remember { mutableStateOf(Permissions.parse(role?.permissions)) }
     var busy by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Text(if (isEdit) "EDIT ROLE" else "NEW ROLE", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             SectionLabel("Role name")

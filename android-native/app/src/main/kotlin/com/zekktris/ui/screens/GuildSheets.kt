@@ -20,8 +20,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Spacer
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.ScreenScaffold
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -42,6 +42,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.data.ChannelMoves
+import com.zekktris.data.model.Channel
 import com.zekktris.data.model.GuildMember
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.FilledTextField
@@ -185,7 +187,6 @@ private val INVITE_TTLS: List<Pair<String, Int?>> = listOf(
 )
 
 /** Create + share an invite for a text channel in this guild. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InviteSheet(store: AppStore, state: AppState, guildId: String, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -200,7 +201,7 @@ fun InviteSheet(store: AppStore, state: AppState, guildId: String, onDismiss: ()
     var createdCode by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("INVITE PEOPLE", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
 
@@ -285,7 +286,6 @@ fun InviteSheet(store: AppStore, state: AppState, guildId: String, onDismiss: ()
 
 /** Guild header menu — mute/leave/mark-read + (manager) create channel +
  *  server settings. `canManageChannels`/`canManageGuild` gate the manager rows. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GuildMenuSheet(
     store: AppStore,
@@ -302,7 +302,7 @@ fun GuildMenuSheet(
 ) {
     val p = ZkTheme.palette
     val muted = store.isGuildMuted(guildId)
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
             // Invites live here (iOS GuildInfoCard placement), not the header '+'.
             GuildMenuRow("Invite People") { onDismiss(); onInvite() }
@@ -335,7 +335,6 @@ private val CHANNEL_TYPES = listOf(
 
 /** Create a channel/category (MANAGE_CHANNELS). All iOS types; link needs a
  *  URL, non-category types can drop into a category. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CreateChannelSheet(store: AppStore, state: AppState, guildId: String, initialParentId: String? = null, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -344,8 +343,8 @@ fun CreateChannelSheet(store: AppStore, state: AppState, guildId: String, initia
     var linkUrl by remember { mutableStateOf("") }
     // Pre-scoped when opened from a category's '+' (iOS createInCategory).
     var parentId by remember { mutableStateOf(initialParentId) }
-    val categories = (state.channelsByGuild[guildId] ?: emptyList()).filter { it.isCategory }.sortedBy { it.position ?: 0 }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    val categories = (state.channelsByGuild[guildId] ?: emptyList()).filter { it.isCategory }.sortedWith(ChannelMoves.byPlace)
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("CREATE CHANNEL", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -388,58 +387,76 @@ fun CreateChannelSheet(store: AppStore, state: AppState, guildId: String, initia
 
 private val CHANNEL_LEVELS = listOf("all" to "All messages", "mentions" to "Only @mentions", "nothing" to "Nothing")
 
-/** Channel long-press: notification level + (manager) edit / delete. */
-@OptIn(ExperimentalMaterial3Api::class)
+/** What holding a channel or a category's heading opens. */
 @Composable
-fun ChannelMenuSheet(store: AppStore, state: AppState, channel: com.zekktris.data.model.Channel, guildId: String, canManageChannels: Boolean, onEdit: () -> Unit, onPermissions: () -> Unit, onDismiss: () -> Unit) {
+fun ChannelMenuSheet(
+    store: AppStore,
+    state: AppState,
+    channel: Channel,
+    guildId: String,
+    canManageChannels: Boolean,
+    onEdit: () -> Unit,
+    onCreateChannel: () -> Unit,
+    onPermissions: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     val p = ZkTheme.palette
+    val category = channel.isCategory
     val current = store.channelLevel(channel.id, guildId)
-    val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
     var confirmDelete by remember { mutableStateOf(false) }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
-            Text("#${channel.name ?: "channel"}", color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 4.dp))
-            Text("NOTIFICATIONS", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 4.dp))
-            CHANNEL_LEVELS.forEach { (value, label) ->
-                Row(
-                    Modifier.fillMaxWidth().clickable { store.setChannelLevel(channel.id, value); onDismiss() }.padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(label, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                    if (current == value) Text("✓", color = p.accent, fontSize = 16.sp)
+            Text(titleOf(channel), color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 4.dp))
+            if (!category) {
+                Text("NOTIFICATIONS", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 4.dp))
+                CHANNEL_LEVELS.forEach { (value, label) ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { store.setChannelLevel(channel.id, value); onDismiss() }.padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(label, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        if (current == value) Text("✓", color = p.accent, fontSize = 16.sp)
+                    }
                 }
             }
             if (canManageChannels) {
-                Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
-                Text(
-                    if (channel.isCategory) "Edit Category" else "Edit Channel", color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp,
-                    modifier = Modifier.fillMaxWidth().clickable { onDismiss(); onEdit() }.padding(horizontal = 20.dp, vertical = 14.dp),
-                )
-                if (!channel.isCategory) {
-                    Text(
-                        "Permissions", color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp,
-                        modifier = Modifier.fillMaxWidth().clickable { onDismiss(); onPermissions() }.padding(horizontal = 20.dp, vertical = 14.dp),
-                    )
-                }
-                Text(
-                    "Delete Channel", color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 15.sp,
-                    modifier = Modifier.fillMaxWidth().clickable { confirmDelete = true }.padding(horizontal = 20.dp, vertical = 14.dp),
-                )
+                if (!category) Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
+                GuildMenuRow(if (category) "Edit Category" else "Edit Channel") { onDismiss(); onEdit() }
+                if (category) GuildMenuRow("Create Channel") { onDismiss(); onCreateChannel() }
+                else GuildMenuRow("Permissions") { onDismiss(); onPermissions() }
+                GuildMenuRow(if (category) "Delete Category" else "Delete Channel", danger = true) { confirmDelete = true }
             }
         }
     }
-    if (confirmDelete) {
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text("Delete #${channel.name ?: "channel"}?", color = ZkInk.ink1, fontFamily = ZkSans) },
-            text = { Text("This can't be undone.", color = ZkInk.ink3, fontFamily = ZkSans) },
-            confirmButton = { androidx.compose.material3.TextButton(onClick = {
-                store.deleteChannel(channel.id, guildId) { reason -> android.widget.Toast.makeText(appContext, reason, android.widget.Toast.LENGTH_LONG).show() }
-                confirmDelete = false; onDismiss()
-            }) { Text("Delete", color = ZkStatus.dangerSoft, fontFamily = ZkSans) } },
-            dismissButton = { androidx.compose.material3.TextButton(onClick = { confirmDelete = false }) { Text("Cancel", color = ZkInk.ink2, fontFamily = ZkSans) } },
-            containerColor = p.bg2,
-        )
+    if (confirmDelete) DeleteChannelDialog(store, state, channel, guildId, onCancel = { confirmDelete = false }, onDelete = onDismiss)
+}
+
+private fun titleOf(channel: Channel) = if (channel.isCategory) channel.name ?: "category" else "#${channel.name ?: "channel"}"
+
+/** Asks before a channel or category is deleted for good. [onDelete]: they said yes. If the server refuses, a toast tells them why. */
+@Composable
+internal fun DeleteChannelDialog(store: AppStore, state: AppState, channel: Channel, guildId: String, onCancel: () -> Unit, onDelete: () -> Unit) {
+    val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Delete ${titleOf(channel)}?", color = ZkInk.ink1, fontFamily = ZkSans) },
+        text = { Text("${whatGoes(channel, state.channelsByGuild[guildId].orEmpty())} It can't be undone.", color = ZkInk.ink3, fontFamily = ZkSans) },
+        confirmButton = { androidx.compose.material3.TextButton(onClick = {
+            store.deleteChannel(channel.id, guildId) { reason -> android.widget.Toast.makeText(appContext, reason, android.widget.Toast.LENGTH_LONG).show() }
+            onDelete()
+        }) { Text("Delete", color = ZkStatus.dangerSoft, fontFamily = ZkSans) } },
+        dismissButton = { androidx.compose.material3.TextButton(onClick = onCancel) { Text("Cancel", color = ZkInk.ink2, fontFamily = ZkSans) } },
+        containerColor = ZkTheme.palette.bg2,
+    )
+}
+
+/** The server deletes a category's channels with it. */
+private fun whatGoes(channel: Channel, all: List<Channel>): String {
+    if (!channel.isCategory) return "This permanently deletes the channel and all its messages."
+    return when (val inside = all.count { it.parentId == channel.id }) {
+        0 -> "This deletes the category. There are no channels in it."
+        1 -> "This also permanently deletes the channel in it and all its messages."
+        else -> "This also permanently deletes the $inside channels in it and all their messages."
     }
 }
 

@@ -36,9 +36,7 @@ import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -72,6 +70,7 @@ import androidx.compose.ui.unit.sp
 import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.data.model.PublicUser
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.Banner
 import com.zekktris.ui.components.StaffName
@@ -128,7 +127,7 @@ private val SpeechBubbleLeft: Shape = object : Shape {
 
 /** The user profile card — banner, avatar, name/tag/tier, bio, and the full
  *  action set (Message, Call, Friend, Block, Report). Mirrors iOS ProfileCardView. */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProfileSheet(store: AppStore, state: AppState, user: PublicUser, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -142,7 +141,7 @@ fun ProfileSheet(store: AppStore, state: AppState, user: PublicUser, onDismiss: 
     var showReport by remember { mutableStateOf(false) }
     var showNickname by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             // Banner — full-bleed; the custom status floats in it (bottom-left)
             // as a speech bubble, like iOS.
@@ -442,7 +441,6 @@ private val REPORT_REASONS = listOf("spam" to "Spam", "harassment" to "Harassmen
 
 /** Personal DM-nickname editor — a viewer-private label shown in place of the
  *  user's name in DMs. Opens as its own sheet (iOS presents the same). */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NicknameSheet(store: AppStore, state: AppState, user: PublicUser, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -451,7 +449,7 @@ private fun NicknameSheet(store: AppStore, state: AppState, user: PublicUser, on
     var busy by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf<String?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("NICKNAME", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             Text("A nickname only you see, shown in place of ${user.bestName}'s name in direct messages.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 13.sp)
@@ -483,7 +481,6 @@ private fun NicknameSheet(store: AppStore, state: AppState, user: PublicUser, on
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReportSheet(onSubmit: suspend (String, String) -> String?, onSent: () -> Unit, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -492,7 +489,7 @@ private fun ReportSheet(onSubmit: suspend (String, String) -> String?, onSent: (
     var busy by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf<String?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("REPORT USER", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             Text("Reports go to this server's moderators. Choose a reason and describe what happened.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)

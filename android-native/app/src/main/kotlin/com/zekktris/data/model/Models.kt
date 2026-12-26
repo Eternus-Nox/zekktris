@@ -52,8 +52,8 @@ data class GuildFolder(
 @Serializable
 data class GuildFoldersWrap(val folders: List<GuildFolder> = emptyList())
 
-/** The parts of the server bar that changed (SERVER_BAR_UPDATE), or both of
- *  them (READY's `user`). Null: no word on it. */
+/** The server bar (data/ServerBar.kt), as in READY's `user`; or the part of it
+ *  that changed (SERVER_BAR_UPDATE), the other one null. */
 @Serializable
 data class ServerBar(val guildOrder: List<String>? = null, val guildFolders: List<GuildFolder>? = null)
 

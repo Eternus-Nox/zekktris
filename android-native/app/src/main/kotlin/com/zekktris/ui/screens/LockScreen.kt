@@ -1,5 +1,8 @@
 package com.zekktris.ui.screens
 
+import android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+import androidx.activity.ComponentDialog
+import androidx.activity.addCallback
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -14,30 +17,63 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCompositionContext
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import com.zekktris.R
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkTheme
 
 /**
- * Full-screen opaque lock overlay shown while the app is locked. Auto-triggers
- * the biometric/credential prompt on show (which also runs the fail-open escape
- * hatch), with a manual Unlock button to retry after a cancel. Opaque so the
- * content behind it is hidden.
+ * The lock, in a window of its own: sheets, dialogs and the photo viewer are
+ * windows too, and stood above a lock that was only part of the page. They stay
+ * as they are underneath, with what was typed in them. Asks for the fingerprint
+ * or PIN when it comes ([onUnlock] opens by itself if there is neither any
+ * more). Back leaves the app: [onLeave].
  */
+@Composable
+fun LockWindow(onUnlock: () -> Unit, onLeave: () -> Unit) {
+    val context = LocalContext.current
+    val page = rememberCompositionContext()
+    val unlock by rememberUpdatedState(onUnlock)
+    val leave by rememberUpdatedState(onLeave)
+    DisposableEffect(context) {
+        // The app's own theme: it fills the screen, and is dark from its first frame.
+        val lock = ComponentDialog(context, R.style.Theme_Zekktris)
+        lock.onBackPressedDispatcher.addCallback { leave() }
+        lock.setContentView(ComposeView(context).apply {
+            setParentCompositionContext(page)
+            setContent { LockScreen { unlock() } }
+        })
+        lock.window?.run {
+            WindowCompat.setDecorFitsSystemWindows(this, false)
+            setWindowAnimations(0)
+            setSoftInputMode(SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        }
+        lock.show()
+        onDispose { lock.dismiss() }
+    }
+    LaunchedEffect(Unit) { unlock() }
+}
+
+/** What stands on the lock. Opaque: what is behind it can't be seen or touched. */
 @Composable
 fun LockScreen(onUnlock: () -> Unit) {
     val p = ZkTheme.palette
-    // Prompt on show; onUnlock() escapes automatically if biometrics are gone.
-    LaunchedEffect(Unit) { onUnlock() }
     Box(
         Modifier.fillMaxSize().background(p.bg0).clickable(enabled = false) {},
         contentAlignment = Alignment.Center,

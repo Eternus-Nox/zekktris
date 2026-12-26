@@ -70,6 +70,9 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
     val pttEnabled: StateFlow<Boolean> = _pttEnabled.asStateFlow()
     private var pttHeld = false
 
+    private val _speakerOn = MutableStateFlow(true)
+    val speakerOn: StateFlow<Boolean> = _speakerOn.asStateFlow()
+
     /** Local camera on/off + the published local video track (for self-preview). */
     private val _cameraOn = MutableStateFlow(false)
     val cameraOn: StateFlow<Boolean> = _cameraOn.asStateFlow()
@@ -132,6 +135,9 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
      *  RoomEvent.Disconnected teardown is launched on `scope`, so it only queues
      *  behind an in-flight connect instead of blocking it. */
     private val sessionLock = kotlinx.coroutines.sync.Mutex()
+
+    /** Leaves waiting behind a connect, which then stops short of the mic. */
+    @Volatile private var leaving = 0
 
     // ---- call sounds --------------------------------------------------------
 
@@ -309,6 +315,7 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
             // below and fails the call rather than connecting in the clear.
             if (e2eeKey != null) r.e2eeOptions = CallEncryption.options(e2eeKey)
             r.connect(url, token)
+            if (leaving > 0) return performDisconnect()
             runCatching { CallService.start(appContext) }
             preferSpeakerphone(true)
             // Express INTENT (audience = muted, so any mic UI reads truthfully)
@@ -485,6 +492,13 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
         reconcileMic()
     }
 
+    /** A stage has no button to hold: its plain one opens and closes the mic
+     *  under push-to-talk too (iOS toggleMute). */
+    suspend fun toggleStageMute() {
+        pttHeld = _muted.value
+        setMuted(!_muted.value)
+    }
+
     /** Toggle deafen: silence all remote audio + mute the mic; restore on
      *  undeafen (the mic derives from the preserved userMuted/PTT state, so the
      *  user's explicit mute survives a deafen cycle). Mirrors iOS toggleDeafen. */
@@ -637,6 +651,7 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
     fun setSpeaker(on: Boolean) = preferSpeakerphone(on)
 
     private fun preferSpeakerphone(on: Boolean) {
+        _speakerOn.value = on
         runCatching {
             val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -648,7 +663,12 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
     /** Thin wrapper — see [sessionLock]. Waits for any in-flight connect so the
      *  two never overlap on one Room. */
     suspend fun disconnect() {
-        sessionLock.withLock { performDisconnect() }
+        leaving++
+        try {
+            sessionLock.withLock { performDisconnect() }
+        } finally {
+            leaving--
+        }
     }
 
     private suspend fun performDisconnect() {

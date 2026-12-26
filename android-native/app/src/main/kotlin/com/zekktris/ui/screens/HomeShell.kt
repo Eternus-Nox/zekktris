@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -69,6 +70,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -79,9 +81,12 @@ import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.HomeTab
 import com.zekktris.RailPage
+import com.zekktris.data.ChannelMoves
 import com.zekktris.data.Config
 import com.zekktris.data.GuildFolders
+import com.zekktris.data.rows
 import com.zekktris.data.model.Channel
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.AbyssBackground
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.Avatar
@@ -107,7 +112,7 @@ private enum class DmOverlay { Friends, Events, Saved, Scheduled, Search }
 /** The Discord-style home: a server rail on the left, a channel/DM/mentions pane on the right,
  *  over the shared abyss backdrop (translucent columns let the nebula glow through). */
 @Composable
-fun HomeShell(store: AppStore, state: AppState) {
+fun HomeShell(store: AppStore, state: AppState, callBar: Int) {
     val p = ZkTheme.palette
     var overlay by remember { mutableStateOf<DmOverlay?>(null) }
     overlay?.let { o ->
@@ -129,22 +134,12 @@ fun HomeShell(store: AppStore, state: AppState) {
                 Modifier
                     .fillMaxSize()
                     .background(p.bg2.copy(alpha = 0.85f)),
-            ) { ContentPane(store, state) { overlay = it } }
+            ) { ContentPane(store, state, callBar) { overlay = it } }
         }
     }
 }
 
 // ── Server rail ──────────────────────────────────────────────────────────────
-
-/** Apply the server-synced guild order (iOS AppStore.orderedGuilds): saved ids
- *  first in saved order, then anything the order doesn't know about. */
-private fun orderedGuilds(guilds: List<com.zekktris.data.model.Guild>, order: List<String>?): List<com.zekktris.data.model.Guild> {
-    if (order.isNullOrEmpty()) return guilds
-    val byId = guilds.associateBy { it.id }
-    val known = order.mapNotNull { byId[it] }
-    val knownIds = known.mapTo(HashSet()) { it.id }
-    return known + guilds.filter { it.id !in knownIds }
-}
 
 @OptIn(ExperimentalFoundationApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
@@ -158,12 +153,13 @@ private fun ServerRail(store: AppStore, state: AppState) {
     // Long-pressed folder → Rename / Delete, and the one being renamed.
     var railMenuFolder by remember { mutableStateOf<com.zekktris.data.model.GuildFolder?>(null) }
     var renamingFolder by remember { mutableStateOf<com.zekktris.data.model.GuildFolder?>(null) }
+    var reordering by remember { mutableStateOf(false) }
     // Collapsed on this device only, like iOS: the 2x2 mini-grid.
     val prefs = remember { ctx.getSharedPreferences("zk_prefs", android.content.Context.MODE_PRIVATE) }
     var collapsedFolders by remember { mutableStateOf(prefs.getStringSet("zk.collapsedFolders", null).orEmpty().toSet()) }
     fun changeFolders(change: (List<com.zekktris.data.model.GuildFolder>) -> List<com.zekktris.data.model.GuildFolder>) =
         store.changeFolders(
-            onError = { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show() },
+            onRefused = { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show() },
             change = change,
         )
     Column(
@@ -193,17 +189,9 @@ private fun ServerRail(store: AppStore, state: AppState) {
             }
             RailTile(Icons.Filled.AlternateEmail, active = home && state.homeTab == HomeTab.Mentions) { store.showMentions() }
             RailDivider()
-            // Saved order + folder entries interleaved with standalone guilds
-            // (iOS railEntries, MainView.swift:670-677).
-            val ordered = orderedGuilds(state.guilds, me?.guildOrder)
-            val folders = me?.guildFolders ?: emptyList()
-            val folderByGuild = remember(folders) {
-                HashMap<String, com.zekktris.data.model.GuildFolder>().apply {
-                    folders.forEach { f -> f.guildIds.forEach { gid -> put(gid, f) } }
-                }
-            }
-            val renderedFolders = HashSet<String>()
-            val guildById = ordered.associateBy { it.id }
+            val bar = state.serverBar
+            val rows = remember(bar, state.guilds) { bar.rows(state.guilds.map { it.id }) }
+            val guildById = remember(state.guilds) { state.guilds.associateBy { it.id } }
             @Composable
             fun guildTile(g: com.zekktris.data.model.Guild) {
                 // A guild only reads selected while no rail page is open
@@ -236,13 +224,12 @@ private fun ServerRail(store: AppStore, state: AppState) {
                     ) { GuildIcon(url = g.iconUrl, name = g.name, size = 48.dp, toneId = g.id, isSelected = selected) }
                 }
             }
-            ordered.forEach { g ->
-                val folder = folderByGuild[g.id]
+            rows.forEach { row ->
+                val folder = if (row.isFolder) bar.guildFolders?.firstOrNull { it.id == row.id } else null
                 if (folder == null) {
-                    guildTile(g)
-                } else if (renderedFolders.add(folder.id)) {
-                    // In the folder's own order, as on iOS and the web.
-                    val members = folder.guildIds.mapNotNull { guildById[it] }
+                    if (row.folder == null) guildById[row.id]?.let { guildTile(it) }
+                } else {
+                    val members = rows.filter { it.folder == folder.id }.mapNotNull { guildById[it.id] }
                     val expanded = folder.id !in collapsedFolders
                     FolderTile(
                         folder = folder,
@@ -321,7 +308,7 @@ private fun ServerRail(store: AppStore, state: AppState) {
     // context menu).
     railMenuGuild?.let { g ->
         val muted = store.isGuildMuted(g.id)
-        val folders = me?.guildFolders.orEmpty()
+        val folders = state.serverBar.guildFolders.orEmpty()
         RailMenu(g.name, onDismiss = { railMenuGuild = null }) {
             item("Mark as Read") { store.markGuildRead(g.id) }
             item(if (muted) "Unmute Server" else "Mute Server") { store.setGuildMuted(g.id, !muted) }
@@ -333,6 +320,7 @@ private fun ServerRail(store: AppStore, state: AppState) {
                 }
                 item("New Folder") { changeFolders { GuildFolders.create(it, g.id) } }
             }
+            item("Reorder Servers") { reordering = true }
         }
     }
 
@@ -340,9 +328,12 @@ private fun ServerRail(store: AppStore, state: AppState) {
     railMenuFolder?.let { f ->
         RailMenu(f.name ?: "Folder", onDismiss = { railMenuFolder = null }) {
             item("Rename Folder") { renamingFolder = f }
+            item("Reorder Servers") { reordering = true }
             item("Delete Folder", danger = true) { changeFolders { GuildFolders.delete(it, f.id) } }
         }
     }
+
+    if (reordering) ReorderServersSheet(store, state, onDismiss = { reordering = false })
 
     renamingFolder?.let { f ->
         RenameFolderDialog(
@@ -369,7 +360,7 @@ private class RailMenuScope(private val close: () -> Unit) {
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun RailMenu(title: String, onDismiss: () -> Unit, items: @Composable RailMenuScope.() -> Unit) {
-    androidx.compose.material3.ModalBottomSheet(onDismissRequest = onDismiss, containerColor = ZkTheme.palette.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = ZkTheme.palette.bg2) {
         // Scrolls: one row per folder.
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             Text(
@@ -418,9 +409,7 @@ private fun FolderTile(
     onLongPress: () -> Unit,
 ) {
     val p = ZkTheme.palette
-    val tint = folder.color?.let { c ->
-        runCatching { Color(android.graphics.Color.parseColor(if (c.startsWith("#")) c else "#$c")) }.getOrNull()
-    } ?: p.accent
+    val tint = folder.tint ?: p.accent
     RailSlot(active = false) {
         Box(
             Modifier
@@ -509,22 +498,21 @@ private fun RailDivider() {
 // ── Content pane (guild channels / DMs / mentions) ───────────────────────────
 
 @Composable
-private fun ContentPane(store: AppStore, state: AppState, onOverlay: (DmOverlay) -> Unit) {
+private fun ContentPane(store: AppStore, state: AppState, callBar: Int, onOverlay: (DmOverlay) -> Unit) {
     val guild = state.selectedGuildId?.let { id -> state.guilds.firstOrNull { it.id == id } }
     when {
-        guild != null -> ChannelListPane(store, state, guild.id, guild.name, guild.bannerUrl)
+        guild != null -> ChannelListPane(store, state, guild.id, guild.name, guild.bannerUrl, callBar)
         state.homeTab == HomeTab.Mentions -> MentionsPane(store, state)
         else -> DmListPane(store, state, onOverlay)
     }
 }
 
 @Composable
-private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, guildName: String, bannerUrl: String?) {
+private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, guildName: String, bannerUrl: String?, callBar: Int) {
     val p = ZkTheme.palette
+    val ctx = LocalContext.current.applicationContext
     val channels = state.channelsByGuild[guildId] ?: emptyList()
-    val categories = channels.filter { it.isCategory }.sortedBy { it.position ?: 0 }
-    val byParent = channels.filterNot { it.isCategory }.groupBy { it.parentId }
-    fun rowsFor(parentId: String?) = (byParent[parentId] ?: emptyList()).sortedBy { it.position ?: 0 }
+    val moves = remember(channels) { ChannelMoves(channels) }
 
     var showMembers by remember(guildId) { mutableStateOf(false) }
     var showInvite by remember(guildId) { mutableStateOf(false) }
@@ -533,7 +521,6 @@ private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, g
     var showCreateChannel by remember(guildId) { mutableStateOf(false) }
     // Per-category '+' pre-scopes creation to that category (iOS createInCategory).
     var createInCategory by remember(guildId) { mutableStateOf<String?>(null) }
-    var channelMenuFor by remember(guildId) { mutableStateOf<Channel?>(null) }
     var showReorderChannels by remember(guildId) { mutableStateOf(false) }
     var editChannelFor by remember(guildId) { mutableStateOf<Channel?>(null) }
     // Load the member roster once per guild so non-owner managers' permission
@@ -542,6 +529,9 @@ private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, g
     val canManageChannels = state.canManageChannels(guildId)
     val canManageGuild = state.canManageGuild(guildId)
     val isOwner = state.isGuildOwner(guildId)
+    val drag = rememberChannelDrag(guildId, moves, mayMove = canManageChannels) { changes ->
+        store.applyChannelOrder(guildId, changes) { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show() }
+    }
 
     val banner = Config.absoluteUrl(bannerUrl)
     Column(Modifier.fillMaxSize()) {
@@ -582,7 +572,11 @@ private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, g
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(p.lineSoft))
 
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+        ChannelDragList(drag, callBar, Modifier.weight(1f).fillMaxWidth()) {
+            // Keyed, so that a row stays its channel's: the drag remembers where each one is.
+            @Composable
+            fun rows(category: String?) = moves.within(category).forEach { key(it.id) { ChannelRow(store, state, it, drag) } }
+
             if (channels.isEmpty()) {
                 // iOS centres the empty copy in the pane (MainView.swift:1011-1020).
                 Text(
@@ -591,18 +585,20 @@ private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, g
                     modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
                 )
             }
-            rowsFor(null).forEach { ChannelRow(store, state, it) { channelMenuFor = it } }
-            categories.forEach { cat ->
-                val isCollapsed = collapsedCats.contains(cat.id)
-                CategoryHeader(
-                    name = cat.name ?: "",
-                    collapsed = isCollapsed,
-                    canManage = canManageChannels,
-                    onToggle = { collapsedCats = if (isCollapsed) collapsedCats - cat.id else collapsedCats + cat.id },
-                    onEditCategory = { editChannelFor = cat },
-                    onAddChannel = { createInCategory = cat.id; showCreateChannel = true },
-                )
-                if (!isCollapsed) rowsFor(cat.id).forEach { ChannelRow(store, state, it) { channelMenuFor = it } }
+            rows(null)
+            moves.categories.forEach { cat ->
+                key(cat.id) {
+                    val isCollapsed = collapsedCats.contains(cat.id)
+                    CategoryHeader(
+                        cat, drag,
+                        collapsed = isCollapsed,
+                        canManage = canManageChannels,
+                        onToggle = { collapsedCats = if (isCollapsed) collapsedCats - cat.id else collapsedCats + cat.id },
+                        onEditCategory = { editChannelFor = cat },
+                        onAddChannel = { createInCategory = cat.id; showCreateChannel = true },
+                    )
+                    if (!isCollapsed) rows(cat.id)
+                }
             }
         }
     }
@@ -637,8 +633,14 @@ private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, g
         )
     }
     if (showCreateChannel) CreateChannelSheet(store, state, guildId, initialParentId = createInCategory, onDismiss = { showCreateChannel = false; createInCategory = null })
-    channelMenuFor?.let { ch ->
-        ChannelMenuSheet(store, state, ch, guildId, canManageChannels, onEdit = { editChannelFor = ch }, onPermissions = { store.openChannelPerms(ch.id) }, onDismiss = { channelMenuFor = null })
+    drag.menu?.let { ch ->
+        ChannelMenuSheet(
+            store, state, ch, guildId, canManageChannels,
+            onEdit = { editChannelFor = ch },
+            onCreateChannel = { createInCategory = ch.id; showCreateChannel = true },
+            onPermissions = { store.openChannelPerms(ch.id) },
+            onDismiss = { drag.menu = null },
+        )
     }
     editChannelFor?.let { ch ->
         EditChannelSheet(store, state, ch, guildId, onDismiss = { editChannelFor = null })
@@ -647,19 +649,26 @@ private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, g
 
 @Composable
 private fun CategoryHeader(
-    name: String,
+    category: Channel,
+    drag: ChannelDrag,
     collapsed: Boolean,
-    canManage: Boolean = false,
+    canManage: Boolean,
     onToggle: () -> Unit,
-    onEditCategory: () -> Unit = {},
-    onAddChannel: () -> Unit = {},
+    onEditCategory: () -> Unit,
+    onAddChannel: () -> Unit,
 ) {
+    val p = ZkTheme.palette
     Row(
         // iOS: the list insets 8 and categoryHeader adds .leading 12 / .trailing 4
         // (MainView.swift:1032, :1137-1138) → 20 / 12 absolute. Android has no
         // list-level inset, so the absolute values go here. Category headers sit
         // 4pt RIGHT of channel rows (16) on iOS — that offset is deliberate.
-        Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 2.dp),
+        Modifier
+            .fillMaxWidth()
+            .dragPlace(drag, category)
+            .dragLight(drag, category, p, from = HEADING_GAP - 4.dp)
+            .tapOrHold(drag, category, hasMenu = canManage, onTap = onToggle)
+            .padding(start = 20.dp, end = 12.dp, top = HEADING_GAP, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -667,7 +676,7 @@ private fun CategoryHeader(
             null, tint = ZkInk.ink3, modifier = Modifier.size(14.dp),
         )
         Text(
-            name.uppercase(),
+            category.name.orEmpty().uppercase(),
             color = ZkInk.ink3,
             fontFamily = ZkMono,
             fontSize = 10.5.sp,
@@ -678,22 +687,26 @@ private fun CategoryHeader(
         // Managers get an edit-category gear + create-channel plus (mirrors iOS categoryHeader).
         if (canManage) {
             Spacer(Modifier.weight(1f))
-            Icon(
-                Icons.Filled.Settings, "Edit category", tint = ZkInk.ink3,
-                modifier = Modifier.clip(CircleShape).clickable(onClick = onEditCategory).padding(2.dp).size(15.dp),
-            )
-            Spacer(Modifier.width(4.dp))
-            Icon(
-                Icons.Filled.Add, "Create channel", tint = ZkInk.ink3,
-                modifier = Modifier.clip(CircleShape).clickable(onClick = onAddChannel).padding(2.dp).size(16.dp),
-            )
+            Row(
+                Modifier.onGloballyPositioned { drag.buttons[category.id] = it },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    Icons.Filled.Settings, "Edit category", tint = ZkInk.ink3,
+                    modifier = Modifier.clip(CircleShape).clickable(onClick = onEditCategory).padding(2.dp).size(15.dp),
+                )
+                Icon(
+                    Icons.Filled.Add, "Create channel", tint = ZkInk.ink3,
+                    modifier = Modifier.clip(CircleShape).clickable(onClick = onAddChannel).padding(2.dp).size(16.dp),
+                )
+            }
         }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ChannelRow(store: AppStore, state: AppState, ch: Channel, onLongPress: (Channel) -> Unit = {}) {
+private fun ChannelRow(store: AppStore, state: AppState, ch: Channel, drag: ChannelDrag) {
     val ctx = LocalContext.current
     val p = ZkTheme.palette
     val unread = isChannelUnread(state, ch)
@@ -708,17 +721,18 @@ private fun ChannelRow(store: AppStore, state: AppState, ch: Channel, onLongPres
     // Connected voice channel reads as an ACTIVE row (iOS .rowActive — accent
     // tint while you're in it; web row-active).
     val connectedHere = ch.isVoice && (state.activeVoiceChannelId == ch.id || state.activeStageChannelId == ch.id)
-    Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth().dragPlace(drag, ch)) {
         Row(
             Modifier
                 .fillMaxWidth()
+                .dragLight(drag, ch, p)
                 // iOS insets the list 8pt and pads the row another 8 INSIDE the
                 // .rowActive fill (MainView.swift:1032, :1295), so the active
                 // highlight is a rounded inset pill — not a full-bleed band.
                 .padding(horizontal = 8.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .then(if (connectedHere) Modifier.background(p.accent.copy(alpha = 0.12f)) else Modifier)
-                .combinedClickable(onClick = onClick, onLongClick = { onLongPress(ch) })
+                .tapOrHold(drag, ch, onTap = onClick)
                 .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -798,7 +812,7 @@ internal fun MentionCapsule(count: Int) {
     )
 }
 
-private fun channelIcon(ch: Channel): ImageVector = when {
+internal fun channelIcon(ch: Channel): ImageVector = when {
     ch.type.contains("stage") -> Icons.Filled.Podcasts
     ch.type.contains("voice") -> Icons.Filled.VolumeUp
     ch.type.contains("forum") -> Icons.AutoMirrored.Filled.ListAlt
@@ -989,8 +1003,7 @@ private fun MentionsPane(store: AppStore, state: AppState) {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        // Jump to the mentioned message (iOS openMention).
-                        .clickable { store.selectChannel(m.channelId, jumpToMessageId = m.id) }
+                        .clickable { store.openMention(m) }
                         .padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.Top,
                 ) {

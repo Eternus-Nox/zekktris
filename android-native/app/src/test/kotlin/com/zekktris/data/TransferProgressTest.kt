@@ -137,6 +137,13 @@ class TransferProgressTest {
         assertEquals(0f, u.fileFraction(5), 1e-6f)
     }
 
+    @Test fun aSendThatIsStillWaitingForItsFilesSaysSo() {
+        assertEquals("Loading 3/10…", TransferProgress.uploadStatus(Upload(phase = Phase.Loading, step = 3, steps = 10)))
+        assertEquals("Loading…", TransferProgress.uploadStatus(Upload(phase = Phase.Loading, step = 0, steps = 1)))
+        assertNull(Upload(phase = Phase.Loading, step = 3, steps = 10).fraction)
+        assertTrue(Upload(phase = Phase.Loading).canCancel)
+    }
+
     @Test fun theThrottlePublishesTenTimesASecondInOnePercentSteps() {
         // The first reading always shows.
         assertTrue(TransferProgress.shouldPublish(null, 0, 0f, 0))

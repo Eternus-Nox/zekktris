@@ -1,13 +1,31 @@
 package com.zekktris.ui.components
 
+import android.app.Application
+import android.content.Context
 import android.os.Build
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.AndroidViewModel
+
+/**
+ * Whether the app's lock is closed: after a start it is, if the lock is on. This
+ * outlives a turn of the phone (the page is built anew then, and would ask for
+ * the fingerprint each time), but not the app.
+ */
+class AppLockState(app: Application) : AndroidViewModel(app) {
+    var isLocked by mutableStateOf(app.getSharedPreferences("zk_prefs", Context.MODE_PRIVATE).getBoolean("zk.appLock", false))
+
+    /** The app has been out of sight: it locks on the way back. */
+    var wasAway = false
+}
 
 /**
  * Thin wrapper over androidx.biometric for the app lock. Deliberately

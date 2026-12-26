@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -113,7 +114,6 @@ fun VoiceCallScreen(store: AppStore, state: AppState, onMinimize: () -> Unit) {
     val connecting = conn == com.zekktris.voice.VoiceManager.ConnState.Connecting
     val reconnecting = conn == com.zekktris.voice.VoiceManager.ConnState.Reconnecting
     val failed = conn == com.zekktris.voice.VoiceManager.ConnState.Failed
-    var speakerOn by remember { mutableStateOf(true) }
     var muteTarget by remember { mutableStateOf<VoiceState?>(null) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     // Camera needs the CAMERA permission — request it on first toggle-on.
@@ -251,24 +251,34 @@ fun VoiceCallScreen(store: AppStore, state: AppState, onMinimize: () -> Unit) {
         // The bar itself is chrome: a translucent bg2 panel with a lineSoft
         // hairline along the top (iOS Voice.swift:1612-1615).
         Box(Modifier.fillMaxWidth().height(1.dp).background(p.lineSoft))
-        Row(
+        val canRejoin = failed && state.activeVoiceChannelId != null
+        BoxWithConstraints(
             Modifier.fillMaxWidth().background(p.bg2.copy(alpha = 0.85f))
-                .navigationBarsPadding().padding(top = 10.dp, bottom = 18.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically,
+                .navigationBarsPadding().padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 18.dp),
+            contentAlignment = Alignment.Center,
         ) {
+          // All of them fit on any phone: the gaps give way first, then the
+          // discs. A Row by itself leaves the last one, which hangs up, only
+          // what the others left: nothing at all with the camera on.
+          val n = 6 + (if (state.cameraOn) 1 else 0) + (if (canRejoin) 1 else 0)
+          val width = maxWidth - 2.dp // whole pixels
+          val disc = ((width - 6.dp * (n - 1)) / n).coerceAtMost(54.dp)
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(((width - disc * n) / (n - 1)).coerceAtMost(16.dp)),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
             if (state.pttEnabled) {
                 // Press-and-hold Talk button (opens the mic only while held).
                 // iOS MicControlButton keeps the flat bg3 disc and reddens the
                 // glyph while the mic is closed (Voice.swift:1758-1766).
                 val held = !state.selfMuted
                 Box(
-                    Modifier.size(54.dp).clip(CircleShape).background(p.bg3)
+                    Modifier.size(disc).clip(CircleShape).background(p.bg3)
                         .pointerInput(Unit) {
                             detectTapGestures(onPress = {
                                 store.setVoicePttHeld(true)
-                                tryAwaitRelease()
-                                store.setVoicePttHeld(false)
+                                // The page can go away under the finger.
+                                try { tryAwaitRelease() } finally { store.setVoicePttHeld(false) }
                             })
                         },
                     contentAlignment = Alignment.Center,
@@ -276,51 +286,55 @@ fun VoiceCallScreen(store: AppStore, state: AppState, onMinimize: () -> Unit) {
             } else {
                 CallButton(
                     if (state.selfMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
+                    if (state.selfMuted) "Unmute" else "Mute",
                     bg = p.bg3,
                     tint = if (state.selfMuted) ZkStatus.danger else ZkInk.ink1,
+                    size = disc,
                 ) { store.toggleVoiceMute() }
             }
-            Spacer(Modifier.size(16.dp))
             CallButton(
                 if (state.selfDeafened) Icons.Filled.HeadsetOff else Icons.Filled.Headset,
+                if (state.selfDeafened) "Undeafen" else "Deafen",
                 bg = p.bg3,
                 tint = if (state.selfDeafened) ZkStatus.danger else ZkInk.ink1,
                 // iOS Voice.swift:1559 — deafen is 20pt (camera/speaker are 19, flip 18).
                 iconSize = 20.dp,
+                size = disc,
             ) { store.toggleVoiceDeafen() }
-            Spacer(Modifier.size(16.dp))
             CallButton(
                 if (state.cameraOn) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
+                if (state.cameraOn) "Turn camera off" else "Turn camera on",
                 bg = p.bg3,
                 tint = if (state.cameraOn) p.accent else ZkInk.ink1,
                 iconSize = 19.dp,
+                size = disc,
             ) { onCameraClick() }
             if (state.cameraOn) {
-                Spacer(Modifier.size(16.dp))
-                CallButton(Icons.Filled.Cameraswitch, bg = p.bg3, tint = ZkInk.ink1, iconSize = 18.dp) { store.flipVoiceCamera() }
+                CallButton(Icons.Filled.Cameraswitch, "Switch camera", bg = p.bg3, tint = ZkInk.ink1, iconSize = 18.dp, size = disc) { store.flipVoiceCamera() }
             }
-            Spacer(Modifier.size(16.dp))
             CallButton(
                 if (state.screenOn) Icons.Filled.StopScreenShare else Icons.Filled.ScreenShare,
+                if (state.screenOn) "Stop sharing the screen" else "Share the screen",
                 bg = p.bg3,
                 tint = if (state.screenOn) p.accent else ZkInk.ink1,
+                size = disc,
             ) { onScreenShareClick() }
-            Spacer(Modifier.size(16.dp))
             CallButton(
-                if (speakerOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                bg = p.bg3, tint = if (speakerOn) p.accent else ZkInk.ink1,
+                if (state.speakerOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                if (state.speakerOn) "Turn speaker off" else "Turn speaker on",
+                bg = p.bg3, tint = if (state.speakerOn) p.accent else ZkInk.ink1,
                 iconSize = 19.dp,
-            ) { speakerOn = !speakerOn; store.setVoiceSpeaker(speakerOn) }
-            Spacer(Modifier.size(16.dp))
+                size = disc,
+            ) { store.setVoiceSpeaker(!state.speakerOn) }
             // After an unexpected drop (Failed), offer a one-tap Rejoin to the same
             // channel — joinVoice tears down the dead room and reconnects cleanly.
-            if (failed && state.activeVoiceChannelId != null) {
-                CallButton(Icons.Filled.Call, bg = ZkStatus.online, tint = Color.White) {
+            if (canRejoin) {
+                CallButton(Icons.Filled.Call, "Rejoin", bg = ZkStatus.online, tint = Color.White, size = disc) {
                     state.activeVoiceChannelId?.let { store.joinVoice(it) }
                 }
-                Spacer(Modifier.size(16.dp))
             }
-            CallButton(Icons.Filled.CallEnd, bg = ZkStatus.danger, tint = Color.White) { store.leaveCurrentVoice() }
+            CallButton(Icons.Filled.CallEnd, "Leave", bg = ZkStatus.danger, tint = Color.White, size = disc) { store.leaveCurrentVoice() }
+          }
         }
       }
     }
@@ -446,7 +460,7 @@ private fun VoiceArena(
         androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(6_000, easing = androidx.compose.animation.core.LinearEasing)),
         label = "hole",
     )
-    androidx.compose.foundation.layout.BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
         val arena = if (maxWidth < maxHeight) maxWidth else maxHeight
         // Rings + radial glow.
         androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
@@ -660,6 +674,7 @@ private fun ParticipantTile(
 @Composable
 private fun CallButton(
     icon: ImageVector,
+    label: String,
     bg: Color,
     tint: Color,
     iconSize: Dp = 20.dp,
@@ -672,7 +687,7 @@ private fun CallButton(
     Box(
         Modifier.size(size).clip(CircleShape).background(bg).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
-    ) { Icon(icon, null, tint = tint, modifier = Modifier.size(iconSize)) }
+    ) { Icon(icon, label, tint = tint, modifier = Modifier.size(iconSize)) }
 }
 
 /** Minimized in-call bar (stays in the call while using the rest of the app). */
@@ -724,6 +739,7 @@ fun VoiceMiniBar(store: AppStore, state: AppState, onExpand: () -> Unit, modifie
 fun IncomingCallScreen(store: AppStore, state: AppState) {
     val p = ZkTheme.palette
     val call = state.incomingCall ?: return
+    BackHandler {} // Or it would act on the page below, which nobody sees.
     val user = resolveUser(state, call.callerId)
     val ctx = androidx.compose.ui.platform.LocalContext.current
     // Ring + vibrate while the incoming screen is up (respecting the ringer
@@ -768,11 +784,11 @@ fun IncomingCallScreen(store: AppStore, state: AppState) {
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CallButton(Icons.Filled.CallEnd, bg = ZkStatus.danger, tint = Color.White, iconSize = 26.dp, size = 66.dp) { store.declineCall() }
+                CallButton(Icons.Filled.CallEnd, "Decline", bg = ZkStatus.danger, tint = Color.White, iconSize = 26.dp, size = 66.dp) { store.declineCall() }
                 Text("Decline", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CallButton(Icons.Filled.Call, bg = ZkStatus.online, tint = Color.White, iconSize = 26.dp, size = 66.dp) { store.acceptCall() }
+                CallButton(Icons.Filled.Call, "Accept", bg = ZkStatus.online, tint = Color.White, iconSize = 26.dp, size = 66.dp) { store.acceptCall() }
                 Text("Accept", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             }
         }

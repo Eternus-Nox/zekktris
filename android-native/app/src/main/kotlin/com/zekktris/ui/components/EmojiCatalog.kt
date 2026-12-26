@@ -95,4 +95,7 @@ object EmojiCatalog {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(RECENT_KEY, trimmed.joinToString("\n")).apply()
     }
+
+    fun forgetRecents(ctx: Context) =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(RECENT_KEY).apply()
 }

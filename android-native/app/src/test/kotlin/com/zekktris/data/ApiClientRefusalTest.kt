@@ -200,6 +200,38 @@ class ApiClientRefusalTest {
         }
     }
 
+    /** … so that the list of chats is asked for anew, and the next try goes
+     *  encrypted. */
+    @Test fun newsOfAChatsEncryptionIsHeardOf() = runBlocking {
+        val message = "This conversation is encrypted now. Open it again, then send."
+        val news = listOf(""","details":{"reason":"encrypted"}""", ""","details":{"supervisionRestricted":"e2ee"}""")
+        val others = listOf(""","details":{"reason":"blocked"}""", ""","details":{"supervisionRestricted":"voice"}""", "")
+        for ((details, heard) in news.map { it to 1 } + others.map { it to 0 }) {
+            var times = 0
+            CannedServer(403, """{"error":{"code":"FORBIDDEN","message":"$message"$details}}""").use { server ->
+                val api = clientFor(server).also { it.onEncryptionNews = { times++ } }
+                assertEquals(message, refusal { api.sendMessage("7", "hello", "nonce", null) }.message)
+                val part = ApiClient.UploadFilePart("a.jpg", "image/jpeg", ByteArray(3))
+                refusal { api.sendMessageMultipart("7", "", "nonce", null, listOf(part)) }
+            }
+            assertEquals(details, 2 * heard, times)
+        }
+    }
+
+    @Test fun aChannelSaysWhichServerItIsIn() = runBlocking {
+        CannedServer(200, """{"channel":{"id":"5","type":"thread","guildId":"7","parentId":"6","name":"plans"}}""").use { server ->
+            val channel = clientFor(server).channel("5")
+            assertEquals("7", channel.guildId)
+            assertTrue(channel.isThread)
+            assertEquals("GET /api/v1/channels/5", server.requests.single())
+        }
+        // Closed to them, or gone: not asked for again, unlike one the line lost.
+        CannedServer(404, envelope("NOT_FOUND", "Channel not found")).use { server ->
+            val api = clientFor(server)
+            assertEquals(404, refusal { api.channel("5") }.status)
+        }
+    }
+
     @Test fun aRefusedChannelOrderSaysSo() = runBlocking {
         val order = listOf(Triple("7", 0, null as kotlinx.serialization.json.JsonElement?))
         CannedServer(403, envelope("MISSING_PERMISSIONS", "Missing required permissions")).use { server ->
@@ -208,8 +240,8 @@ class ApiClientRefusalTest {
             assertEquals("Missing required permissions", e.message)
             assertEquals("PATCH /api/v1/guilds/5/channels/positions", server.requests.first())
         }
-        CannedServer(200, """{"channels":[]}""").use { server ->
-            clientFor(server).reorderChannels("5", order)
+        CannedServer(200, """{"channels":[{"id":"7","type":"guild_text","position":0}]}""").use { server ->
+            assertEquals(listOf("7"), clientFor(server).reorderChannels("5", order).map { it.id })
             assertEquals(1, server.requests.size)
         }
     }

@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
 import java.io.File
+import java.util.UUID
 import kotlin.math.roundToInt
 
 /**
@@ -15,7 +16,11 @@ import kotlin.math.roundToInt
  * 4..255; the recipient's decodeWaveform reads byte/255).
  */
 class VoiceRecorder(private val ctx: Context) {
-    data class Recording(val bytes: ByteArray, val filename: String, val durationSec: Int, val waveform: String)
+    class Recording(val bytes: ByteArray, val filename: String, val durationSec: Int, val waveform: String) {
+        /** Sent again after a failure, it can't be posted twice: the failed
+         *  send can have arrived. */
+        var nonce = UUID.randomUUID().toString()
+    }
 
     private var recorder: MediaRecorder? = null
     private var file: File? = null
@@ -83,6 +88,10 @@ class VoiceRecorder(private val ctx: Context) {
     private fun elapsedRoundSec(start: Long): Int =
         ((SystemClock.elapsedRealtime() - start) / 1000.0).roundToInt()
 }
+
+/** A finished recording, until it is sent or thrown away. It waits in the store
+ *  (AppState.voiceNotes): the recorder's sheet can be gone before that. */
+data class VoiceNote(val recording: VoiceRecorder.Recording, val isSending: Boolean = false)
 
 private fun encodeWaveform(amps: List<Int>, buckets: Int): String {
     if (amps.isEmpty()) return Base64.encodeToString(ByteArray(buckets) { 8 }, Base64.NO_WRAP)

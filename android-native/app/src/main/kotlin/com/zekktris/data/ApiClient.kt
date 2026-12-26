@@ -96,7 +96,14 @@ import io.ktor.http.contentLength
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
@@ -119,9 +126,12 @@ sealed class LoginResult {
  * A non-2xx answer. [message] is the server's own reason from its error
  * envelope when it sent one ("You have been timed out in this server"), so UI
  * can show it as-is; [code] is the envelope's machine code (`TIMED_OUT`,
- * `AUTOMOD_BLOCKED`, ...) for callers that branch on it. See [apiError].
+ * `AUTOMOD_BLOCKED`, ...) for callers that branch on it, and [reason] the
+ * `details.reason` that tells apart what has the same code. See [apiError].
  */
-class ApiException(val status: Int, message: String, val code: String? = null) : Exception(message)
+class ApiException(
+    val status: Int, message: String, val code: String? = null, val reason: String? = null,
+) : Exception(message)
 
 /**
  * One answer from `/auth/device-login/poll`, classified for the poll loop.
@@ -181,7 +191,7 @@ enum class RefreshOutcome {
     Transient,
 
     /**
-     * 401/403 from `/auth/refresh` itself: the refresh token is revoked or
+     * 401 from `/auth/refresh` itself: the refresh token is revoked or
      * expired and no amount of retrying brings the session back.
      */
     Fatal,
@@ -191,13 +201,29 @@ enum class RefreshOutcome {
 // short-lived access JWT is held in memory and attached as `Authorization:
 // Bearer`; the refresh token rides in the persistent httpOnly cookie jar. On any
 // 401 from an authorized call we refresh once (serialized) and replay.
-class ApiClient(cookieStorage: PersistentCookieStorage) {
+class ApiClient(private val cookies: PersistentCookieStorage) {
 
     @Volatile
     var accessToken: String? = null
         private set
 
+    /** Counts the changes of who is signed in. What was asked for before one
+     *  isn't repeated in the next one's name, and its answer reaches nobody. */
+    @Volatile
+    private var signOuts = 0
+
     private val refreshMutex = Mutex()
+
+    /** The `/auth/refresh` that is on its way. */
+    @Volatile
+    private var refreshing: Job? = null
+
+    /** Somebody is just signing out or in: none may begin. */
+    @Volatile
+    private var changing = false
+
+    /** One at a time tells the server ([tellEnded]). */
+    private val telling = Mutex()
 
     /** Bumped once per refresh that ended FATAL. Callers snapshot it on entry
      *  so a queue of 401s behind one dead session collapses to ONE ladder and
@@ -221,7 +247,7 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
 
     /**
      * Invoked at most once per refresh that ended [RefreshOutcome.Fatal] — i.e.
-     * only when `/auth/refresh` itself answered 401 or 403. The owner
+     * only when `/auth/refresh` itself answered 401. The owner
      * ([com.zekktris.AppStore]) treats this as a hard sign-out.
      *
      * Deliberately NOT invoked for network errors, timeouts, 5xx, or the 409
@@ -232,6 +258,11 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
      * in `ios-native/Zekktris/APIClient.swift`.
      */
     var onRefreshFatal: (() -> Unit)? = null
+
+    /** The server refused a message because its chat's encryption isn't what
+     *  this app takes it for: it has been switched on, or a guardian reads
+     *  along now. */
+    var onEncryptionNews: (() -> Unit)? = null
 
     val json = Json {
         ignoreUnknownKeys = true
@@ -246,7 +277,7 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         engine { config { CleartextPolicy.install(this) } }
         expectSuccess = false
         install(ContentNegotiation) { json(json) }
-        install(HttpCookies) { storage = cookieStorage }
+        install(HttpCookies) { storage = cookies }
         install(WebSockets)
         install(HttpTimeout) {
             requestTimeoutMillis = 30_000
@@ -263,8 +294,86 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         accessToken = token
     }
 
-    fun clearSession() {
+    private fun clearSession() = synchronized(refreshMutex) {
+        signOuts++
         accessToken = null
+    }
+
+    /** Whether somebody is signed in on this device, the server reachable or not. */
+    suspend fun isSignedIn(): Boolean = accessToken != null || cookies.session() != null
+
+    /** End the session here, at once: no token, no cookie, and nothing that is
+     *  still on its way brings one back. Its access token is answered, which is
+     *  good until the server hears of it ([tellEnded]). */
+    suspend fun endSession(): String? {
+        val token = accessToken
+        changing = true
+        try {
+            clearSession()
+            refreshing?.cancelAndJoin()
+            cookies.forget()
+            // Once more: that one may have been about to hand over its token.
+            clearSession()
+            return token
+        } finally {
+            changing = false
+        }
+    }
+
+    /** Sign in by [ask]. No renewal of the session that was here comes in
+     *  between: of two cookies the later one stays. The other session is
+     *  nobody's here from then on ([tellEnded]). */
+    private suspend fun <T> signingIn(ask: suspend () -> T): T {
+        changing = true
+        try {
+            refreshing?.cancelAndJoin()
+            val last = cookies.session()
+            return ask().also { if (last != null && last != cookies.session()) cookies.replaced(last) }
+        } finally {
+            changing = false
+        }
+    }
+
+    private fun signedIn(token: String) = synchronized(refreshMutex) {
+        signOuts++
+        accessToken = token
+    }
+
+    /** Tell the server of the sessions that ended here. Until it knows, each
+     *  goes on there, and with it the pushes to this phone, whoever has it by
+     *  then. Whether it knows of all of them. */
+    suspend fun tellEnded(): Boolean = telling.withLock {
+        val ended = cookies.unheard()
+        ended.count { session ->
+            val answer = asStranger("${session.server}/auth/logout", HttpMethod.Post) {
+                header(HttpHeaders.Cookie, "${PersistentCookieStorage.SESSION}=${session.cookie}")
+            }
+            (answer?.isSuccess() == true).also { if (it) cookies.heard(session) }
+        } == ended.size
+    }
+
+    /** Take whoever has just signed out, and had [token], out of their calls. */
+    suspend fun leaveCalls(token: String, voice: String?, stage: String?) {
+        val theirs: HttpRequestBuilder.() -> Unit = { header(HttpHeaders.Authorization, "Bearer $token") }
+        if (voice != null) asStranger(url("/channels/$voice/voice"), HttpMethod.Delete, theirs)
+        if (stage != null) asStranger(url("/channels/$stage/stage/leave"), HttpMethod.Post, theirs)
+    }
+
+    /** Ask for somebody who isn't signed in here any more. Somebody else may be:
+     *  so with a client that has none of their cookies, and whose answers can't
+     *  take one away. Null if there is no answer. */
+    private suspend fun asStranger(url: String, method: HttpMethod, block: HttpRequestBuilder.() -> Unit): HttpStatusCode? {
+        val client = HttpClient(OkHttp) {
+            engine { config { CleartextPolicy.install(this) } }
+            install(HttpTimeout) { requestTimeoutMillis = 30_000 }
+        }
+        return try {
+            client.use { http -> http.request(url) { this.method = method; block() }.status }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**
@@ -316,7 +425,7 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
                         RefreshOutcome.Success -> lastTransientAtMs = 0L
                         RefreshOutcome.Transient -> lastTransientAtMs = System.currentTimeMillis()
                         RefreshOutcome.Fatal -> {
-                            accessToken = null
+                            clearSession()
                             fatalCount++
                             announceFatal = true
                         }
@@ -338,10 +447,13 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
      * up behind it.
      */
     private suspend fun refreshWithBackoff(): RefreshOutcome {
+        val before = signOuts
         var outcome = refreshOnce()
         for (rung in REFRESH_RETRY_DELAYS_MS) {
             if (outcome != RefreshOutcome.Transient) return outcome
-            delay(jittered(rung))
+            // Not after a sign-out: whoever is signed in then asks for themselves.
+            if (signOuts == before) delay(jittered(rung))
+            if (signOuts != before) return outcome
             outcome = refreshOnce()
         }
         return outcome
@@ -350,18 +462,31 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
     /** One `/auth/refresh` round trip. Never throws (except on cancellation) —
      *  every failure mode is classified into the tri-state instead. */
     private suspend fun refreshOnce(): RefreshOutcome {
+        val before = signOuts
+        // Nobody is signed in: known without the server, which can be out of reach.
+        if (cookies.session() == null) return RefreshOutcome.Fatal
         val resp = try {
-            http.request(url("/auth/refresh")) {
-                method = HttpMethod.Post
-                accept(ContentType.Application.Json)
-                // Tighter than the client-wide 30 s: up to four attempts run
-                // behind one caller, and the whole ladder has to stay inside
-                // the window in which the server still reads a superseded token
-                // as benign concurrency rather than theft.
-                timeout { requestTimeoutMillis = REFRESH_TIMEOUT_MS }
+            coroutineScope {
+                val asked = async(start = CoroutineStart.LAZY) {
+                    http.request(url("/auth/refresh")) {
+                        method = HttpMethod.Post
+                        accept(ContentType.Application.Json)
+                        // Tighter than the client-wide 30 s: up to four attempts run
+                        // behind one caller, and the whole ladder has to stay inside
+                        // the window in which the server still reads a superseded token
+                        // as benign concurrency rather than theft.
+                        timeout { requestTimeoutMillis = REFRESH_TIMEOUT_MS }
+                    }
+                }
+                // Whichever comes second, this or [endSession], sees the other.
+                refreshing = asked
+                if (changing) asked.cancel()
+                asked.await()
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
+            // Ours, or only the request's ([endSession], [signingIn])?
+            currentCoroutineContext().ensureActive()
+            return RefreshOutcome.Transient
         } catch (_: Exception) {
             // Network-level failure: offline, DNS, connection reset, the app
             // opened before the radio came back, or our own request timeout.
@@ -369,18 +494,22 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
             // couldn't ask.
             return RefreshOutcome.Transient
         }
-        // The only two answers that actually mean "this session is over".
-        if (resp.status.value == 401 || resp.status.value == 403) return RefreshOutcome.Fatal
+        if (signOuts != before) return RefreshOutcome.Transient
+        // The only answer that actually means "this session is over".
+        if (resp.status == HttpStatusCode.Unauthorized) return RefreshOutcome.Fatal
         // 409 = a concurrent rotation won the race (or this replays a refresh
         // whose response was lost and the server couldn't re-serve it); 5xx =
-        // the api is restarting or a proxy answered for it. Both are worth
-        // retrying; neither is a logout.
+        // the api is restarting; 403 = something in between answered for it.
+        // All are worth retrying; none is a logout.
         if (!resp.status.isSuccess()) return RefreshOutcome.Transient
         // A 2xx with an unreadable body means something interposed (proxy,
         // captive portal), not that the session died.
         val token = runCatching { resp.body<RefreshResponse>().accessToken }
             .getOrNull()?.takeIf { it.isNotEmpty() } ?: return RefreshOutcome.Transient
-        accessToken = token
+        synchronized(refreshMutex) {
+            if (signOuts != before) return RefreshOutcome.Transient
+            accessToken = token
+        }
         onTokenRefresh?.invoke(token)
         return RefreshOutcome.Success
     }
@@ -400,15 +529,17 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         path: String,
         block: HttpRequestBuilder.() -> Unit = {},
     ): HttpResponse {
+        val before = signOuts
         var resp = send(method, path, accessToken, block)
-        if (resp.status == HttpStatusCode.Unauthorized) {
+        if (resp.status == HttpStatusCode.Unauthorized && signOuts == before) {
             // Only a genuinely rotated token is worth replaying with. A
             // transient refresh leaves this one request failing with its 401
             // and keeps the credentials — the next call tries again.
-            if (refreshAccessToken() == RefreshOutcome.Success) {
+            if (refreshAccessToken() == RefreshOutcome.Success && signOuts == before) {
                 resp = send(method, path, accessToken, block)
             }
         }
+        if (signOuts != before) throw java.io.IOException("Signed out since")
         return resp
     }
 
@@ -441,9 +572,14 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         val envelope = runCatching {
             Json.parseToJsonElement(bodyAsText()).jsonObject["error"]?.jsonObject
         }.getOrNull()
-        fun field(key: String): String? =
-            (envelope?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
-        return ApiException(status.value, field("message") ?: fallback ?: "HTTP ${status.value}", field("code"))
+        fun JsonObject?.field(key: String): String? =
+            (this?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+        val details = envelope?.get("details") as? JsonObject
+        val reason = details.field("reason") ?: if (details.field("supervisionRestricted") == "e2ee") "supervised" else null
+        if (reason == "encrypted" || reason == "supervised") onEncryptionNews?.invoke()
+        return ApiException(
+            status.value, envelope.field("message") ?: fallback ?: "HTTP ${status.value}", envelope.field("code"), reason,
+        )
     }
 
     private fun HttpStatusCode.isSuccess() = value in 200..299
@@ -536,21 +672,25 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         }
     }
 
-    suspend fun login(email: String, password: String, code: String? = null): LoginResult {
+    suspend fun login(email: String, password: String, code: String? = null): LoginResult = signingIn {
         val resp = send(HttpMethod.Post, "/auth/login", null) {
             contentType(ContentType.Application.Json)
             setBody(LoginRequest(email.trim().lowercase(), password, code))
         }
-        return when {
+        when {
             resp.status.isSuccess() -> {
                 val auth = resp.body<AuthResponse>()
-                accessToken = auth.accessToken
+                signedIn(auth.accessToken)
                 LoginResult.Success(auth.user)
             }
             resp.status == HttpStatusCode.Unauthorized -> {
                 val body = runCatching { resp.body<TwoFactorChallenge>() }.getOrNull()
-                if (body?.requires2FA == true) LoginResult.Requires2FA
-                else LoginResult.Failure("Invalid email or password.")
+                when {
+                    body?.requires2FA == true -> LoginResult.Requires2FA
+                    // The password was right a moment ago.
+                    code != null -> LoginResult.Failure("That code didn't work. Try again.")
+                    else -> LoginResult.Failure("Invalid email or password.")
+                }
             }
             resp.status == HttpStatusCode.TooManyRequests ->
                 LoginResult.Failure("Too many attempts. Try again shortly.")
@@ -566,29 +706,21 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         password: String,
         dateOfBirth: String,
         code: String? = null,
-    ): LoginResult {
+    ): LoginResult = signingIn {
         val resp = send(HttpMethod.Post, "/auth/register", null) {
             contentType(ContentType.Application.Json)
             setBody(RegisterRequest(email.trim().lowercase(), username, displayName, password, dateOfBirth, code))
         }
-        return when {
+        when {
             resp.status.isSuccess() -> {
                 val auth = resp.body<AuthResponse>()
-                accessToken = auth.accessToken
+                signedIn(auth.accessToken)
                 LoginResult.Success(auth.user)
             }
             resp.status.value == 409 -> LoginResult.Failure("That email or username is already taken.")
             resp.status.value == 400 -> LoginResult.Failure("Please check your details and try again.")
             else -> LoginResult.Failure("Sign up failed (${resp.status.value}).")
         }
-    }
-
-    suspend fun logout() {
-        val bearer = accessToken
-        runCatching {
-            send(HttpMethod.Post, "/auth/logout", bearer) {}
-        }
-        clearSession()
     }
 
     // ---- data ---------------------------------------------------------------
@@ -600,6 +732,12 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         authorized(HttpMethod.Patch, "/users/@me") {
             contentType(ContentType.Application.Json); setBody(patch)
         }.decodeOrThrow<UserWrap>().user
+
+    /** The whole order; the answer is the order as the server keeps it. */
+    suspend fun updateGuildOrder(ids: List<String>): List<String> =
+        authorized(HttpMethod.Patch, "/users/@me/guild-order") {
+            contentType(ContentType.Application.Json); setBody(mapOf("guildIds" to ids))
+        }.decodeOrThrow<com.zekktris.data.model.ServerBar>().guildOrder.orEmpty()
 
     /** The whole list; the answer is the list as the server keeps it. */
     suspend fun updateGuildFolders(
@@ -666,6 +804,10 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
 
     suspend fun listGuilds(): List<Guild> =
         authorized(HttpMethod.Get, "/guilds").decodeOrThrow<GuildsWrap>().guilds
+
+    /** A server's channel or thread. (A direct chat is only in [listDMs].) */
+    suspend fun channel(id: String): Channel =
+        authorized(HttpMethod.Get, "/channels/$id").decodeOrThrow<ChannelWrap>().channel
 
     suspend fun listChannels(guildId: String): List<Channel> =
         authorized(HttpMethod.Get, "/guilds/$guildId/channels").decodeOrThrow<ChannelsWrap>().channels
@@ -826,7 +968,9 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
      * collect it — nothing between the response and the token assignment may
      * fail.
      */
-    suspend fun deviceLoginPoll(deviceCode: String): DeviceLoginPoll {
+    suspend fun deviceLoginPoll(deviceCode: String): DeviceLoginPoll = signingIn { deviceLoginAnswer(deviceCode) }
+
+    private suspend fun deviceLoginAnswer(deviceCode: String): DeviceLoginPoll {
         val resp = try {
             send(HttpMethod.Post, "/auth/device-login/poll", null) {
                 contentType(ContentType.Application.Json)
@@ -868,7 +1012,7 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
                 val user = body.user
                 if (token.isNullOrEmpty() || user == null) DeviceLoginPoll.Unavailable
                 else {
-                    accessToken = token
+                    signedIn(token)
                     DeviceLoginPoll.Approved(user)
                 }
             }
@@ -999,11 +1143,14 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         replyToId: String?,
         files: List<UploadFilePart>,
         voiceMessage: kotlinx.serialization.json.JsonObject? = null,
+        /** This try of the send; its message's MESSAGE_CREATE says it. */
+        attemptId: String? = null,
         onProgress: (suspend (TransferProgress.Reading) -> Unit)? = null,
     ): Message {
         val payload = buildJsonObject {
             put("content", JsonPrimitive(content))
             put("nonce", JsonPrimitive(nonce))
+            attemptId?.let { put("attemptId", JsonPrimitive(it)) }
             put("replyToId", replyToId?.let { JsonPrimitive(it) } ?: JsonNull)
             // The clip's duration + waveform ride as plaintext metadata (iOS/web
             // contract) so the recipient renders the player without downloading.
@@ -1145,20 +1292,14 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
 
     /**
      * Register this device's FCM token for push. Best-effort: the server 503s
-     * for platform=android until its FCM_* env vars are set, and 401s if we've
-     * lost the session — both are swallowed by the caller.
+     * for platform=android until its FCM_* env vars are set, 401s if we've
+     * lost the session, and 409s while the token is somebody else's.
      */
-    suspend fun registerDeviceToken(token: String, label: String? = null): Boolean =
+    suspend fun registerDeviceToken(token: String, label: String? = null): HttpStatusCode =
         authorized(HttpMethod.Post, "/users/@me/device-tokens") {
             contentType(ContentType.Application.Json)
             setBody(DeviceTokenBody(token = token, platform = "android", label = label))
-        }.status.isSuccess()
-
-    /** Remove this device's token (on sign-out). FCM tokens are path-safe
-        (no `/`), so the raw value is a valid path segment. */
-    suspend fun deleteDeviceToken(token: String) {
-        authorized(HttpMethod.Delete, "/users/@me/device-tokens/$token") {}
-    }
+        }.status
 
     // ---- pokes / per-DM settings ---------------------------------------------
 
@@ -1388,7 +1529,7 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         send(HttpMethod.Post, "/auth/passkey/login/options", null) {}.decodeOrThrow()
 
     /** Verify an assertion; on success sets the session token and returns the user. */
-    suspend fun passkeyLoginVerify(challengeId: String, responseJson: String): SelfUser {
+    suspend fun passkeyLoginVerify(challengeId: String, responseJson: String): SelfUser = signingIn {
         val resp = send(HttpMethod.Post, "/auth/passkey/login/verify", null) {
             contentType(ContentType.Application.Json)
             setBody(buildJsonObject {
@@ -1398,8 +1539,8 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
         }
         if (!resp.status.isSuccess()) throw ApiException(resp.status.value, "Passkey sign-in failed.")
         val auth = resp.body<AuthResponse>()
-        accessToken = auth.accessToken
-        return auth.user
+        signedIn(auth.accessToken)
+        auth.user
     }
 
     suspend fun passkeyRegisterOptions(): com.zekktris.data.model.PasskeyOptionsResponse =
@@ -1777,8 +1918,10 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
     /** Reorder channels/categories. Each entry is {id, position, parentId?};
         pass an explicit null parentId to drag a channel out of a category.
         Throws the server's refusal: it turns the whole order down when one
-        move in it needs a permission the member lacks. */
-    suspend fun reorderChannels(guildId: String, entries: List<Triple<String, Int, JsonElement?>>) {
+        move in it needs a permission the member lacks. Returns the channels
+        that got another place: a mere change of position the member may not
+        make is left out. */
+    suspend fun reorderChannels(guildId: String, entries: List<Triple<String, Int, JsonElement?>>): List<Channel> {
         val body = buildJsonObject {
             put("channels", buildJsonArray {
                 entries.forEach { (id, pos, parent) ->
@@ -1789,11 +1932,9 @@ class ApiClient(cookieStorage: PersistentCookieStorage) {
                 }
             })
         }
-        expectOk(
-            authorized(HttpMethod.Patch, "/guilds/$guildId/channels/positions") {
-                contentType(ContentType.Application.Json); setBody(body.toString())
-            },
-        )
+        return authorized(HttpMethod.Patch, "/guilds/$guildId/channels/positions") {
+            contentType(ContentType.Application.Json); setBody(body.toString())
+        }.decodeOrThrow<ChannelsWrap>().channels
     }
 
     // ---- profile + preferences ---------------------------------------------

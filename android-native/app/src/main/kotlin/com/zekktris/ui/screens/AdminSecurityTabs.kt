@@ -32,9 +32,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -62,6 +60,7 @@ import com.zekktris.data.model.SecurityConfig
 import com.zekktris.data.model.SecurityEvent
 import com.zekktris.data.model.SecurityWord
 import com.zekktris.data.model.UploadCapsMb
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.PrimaryButton
 import com.zekktris.ui.components.SectionLabel
 import com.zekktris.ui.components.shortTime
@@ -393,7 +392,7 @@ private fun EventRow(ev: SecurityEvent) {
  * this instance, or "Add all". Already-banned words show a check. Mirrors iOS
  * PresetWordsSheet — browsing is the point, bulk-add is the secondary action.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AdminPresetWordsSheet(
     store: AppStore,
@@ -418,7 +417,7 @@ private fun AdminPresetWordsSheet(
     val allAdded = preset.isNotEmpty() && preset.all { w -> words.any { it.word == w } }
     val canAddAll = !addingAll && !loading && !allAdded
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
         Column(Modifier.fillMaxWidth().heightIn(max = 560.dp).padding(bottom = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(

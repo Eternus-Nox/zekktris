@@ -16,6 +16,8 @@ import java.util.Locale
  *
  * A send moves through, as on iOS (TransferProgress.swift) and web
  * (lib/transferProgress.ts), in the same words:
+ *   Loading     Send was tapped before everything chosen had been read from
+ *               the device ("Loading 3/10…"; web has it at once)
  *   Preparing   compressing / exporting ("Preparing 42%…" while a video
  *               export reports how far it is)
  *   Encrypting  E2EE only ("Encrypting 2/3…")
@@ -25,14 +27,15 @@ import java.util.Locale
  * then it is sent (the echo replaces the bubble), failed, or cancelled.
  */
 object TransferProgress {
-    enum class Phase { Preparing, Encrypting, Uploading, Processing }
+    enum class Phase { Loading, Preparing, Encrypting, Uploading, Processing }
 
     /** One send's progress. */
     data class Upload(
         val phase: Phase = Phase.Preparing,
         /** Preparing: the video export's fraction when one reports it, else null. */
         val prepared: Float? = null,
-        /** Encrypting [step] (1-based) of [steps]. */
+        /** Encrypting [step] (1-based) of [steps]; Loading: [step] of them are
+         *  here. */
         val step: Int = 0,
         val steps: Int = 0,
         /** Body bytes written so far, of [totalBytes] (null = unknown). */
@@ -142,6 +145,7 @@ object TransferProgress {
 
     /** The line under a sending bubble (iOS TransferText.uploadStatus). */
     fun uploadStatus(u: Upload): String = when (u.phase) {
+        Phase.Loading -> if (u.steps > 1) "Loading ${u.step}/${u.steps}…" else "Loading…"
         Phase.Preparing -> u.prepared?.let { "Preparing ${percent(it)}%…" } ?: "Preparing…"
         Phase.Encrypting -> if (u.steps > 1) "Encrypting ${u.step.coerceIn(1, u.steps)}/${u.steps}…" else "Encrypting…"
         Phase.Uploading -> {

@@ -7,7 +7,6 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
-import com.zekktris.crypto.DecryptedMediaCache
 import com.zekktris.data.ApiClient
 import com.zekktris.data.Gateway
 import com.zekktris.data.PersistentCookieStorage
@@ -69,18 +68,20 @@ class ZekApp : Application(), ImageLoaderFactory {
     }
 
     /**
-     * Two directories hold PLAINTEXT media that is meant to be transient:
+     * Three directories hold PLAINTEXT media that is meant to be transient:
      *  • <cacheDir>/captures — camera captures, written as JPEGs and deleted
      *    once the send completes.
      *  • <cacheDir>/mediaprep — MediaPrep's video-export scratch (the source
      *    copy Transformer needs a file URI for, plus the 720p output). Deleted
      *    in a `finally` on every path.
-     * In an E2EE DM both are plaintext copies of something that is ciphertext
-     * everywhere else, so neither may be allowed to linger.
+     *  • <cacheDir>/voice — a voice message being recorded, read into memory
+     *    and deleted when the recording stops.
+     * In an E2EE DM all are plaintext copies of something that is ciphertext
+     * everywhere else, so none may be allowed to linger.
      *
      * A process death mid-send (or a crash, or the user swiping the task away
      * at the camera / mid-export) orphans those files, which no per-send delete
-     * can ever cover — so sweep both once at startup, before anything in this
+     * can ever cover — so sweep them once at startup, before anything in this
      * process can have written to them. Safe because the app is single-process:
      * nothing else is mid-capture or mid-export here.
      *
@@ -89,7 +90,7 @@ class ZekApp : Application(), ImageLoaderFactory {
      */
     private fun sweepStaleCaptures() {
         appScope.launch(Dispatchers.IO) {
-            for (dir in listOf("captures", "mediaprep")) {
+            for (dir in listOf("captures", "mediaprep", "voice")) {
                 runCatching {
                     java.io.File(cacheDir, dir)
                         .listFiles()
@@ -101,11 +102,11 @@ class ZekApp : Application(), ImageLoaderFactory {
 
     // ---- Memory pressure -------------------------------------------------
     // Application IS a ComponentCallbacks2 (the framework dispatches trim
-    // callbacks to it), so overriding here is the registration. The decrypted
-    // E2EE media cache is the one large, fully-reconstructible Java-heap
-    // allocation we own — everything in it can be re-fetched and re-decrypted,
-    // so it is the first thing to hand back rather than letting the process get
-    // killed. Coil manages its own bitmap pool's trimming.
+    // callbacks to it), so overriding here is the registration. The store's
+    // decrypted media is the one large, fully-reconstructible allocation we
+    // own — everything in it can be re-fetched and re-decrypted, so it is the
+    // first thing to hand back rather than letting the process get killed.
+    // Coil manages its own bitmap pool's trimming.
 
     // API 34 deprecated every level constant except UI_HIDDEN, but they are all
     // still delivered on the devices we support (minSdk 26).
@@ -114,7 +115,7 @@ class ZekApp : Application(), ImageLoaderFactory {
         super.onTrimMemory(level)
         when (level) {
             // Mild: still foreground, just getting tight — keep half.
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> DecryptedMediaCache.halveAll()
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> store.halveDecryptedMedia()
             // Severe, or we're no longer visible: drop the lot. Dropping it when
             // the UI is hidden also means plaintext isn't sitting in a
             // backgrounded process waiting to be dumped.
@@ -122,7 +123,7 @@ class ZekApp : Application(), ImageLoaderFactory {
             ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
             ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
             ComponentCallbacks2.TRIM_MEMORY_MODERATE,
-            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> DecryptedMediaCache.clearAll()
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> store.forgetDecryptedMedia()
             else -> Unit
         }
     }
@@ -132,6 +133,6 @@ class ZekApp : Application(), ImageLoaderFactory {
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onLowMemory() {
         super.onLowMemory()
-        DecryptedMediaCache.clearAll()
+        store.forgetDecryptedMedia()
     }
 }

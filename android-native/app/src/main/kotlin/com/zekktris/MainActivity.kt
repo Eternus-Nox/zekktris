@@ -10,6 +10,7 @@ import android.content.Context
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
@@ -26,7 +27,9 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.zekktris.ui.components.AppLockAuth
+import com.zekktris.ui.components.AppLockState
 import com.zekktris.ui.screens.LockScreen
+import com.zekktris.ui.screens.LockWindow
 import com.zekktris.ui.theme.AppLockController
 import com.zekktris.ui.theme.LocalAppLock
 import com.zekktris.ui.RootScreen
@@ -50,15 +53,28 @@ class MainActivity : FragmentActivity() {
     // in onResume (see handleNotificationIntent).
     private var pendingKeyguardDismiss = false
 
+    private val lock by viewModels<AppLockState>()
+
+    // What was shared into this window ([PendingShare.id]).
+    private var shareId: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val store = (application as ZekApp).store
         // A cold launch starts behind the app lock when it's on (below). Tell
         // the store now, before the first frame: it doesn't ack under the lock.
-        store.onAppLockChanged(getSharedPreferences("zk_prefs", Context.MODE_PRIVATE).getBoolean("zk.appLock", false))
+        // (Turned in the background, the window is built anew on the way back.)
+        if (lock.wasAway) lock.isLocked = true
+        store.onAppLockChanged(lock.isLocked)
         maybeRequestNotificationPermission()
-        if (!handleShareIntent(intent, store)) handleNotificationIntent(intent, store)
+        shareId = savedInstanceState?.getString("share")
+        // What the window was opened with has been seen to when it is only built
+        // anew (the phone was turned, or the system had taken the window down in
+        // the background), or opened again from the list of recent apps: a share
+        // that has been sent would be in the text box again.
+        val isNew = savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        if (isNew && !handleShareIntent(intent, store)) handleNotificationIntent(intent, store)
         setContent {
             val prefs = remember { getSharedPreferences("zk_prefs", Context.MODE_PRIVATE) }
             var themeId by remember { mutableStateOf(prefs.getString("zk.theme", "default") ?: "default") }
@@ -75,10 +91,6 @@ class MainActivity : FragmentActivity() {
             // ── Biometric app lock ──────────────────────────────────────────
             val activity = this@MainActivity
             var appLockEnabled by remember { mutableStateOf(prefs.getBoolean("zk.appLock", false)) }
-            // Cold-launch: locked if the pref was on (unlock() fails open if the
-            // device has no biometric/credential, so this never traps the user).
-            var locked by remember { mutableStateOf(appLockEnabled) }
-            var sawBackground by remember { mutableStateOf(false) }
             // The device-credential (PIN) UI can briefly background us; while a
             // prompt is up, don't treat the ON_STOP as "the user left" — else a
             // successful PIN unlock would immediately re-lock on the ON_START.
@@ -88,12 +100,12 @@ class MainActivity : FragmentActivity() {
             DisposableEffect(lifecycleOwner, appLockEnabled) {
                 val obs = LifecycleEventObserver { _, event ->
                     when (event) {
-                        Lifecycle.Event.ON_STOP -> if (appLockEnabled && !authInProgress) sawBackground = true
+                        Lifecycle.Event.ON_STOP -> if (appLockEnabled && !authInProgress && !isChangingConfigurations) lock.wasAway = true
                         Lifecycle.Event.ON_START -> {
                             // Straight to the store too, not on the next frame:
                             // onAppForeground's catch-up acks must see the lock.
-                            if (appLockEnabled && sawBackground) { locked = true; store.onAppLockChanged(true) }
-                            sawBackground = false
+                            if (appLockEnabled && lock.wasAway) { lock.isLocked = true; store.onAppLockChanged(true) }
+                            lock.wasAway = false
                         }
                         else -> {}
                     }
@@ -103,14 +115,15 @@ class MainActivity : FragmentActivity() {
             }
             // Every other change (unlock, the escape hatch, turning it off):
             // the store acks the open conversation once it's on screen.
-            // `locked` is read HERE, while composing, so that a change re-runs
+            // It is read HERE, while composing, so that a change re-runs
             // this scope: a read inside the SideEffect isn't tracked, and the
             // lock screen's read sits in ZkTheme's content lambda, a scope of
             // its own. Without it an unlock never reached the store, which
             // then stayed locked and acked nothing.
-            val lockedNow = locked
-            SideEffect { store.onAppLockChanged(lockedNow) }
+            val locked = lock.isLocked
+            SideEffect { store.onAppLockChanged(locked) }
             val appLock = AppLockController(
+                isLocked = locked,
                 enabled = appLockEnabled,
                 supported = lockSupported,
                 setEnabled = { on ->
@@ -122,18 +135,18 @@ class MainActivity : FragmentActivity() {
                             if (ok) { prefs.edit().putBoolean("zk.appLock", true).apply(); appLockEnabled = true }
                         }
                     } else {
-                        prefs.edit().putBoolean("zk.appLock", false).apply(); appLockEnabled = false; locked = false
+                        prefs.edit().putBoolean("zk.appLock", false).apply(); appLockEnabled = false; lock.isLocked = false
                     }
                 },
                 unlock = {
                     when {
                         authInProgress -> {}  // a prompt is already up — ignore re-taps
-                        !AppLockAuth.canAuthenticate(activity) -> locked = false  // escape hatch: never trap the user
+                        !AppLockAuth.canAuthenticate(activity) -> lock.isLocked = false  // escape hatch: never trap the user
                         else -> {
                             authInProgress = true
                             AppLockAuth.authenticate(activity, "Unlock Zekktris", null) { ok ->
                                 authInProgress = false
-                                if (ok) locked = false
+                                if (ok) lock.isLocked = false
                             }
                         }
                     }
@@ -148,7 +161,11 @@ class MainActivity : FragmentActivity() {
                 ZkTheme(themeId = themeId) {
                     Box(Modifier.fillMaxSize()) {
                         RootScreen(store)
-                        if (locked) LockScreen(onUnlock = { appLock.unlock() })
+                        if (locked) {
+                            // On the page as well: that is covered a moment earlier.
+                            LockScreen(appLock.unlock)
+                            LockWindow(appLock.unlock, onLeave = { moveTaskToBack(true) })
+                        }
                     }
                 }
             }
@@ -179,6 +196,16 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         (application as ZekApp).store.onAppBackground(changingConfigurations = isChangingConfigurations)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("share", shareId)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (isFinishing) shareId?.let((application as ZekApp).store::dropShare)
     }
 
     // Every touch / key the activity dispatches: the person is using this
@@ -247,19 +274,18 @@ class MainActivity : FragmentActivity() {
                 androidx.core.content.IntentCompat
                     .getParcelableExtra(intent, Intent.EXTRA_STREAM, android.net.Uri::class.java),
             )
+        }.filter {
+            // Not a path, or an address of our own ("0@…" in front of it would
+            // be a user's number): another app could have a file of ours sent
+            // to somebody that way.
+            it.scheme == android.content.ContentResolver.SCHEME_CONTENT &&
+                it.authority?.substringAfterLast('@')?.startsWith(packageName) == false
         }
 
-        // Consume the payload. The launch intent outlives every Activity
-        // recreation (rotation, dark-mode flip, split-screen), so leaving these
-        // extras in place re-delivers the same share on the next config change —
-        // the identical trap the answer-call extra documents below.
-        intent.removeExtra(Intent.EXTRA_SHORTCUT_ID)
-        intent.removeExtra(Intent.EXTRA_TEXT)
-        intent.removeExtra(Intent.EXTRA_STREAM)
-        setIntent(intent)
-
         if (text.isNullOrBlank() && uris.isEmpty()) return true
-        store.handleShare(shortcutId, text, uris.map { it.toString() })
+        val share = PendingShare(shortcutId, text, uris.map { it.toString() })
+        shareId = share.id
+        store.handleShare(share)
         return true
     }
 

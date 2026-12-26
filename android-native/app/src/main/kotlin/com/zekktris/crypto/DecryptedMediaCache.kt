@@ -1,7 +1,5 @@
 package com.zekktris.crypto
 
-import java.lang.ref.WeakReference
-
 /**
  * Session-lifetime, IN-MEMORY-ONLY store for decrypted E2EE attachment bytes
  * (the Android mirror of iOS `AppStore.decryptedMedia` + its LRU queue).
@@ -23,7 +21,7 @@ import java.lang.ref.WeakReference
  * cache alone would OOM the process. See [defaultMaxBytes].
  *
  * On top of budget overflow, the process can also shed this cache under system
- * memory pressure — ZekApp's onTrimMemory/onLowMemory call [trimAll]/[clearAll]
+ * memory pressure: ZekApp's onTrimMemory/onLowMemory
  * (iOS gets the equivalent for free from its URLCache/didReceiveMemoryWarning).
  *
  * Keys are attachment ids; encrypted thumbnails are stored under
@@ -36,10 +34,6 @@ class DecryptedMediaCache(
     // accessOrder = true → iteration order is LRU→MRU; get() refreshes recency.
     private val map = LinkedHashMap<String, ByteArray>(32, 0.75f, true)
     private var totalBytes = 0L
-
-    init {
-        register(this)
-    }
 
     /** Cached plaintext for [id], marked most-recently-used; null on a miss. */
     @Synchronized
@@ -102,35 +96,5 @@ class DecryptedMediaCache(
          */
         fun defaultMaxBytes(): Long =
             (Runtime.getRuntime().maxMemory() / 8).coerceIn(FLOOR_BYTES, CEILING_BYTES)
-
-        // Live instances, weakly held. The cache is owned privately by AppStore,
-        // so this registry is how the Application-level memory-pressure callbacks
-        // reach it without AppStore having to publish a handle. Weak refs mean a
-        // discarded store's cache is still collectable.
-        private val live = ArrayList<WeakReference<DecryptedMediaCache>>(2)
-
-        private fun register(cache: DecryptedMediaCache) {
-            synchronized(live) { live.add(WeakReference(cache)) }
-        }
-
-        /** Snapshot the live caches, dropping refs whose owner has been GC'd. */
-        private fun liveCaches(): List<DecryptedMediaCache> = synchronized(live) {
-            val alive = ArrayList<DecryptedMediaCache>(live.size)
-            val it = live.iterator()
-            while (it.hasNext()) {
-                val c = it.next().get()
-                if (c == null) it.remove() else alive.add(c)
-            }
-            alive
-        }
-
-        /** Shed every live cache down to [toBytes]. */
-        fun trimAll(toBytes: Long) = liveCaches().forEach { it.trim(toBytes) }
-
-        /** Halve every live cache (mild pressure). */
-        fun halveAll() = liveCaches().forEach { it.halve() }
-
-        /** Empty every live cache (severe pressure / app no longer visible). */
-        fun clearAll() = liveCaches().forEach { it.clear() }
     }
 }

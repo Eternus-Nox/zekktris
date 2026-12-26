@@ -23,9 +23,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -52,6 +50,7 @@ import com.zekktris.AppStore
 import com.zekktris.data.ZekkPet
 import com.zekktris.data.model.Channel
 import com.zekktris.data.model.PetDTO
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.ZekkPetArt
 import com.zekktris.ui.components.rememberPetTapState
@@ -225,7 +224,6 @@ private fun SectionLabel(text: String) {
 }
 
 /** The pet card for [channelId]'s Zekk Pet. [peerName]: the other person. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PetSheet(store: AppStore, state: AppState, channelId: String, peerName: String, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -245,7 +243,7 @@ fun PetSheet(store: AppStore, state: AppState, channelId: String, peerName: Stri
     val gone = petState != null && pet == null
     LaunchedEffect(gone) { if (gone) onDismiss() }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
         Column(
             Modifier
                 .fillMaxWidth()

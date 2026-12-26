@@ -27,7 +27,6 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -53,17 +52,19 @@ import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.PictureSpot
+import com.zekktris.data.ChannelMoves
 import com.zekktris.data.Config
 import com.zekktris.data.model.Channel
 import com.zekktris.data.model.Invite
 import com.zekktris.data.model.Permissions
 import com.zekktris.media.MediaPrep
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.Banner
+import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.GuildIcon
 import com.zekktris.ui.components.PrimaryButton
 import com.zekktris.ui.components.ScreenScaffold
 import com.zekktris.ui.components.SectionLabel
-import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.UploadingPill
 import com.zekktris.ui.components.rememberPicturePicker
 import com.zekktris.ui.theme.ZkInk
@@ -316,13 +317,12 @@ private val SLOWMODE_OPTS: List<Pair<String, Int>> = listOf(
 
 /** Edit a channel or category (name / topic / category / slowmode / NSFW) with
  *  a purge action + delete. Mirrors iOS EditChannelSheet. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditChannelSheet(store: AppStore, state: AppState, channel: Channel, guildId: String, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
     val isCategory = channel.isCategory
     val isText = channel.isText
-    val categories = (state.channelsByGuild[guildId] ?: emptyList()).filter { it.isCategory }.sortedBy { it.position ?: 0 }
+    val categories = (state.channelsByGuild[guildId] ?: emptyList()).filter { it.isCategory }.sortedWith(ChannelMoves.byPlace)
 
     var name by remember(channel.id) { mutableStateOf(channel.name ?: "") }
     var topic by remember(channel.id) { mutableStateOf(channel.topic ?: "") }
@@ -335,9 +335,9 @@ fun EditChannelSheet(store: AppStore, state: AppState, channel: Channel, guildId
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmPurge by remember { mutableStateOf(false) }
-    val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    var confirmDelete by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(if (isCategory) "EDIT CATEGORY" else "EDIT CHANNEL", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             SectionLabel("Name")
@@ -397,10 +397,7 @@ fun EditChannelSheet(store: AppStore, state: AppState, channel: Channel, guildId
             }
             Text(
                 if (isCategory) "Delete category" else "Delete channel", color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(ZkStatus.dangerSoft.copy(alpha = 0.12f)).clickable {
-                    store.deleteChannel(channel.id, guildId) { reason -> android.widget.Toast.makeText(appContext, reason, android.widget.Toast.LENGTH_LONG).show() }
-                    onDismiss()
-                }.padding(vertical = 11.dp),
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(ZkStatus.dangerSoft.copy(alpha = 0.12f)).clickable { confirmDelete = true }.padding(vertical = 11.dp),
             )
         }
     }
@@ -414,6 +411,7 @@ fun EditChannelSheet(store: AppStore, state: AppState, channel: Channel, guildId
             containerColor = p.bg2,
         )
     }
+    if (confirmDelete) DeleteChannelDialog(store, state, channel, guildId, onCancel = { confirmDelete = false }, onDelete = onDismiss)
 }
 
 /** A selectable rounded pill (shared by the settings/edit sheets). */

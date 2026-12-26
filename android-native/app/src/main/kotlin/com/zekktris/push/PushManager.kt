@@ -5,6 +5,8 @@ import android.os.Build
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessaging
 import com.zekktris.data.ApiClient
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.isSuccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -38,6 +40,9 @@ class PushManager(
     // Dispatchers.Main.immediate, so it needs a happens-before edge.
     @Volatile
     private var attemptsLeft = 0
+
+    /** This phone has taken a new token for whoever is signed in. */
+    private var hasNewToken = false
 
     /** Dismiss delivered notifications for a conversation once it's been read. */
     fun clearChannelNotifications(channelId: String) {
@@ -85,17 +90,13 @@ class PushManager(
         if (attemptsLeft > 0) scope.launch { attemptRegister() }
     }
 
-    /**
-     * Remove this device's token server-side. Call while the session is STILL
-     * valid (i.e. before logout revokes it) so a signed-out device can't keep
-     * receiving this account's pushes.
-     */
-    suspend fun deleteCurrentToken() {
-        // Drop any pending retry too, or a foreground right after sign-out could
-        // re-register the token we just deleted.
+    /** Nobody is signed in here any more: what is up goes, with its Reply. */
+    fun signedOut() {
+        // Or a foreground right after would try to register again.
         attemptsLeft = 0
-        val token = currentToken() ?: return
-        runCatching { api.deleteDeviceToken(token) }
+        hasNewToken = false
+        dropNotificationImages()
+        runCatching { NotificationHelper.close(appContext) }
     }
 
     /** One registration attempt. [known] is the token FCM just handed us; on a
@@ -129,19 +130,27 @@ class PushManager(
         // responses — treating those as success retired the retry on exactly the
         // failures it exists to survive, leaving the device pushless for good.
         val result = runCatching { api.registerDeviceToken(token, deviceLabel) }
-        if (result.getOrDefault(false)) {
+        val status = result.getOrNull()
+        if (status?.isSuccess() == true) {
             attemptsLeft = 0
+            NotificationHelper.open(appContext)
             Log.i(TAG, "device token registered with the server")
-        } else {
-            // A non-2xx (the 503 the server returns until its FCM_* env vars
-            // are set, or a 401) or a thrown request. Both are retryable, and
-            // both were previously invisible.
-            Log.w(
-                TAG,
-                "register failed, $attemptsLeft attempt(s) left: " +
-                    (result.exceptionOrNull()?.toString() ?: "server rejected the token"),
-            )
+            return
         }
+        // A non-2xx (the 503 the server returns until its FCM_* env vars
+        // are set, or a 401) or a thrown request. Both are retryable, and
+        // both were previously invisible.
+        Log.w(TAG, "register failed, $attemptsLeft attempt(s) left: ${result.exceptionOrNull() ?: status}")
+        // Somebody else's, who has signed out here while the server couldn't
+        // be told. A new one is nobody's yet, and nothing comes to the old.
+        if (status == HttpStatusCode.Conflict && !hasNewToken) {
+            hasNewToken = dropToken()
+            if (hasNewToken) attemptRegister()
+        }
+    }
+
+    private suspend fun dropToken(): Boolean = suspendCancellableCoroutine { cont ->
+        FirebaseMessaging.getInstance().deleteToken().addOnCompleteListener { cont.resume(it.isSuccessful) }
     }
 
     private suspend fun currentToken(): String? = suspendCancellableCoroutine { cont ->

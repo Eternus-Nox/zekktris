@@ -28,9 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -57,6 +55,7 @@ import com.zekktris.data.model.ChildRestrictions
 import com.zekktris.data.model.FamilyFlag
 import com.zekktris.data.model.FamilyUser
 import com.zekktris.data.model.PeekMessage
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.PeekMessageRow
@@ -355,7 +354,6 @@ private fun ChildDMMessagesScreen(store: AppStore, child: FamilyUser, dm: ChildD
 
 /// Read-only profile of one of the child's contacts, with the parent-side
 /// block/unblock action (iOS ChildFriendProfileSheet).
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChildFriendProfileSheet(
     store: AppStore,
@@ -369,7 +367,7 @@ private fun ChildFriendProfileSheet(
     val blocked = rel.type == "blocked"
     var busy by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,

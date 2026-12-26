@@ -147,7 +147,7 @@ fun EncryptedImageThumb(
     contentScale: ContentScale,
     modifier: Modifier = Modifier,
 ) {
-    var bitmap by remember(att.id) { mutableStateOf<ImageBitmap?>(null) }
+    var bitmap by remember(att.id) { mutableStateOf(store.ownPicture(att.id)?.bitmap?.asImageBitmap()) }
     var failed by remember(att.id) { mutableStateOf(false) }
     // The full blob's download (the fallback below can be megabytes); the
     // small thumbnail just spins.

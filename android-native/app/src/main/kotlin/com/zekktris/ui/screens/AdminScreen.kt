@@ -30,9 +30,7 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.PersonOff
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -63,6 +61,7 @@ import com.zekktris.data.model.Channel
 import com.zekktris.data.model.PeekGuildResult
 import com.zekktris.data.model.PeekMessage
 import com.zekktris.data.model.StorageItem
+import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.PeekMessageRow
 import com.zekktris.ui.components.PrimaryButton
@@ -375,7 +374,6 @@ private fun ServerRow(store: AppStore, g: AdminGuild, isAdmin: Boolean, reload: 
 
 /// Read-only ghost-mode observe of a guild: browse its channel tree and read
 /// any text channel's messages, without joining. Mirrors iOS AdminObserveView.
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AdminObserveSheet(store: AppStore, guildId: String, guildName: String, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -384,7 +382,7 @@ private fun AdminObserveSheet(store: AppStore, guildId: String, guildName: Strin
     var channel by remember(guildId) { mutableStateOf<Channel?>(null) }
     LaunchedEffect(guildId) { peek = store.adminPeekGuild(guildId); loaded = true }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
         val ch = channel
         if (ch != null) {
             // Selected-channel message peek.
@@ -479,7 +477,6 @@ private fun StorageTab(store: AppStore, state: AppState) {
 
 /// Paged on-disk file browser: sort by size/recent, per-item compress +
 /// delete. Mirrors iOS's StorageItemsView. Paging state is local.
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun StorageFilesSheet(store: AppStore, onDismiss: () -> Unit) {
     val p = ZkTheme.palette
@@ -514,7 +511,7 @@ private fun StorageFilesSheet(store: AppStore, onDismiss: () -> Unit) {
     }
     LaunchedEffect(sort) { load(reset = true) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
         Text("Files", color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
         // Sort segmented control.
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
