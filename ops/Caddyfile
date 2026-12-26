@@ -294,8 +294,12 @@
 	# requests, which electron-updater relies on for delta downloads.
 	# Drop new release artifacts into the mounted directory (see
 	# docker-compose proxy volume) on each release.
+	# The names stay the same from one release to the next, so a copy kept
+	# by a CDN or a browser must be checked before it is used: Cloudflare
+	# would hand out the app of the last release for hours.
 	handle_path /desktop/updates/* {
 		root * /srv/desktop-updates
+		header Cache-Control "no-cache"
 		file_server
 	}
 
