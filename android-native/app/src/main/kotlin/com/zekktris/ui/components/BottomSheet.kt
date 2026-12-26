@@ -42,7 +42,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 fun BottomSheet(
     onDismissRequest: () -> Unit,
     containerColor: Color,
-    /** Opens as high as its content is, not half the screen at most. */
+    /**
+     * Opens as high as its content is, not half the screen at most. For every
+     * form: when the keyboard comes, the library drops a sheet that can stand
+     * at half to half of what is left, and moving it back up uses up the
+     * scrolling that was to show the text field.
+     */
     opensFully: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {

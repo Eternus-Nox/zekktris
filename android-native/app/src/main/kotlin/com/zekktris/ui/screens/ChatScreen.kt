@@ -121,6 +121,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -325,6 +326,7 @@ fun ChatScreen(store: AppStore, state: AppState) {
     var confirmDelete by remember(channelId) { mutableStateOf<Message?>(null) }
     var showPokeSheet by remember(channelId) { mutableStateOf(false) }
     var showDmSettings by remember(channelId) { mutableStateOf(false) }
+    var showDmPassword by remember(channelId) { mutableStateOf(false) }
     // The Disappearing Messages screen, opened from the header's timer pill
     // (the settings sheet opens its own copy over itself).
     var showDisappearing by remember(channelId) { mutableStateOf(false) }
@@ -524,7 +526,7 @@ fun ChatScreen(store: AppStore, state: AppState) {
                                     .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(p.accent.copy(alpha = 0.10f))
-                                    .clickable { showDmSettings = true }
+                                    .clickable { showDmPassword = true }
                                     .padding(horizontal = 12.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -674,8 +676,8 @@ fun ChatScreen(store: AppStore, state: AppState) {
     if (showPokeSheet && channelId != null) {
         PokeSheet(store, channelId, onDismiss = { showPokeSheet = false })
     }
-    if (showDmSettings && channelId != null) {
-        DmSettingsSheet(store, state, channelId, onDismiss = { showDmSettings = false })
+    if ((showDmSettings || showDmPassword) && channelId != null) {
+        DmSettingsSheet(store, state, channelId, atPassword = showDmPassword, onDismiss = { showDmSettings = false; showDmPassword = false })
     }
     if (showDisappearing && channelId != null) {
         DisappearingMessagesDialog(store, state, channelId, onDismiss = { showDisappearing = false })
@@ -849,7 +851,14 @@ private fun relativeShort(iso: String): String {
 }
 
 @Composable
-private fun DmSettingsSheet(store: AppStore, state: AppState, channelId: String, onDismiss: () -> Unit) {
+private fun DmSettingsSheet(
+    store: AppStore,
+    state: AppState,
+    channelId: String,
+    /** Opened to type the chat's password, whose field is at the end. */
+    atPassword: Boolean,
+    onDismiss: () -> Unit,
+) {
     val p = ZkTheme.palette
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var settings by remember { mutableStateOf<com.zekktris.data.model.DmChannelSettings?>(null) }
@@ -868,11 +877,16 @@ private fun DmSettingsSheet(store: AppStore, state: AppState, channelId: String,
     // Order (top→bottom, mirrors iOS DmSettingsSheet): Shared media,
     // Notifications, Read receipts, Disappearing messages, End-to-end
     // encryption, Close DM.
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
+        val scroll = rememberScrollState()
+        LaunchedEffect(Unit) {
+            // Until it is measured, its end is as far away as can be.
+            if (atPassword) scroll.scrollTo(snapshotFlow { scroll.maxValue }.first { it != Int.MAX_VALUE })
+        }
         Column(
             Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scroll)
                 .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -1033,7 +1047,7 @@ private fun DmSettingsSheet(store: AppStore, state: AppState, channelId: String,
                 }
                 isE2EE && !unlocked -> {
                     Text("This conversation is encrypted. Enter the shared password to read and send messages.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
-                    FilledTextField(e2eePw, { e2eePw = it; e2eeErr = null }, "Shared password", Modifier.fillMaxWidth(), masked = true)
+                    FilledTextField(e2eePw, { e2eePw = it; e2eeErr = null }, "Shared password", Modifier.fillMaxWidth(), masked = true, below = 72.dp)
                     e2eeErr?.let { Text(it, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 12.sp) }
                     PrimaryButton(if (e2eeBusy) "Unlocking…" else "Unlock", enabled = !e2eeBusy && e2eePw.isNotBlank()) {
                         e2eeBusy = true
@@ -1042,7 +1056,7 @@ private fun DmSettingsSheet(store: AppStore, state: AppState, channelId: String,
                 }
                 else -> {
                     Text("End-to-end encrypt this conversation. Both people must enter the same shared password; the server never sees it or the key.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
-                    FilledTextField(e2eePw, { e2eePw = it; e2eeErr = null }, "Choose a shared password", Modifier.fillMaxWidth(), masked = true)
+                    FilledTextField(e2eePw, { e2eePw = it; e2eeErr = null }, "Choose a shared password", Modifier.fillMaxWidth(), masked = true, below = 72.dp)
                     // A new password needs 10+ characters: the server holds what it
                     // takes to guess short ones offline. Unlock (above) has no
                     // minimum, so older chats with shorter passwords still open.
@@ -4722,7 +4736,7 @@ private fun CreatePollSheet(store: AppStore, state: AppState, channelId: String,
     val hasArrived = state.hasArrived(channelId, nonce)
     LaunchedEffect(hasArrived) { if (hasArrived) onDismiss() }
 
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
             Text("CREATE A POLL", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 11.sp)
             Spacer(Modifier.height(10.dp))

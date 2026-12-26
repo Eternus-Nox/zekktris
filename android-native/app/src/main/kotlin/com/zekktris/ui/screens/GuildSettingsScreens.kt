@@ -337,7 +337,7 @@ fun EditChannelSheet(store: AppStore, state: AppState, channel: Channel, guildId
     var confirmPurge by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
 
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(if (isCategory) "EDIT CATEGORY" else "EDIT CHANNEL", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             SectionLabel("Name")

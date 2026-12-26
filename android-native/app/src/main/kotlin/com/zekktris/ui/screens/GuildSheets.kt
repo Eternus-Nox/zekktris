@@ -201,7 +201,7 @@ fun InviteSheet(store: AppStore, state: AppState, guildId: String, onDismiss: ()
     var createdCode by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("INVITE PEOPLE", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
 
@@ -344,7 +344,7 @@ fun CreateChannelSheet(store: AppStore, state: AppState, guildId: String, initia
     // Pre-scoped when opened from a category's '+' (iOS createInCategory).
     var parentId by remember { mutableStateOf(initialParentId) }
     val categories = (state.channelsByGuild[guildId] ?: emptyList()).filter { it.isCategory }.sortedWith(ChannelMoves.byPlace)
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("CREATE CHANNEL", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

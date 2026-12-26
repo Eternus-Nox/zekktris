@@ -122,7 +122,7 @@ fun RoleEditSheet(store: AppStore, guildId: String, role: Role?, onDismiss: () -
     var permBits by remember { mutableStateOf(Permissions.parse(role?.permissions)) }
     var busy by remember { mutableStateOf(false) }
 
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Text(if (isEdit) "EDIT ROLE" else "NEW ROLE", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp)
             SectionLabel("Role name")

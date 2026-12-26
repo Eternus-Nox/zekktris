@@ -1,32 +1,50 @@
 package com.zekktris.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkTheme
+import kotlinx.coroutines.flow.collectLatest
 
 /**
  * Standard full-screen page: the abyss backdrop, an iOS-style header with a
@@ -87,6 +105,7 @@ fun SectionLabel(text: String, modifier: Modifier = Modifier) {
 }
 
 /** Filled (bg3) rounded input matching the iOS form fields. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FilledTextField(
     value: String,
@@ -96,10 +115,26 @@ fun FilledTextField(
     singleLine: Boolean = true,
     minLines: Int = 1,
     masked: Boolean = false,
+    /** How much of what follows it stays in view as well while one types: its button, say. */
+    below: Dp = 12.dp,
 ) {
     val p = ZkTheme.palette
+    val density = LocalDensity.current
+    val keyboard = WindowInsets.ime
+    val place = remember { BringIntoViewRequester() }
+    var size by remember { mutableStateOf(IntSize.Zero) }
+    var isFocused by remember { mutableStateOf(false) }
+    // By itself, only the line of text comes out from under the keyboard.
+    if (isFocused) LaunchedEffect(below) {
+        snapshotFlow { keyboard.getBottom(density) to size }.collectLatest { (height, box) ->
+            if (height > 0) place.bringIntoView(Rect(0f, 0f, box.width.toFloat(), box.height + with(density) { below.toPx() }))
+        }
+    }
     androidx.compose.foundation.layout.Box(
         modifier
+            .bringIntoViewRequester(place)
+            .onSizeChanged { size = it }
+            .onFocusChanged { isFocused = it.hasFocus }
             .clip(RoundedCornerShape(10.dp))
             .background(p.bg3)
             .padding(horizontal = 12.dp, vertical = 12.dp),
