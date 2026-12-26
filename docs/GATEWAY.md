@@ -1,17 +1,18 @@
 # The Rust gateway
 
 Every open app keeps one connection to the server, the *gateway* connection. New
-messages, typing, who is online and incoming calls arrive over it. By default the
-api (Node) holds these connections beside everything else it does. This is the
-other way to run them: a program of its own, written in Rust
-([`rust/crates/zk-gateway`](../rust/crates/zk-gateway)), that does nothing else.
+messages, typing, who is online and incoming calls arrive over it. A program of its
+own holds these connections, written in Rust
+([`rust/crates/zk-gateway`](../rust/crates/zk-gateway)), that does nothing else. The
+api (Node) can still do it as well, beside everything else it does.
 
-It is **optional and off** until you switch it on. The apps don't notice which of
-the two they talk to.
+New servers have it from the start, and an update switches it on once, together with
+the rest of the server that is ready in Rust: [`RUST.md`](RUST.md) says how that goes
+and how to go back. The apps don't notice which of the two they talk to.
 
-## Is it for you?
+## What it is good for
 
-| | api (Node), the default | Rust gateway |
+| | api (Node) | Rust gateway |
 |---|---|---|
 | Memory for 1,000 people online | about 60 to 90 MB more in the api | 25 to 45 MB |
 | Memory for 10,000 | not tried; the api would hold them on its one thread | 125 to 150 MB |
@@ -19,15 +20,14 @@ the two they talk to.
 | Processor | one core, shared with every request | as many threads as there are cores |
 | Containers | – | one more |
 
-With a few hundred people the default is fine. The gateway pays off when there
-are thousands, or when the short gap at every update bothers you.
+## Switching only the gateway
 
-## Switching
+`scripts/rust.sh on | off` switches it together with the rest. By itself:
 
 ```bash
 ./scripts/gateway.sh rust      # compiles it (a few minutes, once), starts it, moves everyone over
 ./scripts/gateway.sh status    # who holds the connections, and whether everything agrees
-./scripts/gateway.sh node      # back to the api
+./scripts/gateway.sh node      # back to the api, which then answers all requests as well
 ```
 
 The apps reconnect by themselves within a few seconds. Messages, read markers,

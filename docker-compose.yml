@@ -131,14 +131,14 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgres://commune:${DB_PASSWORD:?DB_PASSWORD must be set in .env}@db:5432/commune}
       # Connection pool size. Raise for busier instances.
       DB_POOL_MAX: ${DB_POOL_MAX:-10}
-      # Prepared statements. Default false for pgBouncer (transaction
-      # pooling) safety. If the api connects DIRECTLY to Postgres (the
-      # default compose setup does — no pgBouncer in front), set this to
-      # true for a free query-plan-caching speedup.
+      # Changes nothing: what runs in Node never prepares its statements
+      # (Drizzle), and what runs in Rust does so by itself, unless there is
+      # a pooler like pgBouncer in between.
       DB_PREPARED: ${DB_PREPARED:-false}
       REDIS_URL: redis://cache:6379
       # Who holds the apps' live connections: the api itself, unless
-      # COMPOSE_PROFILES in .env names the Rust gateway (env.ts, GATEWAY).
+      # COMPOSE_PROFILES in .env names the Rust gateway (env.ts, GATEWAY). Both
+      # are for scripts/rust.sh to set.
       GATEWAY: ${COMPOSE_PROFILES:-}
       # What the Rust server answers instead of Node. See .env.example.
       RUST_AREAS: ${RUST_AREAS:-}

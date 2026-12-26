@@ -70,6 +70,23 @@ else fail "docker compose not found"; fi
 # the merge below can change or (on a rollback) remove it.
 # shellcheck source=lib/start-stack.sh
 . "$SCRIPT_DIR/lib/start-stack.sh"
+# shellcheck source=lib/env-file.sh
+. "$SCRIPT_DIR/lib/env-file.sh"
+
+# What is ready of the server in Rust takes over, once: where nobody has decided
+# about that yet (scripts/rust.sh). It is no reason for an update to fail.
+rust_once() {
+    [[ -f "$SCRIPT_DIR/rust.sh" ]] || return 0
+    case "$(env_val RUST_AREAS),$(env_val COMPOSE_PROFILES)," in
+        *,gateway-canary,*) return 0 ;; # the gateway is on trial: that comes first
+        all,*,gateway,* | all,gateway,*) return 0 ;; # it runs
+        ,* | all,*) ;;                  # not decided, or the switch didn't get to its end
+        *) return 0 ;;                  # off, or names of areas
+    esac
+    echo
+    step "Switching the server to Rust, as far as that is ready (back with ./scripts/rust.sh off)"
+    bash "$SCRIPT_DIR/rust.sh" on || warn "Node does everything, as before. The next update tries again."
+}
 
 # ── What would change ───────────────────────────────────────────────────────
 step "Checking for updates"
@@ -112,6 +129,11 @@ if [[ -n "$TO" ]]; then
     [[ "$MODE" != "check" ]] || { git --no-pager log --oneline "$TO..HEAD" | sed 's/^/    without /'; exit 0; }
     code_at "$TO" || fail "could not put the code at $TO. Check 'git status'. Nothing was changed."
     rm -f "$UNFINISHED"
+    # Before there was that script nothing compared what Rust answers with Node.
+    # A decision against it stays, for the way forward.
+    if [[ ! -f "$SCRIPT_DIR/rust.sh" ]]; then
+        case "$(env_val RUST_AREAS)" in '' | off | none) ;; *) set_env RUST_AREAS "" ;; esac
+    fi
     CURRENT="$(git rev-parse HEAD)"
     DEPLOY_ONLY=1
 elif ! git remote get-url origin >/dev/null 2>&1; then
@@ -160,6 +182,7 @@ else
             start_the_rest || fail "the rest of the stack did not start. Fix the error above, then run the update again."
             rm -f "$UNFINISHED"
             ok "${BOLD}Updated to $(git rev-parse --short HEAD) and healthy.${RESET}"
+            rust_once
             exit 0
         fi
         # Otherwise the api is healthy on HEAD and there is more upstream: an
@@ -274,7 +297,7 @@ services() { echo api proxy; $COMPOSE config --services 2>/dev/null | grep -x ga
 
 step "Rebuilding"
 # shellcheck disable=SC2046  # several words on purpose
-if ! $COMPOSE build $(services); then
+if ! build_images $(services); then
     # Nothing has been restarted, so the previous build is still what runs.
     echo
     if [[ "$DEPLOY_ONLY" == "1" ]]; then
@@ -282,7 +305,8 @@ if ! $COMPOSE build $(services); then
         # commit here to go back to, but nothing was restarted either.
         fail "The build failed. Nothing was restarted, so the previous build is still running.
     Don't run '$COMPOSE up -d' by hand until a build succeeds: an image that finished
-    building is already tagged with the new code. Fix the error above, then run this again."
+    building is already tagged with the new code. Fix the error above (a network failure, a
+    full disk, or less than 1.5 GB of free memory), then run this again."
     fi
     # The code goes back too: left at $TARGET, every later run would find it
     # already up to date and never build it again.
@@ -294,11 +318,12 @@ if ! $COMPOSE build $(services); then
     # previous code again (from cache, mostly) so the tags match what runs.
     step "Restoring the previous images (from the build cache, mostly)"
     # shellcheck disable=SC2046
-    $COMPOSE build $(services) >/dev/null 2>&1 \
+    build_images $(services) >/dev/null 2>&1 \
         || warn "could not rebuild the previous images; do not run '$COMPOSE up -d' by hand before the next update"
     fail "Update failed: the build did not complete. Nothing was restarted and the code is back
-    at $(git rev-parse --short HEAD). Fix the error above (a network failure, a full disk, or a
-    setting the new docker-compose.yml requires in .env), then run the update again."
+    at $(git rev-parse --short HEAD). Fix the error above (a network failure, a full disk, less
+    than 1.5 GB of free memory, or a setting the new docker-compose.yml requires in .env),
+    then run the update again."
 fi
 
 # The api alone first (scripts/lib/start-stack.sh says why); the proxy and the
@@ -324,6 +349,7 @@ if [[ "$HEALTHY" == "1" ]]; then
     echo
     ok "${BOLD}Updated to $(git rev-parse --short HEAD) and healthy.${RESET}"
     [[ -z "$EDGE_WARNING" ]] || warn "$EDGE_WARNING"
+    rust_once
     exit 0
 fi
 
@@ -358,7 +384,7 @@ code_at "$CURRENT" || fail "could not roll the code back (git reset --keep $CURR
     The code is still at $TARGET. Check 'git status', then roll back by hand."
 rm -f "$UNFINISHED"
 # shellcheck disable=SC2046
-if ! { $COMPOSE build $(services) && $COMPOSE up -d api && wait_for_api 90 && start_the_rest; }; then
+if ! { build_images $(services) && $COMPOSE up -d api && wait_for_api 90 && start_the_rest; }; then
     echo
     fail "Update failed. The code is back at $(git rev-parse --short HEAD), but the previous build did not come up
     healthy either. Check: $COMPOSE logs api --tail 80

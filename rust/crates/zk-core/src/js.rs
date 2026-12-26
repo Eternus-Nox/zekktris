@@ -1,7 +1,8 @@
 //! Small things that JavaScript does in its own way. Apps and people have
 //! built on them for years, so they are done the same way here.
 //!
-//! The tests replay what Node said (rust/tools/js-vectors.mjs).
+//! The tests replay what Node said (js-vectors.mjs and base64-vectors.mjs in
+//! rust/tools).
 
 /// `\s`, and what `trim()` takes away.
 pub fn is_space(c: char) -> bool {
@@ -15,6 +16,18 @@ pub fn trim(text: &str) -> &str {
 /// `text.length`
 pub fn len16(text: &str) -> usize {
     text.encode_utf16().count()
+}
+
+/// The beginning of a text, as far as `most` of its `length` reaches. A
+/// character that would be cut in half is left out.
+pub fn cut16(text: &str, most: usize) -> &str {
+    let mut length = 0;
+    let fits = |c: &char| {
+        length += c.len_utf16();
+        length <= most
+    };
+    let end = text.chars().take_while(fits).map(char::len_utf8).sum();
+    &text[..end]
 }
 
 /// `Number(text)`. Hexadecimal and the like is exact up to 2^53, and no use of
@@ -98,6 +111,32 @@ fn unescape(text: &str) -> String {
     out + rest
 }
 
+/// `Buffer.from(text, 'base64')`: as far as the first `=`, and without whatever
+/// doesn't belong there.
+pub fn base64(text: &str) -> Vec<u8> {
+    let mut data = Vec::with_capacity(text.len() / 4 * 3 + 3);
+    let (mut bits, mut have) = (0u32, 0);
+    for unit in text.encode_utf16() {
+        // Of a letter from elsewhere Node takes the lower half.
+        let six = match unit as u8 {
+            b @ b'A'..=b'Z' => b - b'A',
+            b @ b'a'..=b'z' => b - b'a' + 26,
+            b @ b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        bits = bits << 6 | u32::from(six);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            data.push((bits >> have) as u8);
+        }
+    }
+    data
+}
+
 fn escaped(three: &[u8]) -> Option<u8> {
     let [b'%', high, low] = three else { return None };
     let digit = |b: &u8| char::from(*b).to_digit(16);
@@ -109,6 +148,16 @@ mod tests {
     use super::*;
     use crate::json::print_number;
     use serde_json::Value;
+
+    #[test]
+    fn reads_the_base64_that_node_reads() {
+        let vectors: Vec<(String, String)> = serde_json::from_str(include_str!("../tests/vectors/base64.json")).unwrap();
+        assert!(vectors.len() > 200);
+        for (text, hex) in vectors {
+            let here: String = base64(&text).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(here, hex, "{text:?}");
+        }
+    }
 
     #[test]
     fn does_what_node_does() {

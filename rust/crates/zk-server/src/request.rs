@@ -1,39 +1,94 @@
 //! One request, as a route sees it.
 
 use crate::app::App;
-use crate::refusal::{Issue, Refusal, internal, validation};
+use crate::download::Download;
+use crate::refusal::{Refusal, bad_request, internal, too_large, too_often};
+use crate::routes::Names;
+use crate::rules::Fields;
+use crate::upload::{Incomplete, Upload, all_of};
+use hyper::header::CONTENT_TYPE;
 use hyper::http::request::Parts;
+use hyper::{HeaderMap, Method, StatusCode};
 use serde::{Serialize, Serializer};
-use std::ops::{Deref, RangeInclusive};
-use std::sync::{Arc, OnceLock};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::timeout;
 use zk_core::id::Id;
 use zk_core::js;
+use zk_core::json::Value;
 
-/// JSON.
-pub type Answer = Result<String, Refusal>;
+/// As much as Node reads (apps/api/src/server.ts), but for forms with files.
+pub const LARGEST_BODY: u64 = 8 * 1024 * 1024;
+/// For all of a body to arrive.
+const PATIENCE: Duration = Duration::from_secs(300);
+/// So many changes of one person are worked on at a time. Each may hold a body
+/// of that size, and one of the few places for transactions: whoever sends a
+/// thousand at once is to wait for themself, and nobody else for them.
+pub const MOST_CHANGES: usize = 4;
+const UNTIL_NEXT: Duration = Duration::from_secs(5);
+
+pub type Answer = Result<Reply, Refusal>;
+
+#[derive(Default)]
+pub struct Reply {
+    pub status: StatusCode,
+    /// JSON, or nothing.
+    pub body: String,
+    /// The seconds until it makes sense to ask again.
+    pub wait: Option<u64>,
+    /// Instead of the body.
+    pub file: Option<Download>,
+}
+
+impl From<Refusal> for Reply {
+    fn from(refusal: Refusal) -> Reply {
+        Reply { status: refusal.status, body: refusal.body(), wait: refusal.wait, file: None }
+    }
+}
 
 pub fn ok(value: &impl Serialize) -> Answer {
-    serde_json::to_string(value).map_err(internal)
+    let body = serde_json::to_string(value).map_err(internal)?;
+    Ok(Reply { body, ..Reply::default() })
+}
+
+/// There is nothing to tell but that it was done.
+pub fn just_ok() -> Answer {
+    ok_with("ok", &true)
+}
+
+/// Something new, and how it looks.
+pub fn created(value: &impl Serialize) -> Answer {
+    Ok(Reply { status: StatusCode::CREATED, ..ok(value)? })
+}
+
+pub fn nothing() -> Answer {
+    Ok(Reply { status: StatusCode::NO_CONTENT, ..Reply::default() })
 }
 
 /// With a single thing in it: `{"name": value}`.
 pub fn ok_with(name: &'static str, value: &impl Serialize) -> Answer {
-    struct With<'a, T>(&'static str, &'a T);
-    impl<T: Serialize> Serialize for With<'_, T> {
-        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            s.collect_map([(self.0, self.1)])
-        }
-    }
     ok(&With(name, value))
+}
+
+pub struct With<'a, T>(pub &'static str, pub &'a T);
+
+impl<T: Serialize> Serialize for With<'_, T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map([(self.0, self.1)])
+    }
 }
 
 pub struct Cx {
     app: Arc<App>,
     pub head: Parts,
-    /// What stands in the path where the route has a `:name`.
-    names: Vec<(&'static str, String)>,
+    /// `None` while somebody reads it, and afterwards if it can't be had again.
+    body: Mutex<Option<Upload>>,
+    names: Names,
     /// Who asks, once that is known.
     pub signed_in: OnceLock<Id>,
+    turn: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 impl Deref for Cx {
@@ -44,8 +99,22 @@ impl Deref for Cx {
 }
 
 impl Cx {
-    pub fn new(app: Arc<App>, head: Parts, names: Vec<(&'static str, String)>) -> Cx {
-        Cx { app, head, names, signed_in: OnceLock::new() }
+    pub fn new(app: Arc<App>, head: Parts, names: Names, body: Upload) -> Cx {
+        Cx { app, head, body: Mutex::new(Some(body)), names, signed_in: OnceLock::new(), turn: Mutex::default() }
+    }
+
+    /// Until whoever asks has no more than so many changes under way.
+    pub async fn wait_for_turn(&self) -> Result<(), Refusal> {
+        if let Some(who) = self.signed_in.get().filter(|_| self.head.method != Method::GET) {
+            let turn = timeout(UNTIL_NEXT, self.changes.next(*who)).await.map_err(|_| too_often(UNTIL_NEXT))?;
+            *self.turn.lock().expect("never poisoned") = Some(turn);
+        }
+        Ok(())
+    }
+
+    /// For something that has turns of its own.
+    pub fn give_up_turn(&self) {
+        self.turn.lock().expect("never poisoned").take();
     }
 
     /// For work that goes on after the answer.
@@ -59,7 +128,7 @@ impl Cx {
     }
 
     pub fn path(&self) -> Fields {
-        Fields::new(self.names.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect())
+        Fields::written(self.names.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect())
     }
 
     /// The only id in the path.
@@ -70,236 +139,103 @@ impl Cx {
     }
 
     pub fn query(&self) -> Fields {
-        Fields::new(self.head.uri.query().map(js::query).unwrap_or_default())
+        Fields::written(self.head.uri.query().map(js::query).unwrap_or_default())
+    }
+
+    /// The JSON object that came with the request. In the way of Hono, on which
+    /// Node is built: what isn't said to be JSON counts as an empty one.
+    pub async fn body(&self) -> Result<Fields, Refusal> {
+        if !is_json(&content_type(&self.head.headers))? {
+            return Ok(Fields::new(Vec::new()));
+        }
+        match self.json().await? {
+            Value::Object(values) => Ok(Fields::new(values)),
+            other => Err(Fields::not_an_object(&other)),
+        }
+    }
+
+    /// For a route that got none from older apps: whatever isn't an object
+    /// counts as an empty one.
+    pub async fn body_or_none(&self) -> Result<Fields, Refusal> {
+        match self.json().await {
+            Ok(Value::Object(values)) => Ok(Fields::new(values)),
+            Err(why) if why.status == StatusCode::PAYLOAD_TOO_LARGE => Err(why),
+            _ => Ok(Fields::new(Vec::new())),
+        }
+    }
+
+    /// There is one only the first time.
+    pub fn take_body(&self) -> Upload {
+        self.whole_body().unwrap_or_else(Upload::none)
+    }
+
+    /// All of what was sent, for somebody else to look at.
+    pub fn whole_body(&self) -> Option<Upload> {
+        self.body.lock().expect("never poisoned").take()
+    }
+
+    async fn json(&self) -> Result<Value, Refusal> {
+        let malformed = || bad_request("Malformed JSON in request body");
+        let bytes = match timeout(PATIENCE, all_of(self.take_body(), LARGEST_BODY as usize)).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(Incomplete::TooLong)) => return Err(too_large()),
+            _ => return Err(malformed()),
+        };
+        *self.body.lock().expect("never poisoned") = Some(Upload::read(bytes.clone()));
+        let text = String::from_utf8_lossy(&bytes);
+        Value::parse(text.strip_prefix('\u{FEFF}').unwrap_or(&text)).ok_or_else(malformed)
     }
 }
 
-/// Values that came with a request. Each getter notes what is wrong and goes
-/// on; `done` refuses with all of it, in the words of zod, which Node uses.
-pub struct Fields {
-    values: Vec<(String, String)>,
-    issues: Vec<Issue>,
-    /// Something isn't even of the right kind. Then zod doesn't look at how
-    /// the values go together.
-    of_another_kind: bool,
+/// As Node reads it: each byte a character, and a comma between two of them.
+pub fn content_type(headers: &HeaderMap) -> String {
+    let all = headers.get_all(CONTENT_TYPE).iter().map(|v| v.as_bytes().iter().map(|b| char::from(*b)).collect());
+    all.collect::<Vec<String>>().join(", ")
 }
 
-impl Fields {
-    fn new(values: Vec<(String, String)>) -> Fields {
-        Fields { values, issues: Vec::new(), of_another_kind: false }
-    }
-
-    /// What was given under a name; more than one if it was given twice.
-    fn given(&self, name: &str) -> Vec<&str> {
-        self.values.iter().filter(|(n, _)| n == name).map(|(_, v)| v.as_str()).collect()
-    }
-
-    fn note(&mut self, name: &'static str, code: &'static str, message: String) {
-        self.of_another_kind |= code == "invalid_type";
-        self.issues.push(Issue { path: vec![name], message, code });
-    }
-
-    /// 0 if it isn't one: `done` refuses then.
-    pub fn id(&mut self, name: &'static str) -> Id {
-        self.maybe_id(name).unwrap_or(Id(0))
-    }
-
-    pub fn maybe_id(&mut self, name: &'static str) -> Option<Id> {
-        let id = match self.given(name)[..] {
-            [] => return None,
-            [one] => Id::parse(one).ok_or(("custom", "Invalid snowflake id")),
-            _ => Err(("invalid_type", "Invalid input: expected string, received array")),
-        };
-        Some(id.unwrap_or_else(|(code, message)| {
-            self.note(name, code, message.into());
-            Id(0)
-        }))
-    }
-
-    /// Empty if there is none: `done` refuses then.
-    pub fn text(&mut self, name: &'static str, length: RangeInclusive<usize>) -> String {
-        self.maybe_text(name, length).unwrap_or_else(|| {
-            self.note(name, "invalid_type", "Invalid input: expected string, received undefined".into());
-            String::new()
-        })
-    }
-
-    /// The length is in characters, as zod and Postgres count them.
-    pub fn maybe_text(&mut self, name: &'static str, length: RangeInclusive<usize>) -> Option<String> {
-        let text = match self.given(name)[..] {
-            [] => return None,
-            [one] => one.to_owned(),
-            _ => {
-                self.note(name, "invalid_type", "Invalid input: expected string, received array".into());
-                return Some(String::new());
-            }
-        };
-        let characters = text.chars().count();
-        if characters < *length.start() {
-            self.note(name, "too_small", format!("Too small: expected string to have >={} characters", length.start()));
-        } else if characters > *length.end() {
-            self.note(name, "too_big", format!("Too big: expected string to have <={} characters", length.end()));
-        }
-        Some(text)
-    }
-
-    /// What `read` makes of a text.
-    pub fn maybe_as<T>(&mut self, name: &'static str, length: RangeInclusive<usize>, read: impl Fn(&str) -> Option<T>, otherwise: &str) -> Option<T> {
-        let text = self.maybe_text(name, length)?;
-        let read = read(&text);
-        if read.is_none() && self.given(name).len() == 1 {
-            self.note(name, "custom", otherwise.into());
-        }
-        read
-    }
-
-    pub fn maybe_one_of(&mut self, name: &'static str, options: &[&'static str]) -> Option<&'static str> {
-        let given = self.given(name);
-        let one = match given[..] {
-            [] => return None,
-            [one] => options.iter().find(|o| **o == one).copied(),
-            _ => None,
-        };
-        if one.is_none() {
-            self.note(name, "invalid_value", format!("Invalid option: expected one of \"{}\"", options.join("\"|\"")));
-        }
-        one
-    }
-
-    /// `true` or `false`, and nothing else.
-    pub fn maybe_flag(&mut self, name: &'static str) -> Option<bool> {
-        match self.given(name)[..] {
-            [] => None,
-            ["true"] => Some(true),
-            ["false"] => Some(false),
-            _ => {
-                self.note(name, "invalid_union", "Invalid input".into());
-                None
-            }
+/// `application/json` and `application/…+json`, whatever is behind a semicolon.
+fn is_json(kind: &str) -> Result<bool, Refusal> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in kind.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => return Err(bad_request("Invalid Content-Type")),
+            _ => {}
         }
     }
-
-    /// A whole number, written in any way JavaScript takes for one. Up to
-    /// `i64::MAX`: there is no limit of ours.
-    pub fn maybe_number(&mut self, name: &'static str, within: RangeInclusive<i64>) -> Option<i64> {
-        const LARGEST: f64 = 9_007_199_254_740_991.0;
-        let n = match self.given(name)[..] {
-            [] => return None,
-            [one] => js::number(one),
-            _ => f64::NAN,
-        };
-        let (least, most) = (*within.start() as f64, if *within.end() == i64::MAX { f64::INFINITY } else { *within.end() as f64 });
-        if !n.is_finite() {
-            let what = zk_core::json::print_number(n);
-            self.note(name, "invalid_type", format!("Invalid input: expected number, received {what}"));
-        } else if n.fract() != 0.0 {
-            self.note(name, "invalid_type", "Invalid input: expected int, received number".into());
-        } else {
-            for (kind, least, most) in [("int", -LARGEST, LARGEST), ("number", least, most)] {
-                if n < least {
-                    self.note(name, "too_small", format!("Too small: expected {kind} to be >={least}"));
-                } else if n > most {
-                    self.note(name, "too_big", format!("Too big: expected {kind} to be <={most}"));
-                }
-            }
-        }
-        Some(n as i64)
-    }
-
-    /// The values are fine one by one, but not together.
-    pub fn refuse(&mut self, message: &str) {
-        if !self.of_another_kind {
-            self.issues.push(Issue { path: Vec::new(), message: message.into(), code: "custom" });
-        }
-    }
-
-    pub fn done(self) -> Result<(), Refusal> {
-        if self.issues.is_empty() { Ok(()) } else { Err(validation(&self.issues)) }
-    }
+    let kind = js::trim(kind.split(';').next().unwrap_or_default()).to_lowercase();
+    let Some(kind) = kind.strip_prefix("application/") else { return Ok(false) };
+    let special = |s: &str| s.strip_suffix('+').is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)));
+    Ok(kind == "json" || kind.strip_suffix("json").is_some_and(special))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::header::HeaderValue;
 
-    /// The query of the message list. The right side is what zod said.
+    /// As Hono's validator does it, asked with these.
     #[test]
-    fn refuses_in_the_words_of_zod() {
-        let number = |message: &str, code: &str| format!(r#"{{"path":["limit"],"message":"{message}","code":"{code}"}}"#);
-        let around = |message: &str, code: &str| format!(r#"{{"path":["around"],"message":"{message}","code":"{code}"}}"#);
-        let too_small = number("Too small: expected number to be >=1", "too_small");
-        let too_big = number("Too big: expected number to be <=100", "too_big");
-        let not_an_id = around("Invalid snowflake id", "custom");
-        let together = r#"{"path":[],"message":"around is mutually exclusive with before/after","code":"custom"}"#.to_owned();
-        for (query, issues) in [
-            ("", vec![]),
-            ("limit=0x10&before=1&after=00000000000000000001", vec![]),
-            ("limit=+5&around=9223372036854775807", vec![]),
-            ("limit=", vec![&too_small]),
-            ("limit=-0", vec![&too_small]),
-            ("limit=101", vec![&too_big]),
-            ("limit=abc", vec![&number("Invalid input: expected number, received NaN", "invalid_type")]),
-            ("limit=1&limit=2", vec![&number("Invalid input: expected number, received NaN", "invalid_type")]),
-            ("limit=-1e400", vec![&number("Invalid input: expected number, received -Infinity", "invalid_type")]),
-            ("limit=5.5", vec![&number("Invalid input: expected int, received number", "invalid_type")]),
-            ("limit=1e21", vec![&number("Too big: expected int to be <=9007199254740991", "too_big"), &too_big]),
-            ("limit=-1e21", vec![&number("Too small: expected int to be >=-9007199254740991", "too_small"), &too_small]),
-            ("around=9223372036854775808", vec![&not_an_id]),
-            ("around=000000000000000000001", vec![&not_an_id]),
-            ("around=", vec![&not_an_id]),
-            ("around=1&before=2", vec![&together]),
-            ("limit=101&around=x&before=1", vec![&not_an_id, &too_big, &together]),
-            ("limit=abc&around=x&before=1", vec![&not_an_id, &number("Invalid input: expected number, received NaN", "invalid_type")]),
-            ("around=1&around=2&before=1", vec![&around("Invalid input: expected string, received array", "invalid_type")]),
+    fn knows_what_is_said_to_be_json() {
+        for kind in [
+            "application/json", "application/json; charset=utf-8", " Application/JSON ;", "application/problem+json", "application/a.b-c_1+json", "application/json;a=\"x,y\"",
+            "application/json;a=\"\\\",\"",
         ] {
-            let mut fields = Fields::new(js::query(query));
-            let [before, after, around] = ["before", "after", "around"].map(|name| fields.maybe_id(name));
-            fields.maybe_number("limit", 1..=100);
-            if around.is_some() && (before.is_some() || after.is_some()) {
-                fields.refuse("around is mutually exclusive with before/after");
-            }
-            let issues: Vec<&str> = issues.into_iter().map(String::as_str).collect();
-            assert_eq!(refused_for(fields), issues.join(","), "{query}");
+            assert!(is_json(kind).is_ok_and(|is| is), "{kind}");
         }
-    }
-
-    /// What `done` finds wrong.
-    fn refused_for(fields: Fields) -> String {
-        let body = fields.done().err().map_or(String::new(), |r| r.body());
-        let issues = body.split_once(r#""details":{"issues":["#).and_then(|(_, rest)| rest.strip_suffix("]}}}"));
-        assert_eq!(issues.is_none(), body.is_empty(), "{body}");
-        issues.unwrap_or_default().to_owned()
-    }
-
-    /// The right side is what zod said.
-    #[test]
-    fn takes_texts_and_choices_as_zod_does() {
-        let long = |c: &str, n: usize| format!("q={}", c.repeat(n));
-        let issue = |message: &str, code: &str| format!(r#"{{"path":["q"],"message":"{message}","code":"{code}"}}"#);
-        let list = "Invalid input: expected string, received array";
-        for (query, expected) in [
-            ("".into(), issue("Invalid input: expected string, received undefined", "invalid_type")),
-            ("q=".into(), issue("Too small: expected string to have >=1 characters", "too_small")),
-            (long("x", 200), String::new()),
-            (long("🌷", 200), String::new()),
-            (long("x", 201), issue("Too big: expected string to have <=200 characters", "too_big")),
-            ("q=a&q=b".into(), issue(list, "invalid_type")),
-        ] {
-            let mut fields = Fields::new(js::query(&query));
-            fields.text("q", 1..=200);
-            assert_eq!(refused_for(fields), expected, "{query}");
+        for kind in ["", "text/plain", "application/jsonp", "application/+json", "application/x json", "application/a/b+json", "text/json", "json", "multipart/form-data; boundary=json", "application/é+json"] {
+            assert!(is_json(kind).is_ok_and(|is| !is), "{kind}");
         }
-        let not_one = issue(r#"Invalid option: expected one of \"open\"|\"all\""#, "invalid_value");
-        for (query, one, expected) in [("", None, ""), ("q=open", Some("open"), ""), ("q=", None, &not_one), ("q=open&q=all", None, &not_one)] {
-            let mut fields = Fields::new(js::query(query));
-            assert_eq!(fields.maybe_one_of("q", &["open", "all"]), one);
-            assert_eq!(refused_for(fields), expected, "{query}");
+        let mut headers = HeaderMap::new();
+        for kind in [&b"application/json"[..], b"text/plain; a=\xe9"] {
+            headers.append(CONTENT_TYPE, HeaderValue::from_bytes(kind).unwrap());
         }
-        let neither = issue("Invalid input", "invalid_union");
-        for (query, flag, expected) in [("", None, ""), ("q=true", Some(true), ""), ("q=false", Some(false), ""), ("q=1", None, &neither), ("q=true&q=true", None, &neither)] {
-            let mut fields = Fields::new(js::query(query));
-            assert_eq!(fields.maybe_flag("q"), flag);
-            assert_eq!(refused_for(fields), expected, "{query}");
+        assert_eq!(content_type(&headers), "application/json, text/plain; a=é");
+        for kind in ["application/json, application/json", "text/plain,", "application/json;a=\"x\",b"] {
+            assert!(is_json(kind).is_err(), "{kind}");
         }
     }
 }

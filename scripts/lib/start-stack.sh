@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # ─────────────────────────────────────────────────────────────────────────────
-# Bringing the stack up after a build or a restore: the api first, the rest
-# once it is healthy. Sourced by install.sh, scripts/update.sh,
+# Building the images, and bringing the stack up after a build or a restore: the
+# api first, the rest once it is healthy. Sourced by install.sh, scripts/update.sh,
 # scripts/restore.sh and scripts/agent.sh, which set $COMPOSE (and install.sh
 # $DOCKER) and a warn() first.
 #
@@ -21,6 +21,17 @@
 # changed counts as new: its container would be replaced by every update, and
 # with the proxy or the gateway go the live connections of everybody.
 export BUILDX_NO_DEFAULT_ATTESTATIONS=1
+
+# build_images [SERVICE…] → 0 if all were built. Where memory is short (up to
+# 4 GB), one after the other: the Rust compiler alone needs more than 1 GB.
+build_images() {
+    local memory one
+    memory="$(${DOCKER:-docker} info --format '{{.MemTotal}}' 2>/dev/null || true)"
+    if [[ ! "$memory" =~ ^[1-9][0-9]*$ ]] || (( memory / 1048576 > 4200 )); then $COMPOSE build "$@"; return; fi
+    # shellcheck disable=SC2046  # several words on purpose
+    (( $# > 0 )) || set -- $($COMPOSE config --services | grep -xE 'api|gateway|proxy')
+    for one in "$@"; do $COMPOSE build "$one" || return 1; done
+}
 
 # True while that handover is still going.
 handover_running() {

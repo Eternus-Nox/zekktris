@@ -5,6 +5,7 @@ mod channels;
 mod dms;
 mod events;
 mod family;
+pub mod files;
 mod inbox;
 mod instance;
 mod invites;
@@ -25,6 +26,7 @@ pub const ALL: &[(&str, &[Route])] = &[
     ("dms", dms::ROUTES),
     ("events", events::ROUTES),
     ("family", family::ROUTES),
+    ("files", files::ROUTES),
     ("inbox", inbox::ROUTES),
     ("instance", instance::ROUTES),
     ("invites", invites::ROUTES),

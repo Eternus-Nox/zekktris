@@ -15,10 +15,14 @@ codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
 
-# zk-server: a fault in one request must not end the others.
+# zk-server: a fault in one request must not end the others. In many pieces and
+# without the packages in the last step: the compiler then needs 1.2 GB, not 1.9,
+# and small servers build this themselves.
 [profile.server]
 inherits = "release"
 panic = "unwind"
+lto = false
+codegen-units = 16
 
 # Tests and local runs: quick to build, small on disk.
 [profile.dev]

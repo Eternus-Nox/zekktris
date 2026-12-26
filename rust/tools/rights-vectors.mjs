@@ -1,4 +1,4 @@
-// What Node lets people do in made-up servers and their channels, for the test
+// What Node lets people do in made-up servers and their channels, for the tests
 // of crates/zk-server/src/rights.rs. Some of the servers are damaged: roles and
 // parents that aren't there, threads in a circle.
 //
@@ -12,7 +12,8 @@ import { pathToFileURL } from 'node:url';
 const api = new URL('../../apps/api/', import.meta.url);
 const require = createRequire(new URL('package.json', api));
 const { default: postgres } = await import(pathToFileURL(require.resolve('postgres')).href);
-const { computeMemberChannelPermissions, computeMemberGuildPermissions, ensureMember, listViewableGuildChannelIds } = await import(new URL('src/services/permissions.ts', api).href);
+const { assertCanManageMember, assertCanManageRole, computeMemberChannelPermissions, computeMemberGuildChannelAccess, computeMemberGuildPermissions, ensureMember, listViewableGuildChannelIds } = await import(new URL('src/services/permissions.ts', api).href);
+const { computeOverrideGrantPermissions } = await import(new URL('src/services/channels.ts', api).href);
 const { Permissions } = await import(new URL('../../packages/shared/src/permissions.ts', api).href);
 
 // The same worlds every time.
@@ -23,6 +24,13 @@ const random = () => {
 };
 const chance = (p) => random() < p;
 const pick = (from) => from[Math.floor(random() * from.length)];
+// Where the roles are, from a source of its own: that came later, and the
+// servers stay as they were.
+let height = 11;
+const position = (from, to) => {
+  height = (height * 1_103_515_245 + 12_345) % 2 ** 31;
+  return String(from + Math.floor((height / 2 ** 31) * (to - from + 1)));
+};
 const some = (from, p) => from.filter(() => chance(p));
 
 let last = 1000n;
@@ -47,7 +55,7 @@ for (let world = 0; world < 40; world++) {
   if (!(damaged && chance(0.1))) rows.guilds.push({ id: guild, name: 'g', owner_id: pick(people), deleted_at: chance(0.1) ? gone : null });
   const roles = Array.from({ length: 4 }, id);
   for (const role of [guild, ...roles]) {
-    if (!(damaged && chance(0.2))) rows.roles.push({ id: role, guild_id: guild, name: 'r', permissions: String(bits(role === guild ? 0.5 : 0.25)) });
+    if (!(damaged && chance(0.2))) rows.roles.push({ id: role, guild_id: guild, name: 'r', permissions: String(bits(role === guild ? 0.5 : 0.25)), position: role === guild ? position(0, 1) : position(1, 4) });
   }
   for (const user of people) {
     if (chance(0.85)) rows.guild_members.push({ guild_id: guild, user_id: user });
@@ -97,9 +105,32 @@ for (const user of people) {
     // Their rights in it, the channels they see, those of which they see the past.
     return [guild, [isIn ? String(await computeMemberGuildPermissions(g, u)) : null, await seen(), await seen({ alsoRequire: Permissions.READ_MESSAGE_HISTORY })]];
   };
+  const said = (check) => check.then(() => 'yes', (e) => `${e.status} ${e.message}`);
+  // Everything about one server at once, for who is about to change it.
+  const running = async (guild) => {
+    const [g, u] = [BigInt(guild), BigInt(user)];
+    const inIt = rows.channels.filter((c) => c.guild_id === guild);
+    const access = await computeMemberGuildChannelAccess(g, u);
+    const places = inIt.filter((c) => c.type !== 'guild_category' && c.type !== 'public_thread' && !c.deleted_at);
+    const above = [null, ...inIt.filter((c) => c.type === 'guild_category' && !c.deleted_at).map((c) => c.id)];
+    const big = (id) => (id === null ? null : BigInt(id));
+    // Out of the category it is in, even a deleted one, and out of any other.
+    const gains = places.flatMap((c) => [...new Set([c.parent_id, ...above])].flatMap((from) => above.map((to) => [c.id, from, to, access.moveGains(BigInt(c.id), big(from), big(to))])));
+    const roles = [...rows.roles.filter((r) => r.guild_id === guild).map((r) => r.id), String(last)];
+    return [guild, {
+      rights: Object.fromEntries([...access.perms].map(([c, p]) => [c, String(p)])),
+      listed: [...access.listed].map(String).sort((a, b) => a - b),
+      exceptions: [...access.overridden].map(String).sort((a, b) => a - b),
+      gains: gains.filter(([, , , bits]) => bits).map(([c, from, to, bits]) => [c, from, to, String(bits)]),
+      grants: Object.fromEntries(await Promise.all(inIt.map(async (c) => [c.id, String(await computeOverrideGrantPermissions({ id: BigInt(c.id), guildId: g, type: c.type, parentId: big(c.parent_id) }, u))]))),
+      roles: Object.fromEntries(await Promise.all(roles.map(async (r) => [r, await said(assertCanManageRole(g, u, BigInt(r)))]))),
+      people: Object.fromEntries(await Promise.all([...people, String(last)].map(async (p) => [p, await said(assertCanManageMember(g, u, BigInt(p)))]))),
+    }];
+  };
   answers[user] = {
     rights: Object.fromEntries(await Promise.all(asked.map(async (c) => [c, String(await computeMemberChannelPermissions(BigInt(c), BigInt(user)))]))),
     servers: Object.fromEntries(await Promise.all(sound.map(inServer))),
+    running: Object.fromEntries(await Promise.all(sound.map(running))),
   };
 }
 // A row a line, without what is null.

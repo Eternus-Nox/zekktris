@@ -497,6 +497,10 @@ if [[ $EXISTING -eq 0 ]]; then
     env_set APPDATA_PATH "$DATA_DIR"
     env_set ACME_EMAIL "$ADMIN_EMAIL"
     env_set ALLOW_REGISTRATION open
+    # What is ready of the server in Rust (scripts/rust.sh). If it doesn't come up
+    # the api does its work.
+    env_set COMPOSE_PROFILES gateway
+    env_set RUST_AREAS all
     ok "Fresh secrets generated (.env, readable only by you)"
 else
     cp .env ".env.bak.$(date +%Y%m%d-%H%M%S)"
@@ -647,7 +651,7 @@ fi
 
 step "Building and starting Zekktris"
 info "The first build takes several minutes."
-$COMPOSE build
+build_images
 $COMPOSE up -d api || fail "Couldn't start the server. Fix the problem above, then run ./install.sh again."
 
 step "Waiting for the server to come up"

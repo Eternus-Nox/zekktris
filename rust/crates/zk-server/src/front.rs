@@ -1,12 +1,17 @@
 //! The door: connections come in here, each request goes to whoever answers it.
 
 use crate::app::App;
+use crate::download::Pieces;
 use crate::here;
 use crate::pass_on::{Missing, Node, for_this_connection_only};
+use crate::proof;
 use crate::request::Cx;
+use crate::routes::Place;
+use crate::stuck::Unstuck;
+use crate::upload::Upload;
 use bytes::Bytes;
 use http_body_util::{Either, Full};
-use hyper::body::{Body as _, Incoming};
+use hyper::body::Incoming;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -20,13 +25,21 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
+use zk_core::limits::Counted;
 use zk_core::random;
 
 /// Caddy keeps a quiet connection for two minutes. It has to be the one that
 /// ends it: a request that comes just as we do would be lost.
 const QUIET: Duration = Duration::from_secs(150);
+/// So much of an answer waits here for whoever takes it, and so long may the
+/// head of a request be. Node takes 16 KB.
+const WAITS: usize = 128 * 1024;
+/// Without a byte of the answer taken. A phone in a tunnel takes a while, and
+/// Caddy holds some for it.
+const STUCK: Duration = Duration::from_secs(300);
 
-type Answer = Response<Either<Incoming, Full<Bytes>>>;
+/// Node's, or one from here.
+type Answer = Response<Either<Incoming, Either<Full<Bytes>, Pieces>>>;
 
 pub struct Door {
     pub node: Node,
@@ -65,6 +78,9 @@ pub async fn serve(listener: TcpListener, door: Door, stop: impl Future<Output =
     }
     drop(listener);
     stopping.send_replace(true);
+    if let Some(app) = &door.app {
+        app.tasks.wind_down();
+    }
     let done = async {
         stopping.closed().await;
         if let Some(app) = &door.app {
@@ -82,9 +98,9 @@ async fn connection(stream: TcpStream, peer: IpAddr, door: Arc<Door>, mut stoppi
         let work: Pin<Box<dyn Future<Output = Answer> + Send>> = if only_reads {
             Box::pin(work)
         } else {
-            // Is done even if nobody waits for it any more. A client can hang
-            // up as soon as all is sent: hyper sees that before it asks for the
-            // answer, and drops it.
+            // Is done even if nobody waits for it any more, here and in Node.
+            // A client can hang up as soon as all is sent: hyper sees that
+            // before it asks for the answer, and drops it.
             let work = tokio::spawn(work);
             Box::pin(async { work.await.expect("no panic") })
         };
@@ -94,7 +110,8 @@ async fn connection(stream: TcpStream, peer: IpAddr, door: Arc<Door>, mut stoppi
         http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(QUIET)
-            .serve_connection(TokioIo::new(stream), service)
+            .max_buf_size(WAITS)
+            .serve_connection(TokioIo::new(Unstuck::new(stream, STUCK)), service)
     );
     // An error is a client that went away, or one that doesn't speak HTTP and
     // has been told so.
@@ -108,9 +125,10 @@ async fn connection(stream: TcpStream, peer: IpAddr, door: Arc<Door>, mut stoppi
 
 async fn answer(door: Arc<Door>, peer: IpAddr, mut request: Request<Incoming>) -> Answer {
     // Node asks this now and then, to see whether we still answer
-    // (apps/api/src/zkServer.ts).
+    // (apps/api/src/zkServer.ts), and so does scripts/rust.sh.
     if request.uri().path() == "/health/rust" {
-        return Response::new(Either::Right(Full::from("ok")));
+        let report = door.app.as_ref().map_or("Everything is passed on to Node\n".into(), |app| app.report());
+        return Response::new(Either::Right(Either::Left(Full::from(report))));
     }
     let address = address(request.headers(), peer, door.behind_proxy);
     // Before ours go in: `Connection` could name those too, and Node would
@@ -119,25 +137,67 @@ async fn answer(door: Arc<Door>, peer: IpAddr, mut request: Request<Incoming>) -
     request.headers_mut().insert("x-real-ip", address);
     give_id(request.headers_mut());
     let (head, body) = request.into_parts();
+    let mut body = Upload::new(body);
+    let mut failed = None;
+    let counted = Counted::default();
     if let Some(app) = &door.app
-        && body.is_end_stream()
-        && let Some((route, names)) = app.route(&head)
-        && let Some(answer) = here::answer(route, Cx::new(app.clone(), head.clone(), names)).await
+        && let Some((place, names)) = app.route(&head, &body)
     {
-        return answer.map(Either::Right);
+        let cx = |body| Cx::new(app.clone(), head.clone(), names.clone(), body);
+        if place.route.only_reads() {
+            let ours = || here::read(place, cx(Upload::none()), &counted);
+            let nodes = || async {
+                counted.take_back(&app.redis).await;
+                door.node.ask(head.clone(), Upload::none()).await.ok()
+            };
+            let answer = match ours().await {
+                Ok(answer) => proof::proven(place, &head, answer, ours, nodes).await,
+                failed => failed,
+            };
+            match answer {
+                Ok(answer) => return from_here(place, answer),
+                Err(why) => failed = Some((place, why)),
+            }
+        } else {
+            match here::change(place, cx(body), &counted).await {
+                Ok(answer) => return from_here(place, answer),
+                Err(whole) => body = whole,
+            }
+        }
+    }
+    if let Some(app) = &door.app {
+        counted.take_back(&app.redis).await;
     }
     match door.node.ask(head, body).await {
-        Ok(answer) => answer.map(Either::Left),
+        Ok(answer) => {
+            if let Some((place, why)) = failed
+                && !answer.status().is_server_error()
+            {
+                // Node can do it.
+                place.standing.wrong(&why);
+            }
+            answer.map(Either::Left)
+        }
         Err(why) => {
             if let Missing::Node(why) = why {
                 log!(Error, "node did not answer", err = why);
             }
             // What Caddy says when nobody is there. The apps know it.
-            let mut answer = Response::new(Either::Right(Full::default()));
+            let mut answer = Response::new(Either::Right(Either::Left(Full::default())));
             *answer.status_mut() = StatusCode::BAD_GATEWAY;
             answer
         }
     }
+}
+
+/// In the comparison with Node (apps/api/twin) it says so, too: a trial shows
+/// nothing about a request that was left to Node.
+fn from_here(place: &Place, answer: proof::Answer) -> Answer {
+    let mut answer = answer.map(Either::Right);
+    if cfg!(feature = "stand-in") {
+        answer.headers_mut().insert("x-answered-here", HeaderValue::from_static(place.route.path));
+    }
+    answer
 }
 
 /// One id for a request in both logs. Caddy's if it sent one that Node takes
@@ -291,7 +351,7 @@ mod tests {
         s.at_node.close();
         let mut client = s.client().await;
         say(&mut client, "GET /health/rust HTTP/1.1\nHost: a\n\n").await;
-        assert!(hear(&mut client, "ok").await.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(hear(&mut client, "\r\n\r\nEverything is passed on to Node\n").await.starts_with("HTTP/1.1 200 OK\r\n"));
     }
 
     #[tokio::test]
@@ -429,16 +489,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn does_what_was_asked_by_a_client_that_is_gone() {
-        let mut s = stage().await;
-        let mut client = s.client().await;
-        say(&mut client, "POST / HTTP/1.1\nHost: a\nContent-Length: 5\n\nhello").await;
-        drop(client);
-        let node = timeout(Duration::from_secs(1), s.at_node.recv()).await;
-        hear(&mut node.expect("node hears nothing of it").unwrap(), "hello").await;
-    }
-
-    #[tokio::test]
     async fn node_hears_when_a_client_gives_up() {
         let mut s = stage().await;
         // In the middle of an upload …
@@ -465,6 +515,16 @@ mod tests {
         drop(client);
         let ended = async { while node.write_all(&[7; 10_000]).await.is_ok() {} };
         assert!(timeout(Duration::from_secs(1), ended).await.is_ok(), "the download goes on");
+    }
+
+    #[tokio::test]
+    async fn does_what_was_asked_by_a_client_that_is_gone() {
+        let mut s = stage().await;
+        let mut client = s.client().await;
+        say(&mut client, "POST / HTTP/1.1\nHost: a\nContent-Length: 5\n\nhello").await;
+        drop(client);
+        let node = timeout(Duration::from_secs(1), s.at_node.recv()).await;
+        hear(&mut node.expect("node hears nothing of it").unwrap(), "hello").await;
     }
 
     #[tokio::test]

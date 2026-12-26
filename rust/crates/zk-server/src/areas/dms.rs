@@ -1,48 +1,120 @@
-//! DMs (apps/api/src/routes/dms.ts).
+//! DMs (apps/api/src/routes/dms.ts, and messages.ts for pokes).
 
-use crate::dms::dms;
-use crate::refusal::not_found;
-use crate::request::{Answer, Cx, ok, ok_with};
+mod encryption;
+mod pets;
+mod pokes;
+mod settings;
+
+use crate::dms::{dms, for_each, listen};
+use crate::family::kept_apart;
+use crate::open_to;
+use crate::refusal::{Refusal, bad_request, internal, not_found, too_often};
+use crate::request::{Answer, Cx, With, created, ok_with};
 use crate::routes::{Route, routes};
 use crate::signin::person;
-use serde::Serialize;
-use zk_core::db::{Query, Type};
+use std::time::Duration;
+use zk_core::bus::Audience;
+use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
-use zk_core::row;
+use zk_core::limits::Limit;
 
 pub const ROUTES: &[Route] = routes![
     GET "/api/v1/users/@me/channels" => person(list),
-    GET "/api/v1/users/@me/channels/:channelId/settings" => person(settings),
+    POST "/api/v1/users/@me/channels" => person(open),
+    GET "/api/v1/users/@me/channels/:channelId/settings" => person(settings::settings),
+    PATCH "/api/v1/users/@me/channels/:channelId/settings" => person(settings::set_timer),
+    PATCH "/api/v1/users/@me/channels/:channelId/notification-preview" => person(settings::set_preview),
+    PUT "/api/v1/users/@me/channels/:channelId/e2ee-enable" => person(encryption::turn_on),
+    PUT "/api/v1/users/@me/channels/:channelId/e2ee-purge-proof" => person(encryption::add_proof),
+    DELETE "/api/v1/users/@me/channels/:channelId/e2ee-disable" => person(encryption::turn_off),
+    GET "/api/v1/users/@me/channels/:channelId/pet" => person(pets::show),
+    PATCH "/api/v1/users/@me/channels/:channelId/pet" => person(pets::rename),
+    POST "/api/v1/users/@me/channels/:channelId/pet/invite" => person(pets::invite),
+    POST "/api/v1/users/@me/channels/:channelId/pet/accept" => person(pets::accept),
+    POST "/api/v1/users/@me/channels/:channelId/pet/decline" => person(pets::decline),
+    POST "/api/v1/channels/:channelId/poke" => person(pokes::poke),
+    GET "/api/v1/channels/:channelId/pokes" => person(pokes::received),
+    POST "/api/v1/channels/:channelId/pokes/dismiss" => person(pokes::dismiss),
 ];
 
 async fn list(cx: &Cx, me: Id) -> Answer {
     ok_with("channels", &dms(&cx.db.connection().await?, me).await?)
 }
 
-row! {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Settings {
-        /// Messages vanish so long after they were read. For both.
-        ttl_seconds_after_read: Option<i32>,
-        /// Whether a notification shows what was written. For whoever asks.
-        notification_show_content: Option<bool>,
-        max_ttl_seconds: i32,
-    }
-}
+const IS_OPEN: Query = Query { name: "open to me", sql: concat!("SELECT 1 FROM users u WHERE u.id = $1 AND ", open_to!("$2")) };
 
-const SETTINGS: Query = Query {
-    name: "settings of a dm",
+/// It may be there twice, from when one of them had closed it.
+const BETWEEN: Query = Query {
+    name: "dm of two",
     sql: "
-SELECT s.ttl_seconds_after_read, p.show_content AS notification_show_content, 28 * 24 * 60 * 60 AS max_ttl_seconds
-FROM dm_recipients r
-LEFT JOIN dm_settings s ON s.channel_id = r.channel_id
-LEFT JOIN dm_notification_prefs p ON p.channel_id = r.channel_id AND p.user_id = r.user_id
-WHERE r.channel_id = $1 AND r.user_id = $2",
+SELECT c.id FROM dm_recipients mine JOIN dm_recipients theirs USING (channel_id) JOIN channels c ON c.id = channel_id
+WHERE mine.user_id = $1 AND theirs.user_id = $2 AND c.type = 'dm' ORDER BY c.id LIMIT 1",
 };
 
-async fn settings(cx: &Cx, me: Id) -> Answer {
-    let dm = cx.path_id("channelId")?;
-    let found: Vec<Settings> = cx.db.all(&SETTINGS, [(&dm, Type::INT8), (&me, Type::INT8)]).await?;
-    ok(found.first().ok_or_else(|| not_found("Channel"))?)
+async fn between(db: &Connection, me: Id, other: Id) -> Result<Option<Id>, Failed> {
+    db.one(&BETWEEN, [(&me, Type::INT8), (&other, Type::INT8)]).await
+}
+
+/// The one with somebody. If there is none, there is one from now on.
+async fn open(cx: &Cx, me: Id) -> Answer {
+    let mut sent = cx.body().await?;
+    let other = sent.id("recipientId");
+    sent.done()?;
+    if other == me {
+        return Err(bad_request("Cannot DM yourself"));
+    }
+    let db = cx.db.connection().await?;
+    // Why it can't be isn't said, nor whether there is such a person.
+    if !db.any(&IS_OPEN, [(&other, Type::INT8), (&me, Type::INT8)]).await? || kept_apart(&db, me, &[other]).await?.contains(&other) {
+        return Err(not_found("User"));
+    }
+    let (dm, is_new) = match between(&db, me, other).await? {
+        Some(dm) => (dm, false),
+        None => create(cx, me, other).await?,
+    };
+    let everyone = for_each(&db, dm).await?;
+    if is_new {
+        listen(cx, dm, &everyone.iter().map(|(who, _)| *who).collect::<Vec<_>>());
+        for (who, dm) in &everyone {
+            cx.publish("CHANNEL_CREATE", &Audience::User { user_id: *who }, dm);
+        }
+    }
+    let (_, mine) = everyone.iter().find(|(who, _)| *who == me).ok_or_else(|| internal("the DM is gone"))?;
+    created(&With("channel", mine))
+}
+
+/// Closing one and opening the next, again and again, would fill the other
+/// one's list until their app can't load it any more.
+const NEW: Limit = Limit { name: "dm-new", most: 10, within: Duration::from_secs(24 * 60 * 60) };
+
+const LOCK: Query = Query { name: "lock a pair", sql: "SELECT pg_advisory_xact_lock(hashtext($1))" };
+
+const BOTH_ARE_HERE: Query = Query {
+    name: "are both here",
+    sql: "SELECT 1 FROM users WHERE id IN ($1, $2) AND banned_at IS NULL AND deleted_at IS NULL HAVING count(*) = 2",
+};
+
+const CREATE: Query = Query {
+    name: "create a dm",
+    sql: "
+WITH dm AS (INSERT INTO channels (id, type, position) VALUES ($1, 'dm', 0) RETURNING id)
+INSERT INTO dm_recipients (channel_id, user_id) SELECT id, unnest(ARRAY[$2, $3]) FROM dm",
+};
+
+/// `false`: somebody was faster, and it is theirs.
+async fn create(cx: &Cx, me: Id, other: Id) -> Result<(Id, bool), Refusal> {
+    let pair = format!("dm:{}:{}", me.min(other), me.max(other));
+    NEW.count(&cx.redis, &pair).await.map_err(too_often)?;
+    let tx = cx.db.begin().await?;
+    tx.run(&LOCK, [(&pair, Type::TEXT)]).await?;
+    if let Some(dm) = between(&tx, me, other).await? {
+        return Ok((dm, false));
+    }
+    if !tx.any(&BOTH_ARE_HERE, [(&me, Type::INT8), (&other, Type::INT8)]).await? {
+        return Err(not_found("User"));
+    }
+    let dm = cx.ids.next();
+    tx.run(&CREATE, [(&dm, Type::INT8), (&me, Type::INT8), (&other, Type::INT8)]).await?;
+    tx.commit().await?;
+    Ok((dm, true))
 }

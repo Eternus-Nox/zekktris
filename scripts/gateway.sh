@@ -11,7 +11,8 @@
 # puts everything back. The why and the numbers: docs/GATEWAY.md.
 #
 # The switch is COMPOSE_PROFILES in .env. Editing it by hand and running
-# `docker compose up -d` works too, with a longer gap.
+# `docker compose up -d` works too, with a longer gap. zk-server, which answers
+# requests in Rust, needs the gateway: scripts/rust.sh switches both.
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -36,29 +37,15 @@ else fail "Docker Compose is not installed"; fi
 
 # shellcheck source=lib/start-stack.sh
 . "$SCRIPT_DIR/lib/start-stack.sh"
+# shellcheck source=lib/env-file.sh
+. "$SCRIPT_DIR/lib/env-file.sh"
 
-# COMPOSE_PROFILES as .env has it. The shell's own would win over .env, for this
-# script but for nothing else.
+# The shell's own would win over .env, for this script but for nothing else.
 unset COMPOSE_PROFILES
-profiles() { grep -E '^COMPOSE_PROFILES=' .env | tail -1 | cut -d= -f2- | tr -d '"'"'"' \r' || true; }
-
-# set_profiles LIST: in place, and only that line.
-set_profiles() {
-    local tmp; tmp="$(mktemp .env.gateway.XXXXXX)"
-    chmod 600 "$tmp"
-    if grep -qE '^COMPOSE_PROFILES=' .env; then
-        sed "s|^COMPOSE_PROFILES=.*|COMPOSE_PROFILES=$1|" .env > "$tmp"
-    else
-        cat .env > "$tmp"
-        [[ -z "$(tail -c1 .env)" ]] || echo >> "$tmp"
-        echo "COMPOSE_PROFILES=$1" >> "$tmp"
-    fi
-    # Written into the file that is there: it keeps its owner and its rights.
-    cat "$tmp" > .env
-    rm -f "$tmp"
-}
+profiles() { env_val COMPOSE_PROFILES; }
+set_profiles() { set_env COMPOSE_PROFILES "$1"; }
 # The list without the gateway's two names.
-without() { profiles | tr ',' '\n' | grep -vxE 'gateway|gateway-canary|' | paste -sd, - || true; }
+without() { profiles | tr ',' '\n' | grep -vxE 'gateway|gateway-canary' | grep . | paste -sd, - || true; }
 
 gateway_state() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' zekktris-gateway 2>/dev/null || echo absent; }
 wait_for_gateway() {
@@ -119,6 +106,7 @@ to_rust() {
         docker logs --tail 15 zekktris-gateway 2>&1 | sed 's/^/      /' || true
         docker rm -f zekktris-gateway >/dev/null 2>&1 || true
         set_profiles "$before"
+        [[ "$before" != *gateway-canary* ]] || $COMPOSE up -d --no-deps gateway || true
         fail "the gateway did not become healthy. Everything is as it was."
     fi
     step "Handing the live connections over"
@@ -142,7 +130,11 @@ verify() {
     warn "the Rust gateway did not come up:"
     docker logs --tail 15 zekktris-gateway 2>&1 | sed 's/^/      /' || true
     to_node
-    warn "the api holds the live connections for now. Once the cause is fixed: $0 rust"
+    if [[ "$(env_val RUST_AREAS)" == all ]]; then
+        warn "Node does everything for now. The next update tries again, or: ./scripts/rust.sh on"
+    else
+        warn "the api holds the live connections for now. Once the cause is fixed: $0 rust"
+    fi
     return 1
 }
 
@@ -150,6 +142,9 @@ case "${1:-}" in
     status) status ;;
     verify) verify ;;
     rust) to_rust; status ;;
-    node) to_node; status ;;
-    *) sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    node)
+        # zk-server needs the gateway: whoever takes back one takes back both.
+        [[ "$(env_val RUST_AREAS)" != all ]] || exec bash "$SCRIPT_DIR/rust.sh" off
+        to_node; status ;;
+    *) sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

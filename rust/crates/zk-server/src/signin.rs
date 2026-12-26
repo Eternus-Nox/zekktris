@@ -9,8 +9,18 @@ use zk_core::js;
 use zk_core::time::unix_ms;
 use zk_core::token::Refused;
 
+pub struct SignIn {
+    pub who: Id,
+    pub id: Id,
+}
+
 /// Someone signed in to an app.
 pub async fn person(cx: &Cx) -> Result<Id, Refusal> {
+    Ok(sign_in(cx).await?.who)
+}
+
+/// The same, where it matters on which of their devices.
+pub async fn sign_in(cx: &Cx) -> Result<SignIn, Refusal> {
     let sent = cx.head.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     let token = sent.and_then(|v| v.strip_prefix("Bearer ")).map(js::trim).filter(|t| !t.is_empty());
     let claims = cx.verifier.read(token.ok_or_else(|| unauthenticated("Authentication required"))?, unix_ms()).map_err(|why| match why {
@@ -26,7 +36,7 @@ pub async fn person(cx: &Cx) -> Result<Id, Refusal> {
         return Err(token_invalid("Session revoked"));
     }
     cx.signed_in.set(Id(claims.user)).ok();
-    Ok(Id(claims.user))
+    Ok(SignIn { who: Id(claims.user), id: Id(claims.sign_in) })
 }
 
 /// No matter who.

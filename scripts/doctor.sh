@@ -348,15 +348,20 @@ if [[ -n "$COMPOSE" ]]; then
     else
         bad "api is not answering /health"
     fi
-    # The Rust server in front of it, where RUST_AREAS asks for one. If it keeps
-    # failing the api goes on without it, and nobody would notice.
-    if [[ -n "$(env_val RUST_AREAS)" ]]; then
-        if $COMPOSE exec -T api wget -qO- http://127.0.0.1:3000/health/rust >/dev/null 2>&1; then
-            ok "the Rust server answers (RUST_AREAS=$(env_val RUST_AREAS))"
-        else
-            warn "RUST_AREAS is set, but the Rust server is not in front of the api: it needs the Rust gateway (scripts/gateway.sh status), or it kept failing (docker compose logs api | grep zk-server)"
-        fi
-    fi
+    # The Rust server in front of it, where it is switched on (scripts/rust.sh).
+    # If it keeps failing the api goes on without it, and if one of its answers
+    # isn't what Node says people get Node's: nobody would notice either.
+    case "$(env_val RUST_AREAS)" in
+        '' | off) ;;
+        *)  if ! RUST_SAYS="$($COMPOSE exec -T api wget -qO- http://127.0.0.1:3000/health/rust 2>/dev/null)"; then
+                warn "RUST_AREAS is set, but the Rust server is not in front of the api: it needs the Rust gateway (scripts/gateway.sh status), or it kept failing (docker compose logs api | grep zk-server). Once more: ./scripts/rust.sh on"
+            elif grep -q '^!' <<<"$RUST_SAYS"; then
+                warn "${RUST_SAYS%%$'\n'*}"
+                sed -n 's/^! /      /p' <<<"$RUST_SAYS"
+            else
+                ok "${RUST_SAYS%%$'\n'*}"
+            fi ;;
+    esac
 
     # The bug that hid for months: set in .env, never passed to the process.
     #

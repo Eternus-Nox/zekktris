@@ -4,26 +4,34 @@
 //! One that takes place in a channel is there only for those who see the
 //! channel.
 
+mod answers;
+mod changes;
+
 use crate::events::{Event, StoredEvent, events};
 use crate::lists::{distinct, unless_none};
-use crate::people::{PublicUser, people};
 use crate::refusal::{Refusal, not_found};
 use crate::request::{Answer, Cx, ok_with};
-use crate::rights::{ADMINISTRATOR, VIEW_CHANNEL, in_server, place, view, views};
+use crate::rights::{ADMINISTRATOR, Rights, VIEW_CHANNEL, in_server, place, view, views};
 use crate::routes::{Route, routes};
 use crate::signin::person;
 use crate::stored_events;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Arc;
-use zk_core::db::{Connection, Millis, Query, Type};
+use zk_core::db::{Connection, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
 pub const ROUTES: &[Route] = routes![
     GET "/api/v1/guilds/:guildId/events" => person(list),
+    POST "/api/v1/guilds/:guildId/events" => person(changes::plan),
     GET "/api/v1/guilds/:guildId/events/:eventId" => person(show),
-    GET "/api/v1/guilds/:guildId/events/:eventId/attendees" => person(attendees),
+    PATCH "/api/v1/guilds/:guildId/events/:eventId" => person(changes::change),
+    POST "/api/v1/guilds/:guildId/events/:eventId/image" => person(changes::show),
+    POST "/api/v1/guilds/:guildId/event-image-uploads" => person(changes::upload),
+    DELETE "/api/v1/guilds/:guildId/events/:eventId" => person(changes::remove),
+    GET "/api/v1/guilds/:guildId/events/:eventId/attendees" => person(answers::all),
+    PUT "/api/v1/guilds/:guildId/events/:eventId/rsvp" => person(answers::give),
+    DELETE "/api/v1/guilds/:guildId/events/:eventId/rsvp" => person(answers::take_back),
     GET "/api/v1/users/@me/events" => person(mine),
 ];
 
@@ -54,7 +62,7 @@ async fn list(cx: &Cx, me: Id) -> Answer {
     };
     // An administrator finds one in a deleted channel too, to move it.
     let everywhere = view.rights.may(ADMINISTRATOR);
-    let channels: Vec<Id> = view.channels.into_iter().collect();
+    let channels: Vec<Id> = view.channels.into_keys().collect();
     let which = [
         (&me as _, Type::INT8),
         (&guild as _, Type::INT8),
@@ -69,12 +77,14 @@ async fn list(cx: &Cx, me: Id) -> Answer {
 
 const EVENT: Query = Query { name: "event", sql: stored_events!("SELECT * FROM scheduled_events WHERE guild_id = $2 AND id = $3") };
 
-/// The event in the path, if there is one for whoever asks.
-async fn event(cx: &Cx, me: Id, db: &Connection) -> Result<(Id, StoredEvent), Refusal> {
+fn in_path(cx: &Cx) -> Result<(Id, Id), Refusal> {
     let mut path = cx.path();
-    let (guild, id) = (path.id("guildId"), path.id("eventId"));
-    path.done()?;
-    let rights = in_server(db, guild, me).await?.ok_or_else(|| not_found("Guild"))?;
+    let ids = (path.id("guildId"), path.id("eventId"));
+    path.done().map(|()| ids)
+}
+
+/// An event, if there is one for someone with these rights in the server.
+async fn seen(db: &Connection, (guild, id): (Id, Id), me: Id, rights: Rights) -> Result<StoredEvent, Refusal> {
     let event: Option<StoredEvent> = db.one(&EVENT, [(&me, Type::INT8), (&guild, Type::INT8), (&id, Type::INT8)]).await?;
     let event = event.ok_or_else(|| not_found("Event"))?;
     let shown = match event.location_channel_id {
@@ -84,57 +94,20 @@ async fn event(cx: &Cx, me: Id, db: &Connection) -> Result<(Id, StoredEvent), Re
             None => rights.may(ADMINISTRATOR),
         },
     };
-    if shown { Ok((id, event)) } else { Err(not_found("Event")) }
+    if shown { Ok(event) } else { Err(not_found("Event")) }
+}
+
+/// The same for anyone in the server.
+async fn seen_by_member(db: &Connection, (guild, id): (Id, Id), me: Id) -> Result<StoredEvent, Refusal> {
+    let rights = in_server(db, guild, me).await?.ok_or_else(|| not_found("Guild"))?;
+    seen(db, (guild, id), me, rights).await
 }
 
 async fn show(cx: &Cx, me: Id) -> Answer {
+    let ids = in_path(cx)?;
     let db = cx.db.connection().await?;
-    let (_, stored) = event(cx, me, &db).await?;
+    let stored = seen_by_member(&db, ids, me).await?;
     ok_with("event", &events(cx, &db, vec![stored]).await?.first())
-}
-
-row! {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct StoredRsvp {
-        event_id: Id,
-        #[serde(skip)]
-        user_id: Id,
-        status: String,
-        created_at: Millis,
-        updated_at: Millis,
-    }
-}
-
-#[derive(Serialize)]
-struct Rsvp {
-    #[serde(flatten)]
-    stored: StoredRsvp,
-    user: Arc<PublicUser>,
-}
-
-const RSVPS: Query = Query {
-    name: "attendees",
-    sql: "
-SELECT event_id, user_id, status, created_at, updated_at FROM event_rsvps
-WHERE event_id = $1 AND ($2::text IS NULL OR status = $2) ORDER BY created_at, user_id LIMIT $3",
-};
-
-async fn attendees(cx: &Cx, me: Id) -> Answer {
-    let mut path = cx.path();
-    let _ = (path.id("guildId"), path.id("eventId"));
-    path.done()?;
-    let mut query = cx.query();
-    let status = query.maybe_one_of("status", &["going", "maybe", "declined"]);
-    let limit = query.maybe_number("limit", 1..=200).unwrap_or(100);
-    query.done()?;
-
-    let db = cx.db.connection().await?;
-    let (id, _) = event(cx, me, &db).await?;
-    let stored: Vec<StoredRsvp> = db.all(&RSVPS, [(&id, Type::INT8), (&status, Type::TEXT), (&limit, Type::INT8)]).await?;
-    let people = people(&db, &stored.iter().map(|r| r.user_id).collect::<Vec<_>>()).await?;
-    let rsvps: Vec<Rsvp> = stored.into_iter().filter_map(|stored| Some(Rsvp { user: people.get(&stored.user_id)?.clone(), stored })).collect();
-    ok_with("attendees", &rsvps)
 }
 
 const MINE: Query = Query {
@@ -169,7 +142,7 @@ async fn mine(cx: &Cx, me: Id) -> Answer {
     let guilds = distinct(stored.iter().map(|e| Some(e.guild_id)));
     let views = views(&db, &guilds, me, None).await?;
     stored.retain(|e| {
-        let shown = |channel| views.get(&e.guild_id).is_some_and(|v| v.rights.may(ADMINISTRATOR) || v.channels.contains(&channel));
+        let shown = |channel| views.get(&e.guild_id).is_some_and(|v| v.rights.may(ADMINISTRATOR) || v.channels.contains_key(&channel));
         e.location_channel_id.is_none_or(shown)
     });
     let hosts: Vec<Host> = unless_none(&guilds, db.all(&HOSTS, [(&guilds, Type::INT8_ARRAY)])).await?;

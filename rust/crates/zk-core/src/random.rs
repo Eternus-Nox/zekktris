@@ -29,6 +29,23 @@ pub fn text(len: usize) -> String {
     bytes.iter().map(|b| char::from(ALPHABET[usize::from(b & 63)])).collect()
 }
 
+/// Less than `n`, each number as likely as the others.
+pub fn below(n: u32) -> u32 {
+    loop {
+        let number = u32::from_le_bytes(bytes());
+        // At the very end there is no room for all of them once more.
+        if number < u32::MAX - u32::MAX % n {
+            return number % n;
+        }
+    }
+}
+
+/// So many of these characters, each as likely as the others.
+pub fn code(alphabet: &str, len: usize) -> String {
+    let alphabet = alphabet.as_bytes();
+    (0..len).map(|_| char::from(alphabet[below(alphabet.len() as u32) as usize])).collect()
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -54,5 +71,15 @@ mod tests {
         let t = text(10_000);
         assert!(t.len() == 10_000 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         assert_eq!(t.bytes().collect::<std::collections::BTreeSet<_>>().len(), 64);
+    }
+
+    #[test]
+    fn a_code_has_every_character_as_often() {
+        let code = code("abc", 30_000);
+        for c in "abc".chars() {
+            let times = code.matches(c).count();
+            assert!((9_000..11_000).contains(&times), "{c} {times} times");
+        }
+        assert!(code.len() == 30_000 && below(1) == 0);
     }
 }

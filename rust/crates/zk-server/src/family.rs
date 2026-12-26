@@ -31,14 +31,14 @@ row! {
     pub struct Limits {
         #[serde(skip)]
         whose: Id,
-        can_add_friends: bool,
-        can_remove_friends: bool,
+        pub can_add_friends: bool,
+        pub can_remove_friends: bool,
         allow_voice: bool,
         allow_video: bool,
         allow_stream: bool,
-        allow_create_guild: bool,
-        allow_join_guilds: bool,
-        allow_messaging: bool,
+        pub allow_create_guild: bool,
+        pub allow_join_guilds: bool,
+        pub allow_messaging: bool,
         /// With whom they may write: `all`, `friends` or `none`.
         dm_policy: String,
         filter_profanity: bool,
@@ -46,20 +46,20 @@ row! {
 }
 
 /// Whoever hasn't said when they were born counts as grown up, unless they
-/// have a guardian.
+/// have a guardian. A bot is held to what its owner is.
 const LIMITS: Query = Query {
     name: "limits",
     sql: concat!(
         "
-SELECT u.id AS whose, guarded AND coalesce(l.can_add_friends, true) AS can_add_friends, guarded AND coalesce(l.can_remove_friends, true) AS can_remove_friends,
+SELECT who.id AS whose, guarded AND coalesce(l.can_add_friends, true) AS can_add_friends, guarded AND coalesce(l.can_remove_friends, true) AS can_remove_friends,
   guarded AND coalesce(l.allow_voice, true) AS allow_voice, guarded AND coalesce(l.allow_video, true) AS allow_video,
   guarded AND coalesce(l.allow_stream, true) AS allow_stream, guarded AND coalesce(l.allow_create_guild, true) AS allow_create_guild,
   guarded AND coalesce(l.allow_join_guilds, true) AS allow_join_guilds, guarded AND coalesce(l.allow_messaging, true) AS allow_messaging,
   CASE WHEN guarded THEN coalesce(l.dm_policy, 'friends') ELSE 'none' END AS dm_policy, NOT guarded OR coalesce(l.filter_profanity, true) AS filter_profanity
-FROM users u
+FROM users who JOIN users u ON u.id = coalesce(who.bot_owner_id, who.id)
 CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM parent_child_links WHERE child_id = u.id AND status = 'active') AS guarded) x
 LEFT JOIN child_restrictions l ON l.child_id = u.id
-WHERE u.id = ANY($1) AND ",
+WHERE who.id = ANY($1) AND ",
         grown_up!("u"),
         " IS NOT TRUE AND (guarded OR u.date_of_birth IS NOT NULL)"
     ),
@@ -69,10 +69,6 @@ WHERE u.id = ANY($1) AND ",
 pub async fn limits(db: &Connection, people: &[Id]) -> Result<HashMap<Id, Limits>, Failed> {
     let found: Vec<Limits> = db.all(&LIMITS, [(&people, Type::INT8_ARRAY)]).await?;
     Ok(found.into_iter().map(|l| (l.whose, l)).collect())
-}
-
-row! {
-    struct Friend { id: Id }
 }
 
 const FRIENDS: Query = Query {
@@ -87,7 +83,7 @@ pub async fn kept_apart(db: &Connection, me: Id, others: &[Id]) -> Result<HashSe
     }
     let everyone = [others, &[me]].concat();
     let (limits, friends) = try_join!(limits(db, &everyone), db.all(&FRIENDS, [(&me, Type::INT8), (&others, Type::INT8_ARRAY)]))?;
-    let friends: HashSet<Id> = friends.into_iter().map(|f: Friend| f.id).collect();
+    let friends: Vec<Id> = friends;
     let apart = |other: &Id| {
         let policies = [limits.get(&me), limits.get(other)].into_iter().flatten();
         let allowed = |l: &Limits| l.dm_policy == "all" || l.dm_policy == "friends" && friends.contains(other);
@@ -119,7 +115,8 @@ pub async fn guardians(db: &Connection, people: &[Id]) -> Result<Guardians, Fail
 
 impl Guardians {
     /// A guardian reads what their child writes, so the two others can't have
-    /// it encrypted. The two may if one of them is the guardian.
+    /// it encrypted. The two may if one of them is the guardian. Someone whose
+    /// peer has left the DM is asked about alone, as both.
     pub fn read_along(&self, a: Id, b: Id) -> bool {
         let someone_else = |child: Id, other: Id| self.0.get(&child).is_some_and(|links| links.iter().all(|l| l.guardian != other));
         someone_else(a, b) || someone_else(b, a)
@@ -156,7 +153,7 @@ mod tests {
     #[test]
     fn a_guardian_is_the_only_one_to_talk_to_in_secret() {
         let guardians = Guardians(HashMap::from([(Id(1), vec![Link { child: Id(1), guardian: Id(8) }, Link { child: Id(1), guardian: Id(9) }])]));
-        for (a, b, expected) in [(1, 2, true), (1, 8, false), (9, 1, false), (8, 9, false), (2, 3, false)] {
+        for (a, b, expected) in [(1, 2, true), (1, 8, false), (9, 1, false), (8, 9, false), (2, 3, false), (1, 1, true), (2, 2, false)] {
             assert_eq!(guardians.read_along(Id(a), Id(b)), expected, "{a} {b}");
             assert_eq!(guardians.read_along(Id(b), Id(a)), expected, "{b} {a}");
         }

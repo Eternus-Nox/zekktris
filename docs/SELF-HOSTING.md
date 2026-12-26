@@ -13,7 +13,8 @@ One `docker compose` stack:
 | Service | What it is |
 | --- | --- |
 | `proxy` | Caddy — serves the web app + API, and gets HTTPS automatically |
-| `api` | the Zekktris server (REST + realtime gateway) |
+| `api` | the Zekktris server |
+| `gateway` | the apps' live connections ([`RUST.md`](RUST.md)) |
 | `db` | Postgres 16 |
 | `cache` | Redis 7 |
 | `livekit` | voice/video SFU (bundled, on by default) |
@@ -332,6 +333,10 @@ phones notifications only arrive while the app is open.
 ./scripts/update.sh           # back up, pull, rebuild, health-gate, roll back on failure
 ./scripts/update.sh --to 3d47c852   # that version instead of the latest: the way back
 ```
+
+Once, at the end of the first update that knows how, the server switches to Rust as
+far as that is ready. It says so, takes a few minutes longer, and goes back by itself
+if something doesn't come up: [`RUST.md`](RUST.md).
 
 Migrations run automatically on API boot and are **not** undone by a rollback —
 the pre-update backup is there in case the previous version can't run on them.

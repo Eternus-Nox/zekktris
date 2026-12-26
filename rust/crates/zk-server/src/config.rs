@@ -1,7 +1,10 @@
 //! Settings, from the environment. Node starts this program and hands on its
 //! own; the names are the same, and Node has looked at the values.
 
+use crate::files::Uploads;
+use crate::{livekit, push};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use zk_core::log::Level;
 use zk_core::settings::Settings;
 use zk_core::{db, redis};
@@ -29,6 +32,19 @@ pub struct AppConfig {
     pub registration: String,
     pub source_code: String,
     pub development: bool,
+    /// The one its ids have, if whoever runs it chose that.
+    pub nodes_number: Option<u64>,
+    pub push: push::Settings,
+    pub livekit: Option<livekit::Settings>,
+    /// A file with certificates of whoever else is to be believed, as Node
+    /// takes it.
+    pub trusted: Option<String>,
+    pub uploads: Uploads,
+    /// The program that makes pictures smaller.
+    pub media: PathBuf,
+    /// Whether our answers are compared with Node's (proof.rs). Always, but in
+    /// a twin run, which is to see ours.
+    pub watched: bool,
 }
 
 /// Secrets stay out of whatever prints this.
@@ -68,6 +84,18 @@ impl AppConfig {
             registration: s.text("ALLOW_REGISTRATION").unwrap_or("open".into()),
             source_code: s.text("SOURCE_CODE_URL").unwrap_or("https://github.com/Eternus-Nox/zekktris".into()),
             development: s.text("NODE_ENV").is_none_or(|v| v == "development"),
+            nodes_number: s.text("WORKER_ID").and_then(|v| v.parse().ok()),
+            push: push::Settings::read(s),
+            livekit: livekit::Settings::read(s),
+            trusted: s.text("NODE_EXTRA_CA_CERTS"),
+            uploads: Uploads {
+                folder: s.text("UPLOAD_DIR").unwrap_or("/data/uploads".into()).into(),
+                most: s.number("MAX_UPLOAD_SIZE_MB", 100, 1, 10_000),
+                most_of_a_film: s.number("MAX_VIDEO_UPLOAD_SIZE_MB", 0, 0, 10_000),
+                most_in_a_message: s.number("MAX_FILES_PER_MESSAGE", 10, 1, 100),
+            },
+            media: s.text("ZK_MEDIA").unwrap_or("/usr/local/bin/zk-media".into()).into(),
+            watched: s.text("RUST_PROOF").as_deref() != Some("off"),
             database: database?,
             redis: redis?,
         })
@@ -84,7 +112,7 @@ mod tests {
         assert_eq!((config.listen, config.node.to_string()), (("0.0.0.0".into(), 3000), "127.0.0.1:3001".into()));
         assert!(!config.behind_proxy);
         let bad = Config::read(|n| Some(format!("{n}?"))).unwrap_err();
-        assert_eq!(bad.len(), 5, "{bad:?}");
+        assert_eq!(bad.len(), 8, "{bad:?}");
     }
 
     #[test]

@@ -1,10 +1,11 @@
 # The whole server in Rust
 
 How the API (`apps/api`, about 69,000 lines of TypeScript, 323 routes) moves to
-Rust, one step at a time, while people use it. Pictures (`crates/zk-media`) are
-done. The gateway (`crates/zk-gateway`) is written, and so are the frame
-(`crates/zk-server`) and steps 1 and 2, which are the 57 routes that only read:
-the twin run finds no difference, whether they are answered there or passed on.
+Rust, one step at a time, while people use it. Pictures (`crates/zk-media`), the
+gateway (`crates/zk-gateway`), the frame (`crates/zk-server`) and steps 1 to 6 are
+done: 181 routes. The twin run finds no difference, whether a route is answered
+there or passed on. How the owner of a server switches between the two:
+[`docs/RUST.md`](../../docs/RUST.md).
 
 Three documents belong to this plan. Whoever ports something reads the parts that
 concern it first:
@@ -54,7 +55,8 @@ the update script, the health check and the way back stay as they are.
   and stops it before it stops itself. If it isn't there, or ends five times
   within ten minutes, Node takes `PORT` and answers everything.
 - **One setting**, `RUST_AREAS`, says what Rust answers: names of areas, `all`, or
-  `none` for passing on alone. Empty: Node alone, on `PORT`, as before. Otherwise
+  `none` for passing on alone. Empty or `off`: Node alone, on `PORT`, as before
+  (empty also means that nobody has decided yet, and an update does). Otherwise
   Node listens on the next port, on 127.0.0.1 only, and gives `PORT` to zk-server.
   It needs the Rust gateway: a Node that holds the connections would miss the
   changes of rights that another program makes.
@@ -65,14 +67,19 @@ the update script, the health check and the way back stay as they are.
   so in `X-Real-IP`. Node believes that on the port only zk-server can reach.
 - **Quiet connections**: Caddy ends one after 2 minutes, zk-server after 2.5, so
   that nobody sends on a line that is just being closed. To Node it uses one for
-  4 seconds at most, because Node ends them after 5.
+  1 second at most: Node ends them after 5, and sees what comes just then too
+  late. And who takes nothing of an answer for five minutes is let go (`stuck.rs`).
 - **An upload that Node refuses early** is read on for half a second or 64 MB, as
   Node does, or the phone would never hear why.
 - **Caddy** knows one address, as before. A connection that is refused is tried
   again for two seconds (`lb_try_duration`): by then zk-server is back, or Node
   has the port. A write is never sent twice once a connection was made. A read
   that fails in Rust, or takes longer than five seconds, is asked again at Node
-  and logged.
+  and logged, and so is a write that failed before anything was changed
+  (`counting_changes` in `zk-core/src/db.rs`).
+- **Postgres**: 4 connections that all reading shares, 8 for one transaction each,
+  2 for changes of one statement, 2 for searches (`app.rs`). Nothing that waits for
+  a lock belongs on a shared one: everybody behind it would wait too.
 - **Ids**: Node makes them with worker numbers 0 to 511, Rust with 512 to 1023.
 - **Events**: one queue and one Redis connection for all of zk-server, own sender
   id, own counter, a tick every five seconds and a last word when it stops, as the
@@ -144,6 +151,15 @@ async fn add(cx: &Cx, me: Caller) -> Answer {
   form of zod 4's issues. The answer's `message` is that of the first one.
   `cx.form()` takes uploads and writes files to disk, after the rights were
   checked.
+- **What comes from outside is copied into one piece** (`all_of` in `upload.rs`),
+  never kept as it came: each piece keeps the whole buffer that it was read into,
+  and whoever sends one byte at a time would have 8 KB kept for each.
+- **Nobody waits for what one person asked for.** Of each person four changes are
+  worked on at a time, the others wait for their turn (`routes!` sees to it), and
+  20 uploads. What reads or deletes a lot has a connection of its own, or a lane in
+  which there is one at a time (`turns.rs`).
+- **A limit counts a request once**, also when Node answers it in the end: what was
+  counted here is taken back before Node is asked (`Counted` in `limits.rs`).
 - **SQL is written out**, one `const` with a name per statement, close to where
   it is used. Where the fields that were sent decide what is changed, one small
   helper joins `column = $n` from names in the code. Nothing that comes from
@@ -222,10 +238,12 @@ const once: Story = {
   ones, with a reason. What turns out to be a fault of Node is fixed in Node too,
   as long as both run.
 
-Rows that earlier versions left in a real database are in no story. So the steps
-that only read go through one more gate on the live server: Node answers, zk-server
-works out its own answer beside it for a sample of requests, and only the route,
-the status and the place in the JSON of a difference are logged.
+Rows that earlier versions left in a real database are in no story. So there is one
+more gate on every live server (`proof.rs`): Node is asked as well for what only
+reads, until 100 answers in a row were the same and then for every fiftieth. If the
+two differ, the client gets Node's, and only the route and the place in the JSON are
+logged. A route that goes wrong three times is left to Node for an hour.
+`/health/rust` says how it goes; scripts/doctor.sh and scripts/rust.sh read that.
 
 ## Order
 

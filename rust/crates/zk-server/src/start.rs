@@ -15,6 +15,12 @@ const PATIENCE: Duration = Duration::from_secs(8);
 
 /// The exit code.
 pub fn run() -> i32 {
+    // A test that forgot it would send its made-up notifications to Apple.
+    #[cfg(not(feature = "stand-in"))]
+    if std::env::var_os("ZK_STAND_IN").is_some() {
+        eprintln!("✗ Tests need zk-server built with --features stand-in");
+        return 1;
+    }
     let config = match Config::read(|name| std::env::var(name).ok()) {
         Ok(config) => config,
         Err(problems) => {

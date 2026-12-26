@@ -79,7 +79,7 @@ native APNs/PushKit notifications.
 | Auth | JWT (HS256) + `scrypt` password hashing, passkeys |
 | Validation | Zod (shared client/server schemas) |
 | Reverse proxy | Caddy (auto-TLS) |
-| Pictures | `zk-media`, our own program in Rust ([`rust/`](./rust)) |
+| Live connections, more than half of the API, pictures | Our own programs in Rust ([`rust/`](./rust), [`docs/RUST.md`](./docs/RUST.md)) |
 | Web client | React 19 + Vite + Tailwind, `livekit-client`, `virtua` |
 | iOS client | Native SwiftUI (URLSession + WebSocket + LiveKit Swift SDK) |
 | Desktop client | Electron thin shell |
@@ -101,7 +101,7 @@ zekktris/
 │   └── tsconfig/           # shared TS configs
 ├── ios-native/            # native SwiftUI iOS client (see its README)
 ├── desktop/               # Electron desktop shell
-├── rust/                  # our own programs in Rust: zk-media (pictures), zk-gateway, zk-server
+├── rust/                  # our own programs in Rust: zk-server (API), zk-gateway (live connections), zk-media
 ├── ops/
 │   ├── Dockerfile.api      # multi-stage: our Rust programs → one bundled file → Node
 │   ├── Dockerfile.web      # multi-stage: vite build → Caddy with SPA baked in
@@ -113,7 +113,7 @@ zekktris/
 │   ├── doctor.sh / agent.sh    # health check; host runner for admin buttons
 │   └── generate-secrets.sh # writes .env with fresh JWT/DB/LiveKit secrets
 ├── install.sh             # guided installer (domain, bare IP, or LAN)
-├── docker-compose.yml     # 5 services: proxy, api, db, cache, livekit
+├── docker-compose.yml     # 6 services: proxy, api, gateway, db, cache, livekit
 ├── .env.example
 └── ARCHITECTURE.md
 ```
@@ -205,12 +205,13 @@ connection.
 
 ## Deploying
 
-The repo ships a 5-service `docker-compose.yml`:
+The repo ships a 6-service `docker-compose.yml`:
 
 | Service | Image / Build | Public? | Purpose |
 |---|---|---|---|
 | `proxy` | `ops/Dockerfile.web` (Caddy + SPA bundle) | yes (80/443 or 5550/5551) | TLS, reverse-proxies `/api`, `/cdn`, `/gateway`, `/livekit`, `/health`; serves the SPA |
-| `api`   | `ops/Dockerfile.api` (Node) | no | REST + WebSocket gateway; runs migrations + startup checks before binding |
+| `api`   | `ops/Dockerfile.api` (Rust in front of Node) | no | REST API; runs migrations + startup checks before binding |
+| `gateway` | `ops/Dockerfile.gateway` (Rust) | no | The apps' live connections ([`docs/RUST.md`](./docs/RUST.md)) |
 | `db`    | `postgres:16-alpine` | no | Primary data store; schema auto-migrated on api boot |
 | `cache` | `redis:7-alpine` | no | Cross-replica gateway event bus + session-revocation blacklist (fail-soft) |
 | `livekit` | `livekit/livekit-server` | host network | Bundled SFU for voice/video (or point at LiveKit Cloud) |

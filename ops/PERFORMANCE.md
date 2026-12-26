@@ -5,21 +5,13 @@ images, code-split routes, immutable CDN caching) is already tuned. The
 levers below are infrastructure-side and most benefit from being matched
 to your actual hardware and traffic.
 
-## 1. Prepared statements (free query speedup)
+## 1. Connections to Postgres
 
-`DB_PREPARED` (api env, default `false`). Prepared statements cache query
-plans on the Postgres connection. They're disabled by default because
-pgBouncer in transaction-pooling mode doesn't support them.
-
-**The default compose setup connects the api directly to Postgres (no
-pgBouncer), so you can turn this on:**
-
-```env
-DB_PREPARED=true
-```
-
-Only keep it `false` if you put pgBouncer (transaction mode) between the
-api and Postgres.
+What runs in Rust (see [`docs/RUST.md`](../docs/RUST.md)) prepares its
+statements, so that Postgres plans each only once. It notices by itself
+when there is a pooler like pgBouncer in between, and then doesn't. There
+is nothing to set: `DB_PREPARED` changes nothing, because the part in Node
+never prepares.
 
 `DB_POOL_MAX` (default `10`) sizes the connection pool — raise it for a
 busy instance with many concurrent requests.

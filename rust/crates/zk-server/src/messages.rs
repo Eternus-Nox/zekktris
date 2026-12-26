@@ -5,11 +5,13 @@ use crate::app::App;
 use crate::lists::{distinct, grouped, unless_none};
 use crate::people::{PublicUser, people};
 use crate::pictures::Pictures;
+use crate::rights::Place;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::try_join;
+use zk_core::bus::Audience;
 use zk_core::db::{Connection, Failed, Json, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
@@ -17,7 +19,7 @@ use zk_core::row;
 row! {
     /// What the database says of a message by itself. The fields without a
     /// name in the apps are for us.
-    #[derive(Debug, Serialize)]
+    #[derive(Debug, Clone, Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Stored {
         pub id: Id,
@@ -30,7 +32,7 @@ row! {
         pinned: bool,
         edited_at: Option<Millis>,
         mentions_everyone: bool,
-        mentioned_user_ids: Vec<Id>,
+        pub mentioned_user_ids: Vec<Id>,
         mentioned_role_ids: Vec<Id>,
         embeds: Option<Json>,
         sticker_id: Option<Id>,
@@ -47,6 +49,9 @@ row! {
         pub unseen: bool,
         #[serde(skip)]
         expires_at: Option<Millis>,
+        /// The token its author sent it with.
+        #[serde(skip)]
+        client_nonce: Option<String>,
         /// Its reader lets the author know when they got and read it. Never in
         /// a group: nobody could say whose time it is.
         #[serde(skip)]
@@ -79,9 +84,10 @@ macro_rules! there {
     };
 }
 
-/// The statement for [`Stored`] rows, around one that picks some of `messages`;
-/// `$more` is what is to come after the columns. What a forward says is the
-/// copy taken when it was made (see [`Forward`]).
+/// The statement for [`Stored`] rows, around one that picks some of `messages`,
+/// or changes them and returns them; `$more` is what is to come after the
+/// columns. What a forward says is the copy taken when it was made (see
+/// [`Forward`]).
 #[macro_export]
 macro_rules! stored_messages {
     ($picked:expr, $order:literal) => {
@@ -89,13 +95,16 @@ macro_rules! stored_messages {
     };
     ($picked:expr, $order:literal, $more:literal) => {
         concat!(
-            "SELECT m.id, m.channel_id, m.author_id, m.type::text AS kind, m.content, m.reply_to_id, m.pinned, m.edited_at, m.mentions_everyone,
+            "WITH m AS (",
+            $picked,
+            ")
+SELECT m.id, m.channel_id, m.author_id, m.type::text AS kind, m.content, m.reply_to_id, m.pinned, m.edited_at, m.mentions_everyone,
   ARRAY(SELECT user_id FROM message_user_mentions WHERE message_id = m.id ORDER BY user_id) AS mentioned_user_ids,
   ARRAY(SELECT role_id FROM message_role_mentions WHERE message_id = m.id ORDER BY role_id) AS mentioned_role_ids,
   m.embeds, m.sticker_id, m.forwarded_from_message_id, m.webhook_id, m.author_override_name, m.author_override_avatar,
   CASE WHEN reader.tells THEN m.delivered_at END AS delivered_at,
   CASE WHEN reader.tells THEN m.viewed_at END AS viewed_at,
-  m.expire_after_seconds, m.metadata, m.created_at, m.viewed_at IS NULL AS unseen, m.expires_at, reader.tells, poll.id AS poll_id,
+  m.expire_after_seconds, m.metadata, m.created_at, m.viewed_at IS NULL AS unseen, m.expires_at, m.client_nonce, reader.tells, poll.id AS poll_id,
   source.author_id AS source_author_id, source.channel_id AS source_channel_id,
   place.name AS source_channel_name, place.type::text AS source_channel_kind,
   source.id IS NOT NULL AND ",
@@ -105,9 +114,7 @@ macro_rules! stored_messages {
   coalesce(m.forwarded_created_at, source.created_at, m.created_at) AS source_created_at",
             $more,
             "
-FROM (",
-            $picked,
-            ") m
+FROM m
 LEFT JOIN polls poll ON poll.message_id = m.id
 LEFT JOIN messages source ON source.id = m.forwarded_from_message_id
 LEFT JOIN channels place ON place.id = source.channel_id
@@ -135,15 +142,21 @@ pub struct Message {
     sticker: Option<Arc<Sticker>>,
     forwarded_from: Option<Forward>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<Option<Millis>>,
 }
 
 impl Message {
-    /// Says when it disappears. That tells its author when it was read, so
-    /// they hear it only from a reader who lets them know.
-    pub fn with_expiry(self, me: Id) -> Message {
-        let shown = self.stored.author_id != Some(me) || self.stored.tells;
-        Message { expires_at: shown.then_some(self.stored.expires_at), ..self }
+    /// What only the one asking is told: on their own message, the token they
+    /// sent it with, by which an app that never heard back from a send knows it
+    /// has arrived; and when it disappears. That tells its author when it was
+    /// read, so they hear it only from a reader who lets them know.
+    pub fn asked_by(mut self, me: Id) -> Message {
+        let own = self.stored.author_id == Some(me);
+        self.nonce = self.stored.client_nonce.take().filter(|_| own);
+        self.expires_at = (!own || self.stored.tells).then_some(self.stored.expires_at);
+        self
     }
 }
 
@@ -338,7 +351,7 @@ pub async fn messages(app: &App, db: &Connection, rows: Vec<Stored>, me: Id) -> 
         .map(|mut m| {
             let pictures = &app.pictures;
             m.author_override_avatar = m.author_override_avatar.and_then(|a| pictures.address(&a));
-            m.embeds = m.embeds.map(|e| embeds(&e, pictures)).transpose().map_err(|e| Failed { query: "embeds", code: e.to_string() })?;
+            m.embeds = m.embeds.map(|e| embeds(&e, pictures)).transpose().map_err(|_| Failed { query: "embeds", code: "of another shape".into() })?;
             Ok(Message {
                 author: person(m.author_id),
                 attachments: files(m.id),
@@ -354,11 +367,90 @@ pub async fn messages(app: &App, db: &Connection, rows: Vec<Stored>, me: Id) -> 
                     created_at: m.source_created_at,
                     deleted: !m.source_live,
                 }),
+                nonce: None,
                 expires_at: None,
                 stored: m,
             })
         })
         .collect()
+}
+
+const ONE: Query = Query {
+    name: "one message",
+    sql: stored_messages!(concat!("SELECT * FROM messages WHERE channel_id = $1 AND id = $2 AND ", there!("messages")), "m.id"),
+};
+
+pub async fn stored(db: &Connection, channel: Id, message: Id) -> Result<Option<Stored>, Failed> {
+    db.one(&ONE, [(&channel, Type::INT8), (&message, Type::INT8)]).await
+}
+
+/// A message that we write, about something its author did.
+pub struct Notice<'a> {
+    pub channel: Id,
+    pub author: Id,
+    pub kind: &'a str,
+    /// Apps that don't know the kind show this.
+    pub text: &'a str,
+    /// From this the others make a text of their own.
+    pub about: Option<Json>,
+}
+
+const WRITE: Query = Query {
+    name: "write a notice",
+    sql: stored_messages!(
+        "INSERT INTO messages (id, channel_id, author_id, type, content, metadata) VALUES ($1, $2, $3, $4::text::message_type, $5, $6) RETURNING *",
+        "m.id"
+    ),
+};
+
+/// Nobody hears of it until it was [`posted`], after the commit.
+pub async fn write(app: &App, tx: &Connection, n: &Notice<'_>) -> Result<Stored, Failed> {
+    let id = app.ids.next();
+    let written = [
+        (&id as _, Type::INT8),
+        (&n.channel as _, Type::INT8),
+        (&n.author as _, Type::INT8),
+        (&n.kind as _, Type::TEXT),
+        (&n.text as _, Type::TEXT),
+        (&n.about as _, Type::JSONB),
+    ];
+    Ok(tx.one(&WRITE, written).await?.expect("an INSERT returns its row"))
+}
+
+/// Tells whoever sees its channel.
+pub async fn posted(app: &App, db: &Connection, to: &Audience, message: Stored) -> Result<(), Failed> {
+    for message in messages(app, db, vec![message], Id(0)).await? {
+        app.publish("MESSAGE_CREATE", to, &message);
+    }
+    Ok(())
+}
+
+const LAST: Query =
+    Query { name: "move on the last message", sql: "UPDATE channels SET last_message_id = greatest(coalesce(last_message_id, 0), $2) WHERE id = $1" };
+
+const READ: Query = Query {
+    name: "whoever writes has read",
+    sql: "
+INSERT INTO read_states AS mark (user_id, channel_id, last_message_id, mention_count) VALUES ($1, $2, $3, 0)
+ON CONFLICT (user_id, channel_id) DO UPDATE SET
+  last_message_id = greatest(mark.last_message_id, excluded.last_message_id), mention_count = 0, updated_at = $4",
+};
+
+/// The newest one of its channel, and its author has read up to there. Never
+/// back: of two who write at once, the later one may be here first.
+pub async fn is_last(tx: &Connection, channel: Id, message: Id, author: Id) -> Result<(), Failed> {
+    tx.run(&LAST, [(&channel, Type::INT8), (&message, Type::INT8)]).await?;
+    tx.run(&READ, [(&author, Type::INT8), (&channel, Type::INT8), (&message, Type::INT8), (&Millis::now(), Type::TIMESTAMPTZ)]).await
+}
+
+/// Tells everyone in its channel that something about a message has changed.
+/// Not if it is gone meanwhile: the apps would show it again.
+pub async fn tell_how_it_looks(app: &App, db: &Connection, place: &Place, message: Id) -> Result<(), Failed> {
+    let stored = stored(db, place.id, message).await?;
+    if let Some(message) = messages(app, db, stored.into_iter().collect(), Id(0)).await?.first() {
+        app.publish("MESSAGE_UPDATE", &place.audience(), message);
+    }
+    Ok(())
 }
 
 /// A preview of a link, or what a webhook made. Whatever isn't there becomes

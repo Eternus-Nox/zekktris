@@ -3,9 +3,11 @@
 
 use hyper::StatusCode;
 use serde::Serialize;
+use serde_json::json;
 use std::time::Duration;
-use zk_core::db::Failed;
+use zk_core::db::{Failed, Millis};
 use zk_core::json::Object;
+use zk_core::time;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -16,13 +18,25 @@ pub struct Refusal {
     details: Option<String>,
     /// Seconds until it is worth trying again.
     pub wait: Option<u64>,
-    /// What went wrong on our side. For the log, never for the apps.
-    pub fault: Option<String>,
+    pub fault: Option<Fault>,
+}
+
+/// What went wrong on our side. For the log, never for the apps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    pub why: String,
+    /// It has nothing to do with what was asked, and Node would fare no better.
+    pub passes: bool,
 }
 
 impl Refusal {
     fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Refusal {
         Refusal { status, code, message: message.into(), details: None, wait: None, fault: None }
+    }
+
+    /// With something for the apps to go by.
+    pub fn with(self, details: serde_json::Value) -> Refusal {
+        Refusal { details: Some(details.to_string()), ..self }
     }
 
     pub fn body(&self) -> String {
@@ -65,6 +79,45 @@ pub fn missing_permission(names: &[&str]) -> Refusal {
     Refusal { details, ..Refusal::new(StatusCode::FORBIDDEN, "MISSING_PERMISSIONS", "Missing required permissions") }
 }
 
+/// On the whole site, not in one server.
+pub fn muted(until: Option<Millis>) -> Refusal {
+    let (message, until) = match until {
+        Some(Millis(at)) => (format!("You're muted until {} and can't post or talk.", time::in_words(at)), format!(r#""{}""#, time::iso(at))),
+        None => ("You're muted and can't post or talk.".to_owned(), "null".to_owned()),
+    };
+    Refusal { details: Some(format!(r#"{{"until":{until}}}"#)), ..Refusal::new(StatusCode::FORBIDDEN, "INSTANCE_MUTED", message) }
+}
+
+/// By a moderator, in one server.
+pub fn timed_out(until: Millis) -> Refusal {
+    Refusal::new(StatusCode::FORBIDDEN, "TIMED_OUT", "You have been timed out in this server").with(json!({ "until": until }))
+}
+
+/// For what their guardian keeps them from; without one, a child can do next
+/// to nothing. The apps have a page about each of `what`.
+pub fn by_guardian(message: &str, what: &str) -> Refusal {
+    forbidden(message).with(json!({ "supervisionRestricted": what }))
+}
+
+/// Someone who has yet to agree to the rules of the server.
+pub fn rules_first() -> Refusal {
+    Refusal::new(StatusCode::FORBIDDEN, "PENDING_ACKNOWLEDGMENT", "You need to acknowledge the server rules first")
+}
+
+pub fn conflict(message: &str) -> Refusal {
+    Refusal::new(StatusCode::CONFLICT, "CONFLICT", message)
+}
+
+/// For a statement that fails when there is something of that name already.
+pub fn taken(message: String) -> impl FnOnce(Failed) -> Refusal {
+    move |failed| if failed.is_taken() { conflict(&message) } else { failed.into() }
+}
+
+/// Whoever runs this server has to set it up first.
+pub fn unavailable(message: &str) -> Refusal {
+    Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", message)
+}
+
 /// `Channel` becomes "Channel not found".
 pub fn not_found(what: &str) -> Refusal {
     Refusal::new(StatusCode::NOT_FOUND, "NOT_FOUND", format!("{what} not found"))
@@ -76,10 +129,27 @@ pub fn too_often(wait: Duration) -> Refusal {
     Refusal { details, wait: Some(seconds.max(1)), ..Refusal::new(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", "Too many requests") }
 }
 
+pub fn too_large() -> Refusal {
+    larger("Request body too large")
+}
+
+/// Than something may be.
+pub fn larger(message: &str) -> Refusal {
+    Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", message)
+}
+
+/// A step on the way to a value: its name, or its place in a list.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(untagged)]
+pub enum Step {
+    Name(&'static str),
+    At(usize),
+}
+
 /// One thing wrong with what was sent, as zod says it.
 #[derive(Debug, Serialize)]
 pub struct Issue {
-    pub path: Vec<&'static str>,
+    pub path: Vec<Step>,
     pub message: String,
     pub code: &'static str,
 }
@@ -92,8 +162,13 @@ pub fn validation(issues: &[Issue]) -> Refusal {
 }
 
 pub fn internal(fault: impl ToString) -> Refusal {
-    let fault = Some(fault.to_string());
-    Refusal { fault, ..Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", "Internal server error") }
+    Fault { why: fault.to_string(), passes: false }.into()
+}
+
+impl From<Fault> for Refusal {
+    fn from(fault: Fault) -> Refusal {
+        Refusal { fault: Some(fault), ..Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", "Internal server error") }
+    }
 }
 
 impl From<Failed> for Refusal {
@@ -101,7 +176,9 @@ impl From<Failed> for Refusal {
         match failed.code.as_str() {
             // A zero byte in a text, which Postgres can't hold.
             "22021" | "22P05" => bad_request("This text cannot be stored"),
-            _ => internal(failed),
+            // What it belongs to went a moment ago.
+            "23503" => Refusal::new(StatusCode::NOT_FOUND, "NOT_FOUND", "This was just deleted"),
+            _ => Fault { why: failed.to_string(), passes: failed.passes() }.into(),
         }
     }
 }
@@ -118,9 +195,15 @@ mod tests {
         assert_eq!(wait.body(), r#"{"error":{"code":"RATE_LIMITED","message":"Too many requests","details":{"retryAfterSeconds":2}}}"#);
         assert_eq!((wait.wait, too_often(Duration::ZERO).wait), (Some(2), Some(1)));
         assert_eq!(not_found("Channel").body(), r#"{"error":{"code":"NOT_FOUND","message":"Channel not found"}}"#);
+        assert_eq!(
+            muted(Some(Millis(1_797_942_752_776))).body(),
+            r#"{"error":{"code":"INSTANCE_MUTED","message":"You're muted until Tue, 22 Dec 2026 12:32:32 GMT and can't post or talk.","details":{"until":"2026-12-22T12:32:32.776Z"}}}"#
+        );
         // What a query failed with is for the log alone.
         let failed = Refusal::from(Failed { query: "rights", code: "57014".into() });
-        assert_eq!(failed.fault.as_deref(), Some("rights: 57014"));
+        assert_eq!(failed.fault, Some(Fault { why: "rights: 57014".into(), passes: true }));
         assert_eq!(failed.body(), r#"{"error":{"code":"INTERNAL","message":"Internal server error"}}"#);
+        let gone = Refusal::from(Failed { query: "make a role", code: "23503".into() });
+        assert_eq!((gone.status, gone.fault), (StatusCode::NOT_FOUND, None));
     }
 }

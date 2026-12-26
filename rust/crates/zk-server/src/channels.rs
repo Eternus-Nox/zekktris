@@ -8,26 +8,26 @@ use zk_core::row;
 
 row! {
     /// Of a server. A DM has more.
-    #[derive(Debug, Serialize)]
+    #[derive(Debug, Clone, Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Channel {
         pub id: Id,
         #[serde(rename = "type")]
         pub kind: String,
-        guild_id: Option<Id>,
-        parent_id: Option<Id>,
+        pub guild_id: Option<Id>,
+        pub parent_id: Option<Id>,
         name: Option<String>,
         topic: Option<String>,
-        position: i32,
+        pub position: i32,
         nsfw: bool,
         rate_limit_per_user: i32,
         voice_disabled: bool,
         last_message_id: Option<Id>,
         parent_message_id: Option<Id>,
-        thread_archived_at: Option<Millis>,
+        pub thread_archived_at: Option<Millis>,
         thread_last_activity_at: Option<Millis>,
         thread_auto_archive_minutes: Option<i32>,
-        thread_resolved_at: Option<Millis>,
+        pub thread_resolved_at: Option<Millis>,
         link_url: Option<String>,
         created_at: Millis,
         /// Not everyone may do the same in it. Only the list of a server says so.

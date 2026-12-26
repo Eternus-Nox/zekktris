@@ -6,17 +6,28 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Only for the twin run (apps/api/twin): what goes out reaches its stand-in.
+stand-in = []
+
 [dependencies]
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
 hmac = "0.13.0"
 http-body-util = "0.1.5"
-hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+memchr = "2.8.4"
 mimalloc = { version = "0.1.52", default-features = false }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = "0.11.3"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util", "io-std"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util", "io-std", "fs", "process"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 url = "2.5.9"
+webpki-roots = "1.0.12"
 zk-core = { path = "../zk-core" }

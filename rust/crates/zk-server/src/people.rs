@@ -1,9 +1,14 @@
 //! People, as others see them.
 
+use crate::app::App;
 use crate::lists::unless_none;
+use crate::refusal::{Refusal, not_found};
 use serde::Serialize;
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::try_join;
+use zk_core::bus::Audience;
 use zk_core::db::{Connection, Failed, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
@@ -84,4 +89,61 @@ macro_rules! perks {
 pub async fn people(db: &Connection, ids: &[Id]) -> Result<HashMap<Id, Arc<PublicUser>>, Failed> {
     let found: Vec<PublicUser> = unless_none(ids, db.all(&PEOPLE, [(&ids, Type::INT8_ARRAY)])).await?;
     Ok(found.into_iter().map(|p| (p.id, Arc::new(p))).collect())
+}
+
+const PERSON: Query = Query { name: "is there such a person", sql: "SELECT 1 FROM users WHERE id = $1" };
+
+pub async fn must_exist(db: &Connection, who: Id) -> Result<(), Refusal> {
+    if db.any(&PERSON, [(&who, Type::INT8)]).await? { Ok(()) } else { Err(not_found("User")) }
+}
+
+row! {
+    struct Around { guild_ids: Vec<Id>, user_ids: Vec<Id> }
+}
+
+const AROUND: Query = Query {
+    name: "who sees a profile",
+    sql: "
+SELECT ARRAY(SELECT guild_id FROM guild_members WHERE user_id = $1 ORDER BY 1) AS guild_ids,
+  $1 || ARRAY(
+    SELECT theirs.user_id FROM dm_recipients mine JOIN dm_recipients theirs ON theirs.channel_id = mine.channel_id AND theirs.user_id <> $1
+    WHERE mine.user_id = $1
+    UNION SELECT target_id FROM relationships WHERE user_id = $1 AND type = 'friend' ORDER BY 1
+  ) AS user_ids",
+};
+
+/// Tells everyone who may have someone's profile on their screen: their other
+/// devices, their servers, whoever they have a DM with, and their friends.
+pub async fn profile_changed(app: &App, db: &Connection, who: Id) -> Result<(), Failed> {
+    let alone = [who];
+    let (around, mut people) = try_join!(db.one(&AROUND, [(&who, Type::INT8)]), people(db, &alone))?;
+    if let (Some(Around { guild_ids, user_ids }), Some(user)) = (around, people.remove(&who)) {
+        let now = json!({ "user": {
+            "id": user.id,
+            "username": user.username,
+            "display_name": user.display_name,
+            "avatar_url": user.avatar_url,
+            "banner_url": user.banner_url,
+            "bio": user.bio,
+            "custom_status": user.custom_status,
+            "custom_status_emoji": user.custom_status_emoji,
+            "custom_status_expires_at": user.custom_status_expires_at,
+            "status": user.status,
+        } });
+        app.publish("USER_UPDATE", &Audience::MultiUser { guild_ids, user_ids }, &now);
+    }
+    Ok(())
+}
+
+row! {
+    struct Name { name: String }
+}
+
+const NAME: Query =
+    Query { name: "what someone is called", sql: "SELECT coalesce(nullif(display_name, ''), username) AS name FROM users WHERE id = $1" };
+
+/// To be said of them in a text.
+pub async fn name_of(db: &Connection, who: Id) -> Result<String, Failed> {
+    let found: Option<Name> = db.one(&NAME, [(&who, Type::INT8)]).await?;
+    Ok(found.map_or("Someone".into(), |n| n.name))
 }

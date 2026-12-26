@@ -111,9 +111,8 @@ async fn in_a_server(cx: &Cx, me: Id) -> Answer {
     query.done()?;
 
     let db = cx.searches.connection().await?;
-    let mut channels = view(&db, guild, me, Some(READ_MESSAGE_HISTORY)).await?.ok_or_else(|| not_found("Guild"))?.channels;
-    channels.retain(|c| channel.is_none_or(|only| *c == only));
-    let channels: Vec<Id> = channels.into_iter().collect();
+    let channels = view(&db, guild, me, Some(READ_MESSAGE_HISTORY)).await?.ok_or_else(|| not_found("Guild"))?.channels;
+    let channels: Vec<Id> = channels.into_keys().filter(|c| channel.is_none_or(|only| *c == only)).collect();
     wanted.find(cx, &db, &IN_CHANNELS, (&channels, Type::INT8_ARRAY), me).await
 }
 
@@ -135,7 +134,7 @@ mod tests {
         run("LOCK TABLE messages").await;
         let search = |_| {
             let head = hyper::Request::get("/?q=hello").body(()).unwrap().into_parts().0;
-            let cx = Cx::new(app.clone(), head, Vec::new());
+            let cx = Cx::new(app.clone(), head, Vec::new(), crate::upload::Upload::none());
             tokio::spawn(async move { in_dms(&cx, Id(1)).await })
         };
         let searches: Vec<_> = (0..20).map(search).collect();
@@ -144,7 +143,7 @@ mod tests {
         run("ROLLBACK").await;
         assert!(quick.expect("without waiting for them").is_ok());
         for search in searches {
-            assert_eq!(search.await.unwrap().unwrap(), r#"{"messages":[]}"#);
+            assert_eq!(search.await.unwrap().ok().unwrap().body, r#"{"messages":[]}"#);
         }
     }
 }

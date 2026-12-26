@@ -3,18 +3,15 @@
 //! Bodies are never held, in either direction: they flow as fast as the slower
 //! side takes them.
 
-use bytes::Bytes;
-use http_body_util::BodyExt as _;
-use hyper::body::{Body, Frame, Incoming, SizeHint};
+use crate::upload::Upload;
+use hyper::body::Incoming;
 use hyper::client::conn::http1::{SendRequest, handshake};
 use hyper::header::{self, HeaderMap, HeaderName};
 use hyper::http::request::Parts;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Mutex;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -24,12 +21,6 @@ use tokio::time::timeout;
 /// still: so we stay well away from those five seconds.
 const QUIET: Duration = Duration::from_secs(1);
 const CONNECT: Duration = Duration::from_secs(5);
-
-/// Node may refuse an upload before all of it is here. Whoever sends it hears
-/// that only if the rest is still taken for a moment: as long, and as much, as
-/// Node itself does.
-const REST: Duration = Duration::from_millis(500);
-const MOST_REST: usize = 64 * 1024 * 1024;
 
 /// Why there is no answer.
 #[derive(Debug)]
@@ -58,8 +49,8 @@ impl Node {
 
     /// Node's answer. An error if there is none; whether Node has begun to do
     /// what was asked is unknown then, so nobody may ask again.
-    pub async fn ask(&self, head: Parts, body: Incoming) -> Result<Response<Incoming>, Missing> {
-        let mut request = Request::from_parts(head, Upload(Some(body)));
+    pub async fn ask(&self, head: Parts, body: Upload) -> Result<Response<Incoming>, Missing> {
+        let mut request = Request::from_parts(head, body);
         // Node wants the path alone, whatever way it was asked for.
         *request.uri_mut() = request.uri().path_and_query().map_or_else(Default::default, |p| p.clone().into());
         // Answered here already: the body is being asked for.
@@ -113,42 +104,5 @@ pub fn for_this_connection_only(headers: &mut HeaderMap) {
     }
     for name in ["connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"] {
         headers.remove(name);
-    }
-}
-
-/// What the client sends, on its way to Node.
-pub struct Upload(Option<Incoming>);
-
-impl Body for Upload {
-    type Data = Bytes;
-    type Error = hyper::Error;
-
-    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        self.0.as_mut().map_or(Poll::Ready(None), |body| Pin::new(body).poll_frame(cx))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.0.as_ref().is_none_or(Body::is_end_stream)
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.0.as_ref().map_or(SizeHint::with_exact(0), Body::size_hint)
-    }
-}
-
-/// Node takes no more of it.
-impl Drop for Upload {
-    fn drop(&mut self) {
-        let Some(mut body) = self.0.take().filter(|b| !b.is_end_stream()) else { return };
-        tokio::spawn(async move {
-            let mut left = MOST_REST;
-            let rest = async {
-                while let Some(Ok(frame)) = body.frame().await {
-                    let Some(l) = left.checked_sub(frame.data_ref().map_or(0, Bytes::len)) else { break };
-                    left = l;
-                }
-            };
-            timeout(REST, rest).await.ok();
-        });
     }
 }

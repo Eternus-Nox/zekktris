@@ -1,5 +1,6 @@
 //! Which address leads where, and who may ask.
 
+use crate::proof::Standing;
 use crate::request::{Answer, Cx};
 use hyper::Method;
 use std::pin::Pin;
@@ -10,36 +11,74 @@ type Work<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
 pub struct Route {
     pub method: Method,
     pub path: &'static str,
-    pub run: for<'a> fn(&'a Cx) -> Work<'a>,
+    /// `None`: Node answers, though another route here would fit as well.
+    pub run: Option<for<'a> fn(&'a Cx) -> Work<'a>>,
+}
+
+impl Route {
+    pub fn only_reads(&self) -> bool {
+        self.method == Method::GET
+    }
 }
 
 /// `GET "/api/v1/things/:thingId" => anyone(show)`: `anyone` finds out who
-/// asks, or refuses, and `show` is told.
+/// asks, or refuses, and `show` is told, once it is their turn. `=> node` leaves
+/// it to Node.
 macro_rules! routes {
-    ($($method:ident $path:literal => $who:ident($route:path)),* $(,)?) => {
-        &[$($crate::routes::Route {
-            method: hyper::Method::$method,
-            path: $path,
-            run: |cx| Box::pin(async move { $route(cx, $who(cx).await?).await }),
-        }),*]
+    (@ node) => { None };
+    (@ $who:ident $route:path) => {
+        Some(|cx| {
+            Box::pin(async move {
+                let who = $who(cx).await?;
+                cx.wait_for_turn().await?;
+                $route(cx, who).await
+            })
+        })
+    };
+    ($($method:ident $path:literal => $who:ident $(($route:path))?),* $(,)?) => {
+        &[$($crate::routes::Route { method: hyper::Method::$method, path: $path, run: routes!(@ $who $($route)?) }),*]
     };
 }
 pub(crate) use routes;
 
+/// What stands in the path of a request where a route has a `:name`.
+pub type Names = Vec<(&'static str, String)>;
+
+/// A route, and how it has fared.
+pub struct Place {
+    pub route: &'static Route,
+    pub standing: Standing,
+}
+
 /// The routes that are answered here.
-pub struct Table(Vec<&'static Route>);
+pub struct Table(Vec<Place>);
 
 impl Table {
-    pub fn new(routes: impl IntoIterator<Item = &'static Route>) -> Table {
-        let mut routes: Vec<&Route> = routes.into_iter().collect();
+    /// `watched`: a route that goes wrong is left to Node (proof.rs).
+    pub fn new(routes: impl IntoIterator<Item = &'static Route>, watched: bool) -> Table {
+        let mut routes: Vec<Place> = routes.into_iter().map(|route| Place { route, standing: Standing::new(watched) }).collect();
         // Words before names, or `@me` would be taken for somebody's id.
-        routes.sort_by_key(|r| r.path.replace([':', '*'], "\u{7f}"));
+        routes.sort_by_key(|p| p.route.path.replace([':', '*'], "\u{7f}"));
         Table(routes)
     }
 
-    /// The route for a request, and what stands in its path for the names.
-    pub fn find(&self, method: &Method, path: &str) -> Option<(&'static Route, Vec<(&'static str, String)>)> {
-        self.0.iter().filter(|r| r.method == *method).find_map(|r| Some((*r, names(r.path, path)?)))
+    /// The route for a request.
+    pub fn find(&self, method: &Method, path: &str) -> Option<(&Place, Names)> {
+        let mut fitting = self.0.iter().filter(|p| p.route.method == *method);
+        let found = fitting.find_map(|p| Some((p, names(p.route.path, path)?)));
+        found.filter(|(p, _)| p.route.run.is_some() && !p.standing.is_left_to_node())
+    }
+
+    /// For whoever runs this (scripts/rust.sh status). What isn't as it should
+    /// be has a `!` in front, what nobody can say a `?`.
+    pub fn report(&self) -> String {
+        let ours = self.0.iter().filter(|p| p.route.run.is_some());
+        let compared: u32 = ours.clone().map(|p| p.standing.compared()).sum();
+        let trouble: Vec<String> = ours.clone().filter_map(|p| Some(format!("! {} {}: {}\n", p.route.method, p.route.path, p.standing.trouble()?))).collect();
+        let said = if trouble.is_empty() { "nothing is wrong" } else { "this went wrong" };
+        let unproven = ours.clone().filter(|p| p.standing.is_unproven());
+        let unproven: Vec<String> = unproven.map(|p| format!("? {} {}: Node takes too long for it\n", p.route.method, p.route.path)).collect();
+        format!("{} routes are answered in Rust, {compared} answers were compared with Node's: {said}\n{}{}", ours.count(), trouble.concat(), unproven.concat())
     }
 }
 
@@ -83,15 +122,17 @@ mod tests {
         GET "/users/2fa" => nobody(nothing),
         GET "/users/:userId/notes/:noteId" => nobody(nothing),
         PUT "/users/@me" => nobody(nothing),
+        PUT "/users/:userId" => nobody(nothing),
+        PUT "/users/@everyone" => node,
         GET "/notes/*text/ends" => nobody(nothing),
     ];
 
     #[test]
     fn finds_a_route_or_leaves_it_to_node() {
-        let table = Table::new(ROUTES);
+        let table = Table::new(ROUTES, false);
         let find = |path: &str| {
-            let (route, names) = table.find(&Method::GET, path)?;
-            Some(format!("{} {}", route.path, names.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(",")))
+            let (place, names) = table.find(&Method::GET, path)?;
+            Some(format!("{} {}", place.route.path, names.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(",")))
         };
         assert_eq!(find("/users/@me").unwrap(), "/users/@me ");
         assert_eq!(find("/users/2fa").unwrap(), "/users/2fa ");
@@ -109,14 +150,25 @@ mod tests {
             assert_eq!(find(&format!("/notes/{text}/ends")), None, "{text}");
         }
         assert!(table.find(&Method::POST, "/users/@me").is_none());
+        assert!(table.find(&Method::PUT, "/users/@everybody").is_some());
+        assert!(table.find(&Method::PUT, "/users/@everyone").is_none());
     }
 
     #[test]
-    fn every_route_is_there_once_and_only_reads() {
+    fn leaves_a_route_to_node_that_goes_wrong_and_says_so() {
+        let table = Table::new(ROUTES, true);
+        let find = || table.find(&Method::PUT, "/users/@me");
+        assert_eq!(table.report(), "7 routes are answered in Rust, 0 answers were compared with Node's: nothing is wrong\n");
+        for _ in 0..3 {
+            find().unwrap().0.standing.wrong("away: 42P01");
+        }
+        assert!(find().is_none());
+        assert!(table.report().ends_with(": this went wrong\n! PUT /users/@me: 3x away: 42P01, with Node for another 60 min\n"), "{}", table.report());
+    }
+
+    #[test]
+    fn every_route_is_there_once() {
         let mut all: Vec<_> = crate::areas::ALL.iter().flat_map(|(_, routes)| *routes).map(|r| (r.method.as_str(), r.path)).collect();
-        // What goes wrong here is asked again at Node (here.rs). A change must
-        // never be made twice.
-        assert!(all.iter().all(|(method, _)| *method == "GET"));
         let many = all.len();
         all.sort_unstable();
         all.dedup();

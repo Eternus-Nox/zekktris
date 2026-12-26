@@ -36,12 +36,16 @@ RUN touch crates/zk-media/src/main.rs \
 COPY rust/crates/zk-core crates/zk-core
 COPY rust/crates/zk-server crates/zk-server
 RUN touch crates/zk-core/src/lib.rs crates/zk-server/src/main.rs \
-    && cargo build --profile server --locked -p zk-server && cp target/server/zk-server /zk-server
+    && cargo build --profile server --locked -p zk-server && cp target/server/zk-server /zk-server \
+    && echo built > /built
 
 # ─── Stage 2: build ────────────────────────────────────────────────────────
 FROM node:26-alpine AS build
 ENV PNPM_VERSION=12.30.1
 RUN npm install -g pnpm@${PNPM_VERSION}
+# Not at the same time as the compiler above: together they need more memory than
+# a small server has. The file is always the same, so it makes nothing build again.
+COPY --from=rust /built /tmp/built
 WORKDIR /app
 
 # ONLY the manifest files needed to resolve the workspace graph for the api

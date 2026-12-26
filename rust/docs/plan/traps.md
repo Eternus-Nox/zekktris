@@ -83,7 +83,7 @@ as `\ud83d`; in a `jsonb` column Postgres refuses it (22P02) and the whole
 statement fails (PG); in `encodeURIComponent` it throws (`URIError`, a 500).
 - Node: `('a'.repeat(49) + '😀').slice(0, 50)` ends in U+D83D, stored as `…a\u{FFFD}`.
 - The places that cut text from people: 2.6 (thread name), 2.9 (AutoMod's audit
-  entry), 2.12 (link previews), 2.13 (file names), 3.5 (backup's name), 6.2
+  entry), 2.12 (link previews), 2.13 (file names), 6.2
   (notifications), 6.3 (webhook texts). Rust's `&s[..n]` panics there; `chars().take(n)` cuts elsewhere.
 - Rust: `cut16`, which ends in U+FFFD like the stored text. Where Node fails with
   a 500, cut before the pair instead and note it as an intended difference.
@@ -489,9 +489,11 @@ Measured with the real reader (`middleware/multipartCompat.ts` on Node 26):
   number of files so far, and may replace `files[1]`. The order in the message is by N, and
   `attachments[N]` in `payload_json` belongs to N, not to the position.
 - The boundary: at most 70 characters, the whole header at most 256 bytes, else 400.
-- The plan says nothing about multipart; this is more than "a page of code", and it is
-  the code that strangers' bytes meet first. Either write it with this table as its test, or
-  put a ready parser under it; none will behave exactly like the table.
+- The reader is `zk-server/src/form.rs`. It has this table as its test, and 60,000 random and damaged
+  forms were read by both (`rust/tools/form-vectors.mjs`). Different on purpose: more than 200 parts,
+  16 KB of lines above one of them or 8 MB of text in all are refused (Node has no limit there), and so
+  is a part that says it is base64. Where one part has to be mended for an old Android app, Node reads
+  the other parts more generously as well; Rust doesn't.
 
 ### 2.5 Nonces and "already sent"
 - The advisory lock of slow mode takes two `int4`: the lowest 32 bits of channel and
@@ -587,10 +589,11 @@ as in JavaScript without `u`. The third column was run, the last one follows fro
 
 ### 2.13 File names and `/cdn` (`services/uploads.ts:413`, `routes/cdn.ts`)
 - `sanitizeFilename`: what is after the last `/` or `\`; a *run* of control characters and `<>:"|?*\/` becomes one
-  `_`; dots at the start become one `_`; `trim()`; 255 units. `..\..\a<>b.png` is `a_b.png`, `...x` is `_x`, ` .x` is `.x` (the dots go before the trimming), `a/` and `"  "` are `untitled`.
+  `_`; dots at the start become one `_`; `trim()`. `..\..\a<>b.png` is `a_b.png`, `...x` is `_x`, ` .x` is `.x` (the dots go before the trimming), `a/` and `"  "` are `untitled`.
 - The address is `encodeURIComponent(name)`: `photo (1).png` is `photo%20(1).png`. It is compared **as text** with
   `users.avatar_url` and others (`routes/cdn.ts:200`); percent-encoding brackets as most crates do, finds nothing.
-- With half an emoji at the 255th unit it throws: 500.
+- Long names: at most 254 bytes in UTF-8, cut before what tells the kind (`.png`, `.mov.zke`), never in
+  the middle of a letter (`shortened`). Linux takes 255 bytes, a Mac more: a test on a Mac doesn't show it.
 - `Content-Disposition` gets the name as it is (`routes/cdn.ts:132`). With a character above U+00FF Node cannot set
   the header (`TypeError: Cannot convert argument to a ByteString`); see 11.7. Characters between U+0080 and U+00FF go
   out as one byte.
@@ -644,11 +647,16 @@ Three different cleanings; every field uses one of them:
 - `permissions`, `allow`, `deny` are `/^\d+$/` without an upper bound, then `BigInt`: 1.4.
 - Pictures are read with `Buffer.from(x, 'base64')`: never an error; it skips what isn't base64, takes `-_` too, stops at the
   first `=`. Use `base64_lenient`.
-- The default channel is the first by `position`, then by `key.localeCompare`: `r_1, r-1, r-10, r-2` in this order in Node
-  (punctuation has its own weight), by bytes `r-1, r-10, r-2, r_1`. In exports of our own the keys are ids, where
-  `localeCompare` of digits equals the order of bytes. Do bytes, and note the difference for edited files.
+- The channel one lands in is the first by `position`, then by key as JavaScript compares text, which is by
+  UTF-16 units: `🌷` comes before `\uffee`, by bytes it is the other way round.
+- What is in a file twice (two roles for everyone, a key, a channel's exception for a role) is refused. A
+  role that anybody may take and that has power, in itself or through an exception in the file, is brought
+  in without the mark.
+- A picture of more than 2.5 MB is left out of the file: with two of them and all the rest it stays below the
+  8 MB that may come back. So is one whose address isn't one that we gave out.
 - The export is a JSON file people keep. Its `format`, `version` and all keys stay.
-- `trim().slice(0, 100)` for the new name (no cleaning): `cut16`.
+- The name in `?name=` is checked like any server's, before the file is. The names and texts in the file are
+  put right instead of refused, but for that of the server and what is too long even for the schema.
 
 ### 3.6 AutoMod rules, invites, audit log
 - AutoMod's patterns are stored as sent; trimming happens when they are used.
@@ -742,6 +750,8 @@ embed's `color` is safe (`jsonb`). In Rust `i32::try_from` fails earlier. One an
 - Keys from the settings: `\n` typed as two characters becomes a line break, and the whole may be base64 (`services/apns.ts:58`, `fcm.ts:45`).
 - Web Push: only hosts on the list (`services/push.ts:616`), tested on the text of the address as zod gives it back (1.6), not on `new URL().href`.
 - ES256 signatures are the 64 raw bytes, not DER (`ring`: `ECDSA_P256_SHA256_FIXED_SIGNING`).
+- The number on the app icon (`unreadBadgeCounts` in `services/readStates.ts`) counts mentions in a channel that the person can no longer see; the app's own lists leave it out. To ask for everyone's channels with every push would
+  cost Node too much. Here it is known already: leave them out.
 
 ### 6.3 Incoming webhooks (`routes/webhooks.ts:285-405`)
 - The schema's limits (2000, 4000, 256 …) are code points, the 50,000 and the cut at 2000 are units.
@@ -880,6 +890,16 @@ a fault as the right answer. What the parts above say about these places is how 
 | 11.11 | zod 4's sentence everywhere |
 | 11.12 | Every list has an order; the last key is always the id |
 
+Found while step 6 was written, and mended the same way:
+
+| | What Node does now |
+|---|---|
+| 11.13 | Whether a body is a form is asked exactly as Hono asks (`Multipart/Form-Data; …`). Before, one written with a capital letter went past all limits, and a small one could hold the process for many seconds |
+| 11.14 | A name in `filename*=` that isn't escaped properly: 400 "Malformed multipart body", not a 500 |
+| 11.15 | Names of files are cut by bytes (2.13), not a 500 from the disk |
+| 11.16 | `/cdn/<id>/<key>/..%2F…` is 404, and nobody on the way may remember a file that isn't there |
+| 11.17 | A server's file: 3.5 |
+
 ---
 
 ## 12. For the twin run
@@ -893,6 +913,9 @@ sign in with a password the other one stored; renew with a refresh token the oth
 text: `""`, `" "`, U+FEFF, U+0085, U+0000, `"\ud800"`, U+2800, an emoji across the limit, limit and limit + 1 in code points *and* in units, `İ`, `ß`, U+212A, `%`, `\`, `'`; numbers: `0`, `-0`, `5.0`, `1e2`, `1e999`, 2^31,
    2^53 + 1, `"5"`; ids: `007`, `+7`, `٣`, 2^63 - 1, 2^63, 20 and 21 nines; query: `?a=`, `?a`, `?a=1&a=2`, `0x10`, `%zz`; bodies: none, empty, `null`, `[]`, broken, `text/plain`, with a byte order mark, bytes that aren't
    UTF-8, a doubled key, `__proto__`; in a message `<@…>` with each id above.
+
+**Whose answer it was.** Everything that Rust leaves to Node compares Node with itself, and looks fine.
+Invites named `warm+1` hid for days that joining by one was hardly compared: an address with a `+` in it goes to Node. `--tally` says `(Rust)` where Rust has answered.
 
 **Intended differences**: what is a 500 in Node may be a 400 in both; hyper's 400 for a bare `"`, `<` or `>`
 in an address (1.7). Parts 1.4, 1.5, 1.10, 3.2, 3.7, 4 and 11 have the first dozen.
