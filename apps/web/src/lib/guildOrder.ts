@@ -1,53 +1,14 @@
 /**
  * guildOrder
  * ----------
- * Per-user preferred ordering of the guild rail. Persisted in
- * localStorage under `zekktris.guildOrder` as a JSON array of guild
- * id strings — a custom-defined ordering the user has dragged into
- * place. Server-side persistence is intentionally deferred to a
- * future cycle: a `users.guild_order jsonb` column is the obvious
- * upgrade path, but for v1 the localStorage approach lets users
- * personalise their rail without a migration.
+ * Per-user preferred ordering of the guild rail. It is kept with the
+ * account (`users.guild_order`).
  *
  * Sort semantics: guilds present in the saved order render in that
  * order at the top; any guild not in the saved list (e.g. one the
  * user just joined) appends afterwards in the natural order returned
- * by the API. Removing yourself from a guild silently drops it from
- * the saved order on next read; we don't garbage-collect eagerly.
- *
- * The value is stored as a JSON-stringified array of strings rather
- * than a comma-joined list so future revisions can extend the
- * structure (per-server collapsed-state, folders, etc) without a
- * format collision.
+ * by the API.
  */
-
-const KEY = 'zekktris.guildOrder';
-
-/** Read the saved order. Returns [] if storage is empty / corrupt. */
-export function readGuildOrder(): string[] {
-  if (typeof localStorage === 'undefined') return [];
-  try {
-    const raw = localStorage.getItem(KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((x): x is string => typeof x === 'string');
-  } catch {
-    return [];
-  }
-}
-
-/** Persist the order. No-throw — storage failures (quota, private
-    mode) are silent; the in-memory state still drives the UI for the
-    rest of the session. */
-export function writeGuildOrder(ids: string[]): void {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    localStorage.setItem(KEY, JSON.stringify(ids));
-  } catch {
-    // ignore
-  }
-}
 
 /**
  * Apply the saved order to a list of guild ids. Items in the saved

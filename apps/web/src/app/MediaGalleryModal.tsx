@@ -114,7 +114,7 @@ export function MediaGalleryModal({ channel, onClose }: { channel: Channel; onCl
 
   return (
     <Portal>
-    <div className="fixed inset-0 z-[110] flex flex-col bg-bg-1/95 backdrop-blur-sm" role="dialog" aria-modal="true">
+    <div className="fixed inset-0 z-[110] flex flex-col bg-bg-1/95 backdrop-blur-sm pt-[var(--top-edge)]" role="dialog" aria-modal="true">
       <header className="flex items-center gap-2 border-b border-line px-4 py-3">
         <h2 className="text-base font-semibold text-ink-1">Shared media</h2>
         <div className="ml-2 flex gap-1">

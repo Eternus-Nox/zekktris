@@ -131,9 +131,10 @@ self.addEventListener('install', (event) => {
         // (fetch handler) populates it on the next online request.
         console.warn('[sw] shell precache failed', e);
       }
-      // Activate immediately — don't wait for all pages to close.
-      // Pairs with clients.claim() in activate.
-      await self.skipWaiting();
+      // No skipWaiting() here: the pages of the versions up to December 2026
+      // load themselves anew when their worker changes, and took what was typed
+      // and not yet sent with them. A new version waits until somebody taps on
+      // "A new version is available", or the last page is closed.
     })(),
   );
 });
@@ -164,6 +165,13 @@ self.addEventListener('activate', (event) => {
 
 // ── Fetch handler — offline shell only ────────────────────────────────────
 
+/** An answer to a page's address is the app, or an error, the website under
+ *  /site/, an installer … */
+function isTheApp(url, res) {
+  const type = res.headers.get('content-type') || '';
+  return res.ok && type.startsWith('text/html') && !url.pathname.startsWith('/site/');
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   // Only handle GET. POST/PUT/PATCH/DELETE are auth-mutating and we
@@ -191,8 +199,10 @@ self.addEventListener('fetch', (event) => {
           // Update cached shell with the latest HTML so installs that
           // never go through the install handler still get current
           // content.
-          const cache = await caches.open(SHELL_CACHE);
-          cache.put('/index.html', fresh.clone()).catch(() => undefined);
+          if (isTheApp(url, fresh)) {
+            const cache = await caches.open(SHELL_CACHE);
+            cache.put('/index.html', fresh.clone()).catch(() => undefined);
+          }
           return fresh;
         } catch {
           // Offline — fall back to the cached shell. The SPA will

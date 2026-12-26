@@ -882,9 +882,11 @@
  * When the app runs in standalone mode (installed to home screen), the
  * browser chrome is gone and our own UI fills the entire screen — including
  * the iOS notch / Dynamic Island area at the top and the home-indicator
- * area at the bottom. The viewport meta has viewport-fit=cover so we paint
+ * area at the bottom. With viewport-fit=cover (lib/screenEdges.ts) we paint
  * under those system regions; here we add interior padding equal to the
- * safe-area inset values so chat content doesn't slide under them.
+ * safe-area inset values so chat content doesn't slide under them. Always
+ * through --safe-*, never env() itself: an iOS Home Screen app starts below
+ * the clock and only --safe-bottom knows the room its home bar needs.
  *
  * IMPORTANT: We do NOT pad body itself, because some modals/popovers use
  * Portal to render as body's direct children with `fixed inset-0`. Padding
@@ -910,15 +912,18 @@
  */
 :root {
   --safe-top: env(safe-area-inset-top, 0px);
-  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  /* --home-bar: only in an iOS Home Screen app, which isn't told its insets (lib/screenEdges.ts). */
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--home-bar, 0px));
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   /* Height of the Electron frameless title bar. 0 everywhere except the
    * desktop shell, where the preload injects its own 32px bar at the very
-   * top with the MAX z-index and a drag region. Portal-rendered full-screen
-   * overlays (e.g. the image lightbox) sit UNDER that bar, so their top
-   * controls must offset by this. The preload adds `html.zk-frame`. */
+   * top with the MAX z-index and a drag region. The preload adds
+   * `html.zk-frame`. */
   --zk-frame-titlebar: 0px;
+  /* Where whatever is `fixed` to the window may begin: below that bar and
+   * the notch. The page itself (body) begins below the bar already. */
+  --top-edge: calc(var(--zk-frame-titlebar) + var(--safe-top));
 }
 html.zk-frame {
   --zk-frame-titlebar: 32px;
@@ -939,7 +944,7 @@ html, body {
 }
 
 /* While the on-screen keyboard is OPEN (detected via VisualViewport in
- * lib/keyboardInset.ts, which sets .zk-vkb-open on <html>), collapse the
+ * lib/useKeyboardInset.ts, which sets .zk-vkb-open on <html>), collapse the
  * message composer's home-indicator bottom padding. That ~40px floor keeps the
  * textbox clear of the iOS home gesture area when idle, but with the keyboard
  * up it's dead space between the textbox and the keyboard — the "textbox floats
@@ -1045,7 +1050,7 @@ html.zk-vkb-open .zk-composer {
  * chrome respects the notch + landscape sensor cutouts. We deliberately
  * DO NOT pad the bottom here — the elements that actually live against
  * the screen bottom (composer, voice control bar, drawer asides) each
- * carry their own `pb-[env(safe-area-inset-bottom)]` so their bg color
+ * carry their own `pb-[var(--safe-bottom)]` so their bg color
  * extends ALL THE WAY to the physical edge while their interactive
  * content stays clear of the iOS home indicator. Padding the wrapper
  * instead would shrink the whole app upward by the indicator height
@@ -1055,7 +1060,8 @@ html.zk-vkb-open .zk-composer {
  * Modals that Portal directly into body intentionally bypass this so
  * they can paint full-bleed. */
 .safe-area-padded {
-  padding-top: var(--safe-top);
+  /* --strips: what app/TopStrips.tsx shows at the moment. */
+  padding-top: calc(var(--safe-top) + var(--strips, 0px));
   padding-left: var(--safe-left);
   padding-right: var(--safe-right);
   box-sizing: border-box;
@@ -1077,7 +1083,7 @@ html.zk-vkb-open .zk-composer {
  * `svh`, and is overridden wherever it is supported.
  *
  * The bottom inset then keeps content clear of the gesture bar when the page
- * is drawn edge-to-edge (viewport-fit=cover, set in index.html). */
+ * is drawn edge-to-edge (viewport-fit=cover, set in lib/screenEdges.ts). */
 .zk-screen {
   height: 100vh;
   height: 100svh;
@@ -1103,11 +1109,20 @@ html.zk-vkb-open .zk-composer {
   -webkit-user-select: none;
   user-select: none;
 }
-#root input,
-#root textarea,
-#root [contenteditable="true"],
-#root .zk-select-text,
-#root .zk-select-text * {
+/* Menus and dialogs are drawn outside #root. On a touch screen they come up while
+ * the finger that asked for them is still held down, and iOS then took what it
+ * found there for text to select: the whole page. */
+@media (pointer: coarse) {
+  body {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+input,
+textarea,
+[contenteditable="true"],
+.zk-select-text,
+.zk-select-text * {
   -webkit-user-select: text;
   user-select: text;
 }
@@ -1151,6 +1166,27 @@ html.zk-vkb-open .zk-composer {
   html, body {
     background-color: theme('colors.bg.1');
   }
+}
+
+/* The colour of the status bar in an iOS Home Screen app. iOS 26 and later take it from
+ * something fixed to the top of the page that is full width, more than 10px high and has a
+ * solid background, and put that colour in the place of their blur. background-clip: text
+ * paints nothing here, so the strip names the colour and covers nothing. */
+.zk-status-strip {
+  display: none;
+}
+html.zk-home-screen .zk-status-strip {
+  display: block;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 12px;
+  z-index: 2147483647;
+  pointer-events: none;
+  background-color: theme('colors.bg.1');
+  -webkit-background-clip: text;
+  background-clip: text;
 }
 
 /* Disable iOS's "double-tap to zoom" — in a chat app, double-tap is a

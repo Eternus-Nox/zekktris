@@ -5,19 +5,20 @@
  *
  *   - Offline       — fires on navigator offline event; persists until
  *                     network restored. Tells the user why messages
- *                     might not be sending.
+ *                     fail. They don't go out by themselves later: each
+ *                     has a Retry.
  *   - Update ready  — fires when the SW detects a new build is
  *                     installed and waiting. User taps to apply
- *                     (which triggers SKIP_WAITING → reload).
+ *                     (which triggers SKIP_WAITING → reload), so
+ *                     not while offline.
  *   - Install       — Android/Chromium fire beforeinstallprompt;
  *                     we defer it and show a button to invoke the
  *                     native install dialog when the user is ready.
  *                     iOS gets a separate hint elsewhere because
  *                     Safari doesn't fire that event.
  *
- * The component sits above the app shell at z-50 so banners overlay
- * the rail + main areas. Mobile-friendly: full-width tappable buttons,
- * compact text, safe-area-aware padding.
+ * Drawn in TopStrips, which gives them their own space above the app.
+ * Mobile-friendly: full-width tappable buttons, compact text.
  *
  * Subscribes to the `window.zkPwa` bus set up in main.tsx. Re-renders
  * on state change. Banners can be dismissed individually (state
@@ -210,17 +211,14 @@ export function PwaBanners() {
   if (!offline && !updateReady && !showInstall && !showIosHint) return null;
 
   return (
-    <div
-      className="fixed inset-x-0 top-0 z-50 flex flex-col"
-      style={{ paddingTop: 'env(safe-area-inset-top)' }}
-    >
+    <>
       {offline && (
-        <div className="flex items-center justify-center gap-2 bg-red-600/95 backdrop-blur px-3 py-1.5 text-xs text-white">
+        <div className="flex items-center justify-center gap-2 bg-red-600 px-3 py-1.5 text-xs text-white">
           <WifiOff size={12} />
-          <span>You're offline — messages will send when you reconnect.</span>
+          <span>You're offline. Messages can't be sent right now.</span>
         </div>
       )}
-      {updateReady && (
+      {updateReady && !offline && (
         <button
           type="button"
           onClick={applyUpdate}
@@ -231,7 +229,7 @@ export function PwaBanners() {
         </button>
       )}
       {showInstall && (
-        <div className="flex items-center gap-2 bg-bg-2/95 backdrop-blur border-b border-line px-3 py-2 text-sm">
+        <div className="flex items-center gap-2 bg-bg-2 border-b border-line px-3 py-2 text-sm">
           <Download size={13} className="text-accent shrink-0" />
           <span className="flex-1 min-w-0 text-ink-1 truncate">
             Install Zekktris for a better mobile experience
@@ -254,7 +252,7 @@ export function PwaBanners() {
         </div>
       )}
       {showIosHint && (
-        <div className="flex items-center gap-2 bg-bg-2/95 backdrop-blur border-b border-line px-3 py-2 text-sm">
+        <div className="flex items-center gap-2 bg-bg-2 border-b border-line px-3 py-2 text-sm">
           <ShareSquare size={13} className="text-accent shrink-0" />
           <span className="flex-1 min-w-0 text-ink-1 leading-snug">
             Install: tap{' '}
@@ -271,6 +269,6 @@ export function PwaBanners() {
           </button>
         </div>
       )}
-    </div>
+    </>
   );
 }

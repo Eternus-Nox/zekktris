@@ -77,5 +77,9 @@ export default {
       },
     },
   },
-  plugins: [],
+  plugins: [
+    // For what comes up on hover. Asks for the pointer too: some Android phones
+    // say they can hover.
+    ({ addVariant }) => addVariant('mouse', '@media (hover: hover) and (pointer: fine)'),
+  ],
 };

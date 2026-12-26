@@ -742,13 +742,13 @@ export function ProfileCard({
         onClick={onClose}
       >
         <div
-          className="relative bg-bg-1 border border-line elevation-pop w-full h-full sm:h-auto sm:max-h-[85vh] overflow-y-auto overflow-x-hidden sm:rounded-lg"
+          className="relative bg-bg-1 border border-line elevation-pop w-full h-full pt-[var(--top-edge)] sm:pt-0 sm:h-auto sm:max-h-[85vh] overflow-y-auto overflow-x-hidden sm:rounded-lg"
           style={{ maxWidth: CARD_WIDTH }}
           onClick={(e) => e.stopPropagation()}
         >
           <button
             onClick={onClose}
-            className="absolute top-2 right-2 z-10 w-8 h-8 flex items-center justify-center rounded-full bg-black/40 text-white hover:bg-black/60 transition-colors"
+            className="absolute top-[calc(0.5rem+var(--top-edge))] sm:top-2 right-2 z-10 w-8 h-8 flex items-center justify-center rounded-full bg-black/40 text-white hover:bg-black/60 transition-colors"
             aria-label="Close"
           >
             <X size={16} />
@@ -854,7 +854,7 @@ export function ProfileCard({
                 <div className="text-[11px] font-semibold tracking-wide text-ink-3 mb-1">
                   ABOUT ME
                 </div>
-                <div className="text-sm text-ink-2 whitespace-pre-wrap break-words">{bioText}</div>
+                <div className="zk-select-text text-sm text-ink-2 whitespace-pre-wrap break-words">{bioText}</div>
               </div>
             );
           })()}

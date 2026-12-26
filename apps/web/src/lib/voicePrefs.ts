@@ -108,6 +108,33 @@ const DEFAULTS: VoicePrefsState = {
   noiseGateThreshold: 0,
 };
 
+/** Whether this is what the account has. Until the server has said so, a change
+    counts here alone: it is sent with everything else, and would replace that. */
+let isTheirs = false;
+
+/** Null for a person who is back at the defaults. */
+type Change = Partial<Omit<VoicePrefsState, 'perUser'>> & { perUser?: Record<string, UserVoicePrefs | null> };
+
+/** What was changed here and the server doesn't have yet: it outlives an answer
+    of the server's that was given without it. */
+let unsent: Change = {};
+
+function changed<T extends Change>(from: T, { perUser, ...rest }: Change): T {
+  return { ...from, ...rest, perUser: { ...from.perUser, ...perUser } };
+}
+
+function change(what: Change): void {
+  unsent = changed(unsent, what);
+  state = withUnsent(state);
+  persist();
+}
+
+function withUnsent(from: VoicePrefsState): VoicePrefsState {
+  const next = changed(from, unsent);
+  for (const [id, prefs] of Object.entries(unsent.perUser ?? {})) if (!prefs) delete next.perUser[id];
+  return next;
+}
+
 let state: VoicePrefsState = load();
 const listeners = new Set<() => void>();
 
@@ -115,6 +142,7 @@ function load(): VoicePrefsState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULTS };
+    isTheirs = true;
     const parsed = JSON.parse(raw) as Partial<VoicePrefsState> & { autoGainControl?: unknown };
     // Backward-compat migration. Older saved prefs had a binary
     // `autoGainControl: boolean` instead of `gainMode`. We map:
@@ -174,13 +202,14 @@ function clampVolume(v: unknown): number {
 }
 
 function persist() {
+  for (const l of listeners) l();
+  if (!isTheirs) return;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
     // Quota / private-mode failures are non-fatal — the prefs just
     // won't survive a reload.
   }
-  for (const l of listeners) l();
   // Schedule a debounced server-sync. Rapid slider drags otherwise
   // produce one PATCH per pixel of movement; 500ms after the last
   // change is long enough to coalesce a drag into one request and
@@ -199,25 +228,34 @@ function persist() {
 // Instead, the React boot code injects a syncer function via
 // setVoicePrefsSyncer() once a session is authenticated. The
 // syncer is called debounced from persist() whenever state
-// changes; failures are swallowed (the local copy is still
-// correct, the server one just lags behind by one edit cycle).
+// changes, and again after a failure.
 
 type Syncer = (state: VoicePrefsState) => Promise<unknown>;
 let syncer: Syncer | null = null;
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
 
-function scheduleServerSync() {
+const AFTER_A_DRAG_MS = 500;
+const FIRST_PAUSE_MS = 15_000;
+const LONGEST_PAUSE_MS = 5 * 60_000;
+let pauseMs = FIRST_PAUSE_MS;
+
+function scheduleServerSync(ms = AFTER_A_DRAG_MS) {
   if (!syncer) return;
   if (syncTimer) clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
     syncTimer = null;
-    const snapshot = state;
-    void syncer!(snapshot).catch(() => {
-      // Network failures are non-fatal — local state is still
-      // authoritative at runtime. The next persisted change will
-      // try again with the latest snapshot.
-    });
-  }, 500);
+    const sent = unsent;
+    void syncer?.(state).then(
+      () => {
+        if (unsent === sent) unsent = {};
+        pauseMs = FIRST_PAUSE_MS;
+      },
+      () => {
+        if (!syncTimer) scheduleServerSync(pauseMs);
+        pauseMs = Math.min(pauseMs * 2, LONGEST_PAUSE_MS);
+      },
+    );
+  }, ms);
 }
 
 /**
@@ -227,6 +265,24 @@ function scheduleServerSync() {
  */
 export function setVoicePrefsSyncer(fn: Syncer | null): void {
   syncer = fn;
+  if (fn && isTheirs && Object.keys(unsent).length > 0) scheduleServerSync();
+}
+
+/**
+ * Somebody signs in: whom the last one muted here, and how loud, is none of
+ * theirs. Their own comes from the server; an account that has none yet would
+ * be given what is here.
+ */
+export function forgetVoicePrefs(): void {
+  isTheirs = false;
+  unsent = {};
+  state = { ...DEFAULTS };
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  for (const l of listeners) l();
 }
 
 /**
@@ -236,9 +292,9 @@ export function setVoicePrefsSyncer(fn: Syncer | null): void {
  * (a brand-new server row is an empty object and shouldn't
  * stomp the user's existing local prefs).
  *
- * This function does NOT trigger a re-sync — applying the server
- * snapshot then immediately PATCHing it back would burn an extra
- * request per app boot.
+ * This function does NOT trigger a re-sync, unless something was
+ * changed here meanwhile — applying the server snapshot then
+ * immediately PATCHing it back would burn an extra request per app boot.
  */
 export function hydrateVoicePrefs(serverState: unknown): void {
   if (!serverState || typeof serverState !== 'object') return;
@@ -267,7 +323,11 @@ export function hydrateVoicePrefs(serverState: unknown): void {
     // Backward-compat: pre-round-9 clients sent the legacy boolean.
     next.gainMode = incoming.autoGainControl ? 'agc' : 'off';
   }
-  state = next;
+  if (typeof incoming.noiseGateThreshold === 'number' && isFinite(incoming.noiseGateThreshold)) {
+    next.noiseGateThreshold = Math.max(0, Math.min(1, incoming.noiseGateThreshold));
+  }
+  state = withUnsent(next);
+  isTheirs = true;
   // Update localStorage to match so a refresh after hydration
   // doesn't fall back to the old local copy.
   try {
@@ -279,6 +339,7 @@ export function hydrateVoicePrefs(serverState: unknown): void {
   // call persist() here — that would trigger an unnecessary
   // round-trip PATCH echoing the same state back to the server.
   for (const l of listeners) l();
+  if (Object.keys(unsent).length > 0) scheduleServerSync();
 }
 
 // ── Public API ──────────────────────────────────────────────────────────────
@@ -313,42 +374,23 @@ export function computeUserGain(userId: string): number {
 }
 
 export function setUserMuted(userId: string, muted: boolean): void {
-  const cur = getUserPrefs(userId);
-  state = {
-    ...state,
-    perUser: { ...state.perUser, [userId]: { ...cur, muted } },
-  };
-  persist();
+  change({ perUser: { [userId]: { ...getUserPrefs(userId), muted } } });
 }
 
 export function setUserVolume(userId: string, volume: number): void {
-  const cur = getUserPrefs(userId);
-  state = {
-    ...state,
-    perUser: {
-      ...state.perUser,
-      [userId]: { ...cur, volume: clampVolume(volume) },
-    },
-  };
-  persist();
+  change({ perUser: { [userId]: { ...getUserPrefs(userId), volume: clampVolume(volume) } } });
 }
 
 export function resetUserPrefs(userId: string): void {
-  if (!(userId in state.perUser)) return;
-  const next = { ...state.perUser };
-  delete next[userId];
-  state = { ...state, perUser: next };
-  persist();
+  if (userId in state.perUser) change({ perUser: { [userId]: null } });
 }
 
 export function setMasterVolume(volume: number): void {
-  state = { ...state, masterVolume: clampVolume(volume) };
-  persist();
+  change({ masterVolume: clampVolume(volume) });
 }
 
 export function setMicGain(gain: number): void {
-  state = { ...state, micGain: clampVolume(gain) };
-  persist();
+  change({ micGain: clampVolume(gain) });
 }
 
 /** Toggle the three browser-native audio processing constraints.
@@ -357,20 +399,17 @@ export function setMicGain(gain: number): void {
     expose a clean path for that, and most users tweak these
     settings while NOT in a call anyway). */
 export function setNoiseSuppression(on: boolean): void {
-  state = { ...state, noiseSuppression: !!on };
-  persist();
+  change({ noiseSuppression: !!on });
 }
 
 export function setEchoCancellation(on: boolean): void {
-  state = { ...state, echoCancellation: !!on };
-  persist();
+  change({ echoCancellation: !!on });
 }
 
 /** Set the gain mode. See the docstring on VoicePrefsState.gainMode
     for the semantic difference between 'agc', 'manual', and 'off'. */
 export function setGainMode(mode: 'agc' | 'manual' | 'off'): void {
-  state = { ...state, gainMode: mode };
-  persist();
+  change({ gainMode: mode });
 }
 
 /** Set the noise gate threshold. 0 = no gate (default); 1 = always
@@ -381,9 +420,7 @@ export function setGainMode(mode: 'agc' | 'manual' | 'off'): void {
     time to decide whether to pass or silence the mic signal. */
 export function setNoiseGateThreshold(threshold: number): void {
   if (typeof threshold !== 'number' || !isFinite(threshold)) return;
-  const clamped = Math.max(0, Math.min(1, threshold));
-  state = { ...state, noiseGateThreshold: clamped };
-  persist();
+  change({ noiseGateThreshold: Math.max(0, Math.min(1, threshold)) });
 }
 
 /** Subscribe to any preference change. Returns an unsubscribe fn. */

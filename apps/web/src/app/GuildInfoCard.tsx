@@ -20,24 +20,18 @@
  * the MemberList; baking a count into the Guild DTO is a separate,
  * cheap improvement we can do later.
  */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useNavigate } from '../lib/router';
 import { ApiError, type Guild, type GuildFolder } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState, isChannelMuted } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
-import { Portal } from '../lib/Portal';
+import { MenuFrame, type MenuPlace } from './ChannelMenu';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { Plus, UserPlus, Settings, LogOut, Shield, Calendar } from '../lib/icons';
 
-interface AnchorPoint {
-  x: number;
-  y: number;
-}
-
-const CARD_WIDTH = 280;
-const CARD_HEIGHT_ESTIMATE = 280;
-const VIEWPORT_PADDING = 8;
+/** Between the card and what it was opened from. */
+const GAP = 8;
 
 export function GuildInfoCard({
   guild,
@@ -54,7 +48,7 @@ export function GuildInfoCard({
   onCreateFolderWithGuild,
 }: {
   guild: Guild;
-  anchor: AnchorPoint;
+  anchor: MenuPlace;
   onClose: () => void;
   /** Open Server Settings (caller decides which tab — defaults to Overview). */
   onOpenSettings: () => void;
@@ -93,25 +87,6 @@ export function GuildInfoCard({
   const [confirmingLeave, setConfirmingLeave] = useState(false);
 
   const isOwner = user?.id === guild.ownerId;
-
-  // Position math — same flip-up/clamp logic as ProfileCard.
-  const x = Math.min(
-    Math.max(anchor.x, VIEWPORT_PADDING),
-    window.innerWidth - CARD_WIDTH - VIEWPORT_PADDING,
-  );
-  const flipUp = anchor.y + CARD_HEIGHT_ESTIMATE > window.innerHeight - VIEWPORT_PADDING;
-  const positionStyle = flipUp
-    ? { left: x, bottom: window.innerHeight - anchor.y + 8 }
-    : { left: x, top: anchor.y + 8 };
-
-  // Esc closes.
-  useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose();
-    }
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
 
   /**
    * Mark every channel in this guild as read. We do this client-side by
@@ -194,196 +169,185 @@ export function GuildInfoCard({
   }
 
   return (
-    <Portal>
-      {/* Click-outside dismiss layer. */}
-      <div
-        className="fixed inset-0 z-[80]"
-        onClick={onClose}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          onClose();
-        }}
-      />
-      <div
-        className="fixed z-[81] bg-bg-1 border border-line rounded-lg elevation-modal overflow-hidden"
-        style={{ ...positionStyle, width: CARD_WIDTH }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header — icon + name side by side on the card's own
-            background (no distinct banner band, so the top matches
-            the colour of the content below). */}
-        <div className="px-4 pt-4 pb-3">
-          <div className="flex items-center gap-3">
-            <div
-              className={`w-16 h-16 rounded-2xl flex items-center justify-center text-lg font-semibold shrink-0 overflow-hidden ${avatarColor(guild.id)}`}
-            >
-              {guild.iconUrl ? (
-                <img
-                  src={guild.iconUrl}
-                  alt=""
-                  className="w-full h-full rounded-2xl object-cover"
-                />
-              ) : (
-                avatarInitials(guild.name)
-              )}
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="font-semibold text-base text-ink-1 truncate">{guild.name}</div>
-              {guild.description && (
-                <div className="mt-0.5 text-xs text-ink-2 line-clamp-2">{guild.description}</div>
-              )}
-            </div>
+    <MenuFrame
+      anchor={{ x: anchor.x, y: anchor.y + GAP, above: (anchor.above ?? anchor.y) - GAP }}
+      onClose={onClose}
+      className="w-[280px] rounded-lg elevation-modal"
+    >
+      {/* Header — icon + name side by side on the card's own
+          background (no distinct banner band, so the top matches
+          the colour of the content below). */}
+      <div className="px-4 pt-4 pb-3">
+        <div className="flex items-center gap-3">
+          <div
+            className={`w-16 h-16 rounded-2xl flex items-center justify-center text-lg font-semibold shrink-0 overflow-hidden ${avatarColor(guild.id)}`}
+          >
+            {guild.iconUrl ? (
+              <img
+                src={guild.iconUrl}
+                alt=""
+                className="w-full h-full rounded-2xl object-cover"
+              />
+            ) : (
+              avatarInitials(guild.name)
+            )}
           </div>
-
-          <div className="mt-3 flex flex-col gap-1.5">
-            {canCreateChannel && onCreateChannel && (
-              <button
-                onClick={() => {
-                  onCreateChannel();
-                  onClose();
-                }}
-                className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
-              >
-                <Plus size={14} />
-                <span>Create channel</span>
-              </button>
+          <div className="min-w-0 flex-1">
+            <div className="font-semibold text-base text-ink-1 truncate">{guild.name}</div>
+            {guild.description && (
+              <div className="mt-0.5 text-xs text-ink-2 line-clamp-2">{guild.description}</div>
             )}
-            <button
-              onClick={openInvites}
-              className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
-            >
-              <UserPlus size={14} />
-              <span>Invite people</span>
-            </button>
+          </div>
+        </div>
 
-            {onBrowseRoles && (
-              <button
-                onClick={() => {
-                  onBrowseRoles();
-                  onClose();
-                }}
-                className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
-              >
-                <Shield size={14} />
-                <span>Browse roles</span>
-              </button>
-            )}
-
-            {onOpenEvents && (
-              <button
-                onClick={() => {
-                  onOpenEvents();
-                  onClose();
-                }}
-                className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
-              >
-                <Calendar size={14} />
-                <span>Events</span>
-              </button>
-            )}
-
-            <button
-              disabled={pending}
-              onClick={() => void markAllRead()}
-              className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors disabled:opacity-60"
-            >
-              {/* Reusing settings icon is wrong here; using a plain check
-                  glyph would be ideal. We use a small inline SVG to avoid
-                  adding another lucide import for one button. */}
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <polyline points="20 6 9 17 4 12" />
-              </svg>
-              <span>Mark all as read</span>
-            </button>
-
-            {/* Mute / Unmute server. Reading the AppState selector
-                directly each render is fine — overrides is a small map.
-                The action is optimistic via setNotificationOverride;
-                the GuildInfoCard's local pending state isn't toggled
-                here because the change feels instant from the user's
-                POV (state mutation → next render → updated label). */}
+        <div className="mt-3 flex flex-col gap-1.5">
+          {canCreateChannel && onCreateChannel && (
             <button
               onClick={() => {
-                const muted = isChannelMuted(state.notificationOverrides, '', guild.id);
-                void setNotificationOverride(
-                  'guild',
-                  guild.id,
-                  muted ? null : 'nothing',
-                );
-              }}
-              className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
-            >
-              {/* Bell glyph (or bell-off when muted). Inline SVG to avoid
-                  expanding the icons module for two states. */}
-              {state.notificationOverrides[`guild:${guild.id}`] === 'nothing' ? (
-                <>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-                    <path d="M18.63 13A17.89 17.89 0 0 1 18 8" />
-                    <path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" />
-                    <path d="M18 8a6 6 0 0 0-9.33-5" />
-                    <line x1="1" y1="1" x2="23" y2="23" />
-                  </svg>
-                  <span>Unmute server</span>
-                </>
-              ) : (
-                <>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-                    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-                  </svg>
-                  <span>Mute server</span>
-                </>
-              )}
-            </button>
-
-            <button
-              onClick={() => {
-                onOpenSettings();
+                onCreateChannel();
                 onClose();
               }}
               className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
             >
-              <Settings size={14} />
-              <span>Server settings</span>
+              <Plus size={14} />
+              <span>Create channel</span>
             </button>
+          )}
+          <button
+            onClick={openInvites}
+            className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
+          >
+            <UserPlus size={14} />
+            <span>Invite people</span>
+          </button>
 
-            {/* Folder management. Only renders when the caller wired
-                folder state (GuildList passes it; ChannelList does
-                not). The flyout below the button is gated by local
-                state — keeps the card flat when not active so the
-                main actions stay reachable. */}
-            {folders && onMoveToFolder && onCreateFolderWithGuild && (
-              <FolderPicker
-                guildId={guild.id}
-                folders={folders}
-                onMoveToFolder={(fid) => {
-                  onMoveToFolder(fid);
-                  onClose();
-                }}
-                onCreateFolderWithGuild={(name) => {
-                  onCreateFolderWithGuild(name);
-                  onClose();
-                }}
-              />
-            )}
+          {onBrowseRoles && (
+            <button
+              onClick={() => {
+                onBrowseRoles();
+                onClose();
+              }}
+              className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
+            >
+              <Shield size={14} />
+              <span>Browse roles</span>
+            </button>
+          )}
 
-            {!isOwner && (
-              <button
-                disabled={pending}
-                onClick={() => void leave()}
-                className="flex items-center gap-2 px-3 py-2 rounded-md hover:bg-red-950/40 text-sm font-medium text-red-400 transition-colors disabled:opacity-60"
-              >
-                <LogOut size={14} />
-                <span>
-                  {confirmingLeave ? `Click again to leave ${guild.name}` : 'Leave server'}
-                </span>
-              </button>
+          {onOpenEvents && (
+            <button
+              onClick={() => {
+                onOpenEvents();
+                onClose();
+              }}
+              className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
+            >
+              <Calendar size={14} />
+              <span>Events</span>
+            </button>
+          )}
+
+          <button
+            disabled={pending}
+            onClick={() => void markAllRead()}
+            className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors disabled:opacity-60"
+          >
+            {/* Reusing settings icon is wrong here; using a plain check
+                glyph would be ideal. We use a small inline SVG to avoid
+                adding another lucide import for one button. */}
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+            <span>Mark all as read</span>
+          </button>
+
+          {/* Mute / Unmute server. Reading the AppState selector
+              directly each render is fine — overrides is a small map.
+              The action is optimistic via setNotificationOverride;
+              the GuildInfoCard's local pending state isn't toggled
+              here because the change feels instant from the user's
+              POV (state mutation → next render → updated label). */}
+          <button
+            onClick={() => {
+              const muted = isChannelMuted(state.notificationOverrides, '', guild.id);
+              void setNotificationOverride(
+                'guild',
+                guild.id,
+                muted ? null : 'nothing',
+              );
+            }}
+            className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
+          >
+            {/* Bell glyph (or bell-off when muted). Inline SVG to avoid
+                expanding the icons module for two states. */}
+            {state.notificationOverrides[`guild:${guild.id}`] === 'nothing' ? (
+              <>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                  <path d="M18.63 13A17.89 17.89 0 0 1 18 8" />
+                  <path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" />
+                  <path d="M18 8a6 6 0 0 0-9.33-5" />
+                  <line x1="1" y1="1" x2="23" y2="23" />
+                </svg>
+                <span>Unmute server</span>
+              </>
+            ) : (
+              <>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                </svg>
+                <span>Mute server</span>
+              </>
             )}
-          </div>
+          </button>
+
+          <button
+            onClick={() => {
+              onOpenSettings();
+              onClose();
+            }}
+            className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
+          >
+            <Settings size={14} />
+            <span>Server settings</span>
+          </button>
+
+          {/* Folder management. Only renders when the caller wired
+              folder state (GuildList passes it; ChannelList does
+              not). The flyout below the button is gated by local
+              state — keeps the card flat when not active so the
+              main actions stay reachable. */}
+          {folders && onMoveToFolder && onCreateFolderWithGuild && (
+            <FolderPicker
+              guildId={guild.id}
+              folders={folders}
+              onMoveToFolder={(fid) => {
+                onMoveToFolder(fid);
+                onClose();
+              }}
+              onCreateFolderWithGuild={(name) => {
+                onCreateFolderWithGuild(name);
+                onClose();
+              }}
+            />
+          )}
+
+          {!isOwner && (
+            <button
+              disabled={pending}
+              onClick={() => void leave()}
+              className="flex items-center gap-2 px-3 py-2 rounded-md hover:bg-red-950/40 text-sm font-medium text-red-400 transition-colors disabled:opacity-60"
+            >
+              <LogOut size={14} />
+              <span>
+                {confirmingLeave ? `Click again to leave ${guild.name}` : 'Leave server'}
+              </span>
+            </button>
+          )}
         </div>
       </div>
-    </Portal>
+    </MenuFrame>
   );
 }
 

@@ -1,7 +1,7 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { Message } from '@zekktris/client';
 import { appStateReducer, initialAppState } from '../src/state/AppState';
-import { findMessageListRow, isOwnSendGoingIn, rowsChange, unsentIds } from '../src/lib/messageListScroll';
+import { findMessageListRow, isOwnSendGoingIn, oldestSentId, rowsChange, unsentIds } from '../src/lib/messageListScroll';
 
 // The open chat's list (MessageView's Scroller) tells an older page loaded
 // above its rows from a window swapped in around an older message (a reply
@@ -64,6 +64,18 @@ describe('rowsChange', () => {
     // (virtua's shift): only these rows count, not what went in at the end.
     expect(rowsChange('1050', null, rows('1000', '1050', '1100'))).toBe('prepend');
     expect(rowsChange('1050', null, rows('1050', '1099', '1100'))).toBe('same');
+  });
+
+  it('goes by what has been sent: a text that failed can stand above all of it', () => {
+    const before = rows('local-x', '1050', '1099');
+    expect(oldestSentId(before)).toBe('1050');
+    expect(rowsChange(oldestSentId(before), '1099', rows('1000', '1049', 'local-x', '1050', '1099'))).toBe('prepend');
+    // Discarded, or sent after all.
+    expect(rowsChange(oldestSentId(before), '1099', rows('1050', '1099'))).toBe('same');
+    expect(rowsChange(oldestSentId(before), '1099', rows('1050', '1099', '1100'))).toBe('same');
+    // Nothing sent yet.
+    expect(oldestSentId(rows('local-x'))).toBeNull();
+    expect(oldestSentId(undefined)).toBeNull();
   });
 
   it('is an older window when one around an older message takes the rows’ place', () => {

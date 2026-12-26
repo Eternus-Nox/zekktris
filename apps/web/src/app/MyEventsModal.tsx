@@ -316,6 +316,7 @@ function MyEventCard({
       {event.imageUrl && (
         <div className="w-full h-24 bg-bg-3 overflow-hidden">
           <img
+            key={event.imageUrl}
             src={event.imageUrl}
             alt=""
             className="w-full h-full object-cover"
@@ -331,6 +332,7 @@ function MyEventCard({
         <div className="flex items-center gap-2">
           {guildIconUrl ? (
             <img
+              key={guildIconUrl}
               src={guildIconUrl}
               alt=""
               className="w-5 h-5 rounded-sm object-cover shrink-0"

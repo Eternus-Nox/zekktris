@@ -66,6 +66,9 @@ import { useToasts } from './Toasts';
 import { navigate } from '../lib/router';
 import { ourselvesFromUpdate, userFromUpdate, type UserUpdateWire } from '../lib/userUpdate';
 import { serverBarChange, type ServerBar } from '../lib/serverBar';
+import { askedInPeace, withChannel, withOrder } from '../lib/channelLists';
+import { changesManaging, managesAnything } from '../lib/channelRights';
+import { parsePerms } from '../lib/permissions';
 import { Store, useSelected, type Source } from '../lib/store';
 import { hydrateVoicePrefs, setVoicePrefsSyncer, getVoicePrefs } from '../lib/voicePrefs';
 // Static, unlike the lazy voice imports further down: hangUpCall must reach
@@ -101,6 +104,7 @@ import {
   serverNow,
   serverOffsetFrom,
 } from '../lib/disappearing';
+import { oldestSentId } from '../lib/messageListScroll';
 import { newestConfirmedId } from '../lib/readAck';
 import {
   isLegacyPoke,
@@ -118,6 +122,8 @@ import { badgeIcon } from '../lib/achievementGlyphs';
 import {
   afterOrTimeout,
   buildSendRequest,
+  isDeletedSince,
+  isEncryptionNews,
   mayHaveStored,
   newAttemptId,
   SEND_CHAIN_MAX_WAIT_MS,
@@ -127,6 +133,7 @@ import {
   type PreparedUpload,
   type SendInput,
 } from '../lib/sendPayload';
+import { sealFor, sealOf } from '../lib/sealedSend';
 import { encryptedVoicePartType } from '../lib/voiceFormat';
 import {
   beginUpload,
@@ -144,6 +151,8 @@ interface State {
   guildsById: Record<string, Guild>;
   /** channels per guild, ordered by category/position. Loaded lazily. */
   channelsByGuild: Record<string, Channel[]>;
+  /** What the user may do in each server as a whole, as its channel list said. */
+  guildPermissions: Record<string, string>;
   /** messages per channel, oldest→newest. Loaded lazily; capped at 200,
       except while on screen (onScreenChannels). */
   messagesByChannel: Record<string, Message[]>;
@@ -442,6 +451,7 @@ const initialState: State = {
   guildIds: [],
   guildsById: {},
   channelsByGuild: {},
+  guildPermissions: {},
   messagesByChannel: {},
   loadedChannels: new Set(),
   onScreenChannels: new Set(),
@@ -494,7 +504,7 @@ type Action =
   | { type: 'FAMILY_NUDGE' }
   | { type: 'GUILD_UPSERT'; guild: Guild }
   | { type: 'GUILD_REMOVE'; guildId: string }
-  | { type: 'CHANNELS_SET'; guildId: string; channels: Channel[] }
+  | { type: 'CHANNELS_SET'; guildId: string; channels: Channel[]; permissions?: string }
   | { type: 'CHANNEL_UPSERT'; channel: Channel }
   | {
       type: 'CHANNEL_REORDER';
@@ -1150,6 +1160,8 @@ function reducer(state: State, action: Action): State {
 
       const channelsByGuild = { ...state.channelsByGuild };
       delete channelsByGuild[action.guildId];
+      const guildPermissions = { ...state.guildPermissions };
+      delete guildPermissions[action.guildId];
       const membersByGuild = { ...state.membersByGuild };
       delete membersByGuild[action.guildId];
       const emojisByGuild = { ...state.emojisByGuild };
@@ -1286,6 +1298,7 @@ function reducer(state: State, action: Action): State {
         guildIds: state.guildIds.filter((id) => id !== action.guildId),
         guildsById: remaining,
         channelsByGuild,
+        guildPermissions,
         membersByGuild,
         emojisByGuild,
         rolesByGuild,
@@ -1306,16 +1319,18 @@ function reducer(state: State, action: Action): State {
       return {
         ...state,
         channelsByGuild: { ...state.channelsByGuild, [action.guildId]: action.channels },
+        guildPermissions: { ...state.guildPermissions, [action.guildId]: action.permissions ?? '0' },
       };
     case 'CHANNEL_UPSERT': {
       const guildId = action.channel.guildId;
       if (!guildId) return state; // DM channels handled separately later
-      const existing = state.channelsByGuild[guildId] ?? [];
-      const idx = existing.findIndex((c) => c.id === action.channel.id);
-      const next = idx === -1 ? [...existing, action.channel] : existing.map((c) => (c.id === action.channel.id ? action.channel : c));
+      const existing = state.channelsByGuild[guildId];
+      // A server that wasn't opened yet: its list is loaded whole then, which a
+      // list of this one channel would prevent.
+      if (!existing) return state;
       return {
         ...state,
-        channelsByGuild: { ...state.channelsByGuild, [guildId]: next },
+        channelsByGuild: { ...state.channelsByGuild, [guildId]: withChannel(existing, action.channel) },
       };
     }
     case 'CHANNEL_REORDER': {
@@ -1328,19 +1343,9 @@ function reducer(state: State, action: Action): State {
       // overwrite each row with the same values, no flicker.
       const existing = state.channelsByGuild[action.guildId];
       if (!existing) return state;
-      const changeMap = new Map(action.changes.map((c) => [c.id, c]));
-      const next = existing.map((ch) => {
-        const change = changeMap.get(ch.id);
-        if (!change) return ch;
-        return {
-          ...ch,
-          position: change.position,
-          parentId: change.parentId === undefined ? ch.parentId : change.parentId,
-        };
-      });
       return {
         ...state,
-        channelsByGuild: { ...state.channelsByGuild, [action.guildId]: next },
+        channelsByGuild: { ...state.channelsByGuild, [action.guildId]: withOrder(existing, action.changes) },
       };
     }
     case 'CHANNEL_REMOVE': {
@@ -2938,20 +2943,22 @@ interface AppStateValue {
   state: State;
   /** Load the user's guild list from REST. Idempotent. */
   refreshGuilds: () => Promise<void>;
-  /** Load a guild's channels into state. Idempotent. */
-  loadChannels: (guildId: string) => Promise<void>;
+  /** Load a guild's channels into state, and hand them back. Idempotent. */
+  loadChannels: (guildId: string) => Promise<Channel[]>;
+  /**
+   * For whoever comes back to a server. No event says that somebody gave them
+   * a right in one channel, or took it. A minute after the last time at the
+   * earliest.
+   */
+  refreshChannelRights: (guildId: string) => void;
   /**
    * The REST client (same instance as useAuth().rest). Exposed here so
    * memoized rows can select it without subscribing to auth-context changes.
    */
   rest: RestClient;
   /**
-   * Apply a drag-reorder result locally. Caller should fire AFTER
-   * the REST request to PATCH /guilds/:id/channels/positions has
-   * succeeded — at that point the server has accepted the diff and
-   * will emit gateway CHANNEL_UPDATE events for each row, but those
-   * events take a few hundred ms to arrive in practice and the
-   * user expects the rail to snap immediately on drop.
+   * Shows a dragged channel at its new place at once. The caller asks the
+   * server and loads the list again when it says no.
    */
   applyChannelReorder: (
     guildId: string,
@@ -3325,8 +3332,8 @@ interface PendingSend {
   input: SendInput;
   /** Built by the first try and kept (null until then, or after a try that
       failed while building it). Under E2EE it holds the ciphertext, so a
-      Retry re-sends exactly those bytes: never re-encrypted, never
-      plaintext. */
+      Retry re-sends exactly those bytes, unless the chat's encryption has
+      changed since (retrySendMessage). */
   upload: PreparedUpload | null;
   /** The placeholder's blob: previews, revoked when the send is over. */
   blobUrls: string[];
@@ -3336,6 +3343,8 @@ interface PendingSend {
       answer, a 5xx, "already_sent": mayHaveStored), so a cancelled Retry
       can't say nothing was sent. */
   mayHaveLanded: boolean;
+  /** Its message was stored, then deleted: only a new one can go out. */
+  wasDeleted: boolean;
 }
 
 /** How long a cancelled send's echo is watched for (cancelledNoncesRef). */
@@ -3500,10 +3509,53 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'GUILDS_SET', guilds: r.guilds });
   }, [rest]);
 
+  const listAskedAtRef = useRef(new Map<string, number>());
+  const loadChannelList = useCallback(
+    async (guildId: string) => {
+      listAskedAtRef.current.set(guildId, Date.now());
+      const r = await askedInPeace(
+        () => rest.listGuildChannels(guildId),
+        () => appStore.current.channelsByGuild[guildId],
+      );
+      dispatch({ type: 'CHANNELS_SET', guildId, ...r });
+      return r.channels;
+    },
+    [rest],
+  );
+
+  // Events go to everyone alike, so none says what this user may do now. After
+  // one that may have changed it the channel list is asked again, once for all
+  // that come together. A role can be that of thousands: they spread it out.
+  const rightsTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const askForListIn = useCallback(
+    (guildId: string, ms: number) => {
+      const timers = rightsTimersRef.current;
+      clearTimeout(timers.get(guildId));
+      const ask = () => {
+        timers.delete(guildId);
+        if (appStore.current.channelsByGuild[guildId]) void loadChannelList(guildId).catch(() => undefined);
+      };
+      timers.set(guildId, setTimeout(ask, ms));
+    },
+    [loadChannelList],
+  );
+  const recheckRights = useCallback(
+    (guildId: string, spreadMs = 0) => askForListIn(guildId, 300 + Math.random() * spreadMs),
+    [askForListIn],
+  );
+
+  const refreshChannelRights = useCallback(
+    (guildId: string) => {
+      const last = listAskedAtRef.current.get(guildId);
+      if (last === undefined || rightsTimersRef.current.has(guildId)) return;
+      askForListIn(guildId, Math.max(300, last + 60_000 - Date.now()));
+    },
+    [askForListIn],
+  );
+
   const loadChannels = useCallback(
     async (guildId: string) => {
-      const r = await rest.listGuildChannels(guildId);
-      dispatch({ type: 'CHANNELS_SET', guildId, channels: r.channels });
+      const channels = await loadChannelList(guildId);
       // Hydrate emoji index for this guild on first channel-load. Soft
       // failure: a 403 here means the user isn't actually a member
       // (race during permission revocation), and rendering :name:
@@ -3524,37 +3576,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           dispatch({ type: 'STICKERS_SET', guildId, stickers: sr.stickers });
         })
         .catch(() => undefined);
+      return channels;
     },
-    [rest],
+    [rest, loadChannelList],
   );
 
-  /**
-   * Apply a drag-reorder result locally without waiting for the
-   * gateway round-trip. Called from ChannelList's onReorder handler
-   * AFTER the REST request succeeds, so we know the server accepted
-   * the changes. Each change patches an existing channel's position
-   * (and optionally parentId) in place; the render layer sorts by
-   * position so the rail re-orders on the next render.
-   *
-   * Why optimistic-after-REST instead of optimistic-before:
-   *   - Before: we'd need to roll back if the server rejected the
-   *     diff (e.g. permission revoked mid-drag); roll-back paths
-   *     compound state-management complexity for an edge case.
-   *   - After: we already know the server accepted; we just want to
-   *     skip the wait for CHANNEL_UPDATE events to reach the gateway
-   *     and reducer. The UI snaps immediately to the new order.
-   *
-   * The eventual CHANNEL_UPDATE events are still received and re-
-   * apply the same data — idempotent, no flicker because the
-   * positions already match.
-   */
   const applyChannelReorder = useCallback(
     (guildId: string, changes: Array<{ id: string; position: number; parentId?: string | null }>) => {
-      // Pull the current list, patch each changed entry, re-dispatch.
-      // We can't dispatch one CHANNEL_UPSERT per change because the
-      // reducer keys on the channel object itself — we need each
-      // patched object to be a Channel with full fields. Simpler to
-      // iterate and merge.
       dispatch({ type: 'CHANNEL_REORDER', guildId, changes });
     },
     [],
@@ -3574,6 +3602,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // reader's — a deep-linked jump's window, still on its way, replaced by the
   // newest page a poll asked for after it.
   const [windowAsks] = useState(createWindowAsks);
+  // Channels whose history the server doesn't show this person (they may see
+  // the channel, and write there, but not read what was written before).
+  const historyRefused = useRef(new Set<string>());
 
   const loadMessages = useCallback(
     async (
@@ -3592,6 +3623,16 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       let r: Awaited<ReturnType<typeof rest.listMessages>>;
       try {
         r = await rest.listMessages(channelId, { limit: 50 });
+        historyRefused.current.delete(channelId);
+      } catch (e) {
+        if (!(e instanceof ApiError && e.status === 403)) throw e;
+        // Refused, not failed: an empty chat, which shows what comes in from
+        // now on. Left unloaded it kept its placeholders for good, over the
+        // reader's own messages too. The poll goes on asking for the page.
+        const known = historyRefused.current.has(channelId);
+        historyRefused.current.add(channelId);
+        if (known && appStore.current.loadedChannels.has(channelId)) return;
+        r = { messages: [] };
       } finally {
         if (!background) windowAsks.ended(channelId);
       }
@@ -3605,6 +3646,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         reachesTail: true,
         ...(opts?.ifNotLoaded ? { ifNotLoaded: true } : {}),
       });
+      if (historyRefused.current.has(channelId)) {
+        dispatch({ type: 'MESSAGES_PREPEND', channelId, messages: [], reachedHead: true });
+      }
       // Hydrate the saved-message set for these ids so the bookmark
       // icon renders correctly. Fire-and-forget — purely decorative
       // and fine to land a beat after the message bodies.
@@ -3735,7 +3779,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // live rows a closed chat gathered. Paged on from them, the chat stayed
       // on its skeleton for good, the reader's own message hidden.
       const notLoaded = !appStore.current.loadedChannels.has(channelId);
-      if (!existing || existing.length === 0 || notLoaded) {
+      if (!existing || existing.length === 0 || notLoaded || historyRefused.current.has(channelId)) {
         await loadMessages(channelId, { background: true, ifNotLoaded: notLoaded });
         return;
       }
@@ -3982,7 +4026,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (appStore.current.olderExhausted.has(channelId)) return { added: 0 };
       const existing = appStore.current.messagesByChannel[channelId];
       if (!existing || existing.length === 0) return { added: 0 };
-      const oldestId = existing[0]!.id;
+      const oldestId = oldestSentId(existing);
+      if (!oldestId) return { added: 0 };
       const front = windowFrontStamp(appStore.current, channelId);
 
       dispatch({ type: 'LOADING_OLDER_BEGIN', channelId });
@@ -4623,6 +4668,40 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     pendingSendsRef.current.delete(localId);
   }, []);
 
+  const [landed, setLanded] = useState<readonly { channelId: string; messageId: string }[]>([]);
+
+  // A send can arrive with nothing to say so: its answer lost, and its echo,
+  // too, in an outage longer than a session can be resumed. A page has the
+  // nonce on our own messages, so the one that brings it ends the send, and the
+  // message takes the bubble's place. One we cancelled is deleted, as its echo
+  // would be (where that is too late, in a direct chat, it stays: it was sent).
+  useEffect(() => {
+    let seen = appStore.current.messagesByChannel;
+    return appStore.subscribe(() => {
+      const lists = appStore.current.messagesByChannel;
+      if (lists === seen) return;
+      seen = lists;
+      if (pendingSendsRef.current.size === 0 && cancelledNoncesRef.current.size === 0) return;
+      for (const { id, channelId, nonce } of Object.values(lists).flat()) {
+        if (!nonce) continue;
+        if (pendingSendsRef.current.has(nonce)) {
+          forgetSend(nonce);
+          setLanded((all) => [...all, { channelId, messageId: nonce }]);
+        }
+        if (cancelledNoncesRef.current.delete(nonce)) void rest.deleteMessage(channelId, id).catch(() => undefined);
+      }
+    });
+  }, [appStore, rest, forgetSend]);
+
+  // Its bubble goes when the page has been drawn, and before both are seen. In
+  // one go with an older page, the list would take the difference for the rows
+  // that came in front (virtua's shift), and everything moved by its height.
+  useLayoutEffect(() => {
+    if (landed.length === 0) return;
+    for (const bubble of landed) dispatch({ type: 'MESSAGE_REMOVE', ...bubble });
+    setLanded((all) => all.slice(landed.length));
+  }, [landed, dispatch]);
+
   /**
    * One try of a send: build its upload if it isn't built yet (under E2EE:
    * encrypt each file, its dims and encrypted thumbnail; otherwise read the
@@ -4648,8 +4727,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         let upload = send.upload;
         if (!upload) {
           upload = await prepareUpload(localId, input, signal);
-          // Kept for a Retry: the same bytes again — never re-encrypted,
-          // never plaintext under E2EE.
+          // Kept for a Retry: the same bytes again.
           send.upload = upload;
         }
         if (signal?.aborted) throw new ApiError(0, 'ABORTED', 'The upload was cancelled.');
@@ -4708,16 +4786,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           return;
         }
         if (mayHaveStored(err)) send.mayHaveLanded = true;
+        if (isDeletedSince(err)) send.wasDeleted = true;
         dispatch({ type: 'MESSAGE_MARK_FAILED', channelId, localId });
         if (err instanceof AttachmentEncryptionError) {
           // Never fall back to plaintext under E2EE — fail the bubble.
           toasts.push('Could not encrypt attachment — message not sent.', 'error');
           return;
         }
-        // A refusal the server explains (timed out, automod, rules not
-        // accepted, a 400 such as a voice note it won't take, too large) is
-        // toasted; a network blip or a 5xx leaves the bubble's Retry as the
-        // signal.
+        // A refusal the server explains is toasted; a network blip or a 5xx
+        // leaves the bubble's Retry as the signal.
         const toast = sendFailureToast(err);
         if (toast) toasts.push(toast.message, toast.kind);
       } finally {
@@ -4725,6 +4802,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       }
     },
     [rest, gateway, toasts, forgetSend],
+  );
+
+  // Told that a chat is encrypted now, or supervised: from the next try on this
+  // tab sends what the chat takes. Whatever it was that got refused, a message,
+  // an edit, a forward or a scheduled one.
+  useEffect(
+    () =>
+      rest.onRefusal((refusal) => {
+        if (isEncryptionNews(refusal)) void loadDMs().catch(() => undefined);
+      }),
+    [rest, loadDMs],
   );
 
   /** Run a try: at once for an attachment send, in order behind the
@@ -4848,6 +4936,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         blobUrls,
         tries: 0,
         mayHaveLanded: false,
+        wasDeleted: false,
       });
       dispatch({ type: 'MESSAGE_APPEND', channelId, message: placeholder });
 
@@ -4857,37 +4946,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       return localId;
     },
     [user, scheduleSend],
-  );
-
-  const retrySendMessage = useCallback(
-    async (channelId: string, localId: string) => {
-      const send = pendingSendsRef.current.get(localId);
-      if (!send || send.channelId !== channelId) return;
-
-      // Flip back to pending state visually. Read via appStore (not the closure)
-      // so a stale callback instance can't miss the message in an old snapshot.
-      const existing = appStore.current.messagesByChannel[channelId];
-      if (existing) {
-        const target = existing.find((m) => m.id === localId);
-        if (target) {
-          dispatch({
-            type: 'MESSAGE_PATCH',
-            channelId,
-            message: { ...target, pending: true, failed: false },
-          });
-        }
-      }
-
-      // The whole input again — the voice flag, the encrypted thumbnails and
-      // dims, a poll or sticker — through the same try as the first send
-      // (it used to re-send only the text, the reply and the files, so a
-      // retried voice note arrived as a plain file). Same nonce, so the
-      // echo still swaps the placeholder, and a first try that landed with
-      // its answer lost is answered with the message it stored instead of
-      // posting twice (a server before migration 0139 posts it twice).
-      await scheduleSend(localId);
-    },
-    [scheduleSend],
   );
 
   const discardFailedMessage = useCallback(
@@ -4900,6 +4958,54 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       forgetSend(localId);
     },
     [forgetSend],
+  );
+
+  const retrySendMessage = useCallback(
+    async (channelId: string, localId: string) => {
+      const send = pendingSendsRef.current.get(localId);
+      if (!send || send.channelId !== channelId) return;
+
+      // Read via appStore (not the closure) so a stale callback instance can't
+      // miss the message in an old snapshot.
+      const patchBubble = (change: Partial<Message>) => {
+        const bubble = appStore.current.messagesByChannel[channelId]?.find((m) => m.id === localId);
+        if (bubble) dispatch({ type: 'MESSAGE_PATCH', channelId, message: { ...bubble, ...change } });
+      };
+      patchBubble({ pending: true, failed: false });
+
+      // The chat may have been encrypted since, or not be any more, or have a
+      // new password: what was made for it as it was, the server refuses or
+      // nobody there can read.
+      const { dmChannels, supervision } = appStore.current;
+      const chat = dmChannels.find((c) => c.id === channelId);
+      if (chat && send.input.seal && send.input.seal.key !== sealOf(chat, supervision)) {
+        const sealed = await sealFor(chat, supervision, send.input);
+        if (pendingSendsRef.current.get(localId) !== send) return; // it has arrived after all
+        if ('refusal' in sealed) {
+          dispatch({ type: 'MESSAGE_MARK_FAILED', channelId, localId });
+          toasts.push(sealed.refusal, 'error');
+          return;
+        }
+        send.input = sealed.input;
+        send.upload = null;
+        patchBubble({ content: sealed.input.content });
+      }
+
+      if (send.wasDeleted) {
+        discardFailedMessage(channelId, localId);
+        await sendMessageOptimistic(channelId, send.input);
+        return;
+      }
+      // The whole input again — the voice flag, the encrypted thumbnails and
+      // dims, a poll or sticker — through the same try as the first send
+      // (it used to re-send only the text, the reply and the files, so a
+      // retried voice note arrived as a plain file). Same nonce, so the
+      // echo still swaps the placeholder, and a first try that landed with
+      // its answer lost is answered with the message it stored instead of
+      // posting twice (a server before migration 0139 posts it twice).
+      await scheduleSend(localId);
+    },
+    [appStore, toasts, scheduleSend, sendMessageOptimistic, discardFailedMessage],
   );
 
   // ── Initial bootstrap on auth ────────────────────────────────────────
@@ -4932,40 +5038,42 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!token || !user) return;
     let cancelled = false;
+    let again: ReturnType<typeof setTimeout> | undefined;
     setVoicePrefsSyncer((nextState) =>
       rest.updateVoicePrefs(nextState as unknown as Record<string, unknown>),
     );
-    void rest
-      .getVoicePrefs()
-      .then((r) => {
-        // Bail if the auth session changed mid-fetch (logout, or
-        // re-login as a different user). Otherwise we'd apply the
-        // previous user's prefs to the new user's local store, or
-        // PATCH attributed to whichever user the syncer is now
-        // bound to.
-        if (cancelled) return;
-        // Only hydrate if the server actually has something — first-
-        // time users have an empty {} blob and we don't want to clear
-        // their local prefs by overwriting with empty.
-        if (r.voicePrefs && Object.keys(r.voicePrefs).length > 0) {
-          hydrateVoicePrefs(r.voicePrefs);
-        } else {
-          // Brand-new user → push the current local state up so the
-          // server starts holding it. Using the syncer triggers the
-          // 500ms debounce; a single extra setTimeout below ensures
-          // the upload actually fires (the debounce is only armed by
-          // persist() calls). We do this once explicitly.
-          void rest.updateVoicePrefs(
-            getVoicePrefs() as unknown as Record<string, unknown>,
-          ).catch(() => undefined);
-        }
-      })
-      .catch(() => {
-        // Network failure on boot → keep using local prefs. Future
-        // edits will retry when they fire the syncer.
-      });
+    const ask = () => {
+      rest
+        .getVoicePrefs()
+        .then((r) => {
+          // Bail if the auth session changed mid-fetch (logout, or
+          // re-login as a different user). Otherwise we'd apply the
+          // previous user's prefs to the new user's local store, or
+          // PATCH attributed to whichever user the syncer is now
+          // bound to.
+          if (cancelled) return;
+          hydrateVoicePrefs(r.voicePrefs ?? {});
+          // A new account has none yet.
+          if (Object.keys(r.voicePrefs ?? {}).length === 0) {
+            // Brand-new user → push the current local state up so the
+            // server starts holding it. Using the syncer triggers the
+            // 500ms debounce; a single extra setTimeout below ensures
+            // the upload actually fires (the debounce is only armed by
+            // persist() calls). We do this once explicitly.
+            void rest.updateVoicePrefs(
+              getVoicePrefs() as unknown as Record<string, unknown>,
+            ).catch(() => undefined);
+          }
+        })
+        .catch(() => {
+          // Until it is here, nothing somebody changes is saved.
+          if (!cancelled) again = setTimeout(ask, 15_000);
+        });
+    };
+    ask();
     return () => {
       cancelled = true;
+      clearTimeout(again);
       setVoicePrefsSyncer(null);
     };
   }, [token, user, rest]);
@@ -4999,6 +5107,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       const followServerBar = (bar: ServerBar | undefined) => {
         const change = user && serverBarChange(user, bar);
         if (change) updateUser(change);
+      };
+      // Not known for sure: the member list has the first 200 only.
+      const mayHaveRole = (guildId: string, roleId: string) =>
+        roleId === guildId ||
+        appStore.current.membersByGuild[guildId]?.find((m) => m.userId === selfId)?.roleIds.includes(roleId) !== false;
+
+      // What a new or moved channel has from its category is only a guess: it
+      // can have exceptions of its own.
+      const recheckGuess = (guildId: string) => {
+        const { channelsByGuild, guildPermissions } = appStore.current;
+        if (managesAnything(channelsByGuild[guildId] ?? [], parsePerms(guildPermissions[guildId]))) recheckRights(guildId);
       };
 
     unsubs.push(
@@ -5313,12 +5432,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
       gateway.on<Channel>(GatewayEvent.CHANNEL_CREATE, (ch) => {
         // Route DMs to their own slice; guild channels go to the per-guild map.
-        if (ch.guildId) dispatch({ type: 'CHANNEL_UPSERT', channel: ch });
-        else dispatch({ type: 'DM_UPSERT', channel: ch });
+        if (!ch.guildId) return dispatch({ type: 'DM_UPSERT', channel: ch });
+        dispatch({ type: 'CHANNEL_UPSERT', channel: ch });
+        recheckGuess(ch.guildId);
       }),
       gateway.on<Channel>(GatewayEvent.CHANNEL_UPDATE, (ch) => {
-        if (ch.guildId) dispatch({ type: 'CHANNEL_UPSERT', channel: ch });
-        else dispatch({ type: 'DM_UPSERT', channel: ch });
+        if (!ch.guildId) return dispatch({ type: 'DM_UPSERT', channel: ch });
+        const before = appStore.current.channelsByGuild[ch.guildId]?.find((c) => c.id === ch.id);
+        dispatch({ type: 'CHANNEL_UPSERT', channel: ch });
+        if (before && before.parentId !== ch.parentId) recheckGuess(ch.guildId);
       }),
       gateway.on<{ channel_id: string; streak: number }>(GatewayEvent.DM_STREAK_UPDATE, (d) => {
         dispatch({ type: 'DM_STREAK_SET', channelId: d.channel_id, streak: d.streak });
@@ -5485,7 +5607,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // Its name, pictures or settings changed. The files of the old pictures
       // are gone by now.
       gateway.on<Guild>(GatewayEvent.GUILD_UPDATE, (g) => {
+        const owner = appStore.current.guildsById[g.id]?.ownerId;
         dispatch({ type: 'GUILD_UPSERT', guild: g });
+        if (owner !== g.ownerId && (owner === selfId || g.ownerId === selfId)) recheckRights(g.id);
       }),
       gateway.on<{ id: string }>(GatewayEvent.GUILD_DELETE, (g) => {
         dispatch({ type: 'GUILD_REMOVE', guildId: g.id });
@@ -5503,6 +5627,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // is idempotent, so replaying for an existing member just refreshes it.
       gateway.on<GuildMember>(GatewayEvent.GUILD_MEMBER_UPDATE, (m) => {
         dispatch({ type: 'MEMBER_UPSERT', guildId: m.guildId, member: m });
+        if (m.userId === selfId) recheckRights(m.guildId);
       }),
       gateway.on<{ guild_id: string; user_id: string }>(GatewayEvent.GUILD_MEMBER_REMOVE, (d) => {
         dispatch({ type: 'MEMBER_REMOVE', guildId: d.guild_id, userId: d.user_id });
@@ -5517,10 +5642,18 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         dispatch({ type: 'ROLE_UPSERT', guildId: role.guildId, role });
       }),
       gateway.on<Role>(GatewayEvent.GUILD_ROLE_UPDATE, (role) => {
+        const before = appStore.current.rolesByGuild[role.guildId]?.find((r) => r.id === role.id);
         dispatch({ type: 'ROLE_UPSERT', guildId: role.guildId, role });
+        if (changesManaging(before?.permissions, role.permissions) && mayHaveRole(role.guildId, role.id)) {
+          recheckRights(role.guildId, 5000);
+        }
       }),
       gateway.on<{ guild_id: string; role_id: string }>(GatewayEvent.GUILD_ROLE_DELETE, (d) => {
+        const before = appStore.current.rolesByGuild[d.guild_id]?.find((r) => r.id === d.role_id);
         dispatch({ type: 'ROLE_REMOVE', guildId: d.guild_id, roleId: d.role_id });
+        if (changesManaging(before?.permissions, undefined) && mayHaveRole(d.guild_id, d.role_id)) {
+          recheckRights(d.guild_id, 5000);
+        }
       }),
 
       // GUILD_EMOJIS_UPDATE — bulk replace of a guild's emoji list.
@@ -5672,6 +5805,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // every other supervision refresh path.
       gateway.on<unknown>(GatewayEvent.FAMILY_SUPERVISION_UPDATE, () => {
         void loadSupervision().catch(() => undefined);
+        // Which chats are encrypted goes with it, and only their list says.
+        void loadDMs().catch(() => undefined);
         // A restriction applied or lifted also opens or closes the open DM's
         // pet actions (GET's canAct), which no pet event covers. A DM that
         // isn't open re-reads its pet when it opens.
@@ -5920,6 +6055,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       updateUser,
       token,
       loadChannels,
+      recheckRights,
       loadMembers,
       loadRoles,
       refreshGuilds,
@@ -5989,6 +6125,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       reconcileGuildVoice,
       refreshGuilds,
       loadChannels,
+      refreshChannelRights,
       rest,
       applyChannelReorder,
       loadMessages,
@@ -6034,6 +6171,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       changeDmPet,
       refreshGuilds,
       loadChannels,
+      refreshChannelRights,
       rest,
       applyChannelReorder,
       loadMessages,
@@ -6149,27 +6287,6 @@ export function useDmNicknames(): Record<string, string> {
  * Snowflakes are monotonic time-ordered IDs, so a numeric comparison
  * (BigInt) is sufficient — no clock skew or per-host ordering issues.
  */
-/**
- * Whether a 1:1 DM's E2EE must be suppressed because the current user is
- * a supervised child and the peer is NOT one of their parents. A
- * supervised child's DMs are plaintext so the parent can review them;
- * DMs with the parent themselves stay encrypted and private. Returns
- * false for everyone who isn't a supervised child.
- */
-export function dmE2eeSuppressed(
-  supervision: FamilySummary | null,
-  channel: Channel,
-): boolean {
-  if (!supervision || supervision.supervisedBy.length === 0) return false;
-  const peerId =
-    channel.recipients && channel.recipients[0] ? channel.recipients[0].id : null;
-  // Unknown peer → suppress (safer: keeps it monitorable rather than
-  // silently encrypting around supervision).
-  if (!peerId) return true;
-  const parentIds = new Set(supervision.supervisedBy.map((p) => p.id));
-  return !parentIds.has(peerId);
-}
-
 /**
  * Where a gateway MESSAGE_CREATE of our OWN row moves our local read marker
  * (null = it doesn't): to the row, so a message we sent from here or another

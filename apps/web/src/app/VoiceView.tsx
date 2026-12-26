@@ -1252,7 +1252,7 @@ export function VoiceView({
       <div
         className="absolute left-1/2 -translate-x-1/2 z-20"
         style={{
-          bottom: 'max(calc(env(safe-area-inset-bottom) + 0.75rem), 1rem)',
+          bottom: 'max(calc(var(--safe-bottom) + 0.75rem), 1rem)',
         }}
       >
         {inThis ? (

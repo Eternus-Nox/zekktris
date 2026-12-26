@@ -149,7 +149,7 @@ export function ChannelCreateModal({
         onClick={onClose}
       >
       <div
-        className="bg-bg-1 border border-line elevation-pop w-full sm:max-w-md overflow-hidden flex flex-col h-full sm:h-auto sm:max-h-[85vh] sm:rounded-lg pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:pt-0 sm:pb-0"
+        className="bg-bg-1 border border-line elevation-pop w-full sm:max-w-md overflow-hidden flex flex-col h-full sm:h-auto sm:max-h-[85vh] sm:rounded-lg pt-[var(--top-edge)] pb-[var(--safe-bottom)] sm:pt-0 sm:pb-0"
         onClick={(e) => e.stopPropagation()}
       >
         <ModalHeader

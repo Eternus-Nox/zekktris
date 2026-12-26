@@ -22,6 +22,7 @@ import { UserTag, staffShimmerColor } from '../lib/UserTag';
 import type { Channel, Message, MessageEmbed } from '@zekktris/client';
 import { ApiError } from '@zekktris/client';
 import { useAppStateSelector, useDmNickname, isUserBlocked } from '../state/AppState';
+import { sealOf } from '../lib/sealedSend';
 import { useToasts } from '../state/Toasts';
 import { renderMessageContent } from '../lib/markdown';
 import { maskProfanity } from '../lib/profanity';
@@ -160,10 +161,9 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
   // single message. Everything this row needed from it is now derived from the
   // `channel` prop, or read through the narrow per-message selectors below
   // (mentioned channels, anchored thread).
+  const supervision = useAppStateSelector((v) => v.state.supervision);
   // Parental control: a supervised child's message views mask swear words.
-  const filterProfanity = useAppStateSelector(
-    (v) => v.state.supervision?.restrictions?.filterProfanity ?? false,
-  );
+  const filterProfanity = supervision?.restrictions?.filterProfanity ?? false;
   const emojisByGuild = useAppStateSelector((v) => v.state.emojisByGuild);
   const usersById = useAppStateSelector((v) => v.state.usersById);
   // Resolve the reply-quote PARENT directly in the selector instead of
@@ -601,12 +601,12 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
     }
     setPendingEdit(true);
     setEditErr(null);
-    // Re-encrypt for the edit if the original was E2EE. Edits of
-    // plaintext messages stay plaintext; edits of encrypted messages
-    // stay encrypted. Skipping the re-encryption would leak plaintext
+    // Encrypt the edit if the original was, or if the chat is by now: the
+    // server takes nothing readable there. Skipping it would leak plaintext
     // into the audit history.
+    const chatIsEncrypted = !!channel && sealOf(channel, supervision) !== null;
     let outgoing = trimmed;
-    if (decryption.isEncrypted) {
+    if (decryption.isEncrypted || chatIsEncrypted) {
       // Never fall back to sending plaintext for an encrypted message —
       // that would leak cleartext into server-stored history for a
       // conversation the user believes is end-to-end encrypted. Require a

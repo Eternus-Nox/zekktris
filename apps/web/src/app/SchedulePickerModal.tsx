@@ -86,9 +86,12 @@ function localInputToIso(local: string): string | null {
 }
 
 export function SchedulePickerModal({
+  busy,
   onClose,
   onPick,
 }: {
+  /** One is being scheduled. */
+  busy: boolean;
   onClose: () => void;
   /** Called with the chosen ISO timestamp when the user clicks Schedule. */
   onPick: (iso: string) => void;
@@ -238,10 +241,10 @@ export function SchedulePickerModal({
               if (!chosenIso) return;
               onPick(chosenIso);
             }}
-            disabled={!chosenIso}
+            disabled={!chosenIso || busy}
             className="px-3 py-1.5 rounded-md bg-accent hover:bg-accent/90 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium"
           >
-            Schedule
+            {busy ? 'Scheduling…' : 'Schedule'}
           </button>
         </div>
       </div>

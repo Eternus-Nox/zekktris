@@ -16,7 +16,7 @@
  */
 
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { hasLocalKey, subscribeToKeyChanges, getKeyVersion } from '../lib/e2ee';
+import { fittingKey, hasLocalKey, subscribeToKeyChanges, getKeyVersion } from '../lib/e2ee';
 import { ensurePurgeProofRegistered } from '../lib/e2eePurgeProof';
 import type { Channel, Message, PokeHistoryEntry, PublicUser } from '@zekktris/client';
 import { ApiError } from '@zekktris/client';
@@ -24,8 +24,17 @@ import { POKE_TYPES, POKE_VARIANTS, type PokeType } from '../lib/poke';
 import { pokeAge } from '../lib/pendingPokes';
 import { e2eeSupported, E2EE_INSECURE_MESSAGE } from '../lib/e2eeSupport';
 import { useAuth } from '../auth/AuthContext';
-import { useAppStateSelector, useDmNickname, voiceStatesForChannel, dmE2eeSuppressed, MESSAGES_CAP } from '../state/AppState';
-import { LEAVING_END_EVENT, findMessageListRow, isOwnSendGoingIn, rowsChange, unsentIds } from '../lib/messageListScroll';
+import { useAppStateSelector, useDmNickname, voiceStatesForChannel, MESSAGES_CAP } from '../state/AppState';
+import { sealFor, sealOf } from '../lib/sealedSend';
+import {
+  LEAVING_END_EVENT,
+  findMessageListRow,
+  isOwnSendGoingIn,
+  oldestSentId,
+  rowsChange,
+  unsentIds,
+} from '../lib/messageListScroll';
+import { groupMessages } from '../lib/messageGroups';
 import { useTypingPing, useTypingUsers } from '../state/Typing';
 import { useToasts } from '../state/Toasts';
 import { MessageItem, replyPreviewText } from './MessageItem';
@@ -88,6 +97,7 @@ import { EmojiPicker } from './EmojiPicker';
 import { useMentionAutocomplete } from '../lib/useMentionAutocomplete';
 import { useEmojiAutocomplete } from '../lib/useEmojiAutocomplete';
 import { ErrorBoundary } from '../lib/ErrorBoundary';
+import { clearDraft, readDraft, writeDraft } from '../lib/drafts';
 import { computeMemberGuildPerms, hasBit, threadToggleErrorMessage } from '../lib/permissions';
 import { useProfileCard } from '../lib/useProfileCard';
 
@@ -511,12 +521,12 @@ export function MessageView({
   }
   const unreadBoundary = unreadBoundaryRef.current?.boundary ?? null;
 
-  // Disappearing messages start their countdown on the read ack, and the
-  // screen promises they disappear "after they have been seen" — so in a DM
-  // the ack only goes out while the conversation can actually be seen: the
-  // tab visible AND the window focused. visibilityState alone isn't enough:
-  // the desktop app (backgroundThrottling off) reports 'visible' while
-  // minimized or closed to the tray. `wake` re-runs the ack when focus /
+  // A message is read only once it could be seen, as on the phones: the
+  // person's other devices go by it, the other side of a DM is told "Read",
+  // and disappearing messages start their countdown. So the ack only goes out
+  // while the tab is visible AND the window focused. visibilityState alone
+  // isn't enough: the desktop app (backgroundThrottling off) reports 'visible'
+  // while minimized or closed to the tray. `wake` re-runs the ack when focus /
   // visibility comes back.
   const [wake, setWake] = useState(0);
   useEffect(() => {
@@ -538,9 +548,12 @@ export function MessageView({
   const expiryDeadlines = useAppStateSelector((v) => v.state.expiryDeadlines);
 
   useEffect(() => {
-    if (!messages || messages.length === 0) return;
+    // Not before the chat's page has come. Until then nothing of it shows, and
+    // the ack of a message that came in live would cover older ones that
+    // nobody has seen: a disappearing one would be gone unseen.
+    if (!loaded || !messages || messages.length === 0) return;
+    if (!conversationVisible()) return;
     const dm = channel.type === 'dm' || channel.type === 'group_dm';
-    if (dm && !conversationVisible()) return;
     // The newest message with a real (server-issued) id: the numerically
     // highest, not the last row (lib/readAck newestConfirmedId). Optimistic
     // placeholders carry a `local-...` id that's incompatible with bigint
@@ -583,12 +596,12 @@ export function MessageView({
         () => undefined,
       );
     }
-    // We intentionally only depend on the channel id, the messages array
-    // identity and `wake`, not on the read-state or deadline maps — the plan
-    // above handles the "already acked" case without retriggering on every
-    // state update elsewhere in the tree.
+    // We intentionally only depend on the channel id, whether its page is
+    // here, the messages array identity and `wake`, not on the read-state or
+    // deadline maps — the plan above handles the "already acked" case without
+    // retriggering on every state update elsewhere in the tree.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [channel.id, messages, wake]);
+  }, [channel.id, loaded, messages, wake]);
 
   // For DMs the channel has no name; resolve the recipient from the
   // server-supplied `recipients` field on the channel (excludes self),
@@ -927,6 +940,12 @@ export function MessageView({
     void ensurePurgeProofRegistered(rest, channel);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rest, channel.id, channel.e2eeEnabled, channel.e2eeVerifier, channel.e2eePurgeProofSet, keyVersion]);
+  // Encrypted anew since this device was given the password: that one is
+  // dropped, and the banner asks for the present one.
+  const sealedWith = sealOf(channel, supervision);
+  useEffect(() => {
+    if (sealedWith) void fittingKey(channel.id, sealedWith);
+  }, [channel.id, sealedWith]);
   // Ref to the cog button so the DmSettingsPanel's click-outside
   // listener can ignore clicks on the toggle itself. Without this,
   // clicking the cog while the panel is open fires the panel's
@@ -1513,9 +1532,7 @@ export function MessageView({
                 keyVersion makes it disappear live on unlock. On a plain-http
                 origin (no WebCrypto) a password can't help, so the banner
                 says why instead. */}
-            {isDM1to1 &&
-              channel.e2eeEnabled === true &&
-              !dmE2eeSuppressed(supervision, channel) &&
+            {sealOf(channel, supervision) !== null &&
               !e2eeSupported() && (
                 <div
                   role="status"
@@ -1525,9 +1542,7 @@ export function MessageView({
                   <div className="flex-1 min-w-0 text-sm text-ink-2">{E2EE_INSECURE_MESSAGE}</div>
                 </div>
               )}
-            {isDM1to1 &&
-              channel.e2eeEnabled === true &&
-              !dmE2eeSuppressed(supervision, channel) &&
+            {sealOf(channel, supervision) !== null &&
               e2eeSupported() &&
               !hasLocalKey(channel.id) &&
               (void keyVersion, true) && (
@@ -1575,93 +1590,21 @@ export function MessageView({
                   processedContent = slash.content;
                 }
 
-                // ── E2EE shared-key model ──────────────────────────────
-                //   If E2EE is enabled on this DM, the user must have
-                //   the conversation password's derived key cached
-                //   locally before they can send. We don't silently
-                //   fall back to plaintext when the key is missing:
-                //   the user explicitly enabled E2EE and surprise-
-                //   leaking a single message would defeat the
-                //   purpose. Instead, surface a toast prompting them
-                //   to enter the password — that part is handled by
-                //   the password-prompt UI in MessageView when the
-                //   user opens an E2EE'd DM without a local key.
-                let outgoingContent = processedContent;
-                if (
-                  isDM1to1 &&
-                  processedContent &&
-                  processedContent.trim().length > 0 &&
-                  channel.e2eeEnabled &&
-                  !dmE2eeSuppressed(supervision, channel)
-                ) {
-                  try {
-                    if (!e2eeSupported()) {
-                      toasts.push(E2EE_INSECURE_MESSAGE, 'error');
-                      return false; // abort send
-                    }
-                    const { encryptForDm, hasLocalKey } = await import('../lib/e2ee');
-                    if (!hasLocalKey(channel.id)) {
-                      toasts.push(
-                        'Enter the conversation password to send encrypted messages.',
-                        'error',
-                      );
-                      return false; // abort send
-                    }
-                    const encrypted = await encryptForDm(
-                      processedContent,
-                      channel.id,
-                      channel.e2eeVerifier,
-                    );
-                    if (encrypted) {
-                      // Ciphertext is ~34% larger than plaintext; if it would
-                      // exceed the server's content cap, fail clearly here
-                      // rather than letting the server reject it with a cryptic
-                      // length error.
-                      if (encrypted.length > 4000) {
-                        toasts.push(
-                          'This message is too long to send in an encrypted DM. Shorten it and try again.',
-                          'error',
-                        );
-                        return false;
-                      }
-                      outgoingContent = encrypted;
-                    } else {
-                      // null here also covers a stale key dropped by the
-                      // verifier guard — encryptForDm cleared it, so the next
-                      // attempt prompts for the new conversation password.
-                      toasts.push(
-                        'Encryption failed — message not sent.',
-                        'error',
-                      );
-                      return false;
-                    }
-                  } catch {
-                    toasts.push('Encryption failed — message not sent.', 'error');
-                    return false;
-                  }
-                }
-
-                // E2EE: attachments must be encrypted too — including voice
-                // notes (the player decrypts .zke audio for playback). Guard
-                // the key for ANY attachment-bearing message: the text guard
-                // above only fires when there's text, so an attachment-only
-                // send would otherwise slip through and leak plaintext.
-                let encryptAttachmentsForDm: string | undefined;
-                if (
-                  isDM1to1 &&
-                  files.length > 0 &&
-                  channel.e2eeEnabled &&
-                  !dmE2eeSuppressed(supervision, channel)
-                ) {
-                  const { hasLocalKey } = await import('../lib/e2ee');
-                  if (!hasLocalKey(channel.id)) {
-                    toasts.push(
-                      'Enter the conversation password to send encrypted attachments.',
-                      'error',
-                    );
-                    return false;
-                  }
-                  encryptAttachmentsForDm = channel.id;
+                // In an encrypted chat only what is encrypted goes out: with
+                // no password on this device it isn't sent at all, and says
+                // so, rather than readable (the password prompt is the
+                // banner above the composer).
+                const sealed = await sealFor(channel, supervision, {
+                  content: processedContent,
+                  files,
+                  replyToId: replyTo?.id,
+                  ...(poll ? { poll } : {}),
+                  ...(stickerId ? { stickerId } : {}),
+                  ...(voiceMessage ? { voiceMessage } : {}),
+                });
+                if ('refusal' in sealed) {
+                  toasts.push(sealed.refusal, 'error');
+                  return false; // abort send
                 }
 
                 // Optimistic insertion — bubble appears immediately, with
@@ -1674,15 +1617,7 @@ export function MessageView({
                 // Their own message goes to the bottom: a jump still on its
                 // way (a reply quote clicked a moment ago) lands nowhere.
                 supersedeWindowJump(channel.id);
-                await sendMessageOptimistic(channel.id, {
-                  content: outgoingContent,
-                  files,
-                  replyToId: replyTo?.id,
-                  ...(poll ? { poll } : {}),
-                  ...(stickerId ? { stickerId } : {}),
-                  ...(voiceMessage ? { voiceMessage } : {}),
-                  ...(encryptAttachmentsForDm ? { encryptAttachmentsForDm } : {}),
-                });
+                await sendMessageOptimistic(channel.id, sealed.input);
                 // Sent from a window short of the present (a reply jump's):
                 // the message goes to the end of the conversation, so the
                 // present comes in for it (iOS leaveGappedWindow).
@@ -1710,67 +1645,18 @@ export function MessageView({
                 // like any encrypted message. The passphrase-derived key is
                 // stable, so it's still valid when the message fires —
                 // re-keying the DM before then invalidates pending sends.
-                let scheduledContent = processedContent;
-                if (
-                  isDM1to1 &&
-                  processedContent &&
-                  processedContent.trim().length > 0 &&
-                  channel.e2eeEnabled &&
-                  !dmE2eeSuppressed(supervision, channel)
-                ) {
-                  if (!e2eeSupported()) {
-                    toasts.push(E2EE_INSECURE_MESSAGE, 'error');
-                    return;
-                  }
-                  const { encryptForDm, hasLocalKey } = await import('../lib/e2ee');
-                  if (!hasLocalKey(channel.id)) {
-                    toasts.push(
-                      'Enter the conversation password to schedule encrypted messages.',
-                      'error',
-                    );
-                    return;
-                  }
-                  const encrypted = await encryptForDm(
-                    processedContent,
-                    channel.id,
-                    channel.e2eeVerifier,
-                  );
-                  if (!encrypted) {
-                    toasts.push('Encryption failed — message not scheduled.', 'error');
-                    return;
-                  }
-                  // Ciphertext is ~34% larger than plaintext; if it exceeds the
-                  // server's content cap, fail clearly here rather than letting
-                  // the server reject it with a cryptic length error.
-                  if (encrypted.length > 4000) {
-                    toasts.push(
-                      'This message is too long to schedule in an encrypted DM. Shorten it and try again.',
-                      'error',
-                    );
-                    return;
-                  }
-                  scheduledContent = encrypted;
+                const sealed = await sealFor(channel, supervision, { content: processedContent });
+                if ('refusal' in sealed) {
+                  toasts.push(sealed.refusal, 'error');
+                  return false;
                 }
-                try {
-                  await rest.scheduleMessage(channel.id, {
-                    content: scheduledContent,
-                    scheduledFor: scheduledForIso,
-                    replyToMessageId: replyTo?.id ?? null,
-                  });
-                } catch (err) {
-                  // Surface the server's specific error rather than
-                  // letting the picker's generic "Schedule failed"
-                  // catchall handle it. The server messages explain
-                  // the actual reason (cooldown, permission, format).
-                  toasts.push(
-                    err instanceof ApiError
-                      ? err.message
-                      : 'Could not schedule the message',
-                    'error',
-                  );
-                  throw err; // Re-throw so the picker keeps itself open for retry
-                }
-                setReplyTo(null);
+                await rest.scheduleMessage(channel.id, {
+                  content: sealed.input.content,
+                  scheduledFor: scheduledForIso,
+                  replyToMessageId: replyTo?.id ?? null,
+                });
+                // Unless they answer another message by now.
+                setReplyTo((now) => (now?.id === replyTo?.id ? null : now));
                 // Format the chosen time for the toast — matches the
                 // picker's summary line so users get visual continuity.
                 const d = new Date(scheduledForIso);
@@ -1782,6 +1668,7 @@ export function MessageView({
                   minute: '2-digit',
                 });
                 toasts.push(`Scheduled for ${when}.`, 'success');
+                return true;
               }}
             />
             </div>
@@ -1928,6 +1815,9 @@ function Scroller({
       off the end, is a reason to unstick whoever made it (handleScroll).
       -Infinity until the first: nothing before it counts as a move. */
   const lastScrollTopRef = useRef(-Infinity);
+  /** The least there was to the end (the greatest scrollTop) since the last
+      scroll event, itself included. */
+  const lastEndRef = useRef(-Infinity);
   /** The rows were a gapped window at the last commit (tailGapped). */
   const wasGappedRef = useRef(tailGapped);
   /** The next commit is our own trim of the oldest rows (maybeTrim): virtua
@@ -2002,9 +1892,10 @@ function Scroller({
 
   // Memoized grouping (see groupMessages). Stable while `messages`
   // identity is stable, so gateway ticks / typing updates don't re-run it.
+  const [blockCuts] = useState(() => new Set<string>());
   const messageGroups = useMemo<Message[][]>(
-    () => (messages ? groupMessages(messages) : []),
-    [messages],
+    () => (messages ? groupMessages(messages, blockCuts) : []),
+    [messages, blockCuts],
   );
   const isDM1to1 = channel.type === 'dm';
   // Whether the channel is any kind of DM (1:1 or group). DMs land the
@@ -2060,16 +1951,17 @@ function Scroller({
   // channels land their initial scroll on it (iOS parity:
   // MessageViews.swift shouldShowUnreadDivider + the land-on-divider
   // open scroll). Group-granular: the divider sits between author
-  // groups, not mid-group.
+  // groups, not mid-group. Our own messages are never new to us, even one
+  // that turned up later than the marker (its answer was lost).
   const unreadGroupIndex = useMemo(() => {
     if (!unreadBoundary || !isNumericId(unreadBoundary)) return null;
     const boundary = BigInt(unreadBoundary);
     for (let gi = 0; gi < messageGroups.length; gi++) {
       const first = messageGroups[gi]![0]!;
-      if (isNumericId(first.id) && BigInt(first.id) > boundary) return gi;
+      if (first.authorId !== selfId && isNumericId(first.id) && BigInt(first.id) > boundary) return gi;
     }
     return null;
-  }, [messageGroups, unreadBoundary]);
+  }, [messageGroups, unreadBoundary, selfId]);
 
   // Virtual item layout: index 0 is the top-of-stream indicator; message
   // groups occupy 1..N, so the last item index === messageGroups.length.
@@ -2280,6 +2172,7 @@ function Scroller({
     if (!el || scrollerKind !== 'list' || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
       resizedAtRef.current = performance.now();
+      lastEndRef.current = Math.min(lastEndRef.current, el.scrollHeight - el.clientHeight);
       followIfStuck();
     });
     ro.observe(el);
@@ -2348,7 +2241,7 @@ function Scroller({
     // Channel switch: reset bookkeeping and snap to the newest message.
     if (channelId !== prevChannelRef.current) {
       prevChannelRef.current = channelId;
-      oldestIdRef.current = messages?.[0]?.id ?? null;
+      oldestIdRef.current = oldestSentId(messages);
       prevLastIdRef.current = messages?.[messages.length - 1]?.id ?? null;
       prevCountRef.current = messages?.length ?? 0;
       prevUnsentIdsRef.current = unsentIds(messages);
@@ -2475,7 +2368,7 @@ function Scroller({
         armOnUserScrollRef.current = true;
       }
     }
-    oldestIdRef.current = messages?.[0]?.id ?? null;
+    oldestIdRef.current = oldestSentId(messages);
 
     // Append detection — newest id changed (and it isn't a prepend).
     const newLast = messages?.[messages.length - 1]?.id ?? null;
@@ -2670,9 +2563,14 @@ function Scroller({
     // what does is something taking the reader up the list for them (a
     // find-in-page match, focus moving to a row above), or the momentum of
     // a drag of theirs long after their finger set it going.
+    // Not as far as the end itself came up: a row that measures smaller than it
+    // was taken for has the browser move the list up with its end, and by the
+    // time that is told of here it may have grown again (a photo of ours,
+    // decoding: the list then stayed short of it, and of all that followed).
     const top = el.scrollTop;
-    const movedUp = top < lastScrollTopRef.current - 1;
+    const movedUp = top < Math.min(lastScrollTopRef.current, lastEndRef.current) - 1;
     lastScrollTopRef.current = top;
+    lastEndRef.current = el.scrollHeight - el.clientHeight;
     if (distance <= STICK_SLOP_PX) {
       if (!jumpLanding()) stuckRef.current = true;
     } else if (
@@ -3011,103 +2909,10 @@ function formatDateDivider(iso: string): string {
   return includeWeekday ? DIVIDER_WMDY_FMT.format(d) : DIVIDER_MDY_FMT.format(d);
 }
 
-// 1 minute: a message sent a minute or more after the previous one starts a
-// NEW block with the avatar + timestamp, so exchanges don't clump together
-// (user request; iOS + Android match).
-const GROUP_WINDOW_MS = 60 * 1000;
-// Re-show the author header (avatar + name) at least every N messages within an
-// uninterrupted same-author run, so a long monologue doesn't lose its label and
-// you can tell who's talking without scrolling up. Mirrors the iOS client's
-// headerEveryNInRun. Implemented by capping each author block at N messages.
-const MESSAGES_PER_HEADER_RUN = 6;
-
 /** Per-row width classes for the loading skeleton — picked to look
     irregular (not all identical), so the placeholder doesn't read as a
     repeating pattern. Six rows is enough to fill a typical viewport. */
 const SKELETON_ROW_WIDTHS = ['w-3/4', 'w-1/2', 'w-5/6', 'w-2/3', 'w-1/3', 'w-3/5'];
-
-// ── Composer drafts (in-memory, per channel) ───────────────────────────────
-//
-// Switching channels mid-typing used to nuke whatever you'd written. This
-// keeps a small per-channel cache so navigating away and back restores the
-// draft. Module-scope module-state is fine here — drafts are user-local
-// and we don't want them to outlive a page reload anyway (which the user
-// would expect to clear in-progress work). For larger draft sets we could
-// move to localStorage, but module memory is simpler and matches the
-// implicit "drafts are ephemeral" contract.
-
-const drafts = new Map<string, string>();
-
-function readDraft(channelId: string): string {
-  return drafts.get(channelId) ?? '';
-}
-
-function writeDraft(channelId: string, value: string): void {
-  if (value.length === 0) drafts.delete(channelId);
-  else drafts.set(channelId, value);
-}
-
-function clearDraft(channelId: string): void {
-  drafts.delete(channelId);
-}
-
-// Memoize Date.parse — groupMessages re-runs over the WHOLE message array on
-// every scrollback prepend (the memo key changes when a page is prepended), so
-// without caching it re-parses every message's timestamp on each older page.
-// Timestamps are immutable, so a string→epoch cache makes regroup-on-prepend
-// an O(new-rows) parse instead of O(total). Bounded for a long session.
-const parsedTimeCache = new Map<string, number>();
-function tsMs(iso: string): number {
-  let t = parsedTimeCache.get(iso);
-  if (t === undefined) {
-    t = Date.parse(iso);
-    if (parsedTimeCache.size > 10000) parsedTimeCache.clear();
-    parsedTimeCache.set(iso, t);
-  }
-  return t;
-}
-
-function groupMessages(msgs: Message[]): Message[][] {
-  const out: Message[][] = [];
-  for (const m of msgs) {
-    const last = out[out.length - 1];
-    const lastMsg = last?.[last.length - 1];
-    // System messages (system_call, system_join, system_pin, etc.) and the
-    // streak-warning notice never chain with anything. They render as
-    // standalone notices — not as a "message from author X" — so chaining them
-    // with surrounding messages would suppress the avatar/name on the adjacent
-    // regular message even though it's effectively starting a new conversation.
-    // Force a group break on either side. NOTE the streak warning is a 'default'
-    // row carrying metadata.kind === 'streak_warning' (not a system_ type), so
-    // it must be detected separately or it would chain (it's posted under a
-    // participant's authorId) and swallow the next message's avatar.
-    // The disappearing-timer notice is a 'system_disappearing' row, but its
-    // metadata kind is checked too in case a row only carries the marker.
-    // Same for the Zekk Pet notices ('system_pet').
-    const isNotice = (x: Message) =>
-      x.type.startsWith('system_') ||
-      x.metadata?.kind === 'streak_warning' ||
-      isDisappearingNotice(x) ||
-      isPetNotice(x);
-    const currentIsSystem = isNotice(m);
-    const lastIsSystem = lastMsg ? isNotice(lastMsg) : false;
-    if (
-      lastMsg &&
-      !currentIsSystem &&
-      !lastIsSystem &&
-      lastMsg.authorId === m.authorId &&
-      lastMsg.authorId !== null &&
-      // Cap the run so the header re-appears every N messages (iOS parity).
-      last.length < MESSAGES_PER_HEADER_RUN &&
-      tsMs(m.createdAt) - tsMs(lastMsg.createdAt) < GROUP_WINDOW_MS
-    ) {
-      last.push(m);
-    } else {
-      out.push([m]);
-    }
-  }
-  return out;
-}
 
 // ── Composer ────────────────────────────────────────────────────────────────
 
@@ -3164,8 +2969,10 @@ function Composer({
    * the user chooses a future timestamp. Receives (content, ISO).
    * Parent wires this to rest.scheduleMessage. Attachments are not
    * supported in v1 of scheduling, so this signature is text-only.
+   * Resolves false when it was refused here, as onSend does; throws what the
+   * server says.
    */
-  onScheduleSend?: (content: string, scheduledForIso: string) => Promise<void>;
+  onScheduleSend?: (content: string, scheduledForIso: string) => Promise<boolean>;
   /** Told when the emoji picker opens and closes (false on unmount). The
       view hides the jump chevron meanwhile: the picker opens over the
       chevron's corner, and its z-30 is trapped in the input row's stacking
@@ -3421,14 +3228,14 @@ function Composer({
     <div
       // Mobile composer sits ABOVE the iOS home-indicator zone
       // PLUS Siri's edge-swipe region. The arbitrary-value padding
-      // resolves to `max(env(safe-area-inset-bottom) + 12px, 40px)`
+      // resolves to `max(var(--safe-bottom) + 12px, 40px)`
       // — whichever is larger between (system safe area + 12px) and
       // a flat 40px floor. PWAs expose a non-zero env value
       // (~12-34px depending on device); a regular Safari tab
       // exposes 0 so the 40px floor still keeps the composer clear
       // of the home gesture area. `sm:pb-4` reverts on desktop
       // where there's no system bar to dodge.
-      className="zk-composer px-4 pt-2 pb-[max(calc(env(safe-area-inset-bottom)+0.75rem),2.5rem)] sm:pb-4 border-t relative"
+      className="zk-composer px-4 pt-2 pb-[max(calc(var(--safe-bottom)+0.75rem),2.5rem)] sm:pb-4 border-t relative"
       style={{ borderTopColor: 'var(--zk-line-soft)' }}
       onDragEnter={(e) => {
         if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
@@ -3541,6 +3348,7 @@ function Composer({
 
       {schedulePickerOpen && (
         <SchedulePickerModal
+          busy={pending}
           onClose={() => setSchedulePickerOpen(false)}
           onPick={async (iso) => {
             const trimmed = text.trim();
@@ -3550,15 +3358,16 @@ function Composer({
             }
             setPending(true);
             try {
-              await onScheduleSend(trimmed, iso);
-              setText('');
-              clearDraft(channel.id);
+              if (await onScheduleSend(trimmed, iso)) {
+                // Closed meanwhile, it let them write on.
+                setText((now) => (now.trim() === trimmed ? '' : now));
+                if (readDraft(channel.id).trim() === trimmed) clearDraft(channel.id);
+              }
               setSchedulePickerOpen(false);
             } catch (e) {
-              // Re-show by leaving the picker open; toast is the parent's
-              // responsibility (matches the onSend error path).
+              // The form stays open for another try.
               toasts.push(
-                e instanceof ApiError ? e.message : 'Schedule failed',
+                e instanceof ApiError ? e.message : 'Could not schedule the message',
                 'error',
               );
             } finally {
@@ -4223,8 +4032,7 @@ function DmHeaderName({ user, label }: { user: PublicUser; label: string }) {
 }
 
 /** Whether the user can see the open conversation right now: the tab is
-    visible and the window has focus. Gates DM read acks, which start
-    disappearing-message countdowns. */
+    visible and the window has focus. Gates the read acks. */
 function conversationVisible(): boolean {
   if (typeof document === 'undefined') return false;
   if (document.visibilityState !== 'visible') return false;

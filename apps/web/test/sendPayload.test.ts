@@ -3,6 +3,8 @@ import { ApiError, RestClient } from '@zekktris/client';
 import {
   afterOrTimeout,
   buildSendRequest,
+  isDeletedSince,
+  isEncryptionNews,
   mayHaveStored,
   newAttemptId,
   SEND_CHAIN_MAX_WAIT_MS,
@@ -159,10 +161,46 @@ describe('a failed send says why when the server did', () => {
     });
   });
 
+  it('says any other refusal in the server\'s words', () => {
+    for (const [status, code, words] of [
+      [403, 'FORBIDDEN', 'This thread is archived'],
+      [403, 'INSTANCE_MUTED', "You're muted and can't post or talk."],
+      [404, 'NOT_FOUND', 'Channel not found'],
+    ] as const) {
+      expect(sendFailureToast(new ApiError(status, code, words))).toEqual({ message: words, kind: 'error' });
+    }
+    expect(sendFailureToast(new ApiError(403, 'MISSING_PERMISSIONS', 'Missing required permissions'))?.message).toBe(
+      "You don't have permission to send this here.",
+    );
+    // A session that is over has a screen of its own; a proxy's page says nothing.
+    expect(sendFailureToast(new ApiError(401, 'TOKEN_EXPIRED', 'Access token has expired'))).toBeNull();
+    expect(sendFailureToast(new ApiError(403, 'BAD_RESPONSE', 'Request failed (403).'))).toBeNull();
+  });
+
+  it('knows by a refusal that a chat is encrypted now, or supervised', () => {
+    const encrypted = new ApiError(403, 'FORBIDDEN', 'This conversation is encrypted now.', { reason: 'encrypted' });
+    const supervised = new ApiError(403, 'FORBIDDEN', 'Encrypted messages are unavailable.', {
+      supervisionRestricted: 'e2ee',
+    });
+    for (const err of [encrypted, supervised]) expect(isEncryptionNews(err)).toBe(true);
+    for (const err of [
+      new ApiError(403, 'FORBIDDEN', 'No'),
+      new ApiError(403, 'FORBIDDEN', 'Restricted', { supervisionRestricted: 'dm' }),
+      new ApiError(0, 'NETWORK', 'x'),
+      new Error('encrypted'),
+      undefined,
+    ]) {
+      expect(isEncryptionNews(err)).toBe(false);
+    }
+  });
+
   it('says why a Retry of a send that landed, then was deleted, is refused', () => {
     expect(
       sendFailureToast(new ApiError(409, 'CONFLICT', 'This message was sent, then deleted', { reason: 'deleted' })),
     ).toEqual({ message: 'This message was sent, then deleted', kind: 'error' });
+    // From here on only a new message goes out, not after any other conflict.
+    expect(isDeletedSince(new ApiError(409, 'CONFLICT', 'x', { reason: 'deleted' }))).toBe(true);
+    expect(isDeletedSince(new ApiError(409, 'CONFLICT', 'x', { reason: 'already_sent' }))).toBe(false);
     // already_sent (the send couldn't be confirmed) is settled by Retry: left
     // to the bubble, no toast.
     expect(

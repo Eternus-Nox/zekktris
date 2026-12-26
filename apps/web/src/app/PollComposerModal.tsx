@@ -75,8 +75,9 @@ export function PollComposerModal({ onCancel, onSubmit }: Props) {
   // option is harmless but shouldn't count toward "is it filled in".
   const trimmedOptions = options.map((o) => o.text.trim());
   const trimmedQuestion = question.trim();
-  const allFilled = trimmedOptions.every((o) => o.length > 0);
-  const noDupes = new Set(trimmedOptions).size === trimmedOptions.length;
+  const filled = trimmedOptions.filter((o) => o.length > 0);
+  const allFilled = filled.length === options.length;
+  const noDupes = new Set(filled).size === filled.length;
   const lengthsOk =
     trimmedQuestion.length > 0 &&
     trimmedQuestion.length <= 300 &&
@@ -100,7 +101,7 @@ export function PollComposerModal({ onCancel, onSubmit }: Props) {
         onClick={onCancel}
       >
         <div
-          className="bg-bg-1 border border-line shadow-xl w-full overflow-hidden flex flex-col h-full sm:h-auto sm:rounded-lg sm:max-w-md sm:max-h-[85vh] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:pt-0 sm:pb-0"
+          className="bg-bg-1 border border-line shadow-xl w-full overflow-hidden flex flex-col h-full sm:h-auto sm:rounded-lg sm:max-w-md sm:max-h-[85vh] pt-[var(--top-edge)] pb-[var(--safe-bottom)] sm:pt-0 sm:pb-0"
           onClick={(e) => e.stopPropagation()}
         >
           <ModalHeader title="Create a poll" onClose={onCancel} />
@@ -126,7 +127,7 @@ export function PollComposerModal({ onCancel, onSubmit }: Props) {
             {/* Options */}
             <div>
               <span className="text-xs uppercase tracking-wider text-ink-3 font-semibold">
-                Options ({trimmedOptions.filter((o) => o.length > 0).length}/{options.length})
+                Options ({filled.length}/{options.length})
               </span>
               <ul className="mt-2 space-y-2">
                 {options.map((opt, i) => (

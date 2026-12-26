@@ -1,23 +1,17 @@
 /**
- * ChannelList
- * -----------
- * Second column. Lists the active guild's channels grouped by category.
- * Categories collapse client-side (state lives here, not in the store —
- * collapsed-by-default is fine but we use expanded as a sticky preference).
+ * The channels of the server that is open, grouped by category. The header
+ * leads to the server's menu.
  *
- * Header has the guild name plus two action buttons:
- *   - + creates a channel (opens ChannelCreateModal)
- *   - gear opens the GuildSettingsModal (overview / invites / members /
- *     danger zone)
- *
- * Each channel row reveals an inline gear icon on hover that opens
- * ChannelEditModal — name/topic/slowmode + delete.
+ * What one may do with a channel sits in its menu: a right click opens it, or a
+ * finger held on the row. With a mouse there is a pencil as well, on hover.
+ * Holding and moving drags (lib/useChannelDragReorder).
  */
 
-import { lazy, Suspense, useCallback, useMemo, useState, useSyncExternalStore } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
 import { useNavigate } from '../lib/router';
 import { ApiError, type Channel, type Guild } from '@zekktris/client';
-import { useAppStateSelector, isChannelUnread, channelMentionCount, effectiveNotificationLevel } from '../state/AppState';
+import { useAppStateSelector, isChannelUnread, channelMentionCount, effectiveNotificationLevel, type NotificationLevel } from '../state/AppState';
 import { useAuth } from '../auth/AuthContext';
 import { useToasts } from '../state/Toasts';
 // Lazy-loaded: this modal (and its role/member/automod editors) is ~120 KB and
@@ -30,15 +24,17 @@ import { Banner } from './Banner';
 import { GuildInfoCard } from './GuildInfoCard';
 import { ChannelCreateModal } from './ChannelCreateModal';
 import { ChannelEditModal } from './ChannelEditModal';
+import { ChannelRemoval, type Removal } from './ChannelRemoval';
+import { ConfirmDialog } from './ConfirmDialog';
 import { BrowseRolesModal } from './BrowseRolesModal';
 import { EventsModal } from './EventsModal';
-import { Hash, ChevronRight, ChevronDown, Edit, Volume2, MicOff, HeadphonesOff, Radio, Lock, Plus, Forum, Settings, ExternalLink, Users as UsersIcon } from '../lib/icons';
+import { AtSign, Bell, BellOff, Check, Hash, ChevronRight, ChevronDown, Edit, Volume2, MicOff, HeadphonesOff, Radio, Lock, Plus, Forum, Settings, ExternalLink, Trash, Users as UsersIcon } from '../lib/icons';
+import { Portal } from '../lib/Portal';
 import { SpeakingRing } from '../lib/SpeakingRing';
 import { AvatarImage } from '../lib/AvatarImage';
 import { UserVolumePopover } from '../lib/UserVolumePopover';
 import { avatarColor } from '../lib/avatar';
-import { Portal } from '../lib/Portal';
-import { ChannelMenu } from './ChannelMenu';
+import { ChannelMenu, type MenuItem, type MenuPlace } from './ChannelMenu';
 import {
   connectToVoice,
   VoiceError,
@@ -50,8 +46,10 @@ import {
   isVoiceCancelled,
   isVoiceJoinCancelled,
 } from '../lib/voice';
-import { memberIsAdmin } from '../lib/permissions';
-import { useChannelDragReorder, type DragState } from '../lib/useChannelDragReorder';
+import { memberIsAdmin, parsePerms } from '../lib/permissions';
+import { channelRights, mayManageChannels, type ChannelRights } from '../lib/channelRights';
+import { byPlace, isWithin, sameOrder, withOrder } from '../lib/channelLists';
+import { useChannelDragReorder, type DropPosition } from '../lib/useChannelDragReorder';
 import { useProfileCard } from '../lib/useProfileCard';
 
 interface Props {
@@ -66,32 +64,26 @@ interface Props {
 }
 
 export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }: Props) {
-  const { user, rest } = useAuth();
-  // Granular subscriptions (was `useAppState()`). Only these slices drive
-  // the list container; the local `appState` keeps existing reads unchanged.
-  const membersByGuild = useAppStateSelector((v) => v.state.membersByGuild);
-  const rolesByGuild = useAppStateSelector((v) => v.state.rolesByGuild);
+  const { rest } = useAuth();
+  const serverRights = useAppStateSelector((v) => parsePerms(guild && v.state.guildPermissions[guild.id]));
+  const rolesLoaded = useAppStateSelector((v) => !!guild && !!v.state.rolesByGuild[guild.id]);
   const loadRoles = useAppStateSelector((v) => v.loadRoles);
+  const loadChannels = useAppStateSelector((v) => v.loadChannels);
   const applyChannelReorder = useAppStateSelector((v) => v.applyChannelReorder);
-  const appState = { membersByGuild, rolesByGuild };
   const toasts = useToasts();
+  const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<
     'overview' | 'roles' | 'invites' | 'members' | 'danger'
   >('overview');
-  const [showCreate, setShowCreate] = useState(false);
-  // When the user clicks a category's "+" affordance, we open the
-  // create-channel modal pre-scoped to that category so the new
-  // channel lands under it. Null means the modal is either closed
-  // (showCreate=false) or opened from the guild-wide header button.
-  const [createInCategory, setCreateInCategory] = useState<{ id: string; name: string } | null>(null);
-  // Reorder modal removed — drag-and-drop in the channel tree handles
-  // reordering directly. Kept the import only for consumers of
-  // canReorder permission gating.
+  /** The category the new channel goes into, or null for none. */
+  const [creatingIn, setCreatingIn] = useState<Channel | null | undefined>(undefined);
   // Anchor point for the GuildInfoCard popover. `null` = closed.
   const [showInfo, setShowInfo] = useState<{ x: number; y: number } | null>(null);
-  const [editChannel, setEditChannel] = useState<Channel | null>(null);
+  const [editing, setEditing] = useState<Channel | null>(null);
+  const [removing, setRemoving] = useState<Removal | null>(null);
+  const [menu, setMenu] = useState<{ id: string; place: MenuPlace } | null>(null);
   // Browse-roles modal toggle. Owned by ChannelList (rather than
   // GuildInfoCard) so the modal stays open after the info-card
   // popover closes — the card unmounts on close, so a modal owned
@@ -103,59 +95,54 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
   // onClose) don't tear down + re-add their listeners on every parent render.
   const closeBrowseRoles = useCallback(() => setShowBrowseRoles(false), []);
   const closeEvents = useCallback(() => setShowEvents(false), []);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const closeRemoval = useCallback(() => setRemoving(null), []);
 
-  // ── Permission + drag setup (must run on every render to keep the
-  // hooks order stable; we tolerate guild=undefined here and gate the
-  // resulting state on its presence at render time). ──
-  const isOwner = !!user && !!guild && guild.ownerId === user.id;
-  const myMember = guild
-    ? appState.membersByGuild[guild.id]?.find((m) => m.userId === user?.id)
-    : undefined;
-  const guildRoles = guild ? (appState.rolesByGuild[guild.id] ?? null) : null;
-  const canReorder = !!guild && memberIsAdmin(guildRoles, guild.id, myMember?.roleIds ?? null, isOwner);
+  const guildId = guild?.id;
+  useEffect(() => {
+    if (guildId && !rolesLoaded) void loadRoles(guildId).catch(() => undefined);
+  }, [guildId, rolesLoaded, loadRoles]);
 
-  // Drag-and-drop reorder — runs unconditionally so hooks order stays
-  // stable across renders where `guild` toggles. When the user can't
-  // reorder, `enabled` is false and the hook is effectively a no-op.
-  const { state: dragState, startDrag, wasJustDragging } = useChannelDragReorder({
-    channels: guild ? (channels ?? []) : [],
-    enabled: canReorder,
+  // They are about a channel of the server that was open.
+  useEffect(() => {
+    setMenu(null);
+    setRemoving(null);
+  }, [guildId]);
+
+  const mayManage = mayManageChannels(serverRights);
+  /** Moving it about, or if it is a category making channels in it. */
+  const mayManageIn = (channel: Channel) => mayManage && channelRights(channel, serverRights).settings;
+  const byId = useMemo(() => new Map((channels ?? []).map((c) => [c.id, c])), [channels]);
+
+  const { drag, listRef } = useChannelDragReorder({
+    channels: channels ?? [],
+    mayDrag: mayManageIn,
     onReorder: async (changes) => {
       if (!guild) return;
-      // Optimistic: snap the channel list to the new order BEFORE
-      // the REST round-trip so the user sees the drop immediately.
-      // The matching gateway CHANNEL_UPDATE events that follow are
-      // idempotent — they re-apply the same data without flicker.
-      // If the server rejects the diff, we fall back to a refetch
-      // in the catch branch so the local state realigns with the
-      // server's authoritative view.
       applyChannelReorder(guild.id, changes);
+      const wanted = withOrder(channels ?? [], changes);
+      let leftOut = false;
       try {
-        await rest.reorderChannels(guild.id, changes);
+        const { channels: moved } = await rest.reorderChannels(guild.id, changes);
+        leftOut = changes.some((c) => !moved.some((m) => m.id === c.id));
+        // Only another category can mean other rights, and a lock.
+        if (!leftOut && changes.every((c) => c.parentId === undefined)) return;
       } catch (e) {
         toasts.push(e instanceof ApiError ? e.message : 'Reorder failed', 'error');
-        // Re-fetch the canonical channel list to revert our
-        // optimistic patch. Cheap; the alternative (computing the
-        // exact inverse changeset) compounds complexity for a rare
-        // error path.
-        try {
-          const r = await rest.listGuildChannels(guild.id);
-          applyChannelReorder(
-            guild.id,
-            r.channels.map((c) => ({ id: c.id, position: c.position, parentId: c.parentId ?? null })),
-          );
-        } catch {
-          // If even the refetch fails the next CHANNEL_UPDATE will
-          // converge state. Don't toast a second error.
-        }
       }
+      const now = await loadChannels(guild.id).catch(() => wanted);
+      // The server also leaves out one that they moved out of their own sight.
+      if (leftOut && !sameOrder(wanted, now)) toasts.push("Some channels stay where they were: you can't manage them", 'error');
     },
+    onMenu: (id, place) => {
+      const channel = byId.get(id);
+      if (!channel || (channel.type === 'guild_category' && !channelRights(channel, serverRights).edit)) return false;
+      setMenu({ id, place });
+      return true;
+    },
+    onDrag: closeMenu,
   });
 
-  // Memoized so the O(n log n) group+sort runs only when the channel list
-  // actually changes — not on every unrelated re-render (drag state, member/
-  // role/override updates).
-  //
   // MUST be computed BEFORE the `if (!guild)` early return below so the hook
   // count is identical whether or not a guild is active. ChannelList stays
   // mounted (just hidden) in content modes (Discover/Mentions), where
@@ -172,11 +159,6 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
     );
   }
 
-  // Lazy-load roles so canReorder eventually resolves to true for
-  // admins. Cheap: idempotent at the AppState level. Safe to call
-  // after the early return because by definition guild exists here.
-  if (!guildRoles) void loadRoles(guild.id).catch(() => undefined);
-
   function toggle(catId: string) {
     setCollapsed((prev) => {
       const next = new Set(prev);
@@ -185,6 +167,30 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
       return next;
     });
   }
+
+  const mark = (id: string): Mark | undefined =>
+    drag?.source.id === id ? 'dragged' : drag?.target?.id === id ? drag.target.position : undefined;
+  const movingCategory = drag?.source.type === 'guild_category';
+
+  const row = (ch: Channel) => (
+    <ChannelRow
+      key={ch.id}
+      channel={ch}
+      active={ch.id === activeChannelId}
+      held={menu?.id === ch.id}
+      mark={mark(ch.id)}
+      onEdit={channelRights(ch, serverRights).edit ? setEditing : undefined}
+    />
+  );
+
+  /** The end of a group, for a channel that is let go below all others. */
+  const end = (id: string) => (
+    <li data-zk-drop-tail={id} aria-hidden className="relative h-2">
+      {!movingCategory && mark(id) === 'after' && <span className="absolute inset-x-2 top-0.5 h-1 rounded-full bg-accent" />}
+    </li>
+  );
+
+  const open = menu && byId.get(menu.id);
 
   return (
     <>
@@ -239,17 +245,12 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
             aria-hidden
           />
         </button>
-        {/* Right-aligned action cluster — mirrors the iOS channel-rail
-            header: a create-channel "+" (managers only) followed by a
-            members button. `canReorder` is the MANAGE_CHANNELS proxy used
-            elsewhere in this file to gate channel creation. */}
-        {canReorder && (
+        {/* As in the iPhone app: a "+" for those who may make channels, then
+            the members. */}
+        {mayManage && (
           <button
             type="button"
-            onClick={() => {
-              setCreateInCategory(null);
-              setShowCreate(true);
-            }}
+            onClick={() => setCreatingIn(null)}
             className="shrink-0 w-8 h-8 flex items-center justify-center rounded text-ink-2 hover:text-ink-1 hover:bg-bg-3 transition-colors"
             title="Create channel"
             aria-label="Create channel"
@@ -271,176 +272,49 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
         </button>
       </div>
 
-      {/* Channel list */}
-      <nav
-        data-zk-channel-nav
-        className="flex-1 min-h-0 overflow-y-auto scrollbar-thin py-1"
-      >
-        {/* Top-level (uncategorized) channel group. The wrapping
-            <ul> always renders (even when empty) so the root tail
-            <li data-zk-drop-tail="root"> stays available as a
-            drop target — letting users pull a channel out of a
-            category back to top-level even if there are no
-            uncategorized channels yet. */}
+      <nav ref={listRef} className="flex-1 min-h-0 overflow-y-auto scrollbar-thin py-1">
         <ul className="px-2 mb-2">
-          {grouped.uncategorized.map((ch) => (
-            <ChannelRow
-              key={ch.id}
-              channel={ch}
-              active={ch.id === activeChannelId}
-              onEdit={() => setEditChannel(ch)}
-              dragState={dragState}
-              onDragStart={canReorder ? startDrag : undefined}
-              wasJustDragging={wasJustDragging}
-            />
-          ))}
-          {/* Tail drop-zone for the top-level channel group. Always
-              present while reorder permission holds, so a user can
-              drop a channel back to root even when no top-level
-              channels currently exist. The bar grows taller while a
-              drag is in progress and the user is hovering over it,
-              giving a clearer hit target. */}
-          {canReorder && (
-            <li
-              data-zk-drop-tail="root"
-              className={`mx-1 rounded transition-all ${
-                dragState.draggingId
-                  ? 'h-10 border-2 border-dashed border-line/60'
-                  : 'h-2'
-              } ${
-                dragState.targetId === 'root' && dragState.position === 'after'
-                  ? 'bg-accent/30 border-accent shadow-[inset_0_0_0_1px_rgba(88,101,242,0.6)]'
-                  : ''
-              }`}
-              aria-hidden
-            />
-          )}
+          {grouped.uncategorized.map(row)}
+          {end('root')}
         </ul>
         {grouped.categories.map(({ category, items }) => {
-          const isCollapsed = collapsed.has(category.id);
-          const catIsDragging = dragState.draggingId === category.id;
-          const catIsDropInto =
-            dragState.targetId === category.id && dragState.position === 'into';
-          const catIsDropBefore =
-            dragState.targetId === category.id && dragState.position === 'before';
-          const catIsDropAfter =
-            dragState.targetId === category.id && dragState.position === 'after';
+          const name = category.name ?? '(unnamed)';
           return (
             <div
               key={category.id}
-              className={`mt-3 transition-opacity ${catIsDragging ? 'opacity-50' : ''}`}
+              className={`relative mt-3 ${movingCategory ? markClass(mark(category.id)) : ''}`}
             >
-              {/* The category header doubles as a drop target. The
-                  `data-zk-drop-into` attribute lets the drag hook
-                  detect a "drop INTO this category" target; the
-                  `data-zk-drag-id` lets the user drag the
-                  category itself to reorder among other categories.
-                  Both attributes coexist on the same element — the
-                  hook resolves them in priority order (into > drag
-                  source). */}
               <div
-                {...(canReorder
-                  ? {
-                      'data-zk-drop-into': category.id,
-                      'data-zk-drag-id': category.id,
-                      'data-zk-drag-kind': 'category',
-                    }
-                  : {})}
-                className={`relative ${
-                  catIsDropBefore ? 'before:absolute before:-top-0.5 before:left-2 before:right-2 before:h-1 before:bg-accent before:rounded-full before:shadow-[0_0_0_2px_rgba(88,101,242,0.35)]' : ''
-                } ${
-                  catIsDropAfter ? 'after:absolute after:-bottom-0.5 after:left-2 after:right-2 after:h-1 after:bg-accent after:rounded-full after:shadow-[0_0_0_2px_rgba(88,101,242,0.35)]' : ''
-                } ${catIsDropInto ? 'bg-accent/30 rounded shadow-[inset_0_0_0_1px_rgba(88,101,242,0.6)]' : ''}`}
+                data-zk-drag-id={category.id}
+                className={`relative group/cat flex items-center pr-1 rounded ${menu?.id === category.id ? 'bg-bg-3' : ''} ${
+                  mark(category.id) === 'into' ? MARKS.into : ''
+                }`}
               >
-                <div className="group/cat flex items-center pr-1">
-                  <button
-                    onClick={() => toggle(category.id)}
-                    onPointerDown={
-                      canReorder
-                        ? (e) => startDrag(category.id, 'category', category.name ?? '(unnamed)', e)
-                        : undefined
-                    }
-                    className="flex-1 min-w-0 px-3 py-1 flex items-center gap-1 zk-cap hover:text-ink-2 select-none"
-                    style={{ touchAction: canReorder ? 'pan-y' : undefined }}
-                  >
-                    {isCollapsed ? (
-                      <ChevronRight size={12} />
-                    ) : (
-                      <ChevronDown size={12} />
-                    )}
-                    <span className="truncate">{category.name ?? '(unnamed)'}</span>
-                  </button>
-                  {/* Add-channel-to-category affordance. Only renders
-                      for users who can reorder (MANAGE_CHANNELS proxy
-                      — the same permission set is allowed to create
-                      channels). Hidden until hover so the category
-                      headers stay visually quiet by default; on
-                      touch devices it stays visible since hover
-                      doesn't fire. */}
-                  {canReorder && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setEditChannel(category);
-                        }}
-                        className="opacity-0 group-hover/cat:opacity-100 [@media(hover:none)]:opacity-100 w-5 h-5 flex items-center justify-center rounded text-ink-3 hover:text-ink-1 hover:bg-bg-3 transition-opacity"
-                        title={`Edit ${category.name ?? 'this category'} (permissions cascade to channels inside it)`}
-                        aria-label={`Edit ${category.name ?? 'this category'}`}
-                      >
-                        <Settings size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setCreateInCategory({
-                            id: category.id,
-                            name: category.name ?? '(unnamed)',
-                          });
-                          setShowCreate(true);
-                        }}
-                        className="opacity-0 group-hover/cat:opacity-100 [@media(hover:none)]:opacity-100 w-5 h-5 flex items-center justify-center rounded text-ink-3 hover:text-ink-1 hover:bg-bg-3 transition-opacity"
-                        title={`Add a channel to ${category.name ?? 'this category'}`}
-                        aria-label={`Add a channel to ${category.name ?? 'this category'}`}
-                      >
-                        <Plus size={14} />
-                      </button>
-                    </>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  data-zk-press={category.id}
+                  aria-expanded={!collapsed.has(category.id)}
+                  onClick={() => toggle(category.id)}
+                  className="touch-pan-y flex-1 min-w-0 px-3 py-1 flex items-center gap-1 zk-cap mouse:hover:text-ink-2 select-none"
+                >
+                  {collapsed.has(category.id) ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                  <span className="truncate">{name}</span>
+                </button>
+                {channelRights(category, serverRights).edit && (
+                  <HeadingButton label={`Edit ${name}`} onClick={() => setEditing(category)}>
+                    <Settings size={13} />
+                  </HeadingButton>
+                )}
+                {mayManageIn(category) && (
+                  <HeadingButton label={`Add a channel to ${name}`} onClick={() => setCreatingIn(category)}>
+                    <Plus size={14} />
+                  </HeadingButton>
+                )}
               </div>
-              {!isCollapsed && (
+              {!collapsed.has(category.id) && (
                 <ul className="px-2">
-                  {items.map((ch) => (
-                    <ChannelRow
-                      key={ch.id}
-                      channel={ch}
-                      active={ch.id === activeChannelId}
-                      onEdit={() => setEditChannel(ch)}
-                      dragState={dragState}
-                      onDragStart={canReorder ? startDrag : undefined}
-                      wasJustDragging={wasJustDragging}
-                    />
-                  ))}
-                  {/* Tail drop zone — drop here to append to the bottom of
-                      this category. While a drag is in progress the bar
-                      grows from 2px to 6px so it's easier to hit; lights
-                      up to accent when targeted. */}
-                  {canReorder && (
-                    <li
-                      data-zk-drop-tail={category.id}
-                      className={`mx-1 rounded transition-all ${
-                        dragState.draggingId ? 'h-10 border-2 border-dashed border-line/60' : 'h-2'
-                      } ${
-                        dragState.targetId === category.id && dragState.position === 'after'
-                          ? 'bg-accent/30 border-accent shadow-[inset_0_0_0_1px_rgba(88,101,242,0.6)]'
-                          : ''
-                      }`}
-                      aria-hidden
-                    />
-                  )}
+                  {items.map(row)}
+                  {end(category.id)}
                 </ul>
               )}
             </div>
@@ -448,22 +322,31 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
         })}
       </nav>
 
-      {/* Floating preview pill — shows the dragging channel/category
-          label following the pointer. Rendered at document root via
-          fixed positioning with pointer-events:none so it can't
-          interfere with drop-target hit-testing. */}
-      {dragState.draggingId && dragState.pointer && dragState.draggingLabel && (
-        <div
-          className="fixed pointer-events-none z-50 px-2 py-1 rounded bg-bg-2 border border-accent/60 text-xs text-ink-1 shadow-lg max-w-[200px] truncate"
-          style={{
-            left: dragState.pointer.x + 12,
-            top: dragState.pointer.y - 8,
-          }}
-        >
-          {dragState.draggingLabel}
-        </div>
+      {/* What is being dragged, next to the pointer or above the finger. */}
+      {drag && (
+        <Portal>
+          <div
+            className="fixed z-50 pointer-events-none flex items-center gap-1.5 max-w-[200px] px-2 py-1 rounded bg-bg-2 border border-accent/60 text-xs text-ink-1 shadow-lg"
+            style={{ left: drag.pointer.x + (drag.finger ? -24 : 12), top: drag.pointer.y - (drag.finger ? 56 : 8) }}
+          >
+            {!movingCategory && <ChannelIcon channel={drag.source} size={12} />}
+            <span className="truncate">{drag.source.name ?? '(unnamed)'}</span>
+          </div>
+        </Portal>
       )}
 
+      {open && (
+        <RowMenu
+          channel={open}
+          place={menu.place}
+          rights={channelRights(open, serverRights)}
+          mayCreate={mayManageIn(open)}
+          onEdit={setEditing}
+          onCreate={setCreatingIn}
+          onRemove={setRemoving}
+          onClose={closeMenu}
+        />
+      )}
       {showSettings && (
         <Suspense fallback={null}>
           <GuildSettingsModal
@@ -473,18 +356,33 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
           />
         </Suspense>
       )}
-      {showCreate && (
+      {creatingIn !== undefined && (
         <ChannelCreateModal
           guild={guild}
-          parentCategoryId={createInCategory?.id}
-          parentCategoryName={createInCategory?.name}
-          onClose={() => {
-            setShowCreate(false);
-            setCreateInCategory(null);
-          }}
+          parentCategoryId={creatingIn?.id}
+          parentCategoryName={creatingIn ? (creatingIn.name ?? '(unnamed)') : undefined}
+          onClose={() => setCreatingIn(undefined)}
         />
       )}
-      {editChannel && <ChannelEditModal channel={editChannel} onClose={() => setEditChannel(null)} />}
+      {editing && (
+        <ChannelEditModal
+          channel={editing}
+          rights={channelRights(byId.get(editing.id) ?? editing, serverRights)}
+          onRemove={(what) => setRemoving({ what, channel: editing })}
+          onClose={() => setEditing(null)}
+        />
+      )}
+      {removing && (
+        <ChannelRemoval
+          {...removing}
+          inside={grouped.categories.find((c) => c.category.id === removing.channel.id)?.items.length ?? 0}
+          onDeleted={() => {
+            setEditing(null);
+            if (isWithin(channels ?? [], activeChannelId, removing.channel.id)) navigate(`/channels/${guild.id}`);
+          }}
+          onClose={closeRemoval}
+        />
+      )}
       {showInfo && (
         <GuildInfoCard
           guild={guild}
@@ -499,10 +397,10 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
             setShowSettings(true);
           }}
           onCreateChannel={() => {
-            setShowCreate(true);
+            setCreatingIn(null);
             setShowInfo(null);
           }}
-          canCreateChannel={canReorder}
+          canCreateChannel={mayManage}
           onBrowseRoles={() => setShowBrowseRoles(true)}
           onOpenEvents={() => setShowEvents(true)}
         />
@@ -517,107 +415,230 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
   );
 }
 
-function ChannelRow({
+/** How a row, a heading or a whole category takes part in a drag. */
+type Mark = DropPosition | 'dragged';
+
+const MARKS: Record<Mark, string> = {
+  dragged: 'opacity-40',
+  before:
+    'before:absolute before:-top-0.5 before:inset-x-2 before:h-1 before:bg-accent before:rounded-full before:shadow-[0_0_0_2px_rgba(88,101,242,0.35)] before:z-10',
+  after:
+    'after:absolute after:-bottom-0.5 after:inset-x-2 after:h-1 after:bg-accent after:rounded-full after:shadow-[0_0_0_2px_rgba(88,101,242,0.35)] after:z-10',
+  into: 'bg-accent/30 shadow-[inset_0_0_0_1px_rgba(88,101,242,0.6)]',
+};
+
+const markClass = (mark: Mark | undefined): string => (mark ? MARKS[mark] : '');
+
+/**
+ * To be seen, and hit, only on hover: a finger holds the row instead. The
+ * keyboard and screen readers find it all the same.
+ */
+const ON_HOVER = 'flex [clip-path:inset(50%)] focus-visible:[clip-path:none] focus-visible:bg-bg-3';
+
+/** Next to a category's name. */
+function HeadingButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={label}
+      aria-label={label}
+      className={`${ON_HOVER} mouse:group-hover/cat:[clip-path:none] absolute right-1 mouse:static w-5 h-5 items-center justify-center rounded text-ink-3 hover:text-ink-1 hover:bg-bg-3`}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** The menu of a channel or a category. */
+function RowMenu({
   channel,
-  active,
+  place,
+  rights,
+  mayCreate,
   onEdit,
-  dragState,
-  onDragStart,
-  wasJustDragging,
+  onCreate,
+  onRemove,
+  onClose,
 }: {
   channel: Channel;
-  active: boolean;
-  onEdit: () => void;
-  /** Current drag state from the parent's useChannelDragReorder hook.
-      Drives the per-row visual indicators (dim / drop-target line). */
-  dragState: DragState;
-  /** Pointer-down handler from the drag hook. Undefined when the user
-      lacks permission to manage channels — in that case the row
-      doesn't accept drags and rendering bypasses the data attributes. */
-  onDragStart?: (channelId: string, kind: 'channel' | 'category', label: string, e: React.PointerEvent) => void;
-  /** Returns true if a drag JUST completed (within ~250ms). The row's
-      onClick handler checks this to swallow the synthetic click that
-      `<Link>` receives after pointerup, otherwise completing a drag
-      would also navigate to the dragged channel. The doc-level
-      capture suppressor catches most cases but `<Link>`'s React
-      Router click plumbing occasionally evades it; this is the
-      explicit guard. */
-  wasJustDragging?: () => boolean;
+  place: MenuPlace;
+  rights: ChannelRights;
+  /** Channels, in a category. */
+  mayCreate: boolean;
+  onEdit: (channel: Channel) => void;
+  onCreate: (category: Channel) => void;
+  onRemove: (removal: Removal) => void;
+  onClose: () => void;
 }) {
-  if (channel.type === 'guild_category') return null; // categories handled by header
-  if (channel.type === 'guild_voice') {
-    return <VoiceChannelRow channel={channel} active={active} onEdit={onEdit} dragState={dragState} onDragStart={onDragStart} />;
+  const level = useAppStateSelector((v) =>
+    effectiveNotificationLevel(v.state.notificationOverrides, channel.id, channel.guildId),
+  );
+  const unread = useAppStateSelector((v) => isChannelUnread(channel, v.state.readStateByChannel));
+  const ackChannel = useAppStateSelector((v) => v.ackChannel);
+  const setNotificationOverride = useAppStateSelector((v) => v.setNotificationOverride);
+  const toasts = useToasts();
+  const category = channel.type === 'guild_category';
+  const kind = category ? 'Category' : 'Channel';
+
+  const notify = (label: string, icon: ReactNode, choice: NotificationLevel): MenuItem => ({
+    label,
+    icon,
+    checked: level === choice,
+    onClick: () =>
+      void setNotificationOverride('channel', channel.id, choice).catch(() =>
+        toasts.push('Could not update notifications', 'error'),
+      ),
+  });
+
+  const reading: MenuItem[] = [];
+  const { lastMessageId } = channel;
+  if (channel.type === 'guild_text') {
+    reading.push({
+      label: 'Mark as read',
+      icon: <Check size={14} />,
+      disabled: !lastMessageId || !unread,
+      onClick: () =>
+        void ackChannel(channel.id, lastMessageId!).catch(() => toasts.push('Could not mark as read', 'error')),
+    });
   }
-  if (channel.type === 'guild_stage') {
-    // Stage channels render with a distinct icon (radio/megaphone-y)
-    // but don't carry the live-presence row that VoiceChannelRow does;
-    // the participant list lives inside the StageChannelView itself.
-    return <StageChannelRow channel={channel} active={active} onEdit={onEdit} dragState={dragState} onDragStart={onDragStart} />;
+  const notifications = category
+    ? []
+    : [
+        notify('All messages', <Bell size={14} />, 'all'),
+        notify('Only @mentions', <AtSign size={14} />, 'mentions'),
+        notify('Nothing (mute)', <BellOff size={14} />, 'nothing'),
+      ];
+  const managing: MenuItem[] = [];
+  if (rights.edit) managing.push({ label: `Edit ${kind}`, icon: <Edit size={14} />, onClick: () => onEdit(channel) });
+  if (category && mayCreate) {
+    managing.push({ label: 'Create Channel', icon: <Plus size={14} />, onClick: () => onCreate(channel) });
   }
-  if (channel.type === 'guild_forum') {
-    // Forum channels are post containers — clicking navigates to the
-    // ForumView which renders the post list. No unread/mention badges
-    // because the forum row itself has no message stream; each post
-    // (thread) tracks its own unread state separately. Edit affordance
-    // matches the text-channel row.
-    return <ForumChannelRow channel={channel} active={active} onEdit={onEdit} dragState={dragState} onDragStart={onDragStart} wasJustDragging={wasJustDragging} />;
+  // Those who may change its settings find this there.
+  if (rights.purge && !rights.settings) {
+    managing.push({
+      label: 'Purge all messages',
+      icon: <Trash size={14} />,
+      destructive: true,
+      onClick: () => onRemove({ what: 'messages', channel }),
+    });
   }
-  if (channel.type === 'guild_link') {
-    // Link channels are external URL bookmarks — clicking shows a
-    // confirm-leave prompt rather than navigating into the channel.
-    // No unread/mention badges (no message stream), and the icon
-    // distinguishes them from regular text rows in the sidebar.
-    return <LinkChannelRow channel={channel} onEdit={onEdit} dragState={dragState} onDragStart={onDragStart} wasJustDragging={wasJustDragging} />;
+  if (rights.settings) {
+    managing.push({
+      label: `Delete ${kind}`,
+      icon: <Trash size={14} />,
+      destructive: true,
+      onClick: () => onRemove({ what: 'channel', channel }),
+    });
   }
-  // Text channel — the only branch that needs row-level hooks (unread /
-  // mention / mute state, context menu). It lives in its own component so
-  // ChannelRow itself stays HOOKLESS: a ChannelRow fiber can be reused
-  // across a guild switch where the channel at a given list position
-  // changes type (e.g. voice→text). If the hooks lived here, that type
-  // change would flip the hook count between renders and throw React #310
-  // ("rendered more hooks than during the previous render"). A dedicated
-  // child means each channel type owns its own fiber + hook list.
+
   return (
-    <TextChannelRow
-      channel={channel}
-      active={active}
-      onEdit={onEdit}
-      dragState={dragState}
-      onDragStart={onDragStart}
-      wasJustDragging={wasJustDragging}
+    <ChannelMenu
+      anchor={place}
+      onClose={onClose}
+      items={[reading, notifications, managing]
+        .filter((group) => group.length > 0)
+        .flatMap((group, i) => group.map((item, j) => ({ ...item, apart: i > 0 && j === 0 })))}
     />
   );
 }
 
-function TextChannelRow({
-  channel,
-  active,
-  onEdit,
-  dragState,
-  onDragStart,
-  wasJustDragging,
-}: {
+// ── Rows ──────────────────────────────────────────────────────────────────
+
+interface RowProps {
   channel: Channel;
   active: boolean;
-  onEdit: () => void;
-  dragState: DragState;
-  onDragStart?: (channelId: string, kind: 'channel' | 'category', label: string, e: React.PointerEvent) => void;
-  wasJustDragging?: () => boolean;
-}) {
-  // Granular subscriptions (was `useAppState()`): a channel row should only
-  // re-render when its mute/read state changes, not on every dispatch.
-  // notificationOverrides changes rarely (only on a mute / notif edit), so the
-  // whole-map selector is fine. readStateByChannel is the HOT one — it's
-  // rebuilt by reference on EVERY inbound message, so selecting the whole map
-  // re-rendered every visible row on every message; it's read per-channel as
-  // primitives below instead.
-  const notificationOverrides = useAppStateSelector((v) => v.state.notificationOverrides);
-  const ackChannel = useAppStateSelector((v) => v.ackChannel);
-  const setNotificationOverride = useAppStateSelector((v) => v.setNotificationOverride);
-  const state = { notificationOverrides };
-  const toasts = useToasts();
+  /** Its menu is open. */
+  held: boolean;
+  mark: Mark | undefined;
+  /** Only for those who may edit it. */
+  onEdit: ((channel: Channel) => void) | undefined;
+}
+
+// Memoized: while something is dragged the list renders with every move.
+const ChannelRow = memo(function ChannelRow(props: RowProps) {
+  switch (props.channel.type) {
+    case 'guild_voice':
+      return <VoiceChannelRow {...props} />;
+    case 'guild_stage':
+      return <StageChannelRow {...props} />;
+    case 'guild_forum':
+      return <ForumChannelRow {...props} />;
+    case 'guild_link':
+      return <LinkChannelRow {...props} />;
+    default:
+      return <TextChannelRow {...props} />;
+  }
+});
+
+function ChannelIcon({ channel, size = 14 }: { channel: Channel; size?: number }) {
+  const Icon =
+    { guild_voice: Volume2, guild_stage: Radio, guild_forum: Forum, guild_link: ExternalLink }[channel.type as string] ??
+    Hash;
+  return <Icon size={size} className="text-accent shrink-0" />;
+}
+
+/** What the rows of all kinds of channels share. */
+function Row({
+  channel,
+  active,
+  held,
+  mark,
+  onEdit,
+  look = 'text-ink-2 mouse:hover:text-ink-1 mouse:hover:bg-bg-3/50',
+  aside,
+  onClick,
+  children,
+  ...area
+}: RowProps & {
+  look?: string;
+  /** At its end, where the pencil comes on hover. */
+  aside?: ReactNode;
+  onClick: () => void;
+  children?: ReactNode;
+} & Pick<ComponentProps<'div'>, 'onDragOver' | 'onDragLeave' | 'onDrop'>) {
+  return (
+    <li data-zk-drag-id={channel.id} className={`relative ${markClass(mark)}`}>
+      <div className="relative group/row" {...area}>
+        {/* Not a link: browsers have their own ideas about pressing and dragging those. */}
+        <button
+          type="button"
+          data-zk-press={channel.id}
+          aria-haspopup="menu"
+          onClick={onClick}
+          className={`touch-pan-y w-full flex items-center gap-2 px-2 py-1 rounded text-sm text-left transition-colors ${
+            active ? 'row-active' : look
+          } ${held ? 'bg-bg-3' : ''}`}
+        >
+          <span className="relative shrink-0">
+            <ChannelIcon channel={channel} />
+            {channel.restricted && (
+              <Lock size={8} strokeWidth={3} className="absolute -top-1 -right-1.5 text-ink-3" aria-label="Restricted" />
+            )}
+          </span>
+          <span className="truncate flex-1">{channel.name ?? '(unnamed)'}</span>
+          {aside && <span className={`shrink-0 ${onEdit ? 'mouse:group-hover/row:hidden' : ''}`}>{aside}</span>}
+        </button>
+        {onEdit && (
+          <button
+            type="button"
+            onClick={() => onEdit(channel)}
+            className={`${ON_HOVER} mouse:group-hover/row:[clip-path:none] absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 items-center justify-center rounded text-ink-3 hover:text-ink-1 hover:bg-bg-3`}
+            aria-label={`Edit ${channel.name ?? 'this channel'}`}
+            title="Edit channel"
+          >
+            <Edit size={12} />
+          </button>
+        )}
+      </div>
+      {children}
+    </li>
+  );
+}
+
+function TextChannelRow(props: RowProps) {
+  const { channel, active } = props;
   const navigate = useNavigate();
-  const [menuAnchor, setMenuAnchor] = useState<{ x: number; y: number } | null>(null);
   // Per-channel primitives — this row re-renders only when ITS unread flag or
   // mention count changes (the selected boolean/number is reference-stable),
   // not on every message in any channel.
@@ -633,646 +654,117 @@ function TextChannelRow({
   );
   const mentions = useAppStateSelector((v) => channelMentionCount(channel.id, v.state.readStateByChannel));
 
-  const lastMessageId = channel.lastMessageId ?? null;
-
-  // Drag indicators — derived from the parent's drag state. We only
-  // dim/highlight when this row is involved in the active drag; rows
-  // that aren't participants stay unchanged. The before/after lines
-  // are 2px accent-colored bars rendered via CSS pseudo-elements so we
-  // don't need extra DOM.
-  const isDragging = dragState.draggingId === channel.id;
-  const isDropBefore = dragState.targetId === channel.id && dragState.position === 'before';
-  const isDropAfter = dragState.targetId === channel.id && dragState.position === 'after';
-
   return (
-    <li
-      className={`group/row relative transition-opacity ${isDragging ? 'opacity-40' : ''} ${
-        isDropBefore ? 'before:absolute before:-top-px before:left-2 before:right-2 before:h-1 before:bg-accent before:rounded-full before:shadow-[0_0_0_2px_rgba(88,101,242,0.35)] before:z-10' : ''
-      } ${
-        isDropAfter ? 'after:absolute after:-bottom-px after:left-2 after:right-2 after:h-1 after:bg-accent after:rounded-full after:shadow-[0_0_0_2px_rgba(88,101,242,0.35)] after:z-10' : ''
-      }`}
-      {...(onDragStart
-        ? {
-            'data-zk-drag-id': channel.id,
-            'data-zk-drag-kind': 'channel',
-          }
-        : {})}
-    >
-      <button
-        type="button"
-        // Programmatic navigation instead of a <Link>. The previous
-        // implementation wrapped the row in a <Link>,
-        // which renders an <a> element. Anchor elements have
-        // browser-level pointer/drag semantics that fought our
-        // pointer-events-based drag implementation: even with
-        // `draggable={false}` set, Safari and Chrome both flag
-        // pointerdown on an <a> for special treatment, and on
-        // touch devices the synthetic click that fires after
-        // pointerup occasionally races past our just-dragged
-        // guard. Switching to a real <button> brings text channels
-        // in line with voice channels (which always worked) and
-        // eliminates the anchor-specific edge cases entirely.
-        onClick={(e) => {
-          // If a drag just completed, swallow the click — we don't
-          // want a drop to also trigger navigation to the row that
-          // was being dragged. Mirror the voice-row behavior.
-          if (wasJustDragging?.()) {
-            e.preventDefault();
-            e.stopPropagation();
-            return;
-          }
-          navigate(`/channels/${channel.guildId}/${channel.id}`);
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          setMenuAnchor({ x: e.clientX, y: e.clientY });
-        }}
-        onPointerDown={
-          onDragStart
-            ? (e) => onDragStart(channel.id, 'channel', `# ${channel.name ?? ''}`, e)
-            : undefined
-        }
-        // touch-action: 'pan-y' lets the browser scroll the channel list
-        // vertically even when a swipe STARTS on a row, while the long-press
-        // drag still works: a quick vertical swipe scrolls (and the reorder
-        // hook cancels its pending long-press once the finger moves >8px),
-        // whereas a stationary press fires the long-press and the drag's own
-        // preventDefault then suppresses scrolling for the rest of the gesture.
-        // (Previously 'none' here blocked scrolling entirely for touches that
-        // landed on a row — you could only scroll from the gaps between rows.)
-        style={onDragStart ? { touchAction: 'pan-y' } : undefined}
-        className={`w-full flex items-center gap-2 px-2 py-1 rounded text-sm text-left transition-colors ${
-          active
-            ? 'row-active'
-            : unread
-              ? 'text-ink-1 font-medium hover:bg-bg-3/50'
-              : 'text-ink-2 hover:text-ink-1 hover:bg-bg-3/50'
-        }`}
-      >
-        <span className="relative shrink-0">
-          <Hash size={14} className="text-accent" />
-          {channel.restricted && (
-            // Padlock badge sitting at the top-right corner of the
-            // channel-type icon. Compact (8px @ 3px stroke so it
-            // reads at a glance), absolutely positioned so it
-            // doesn't take row width. Negative offsets push it
-            // outside the icon's bounds for the corner-badge feel.
-            <Lock
-              size={8}
-              strokeWidth={3}
-              className="absolute -top-1 -right-1.5 text-ink-3"
-              aria-label="Restricted channel"
-            />
-          )}
-        </span>
-        <span className="truncate flex-1">{channel.name ?? '(unnamed)'}</span>
-        {/* Themed like iOS ChannelRowLabel: the mention pill is the
-            accent→accent-2 gradient with its count in bg-0 (white fails
-            contrast on the light accents), the unread dot solid accent.
-            Both read the theme's CSS channels, so a theme switch restyles
-            them on the spot. */}
-        {mentions > 0 ? (
-          <span className="text-[0.65rem] font-bold bg-gradient-to-br from-accent to-accent-2 text-bg-0 rounded-full min-w-[1.1rem] h-[1.1rem] px-1 flex items-center justify-center group-hover/row:hidden">
+    <Row
+      {...props}
+      onClick={() => navigate(`/channels/${channel.guildId}/${channel.id}`)}
+      look={unread ? 'text-ink-1 font-medium mouse:hover:bg-bg-3/50' : undefined}
+      aside={
+        // Themed like iOS ChannelRowLabel: the mention pill is the
+        // accent→accent-2 gradient with its count in bg-0 (white fails
+        // contrast on the light accents), the unread dot solid accent.
+        mentions > 0 ? (
+          <span className="text-[0.65rem] font-bold bg-gradient-to-br from-accent to-accent-2 text-bg-0 rounded-full min-w-[1.1rem] h-[1.1rem] px-1 flex items-center justify-center">
             {mentions > 99 ? '99+' : mentions}
           </span>
         ) : unread ? (
-          <span aria-label="unread" className="w-1.5 h-1.5 rounded-full bg-accent shrink-0 group-hover/row:hidden" />
-        ) : null}
-      </button>
-      <button
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onEdit();
-        }}
-        className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 hidden group-hover/row:flex [@media(hover:none)]:flex items-center justify-center rounded text-ink-3 hover:text-ink-1 hover:bg-bg-3"
-        aria-label={`Edit channel #${channel.name ?? ''}`}
-        title="Edit channel"
-      >
-        <Edit size={12} />
-      </button>
-
-      {/* Right-click / long-press menu. Items are conditional on what
-          makes sense for the current channel state — Mark as read is
-          always shown but disabled when there's nothing unread, etc. */}
-      {menuAnchor && (
-        <ChannelMenu
-          anchor={menuAnchor}
-          onClose={() => setMenuAnchor(null)}
-          items={[
-            {
-              label: 'Mark as read',
-              disabled: !lastMessageId || !unread,
-              onClick: () => {
-                if (!lastMessageId) return;
-                void ackChannel(channel.id, lastMessageId).catch(() => {
-                  toasts.push('Could not mark as read', 'error');
-                });
-              },
-            },
-            ...(() => {
-              // 3-way per-channel notifications. 'all' = notify on every
-              // message (server notifications), 'mentions' = only @mentions,
-              // 'nothing' = mute. The active level (channel override, else the
-              // inherited guild/default) is checkmarked.
-              const current = effectiveNotificationLevel(
-                state.notificationOverrides,
-                channel.id,
-                channel.guildId ?? null,
-              );
-              const set = (level: 'all' | 'mentions' | 'nothing') => () => {
-                void setNotificationOverride('channel', channel.id, level).catch(() => {
-                  toasts.push('Could not update notifications', 'error');
-                });
-              };
-              const opt = (label: string, level: 'all' | 'mentions' | 'nothing') => ({
-                label: current === level ? `✓ ${label}` : label,
-                onClick: set(level),
-              });
-              return [
-                opt('All messages', 'all'),
-                opt('Only @mentions', 'mentions'),
-                opt('Nothing (mute)', 'nothing'),
-              ];
-            })(),
-            {
-              label: 'Edit channel',
-              onClick: onEdit,
-            },
-          ]}
-        />
-      )}
-
-      {/* Nested thread rows removed — threads moved exclusively under
-          the forum-channel system. Text channels no longer surface
-          threads in the sidebar. (Existing threads remain in the
-          database; this just hides them from this surface. When
-          forum channels land they'll render their own thread/post
-          list using the same ThreadRow component below.) */}
-    </li>
+          <span aria-label="unread" className="block w-1.5 h-1.5 rounded-full bg-accent" />
+        ) : null
+      }
+    />
   );
 }
-
-/**
- * Single thread row — rendered nested under its parent text channel.
- * Visually distinct from a regular channel: speech-bubble icon, smaller
- * indented font, and a translucent treatment for archived threads.
- */
-// ThreadRow removed: threads moved exclusively under the forum-system.
-// When forum channels land they'll need their own thread/post row
-// renderer — re-introduce a forum-scoped component there rather than
-// keeping a dormant one here. The grouping helper below still computes
-// threadsByParent in case the forum renderer wants to consume it
-// directly; trivially cheap and easy to drop if a separate forum
-// grouping ends up being cleaner.
 
 // ── Grouping ──────────────────────────────────────────────────────────────
 
 interface Grouped {
   uncategorized: Channel[];
   categories: Array<{ category: Channel; items: Channel[] }>;
-  /** Threads keyed by their parent TEXT-channel id. Lookup happens at
-      render time so the parent row can pull its own thread list and
-      render it nested below itself. */
-  threadsByParent: Map<string, Channel[]>;
 }
 
 function groupByCategory(channels: Channel[]): Grouped {
-  const sorted = [...channels].sort((a, b) => {
-    if (a.position !== b.position) return a.position - b.position;
-    return a.id < b.id ? -1 : 1;
-  });
-  const categories = sorted.filter((c) => c.type === 'guild_category');
-  const byCat = new Map<string, Channel[]>();
-  const threadsByParent = new Map<string, Channel[]>();
   const uncategorized: Channel[] = [];
-  for (const ch of sorted) {
-    if (ch.type === 'guild_category') continue;
-    // Threads live in a separate map keyed by their parent TEXT
-    // channel — they share `parentId` with the category-nesting
-    // pattern but should render nested under the text channel they
-    // belong to, not at the same level.
-    if (ch.type === 'public_thread') {
-      if (!ch.parentId) continue; // malformed — skip rather than crash
-      const arr = threadsByParent.get(ch.parentId) ?? [];
-      arr.push(ch);
-      threadsByParent.set(ch.parentId, arr);
-      continue;
-    }
-    if (ch.parentId) {
-      const arr = byCat.get(ch.parentId) ?? [];
-      arr.push(ch);
-      byCat.set(ch.parentId, arr);
-    } else {
-      uncategorized.push(ch);
-    }
-  }
-  // Sort each parent's thread list: active (non-archived) first,
-  // newest first within each group. Matches the server's listThreads
-  // ordering, so client + server agree on what "the last 50 threads"
-  // means visually.
-  for (const list of threadsByParent.values()) {
-    list.sort((a, b) => {
-      const aArchived = a.threadArchivedAt != null;
-      const bArchived = b.threadArchivedAt != null;
-      if (aArchived !== bArchived) return aArchived ? 1 : -1;
-      return a.id < b.id ? 1 : -1; // newer (larger snowflake) first
-    });
+  const inside = new Map<string, Channel[]>();
+  const categories: Channel[] = [];
+  for (const ch of [...channels].sort(byPlace)) {
+    if (ch.type === 'guild_category') categories.push(ch);
+    // Threads belong to their channel or forum, which shows them itself.
+    else if (ch.type === 'public_thread') continue;
+    else if (!ch.parentId) uncategorized.push(ch);
+    else inside.set(ch.parentId, [...(inside.get(ch.parentId) ?? []), ch]);
   }
   return {
     uncategorized,
-    categories: categories.map((cat) => ({
-      category: cat,
-      items: byCat.get(cat.id) ?? [],
-    })),
-    threadsByParent,
+    categories: categories.map((category) => ({ category, items: inside.get(category.id) ?? [] })),
   };
 }
 
-
-// ── Voice channel row ──────────────────────────────────────────────────────
-//
-// Voice channels render differently from text:
-//   - No navigate-to-message-view (voice channels have no messages)
-//   - Click to JOIN voice (POST /channels/:id/voice/join)
-//   - Show participants nested below as a tiny presence list
-//   - The row itself is "active" if you're currently in this voice channel
-//
-// We deliberately don't reuse the unread/mention badge slot here because
-// voice channels have no concept of "unread"; the participant count is
-// the entire signal.
-
-function StageChannelRow({
-  channel,
-  active,
-  onEdit,
-  dragState,
-  onDragStart,
-}: {
-  channel: Channel;
-  active: boolean;
-  onEdit: () => void;
-  dragState: DragState;
-  onDragStart?: (channelId: string, kind: 'channel' | 'category', label: string, e: React.PointerEvent) => void;
-}) {
-  const stageParticipantsByChannel = useAppStateSelector((v) => v.state.stageParticipantsByChannel);
-  const state = { stageParticipantsByChannel };
+function StageChannelRow(props: RowProps) {
+  const { channel } = props;
+  // Absence = "not loaded yet": no count rather than a 0, or the stage would
+  // seem empty when it isn't.
+  const participants = useAppStateSelector((v) => v.state.stageParticipantsByChannel[channel.id]) ?? [];
+  const speakerCount = participants.filter((p) => p.isSpeaker).length;
   const navigate = useNavigate();
-  // Live participant count from the stage slice. Absence = "not loaded
-  // yet"; we show no count rather than a 0 to avoid the user thinking
-  // the stage is empty when it isn't.
-  const participants = state.stageParticipantsByChannel[channel.id] ?? null;
-  const speakerCount = participants?.filter((p) => p.isSpeaker).length ?? 0;
-
-  const isDragging = dragState.draggingId === channel.id;
-  const isDropBefore = dragState.targetId === channel.id && dragState.position === 'before';
-  const isDropAfter = dragState.targetId === channel.id && dragState.position === 'after';
-
-  // Click — navigates to the stage view; the actual join happens
-  // inside StageChannelView when the user clicks "Join stage". This
-  // differs from voice (where clicking the row joins) because stage
-  // joins are typically more deliberate ("am I sure I want to listen
-  // in to this discussion?"), and we want the user to see the topic
-  // and speakers before they commit.
-  function click() {
-    navigate(`/channels/${channel.guildId}/${channel.id}`);
-  }
-
   return (
-    <li
-      className={`group/row relative transition-opacity ${isDragging ? 'opacity-40' : ''} ${
-        isDropBefore ? 'before:absolute before:-top-px before:left-2 before:right-2 before:h-1 before:bg-accent before:rounded-full before:shadow-[0_0_0_2px_rgba(88,101,242,0.35)] before:z-10' : ''
-      } ${
-        isDropAfter ? 'after:absolute after:-bottom-px after:left-2 after:right-2 after:h-1 after:bg-accent after:rounded-full after:shadow-[0_0_0_2px_rgba(88,101,242,0.35)] after:z-10' : ''
-      }`}
-      {...(onDragStart
-        ? {
-            'data-zk-drag-id': channel.id,
-            'data-zk-drag-kind': 'channel',
-          }
-        : {})}
-    >
-      <button
-        type="button"
-        onClick={click}
-        onPointerDown={
-          onDragStart
-            ? (e) => onDragStart(channel.id, 'channel', `📡 ${channel.name ?? ''}`, e)
-            : undefined
-        }
-        style={onDragStart ? { touchAction: 'pan-y' } : undefined}
-        className={`w-full flex items-center gap-2 px-2 py-1 rounded text-sm text-left transition-colors ${
-          active ? 'row-active' : 'text-ink-2 hover:text-ink-1 hover:bg-bg-3/50'
-        }`}
-      >
-        <span className="relative shrink-0">
-          {/* Theme accent like the other channel icons (#/voice/forum/link) —
-              was the only one using the muted ink-3 tint. */}
-          <Radio size={14} className="text-accent" />
-          {channel.restricted && (
-            <Lock
-              size={8}
-              strokeWidth={3}
-              className="absolute -top-1 -right-1.5 text-ink-3"
-              aria-label="Restricted channel"
-            />
-          )}
-        </span>
-        <span className="truncate flex-1">{channel.name ?? '(unnamed)'}</span>
-        {participants && participants.length > 0 && (
-          <span className="text-[0.65rem] text-ink-3 shrink-0 group-hover/row:hidden tabular-nums">
+    <Row
+      {...props}
+      // Joining happens in there (StageChannelView): one wants to see the topic
+      // and the speakers first.
+      onClick={() => navigate(`/channels/${channel.guildId}/${channel.id}`)}
+      aside={
+        participants.length > 0 && (
+          <span className="text-[0.65rem] text-ink-3 tabular-nums">
             {speakerCount > 0 ? `${speakerCount}/${participants.length}` : participants.length}
           </span>
-        )}
-      </button>
-      <button
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onEdit();
-        }}
-        className="absolute right-1 top-1.5 w-6 h-6 hidden group-hover/row:flex [@media(hover:none)]:flex items-center justify-center rounded text-ink-3 hover:text-ink-1 hover:bg-bg-3"
-        aria-label={`Edit stage channel ${channel.name ?? ''}`}
-        title="Edit channel"
-      >
-        <Edit size={12} />
-      </button>
-    </li>
+        )
+      }
+    />
   );
 }
 
-/**
- * Forum channel row in the channel list. Same drag + click + edit
- * affordances as the text-channel row but without the unread/mention/
- * notification-override machinery — a forum channel doesn't carry its
- * own message stream (posts are separate channels with their own
- * unread state), so badging the forum row itself would be a misleading
- * "this forum has new content" indicator without a clear semantic.
- *
- * Future work: a roll-up indicator (e.g. "new posts" dot when any
- * child post has unread messages OR a fresh post landed) would be a
- * nice-to-have once we have the underlying child-state aggregation.
- */
-function ForumChannelRow({
-  channel,
-  active,
-  onEdit,
-  dragState,
-  onDragStart,
-  wasJustDragging,
-}: {
-  channel: Channel;
-  active: boolean;
-  onEdit: () => void;
-  dragState: DragState;
-  onDragStart?: (channelId: string, kind: 'channel' | 'category', label: string, e: React.PointerEvent) => void;
-  wasJustDragging?: () => boolean;
-}) {
+/** No unread mark: a forum has no messages of its own, its posts have. */
+function ForumChannelRow(props: RowProps) {
+  const { channel } = props;
   const navigate = useNavigate();
-  const isDragging = dragState.draggingId === channel.id;
-  const isDropBefore = dragState.targetId === channel.id && dragState.position === 'before';
-  const isDropAfter = dragState.targetId === channel.id && dragState.position === 'after';
-
-  return (
-    <li
-      className={`group/row relative ${
-        isDragging ? 'opacity-40' : ''
-      } ${
-        isDropBefore ? 'before:absolute before:-top-0.5 before:left-2 before:right-2 before:h-1 before:bg-accent before:rounded-full before:shadow-[0_0_0_2px_rgba(88,101,242,0.35)]' : ''
-      } ${
-        isDropAfter ? 'after:absolute after:-bottom-0.5 after:left-2 after:right-2 after:h-1 after:bg-accent after:rounded-full after:shadow-[0_0_0_2px_rgba(88,101,242,0.35)]' : ''
-      }`}
-      {...(onDragStart
-        ? {
-            'data-zk-drag-id': channel.id,
-            'data-zk-drag-kind': 'channel',
-          }
-        : {})}
-    >
-      <button
-        type="button"
-        onClick={(e) => {
-          if (wasJustDragging?.()) {
-            e.preventDefault();
-            e.stopPropagation();
-            return;
-          }
-          navigate(`/channels/${channel.guildId}/${channel.id}`);
-        }}
-        onPointerDown={
-          onDragStart
-            ? (e) => onDragStart(channel.id, 'channel', `▤ ${channel.name ?? ''}`, e)
-            : undefined
-        }
-        style={onDragStart ? { touchAction: 'pan-y' } : undefined}
-        className={`w-full flex items-center gap-2 px-2 py-1 rounded text-sm text-left transition-colors ${
-          active ? 'row-active' : 'text-ink-2 hover:text-ink-1 hover:bg-bg-3/50'
-        }`}
-      >
-        <span className="relative shrink-0">
-          <Forum size={14} className="text-accent" />
-          {channel.restricted && (
-            <Lock
-              size={8}
-              strokeWidth={3}
-              className="absolute -top-1 -right-1.5 text-ink-3"
-              aria-label="Restricted forum"
-            />
-          )}
-        </span>
-        <span className="truncate flex-1">{channel.name ?? '(unnamed)'}</span>
-      </button>
-      <button
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onEdit();
-        }}
-        className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 hidden group-hover/row:flex [@media(hover:none)]:flex items-center justify-center rounded text-ink-3 hover:text-ink-1 hover:bg-bg-3"
-        aria-label={`Edit forum ${channel.name ?? ''}`}
-        title="Edit forum"
-      >
-        <Edit size={12} />
-      </button>
-    </li>
-  );
+  return <Row {...props} onClick={() => navigate(`/channels/${channel.guildId}/${channel.id}`)} />;
 }
 
-/**
- * Link channel row — external URL bookmark. Distinct from regular
- * text channels in three ways:
- *
- *   - Renders with an ExternalLink icon (chain-link arrow), not Hash.
- *   - Clicking does NOT navigate to /channels/G/C; instead it opens
- *     a confirmation prompt asking the user if they want to leave.
- *     On confirm, the URL opens in a new tab with rel="noopener
- *     noreferrer" so the target page can't reach back into the
- *     opener window.
- *   - No active highlight (the row is never the "current" channel —
- *     there's no view associated with it), no unread badge.
- *
- * Edit button targets the same ChannelEditModal as other types so
- * the URL + name + permissions can be changed in place.
- */
-function LinkChannelRow({
-  channel,
-  onEdit,
-  dragState,
-  onDragStart,
-  wasJustDragging,
-}: {
-  channel: Channel;
-  onEdit: () => void;
-  dragState: DragState;
-  onDragStart?: (channelId: string, kind: 'channel' | 'category', label: string, e: React.PointerEvent) => void;
-  wasJustDragging?: () => boolean;
-}) {
-  const isDragging = dragState.draggingId === channel.id;
-  const isDropBefore = dragState.targetId === channel.id && dragState.position === 'before';
-  const isDropAfter = dragState.targetId === channel.id && dragState.position === 'after';
-  const [confirming, setConfirming] = useState(false);
-
-  // Derive a short host preview to show in the confirmation dialog.
-  // Failsafe: if the stored URL is malformed (shouldn't happen — server
-  // validates — but defensive) fall back to the raw string capped at
-  // 60 chars.
-  const url = channel.linkUrl ?? '';
-  const hostLabel = (() => {
-    try {
-      const u = new URL(url);
-      return u.host + (u.pathname && u.pathname !== '/' ? u.pathname : '');
-    } catch {
-      return url.slice(0, 60);
-    }
-  })();
-
-  function handleClick() {
-    if (wasJustDragging?.()) return;
-    if (!url) return;
-    setConfirming(true);
-  }
-
-  function handleConfirm() {
-    setConfirming(false);
-    // rel="noopener noreferrer" prevents the destination from accessing
-    // window.opener (which would be us) and from receiving a Referer
-    // header that leaks the origin URL.
-    window.open(url, '_blank', 'noopener,noreferrer');
-  }
-
+/** A bookmark that leads out of the app, so it asks first. */
+function LinkChannelRow(props: RowProps) {
+  const [leaving, setLeaving] = useState(false);
+  const close = useCallback(() => setLeaving(false), []);
+  const url = props.channel.linkUrl ?? '';
   return (
-    <li
-      className={`group/row relative ${
-        isDragging ? 'opacity-40' : ''
-      } ${
-        isDropBefore ? 'before:absolute before:-top-0.5 before:left-2 before:right-2 before:h-1 before:bg-accent before:rounded-full before:shadow-[0_0_0_2px_rgba(88,101,242,0.35)]' : ''
-      } ${
-        isDropAfter ? 'after:absolute after:-bottom-0.5 after:left-2 after:right-2 after:h-1 after:bg-accent after:rounded-full after:shadow-[0_0_0_2px_rgba(88,101,242,0.35)]' : ''
-      }`}
-      {...(onDragStart
-        ? {
-            'data-zk-drag-id': channel.id,
-            'data-zk-drag-kind': 'channel',
-          }
-        : {})}
-    >
-      <button
-        type="button"
-        onClick={handleClick}
-        onPointerDown={
-          onDragStart
-            ? (e) => onDragStart(channel.id, 'channel', `🔗 ${channel.name ?? ''}`, e)
-            : undefined
-        }
-        style={onDragStart ? { touchAction: 'pan-y' } : undefined}
-        className="w-full flex items-center gap-2 px-2 py-1 rounded text-sm text-left text-ink-2 hover:text-ink-1 hover:bg-bg-3/50 transition-colors"
-      >
-        <span className="relative shrink-0">
-          <ExternalLink size={14} className="text-accent" />
-          {channel.restricted && (
-            <Lock
-              size={8}
-              strokeWidth={3}
-              className="absolute -top-1 -right-1.5 text-ink-3"
-              aria-label="Restricted link"
-            />
-          )}
-        </span>
-        <span className="truncate flex-1">{channel.name ?? '(unnamed)'}</span>
-      </button>
-      <button
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onEdit();
-        }}
-        className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 hidden group-hover/row:flex [@media(hover:none)]:flex items-center justify-center rounded text-ink-3 hover:text-ink-1 hover:bg-bg-3"
-        aria-label={`Edit link ${channel.name ?? ''}`}
-        title="Edit link"
-      >
-        <Edit size={12} />
-      </button>
-
-      {/* Confirmation dialog. Plain centered modal rather than a full-
-          screen confirm() because we want to show the destination
-          URL (and an obvious cancel) — browser-native confirm() is
-          spartan and easily dismissed by accident on mobile. */}
-      {confirming && (
-        <Portal>
-          <div
-            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-            onClick={() => setConfirming(false)}
-          >
-            <div
-              className="bg-bg-2 border border-line rounded-lg shadow-2xl max-w-sm w-full p-5"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <h2 className="text-base font-semibold text-ink-1 mb-1">
-                Leave Zekktris?
-              </h2>
-              <p className="text-sm text-ink-2 mb-1">
-                You're about to visit an external site:
-              </p>
-              <p className="text-xs text-ink-3 font-mono break-all bg-bg-3 px-2 py-1 rounded mb-4">
-                {hostLabel}
-              </p>
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirming(false)}
-                  className="px-3 py-1.5 rounded text-sm text-ink-2 hover:text-ink-1 hover:bg-bg-3"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirm}
-                  className="px-3 py-1.5 rounded text-sm font-medium bg-accent text-white hover:opacity-90"
-                >
-                  Open in new tab
-                </button>
-              </div>
-            </div>
-          </div>
-        </Portal>
+    <Row {...props} active={false} onClick={() => url && setLeaving(true)}>
+      {leaving && (
+        <ConfirmDialog
+          title="Leave Zekktris?"
+          action="Open in new tab"
+          // Without the opener or a referrer the site can neither reach back
+          // here nor learn where the click came from.
+          onConfirm={() => void window.open(url, '_blank', 'noopener,noreferrer')}
+          onClose={close}
+        >
+          <p className="mb-1">You're about to visit an external site:</p>
+          <p className="text-xs text-ink-3 font-mono break-all bg-bg-3 px-2 py-1 rounded">{siteAndPath(url)}</p>
+        </ConfirmDialog>
       )}
-    </li>
+    </Row>
   );
 }
 
-function VoiceChannelRow({
-  channel,
-  active,
-  onEdit,
-  dragState,
-  onDragStart,
-}: {
-  channel: Channel;
-  active: boolean;
-  onEdit: () => void;
-  dragState: DragState;
-  onDragStart?: (channelId: string, kind: 'channel' | 'category', label: string, e: React.PointerEvent) => void;
-}) {
+function siteAndPath(url: string): string {
+  try {
+    const { host, pathname } = new URL(url);
+    return host + (pathname === '/' ? '' : pathname);
+  } catch {
+    return url.slice(0, 60);
+  }
+}
+
+function VoiceChannelRow(props: RowProps) {
+  const { channel, active } = props;
   // Granular subscriptions (was `useAppState()`).
   const voiceStatesByUser = useAppStateSelector((v) => v.state.voiceStatesByUser);
   const supervision = useAppStateSelector((v) => v.state.supervision);
@@ -1293,10 +785,6 @@ function VoiceChannelRow({
     [state.voiceStatesByUser, channel.id],
   );
   const selfInThis = !!user && participants.some((v) => v.userId === user.id);
-
-  const isDragging = dragState.draggingId === channel.id;
-  const isDropBefore = dragState.targetId === channel.id && dragState.position === 'before';
-  const isDropAfter = dragState.targetId === channel.id && dragState.position === 'after';
 
   // Click behavior: always navigate to the channel page (so the main
   // panel switches to VoiceView). If we're not already in voice on
@@ -1414,105 +902,32 @@ function VoiceChannelRow({
   }
 
   return (
-    <li
-      className={`relative transition-opacity ${isDragging ? 'opacity-40' : ''} ${
-        isDropBefore ? 'before:absolute before:-top-px before:left-2 before:right-2 before:h-1 before:bg-accent before:rounded-full before:shadow-[0_0_0_2px_rgba(88,101,242,0.35)] before:z-10' : ''
-      } ${
-        isDropAfter ? 'after:absolute after:-bottom-px after:left-2 after:right-2 after:h-1 after:bg-accent after:rounded-full after:shadow-[0_0_0_2px_rgba(88,101,242,0.35)] after:z-10' : ''
-      }`}
-      {...(onDragStart
-        ? {
-            'data-zk-drag-id': channel.id,
-            'data-zk-drag-kind': 'channel',
-          }
-        : {})}
+    <Row
+      {...props}
+      active={(active || selfInThis) && !userDropHover}
+      look={userDropHover ? 'bg-accent/15 ring-1 ring-accent/60 text-ink-1' : undefined}
+      onClick={() => void click()}
+      aside={
+        participants.length > 0 && <span className="text-[0.65rem] text-ink-3">{participants.length}</span>
+      }
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('application/x-zk-voice-user')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          if (!userDropHover) setUserDropHover(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.relatedTarget || !e.currentTarget.contains(e.relatedTarget as Node)) setUserDropHover(false);
+      }}
+      onDrop={(e) => {
+        const droppedUserId = e.dataTransfer.getData('application/x-zk-voice-user');
+        if (droppedUserId) {
+          e.preventDefault();
+          void handleUserDrop(droppedUserId);
+        }
+      }}
     >
-      {/* Row + edit button wrapped together so the edit button can
-          position relative to the row alone, not the whole <li>
-          (which expands when participants are listed below). Without
-          this, top-1.5 would anchor the edit button to the top of an
-          expanded <li> and visually drift away from the channel row
-          text on the first line. The wrapper ALSO carries the
-          drop handlers for the voice-user DnD — drags landing on
-          either the button or the participant list count as a
-          drop on this channel. */}
-      <div
-        className="relative group/row"
-        onDragOver={(e) => {
-          if (e.dataTransfer.types.includes('application/x-zk-voice-user')) {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
-            if (!userDropHover) setUserDropHover(true);
-          }
-        }}
-        onDragLeave={(e) => {
-          if (
-            !e.relatedTarget ||
-            !(e.currentTarget as HTMLElement).contains(
-              e.relatedTarget as Node,
-            )
-          ) {
-            setUserDropHover(false);
-          }
-        }}
-        onDrop={(e) => {
-          const droppedUserId = e.dataTransfer.getData(
-            'application/x-zk-voice-user',
-          );
-          if (droppedUserId) {
-            e.preventDefault();
-            void handleUserDrop(droppedUserId);
-          }
-        }}
-      >
-        <button
-          type="button"
-          onClick={() => void click()}
-          onPointerDown={
-            onDragStart
-              ? (e) => onDragStart(channel.id, 'channel', `🔊 ${channel.name ?? ''}`, e)
-              : undefined
-          }
-          style={onDragStart ? { touchAction: 'pan-y' } : undefined}
-          className={`w-full flex items-center gap-2 px-2 py-1 rounded text-sm text-left transition-colors ${
-            userDropHover
-              ? 'bg-accent/15 ring-1 ring-accent/60 text-ink-1'
-              : active || selfInThis
-                ? 'row-active'
-                : 'text-ink-2 hover:text-ink-1 hover:bg-bg-3/50'
-          }`}
-        >
-          <span className="relative shrink-0">
-            <Volume2 size={14} className="text-accent" />
-            {channel.restricted && (
-              <Lock
-                size={8}
-                strokeWidth={3}
-                className="absolute -top-1 -right-1.5 text-ink-3"
-                aria-label="Restricted channel"
-              />
-            )}
-          </span>
-          <span className="truncate flex-1">{channel.name ?? '(unnamed)'}</span>
-          {participants.length > 0 && (
-            <span className="text-[0.65rem] text-ink-3 shrink-0 group-hover/row:hidden">
-              {participants.length}
-            </span>
-          )}
-        </button>
-        <button
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onEdit();
-          }}
-          className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 hidden group-hover/row:flex [@media(hover:none)]:flex items-center justify-center rounded text-ink-3 hover:text-ink-1 hover:bg-bg-3"
-          aria-label={`Edit voice channel ${channel.name ?? ''}`}
-          title="Edit channel"
-        >
-          <Edit size={12} />
-        </button>
-      </div>
       {participants.length > 0 && (
         <ul className="ml-6 mt-0.5 mb-1 space-y-0.5">
           {participants.map((v) => (
@@ -1520,7 +935,7 @@ function VoiceChannelRow({
           ))}
         </ul>
       )}
-    </li>
+    </Row>
   );
 }
 

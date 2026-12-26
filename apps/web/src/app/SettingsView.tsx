@@ -190,7 +190,7 @@ function DeleteAccountSection() {
       // The account is gone and every session with it — drop local state and
       // return to the login screen.
       toasts.push('Your account has been deleted.', 'success');
-      await logout();
+      logout();
     } catch (err) {
       const message =
         err instanceof Error && err.message ? err.message : 'Could not delete your account.';
@@ -242,7 +242,7 @@ function DeleteAccountSection() {
                 Authenticator code (or a recovery code)
               </span>
               <input
-                inputMode="numeric"
+                autoCapitalize="characters"
                 autoComplete="one-time-code"
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
@@ -975,7 +975,7 @@ export function SettingsView() {
               <button
                 onClick={() => {
                   if (!window.confirm('Sign out of Zekktris on this device?')) return;
-                  void logout();
+                  logout();
                 }}
                 className="w-full sm:w-auto px-3 py-2 rounded-lg text-sm font-medium border border-red-400/40 text-red-400 hover:bg-red-500/10 transition-colors inline-flex items-center justify-center gap-2"
               >
@@ -3215,9 +3215,20 @@ function StaffShimmerSection() {
   );
 }
 
+/** Copies something, and says whether that worked. */
+function useCopy(): (text: string, what: string) => void {
+  const toasts = useToasts();
+  return (text, what) =>
+    void copyText(text).then(
+      () => toasts.push(`${what} copied`, 'success'),
+      () => toasts.push('Copy failed — select and copy manually', 'error'),
+    );
+}
+
 function TwoFactorSection() {
   const { rest } = useAuth();
   const toasts = useToasts();
+  const copy = useCopy();
   const [status, setStatus] = useState<{ enabled: boolean; recoveryRemaining: number } | null>(null);
   const [setup, setSetup] = useState<{
     secret: string;
@@ -3337,9 +3348,20 @@ function TwoFactorSection() {
             <p className="text-xs text-ink-3 leading-snug mt-3">
               Can't scan? Paste this secret manually into your authenticator:
             </p>
-            <code className="block mt-1.5 px-2 py-1.5 rounded bg-bg-1 border border-line font-mono text-xs text-ink-2 break-all">
-              {setup.secret}
-            </code>
+            <div className="flex items-center gap-2 mt-1.5">
+              <code className="zk-select-text flex-1 px-2 py-1.5 rounded bg-bg-1 border border-line font-mono text-xs text-ink-2 break-all">
+                {setup.secret}
+              </code>
+              <button
+                type="button"
+                onClick={() => copy(setup.secret, 'Secret')}
+                title="Copy secret"
+                aria-label="Copy secret"
+                className="shrink-0 p-1.5 rounded-md bg-bg-3 hover:bg-bg-3/80 text-ink-2"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
           <label className="block">
             <span className="block text-xs uppercase tracking-wider text-ink-3 font-semibold mb-1">
@@ -3396,7 +3418,7 @@ function TwoFactorSection() {
               once if you lose access to your authenticator. They won't be shown again.
             </div>
           </div>
-          <ul className="grid grid-cols-2 gap-1.5 font-mono text-xs">
+          <ul className="zk-select-text grid grid-cols-2 gap-1.5 font-mono text-xs">
             {recoveryCodes.map((c) => (
               <li key={c} className="px-2 py-1 bg-bg-1 border border-line rounded text-ink-1 text-center">
                 {c}
@@ -3405,10 +3427,7 @@ function TwoFactorSection() {
           </ul>
           <div className="flex justify-end gap-2">
             <button
-              onClick={() => {
-                copyText(recoveryCodes.join('\n')).catch(() => {});
-                toasts.push('Codes copied to clipboard', 'success');
-              }}
+              onClick={() => copy(recoveryCodes.join('\n'), 'Codes')}
               className="px-3 py-1 rounded-md text-xs text-ink-2 hover:bg-bg-3"
             >
               Copy all
@@ -4040,14 +4059,8 @@ function CustomStatusRow() {
 
 function UserIdSection() {
   const { user } = useAuth();
-  const toasts = useToasts();
+  const copy = useCopy();
   if (!user) return null;
-  const copy = (value: string, label: string) => {
-    void copyText(value).then(
-      () => toasts.push(`${label} copied`, 'success'),
-      () => toasts.push('Couldn’t copy — clipboard access was blocked', 'error'),
-    );
-  };
   // Just the User ID here — the username (with its Change button) lives in
   // UsernameSection below, so we don't duplicate it in this tile.
   return (
@@ -4055,7 +4068,7 @@ function UserIdSection() {
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="text-ink-2 text-xs">User ID</div>
-          <div className="font-mono truncate">{user.id}</div>
+          <div className="zk-select-text font-mono truncate">{user.id}</div>
         </div>
         <button
           type="button"
@@ -4385,6 +4398,7 @@ function BotsSection() {
   const { rest, user } = useAuth();
   const { state } = useAppState();
   const toasts = useToasts();
+  const copy = useCopy();
 
   const [bots, setBots] = useState<import('@zekktris/client').Bot[] | null>(null);
   const [loading, setLoading] = useState(true);
@@ -4498,13 +4512,6 @@ function BotsSection() {
     }
   }
 
-  function copyToken(token: string) {
-    void copyText(token).then(
-      () => toasts.push('Token copied', 'success'),
-      () => toasts.push('Copy failed — select and copy manually', 'error'),
-    );
-  }
-
   // Servers the user owns — the only ones we can reliably assume they
   // have MANAGE_GUILD in. (Server still enforces the precise check; this
   // just keeps the picker from listing servers the add will bounce on.)
@@ -4544,12 +4551,12 @@ function BotsSection() {
             if you lose it you'll need to regenerate.
           </p>
           <div className="flex items-center gap-2">
-            <code className="flex-1 min-w-0 truncate text-xs bg-bg-1 border border-line rounded px-2 py-1.5 font-mono text-ink-1">
+            <code className="zk-select-text flex-1 min-w-0 truncate text-xs bg-bg-1 border border-line rounded px-2 py-1.5 font-mono text-ink-1">
               {freshToken.token}
             </code>
             <button
               type="button"
-              onClick={() => copyToken(freshToken.token)}
+              onClick={() => copy(freshToken.token, 'Token')}
               className="shrink-0 px-2.5 py-1.5 rounded-md bg-bg-2 border border-line text-xs text-ink-1 hover:bg-bg-3"
             >
               Copy
@@ -4748,12 +4755,12 @@ function BotsSection() {
                     it's <code>sha256(secret + "." + rawBody)</code> as hex.
                   </p>
                   <div className="flex items-center gap-2">
-                    <code className="flex-1 min-w-0 truncate text-xs bg-bg-1 border border-line rounded px-2 py-1 font-mono text-ink-1">
+                    <code className="zk-select-text flex-1 min-w-0 truncate text-xs bg-bg-1 border border-line rounded px-2 py-1 font-mono text-ink-1">
                       {freshSecret.secret}
                     </code>
                     <button
                       type="button"
-                      onClick={() => copyToken(freshSecret.secret)}
+                      onClick={() => copy(freshSecret.secret, 'Secret')}
                       className="shrink-0 px-2 py-1 rounded-md bg-bg-2 border border-line text-xs text-ink-1 hover:bg-bg-3"
                     >
                       Copy

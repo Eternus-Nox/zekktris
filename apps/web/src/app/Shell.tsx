@@ -604,6 +604,21 @@ export function Shell() {
     };
   }, [activeGuildId, reconcileGuildVoice]);
 
+  const refreshChannelRights = useAppStateSelector((v) => v.refreshChannelRights);
+  useEffect(() => {
+    if (!activeGuildId) return;
+    const refresh = (): void => {
+      if (document.visibilityState === 'visible') refreshChannelRights(activeGuildId);
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [activeGuildId, refreshChannelRights]);
+
   // Auto-select first text channel if guild is set but channel isn't.
   // Only fires on desktop — on mobile we want the user to land on the
   // channel list view and pick a channel explicitly. Auto-bouncing
@@ -840,13 +855,13 @@ export function Shell() {
           their guilds / settings. Width is fixed at 72px to match
           the column reservation in the grid template.
 
-          NB: no `pt-[env(safe-area-inset-top)]` here — the outer
+          NB: no `pt-[var(--safe-top)]` here — the outer
           container has `safe-area-padded` which already pads the
           whole grid down by the inset. Adding it on the aside
           doubled the top padding and pushed the rail icons way
           too far down on iPhone with Dynamic Island. */}
       <aside
-        className={`bg-bg-0/85 border-r border-line h-full overflow-y-auto scrollbar-thin shrink-0 w-[72px] pb-[env(safe-area-inset-bottom)] backdrop-blur-sm ${
+        className={`bg-bg-0/85 border-r border-line h-full shrink-0 w-[72px] backdrop-blur-sm ${
           // Hidden on mobile while a conversation/call fills the screen;
           // always present on desktop (xl+). Mentions is the exception among
           // content modes — it keeps the rail on mobile too (see grid above).
@@ -870,7 +885,7 @@ export function Shell() {
           column reservation for these modes so nothing reserves the
           width. */}
       <aside
-        className={`bg-bg-2/85 backdrop-blur-sm h-full flex-col shrink-0 pb-[env(safe-area-inset-bottom)] xl:flex xl:w-[276px] ${
+        className={`bg-bg-2/85 backdrop-blur-sm h-full flex-col shrink-0 pb-[var(--safe-bottom)] xl:flex xl:w-[276px] ${
           // In any content mode the grid template only has two
           // columns (rail + main), so this aside must be display:none
           // at every viewport — xl:hidden is necessary to defeat the
@@ -1161,7 +1176,7 @@ export function Shell() {
             onClick={() => setMembersOpen(false)}
           />
           <div
-            className={`relative wide:static h-full shrink-0 w-[86vw] max-w-[340px] wide:w-auto wide:max-w-none transition-transform wide:transition-none wide:translate-x-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] wide:pt-0 wide:pb-0 ${
+            className={`relative wide:static h-full shrink-0 w-[86vw] max-w-[340px] wide:w-auto wide:max-w-none transition-transform wide:transition-none wide:translate-x-0 pt-[calc(var(--top-edge)+var(--strips,0px))] pb-[var(--safe-bottom)] wide:pt-0 wide:pb-0 ${
               membersOpen ? 'translate-x-0' : 'translate-x-full wide:translate-x-0'
             }`}
           >

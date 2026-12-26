@@ -20,6 +20,7 @@ import { ApiError, type Guild, type ScheduledEvent } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
 import { Portal } from '../lib/Portal';
+import { pictureToSend } from '../lib/pictureUpload';
 import { X, Calendar } from '../lib/icons';
 
 export function CreateEventModal({
@@ -78,6 +79,7 @@ export function CreateEventModal({
   const [locationText, setLocationText] = useState(event?.locationText ?? '');
   const [imageUrl, setImageUrl] = useState(event?.imageUrl ?? '');
   const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Available voice/stage channels for the picker.
@@ -87,6 +89,27 @@ export function CreateEventModal({
   }, [state.channelsByGuild, guild.id]);
 
   const isEdit = !!event;
+
+  // It goes up as soon as it is chosen. For an event that exists this writes it
+  // there and tells everyone; a new one is made with its address, so the form
+  // waits for that. (Given up after this, the picture stays with the server,
+  // used by nothing.)
+  async function uploadPicture(file: File) {
+    setUploading(true);
+    setError(null);
+    try {
+      const picture = await pictureToSend(file);
+      setImageUrl(
+        event
+          ? ((await rest.uploadEventImage(guild.id, event.id, picture)).event.imageUrl ?? '')
+          : (await rest.uploadEventImagePrecreate(guild.id, picture)).url,
+      );
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Upload failed');
+    } finally {
+      setUploading(false);
+    }
+  }
 
   async function handleSubmit() {
     setError(null);
@@ -289,22 +312,11 @@ export function CreateEventModal({
               label="Banner image"
               hint="Optional. Upload an image (PNG / JPEG / GIF / WebP). A 16:9 image looks best."
             >
-              {isEdit && event ? (
-                <EventImageUploader
-                  guildId={guild.id}
-                  eventId={event.id}
-                  currentUrl={imageUrl || null}
-                  onUpload={(url) => setImageUrl(url)}
-                  onError={(msg) => setError(msg)}
-                />
-              ) : (
-                <EventImageUploaderPrecreate
-                  guildId={guild.id}
-                  currentUrl={imageUrl || null}
-                  onUpload={(url) => setImageUrl(url)}
-                  onError={(msg) => setError(msg)}
-                />
-              )}
+              <EventPicture
+                url={imageUrl || null}
+                uploading={uploading}
+                onPick={(file) => void uploadPicture(file)}
+              />
             </Field>
 
             {error && (
@@ -325,7 +337,7 @@ export function CreateEventModal({
             </button>
             <button
               onClick={() => void handleSubmit()}
-              disabled={busy}
+              disabled={busy || uploading}
               className="px-4 py-1.5 rounded-md bg-accent hover:bg-accent/85 text-bg-1 text-sm font-medium disabled:opacity-60 transition-colors"
             >
               {busy ? 'Saving…' : isEdit ? 'Save changes' : 'Create event'}
@@ -357,49 +369,24 @@ function Field({
   );
 }
 
-/**
- * EventImageUploader — preview + multipart upload affordance for the
- * edit flow. Upload fires immediately on file selection (not deferred
- * to the parent submit) because the server endpoint takes effect
- * atomically and broadcasts to other clients. The parent's local
- * imageUrl state is updated via the callback so a subsequent edit
- * save doesn't accidentally clear the just-uploaded image.
- */
-function EventImageUploader({
-  guildId,
-  eventId,
-  currentUrl,
-  onUpload,
-  onError,
+/** The picture at the top of the event, and the button to choose one. */
+function EventPicture({
+  url,
+  uploading,
+  onPick,
 }: {
-  guildId: string;
-  eventId: string;
-  currentUrl: string | null;
-  onUpload: (url: string) => void;
-  onError: (msg: string) => void;
+  url: string | null;
+  uploading: boolean;
+  onPick: (file: File) => void;
 }) {
-  const { rest } = useAuth();
-  const [busy, setBusy] = useState(false);
-
-  async function handleFile(file: File) {
-    setBusy(true);
-    onError('');
-    try {
-      const r = await rest.uploadEventImage(guildId, eventId, file);
-      onUpload(r.event.imageUrl ?? '');
-    } catch (e) {
-      onError(e instanceof ApiError ? e.message : 'Upload failed');
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
     <div className="space-y-2">
-      {currentUrl && (
+      {url && (
         <div className="w-full h-28 rounded-md overflow-hidden border border-line bg-bg-3">
+          {/* Another picture is another element: this one may have hidden itself. */}
           <img
-            src={currentUrl}
+            key={url}
+            src={url}
             alt=""
             className="w-full h-full object-cover"
             onError={(e) => {
@@ -410,7 +397,7 @@ function EventImageUploader({
       )}
       <label
         className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ${
-          busy
+          uploading
             ? 'bg-bg-3 border-line text-ink-3 cursor-wait'
             : 'bg-bg-3 border-line text-ink-1 hover:bg-bg-3/80 cursor-pointer'
         }`}
@@ -418,93 +405,16 @@ function EventImageUploader({
         <input
           type="file"
           accept="image/png,image/jpeg,image/gif,image/webp"
-          disabled={busy}
+          disabled={uploading}
           className="sr-only"
           onChange={(e) => {
             const f = e.target.files?.[0];
-            if (f) void handleFile(f);
+            if (f) onPick(f);
             // Reset so re-selecting the same file triggers change again.
             e.target.value = '';
           }}
         />
-        {busy ? 'Uploading…' : currentUrl ? 'Replace image' : 'Choose image'}
-      </label>
-    </div>
-  );
-}
-
-/**
- * EventImageUploaderPrecreate — banner upload for the CREATE flow.
- * Same shape as EventImageUploader but uses the pre-create endpoint
- * (no eventId needed). The returned URL is held in parent state
- * and embedded in createEvent's imageUrl when the user submits.
- *
- * If the user uploads an image then cancels the create form, the
- * file sits on the CDN unreferenced — a known v1 limitation. A
- * follow-up sweep can GC any attachment not referenced by any
- * entity (event imageUrl, guild icon, user avatar, etc.).
- */
-function EventImageUploaderPrecreate({
-  guildId,
-  currentUrl,
-  onUpload,
-  onError,
-}: {
-  guildId: string;
-  currentUrl: string | null;
-  onUpload: (url: string) => void;
-  onError: (msg: string) => void;
-}) {
-  const { rest } = useAuth();
-  const [busy, setBusy] = useState(false);
-
-  async function handleFile(file: File) {
-    setBusy(true);
-    onError('');
-    try {
-      const r = await rest.uploadEventImagePrecreate(guildId, file);
-      onUpload(r.url);
-    } catch (e) {
-      onError(e instanceof ApiError ? e.message : 'Upload failed');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="space-y-2">
-      {currentUrl && (
-        <div className="w-full h-28 rounded-md overflow-hidden border border-line bg-bg-3">
-          <img
-            src={currentUrl}
-            alt=""
-            className="w-full h-full object-cover"
-            onError={(e) => {
-              (e.target as HTMLImageElement).style.display = 'none';
-            }}
-          />
-        </div>
-      )}
-      <label
-        className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ${
-          busy
-            ? 'bg-bg-3 border-line text-ink-3 cursor-wait'
-            : 'bg-bg-3 border-line text-ink-1 hover:bg-bg-3/80 cursor-pointer'
-        }`}
-      >
-        <input
-          type="file"
-          accept="image/png,image/jpeg,image/gif,image/webp"
-          disabled={busy}
-          className="sr-only"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) void handleFile(f);
-            // Reset so re-selecting the same file triggers change again.
-            e.target.value = '';
-          }}
-        />
-        {busy ? 'Uploading…' : currentUrl ? 'Replace image' : 'Choose image'}
+        {uploading ? 'Uploading…' : url ? 'Replace image' : 'Choose image'}
       </label>
     </div>
   );

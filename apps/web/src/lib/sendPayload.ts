@@ -10,7 +10,12 @@ import { ApiError, type RestClient } from '@zekktris/client';
 
 /** What the composer asked to send (sendMessageOptimistic's input). */
 export interface SendInput {
+  /** The text that goes out: encrypted already in an encrypted chat. */
   content: string;
+  /** In a one-to-one chat: the words as typed, and what `content` was
+      encrypted with (lib/sealedSend sealOf; null = nothing). A Retry can tell
+      by it that the chat has changed since, and do it anew. */
+  seal?: { words: string; key: string | null };
   replyToId?: string | null;
   files?: File[];
   /** A poll to attach (the placeholder shows only the text). */
@@ -101,6 +106,22 @@ export function mayHaveStored(err: unknown): boolean {
   return false;
 }
 
+/**
+ * The server refused something readable because the chat is encrypted, or
+ * something encrypted because the chat is supervised: news to this tab, or it
+ * would have sent the other.
+ */
+export function isEncryptionNews(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  return err.details?.reason === 'encrypted' || err.details?.supervisionRestricted === 'e2ee';
+}
+
+/** The server has this very message, and it was deleted since: the same nonce
+    gets this answer for good. */
+export function isDeletedSince(err: unknown): boolean {
+  return err instanceof ApiError && err.code === 'CONFLICT' && err.details?.reason === 'deleted';
+}
+
 /** A fresh id for one try of a send (buildSendRequest): letters, digits and
     `-` only, as the server requires (it ignores anything else). */
 export function newAttemptId(): string {
@@ -184,20 +205,18 @@ export function sendFailureToast(
     }
     case 'PENDING_ACKNOWLEDGMENT':
       return { message: 'Read and accept the server rules to participate', kind: 'info' };
+    case 'MISSING_PERMISSIONS':
+      return { message: "You don't have permission to send this here.", kind: 'error' };
     case 'CONFLICT': {
       // "This message was sent, then deleted": a Retry of a send that landed
-      // and whose message is gone since. Say why; the bubble stays failed
-      // (every Retry gets the same answer) and Discard clears it. The other
-      // 409 (reason "already_sent": the send couldn't be confirmed) is left
-      // to the bubble: a Retry gets the stored message, or stores it afresh.
+      // and whose message is gone since. Say why; the bubble stays failed, and
+      // another Retry sends it as a new message. The other 409 (reason
+      // "already_sent": the send couldn't be confirmed) is left to the bubble:
+      // a Retry gets the stored message, or stores it afresh.
       const reason = (err.details as { reason?: string } | undefined)?.reason;
       if (reason === 'already_sent') return null;
       return { message: err.message, kind: 'error' };
     }
-    case 'BAD_REQUEST':
-      // The server says what it refused ("Voice message attachment must be
-      // an audio file", "File too large"): these used to fail silently.
-      return { message: err.message, kind: 'error' };
     case 'VALIDATION_FAILED': {
       // Its own message may be about any field: name that one too, when the
       // server says.
@@ -216,7 +235,13 @@ export function sendFailureToast(
       // Too large for the server or the proxy in front of it (Cloudflare's
       // 413 page carries no JSON, so it can come with any code).
       if (err.status === 413) return { message: err.message, kind: 'error' };
-      return null;
+      // Any other refusal the server explains ("Voice message attachment must
+      // be an audio file", a mute, an archived thread, a chat that is encrypted
+      // now): these used to fail silently. A session that is over has a screen
+      // of its own.
+      return err.status >= 400 && err.status < 500 && err.status !== 401 && err.code !== 'BAD_RESPONSE'
+        ? { message: err.message, kind: 'error' }
+        : null;
   }
 }
 

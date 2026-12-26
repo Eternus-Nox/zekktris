@@ -89,6 +89,25 @@ function client(token = 'old') {
   });
 }
 
+describe('a picture for an event', () => {
+  it('goes up as the person who is signed in, and a refusal says why', async () => {
+    fetchSpy.mockImplementation(async (_url: string, { headers }: { headers: Record<string, string> }) =>
+      headers.Authorization === 'Bearer old'
+        ? new Response(JSON.stringify({ url: '/cdn/1/a.png', event: { id: '3' } }), { status: 201 })
+        : new Response(JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'Missing token' } }), { status: 401 }),
+    );
+    await expect(client().uploadEventImagePrecreate('2', photo())).resolves.toMatchObject({ url: '/cdn/1/a.png' });
+    await expect(client().uploadEventImage('2', '3', photo())).resolves.toMatchObject({ event: { id: '3' } });
+    const sent = fetchSpy.mock.calls.map(([url, { method, body }]) => [method, url, (body as FormData).get('file')]);
+    expect(sent).toEqual([
+      ['POST', 'https://example.test/api/guilds/2/event-image-uploads', expect.any(File)],
+      ['POST', 'https://example.test/api/guilds/2/events/3/image', expect.any(File)],
+    ]);
+    fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ error: { code: 'BAD_REQUEST', message: 'That image can’t be read.' } }), { status: 400 }));
+    await expect(client().uploadEventImage('2', '3', photo())).rejects.toMatchObject({ status: 400, message: 'That image can’t be read.' });
+  });
+});
+
 describe('upload progress over XMLHttpRequest', () => {
   it('reports the bytes, then the body being all up, then answers like fetch', async () => {
     const events: string[] = [];

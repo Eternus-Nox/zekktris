@@ -185,7 +185,7 @@ export function DisappearingMessagesModal({
           role="dialog"
           aria-modal="true"
           aria-label={view === 'custom' ? 'Custom Time' : 'Disappearing Messages'}
-          className="bg-bg-1 border border-line shadow-xl w-full overflow-hidden flex flex-col h-full sm:h-auto sm:rounded-lg sm:max-w-md sm:max-h-[85vh] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:pt-0 sm:pb-0"
+          className="bg-bg-1 border border-line shadow-xl w-full overflow-hidden flex flex-col h-full sm:h-auto sm:rounded-lg sm:max-w-md sm:max-h-[85vh] pt-[var(--top-edge)] pb-[var(--safe-bottom)] sm:pt-0 sm:pb-0"
           onClick={(e) => e.stopPropagation()}
         >
           {view === 'list' ? (

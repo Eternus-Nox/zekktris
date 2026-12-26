@@ -12,7 +12,7 @@
  */
 
 import { Link, useLocation } from '../lib/router';
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { useSelfStatus } from '../lib/selfStatus';
 import { isChannelMuted, useAppStateSelector } from '../state/AppState';
@@ -30,7 +30,7 @@ import { GuildInfoCard } from './GuildInfoCard';
 const GuildSettingsModal = lazy(() =>
   import('./GuildSettingsModal').then((m) => ({ default: m.GuildSettingsModal })),
 );
-import { applyGuildOrder, readGuildOrder, writeGuildOrder } from '../lib/guildOrder';
+import { applyGuildOrder } from '../lib/guildOrder';
 import {
   buildRailEntries,
   addGuildToFolder,
@@ -41,8 +41,14 @@ import {
   isFolderCollapsed,
   setFolderCollapsed,
 } from '../lib/guildFolders';
-import { LatestSave } from '../lib/latestSave';
-import { useGuildDragReorder } from '../lib/useGuildDragReorder';
+import { useLatestSave } from '../lib/latestSave';
+import { nearestRow, usePresses } from '../lib/presses';
+import { RAIL_END, landing, landingFolder, moveInRail, railFolders, railOrder, type Landing } from '../lib/railMoves';
+import { MenuFrame, type MenuPlace } from './ChannelMenu';
+
+/** Of an account that has never changed them. */
+const NO_ORDER: string[] = [];
+const NO_FOLDERS: GuildFolder[] = [];
 
 export function GuildList({ activeGuildId }: { activeGuildId: string | undefined }) {
   // Granular subscriptions (was `useAppState()`): the guild rail re-renders
@@ -75,61 +81,43 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
     (v) => v.state.supervision?.restrictedHeavily ?? false,
   );
   const showFamilyEntry = familyEnabled || isMinor;
-  // Right-click on a guild tile opens GuildInfoCard anchored to the click.
+  // Right-click on a guild tile opens GuildInfoCard anchored to the click,
+  // a finger held on it opens it at the tile.
   // We hoist the state here because the cards are owned by GuildList (one
   // can be open at a time across all tiles). The chosen guild is found
   // via guildsById.
-  const [guildInfo, setGuildInfo] = useState<{ guildId: string; x: number; y: number } | null>(null);
+  const [guildInfo, setGuildInfo] = useState<({ guildId: string } & MenuPlace) | null>(null);
+  // The same for a folder: rename, colour, delete.
+  const [folderMenu, setFolderMenu] = useState<{ folderId: string; place: MenuPlace } | null>(null);
+  const closeMenus = useCallback(() => {
+    setGuildInfo(null);
+    setFolderMenu(null);
+  }, []);
   const [guildSettings, setGuildSettings] = useState<{ guildId: string; tab: 'overview' | 'roles' | 'invites' | 'members' | 'danger' } | null>(null);
 
-  // Per-user rail order. Authoritative source is the server's
-  // users.guild_order column, populated into auth.user.guildOrder on
-  // login / token refresh. localStorage is kept as an offline cache
-  // — primarily for the very first paint after page load before the
-  // auth context resolves, and as a fallback for the rare case where
-  // the user is using an older session that pre-dates the field.
-  //
-  // Behavior:
-  //   - On mount: prefer auth.user.guildOrder if present, else
-  //     localStorage. Mirror the server's value into localStorage so
-  //     subsequent cold loads start from the right place.
-  //   - On reorder: write to the server, AND mirror to localStorage
-  //     as an offline cache so the next reload looks right even if
-  //     the auth refresh round-trips slowly.
-  //   - On auth.user.guildOrder change (a different device wrote a new
-  //     order: SERVER_BAR_UPDATE): adopt it and update localStorage.
-  const serverOrder = user?.guildOrder ?? null;
-  const [savedOrder, setSavedOrder] = useState<string[]>(() =>
-    serverOrder && serverOrder.length > 0 ? serverOrder : readGuildOrder(),
+  // The order of the servers and the folders are the account's, the same on all
+  // devices. Putting a server into a folder changes both, and if neither can be
+  // saved, that is said once.
+  const changes = useRef(0);
+  const notSaved = (e: unknown) =>
+    toasts.push(
+      e instanceof ApiError ? e.message : "Couldn't save your server list. Check your connection and try again.",
+      'error',
+      undefined,
+      { key: `server-bar:${changes.current}` },
+    );
+  const [savedOrder, saveOrder] = useLatestSave<string[]>(
+    user?.guildOrder ?? NO_ORDER,
+    async (next) => (await rest.setGuildOrder(next)).guildOrder,
+    (guildOrder) => updateUser({ guildOrder }),
+    notSaved,
   );
-  // Keep client state in sync with the server when auth refreshes
-  // pull a different order (cross-device sync). Comparison is cheap;
-  // arrays of guild ids stay short. If the server says null/empty we
-  // don't clobber an offline-cached order.
-  const [orderSaver] = useState(
-    () =>
-      new LatestSave<string[]>(
-        async (next) => (await rest.setGuildOrder(next)).guildOrder,
-        (order) => updateUser({ guildOrder: order }),
-        () => {
-          // Not a toast on every network blip for a preference: the order
-          // stays as it was dragged, and the next save sends it whole.
-        },
-      ),
+  const [savedFolders, saveFolders] = useLatestSave<GuildFolder[]>(
+    user?.guildFolders ?? NO_FOLDERS,
+    async (next) => (await rest.updateGuildFolders(next)).folders,
+    (guildFolders) => updateUser({ guildFolders }),
+    notSaved,
   );
-  useEffect(() => {
-    if (!serverOrder || orderSaver.busy) return;
-    const same =
-      serverOrder.length === savedOrder.length &&
-      serverOrder.every((id, i) => savedOrder[i] === id);
-    if (!same) {
-      setSavedOrder(serverOrder);
-      writeGuildOrder(serverOrder);
-    }
-    // savedOrder is intentionally NOT in deps — including it would
-    // re-fire after our own setSavedOrder above.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serverOrder, orderSaver]);
   const orderedGuildIds = useMemo(
     () => applyGuildOrder(guildIds, savedOrder),
     [guildIds, savedOrder],
@@ -145,52 +133,15 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
     [orderedGuildIds, guildsById],
   );
 
-  // ── Rail folders ────────────────────────────────────────────────────
-  // Authoritative source is `user.guildFolders` from auth (server-
-  // synced). Local state lets us mutate optimistically without waiting
-  // for the round-trip. Pattern mirrors the guildOrder handling above.
-  const serverFolders = user?.guildFolders ?? null;
-  const [savedFolders, setSavedFolders] = useState<GuildFolder[]>(
-    () => serverFolders ?? [],
-  );
-  // What the server has: back to it when a change is refused.
-  const serverFoldersRef = useRef(serverFolders);
-  serverFoldersRef.current = serverFolders;
-  const [folderSaver] = useState(
-    () =>
-      new LatestSave<GuildFolder[]>(
-        async (next) => (await rest.updateGuildFolders(next)).folders,
-        // Into the auth user, or this list is back to the old one the next
-        // time it is mounted.
-        (folders) => updateUser({ guildFolders: folders }),
-        (e) => {
-          setSavedFolders(serverFoldersRef.current ?? []);
-          toasts.push(
-            e instanceof ApiError ? e.message : "Couldn't save your folders. Check your connection and try again.",
-            'error',
-          );
-        },
-      ),
-  );
-  useEffect(() => {
-    if (!serverFolders || folderSaver.busy) return;
-    setSavedFolders(serverFolders);
-  }, [serverFolders, folderSaver]);
-
   // Local force-render counter for collapse state — the collapsed set
   // lives in localStorage and is read on every render. Toggling it
   // bumps this counter so the rail re-renders with the new state.
   const [collapseTick, setCollapseTick] = useState(0);
 
   function commitFolders(next: GuildFolder[]): void {
-    setSavedFolders(next);
-    folderSaver.push(next);
+    changes.current++;
+    saveFolders(next);
   }
-
-  // Folder context menu — opened by right-click on a folder tile.
-  // Holds the folder id + click coordinates so the FolderMenu can
-  // position itself at the click point.
-  const [folderMenu, setFolderMenu] = useState<{ folderId: string; x: number; y: number } | null>(null);
 
   const railEntries = useMemo(
     () => buildRailEntries(orderedGuilds, savedFolders),
@@ -200,36 +151,51 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
   // isFolderCollapsed; not used directly here.
   void collapseTick;
 
-  // Garbage-collect: if a guild the user left is still in the saved
-  // order we'll silently filter it out, but ALSO trim it from
-  // storage so the localStorage payload doesn't grow unboundedly
-  // over months of churn. Cheap idempotent write keyed on the
-  // current guild set.
-  useEffect(() => {
-    if (savedOrder.length === 0) return;
-    const present = new Set(guildIds);
-    const trimmed = savedOrder.filter((id) => present.has(id));
-    if (trimmed.length !== savedOrder.length) {
-      writeGuildOrder(trimmed);
-      setSavedOrder(trimmed);
-    }
-  }, [guildIds, savedOrder]);
-
-  const { state: dragState, startDrag, wasJustDragging } = useGuildDragReorder({
-    guildIds: orderedGuildIds,
-    enabled: true,
-    onReorder: (next) => {
-      // Optimistic: update local state + offline cache immediately so
-      // the rail snaps to the new order without waiting for the round
-      // trip.
-      writeGuildOrder(next);
-      setSavedOrder(next);
-      orderSaver.push(next);
+  const { drag, listRef } = usePresses<Guild | GuildFolder, Landing>({
+    find: (id) => guildsById[id] ?? savedFolders.find((f) => f.id === id),
+    mayDrag: () => true,
+    targetAt: (list, at, source) => {
+      const near = nearestRow(list, at, '[data-zk-press], [data-zk-rail-end]');
+      const over = near && { id: near.el.dataset.zkPress ?? RAIL_END, depth: near.depth };
+      return over && landing(railEntries, source.id, over, (id) => !isFolderCollapsed(id));
     },
+    onDrop: (source, target) => {
+      const bar = moveInRail(railEntries, source.id, target);
+      const order = railOrder(bar);
+      if (order.some((id, i) => id !== orderedGuildIds[i])) {
+        changes.current++;
+        saveOrder(order);
+      }
+      const folders = railFolders(bar, savedFolders);
+      if (folders !== savedFolders) commitFolders(folders);
+    },
+    onMenu: (id, place) => {
+      if (guildsById[id]) setGuildInfo({ guildId: id, ...place });
+      else setFolderMenu({ folderId: id, place });
+      return true;
+    },
+    onDrag: closeMenus,
   });
+  const target = drag?.target;
+  const dropIndicator = (id: string) => (target?.id === id ? target.position : undefined);
+  // The folder the dragged server would be in.
+  const dropFolder = target && !('guildIds' in drag.source) ? landingFolder(railEntries, target) : undefined;
+
+  const tile = (g: Guild) => (
+    <GuildTile
+      key={g.id}
+      guild={g}
+      active={g.id === activeGuildId}
+      isDragging={drag?.source.id === g.id}
+      dropIndicator={dropIndicator(g.id)}
+    />
+  );
 
   return (
-    <div className="flex flex-col items-center py-3 gap-2 h-full">
+    <div
+      ref={listRef}
+      className="flex flex-col items-center pt-3 pb-[calc(0.75rem+var(--safe-bottom))] gap-2 h-full overflow-y-auto scrollbar-thin"
+    >
       {/* Home / DMs tile — always at the top, always present. Active when
           the user is in DMs view (Shell passes "@me" as the active id). */}
       <HomeTile active={activeGuildId === '@me'} />
@@ -245,27 +211,7 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
       <div className="w-8 h-px bg-line my-1" aria-hidden />
 
       {railEntries.map((entry) => {
-        if (entry.kind === 'guild') {
-          const g = entry.guild;
-          const isDragging = dragState.draggingId === g.id;
-          const isDropTarget = dragState.targetId === g.id;
-          const dropPosition = isDropTarget ? dragState.position : null;
-          return (
-            <GuildTile
-              key={g.id}
-              guild={g}
-              active={g.id === activeGuildId}
-              isDragging={isDragging}
-              dropIndicator={dropPosition}
-              onPointerDown={(e) => startDrag(g.id, e)}
-              wasJustDragging={wasJustDragging}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setGuildInfo({ guildId: g.id, x: e.clientX, y: e.clientY });
-              }}
-            />
-          );
-        }
+        if (entry.kind === 'guild') return tile(entry.guild);
         // Folder entry: render the folder header tile, then if not
         // collapsed, render the contained guild tiles indented below
         // with a vertical line connecting them. Click on the folder
@@ -273,18 +219,21 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
         const folder = entry.folder;
         const collapsed = isFolderCollapsed(folder.id);
         return (
-          <div key={folder.id} className="flex flex-col items-center gap-2">
+          <div
+            key={folder.id}
+            className={`relative flex flex-col items-center gap-2 transition-opacity ${
+              drag?.source.id === folder.id ? 'opacity-40' : ''
+            }`}
+          >
+            <DropLine at={dropIndicator(folder.id)} />
             <FolderTile
               folder={folder}
               guilds={entry.guilds}
               collapsed={collapsed}
+              takesDrop={dropFolder === folder.id}
               onToggle={() => {
                 setFolderCollapsed(folder.id, !collapsed);
                 setCollapseTick((n) => n + 1);
-              }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setFolderMenu({ folderId: folder.id, x: e.clientX, y: e.clientY });
               }}
             />
             {!collapsed && (
@@ -296,26 +245,7 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
                   aria-hidden
                   className="absolute -left-3 top-0 bottom-0 w-px bg-line"
                 />
-                {entry.guilds.map((g) => {
-                  const isDragging = dragState.draggingId === g.id;
-                  const isDropTarget = dragState.targetId === g.id;
-                  const dropPosition = isDropTarget ? dragState.position : null;
-                  return (
-                    <GuildTile
-                      key={g.id}
-                      guild={g}
-                      active={g.id === activeGuildId}
-                      isDragging={isDragging}
-                      dropIndicator={dropPosition}
-                      onPointerDown={(e) => startDrag(g.id, e)}
-                      wasJustDragging={wasJustDragging}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setGuildInfo({ guildId: g.id, x: e.clientX, y: e.clientY });
-                      }}
-                    />
-                  );
-                })}
+                {entry.guilds.map(tile)}
               </div>
             )}
           </div>
@@ -325,15 +255,18 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
       {/* Separator + Discover tile — sits between the user's servers
           and the create-server button. Discover is the "find more
           servers" bridge, so it reads naturally right before "make a
-          new one". */}
-      <div className="w-8 h-px bg-line my-1" aria-hidden />
+          new one". Dragged as far as here, a server goes behind all
+          others, also behind an open folder. */}
+      <div className="relative w-8 h-px bg-line my-1" aria-hidden data-zk-rail-end>
+        <DropLine at={dropIndicator(RAIL_END)} wide />
+      </div>
       <DiscoverTile active={isDiscoverActive} />
 
       <Link
         to="/create-server"
         title="Create a server"
         aria-label="Create a server"
-        className={`w-12 h-12 zk-squircle flex items-center justify-center transition-all ${
+        className={`w-12 h-12 shrink-0 zk-squircle flex items-center justify-center transition-all ${
           isCreateServerActive
             ? 'bg-gradient-to-br from-accent to-accent-2 text-bg-0 shadow-[0_0_0_1px_var(--accent-glow),0_8px_28px_var(--accent-glow)]'
             : 'bg-bg-2 hover:bg-bg-3 text-ink-2 hover:text-ink-1 hover:shadow-[inset_0_0_0_1px_var(--zk-line-glow)]'
@@ -346,7 +279,7 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
         to="/join-server"
         title="Join with invite"
         aria-label="Join with invite"
-        className={`w-12 h-12 zk-squircle flex items-center justify-center transition-all ${
+        className={`w-12 h-12 shrink-0 zk-squircle flex items-center justify-center transition-all ${
           isJoinServerActive
             ? 'bg-gradient-to-br from-accent to-accent-2 text-bg-0 shadow-[0_0_0_1px_var(--accent-glow),0_8px_28px_var(--accent-glow)]'
             : 'bg-bg-2 hover:bg-bg-3 text-ink-2 hover:text-ink-1 hover:shadow-[inset_0_0_0_1px_var(--zk-line-glow)]'
@@ -490,12 +423,33 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
         </div>
       )}
 
+      {/* What is being dragged, next to the pointer or the finger. */}
+      {drag && (
+        <Portal>
+          <div
+            className="fixed z-50 pointer-events-none w-10 h-10 zk-squircle overflow-hidden opacity-90 shadow-lg"
+            style={{ left: drag.pointer.x + (drag.finger ? 36 : 14), top: drag.pointer.y - (drag.finger ? 48 : 6) }}
+          >
+            {'guildIds' in drag.source ? (
+              <span
+                className="w-full h-full flex items-center justify-center bg-bg-2"
+                style={{ color: drag.source.color ?? DEFAULT_FOLDER_BG }}
+              >
+                <Folder size={20} />
+              </span>
+            ) : (
+              <GuildPicture guild={drag.source} className={`text-sm font-semibold ${avatarColor(drag.source.id)}`} />
+            )}
+          </div>
+        </Portal>
+      )}
+
       {/* Right-click → GuildInfoCard popover. Mounts only while open. */}
       {guildInfo && guildsById[guildInfo.guildId] && (
         <GuildInfoCard
           guild={guildsById[guildInfo.guildId]!}
-          anchor={{ x: guildInfo.x, y: guildInfo.y }}
-          onClose={() => setGuildInfo(null)}
+          anchor={guildInfo}
+          onClose={closeMenus}
           onOpenSettings={() => {
             setGuildSettings({ guildId: guildInfo.guildId, tab: 'overview' });
             setGuildInfo(null);
@@ -526,8 +480,8 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
       {folderMenu && savedFolders.find((f) => f.id === folderMenu.folderId) && (
         <FolderMenu
           folder={savedFolders.find((f) => f.id === folderMenu.folderId)!}
-          anchor={{ x: folderMenu.x, y: folderMenu.y }}
-          onClose={() => setFolderMenu(null)}
+          anchor={folderMenu.place}
+          onClose={closeMenus}
           onRename={(name) => {
             commitFolders(editFolder(savedFolders, folderMenu.folderId, { name }));
           }}
@@ -536,7 +490,7 @@ export function GuildList({ activeGuildId }: { activeGuildId: string | undefined
           }}
           onDelete={() => {
             commitFolders(deleteFolder(savedFolders, folderMenu.folderId));
-            setFolderMenu(null);
+            closeMenus();
           }}
         />
       )}
@@ -674,79 +628,48 @@ function MentionsTile({ active }: { active: boolean }) {
   );
 }
 
+/** Where a dragged server or folder would land: above or below what this is in,
+    in the gap to the next tile (the column has gap-2). */
+function DropLine({ at, wide }: { at: Landing['position'] | undefined; /** Than what it is in. */ wide?: boolean }) {
+  if (at !== 'before' && at !== 'after') return null;
+  return (
+    <span
+      aria-hidden
+      className={`absolute ${at === 'before' ? '-top-1.5' : '-bottom-1.5'} ${
+        wide ? '-inset-x-2' : 'inset-x-0'
+      } h-1 bg-accent rounded-full shadow-[0_0_6px_var(--accent-glow)] pointer-events-none`}
+    />
+  );
+}
+
+/** A server's picture, or its letters. Fills what it is in. */
+function GuildPicture({ guild, className }: { guild: Guild; className?: string }) {
+  if (guild.iconUrl) return <img src={guild.iconUrl} alt="" className="w-full h-full object-cover" />;
+  return <span className={`w-full h-full flex items-center justify-center ${className ?? ''}`}>{avatarInitials(guild.name)}</span>;
+}
+
 function GuildTile({
   guild,
   active,
-  onContextMenu,
   isDragging,
   dropIndicator,
-  onPointerDown,
-  wasJustDragging,
 }: {
   guild: Guild;
   active: boolean;
-  /** Right-click handler — used by GuildList to open the GuildInfoCard
-      popover at the click point. Preventing default in the handler stops
-      the browser's native menu from showing. */
-  onContextMenu?: (e: React.MouseEvent) => void;
   /** True while this tile is the source of an active drag (dims it). */
-  isDragging?: boolean;
-  /** When non-null this tile is the drop target — render an accent
-      bar above (`before`) or below (`after`). */
-  dropIndicator?: 'before' | 'after' | null;
-  /** Wired to the drag hook — captures the source on press and arms
-      the long-press / movement-threshold gates. */
-  onPointerDown?: (e: React.PointerEvent) => void;
-  /** Returns true if a drag JUST completed (within ~250ms). The
-      tile's onClick reads this and swallows the synthetic click so
-      completing a drag doesn't ALSO navigate the user to the
-      dragged server. */
-  wasJustDragging?: () => boolean;
+  isDragging: boolean;
+  dropIndicator: Landing['position'] | undefined;
 }) {
-  const initials = avatarInitials(guild.name);
   const tone = avatarColor(guild.id);
   return (
     <Link
       to={`/channels/${guild.id}`}
       title={guild.name}
-      className={`relative group transition-opacity ${isDragging ? 'opacity-40' : ''}`}
-      // <a> elements are draggable by default — the browser starts
-      // its own native HTML5 drag of the link URL on mousedown,
-      // hijacking the pointer gesture so our reorder hook never
-      // sees pointermove/pointerup. Disabling that returns control
-      // to our hook.
-      draggable={false}
-      onClick={(e) => {
-        if (wasJustDragging?.()) {
-          e.preventDefault();
-          e.stopPropagation();
-        }
-      }}
-      onContextMenu={onContextMenu}
-      onPointerDown={onPointerDown}
-      data-zk-guild-drag-id={guild.id}
-      // touchAction:none lets the long-press drag fire on iOS Safari;
-      // without it the browser claims the gesture as a scroll. The
-      // rail is short enough that losing scroll-on-tile isn't a
-      // problem — the page itself still scrolls from gaps between
-      // tiles.
-      style={{ touchAction: 'none' }}
+      data-zk-press={guild.id}
+      // No preview of the link or the picture on iPhones when it is held.
+      className={`relative group touch-pan-y [-webkit-touch-callout:none] transition-opacity ${isDragging ? 'opacity-40' : ''}`}
     >
-      {/* Drop-indicator bars: rendered above or below the tile when
-          another tile is being dragged onto this one. Sits in the
-          gap between tiles (the parent flex column has gap-2). */}
-      {dropIndicator === 'before' && (
-        <span
-          aria-hidden
-          className="absolute -top-1.5 left-0 right-0 h-1 bg-accent rounded-full shadow-[0_0_6px_rgba(88,101,242,0.6)] pointer-events-none"
-        />
-      )}
-      {dropIndicator === 'after' && (
-        <span
-          aria-hidden
-          className="absolute -bottom-1.5 left-0 right-0 h-1 bg-accent rounded-full shadow-[0_0_6px_rgba(88,101,242,0.6)] pointer-events-none"
-        />
-      )}
+      <DropLine at={dropIndicator} />
       <span
         className={`absolute -left-3 top-1/2 -translate-y-1/2 w-1.5 rounded-r transition-all ${
           active
@@ -766,11 +689,7 @@ function GuildTile({
               : tone + ' opacity-90 group-hover:opacity-100 group-hover:shadow-[inset_0_0_0_1px_var(--zk-line-glow)]'
         }`}
       >
-        {guild.iconUrl ? (
-          <img src={guild.iconUrl} alt="" className="w-full h-full object-cover" />
-        ) : (
-          initials
-        )}
+        <GuildPicture guild={guild} />
       </span>
     </Link>
   );
@@ -785,8 +704,9 @@ function GuildTile({
 //     icons (the actual guild tiles render in a separate column
 //     below, handled by the parent renderer).
 //
-// Click toggles collapse. Right-click opens the FolderMenu. Hover
-// shows the folder name as a tooltip via the `title` attribute.
+// Click toggles collapse. Right-click, or a finger held on it, opens the
+// FolderMenu; dragged, the whole folder moves. Hover shows the folder name
+// as a tooltip via the `title` attribute.
 
 const DEFAULT_FOLDER_BG = '#5865f2'; // accent — same as default rail tint
 
@@ -794,14 +714,15 @@ function FolderTile({
   folder,
   guilds,
   collapsed,
+  takesDrop,
   onToggle,
-  onContextMenu,
 }: {
   folder: GuildFolder;
   guilds: Guild[];
   collapsed: boolean;
+  /** A server let go now would be in this folder. */
+  takesDrop: boolean;
   onToggle: () => void;
-  onContextMenu: (e: React.MouseEvent) => void;
 }) {
   // Folder color is applied as a low-alpha background overlay so the
   // mini guild icons inside remain visible at their own colors. When
@@ -818,10 +739,12 @@ function FolderTile({
     <button
       type="button"
       onClick={onToggle}
-      onContextMenu={onContextMenu}
+      data-zk-press={folder.id}
       title={folder.name}
       aria-label={`${folder.name} folder, ${collapsed ? 'collapsed' : 'expanded'}`}
-      className="relative group w-12 h-12 zk-squircle transition-all flex items-center justify-center overflow-hidden"
+      className={`relative group w-12 h-12 zk-squircle transition-all flex items-center justify-center overflow-hidden touch-pan-y [-webkit-touch-callout:none] ${
+        takesDrop ? 'ring-2 ring-accent' : ''
+      }`}
       style={{
         // Low-alpha tint over bg-2 so the folder reads as a "container"
         // and not as a solid colored block. The hex+'33' suffix is a
@@ -864,9 +787,9 @@ function FolderTile({
 
 // ── FolderMenu ────────────────────────────────────────────────────────────
 //
-// Compact popover anchored to a right-click on a folder tile. Three
-// actions: rename (inline input), change color (preset swatches), and
-// delete (confirms by requiring a second click within 2s).
+// Compact popover beside a folder tile. Three actions: rename (inline
+// input), change color (preset swatches), and delete (confirms by
+// requiring a second click within 2s).
 
 const FOLDER_COLOR_PRESETS = [
   null, // default tint
@@ -888,7 +811,7 @@ function FolderMenu({
   onDelete,
 }: {
   folder: GuildFolder;
-  anchor: { x: number; y: number };
+  anchor: MenuPlace;
   onClose: () => void;
   onRename: (name: string) => void;
   onColor: (color: string | null) => void;
@@ -905,88 +828,67 @@ function FolderMenu({
     return () => clearTimeout(t);
   }, [confirmingDelete]);
 
-  // Position the menu so it doesn't fall off the right edge. The
-  // popover is approximately 220px wide; we clamp to viewport - 16px.
-  const left = Math.min(anchor.x, (typeof window !== 'undefined' ? window.innerWidth : 9999) - 240);
-  const top = anchor.y;
-
   return (
-    <Portal>
-      <div
-        className="fixed inset-0 z-50"
-        onClick={onClose}
-        onContextMenu={(e) => {
-          // Right-click outside the menu also closes it (matches
-          // native context-menu behavior on web).
-          e.preventDefault();
-          onClose();
-        }}
-      >
-        <div
-          className="absolute bg-bg-1 border border-line rounded-md shadow-2xl p-2 w-56 space-y-2"
-          style={{ left, top }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <label className="block">
-            <span className="text-[0.65rem] uppercase tracking-wider text-ink-3 font-semibold">
-              Folder name
-            </span>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              onBlur={() => {
+    <MenuFrame anchor={anchor} onClose={onClose}>
+      <div className="p-2 space-y-2">
+        <label className="block">
+          <span className="text-[0.65rem] uppercase tracking-wider text-ink-3 font-semibold">
+            Folder name
+          </span>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            onBlur={() => {
+              const trimmed = name.trim();
+              if (trimmed && trimmed !== folder.name) onRename(trimmed);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
                 const trimmed = name.trim();
                 if (trimmed && trimmed !== folder.name) onRename(trimmed);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  const trimmed = name.trim();
-                  if (trimmed && trimmed !== folder.name) onRename(trimmed);
-                  onClose();
-                }
-                if (e.key === 'Escape') onClose();
-              }}
-              maxLength={40}
-              className="mt-1 w-full bg-bg-2 border border-line rounded px-2 py-1 text-sm text-ink-1 focus:outline-none focus:border-accent"
-            />
-          </label>
-          <div>
-            <span className="text-[0.65rem] uppercase tracking-wider text-ink-3 font-semibold">
-              Color
-            </span>
-            <div className="mt-1 grid grid-cols-8 gap-1">
-              {FOLDER_COLOR_PRESETS.map((c, i) => (
-                <button
-                  key={i}
-                  onClick={() => onColor(c)}
-                  className={`w-6 h-6 rounded-full transition-all ${
-                    folder.color === c ? 'ring-2 ring-ink-1 scale-110' : ''
-                  }`}
-                  style={{
-                    backgroundColor: c ?? DEFAULT_FOLDER_BG,
-                    opacity: c === null ? 0.5 : 1,
-                  }}
-                  title={c === null ? 'Default' : c}
-                  aria-label={c === null ? 'Default color' : `Color ${c}`}
-                />
-              ))}
-            </div>
-          </div>
-          <button
-            onClick={() => {
-              if (confirmingDelete) onDelete();
-              else setConfirmingDelete(true);
+                onClose();
+              }
             }}
-            className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-sm text-red-400 hover:bg-red-950/40 transition-colors"
-          >
-            <Trash size={14} />
-            <span>{confirmingDelete ? 'Click again to confirm' : 'Delete folder'}</span>
-          </button>
-          <p className="text-[0.65rem] text-ink-3 leading-snug">
-            Deleting a folder releases its servers back to the rail.
-          </p>
+            maxLength={40}
+            className="mt-1 w-full select-text bg-bg-2 border border-line rounded px-2 py-1 text-sm text-ink-1 focus:outline-none focus:border-accent"
+          />
+        </label>
+        <div>
+          <span className="text-[0.65rem] uppercase tracking-wider text-ink-3 font-semibold">
+            Color
+          </span>
+          <div className="mt-1 grid grid-cols-8 gap-1">
+            {FOLDER_COLOR_PRESETS.map((c, i) => (
+              <button
+                key={i}
+                onClick={() => onColor(c)}
+                className={`w-6 h-6 rounded-full transition-all ${
+                  folder.color === c ? 'ring-2 ring-ink-1 scale-110' : ''
+                }`}
+                style={{
+                  backgroundColor: c ?? DEFAULT_FOLDER_BG,
+                  opacity: c === null ? 0.5 : 1,
+                }}
+                title={c === null ? 'Default' : c}
+                aria-label={c === null ? 'Default color' : `Color ${c}`}
+              />
+            ))}
+          </div>
         </div>
+        <button
+          onClick={() => {
+            if (confirmingDelete) onDelete();
+            else setConfirmingDelete(true);
+          }}
+          className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-sm text-red-400 hover:bg-red-950/40 transition-colors"
+        >
+          <Trash size={14} />
+          <span>{confirmingDelete ? 'Click again to confirm' : 'Delete folder'}</span>
+        </button>
+        <p className="text-[0.65rem] text-ink-3 leading-snug">
+          Deleting a folder releases its servers back to the rail.
+        </p>
       </div>
-    </Portal>
+    </MenuFrame>
   );
 }

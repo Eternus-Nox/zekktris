@@ -72,6 +72,23 @@ describe('an echo replaces only our own placeholder', () => {
   });
 });
 
+describe('a send whose answer and echo were both lost', () => {
+  it("is over once a page has its message: the failed bubble goes", () => {
+    const failed = msg('local-1', { content: 'hi', failed: true });
+    const other = msg('local-2', { content: 'never sent', failed: true });
+    const s = run(
+      initialAppState,
+      { type: 'MESSAGES_SET', channelId: 'c', messages: [msg('100', { authorId: 'them' }), failed, other] },
+      {
+        type: 'MESSAGES_SET',
+        channelId: 'c',
+        messages: [msg('100', { authorId: 'them' }), msg('200', { nonce: 'local-1', content: 'hi' })],
+      },
+    );
+    expect(rows(s)).toEqual(['100:m100', '200:hi', 'local-2:never sent']);
+  });
+});
+
 describe('a mention the read marker already covers', () => {
   const at = (lastMessageId: string | null, mentionCount = 0) =>
     run(initialAppState, { type: 'READ_STATE_UPSERT', readState: { channelId: 'c', lastMessageId, mentionCount } });

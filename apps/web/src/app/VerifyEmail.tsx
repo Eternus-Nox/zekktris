@@ -218,7 +218,7 @@ export function VerifyEmailGate() {
 
         <button
           type="button"
-          onClick={() => void logout()}
+          onClick={logout}
           className="mt-4 w-full text-xs text-ink-3 hover:text-ink-1 transition-colors"
         >
           Sign out
@@ -348,7 +348,7 @@ export function VerifyEmailPage() {
             <h1 className="text-xl font-semibold text-ink-1">Different account</h1>
             <p className="text-sm text-ink-2 mt-2">{status.message}</p>
             {/* Signed out, this page asks to sign in and comes back here. */}
-            <button type="button" onClick={() => void logout()} className={primaryButton}>
+            <button type="button" onClick={logout} className={primaryButton}>
               Sign out
             </button>
             <Link to="/" className={secondaryButton}>

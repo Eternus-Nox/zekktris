@@ -13,7 +13,9 @@
  * (`--kb-inset`) on the document root. Anything that needs to stay above
  * the keyboard can then `padding-bottom: var(--kb-inset, 0px)` or
  * equivalent, and stay glued to the visual-viewport bottom even when
- * the layout viewport doesn't budge.
+ * the layout viewport doesn't budge. With it goes the class `zk-vkb-open`,
+ * which takes the composer's room for the home indicator away: dead space
+ * between the text box and an open keyboard.
  *
  * The hook is a singleton — called once from Shell. The listener is
  * cleaned up on unmount, and the CSS var is cleared so the inset
@@ -35,7 +37,19 @@ export function useKeyboardInset(): void {
     // carry the truthy narrowing through nested function definitions.
     const viewport = vv;
 
+    // Both in one step, with nothing measured in between: a list that had only
+    // the composer's few pixels more for a moment was moved up by them, and took
+    // that for its reader scrolling away from the newest message.
+    function show(inset: number) {
+      const root = document.documentElement;
+      root.style.setProperty('--kb-inset', `${inset}px`);
+      // Not for a browser bar that comes or goes.
+      root.classList.toggle('zk-vkb-open', inset > 60);
+    }
+
     function apply() {
+      // Zoomed in, only a part of the page is in view, keyboard or not.
+      if (viewport.scale > 1.01) return show(0);
       const inset = Math.max(
         0,
         // Total height not covered by the visual viewport. window.innerHeight
@@ -44,7 +58,7 @@ export function useKeyboardInset(): void {
         // over-correct when the user has zoomed in on iOS.
         window.innerHeight - viewport.height - viewport.offsetTop,
       );
-      document.documentElement.style.setProperty('--kb-inset', `${inset}px`);
+      show(inset);
     }
 
     // iOS Safari frequently fails to fire visualViewport `resize`/`scroll`
@@ -73,7 +87,7 @@ export function useKeyboardInset(): void {
     function onFocusOut() {
       settleTimer = setTimeout(() => {
         if (isEditable(document.activeElement)) return; // moved to another field
-        document.documentElement.style.setProperty('--kb-inset', '0px');
+        show(0);
         // iOS scrolls the DOCUMENT up to keep the focused composer above the
         // keyboard and does NOT restore that scroll on dismiss, so the composer
         // stays lifted. The document should never hold a scroll offset (only inner
@@ -96,13 +110,18 @@ export function useKeyboardInset(): void {
     apply();
     viewport.addEventListener('resize', apply);
     viewport.addEventListener('scroll', apply);
+    // iOS moves the page up for the keyboard and tells the viewport of it only
+    // once that has come to rest: until then the page would be lifted twice.
+    window.addEventListener('scroll', apply);
     document.addEventListener('focusout', onFocusOut);
     return () => {
       viewport.removeEventListener('resize', apply);
       viewport.removeEventListener('scroll', apply);
+      window.removeEventListener('scroll', apply);
       document.removeEventListener('focusout', onFocusOut);
       if (settleTimer) clearTimeout(settleTimer);
       document.documentElement.style.removeProperty('--kb-inset');
+      document.documentElement.classList.remove('zk-vkb-open');
     };
   }, []);
 }

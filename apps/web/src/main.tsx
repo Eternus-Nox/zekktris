@@ -8,18 +8,18 @@ import { migrateLegacyStorageKeys } from './lib/storageMigration';
 // (synchronously, before useEffects fire), so the migration has to
 // happen before those imports resolve.
 migrateLegacyStorageKeys();
+import { initScreenEdges } from './lib/screenEdges';
+initScreenEdges();
+import { ignoreStrayClicks } from './lib/strayClicks';
+ignoreStrayClicks();
 import { navigate } from './lib/router';
+import { isAnotherBuild } from './lib/anotherBuild';
+import { reloadWithDrafts } from './lib/drafts';
 import { initTheme } from './lib/theme';
 // Apply the saved theme to <html> before React renders, so there's no flash
 // of the default palette on load.
 initTheme();
 import { App } from './App';
-import { initKeyboardInset } from './lib/keyboardInset';
-
-// Track the on-screen keyboard so the composer can drop its home-indicator
-// padding while typing — closes the "textbox floats above the keyboard" gap on
-// web mobile.
-initKeyboardInset();
 
 const root = document.getElementById('root');
 if (!root) throw new Error('Root element missing');
@@ -103,7 +103,7 @@ declare global {
     zkPwa: {
       getStatus: () => PwaStatus;
       subscribe: (fn: PwaListener) => () => void;
-      applyUpdate: () => void;
+      applyUpdate: () => Promise<void>;
     };
   }
 }
@@ -115,18 +115,22 @@ window.zkPwa = {
       pwaListeners.delete(fn);
     };
   },
-  // Called when the user taps "Update" in the banner. Tells the
-  // waiting SW to skipWaiting; the controllerchange listener below
-  // does the reload after the new SW takes control.
-  applyUpdate: () => {
-    void navigator.serviceWorker
+  // Called when the user taps "Update" in the banner. The new page
+  // comes from the server whichever SW is in charge, but the waiting one
+  // hears of it only while this page is there. Without a connection there
+  // would be an empty page: the new version's files aren't here.
+  applyUpdate: async () => {
+    const reachable = await fetch('/login', { cache: 'no-store' }).then((res) => res.ok, () => false);
+    if (!reachable) return;
+    navigator.serviceWorker
       .getRegistration()
       .then((reg) => {
-        if (reg?.waiting) {
-          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-        }
+        if (!reg?.waiting) return reloadWithDrafts();
+        navigator.serviceWorker.addEventListener('controllerchange', reloadWithDrafts);
+        setTimeout(reloadWithDrafts, 2000);
+        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
       })
-      .catch(() => undefined);
+      .catch(reloadWithDrafts);
   },
 };
 
@@ -151,49 +155,44 @@ window.addEventListener('offline', () => setPwaState({ offline: true }));
 //     push toggle, the registration call there finds the existing
 //     SW rather than creating a duplicate.
 //
-// Update flow (changed in v1.67): the SW's `install` step bumps the
-// cache name (build version stamped at build time). When a new build's
-// SW finishes installing, we set updateReady=true on the PWA status
-// bus — a non-disruptive banner appears in the UI inviting the user
-// to refresh when they're ready. We DON'T auto-reload anymore
-// (previous behavior could nuke a half-typed message).
+// Update flow: the SW's `install` step bumps the cache name (build
+// version stamped at build time). When a new build's SW finishes
+// installing, we set updateReady=true on the PWA status bus — a
+// non-disruptive banner appears in the UI inviting the user to refresh
+// when they're ready. Nothing else reloads a page: that would nuke a
+// half-typed message.
+
+/** A new worker is found by the first page that is loaded after a deploy,
+    and that page is the new version already. */
+async function isOutdated(): Promise<boolean> {
+  try {
+    // Any of the app's addresses but '/', which the worker answers with the
+    // page it has kept.
+    const res = await fetch('/login', { cache: 'no-store' });
+    return isAnotherBuild(await res.text(), (file) => document.querySelector(`[src="${file}"], [href="${file}"]`) !== null);
+  } catch {
+    return true;
+  }
+}
+
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     void navigator.serviceWorker
       .register('/sw.js', { scope: '/' })
       .then((reg) => {
-        // Reload exactly once when the new SW takes control after
-        // the user explicitly applies the update. controllerchange
-        // also fires on first install (no existing controller) — we
-        // gate by updateReady so the first-install case doesn't
-        // trigger an unnecessary reload.
-        let refreshing = false;
-        navigator.serviceWorker.addEventListener('controllerchange', () => {
-          if (!pwaState.updateReady) return;
-          if (refreshing) return;
-          refreshing = true;
-          window.location.reload();
-        });
-
-        // Surface "update ready" when a new SW finishes installing
-        // and there's already a controller (= this is an update,
-        // not the first install).
+        const found = () => {
+          // Without a controller this is the first install.
+          if (!navigator.serviceWorker.controller) return;
+          void isOutdated().then((updateReady) => updateReady && setPwaState({ updateReady }));
+        };
         reg.addEventListener('updatefound', () => {
           const newSW = reg.installing;
-          if (!newSW) return;
-          newSW.addEventListener('statechange', () => {
-            if (newSW.state === 'installed' && navigator.serviceWorker.controller) {
-              setPwaState({ updateReady: true });
-            }
+          newSW?.addEventListener('statechange', () => {
+            if (newSW.state === 'installed') found();
           });
         });
-
-        // On registration, if there's ALREADY a waiting SW (e.g. the
-        // user opened the app while a new build was waiting from a
-        // previous session), surface the banner immediately.
-        if (reg.waiting && navigator.serviceWorker.controller) {
-          setPwaState({ updateReady: true });
-        }
+        // One may be waiting since an earlier visit.
+        if (reg.waiting) found();
       })
       .catch((err) => {
         // SW registration failures shouldn't block the app from

@@ -493,6 +493,7 @@ function EventCard({
       {event.imageUrl && (
         <div className="w-full h-32 bg-bg-3 overflow-hidden">
           <img
+            key={event.imageUrl}
             src={event.imageUrl}
             alt=""
             className="w-full h-full object-cover"

@@ -19,7 +19,9 @@
 import { useMemo, useRef, useState } from 'react';
 import { ApiError, type Channel, type Message } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
-import { dmE2eeSuppressed, useAppState } from '../state/AppState';
+import { useAppState } from '../state/AppState';
+import { sealOf } from '../lib/sealedSend';
+import { isDeletedSince } from '../lib/sendPayload';
 import { useToasts } from '../state/Toasts';
 import { Portal } from '../lib/Portal';
 import { Hash, Search } from '../lib/icons';
@@ -100,7 +102,8 @@ export function ForwardModal({ message, onClose }: Props) {
   // One nonce per forward (destination + comment), kept across Send clicks:
   // a Send after a lost answer repeats it, and the server answers with the
   // forward it stored instead of posting it twice. Changing either makes it a
-  // new forward. Not `local-…`, which names the composer's placeholders.
+  // new forward, and so does deleting the stored one. Not `local-…`, which
+  // names the composer's placeholders.
   const nonceRef = useRef<{ key: string; nonce: string } | null>(null);
   function forwardNonce(key: string): string {
     if (nonceRef.current?.key !== key) {
@@ -116,7 +119,7 @@ export function ForwardModal({ message, onClose }: Props) {
       const typed = comment.trim();
       const dm = state.dmChannels.find((c) => c.id === destId);
       let content: string | null = typed;
-      if (typed && dm?.type === 'dm' && dm.e2eeEnabled && !dmE2eeSuppressed(state.supervision, dm)) {
+      if (typed && dm && sealOf(dm, state.supervision) !== null) {
         const { encryptForDm } = await import('../lib/e2ee');
         content = e2eeSupported() ? await encryptForDm(typed, dm.id, dm.e2eeVerifier) : null;
       }
@@ -143,6 +146,7 @@ export function ForwardModal({ message, onClose }: Props) {
       toasts.push('Forwarded', 'success');
       onClose();
     } catch (e) {
+      if (isDeletedSince(e)) nonceRef.current = null;
       toasts.push(e instanceof ApiError ? e.message : 'Forward failed', 'error');
     } finally {
       setSending(false);
@@ -171,7 +175,7 @@ export function ForwardModal({ message, onClose }: Props) {
         onClick={onClose}
       >
         <div
-          className="bg-bg-1 border border-line shadow-xl w-full overflow-hidden flex flex-col h-full sm:h-auto sm:rounded-lg sm:max-w-md sm:max-h-[85vh] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:pt-0 sm:pb-0"
+          className="bg-bg-1 border border-line shadow-xl w-full overflow-hidden flex flex-col h-full sm:h-auto sm:rounded-lg sm:max-w-md sm:max-h-[85vh] pt-[var(--top-edge)] pb-[var(--safe-bottom)] sm:pt-0 sm:pb-0"
           onClick={(e) => e.stopPropagation()}
         >
           <ModalHeader title="Forward message" onClose={onClose} />

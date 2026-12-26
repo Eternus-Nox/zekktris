@@ -33,6 +33,7 @@
  * in React yet.
  */
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { reloadWithDrafts } from './drafts';
 
 /**
  * Recognise the dynamic-import failures browsers throw when a lazy chunk's
@@ -78,7 +79,7 @@ function reloadForStaleChunk(): boolean {
     // to the notice whose manual "Reload" button is the safe escape hatch.
     return false;
   }
-  window.location.reload();
+  reloadWithDrafts();
   return true;
 }
 
@@ -138,7 +139,7 @@ export class ErrorBoundary extends Component<Props, State> {
             <div className="text-ink-2 text-xs">Reloading to get the latest update…</div>
             <button
               type="button"
-              onClick={() => window.location.reload()}
+              onClick={reloadWithDrafts}
               className="px-3 py-1 rounded text-xs bg-accent text-white hover:opacity-90"
             >
               Reload now

@@ -1,9 +1,6 @@
 /**
- * ChannelEditModal
- * ----------------
- * Edit a channel's name, topic, and slowmode interval; or delete it
- * outright. Triggered from the gear icon that appears on hover over a
- * channel row in ChannelList.
+ * A channel's or category's settings, permissions and webhooks: each as a tab,
+ * for those who may change them.
  *
  * Slowmode (rateLimitPerUser) is the per-user cooldown between messages.
  * The picker offers Discord's canonical step set rather than a free-form
@@ -12,16 +9,17 @@
  * very slow" buckets.
  */
 import { useEffect, useRef, useState } from 'react';
-import { useNavigate } from '../lib/router';
 import { ApiError, type Channel } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
-import { useAppState } from '../state/AppState';
+import { useAppStateSelector } from '../state/AppState';
+import type { ChannelRights } from '../lib/channelRights';
 import { useToasts } from '../state/Toasts';
 import { Hash, Trash, MicOff } from '../lib/icons';
 import { ModalHeader } from '../lib/ModalHeader';
 import { Portal } from '../lib/Portal';
 import { ChannelPermissionsTab } from './ChannelPermissionsTab';
 import { ChannelWebhooksTab } from './ChannelWebhooksTab';
+import type { Removal } from './ChannelRemoval';
 
 const SLOWMODE_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 0, label: 'Off' },
@@ -36,15 +34,19 @@ const SLOWMODE_OPTIONS: Array<{ value: number; label: string }> = [
 
 export function ChannelEditModal({
   channel,
+  rights,
+  onRemove,
   onClose,
 }: {
   channel: Channel;
+  rights: ChannelRights;
+  /** Asked to delete it, or its messages. */
+  onRemove: (what: Removal['what']) => void;
   onClose: () => void;
 }) {
   const { rest } = useAuth();
-  const { loadChannels } = useAppState();
+  const loadChannels = useAppStateSelector((v) => v.loadChannels);
   const toasts = useToasts();
-  const navigate = useNavigate();
   const nameRef = useRef<HTMLInputElement>(null);
 
   const [name, setName] = useState(channel.name ?? '');
@@ -58,9 +60,6 @@ export function ChannelEditModal({
   const [linkUrl, setLinkUrl] = useState(channel.linkUrl ?? '');
   // Voice channels only — whether voice (talking) is disabled in the channel.
   const [voiceDisabled, setVoiceDisabled] = useState(channel.voiceDisabled === true);
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [confirmingPurge, setConfirmingPurge] = useState(false);
-  const [purging, setPurging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   // Latest-onClose ref. ChannelList recreates its inline onClose on
@@ -162,69 +161,14 @@ export function ChannelEditModal({
     }
   }
 
-  async function purge() {
-    if (purging) return;
-    setPurging(true);
-    try {
-      // Loop the API until the server reports done. Each call is
-      // capped at 1000 messages server-side; this keeps a single
-      // press able to fully clear large channels without blocking
-      // the API process for minutes on one giant transaction.
-      let total = 0;
-      // Cap the loop iterations at a sane number (1M messages
-      // would be 1000 batches; 50 is very generous and prevents a
-      // server bug from spinning the client forever).
-      for (let i = 0; i < 50; i++) {
-        const r = await rest.purgeChannel(channel.id);
-        total += r.deleted;
-        if (r.done) break;
-      }
-      toasts.push(
-        total === 0
-          ? 'Channel was already empty'
-          : `Purged ${total.toLocaleString()} ${total === 1 ? 'message' : 'messages'}`,
-        'success',
-      );
-      onClose();
-    } catch (e) {
-      toasts.push(e instanceof ApiError ? e.message : 'Purge failed', 'error');
-    } finally {
-      setPurging(false);
-    }
-  }
-
-  async function destroy() {
-    if (submitting) return;
-    setSubmitting(true);
-    try {
-      await rest.deleteChannel(channel.id);
-      if (channel.guildId) await loadChannels(channel.guildId);
-      toasts.push('Channel deleted', 'success');
-      onClose();
-      // Navigate away from the now-deleted channel — back to the guild's
-      // first surviving text channel, or the home view if none.
-      if (channel.guildId) {
-        navigate(`/channels/${channel.guildId}`);
-      } else {
-        navigate('/channels/@me');
-      }
-    } catch (e) {
-      toasts.push(e instanceof ApiError ? e.message : 'Delete failed', 'error');
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  // Tabs — Settings (existing form), Permissions (overrides), Webhooks
-  // (incoming webhook integrations). Permissions and Webhooks tabs are
-  // hidden for non-guild channels and for non-text-bearing channel
-  // types (categories don't have message streams; voice channels
-  // don't either; webhooks therefore don't apply).
-  type Tab = 'settings' | 'permissions' | 'webhooks';
-  const [tab, setTab] = useState<Tab>('settings');
-  const isGuildChannel = channel.type !== 'dm' && channel.type !== 'group_dm' && !!channel.guildId;
-  const showPermissions = isGuildChannel;
-  const showWebhooks = isGuildChannel && channel.type === 'guild_text';
+  const tabs = [
+    rights.settings && ('settings' as const),
+    rights.permissions && ('permissions' as const),
+    rights.webhooks && ('webhooks' as const),
+  ].filter((t) => t !== false);
+  const [chosen, setTab] = useState(tabs[0]);
+  // The one that was open may be gone with the right to it.
+  const tab = chosen && tabs.includes(chosen) ? chosen : tabs[0];
 
   return (
     <Portal>
@@ -233,7 +177,7 @@ export function ChannelEditModal({
         onClick={onClose}
       >
       <div
-        className={`bg-bg-1 border border-line shadow-xl w-full overflow-hidden flex flex-col h-full sm:h-auto sm:rounded-lg pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:pt-0 sm:pb-0 ${
+        className={`bg-bg-1 border border-line shadow-xl w-full overflow-hidden flex flex-col h-full sm:h-auto sm:rounded-lg pt-[var(--top-edge)] pb-[var(--safe-bottom)] sm:pt-0 sm:pb-0 ${
           tab === 'permissions' || tab === 'webhooks' ? 'sm:max-w-3xl' : 'sm:max-w-md'
         } sm:max-h-[85vh]`}
         onClick={(e) => e.stopPropagation()}
@@ -244,46 +188,21 @@ export function ChannelEditModal({
           onClose={onClose}
         />
 
-        {(showPermissions || showWebhooks) && (
-          <div className="px-5 pt-3 border-b border-line shrink-0">
-            <div className="flex gap-1">
+        <div className="px-5 pt-3 border-b border-line shrink-0">
+          <div className="flex gap-1">
+            {tabs.map((t) => (
               <button
-                onClick={() => setTab('settings')}
-                className={`px-3 py-1.5 text-sm border-b-2 -mb-px transition-colors ${
-                  tab === 'settings'
-                    ? 'border-accent text-ink-1'
-                    : 'border-transparent text-ink-3 hover:text-ink-2'
+                key={t}
+                onClick={() => setTab(t)}
+                className={`px-3 py-1.5 text-sm capitalize border-b-2 -mb-px transition-colors ${
+                  tab === t ? 'border-accent text-ink-1' : 'border-transparent text-ink-3 hover:text-ink-2'
                 }`}
               >
-                Settings
+                {t}
               </button>
-              {showPermissions && (
-                <button
-                  onClick={() => setTab('permissions')}
-                  className={`px-3 py-1.5 text-sm border-b-2 -mb-px transition-colors ${
-                    tab === 'permissions'
-                      ? 'border-accent text-ink-1'
-                      : 'border-transparent text-ink-3 hover:text-ink-2'
-                  }`}
-                >
-                  Permissions
-                </button>
-              )}
-              {showWebhooks && (
-                <button
-                  onClick={() => setTab('webhooks')}
-                  className={`px-3 py-1.5 text-sm border-b-2 -mb-px transition-colors ${
-                    tab === 'webhooks'
-                      ? 'border-accent text-ink-1'
-                      : 'border-transparent text-ink-3 hover:text-ink-2'
-                  }`}
-                >
-                  Webhooks
-                </button>
-              )}
-            </div>
+            ))}
           </div>
-        )}
+        </div>
 
         {tab === 'permissions' ? (
           <div className="px-5 py-4 overflow-y-auto scrollbar-thin">
@@ -293,7 +212,7 @@ export function ChannelEditModal({
           <div className="px-5 py-4 overflow-y-auto scrollbar-thin">
             <ChannelWebhooksTab channel={channel} />
           </div>
-        ) : (
+        ) : tab === 'settings' ? (
           <>
         <div className="px-5 py-4 space-y-4 overflow-y-auto scrollbar-thin">
           {/* Name */}
@@ -407,82 +326,23 @@ export function ChannelEditModal({
             </div>
           )}
 
-          {/* Purge messages — clears the channel without deleting it.
-              Two-step confirmation matches the delete flow. The
-              backend caps each call at 1000 rows so we loop until
-              the server returns done=true; large channels get a
-              progress count via the toast.
-              Gated to channel types that actually hold messages —
-              text channels and threads. Voice / stage / category
-              don't surface a message list, so the affordance there
-              would be meaningless and confusing. */}
-          {(channel.type === 'guild_text' || channel.type === 'public_thread') && (
-            <div className="pt-3 border-t border-line">
-              {!confirmingPurge ? (
-                <button
-                  onClick={() => setConfirmingPurge(true)}
-                  className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-md border border-amber-500/30 text-amber-300 hover:bg-amber-500/10 text-sm"
-                >
-                  <Trash size={14} />
-                  <span>Purge all messages</span>
-                </button>
-              ) : (
-                <div className="border border-amber-500/30 bg-amber-500/5 rounded-md p-3">
-                  <p className="text-xs text-ink-2 mb-3">
-                    Soft-deletes every message in this channel. The channel itself stays. Cannot be undone.
-                  </p>
-                  <div className="flex justify-end gap-2">
-                    <button
-                      onClick={() => setConfirmingPurge(false)}
-                      className="px-3 py-1.5 rounded-md text-ink-2 hover:bg-bg-3 text-sm"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      onClick={purge}
-                      disabled={purging}
-                      className="px-3 py-1.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-sm font-medium disabled:opacity-50"
-                    >
-                      {purging ? 'Purging…' : 'Yes, purge'}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Delete — moved to its own row, two-step confirmation */}
-          <div className="pt-3 border-t border-line">
-            {!confirmingDelete ? (
+          <div className="pt-3 border-t border-line space-y-2">
+            {rights.purge && (
               <button
-                onClick={() => setConfirmingDelete(true)}
-                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-md border border-red-500/30 text-red-400 hover:bg-red-500/10 text-sm"
+                onClick={() => onRemove('messages')}
+                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-md border border-amber-500/30 text-amber-300 hover:bg-amber-500/10 text-sm"
               >
                 <Trash size={14} />
-                <span>Delete channel</span>
+                <span>Purge all messages</span>
               </button>
-            ) : (
-              <div className="border border-red-500/30 bg-red-500/5 rounded-md p-3">
-                <p className="text-xs text-ink-2 mb-3">
-                  Permanently deletes the channel and all of its messages. This cannot be undone.
-                </p>
-                <div className="flex justify-end gap-2">
-                  <button
-                    onClick={() => setConfirmingDelete(false)}
-                    className="px-3 py-1.5 rounded-md text-ink-2 hover:bg-bg-3 text-sm"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    onClick={destroy}
-                    disabled={submitting}
-                    className="px-3 py-1.5 rounded-md bg-red-600 hover:bg-red-700 text-white text-sm font-medium disabled:opacity-50"
-                  >
-                    {submitting ? 'Deleting…' : 'Yes, delete'}
-                  </button>
-                </div>
-              </div>
             )}
+            <button
+              onClick={() => onRemove('channel')}
+              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-md border border-red-500/30 text-red-400 hover:bg-red-500/10 text-sm"
+            >
+              <Trash size={14} />
+              <span>{channel.type === 'guild_category' ? 'Delete category' : 'Delete channel'}</span>
+            </button>
           </div>
         </div>
 
@@ -502,7 +362,7 @@ export function ChannelEditModal({
           </button>
         </div>
         </>
-        )}
+        ) : null}
       </div>
       </div>
     </Portal>

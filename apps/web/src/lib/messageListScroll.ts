@@ -62,8 +62,8 @@ export function isOwnSendGoingIn(
 
 /**
  * What a commit did to the list's rows at their oldest end, for the
- * Scroller. `prevOldest` / `prevNewest` are the ids that ended the list
- * before it, `rows` the list after it.
+ * Scroller. `prevOldest` (oldestSentId) / `prevNewest` are the ids that ended
+ * the list before it, `rows` the list after it.
  *  - 'prepend': older rows went in above all the rows held before (an older
  *    page, loaded on the way up).
  *  - 'older-window': the oldest row is older, but rows held before are gone:
@@ -78,12 +78,18 @@ export type RowsChange = 'same' | 'prepend' | 'older-window' | 'replaced';
 
 const SNOWFLAKE = /^\d+$/;
 
+/** The oldest of `rows` that has been sent. A text that failed can stand above
+    them, once what is loaded begins later than it was written. */
+export function oldestSentId(rows: readonly { id: string }[] | null | undefined): string | null {
+  return rows?.find((m) => SNOWFLAKE.test(m.id))?.id ?? null;
+}
+
 export function rowsChange(
   prevOldest: string | null,
   prevNewest: string | null,
   rows: ReadonlyArray<{ id: string }>,
 ): RowsChange {
-  const oldest = rows[0]?.id ?? null;
+  const oldest = oldestSentId(rows);
   if (!prevOldest || oldest === prevOldest) return 'same';
   const held = (id: string) => rows.some((m) => m.id === id);
   if (oldest && SNOWFLAKE.test(oldest) && SNOWFLAKE.test(prevOldest) && BigInt(oldest) < BigInt(prevOldest)) {

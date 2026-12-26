@@ -133,7 +133,7 @@ describe('row badges and the unread divider', () => {
     }
     for (const file of ['ChannelList', 'DMList']) {
       const src = read(`../src/app/${file}.tsx`);
-      expect(src, file).toMatch(/aria-label="unread" className="w-1\.5 h-1\.5 rounded-full bg-accent shrink-0/);
+      expect(src, file).toMatch(/aria-label="unread" className="[^"]*\brounded-full bg-accent[" ]/);
     }
   });
 

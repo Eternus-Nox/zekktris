@@ -21,6 +21,7 @@
 import { useEffect, useState } from 'react';
 import { ApiError, type Channel, type GuildMember, type PermissionOverride, type Role } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
+import { useAppStateSelector } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
 import { Plus, Trash, Search, X } from '../lib/icons';
 import { avatarColor, avatarInitials } from '../lib/avatar';
@@ -79,6 +80,12 @@ export function ChannelPermissionsTab({ channel }: { channel: Channel }) {
   const [syncing, setSyncing] = useState(false);
 
   const guildId = channel.guildId;
+
+  const loadChannels = useAppStateSelector((v) => v.loadChannels);
+  /** The channel list says who may do what, and draws a lock. */
+  function reloadList() {
+    if (guildId) void loadChannels(guildId).catch(() => undefined);
+  }
 
   async function refresh() {
     if (!guildId) return;
@@ -157,6 +164,7 @@ export function ChannelPermissionsTab({ channel }: { channel: Channel }) {
         setSelectedTarget(null);
       }
       toasts.push('Override deleted', 'success');
+      reloadList();
     } catch (e) {
       toasts.push(e instanceof ApiError ? e.message : 'Delete failed', 'error');
     }
@@ -174,7 +182,10 @@ export function ChannelPermissionsTab({ channel }: { channel: Channel }) {
     const result = await syncChannelToCategory(rest, channel.id);
     setSyncing(false);
     toasts.push(result.message, result.ok ? 'success' : 'error');
-    if (result.ok) setSelectedTarget(null);
+    if (result.ok) {
+      setSelectedTarget(null);
+      reloadList();
+    }
     void refresh();
   }
 
@@ -305,6 +316,7 @@ export function ChannelPermissionsTab({ channel }: { channel: Channel }) {
             }
             editableBits={editableBits}
             onSaved={async () => {
+              reloadList();
               await refresh();
             }}
             onDelete={() => void deleteOverride(selected)}

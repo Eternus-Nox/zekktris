@@ -121,6 +121,13 @@ function notifyKeyChange(): void {
   }
 }
 
+// A password typed in another tab counts here too, at once.
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.newValue && e.key?.startsWith(STORAGE_PREFIX)) notifyKeyChange();
+  });
+}
+
 export function getKeyVersion(): number {
   return keyVersion;
 }
@@ -236,50 +243,63 @@ export async function computePurgeProof(keyBase64: string): Promise<string> {
 export function saveLocalKey(channelId: string, keyBase64: string): void {
   const keyBytes = fromBase64(keyBase64);
   if (keyBytes.length !== KEY_BYTES) return;
-  cache.set(channelId, keyBytes);
   try {
     localStorage.setItem(storageKey(channelId), keyBase64);
   } catch {
     // Private mode etc — in-memory cache still works this session.
   }
+  takeKey(channelId, keyBytes);
+}
+
+/** From now on this tab uses `key`. */
+function takeKey(channelId: string, key: Uint8Array): void {
+  cache.set(channelId, key);
+  notTheChats.delete(channelId);
   // Fire reactive notification so MessageItem (and anyone else who
   // subscribed) re-renders against the freshly-available key.
   notifyKeyChange();
 }
 
-export function getLocalKey(channelId: string): Uint8Array | null {
-  const cached = cache.get(channelId);
-  if (cached) return cached;
+/**
+ * Saved keys that aren't their chat's, for all this tab knows. They aren't
+ * used, but stay saved: another tab can know better, one that has heard of a
+ * new password before this one did.
+ */
+const notTheChats = new Map<string, string>();
+
+/** What this browser keeps. Another tab may have saved it. */
+function savedKey(channelId: string): Uint8Array | null {
   try {
-    const raw = localStorage.getItem(storageKey(channelId));
-    if (!raw) return null;
-    const bytes = fromBase64(raw);
-    if (bytes.length !== KEY_BYTES) return null;
-    cache.set(channelId, bytes);
-    return bytes;
+    const bytes = fromBase64(localStorage.getItem(storageKey(channelId)) ?? '');
+    return bytes.length === KEY_BYTES ? bytes : null;
   } catch {
     return null;
   }
+}
+
+export function getLocalKey(channelId: string): Uint8Array | null {
+  const cached = cache.get(channelId);
+  if (cached) return cached;
+  const saved = savedKey(channelId);
+  if (!saved || notTheChats.get(channelId) === toBase64(saved)) return null;
+  cache.set(channelId, saved);
+  return saved;
 }
 
 export function hasLocalKey(channelId: string): boolean {
   return getLocalKey(channelId) !== null;
 }
 
-export function clearLocalKey(channelId: string): void {
-  // Release the imported AES-GCM CryptoKey alongside the raw bytes so a
-  // disabled/rotated key doesn't linger in aesKeyCache for the page
-  // lifetime. Read the bytes first (before deleting) to recover the
-  // content-addressed cache id.
+/** Out of this tab's memory, the imported AES-GCM CryptoKey too. */
+function forgetKey(channelId: string): void {
   const existing = cache.get(channelId);
-  if (existing) {
-    try {
-      aesKeyCache.delete(toBase64(existing));
-    } catch {
-      // ignore — eviction is best-effort hygiene
-    }
-  }
+  if (existing) aesKeyCache.delete(toBase64(existing));
   cache.delete(channelId);
+}
+
+export function clearLocalKey(channelId: string): void {
+  forgetKey(channelId);
+  notTheChats.delete(channelId);
   try {
     localStorage.removeItem(storageKey(channelId));
   } catch {
@@ -288,40 +308,52 @@ export function clearLocalKey(channelId: string): void {
   notifyKeyChange();
 }
 
+/**
+ * The local key, if it is still the DM's: turned off and on again, encryption
+ * has a new password, and what the old key encrypts the peer can't read. Such
+ * a stale key isn't used any more, so that the present password is asked for.
+ */
+export async function fittingKey(
+  channelId: string,
+  expectedVerifier?: string | null,
+): Promise<Uint8Array | null> {
+  const key = getLocalKey(channelId);
+  if (!expectedVerifier) return key;
+  // The present password may have been typed in another tab.
+  const saved = savedKey(channelId);
+  try {
+    for (const one of [key, saved]) {
+      if (!one || (await computeVerifier(toBase64(one))) !== expectedVerifier) continue;
+      if (one !== key) takeKey(channelId, one);
+      return one;
+    }
+  } catch {
+    return null;
+  }
+  // Unless the present one was typed here meanwhile.
+  if (key && getLocalKey(channelId) === key) {
+    forgetKey(channelId);
+    if (saved) notTheChats.set(channelId, toBase64(saved));
+    notifyKeyChange();
+  }
+  return null;
+}
+
 // ── Encrypt / decrypt ────────────────────────────────────────────────────
 
 /**
  * Encrypt `plaintext` for the given DM using the local cached key.
- * Returns the wire-format string or null if no local key exists.
- * Caller should check hasLocalKey first or surface "enter password"
- * UI when this returns null.
- *
- * When `expectedVerifier` is supplied and the cached key no longer
- * matches it — a stale key left over from a previous E2EE epoch after
- * the peer disabled + re-enabled the DM with a fresh salt — the stale
- * key is dropped and null is returned, rather than encrypting under a
- * dead key (which would produce ciphertext the re-keyed peer can't
- * decrypt while the sender's UI shows a normally-sent message). Mirrors
- * the call-path guard in getCallKeyString.
+ * Returns the wire-format string or null if no local key exists, or none
+ * that fits `expectedVerifier` (fittingKey). Caller should check hasLocalKey
+ * first or surface "enter password" UI when this returns null.
  */
 export async function encryptForDm(
   plaintext: string,
   channelId: string,
   expectedVerifier?: string | null,
 ): Promise<string | null> {
-  const key = getLocalKey(channelId);
+  const key = await fittingKey(channelId, expectedVerifier);
   if (!key) return null;
-  if (expectedVerifier) {
-    try {
-      const verifier = await computeVerifier(toBase64(key));
-      if (verifier !== expectedVerifier) {
-        clearLocalKey(channelId);
-        return null;
-      }
-    } catch {
-      return null;
-    }
-  }
   try {
     const cryptoKey = await importAesKey(key);
     const iv = crypto.getRandomValues(new Uint8Array(GCM_IV_BYTES));

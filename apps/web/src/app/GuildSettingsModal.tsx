@@ -87,7 +87,8 @@ const TABS: Tab[] = [
   // anyone with MANAGE_GUILD (the server-side route gates the same).
   { id: 'discovery', label: 'Discovery', icon: Compass, adminOnly: true },
   // Backup & Restore — export the server's config + images, or rebuild a
-  // saved backup as a fresh server. MANAGE_GUILD-gated like the rest.
+  // saved backup as a fresh server. The file names every channel, hidden
+  // ones too, so the server gives it to administrators only.
   { id: 'backup', label: 'Backup & Restore', icon: Archive, adminOnly: true },
   // Danger zone (delete the server) stays owner-only — admins
   // shouldn't be able to nuke a server they don't own.
@@ -187,7 +188,7 @@ export function GuildSettingsModal({
         onClick={onClose}
       >
       <div
-        className="bg-bg-1 border border-line elevation-pop w-full max-w-3xl flex flex-col sm:flex-row overflow-hidden h-full sm:h-[80vh] sm:rounded-lg pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:pt-0 sm:pb-0"
+        className="bg-bg-1 border border-line elevation-pop w-full max-w-3xl flex flex-col sm:flex-row overflow-hidden h-full sm:h-[80vh] sm:rounded-lg pt-[var(--top-edge)] pb-[var(--safe-bottom)] sm:pt-0 sm:pb-0"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Sidebar — vertical on tablet+ (≥sm 640px), 2-row grid on

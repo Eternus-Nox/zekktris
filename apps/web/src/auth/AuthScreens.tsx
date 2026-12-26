@@ -18,7 +18,7 @@ import { localDeviceLabel } from '../lib/deviceInfo';
 import { tokenRejected, useOneTimeUrlToken } from '../lib/urlToken';
 import { Link, Navigate, ownAddress, useNavigate, useSearchParams } from '../lib/router';
 import { ApiError } from '@zekktris/client';
-import { useAuth } from './AuthContext';
+import { LAST_EMAIL_KEY, useAuth } from './AuthContext';
 
 /**
  * Split-panel auth shell: a left brand pillar (Zekktris mark + wordmark,
@@ -328,27 +328,11 @@ function SubmitButton({ pending, children }: { pending: boolean; children: React
 
 // ── Login ──────────────────────────────────────────────────────────────────
 
-// localStorage key for the last successfully-used email. We persist it
-// after a successful login so the next visit pre-fills the field. The
-// value is just the email string (no other identifying data); same
-// privacy posture as a "remember me" checkbox that defaults on.
-const LAST_EMAIL_KEY = 'zekktris.auth.last_email';
-
 function getStoredLastEmail(): string {
   try {
     return localStorage.getItem(LAST_EMAIL_KEY) ?? '';
   } catch {
     return '';
-  }
-}
-
-function setStoredLastEmail(email: string): void {
-  try {
-    if (email) localStorage.setItem(LAST_EMAIL_KEY, email);
-  } catch {
-    // localStorage may be disabled (private mode, embedded contexts);
-    // failing soft is correct — autofill is a convenience, not a
-    // requirement.
   }
 }
 
@@ -390,7 +374,6 @@ export function LoginPage() {
     setErr(null);
     try {
       await login(email, password, needs2FA ? code : undefined);
-      setStoredLastEmail(email);
       nav(nextPath, { replace: true });
     } catch (e) {
       // Distinguish "needs 2FA" from a real error. Our rest layer
@@ -399,6 +382,9 @@ export function LoginPage() {
       if (e instanceof ApiError && (e.details as { requires2FA?: boolean } | undefined)?.requires2FA) {
         setNeeds2FA(true);
         // No error banner — just transition to the code step.
+      } else if (needs2FA && e instanceof ApiError && e.status === 401) {
+        // The server doesn't say which of the two was wrong; the password was right before.
+        setErr("That code didn't work. Try again.");
       } else {
         setErr(e instanceof ApiError ? e.message : 'Login failed');
       }
@@ -559,7 +545,7 @@ const MAX_BACKOFF_SECONDS = 30;
  *     throw, because there is no way to ask for it again.
  */
 export function DeviceLoginPage() {
-  const { rest, adoptDeviceSession, token, hydrating } = useAuth();
+  const { rest, adoptDeviceSession, startAfresh, token, hydrating } = useAuth();
   const nav = useNavigate();
   const [request, setRequest] = useState<{
     userCode: string;
@@ -585,6 +571,8 @@ export function DeviceLoginPage() {
     setRequest(null);
     try {
       const r = await rest.startDeviceLogin({ deviceName: localDeviceLabel() });
+      // Now rather than when the card says whose account it is.
+      if (startAfresh()) return;
       setRequest({ userCode: r.userCode, deviceCode: r.deviceCode, interval: r.interval });
       setSecondsLeft(r.expiresIn);
       setPhase('waiting');
@@ -592,7 +580,7 @@ export function DeviceLoginPage() {
       setErr(e instanceof ApiError ? e.message : 'Could not start a login request.');
       setPhase('error');
     }
-  }, [rest]);
+  }, [rest, startAfresh]);
 
   // Open the request once on mount. The ref guard matters: StrictMode double-
   // invokes effects in dev, and without it every dev page load would burn two

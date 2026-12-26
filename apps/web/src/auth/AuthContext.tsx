@@ -26,15 +26,22 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { ApiError, GatewayClient, RestClient, type AuthSession, type SelfUser } from '@zekktris/client';
+import { ApiError, GatewayClient, RestClient, samePerson, sessionOf, type AuthSession, type SelfUser } from '@zekktris/client';
 import { clearDecryptedMediaCache } from '../lib/e2ee';
 import { oneTabAtATime } from '../lib/oneTabAtATime';
+import { OwedSignOut } from '../lib/owedSignOut';
 import { syncWebPush } from '../lib/pushResync';
 import { setMonetization, setUserTier } from '../lib/voice';
+import { forgetVoicePrefs } from '../lib/voicePrefs';
 import { startAuthentication } from '../lib/webauthn';
 
 const TOKEN_STORAGE_KEY = 'zekktris.accessToken';
 const USER_STORAGE_KEY = 'zekktris.user';
+/** The address somebody last signed in with, for the form the next time. */
+export const LAST_EMAIL_KEY = 'zekktris.auth.last_email';
+/** In sessionStorage: the page is being loaded anew for a session that has just begun. */
+const NEW_SESSION_KEY = 'zekktris.newSession';
+const LOADED_FOR_NEW_SESSION = takeNewSessionMark();
 
 /**
  * Backoff for the boot /users/@me hydration: 1s, doubling to a 30s ceiling,
@@ -86,8 +93,10 @@ interface AuthContextValue extends AuthState {
    * cannot be re-fetched.
    */
   adoptDeviceSession: (session: AuthSession) => void;
+  /** Loads a page anew that has had somebody signed in; false on any other. */
+  startAfresh: () => boolean;
   register: (input: { email: string; username: string; displayName: string; password: string; dateOfBirth: string; code?: string }) => Promise<void>;
-  logout: () => Promise<void>;
+  logout: () => void;
   /**
    * Patch the local SelfUser snapshot. Call after a settings save so the
    * UI reflects the new profile immediately, without waiting for the next
@@ -118,7 +127,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // How the signed-in session began: found in storage when the page loaded,
   // or started in this tab (sign-in, sign-up, passkey or device login). Only
   // the latter re-sends this browser's push subscription (see pushResync).
-  const sessionOriginRef = useRef<'stored' | 'new'>('stored');
+  const sessionOriginRef = useRef<'stored' | 'new'>(LOADED_FOR_NEW_SESSION ? 'new' : 'stored');
+  // Somebody is, or was, signed in since the page was loaded. All it keeps and
+  // still has under way is theirs: for somebody else it is loaded anew.
+  const usedRef = useRef(tokenRef.current !== null);
   // Read inside the hydration ladder's async catch, where `state` would be a
   // stale closure. Mirrors "do we have anything to render?".
   const hasUserRef = useRef<boolean>(state.user !== null);
@@ -126,50 +138,73 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     hasUserRef.current = state.user !== null;
   }, [state.user]);
 
+  /** Nobody is signed in here any more. */
+  const leave = useCallback(() => {
+    // Another tab may have stored the next account's by now.
+    if (samePerson(safeGet(TOKEN_STORAGE_KEY), tokenRef.current)) {
+      safeRemove(TOKEN_STORAGE_KEY);
+      safeRemove(USER_STORAGE_KEY);
+    }
+    tokenRef.current = null;
+    // Decrypted E2EE media would otherwise linger in memory for the page's life.
+    clearDecryptedMediaCache();
+    setStalled(false);
+    setState({ token: null, user: null, hydrating: false });
+  }, []);
+
+  /** Another tab has signed somebody else in. Nothing of this one's may go out as theirs. */
+  const makeWay = useCallback(() => {
+    tokenRef.current = null;
+    window.location.reload();
+  }, []);
+
   // ── Singletons ────────────────────────────────────────────────────────
   // Created once. The token getter closure reads tokenRef so token rotation
   // works without recreating the clients. The refresh callbacks let the
   // REST client transparently keep the user logged in across access-token
   // expiries — without these, a 15-minute idle would log them out.
-  const rest = useMemo(
-    () =>
-      new RestClient({
-        baseUrl: '/api/v1',
-        getToken: () => tokenRef.current,
-        oneTabAtATime: (renew) =>
-          oneTabAtATime('zekktris.renew', () => {
-            // What another tab got while we waited. (The storage event that
-            // says so may still be on its way.)
-            const stored = safeGet(TOKEN_STORAGE_KEY);
-            if (stored && tokenRef.current) tokenRef.current = stored;
-            return renew();
-          }),
-        onTokenRefreshed: (next) => {
-          // Store the new access token in both the ref (so subsequent
-          // requests use it immediately) and localStorage (so a hard
-          // refresh keeps the session). State.token is bumped too so
-          // any consumer using it for keys re-renders.
-          tokenRef.current = next;
-          safeSet(TOKEN_STORAGE_KEY, next);
-          setState((s) => ({ ...s, token: next }));
-        },
-        onRefreshFailed: () => {
-          // Refresh token is gone or invalid. Clear local state so the
-          // app drops to the login screen on the next render. We use
-          // the same path the explicit logout takes — wipe storage,
-          // null out state — so behavior is identical regardless of
-          // whether the user signed out or the session expired.
-          tokenRef.current = null;
-          safeRemove(TOKEN_STORAGE_KEY);
-          safeRemove(USER_STORAGE_KEY);
-          // Session ended — drop decrypted E2EE media blobs so plaintext
-          // doesn't outlive the session in this (non-reloading) SPA.
-          clearDecryptedMediaCache();
-          setState({ token: null, user: null, hydrating: false });
-        },
-      }),
-    [],
-  );
+  const { rest, owedSignOut } = useMemo(() => {
+    const rest = new RestClient({
+      baseUrl: '/api/v1',
+      getToken: () => tokenRef.current,
+      oneTabAtATime: (renew) =>
+        oneTabAtATime('zekktris.renew', () => {
+          // What another tab got while we waited. (The storage event that
+          // says so may still be on its way.)
+          const stored = safeGet(TOKEN_STORAGE_KEY);
+          if (stored && tokenRef.current) {
+            if (samePerson(stored, tokenRef.current)) tokenRef.current = stored;
+            else makeWay();
+          }
+          return renew();
+        }),
+      onTokenRefreshed: (next) => {
+        // The cookie is the next account's already. With our own token still
+        // stored, a page loaded anew would only come here again.
+        if (!samePerson(next, tokenRef.current)) return samePerson(safeGet(TOKEN_STORAGE_KEY), tokenRef.current) ? leave() : makeWay();
+        // Store the new access token in both the ref (so subsequent
+        // requests use it immediately) and localStorage (so a hard
+        // refresh keeps the session). State.token is bumped too so
+        // any consumer using it for keys re-renders.
+        tokenRef.current = next;
+        safeSet(TOKEN_STORAGE_KEY, next);
+        setState((s) => ({ ...s, token: next }));
+      },
+      // Refresh token is gone or invalid.
+      onRefreshFailed: leave,
+      endedSession: () => owedSignOut.session(),
+    });
+    const owedSignOut: OwedSignOut = new OwedSignOut((signal) => rest.logout(signal), {
+      get: safeGet,
+      set: safeSet,
+      remove: safeRemove,
+    });
+    return { rest, owedSignOut };
+  }, [leave, makeWay]);
+  useEffect(() => {
+    if (!tokenRef.current) void owedSignOut.keepTelling();
+    return () => owedSignOut.stop();
+  }, [owedSignOut]);
 
   const gateway = useMemo(
     () =>
@@ -247,13 +282,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       rest
         .getMe()
         .then((r) => {
-          if (cancelled) return;
+          if (cancelled || !tokenRef.current) return;
           setToken(tokenRef.current, r.user);
         })
         .catch((err: unknown) => {
           if (cancelled) return;
           if (err instanceof ApiError && err.status === 403) {
-            setToken(null, null);
+            leave();
             return;
           }
           // The refresh path already decided the session was over and cleared
@@ -305,31 +340,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [rest, setToken, hydrateAttempt]);
+  }, [rest, setToken, leave, hydrateAttempt]);
 
   // ── Cross-tab auth sync ───────────────────────────────────────────────
   // The `storage` event fires only in OTHER tabs. If another tab logs out
   // (removes the token) we'd otherwise keep the stale in-memory tokenRef and
-  // send it until a 401; clear it here instead. If another tab logs in /
-  // rotates the token, adopt the fresh value so our requests use it (user
-  // state reconciles on the next getMe/refresh).
+  // send it until a 401; clear it here instead. If another tab rotates the
+  // token, adopt the fresh value so our requests use it.
+  // A page the browser has kept as it was, and shows again on Back, was told
+  // nothing meanwhile: the chats of whoever has signed out since were still there.
   useEffect(() => {
+    function follow(stored: string | null) {
+      if (tokenRef.current === null) {
+        // Somebody signed in there: no late answer may take their cookie.
+        if (stored !== null) owedSignOut.settled();
+      } else if (stored === null) {
+        leave();
+        void owedSignOut.keepTelling(true);
+      } else if (samePerson(stored, tokenRef.current)) tokenRef.current = stored;
+      else makeWay();
+    }
     function onStorage(e: StorageEvent) {
-      if (e.key !== TOKEN_STORAGE_KEY) return;
-      if (e.newValue === null) {
-        // Only here. A tab that was put to sleep hears of it late, and what is
-        // stored by now may be the next account's.
-        if (tokenRef.current === null) return;
-        tokenRef.current = null;
-        clearDecryptedMediaCache();
-        setState({ token: null, user: null, hydrating: false });
-      } else if (e.newValue !== tokenRef.current) {
-        tokenRef.current = e.newValue;
-      }
+      if (e.key === TOKEN_STORAGE_KEY) follow(e.newValue);
+    }
+    function onPageShow(e: PageTransitionEvent) {
+      if (e.persisted && isStorageThere()) follow(safeGet(TOKEN_STORAGE_KEY));
     }
     window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, []);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [leave, makeWay, owedSignOut]);
 
   // ── Gateway lifecycle: only run when authenticated ────────────────────
 
@@ -445,51 +488,83 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // ── Public methods ────────────────────────────────────────────────────
 
-  const login = useCallback<AuthContextValue['login']>(
-    async (email, password, code) => {
-      const r = await rest.login({ email, password, code });
+  /** On a page that had somebody before, whoever waits for this waits until the
+   *  page is gone. */
+  const startSession = useCallback(
+    async (session: AuthSession) => {
+      owedSignOut.settled();
+      forgetVoicePrefs();
+      if (usedRef.current) {
+        safeSet(TOKEN_STORAGE_KEY, session.accessToken);
+        safeSet(USER_STORAGE_KEY, JSON.stringify(session.user));
+        if (safeGet(TOKEN_STORAGE_KEY) === session.accessToken) {
+          markNewSession();
+          window.location.reload();
+          await new Promise(() => undefined);
+        }
+      }
+      usedRef.current = true;
       sessionOriginRef.current = 'new';
-      setToken(r.accessToken, r.user);
+      setToken(session.accessToken, session.user);
     },
-    [rest, setToken],
+    [owedSignOut, setToken],
+  );
+
+  const signIn = useCallback(
+    async (ask: () => Promise<AuthSession>) => {
+      owedSignOut.stop();
+      let session: AuthSession;
+      try {
+        session = await ask();
+      } catch (err) {
+        void owedSignOut.keepTelling();
+        throw err;
+      }
+      await startSession(session);
+    },
+    [owedSignOut, startSession],
+  );
+
+  const login = useCallback<AuthContextValue['login']>(
+    (email, password, code) =>
+      signIn(async () => {
+        const session = await rest.login({ email, password, code });
+        safeSet(LAST_EMAIL_KEY, email);
+        return session;
+      }),
+    [rest, signIn],
   );
 
   const loginWithPasskey = useCallback<AuthContextValue['loginWithPasskey']>(async () => {
     const { challengeId, options } = await rest.passkeyLoginOptions();
     const response = await startAuthentication(options);
-    const r = await rest.passkeyLoginVerify({ challengeId, response });
-    sessionOriginRef.current = 'new';
-    setToken(r.accessToken, r.user);
-  }, [rest, setToken]);
+    await signIn(() => rest.passkeyLoginVerify({ challengeId, response }));
+  }, [rest, signIn]);
 
   const adoptDeviceSession = useCallback<AuthContextValue['adoptDeviceSession']>(
-    (session) => {
-      sessionOriginRef.current = 'new';
-      setToken(session.accessToken, session.user);
-    },
-    [setToken],
+    (session) => void startSession(session),
+    [startSession],
   );
+
+  const startAfresh = useCallback(() => {
+    if (usedRef.current) window.location.reload();
+    return usedRef.current;
+  }, []);
 
   const register = useCallback<AuthContextValue['register']>(
-    async (input) => {
-      const r = await rest.register(input);
-      sessionOriginRef.current = 'new';
-      setToken(r.accessToken, r.user);
-    },
-    [rest, setToken],
+    (input) => signIn(() => rest.register(input)),
+    [rest, signIn],
   );
 
-  const logout = useCallback<AuthContextValue['logout']>(async () => {
-    try {
-      await rest.logout();
-    } catch {
-      // Logout on a dead token is fine; we proceed with local cleanup.
-    }
-    // Drop decrypted E2EE media blobs — the SPA doesn't reload on logout, so
-    // plaintext would otherwise linger in memory for the page lifetime.
-    clearDecryptedMediaCache();
-    setToken(null, null);
-  }, [rest, setToken]);
+  const logout = useCallback(() => {
+    // The cookie is the one of whoever is stored, and of the session they have there.
+    const stored = safeGet(TOKEN_STORAGE_KEY) ?? tokenRef.current;
+    if (stored === null) return; // pressed twice
+    if (!samePerson(stored, tokenRef.current)) return makeWay();
+    owedSignOut.note(sessionOf(stored) ?? '');
+    leave();
+    void owedSignOut.keepTelling();
+  }, [owedSignOut, leave, makeWay]);
 
   const updateUser = useCallback<AuthContextValue['updateUser']>(
     (patch) => {
@@ -533,8 +608,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [rest, state.user?.id, state.user?.subscriptionTier]);
 
   const value = useMemo<AuthContextValue>(
-    () => ({ ...state, rest, gateway, login, loginWithPasskey, adoptDeviceSession, register, logout, updateUser, emailVerificationRequired }),
-    [state, rest, gateway, login, loginWithPasskey, adoptDeviceSession, register, logout, updateUser, emailVerificationRequired],
+    () => ({ ...state, rest, gateway, login, loginWithPasskey, adoptDeviceSession, startAfresh, register, logout, updateUser, emailVerificationRequired }),
+    [state, rest, gateway, login, loginWithPasskey, adoptDeviceSession, startAfresh, register, logout, updateUser, emailVerificationRequired],
   );
 
   return (
@@ -558,7 +633,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setStalled(false);
             setHydrateAttempt((n) => n + 1);
           }}
-          onSignOut={() => setToken(null, null)}
+          onSignOut={logout}
         />
       ) : (
         children
@@ -668,6 +743,14 @@ function safeGet(key: string): string | null {
     return null;
   }
 }
+/** False where the browser keeps nothing for us: what is missing then says nothing. */
+function isStorageThere(): boolean {
+  try {
+    return window.localStorage !== null;
+  } catch {
+    return false;
+  }
+}
 function safeSet(key: string, value: string): void {
   try {
     window.localStorage.setItem(key, value);
@@ -680,6 +763,22 @@ function safeRemove(key: string): void {
     window.localStorage.removeItem(key);
   } catch {
     /* ignore */
+  }
+}
+function markNewSession(): void {
+  try {
+    window.sessionStorage.setItem(NEW_SESSION_KEY, '1');
+  } catch {
+    /* only push hears of it later */
+  }
+}
+function takeNewSessionMark(): boolean {
+  try {
+    const marked = window.sessionStorage.getItem(NEW_SESSION_KEY) !== null;
+    window.sessionStorage.removeItem(NEW_SESSION_KEY);
+    return marked;
+  } catch {
+    return false;
   }
 }
 function parseStoredUser(): SelfUser | null {

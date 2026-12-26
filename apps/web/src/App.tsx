@@ -23,6 +23,7 @@ import { ToastProvider } from './state/Toasts';
 import { ErrorBoundary } from './lib/ErrorBoundary';
 import { PwaBanners } from './app/PwaBanners';
 import { DobBanner } from './app/DobBanner';
+import { TopStrips } from './app/TopStrips';
 import { PresenceActivity } from './lib/usePresenceActivity';
 
 /**
@@ -121,8 +122,10 @@ export function App() {
                   that never reports as an ACTIVE device — a Terms tab left
                   open in the background would keep the user Online. */}
               <PresenceActivity />
-              <PwaBanners />
-              <DobBanner />
+              <TopStrips>
+                <PwaBanners />
+                <DobBanner />
+              </TopStrips>
               <Routes table={SCREENS} />
             </TypingProvider>
           </AppStateProvider>
