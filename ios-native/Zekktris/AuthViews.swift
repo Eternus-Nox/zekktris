@@ -195,7 +195,7 @@ struct LoginView: View {
                     if session.needs2FA {
                         AuthField(
                             title: "Two-factor code", text: $code,
-                            keyboard: .numberPad,
+                            keyboard: .numbersAndPunctuation, // a recovery code has letters
                             textContentType: .oneTimeCode,
                             submitLabel: .go, onSubmit: submit
                         )

@@ -44,7 +44,7 @@ final class SendMessageIntentHandler: NSObject, INSendMessageIntentHandling {
         // task (see handle).
         let spoken = people.map { SiriDirectory.spokenCandidates(for: $0) }
         Task {
-            let remote = await SiriRemote.directMessages().map(\.asWidgetDM)
+            let remote = (await SiriRemote.directMessages() ?? []).map(\.asWidgetDM)
             let results = zip(local, spoken).map { matches, candidates in
                 Self.resolution(for: matches.isEmpty
                     ? SiriDirectory.matches(candidates: candidates, in: remote)
@@ -115,20 +115,23 @@ final class SendMessageIntentHandler: NSObject, INSendMessageIntentHandling {
         // here is the non-Sendable capture that builds locally and errors in a
         // stricter-concurrency build.
         let conversationId = intent.conversationIdentifier
+        let isForGroup = intent.speakableGroupName != nil
         let candidates = intent.recipients?.first
             .map { SiriDirectory.spokenCandidates(for: $0) } ?? []
         Task {
-            guard let target = await SiriDirectory.resolve(
-                conversationId: conversationId, candidates: candidates,
+            guard let all = await SiriRemote.directMessages() else {
+                completion(INSendMessageIntentResponse(code: .failureMessageServiceNotAvailable, userActivity: nil))
+                return
+            }
+            guard let target = SiriDirectory.target(
+                conversationId: conversationId, isForGroup: isForGroup, candidates: candidates,
+                snapshot: WidgetBridge.recentDMs(), in: all,
             ) else {
                 siriLog.error("nothing matched \(candidates.joined(separator: "/"), privacy: .private)")
                 completion(INSendMessageIntentResponse(code: .failure, userActivity: nil))
                 return
             }
-            let result = await SiriSendAPI.send(
-                channelId: target.id, text: text, isE2EE: target.isE2EE,
-            )
-            switch result {
+            switch await SiriSendAPI.send(text, to: target) {
             case .sent:
                 completion(INSendMessageIntentResponse(code: .success, userActivity: nil))
             case .needsApp:
@@ -160,66 +163,32 @@ enum SiriDirectory {
         return id.isEmpty ? nil : id
     }
 
-    /// One conversation, known to be a 1:1 DM, with its encryption state
-    /// settled — everything the send needs.
-    struct Target {
-        let id: String
-        let isE2EE: Bool
-    }
-
-    /// The conversation Siri means.
+    /// The conversation Siri means, among `all` the server has.
     ///
-    /// The App Group snapshot is the FAST path, not the source of truth. It can
-    /// be stale (the app hasn't foregrounded since sign-in) or written by a
-    /// build that didn't record whether a DM is encrypted — and treating either
-    /// as "no such conversation" is what made Siri fall back to "you'll have to
-    /// open the app" for something it could have simply sent. So when the
-    /// snapshot can't answer confidently, ask the server: the token is right
-    /// here, and the channel list says which DMs exist and which are encrypted.
-    static func resolve(conversationId: String?, candidates: [String]) async -> Target? {
-        let snapshot = WidgetBridge.recentDMs()
-        // Fetched at most once, and only when the snapshot can't answer.
-        var fetched: [SiriRemote.Conversation]?
-        if let conversationId {
-            // A donated conversation. Trust it only when the snapshot also
-            // knows the encryption state, since guessing that is unsafe.
-            if let hit = snapshot.first(where: { $0.id == conversationId }), let e2ee = hit.isE2EE {
-                return Target(id: hit.id, isE2EE: e2ee)
-            }
-            let list = await SiriRemote.directMessages()
-            fetched = list
-            if let remote = list.first(where: { $0.id == conversationId }) {
-                return Target(id: remote.id, isE2EE: remote.isE2EE)
-            }
-        }
+    /// The App Group `snapshot` can be stale (the app hasn't run since the
+    /// other side turned encryption on), so it only helps to say WHO is meant:
+    /// it has the names the user gave people. Everything else, above all
+    /// whether the conversation is encrypted, is the server's word.
+    ///
+    /// `isForGroup`: the answer to a message in a group or on a server, which
+    /// can't be sent from here. It isn't meant for its writer alone.
+    static func target(
+        conversationId: String?, isForGroup: Bool = false, candidates: [String],
+        snapshot: [WidgetDM], in all: [SiriRemote.Conversation]
+    ) -> SiriRemote.Conversation? {
+        // A donated conversation.
+        if let found = all.first(where: { $0.id == conversationId }) { return found }
+        if isForGroup { return nil }
         // A handle we issued (a donation, or a recipient resolved above) names
-        // the peer outright, so settle it by id, from the server if the
-        // snapshot doesn't have them, BEFORE ranking any name: a recipient
-        // found on the server comes back with its display name, and that name
-        // must not land on someone similar in the snapshot instead.
-        if let id = candidates.lazy.compactMap({ userId(fromHandle: $0) }).first {
-            if let hit = snapshot.first(where: { $0.peerUserId == id }), let e2ee = hit.isE2EE {
-                return Target(id: hit.id, isE2EE: e2ee)
-            }
-            let list: [SiriRemote.Conversation]
-            if let fetched { list = fetched } else { list = await SiriRemote.directMessages() }
-            fetched = list
-            if let remote = list.first(where: { $0.peerUserId == id }) {
-                return Target(id: remote.id, isE2EE: remote.isE2EE)
-            }
-        }
-        for candidate in candidates {
-            if let hit = rank(heard: candidate, in: snapshot).first, let e2ee = hit.isE2EE {
-                return Target(id: hit.id, isE2EE: e2ee)
-            }
-        }
-        // Nothing usable locally — the server knows.
-        let remote: [SiriRemote.Conversation]
-        if let fetched { remote = fetched } else { remote = await SiriRemote.directMessages() }
-        for candidate in candidates {
-            if let hit = rank(heard: candidate, in: remote.map(\.asWidgetDM)).first,
-               let match = remote.first(where: { $0.id == hit.id }) {
-                return Target(id: match.id, isE2EE: match.isE2EE)
+        // the peer outright, so settle it by id BEFORE ranking any name: a
+        // recipient found on the server comes back with its display name, and
+        // that name must not land on someone similar instead.
+        if let id = candidates.lazy.compactMap({ userId(fromHandle: $0) }).first,
+           let found = all.first(where: { $0.peerUserId == id }) { return found }
+        for names in [snapshot, all.map(\.asWidgetDM)] {
+            for candidate in candidates {
+                if let hit = rank(heard: candidate, in: names).first,
+                   let found = all.first(where: { $0.id == hit.id }) { return found }
             }
         }
         return nil
@@ -343,10 +312,13 @@ enum SiriSendAPI {
     /// including its refusal to put plaintext in an encrypted conversation, but
     /// with a standalone URLSession call rather than the app's APIClient,
     /// authorized by WidgetBridge.perform (the intent token, else the copy).
-    static func send(channelId: String, text: String, isE2EE: Bool) async -> Outcome {
+    static func send(_ text: String, to dm: SiriRemote.Conversation) async -> Outcome {
         var wire = text
-        if isE2EE {
-            guard let key = e2eeKey(forChannel: channelId) else {
+        if dm.isE2EE {
+            // Where the app stores it. The signed-in user's id isn't known in
+            // this process.
+            let keys = KeychainStore(accessGroup: AppGroupConfig.identifier).allValues(prefix: "e2ee.")
+            guard let key = E2EE.pickKey(from: keys, channelId: dm.id, verifier: dm.e2eeVerifier) else {
                 siriLog.error("encrypted conversation with no key on this device")
                 return .needsApp
             }
@@ -356,7 +328,7 @@ enum SiriSendAPI {
             }
             wire = encrypted
         }
-        guard let url = URL(string: "\(Config.apiBaseURL)/channels/\(channelId)/messages") else {
+        guard let url = URL(string: "\(Config.apiBaseURL)/channels/\(dm.id)/messages") else {
             return .failed
         }
         var req = URLRequest(url: url)
@@ -389,19 +361,6 @@ enum SiriSendAPI {
         siriLog.error("send failed, HTTP \(http.statusCode)")
         return .failed
     }
-
-    /// Per-DM key by channel id, from the app-group keychain where the app
-    /// stores it as `e2ee.<userId>.<channelId>` — the signed-in user id isn't
-    /// known in this process, so match on the channel suffix. Same lookup as
-    /// QuickReply's.
-    private static func e2eeKey(forChannel channelId: String) -> Data? {
-        let suffix = ".\(channelId)"
-        let store = KeychainStore(accessGroup: AppGroupConfig.identifier)
-        for (account, b64) in store.allValues(prefix: "e2ee.") where account.hasSuffix(suffix) {
-            if let bytes = Data(base64Encoded: b64), bytes.count == E2EE.keyBytes { return bytes }
-        }
-        return nil
-    }
 }
 
 // MARK: - Asking the server directly
@@ -412,9 +371,10 @@ enum SiriSendAPI {
 /// Group snapshot. This is also the authoritative answer for whether a
 /// conversation is encrypted — the one thing that must not be guessed.
 enum SiriRemote {
-    struct Conversation {
+    struct Conversation: Equatable {
         let id: String
         let isE2EE: Bool
+        let e2eeVerifier: String?
         let displayName: String
         let username: String?
         let peerUserId: String?
@@ -432,9 +392,10 @@ enum SiriRemote {
     }
 
     /// One-to-one DMs only — `type == "dm"` excludes group DMs, and server
-    /// channels are not in this endpoint's response at all.
-    static func directMessages() async -> [Conversation] {
-        guard let url = URL(string: "\(Config.apiBaseURL)/users/@me/channels") else { return [] }
+    /// channels are not in this endpoint's response at all. nil: the server
+    /// couldn't be asked.
+    static func directMessages() async -> [Conversation]? {
+        guard let url = URL(string: "\(Config.apiBaseURL)/users/@me/channels") else { return nil }
         var req = URLRequest(url: url)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, http) = await WidgetBridge.perform(req),
@@ -442,7 +403,7 @@ enum SiriRemote {
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let channels = root["channels"] as? [[String: Any]] else {
             siriLog.error("could not read the DM list from the server")
-            return []
+            return nil
         }
         return channels.compactMap { channel in
             guard (channel["type"] as? String) == "dm",
@@ -457,6 +418,7 @@ enum SiriRemote {
             return Conversation(
                 id: id,
                 isE2EE: (channel["e2eeEnabled"] as? Bool) ?? false,
+                e2eeVerifier: channel["e2eeVerifier"] as? String,
                 displayName: display,
                 username: peer?["username"] as? String,
                 peerUserId: peer?["id"] as? String,

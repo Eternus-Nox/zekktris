@@ -245,6 +245,8 @@ final class VoiceManager: ObservableObject {
     /// project.yml. The serialization stays: overlapping connect and close on
     /// one Room is still wrong, it just wasn't this crash.
     private var sessionChain: Task<Void, Never>?
+    /// Leaves waiting behind a connect, which then stops short of the mic.
+    private var leaving = 0
 
     /// Run `op` after any in-flight connect/disconnect finishes.
     private func serialized(_ op: @escaping @MainActor @Sendable () async -> Void) async {
@@ -359,6 +361,7 @@ final class VoiceManager: ObservableObject {
             room = nil
             return
         }
+        if leaving > 0 { return await performDisconnect() }
         // The room is UP and the SFU has us in its roster. Publishing the mic is
         // a SEPARATE step and must never be able to kill the session.
         //
@@ -1041,7 +1044,9 @@ final class VoiceManager: ObservableObject {
     }
 
     func disconnect() async {
+        leaving += 1
         await serialized { [weak self] in await self?.performDisconnect() }
+        leaving -= 1
     }
 
     private func performDisconnect() async {
@@ -1865,7 +1870,8 @@ struct VoiceChannelView: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 16) {
+        // With the camera on there is one more, which has to fit too.
+        HStack(spacing: voice.isCameraOn ? 8 : 16) {
             MicControlButton(voice: voice, onToggle: { await store.toggleVoiceMute() })
 
             Button { Task { await store.toggleVoiceDeafen() } } label: {

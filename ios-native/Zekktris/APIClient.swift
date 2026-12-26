@@ -10,7 +10,8 @@ struct APIError: LocalizedError {
     /// login UI reveal a code field instead of showing the raw JSON body.
     var requires2FA: Bool = false
     /// The error body's `details.reason`, where the server gives one — a
-    /// send's 409: "deleted" (sent, then deleted) or "already_sent".
+    /// send's 409: "deleted" (sent, then deleted) or "already_sent"; its 403:
+    /// "encrypted" or "supervised" (see `onEncryptionNews`).
     var reason: String? = nil
     /// The error body's machine-readable `code` ("EMAIL_NOT_VERIFIED",
     /// "RATE_LIMITED", …), where the server gives one.
@@ -58,13 +59,17 @@ final class APIClient {
     /// Current access token. Set by `Session` after login / on launch.
     var token: String?
 
+    /// Whether the one who asked is still the one signed in, for whatever
+    /// takes the token a second time: nothing goes out in the next one's name.
+    private(set) var signOuts = 0
+
     /// Invoked after /auth/refresh rotates the access token, so the owner
     /// (Session) can persist it. The gateway listens for the notification
     /// below to re-IDENTIFY with the fresh token after a reconnect.
     var onTokenRefresh: ((String) -> Void)?
     /// Invoked exactly once per refresh attempt that ends `.fatal` — i.e. only
-    /// when `/auth/refresh` answered 401 or 403. The owner (Session) treats
-    /// this as a hard sign-out.
+    /// when `/auth/refresh` answered 401. The owner (Session) treats this as a
+    /// hard sign-out.
     ///
     /// Deliberately NOT invoked for network errors, timeouts, 5xx, or the 409
     /// the api returns when a concurrent rotation won the race. Those are
@@ -74,6 +79,10 @@ final class APIClient {
     /// `packages/client/src/rest.ts`.
     var onRefreshFatal: (() -> Void)?
     static let tokenRefreshedNotification = Notification.Name("zk.accessTokenRefreshed")
+    /// Invoked when a message is refused because its chat's encryption isn't
+    /// what this app takes it for: it has been switched on, or a guardian reads
+    /// along now.
+    var onEncryptionNews: (() -> Void)?
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -156,7 +165,7 @@ final class APIClient {
     /// restarted / unparseable body" into one `false`, and the callers then
     /// treated that as a dead session — `Session.bootstrap` deleted the
     /// keychain token and the 30-day refresh cookie because a 20 s request
-    /// timeout looked identical to a revoke. Only `.fatal` (401/403 from
+    /// timeout looked identical to a revoke. Only `.fatal` (401 from
     /// `/auth/refresh` itself) may ever clear credentials.
     func refreshAccessToken() async -> RefreshOutcome {
         // Atomically claim or join the single in-flight refresh. The lock is
@@ -186,15 +195,16 @@ final class APIClient {
     /// Runs inside the single coalesced `refreshTask`, so `onRefreshFatal`
     /// fires at most once per refresh no matter how many callers joined.
     private func refreshWithBackoff() async -> RefreshOutcome {
+        let before = signOuts
         var outcome = await refreshOnce()
         var rung = 0
-        while case .transient = outcome, rung < Self.refreshRetryDelaysMs.count {
+        while case .transient = outcome, rung < Self.refreshRetryDelaysMs.count, before == signOuts {
             let delayMs = Self.refreshRetryDelaysMs[rung]
             rung += 1
             try? await Task.sleep(nanoseconds: Self.jitteredNanos(delayMs))
             outcome = await refreshOnce()
         }
-        if case .fatal = outcome { onRefreshFatal?() }
+        if case .fatal = outcome, before == signOuts { onRefreshFatal?() }
         return outcome
     }
 
@@ -203,8 +213,13 @@ final class APIClient {
     private func refreshOnce() async -> RefreshOutcome {
         struct RefreshResponse: Decodable { let accessToken: String }
         guard let url = URL(string: Config.apiBaseURL + "/auth/refresh") else { return .transient }
+        let before = signOuts
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        // Its cookies by hand: the jar would take the new one even after a
+        // sign-out, in place of the next one's.
+        req.httpShouldHandleCookies = false
+        req.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with: HTTPCookieStorage.shared.cookies(for: url) ?? [])
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         // Tighter than the session-wide 20 s: up to four attempts can run
         // behind one caller's 401, so the whole ladder has to stay inside the
@@ -222,8 +237,9 @@ final class APIClient {
             return .transient
         }
         guard let http = resp as? HTTPURLResponse else { return .transient }
-        // The only two answers that actually mean "this session is over".
-        if http.statusCode == 401 || http.statusCode == 403 { return .fatal }
+        // The only answer that actually means "this session is over". (Our
+        // server has no other for it: a 403 is something on the way.)
+        if http.statusCode == 401 { return .fatal }
         // 409 = a concurrent rotation won the race (or this is a retry of a
         // refresh whose response was lost and the server couldn't replay it);
         // 5xx = the api is restarting or a proxy answered for it. Both are
@@ -232,17 +248,48 @@ final class APIClient {
         // A 200 with an unreadable body means something interposed (proxy,
         // captive portal), not that the session died.
         guard let decoded = try? decoder.decode(RefreshResponse.self, from: data) else { return .transient }
-        token = decoded.accessToken
-        onTokenRefresh?(decoded.accessToken)
-        NotificationCenter.default.post(
-            name: APIClient.tokenRefreshedNotification, object: decoded.accessToken)
-        return .success
+        // Where a sign-out happens, too, so none can come in between.
+        return await MainActor.run {
+            guard before == signOuts else { return .transient }
+            let fields = http.allHeaderFields as? [String: String] ?? [:]
+            HTTPCookie.cookies(withResponseHeaderFields: fields, for: url).forEach(HTTPCookieStorage.shared.setCookie)
+            token = decoded.accessToken
+            onTokenRefresh?(decoded.accessToken)
+            NotificationCenter.default.post(
+                name: APIClient.tokenRefreshedNotification, object: decoded.accessToken)
+            return .success
+        }
     }
 
-    /// Whether an expired-token failure on this path is eligible for a
-    /// refresh-and-retry (auth endpoints themselves are not).
-    private func canRetryAfterRefresh(_ path: String, authorized: Bool, isRetry: Bool) -> Bool {
-        authorized && !isRetry && token != nil && !path.hasPrefix("/auth/")
+    /// Whether a request that was refused may be made again: its token had run
+    /// out, and whoever made it has a new one. (Not the auth endpoints'.)
+    private func mayRepeat(_ http: HTTPURLResponse, _ path: String, authorized: Bool, isRetry: Bool, since before: Int) async -> Bool {
+        guard http.statusCode == 401, authorized, !isRetry, token != nil, !path.hasPrefix("/auth/"), before == signOuts else {
+            return false
+        }
+        return await refreshAccessToken().isSuccess && before == signOuts
+    }
+
+    private static let signedOut = APIError(status: 0, message: "You signed out before this was done.")
+
+    /// The server's answer. One that comes after whoever asked has signed out
+    /// is nobody's.
+    private func answer(to req: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let before = signOuts
+        let (data, resp) = try await session.data(for: req)
+        guard before == signOuts else { throw Self.signedOut }
+        guard let http = resp as? HTTPURLResponse else { throw APIError(status: 0, message: "No HTTP response") }
+        return (data, http)
+    }
+
+    /// The end of the session here. What is still being read for it ends too:
+    /// nobody waits for it.
+    func signOut() {
+        signOuts += 1
+        token = nil
+        session.getAllTasks { running in
+            running.filter { $0.originalRequest?.httpMethod == "GET" }.forEach { $0.cancel() }
+        }
     }
 
     // ── Core request ────────────────────────────────────────────────────────
@@ -268,11 +315,12 @@ final class APIClient {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
+        let before = signOuts
         let data: Data
-        let resp: URLResponse
+        let http: HTTPURLResponse
         do {
-            (data, resp) = try await session.data(for: req)
-        } catch let err as URLError where !isRetry && Self.isStaleConnection(err.code) {
+            (data, http) = try await answer(to: req)
+        } catch let err as URLError where !isRetry && before == signOuts && Self.isStaleConnection(err.code) {
             // A stale pooled socket after a long background raises
             // .networkConnectionLost / .cannotConnectToHost; replaying the
             // request once on a fresh connection makes the very first
@@ -286,13 +334,9 @@ final class APIClient {
             // recipient saw it twice and got two notifications.
             return try await send(method, path, bodyData: bodyData, authorized: authorized, isRetry: true, onSuccess: onSuccess)
         }
-        guard let http = resp as? HTTPURLResponse else {
-            throw APIError(status: 0, message: "No HTTP response")
-        }
         // Access tokens are short-lived (15 min): a 401 usually just means
         // "expired" — refresh via the cookie and replay the request once.
-        if http.statusCode == 401, canRetryAfterRefresh(path, authorized: authorized, isRetry: isRetry),
-           await refreshAccessToken().isSuccess {
+        if await mayRepeat(http, path, authorized: authorized, isRetry: isRetry, since: before) {
             return try await send(method, path, bodyData: bodyData, authorized: authorized, isRetry: true, onSuccess: onSuccess)
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -303,7 +347,7 @@ final class APIClient {
                     ? "Enter your two-factor code."
                     : (Self.extractError(data) ?? "Request failed (\(http.statusCode))"),
                 requires2FA: needs2FA,
-                reason: Self.extractReason(data),
+                reason: reason(data),
                 code: Self.extractCode(data)
             )
         }
@@ -340,31 +384,30 @@ final class APIClient {
         return obj["requires2FA"] as? Bool == true
     }
 
-    /// Fire-and-mostly-forget for endpoints whose body we don't decode.
-    @discardableResult
-    /// `bearerOverride` pins the Authorization token for THIS call instead of
-    /// using `self.token`, and disables the 401→refresh retry. Used by logout's
-    /// teardown so it revokes the OLD session with the OLD token even after a
-    /// fast re-login has replaced `self.token` — and so it never refreshes a
-    /// dead session back into a live one (which would re-persist a token the
-    /// logout just deleted). `baseOverride` pins the SERVER the same way: the
-    /// old token must only ever go back to the server that issued it, even if
-    /// the user picks a different server while the teardown is in flight.
-    private func sendNoDecode(_ method: String, _ path: String, authorized: Bool = true, isRetry: Bool = false, bearerOverride: String? = nil, baseOverride: String? = nil) async -> Bool {
-        guard let url = URL(string: (baseOverride ?? Config.apiBaseURL) + path) else { return false }
+    /// Ask for somebody who isn't signed in here any more, with what is left
+    /// of their session. Somebody else may be signed in by now, so without the
+    /// cookie jar: it neither adds theirs nor loses it to the answer.
+    private func askAsStranger(_ method: String, _ url: String, _ headers: [String: String]) async -> Bool {
+        guard let url = URL(string: url) else { return false }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let bearer = bearerOverride ?? token
-        if authorized, let bearer { req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
-        guard let (_, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse else { return false }
-        if bearerOverride == nil, http.statusCode == 401,
-           canRetryAfterRefresh(path, authorized: authorized, isRetry: isRetry),
-           await refreshAccessToken().isSuccess {
-            return await sendNoDecode(method, path, authorized: authorized, isRetry: true)
-        }
+        req.httpShouldHandleCookies = false
+        req.allHTTPHeaderFields = headers
+        guard let (_, resp) = try? await session.data(for: req), let http = resp as? HTTPURLResponse else { return false }
         return (200..<300).contains(http.statusCode)
+    }
+
+    /// Whether the server knows now that this session is over.
+    func tellEnded(_ owed: OwedSignOuts.Owed) async -> Bool {
+        await askAsStranger("POST", owed.server + "/auth/logout", ["Cookie": "\(RefreshCookieStore.name)=\(owed.cookie)"])
+    }
+
+    /// Take whoever has just signed out of `server`, and had `token`, out of
+    /// their call.
+    func leaveCalls(voice: String?, stage: String?, token: String, server: String) async {
+        let theirs = ["Authorization": "Bearer \(token)"]
+        if let voice { _ = await askAsStranger("DELETE", server + "/channels/\(voice)/voice", theirs) }
+        if let stage { _ = await askAsStranger("POST", server + "/channels/\(stage)/stage/leave", theirs) }
     }
 
     /// Like `send` but ignores the (often empty) response body. Throws on
@@ -381,10 +424,9 @@ final class APIClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         if authorized, let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw APIError(status: 0, message: "No HTTP response") }
-        if http.statusCode == 401, canRetryAfterRefresh(path, authorized: authorized, isRetry: isRetry),
-           await refreshAccessToken().isSuccess {
+        let before = signOuts
+        let (data, http) = try await answer(to: req)
+        if await mayRepeat(http, path, authorized: authorized, isRetry: isRetry, since: before) {
             return try await sendVoid(method, path, bodyData: bodyData, authorized: authorized, isRetry: true)
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -409,10 +451,9 @@ final class APIClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         if authorized, let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw APIError(status: 0, message: "No HTTP response") }
-        if http.statusCode == 401, canRetryAfterRefresh(path, authorized: authorized, isRetry: isRetry),
-           await refreshAccessToken().isSuccess {
+        let before = signOuts
+        let (data, http) = try await answer(to: req)
+        if await mayRepeat(http, path, authorized: authorized, isRetry: isRetry, since: before) {
             return try await sendRawData(method, path, bodyData: bodyData, authorized: authorized, isRetry: true)
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -447,9 +488,18 @@ final class APIClient {
             if let m = obj["message"] as? String { return m }
             if let e = obj["error"] as? String { return e }
         }
-        // A proxy's page about a server that is away is no message.
+        // What a proxy says of a server that is away, a page or an object of
+        // its own, is no message.
         let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw?.isEmpty == false && raw?.hasPrefix("<") == false ? raw : nil
+        guard let raw, let first = raw.first, !"<{[".contains(first) else { return nil }
+        return raw
+    }
+
+    /// The refusal's reason. News of an encryption goes to whoever needs it.
+    private func reason(_ data: Data) -> String? {
+        let reason = Self.extractReason(data)
+        if reason == "encrypted" || reason == "supervised" { onEncryptionNews?() }
+        return reason
     }
 
     /// `{"error": {"details": {"reason": …}}}` (APIError.reason).
@@ -457,6 +507,7 @@ final class APIClient {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let e = obj["error"] as? [String: Any],
               let details = e["details"] as? [String: Any] else { return nil }
+        if details["supervisionRestricted"] as? String == "e2ee" { return "supervised" }
         return details["reason"] as? String
     }
 
@@ -524,7 +575,7 @@ final class APIClient {
     /// POST to an AUTHED endpoint that lives under `/auth/`, with a one-shot
     /// refresh-and-replay on 401.
     ///
-    /// `canRetryAfterRefresh` deliberately excludes every `/auth/` path (a
+    /// `mayRepeat` deliberately excludes every `/auth/` path (a
     /// login/refresh call must never recurse into a refresh). The device-login
     /// approval routes are the exception that proves the rule: they are
     /// ordinary authed endpoints that merely happen to sit under `/auth/`, and
@@ -563,7 +614,7 @@ final class APIClient {
     }
     /// [authed] Invalidate the active code (on leaving the quick-login screen).
     func cancelQuickLoginCode() async {
-        await sendNoDecode("POST", "/auth/quick-login/cancel")
+        try? await sendVoid("POST", "/auth/quick-login/cancel")
     }
     /// [public] Redeem a code on a logged-out device → a new session (same
     /// envelope as login; the server also Set-Cookies the refresh token).
@@ -604,10 +655,6 @@ final class APIClient {
             RegisterBody(email: email, username: username, displayName: displayName, password: password, dateOfBirth: dateOfBirth, code: code)
         )
         return try await send("POST", "/auth/register", bodyData: body, authorized: false)
-    }
-
-    func logout(bearer: String? = nil, base: String? = nil) async {
-        await sendNoDecode("POST", "/auth/logout", bearerOverride: bearer, baseOverride: base)
     }
 
     /// Single public profile. Includes `canMessage` (whether the viewer may
@@ -873,6 +920,7 @@ final class APIClient {
     ) async throws -> (Data, HTTPURLResponse) {
         var req = req
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let before = signOuts
         let probe = BodyBytesSentProbe(onProgress: onProgress.map { report in
             { @Sendable sent, expected in report(sent, expected, attempt) }
         })
@@ -880,7 +928,8 @@ final class APIClient {
         let resp: URLResponse
         do {
             (data, resp) = try await uploadSession.data(for: req, delegate: probe)
-        } catch let err as URLError where !isRetry && Self.isStaleConnection(err.code) && probe.totalSent == 0 {
+        } catch let err as URLError
+            where !isRetry && before == signOuts && Self.isStaleConnection(err.code) && probe.totalSent == 0 {
             // A socket that went stale across app suspension fails before the
             // body goes out — one transparent replay on a fresh connection (the
             // same replay send() does) so a resume-then-upload (e.g. a voice
@@ -902,11 +951,11 @@ final class APIClient {
             // a smaller body.
             throw APIError(status: 0, message: "The upload timed out. Check your connection, or try fewer or smaller files.")
         }
+        guard before == signOuts else { throw Self.signedOut }
         guard let http = resp as? HTTPURLResponse else { throw APIError(status: 0, message: "No HTTP response") }
         // Access tokens are short-lived (15 min) and a big upload can outlive
         // one: refresh via the cookie and replay once, exactly like send().
-        if http.statusCode == 401, canRetryAfterRefresh(path, authorized: true, isRetry: isRetry),
-           await refreshAccessToken().isSuccess {
+        if await mayRepeat(http, path, authorized: true, isRetry: isRetry, since: before) {
             // The whole body goes up again: the bar restarts from 0.
             onProgress?(0, Int64(req.httpBody?.count ?? 0), attempt + 1)
             return try await performUpload(req, path: path, isRetry: true, attempt: attempt + 1, onProgress: onProgress)
@@ -1483,12 +1532,12 @@ final class APIClient {
 
     /// Leave the given voice channel (idempotent).
     func leaveVoice(channelId: String) async {
-        await sendNoDecode("DELETE", "/channels/\(channelId)/voice")
+        try? await sendVoid("DELETE", "/channels/\(channelId)/voice")
     }
 
     /// Decline an incoming 1:1 DM call — ends the caller's session. Best-effort.
     func declineCall(channelId: String) async {
-        await sendNoDecode("POST", "/channels/\(channelId)/voice/decline")
+        try? await sendVoid("POST", "/channels/\(channelId)/voice/decline")
     }
 
     // ── Reactions ─────────────────────────────────────────────────────────
@@ -1560,7 +1609,7 @@ final class APIClient {
         guard (200..<300).contains(http.statusCode) else {
             throw APIError(
                 status: http.statusCode, message: Self.extractError(data) ?? "Upload failed (\(http.statusCode))",
-                reason: Self.extractReason(data))
+                reason: reason(data))
         }
         let wrap: MessageWrap = try decoder.decode(MessageWrap.self, from: data)
         return wrap.message
@@ -1607,7 +1656,7 @@ final class APIClient {
     /// Fire a typing notification (fire-and-forget). Server broadcasts
     /// TYPING_START to the channel; it self-expires client-side.
     func triggerTyping(channelId: String) async {
-        await sendNoDecode("POST", "/channels/\(channelId)/typing")
+        try? await sendVoid("POST", "/channels/\(channelId)/typing")
     }
 
     func listReadStates() async throws -> [ReadState] {
@@ -1639,12 +1688,6 @@ final class APIClient {
             if (error as? APIError)?.status == 503 { return .serverUnconfigured }
             return .failed
         }
-    }
-
-    /// Unregister an APNs device token (e.g. on logout). Best-effort.
-    func unregisterDeviceToken(token: String, bearer: String? = nil, base: String? = nil) async {
-        let encoded = token.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? token
-        await sendNoDecode("DELETE", "/users/@me/device-tokens/\(encoded)", bearerOverride: bearer, baseOverride: base)
     }
 
     // ── Profile ───────────────────────────────────────────────────────────
@@ -1958,13 +2001,22 @@ extension APIClient {
     }
 
     // ── Guild settings ────────────────────────────────────────────────────────
-    func reorderChannels(guildId: String, channels: [[String: Any]]) async throws {
+    /// Without those that this person can't manage: the server leaves them where they are.
+    func reorderChannels(guildId: String, channels: [[String: Any]]) async throws -> [Channel] {
         let body: [String: Any] = ["channels": channels]
         let data = try JSONSerialization.data(withJSONObject: body)
-        try await sendVoid("PATCH", "/guilds/\(guildId)/channels/positions", bodyData: data)
+        let wrap: ChannelsWrap = try await send("PATCH", "/guilds/\(guildId)/channels/positions", bodyData: data)
+        return wrap.channels
     }
 
-    // ── Guild folders ─────────────────────────────────────────────────────────
+    // ── The server bar ────────────────────────────────────────────────────────
+    func updateGuildOrder(_ ids: [String]) async throws -> [String] {
+        struct Wrap: Decodable { let guildOrder: [String] }
+        let data = try JSONEncoder().encode(["guildIds": ids])
+        let wrap: Wrap = try await send("PATCH", "/users/@me/guild-order", bodyData: data)
+        return wrap.guildOrder
+    }
+
     func updateGuildFolders(_ folders: [GuildFolder]) async throws -> [GuildFolder] {
         let body = ["folders": folders]
         let data = try JSONEncoder().encode(body)

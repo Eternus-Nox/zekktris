@@ -11,7 +11,12 @@ final class Session: ObservableObject {
     enum Phase { case loading, signedOut, signedIn }
 
     @Published var phase: Phase = .loading
-    @Published var currentUser: SelfUser? { didSet { cacheUser(currentUser) } }
+    @Published var currentUser: SelfUser? {
+        didSet {
+            cacheUser(currentUser)
+            if currentUser?.id != oldValue?.id { startServerBar() }
+        }
+    }
     @Published var authError: String?
     @Published var busy = false
     /// True once a login returned `requires2FA` — the password was accepted
@@ -81,11 +86,12 @@ final class Session: ObservableObject {
         // Also persists rotated access tokens + cookie (StoredCredentials).
         StoredCredentials.prepare(api)
         // The ONLY path that may end the session. APIClient calls this when
-        // /auth/refresh itself answered 401/403 — the refresh token is revoked
+        // /auth/refresh itself answered 401 — the refresh token is revoked
         // or expired and no retry will bring it back. Everything else (offline,
         // 20s timeout, 5xx mid-deploy, the 409 a concurrent rotation returns)
         // comes back `.transient` and must leave the keychain and the refresh
         // cookie exactly where they are.
+        tellEnded()
         api.onRefreshFatal = { [weak self] in
             Task { @MainActor in
                 // A fast re-login can land while a doomed refresh is still in
@@ -120,7 +126,10 @@ final class Session: ObservableObject {
         // five seconds later. A genuinely dead refresh token now arrives via
         // `onRefreshFatal` above; anything else keeps the session (we're
         // already signed in off the cached user).
-        currentUser = (try? await api.getMe()) ?? currentUser
+        if let me = try? await api.getMe() {
+            followServerBar(ServerBar(guildOrder: me.guildOrder, guildFolders: me.guildFolders))
+            currentUser = me
+        }
     }
 
     func login(email: String, password: String, code: String? = nil) async {
@@ -283,9 +292,37 @@ final class Session: ObservableObject {
         do { try await api.deletePasskey(id: id, currentPassword: currentPassword); return true } catch { return false }
     }
 
+    /// The sessions that ended here and the server hasn't heard of yet.
+    private let owed = OwedSignOuts(
+        load: { KeychainStore().get("zk.endedSessions") },
+        save: { ended in
+            if let ended { KeychainStore().set(ended, for: "zk.endedSessions") } else { KeychainStore().delete("zk.endedSessions") }
+        },
+        tell: { await APIClient.shared.tellEnded($0) }
+    )
+
+    /// Until it knows, it also takes this phone for theirs, and refuses to
+    /// send anybody else's pushes to it.
+    @discardableResult
+    func tellEnded() -> Task<Void, Never>? {
+        owed.settle {
+            PushManager.shared.registerWithServerIfPossible()
+            VoipPushHandler.shared.registerWithServerIfPossible()
+        }
+    }
+
+    /// Signed out at once. The server, which may be slow or out of reach,
+    /// hears of it behind that.
     func logout() {
+        let server = Config.apiBaseURL, token = api.token
+        let store = AppStore.shared
+        let (voice, stage) = (store?.voiceChannelId, store?.stageChannelId ?? store?.joiningStageId)
+        api.signOut()
         keychain.delete(tokenKey)
-        RefreshCookieStore.clear()
+        if let cookie = RefreshCookieStore.take() { owed.add(cookie: cookie, server: server) }
+        PushManager.shared.signedOut()
+        VoipPushHandler.shared.signedOut()
+        if let id = currentUser?.id { UserDefaults.standard.removeObject(forKey: unsavedBarKey(id)) }
         currentUser = nil
         phase = .signedOut
         // The lock gates a SIGNED-IN session; a leftover armed lock would flash
@@ -293,41 +330,13 @@ final class Session: ObservableObject {
         locked = false
         unlockError = nil
         sawBackground = false
-        // Snapshot the token to revoke with, then drop it from the client
-        // IMMEDIATELY. The teardown below makes up to three network calls
-        // that can stall for many seconds; if the user signs back in
-        // (password autofill makes this a few seconds) while they're in
-        // flight, the OLD code read `api.token` at execution time and
-        // revoked the NEW session, then nil'd the new token and deleted its
-        // refresh cookie — leaving the just-signed-in user broken. We now
-        // revoke with the captured OLD token and never touch the new one.
-        let oldToken = api.token
-        // …and the server it belongs to, so a server switch made while these
-        // calls are in flight can't send the old token somewhere else.
-        let oldBase = Config.apiBaseURL
-        api.token = nil
-        Task { [api] in
-            guard let oldToken else { return }
-            // Unregister push tokens FIRST, then revoke — all pinned to the
-            // OLD token (bearerOverride also disables refresh-retry so a 401
-            // can't resurrect + re-persist a dead session). Best-effort.
-            if let t = PushManager.shared.apnsTokenHex {
-                await api.unregisterDeviceToken(token: t, bearer: oldToken, base: oldBase)
-            }
-            if let t = VoipPushHandler.shared.voipTokenHex {
-                await api.unregisterDeviceToken(token: t, bearer: oldToken, base: oldBase)
-            }
-            await api.logout(bearer: oldToken, base: oldBase)
-            // The server clears the refresh cookie on logout; mirror it
-            // locally in case the request didn't land — but ONLY if we're
-            // still signed out. A re-login during these in-flight calls set
-            // api.token non-nil via persist(); deleting cookies then would
-            // wipe the fresh refresh cookie and break the new session.
-            if api.token == nil, let url = URL(string: oldBase) {
-                for cookie in HTTPCookieStorage.shared.cookies(for: url) ?? [] {
-                    HTTPCookieStorage.shared.deleteCookie(cookie)
-                }
-            }
+        // Also if they leave the app at once.
+        let hold = BackgroundHold("sign out")
+        Task {
+            // Before the server ends the token with the session.
+            if let token { await api.leaveCalls(voice: voice, stage: stage, token: token, server: server) }
+            await tellEnded()?.value
+            hold.end()
         }
     }
 
@@ -418,33 +427,84 @@ final class Session: ObservableObject {
         } catch { return message(for: error) }
     }
 
-    // MARK: Guild folders
+    // MARK: Server bar
 
-    var guildFolders: [GuildFolder] { currentUser?.guildFolders ?? [] }
+    /// As it is shown: the account's, with what was changed here and isn't saved yet.
+    var serverBar: ServerBar { accountBar.changed(by: unsavedBar) }
+    var guildFolders: [GuildFolder] { serverBar.guildFolders ?? [] }
 
-    /// The change before the next one. Two quick ones would both start from
-    /// the same list, and the second would undo the first.
-    private var folderChange: Task<String?, Never>?
-
-    /// Change the folders and save them. Returns an error string on failure.
-    func changeFolders(_ change: @escaping ([GuildFolder]) -> [GuildFolder]) async -> String? {
-        let before = folderChange
-        let this = Task { () -> String? in
-            _ = await before?.value
-            guard let who = currentUser?.id else { return nil }
-            do {
-                let saved = try await api.updateGuildFolders(change(guildFolders))
-                if currentUser?.id == who { currentUser?.guildFolders = saved }
-                return nil
-            } catch { return message(for: error) }
+    /// As the server has it, for all we know.
+    private var accountBar: ServerBar {
+        get { ServerBar(guildOrder: currentUser?.guildOrder, guildFolders: currentUser?.guildFolders) }
+        set {
+            guard var me = currentUser, newValue != accountBar else { return }
+            me.guildOrder = newValue.guildOrder
+            me.guildFolders = newValue.guildFolders
+            currentUser = me
         }
-        folderChange = this
-        return await this.value
+    }
+    @Published private var unsavedBar = ServerBar()
+    private var barSaver: ServerBarSaver?
+
+    /// Changes the bar, at once on screen. Gives the server's reason if it refuses.
+    @discardableResult
+    func changeServerBar(_ change: ServerBar) -> Task<String?, Never>? { barSaver?.save(change) }
+
+    /// What the server says of the bar: on connecting, or when it was changed
+    /// (on this device too). What waits here is sent now, unless the account's
+    /// has been changed since.
+    func followServerBar(_ bar: ServerBar) {
+        barSaver?.follow(bar.without(accountBar))
+        accountBar = accountBar.changed(by: bar)
+        barSaver?.save()
     }
 
-    /// The folders as the server has them (changed on another device).
-    func followFolders(_ folders: [GuildFolder]) {
-        if currentUser != nil, folders != guildFolders { currentUser?.guildFolders = folders }
+    private func unsavedBarKey(_ id: String) -> String { "zk.unsavedServerBar.\(id)" }
+
+    /// Someone is signed in, or nobody is any more.
+    private func startServerBar() {
+        barSaver?.stop()
+        barSaver = nil
+        unsavedBar = ServerBar()
+        guard let id = currentUser?.id else { return }
+        let defaults = UserDefaults.standard
+        var kept = defaults.data(forKey: unsavedBarKey(id)).flatMap { try? JSONDecoder().decode(UnsavedServerBar.self, from: $0) }
+            ?? UnsavedServerBar()
+        // Until build 17 each device had an order of its own. It becomes the
+        // account's if that has none.
+        if let old = defaults.stringArray(forKey: "zk.guildOrder") {
+            if !old.isEmpty, currentUser?.guildOrder == nil { kept.change.guildOrder = old }
+            defaults.removeObject(forKey: "zk.guildOrder")
+        }
+        keepUnsaved(kept, of: id)
+        barSaver = ServerBarSaver(
+            kept: kept,
+            keep: { [weak self] in self?.keepUnsaved($0, of: id) },
+            send: { [weak self] in await self?.sendServerBar($0, of: id) ?? .notReached })
+    }
+
+    private func keepUnsaved(_ kept: UnsavedServerBar, of id: String) {
+        unsavedBar = kept.change
+        if !kept.change.isEmpty, let data = try? JSONEncoder().encode(kept) {
+            UserDefaults.standard.set(data, forKey: unsavedBarKey(id))
+        } else {
+            UserDefaults.standard.removeObject(forKey: unsavedBarKey(id))
+        }
+    }
+
+    private func sendServerBar(_ part: ServerBar, of id: String) async -> ServerBarSaver.Outcome {
+        guard currentUser?.id == id else { return .notReached }
+        let before = accountBar
+        do {
+            var saved = ServerBar()
+            if let order = part.guildOrder { saved.guildOrder = try await api.updateGuildOrder(order) }
+            if let folders = part.guildFolders { saved.guildFolders = try await api.updateGuildFolders(folders) }
+            // Where the gateway had news meanwhile, it knows what came last.
+            if currentUser?.id == id { accountBar = accountBar.changed(by: saved).changed(by: accountBar.without(before)) }
+            return .saved
+        } catch let error as APIError where (400..<500).contains(error.status) && ![401, 408, 429].contains(error.status) {
+            return .refused(error.code == nil ? "Couldn't save it." : error.message)
+        } catch { return .notReached }
     }
 
     /// How to treat the custom-status auto-clear time on save:
@@ -577,6 +637,8 @@ final class Session: ObservableObject {
         // Snapshot the fresh refresh cookie login just set, so the session
         // survives an app kill.
         RefreshCookieStore.capture()
+        // The server can be reached again, if it couldn't before.
+        tellEnded()
     }
 
     // MARK: Biometric lock
@@ -848,16 +910,19 @@ enum StoredCredentials {
 /// refreshes. The cookie never touches a response body (stays httpOnly), so its
 /// protection is preserved. Mirrors the Android "flush cookies on pause" fix.
 enum RefreshCookieStore {
+    static let name = "zekktris_refresh"
     private static let storageKey = "zk.refreshCookie"
-    private static let cookieName = "zekktris_refresh"
     private static let keychain = KeychainStore()
+
+    /// The one in the jar, of the server in use.
+    private static var inUse: HTTPCookie? {
+        URL(string: Config.apiBaseURL + "/auth/refresh")
+            .flatMap { HTTPCookieStorage.shared.cookies(for: $0) }?.first { $0.name == name }
+    }
 
     /// Snapshot the current refresh cookie (if any) to the Keychain.
     static func capture() {
-        guard let cookie = (HTTPCookieStorage.shared.cookies ?? [])
-                .first(where: { $0.name == cookieName }),
-              let props = cookie.properties
-        else { return }
+        guard let props = inUse?.properties else { return }
         let stringKeyed = Dictionary(uniqueKeysWithValues: props.map { ($0.key.rawValue, $0.value) })
         guard let data = try? PropertyListSerialization.data(
             fromPropertyList: stringKeyed, format: .binary, options: 0)
@@ -882,7 +947,11 @@ enum RefreshCookieStore {
         }
     }
 
-    static func clear() {
+    /// Out of the jar and the Keychain, for good.
+    static func take() -> String? {
         keychain.delete(storageKey)
+        guard let cookie = inUse else { return nil }
+        HTTPCookieStorage.shared.deleteCookie(cookie)
+        return cookie.value
     }
 }

@@ -14,67 +14,85 @@ import UIKit
 /// message arrives back via the gateway when the app is (or next becomes)
 /// running, so there's no optimistic UI to manage here.
 enum QuickReply {
-    /// Post `text` to `channelId`. For an encrypted conversation the text is
-    /// encrypted on-device first with the per-DM key from the Keychain. If that
-    /// key isn't present (the conversation is locked on this device) we do NOT
-    /// send plaintext into an encrypted channel — we surface a local
-    /// notification asking the user to open the app instead.
+    /// Post `text` to `channelId` (`deliver`).
     static func send(channelId: String, text: String, isE2EE: Bool) async {
         // The notification reply field has no success/failure channel of its
-        // own, so a failure becomes a local notification. Siri, which calls
-        // `deliver` directly, speaks the reason instead.
-        switch await deliver(channelId: channelId, text: text, isE2EE: isE2EE) {
+        // own, so a failure becomes a local notification, and what was typed
+        // is in the chat's text box. Siri, which calls `deliver` directly,
+        // speaks the reason instead.
+        let nonce = UUID().uuidString
+        switch await deliver(channelId: channelId, text: text, isE2EE: isE2EE, nonce: nonce) {
         case .sent, .empty:
             break
-        case .needsApp(let why), .failed(let why):
-            await notify(channelId: channelId, why)
+        case .signedOut:
+            await notify(channelId: channelId, "Open Zekktris to reply.")
+        case .failed(let why):
+            await giveBack(text.trimmingCharacters(in: .whitespacesAndNewlines), nonce, to: channelId)
+            await notify(channelId: channelId, why + " What you wrote is in the chat's text box.")
         }
     }
 
-    /// Why a reply did not go out, in words a caller can show or speak.
+    /// To the chat's composer, which may be on screen.
+    @MainActor
+    private static func giveBack(_ text: String, _ nonce: String, to channelId: String) {
+        // It may have landed even so: Send, unchanged, is a retry.
+        let resend = ComposerResend(nonce: nonce, channelId: channelId, text: text, attachmentIds: [], replyToId: nil)
+        if let store = AppStore.shared {
+            store.giveBack(text, [], resend, to: channelId)
+        } else {
+            ChatDrafts.giveBack(text, for: channelId)
+            ChatDrafts.remember(resend, for: channelId)
+        }
+    }
+
     enum Outcome: Equatable {
         case sent
         /// Nothing to send.
         case empty
-        /// Only the app can proceed — signed out here, or the conversation is
-        /// locked on this device. Never a reason to fall back to plaintext.
-        case needsApp(String)
+        /// No session here to send it with.
+        case signedOut
+        /// Why, in words a caller can show or speak.
         case failed(String)
     }
 
     /// The send itself. Shared by the notification reply and by Siri, so both
     /// refuse a locked encrypted conversation the same way rather than each
-    /// re-deriving that rule.
+    /// re-deriving that rule. Never a fall back to plaintext.
+    ///
+    /// Whether it is encrypted, and with which key, the server's DM list says:
+    /// a notification, or what the app has written down for Siri, can be from
+    /// before the other side turned encryption on. `isE2EE`, what the caller
+    /// has heard (nil: nothing), counts where the chat isn't in that list: a
+    /// server's channel.
     ///
     /// `notARead`: Siri / Shortcuts pass true — nothing of the conversation
     /// was on screen, so the send must not start the countdown of a
     /// disappearing message the user hasn't seen. The notification reply
     /// leaves it false: the notification showed the message being answered.
-    static func deliver(channelId: String, text: String, isE2EE: Bool, notARead: Bool = false) async -> Outcome {
+    static func deliver(
+        channelId: String, text: String, isE2EE: Bool?,
+        nonce: String = UUID().uuidString, notARead: Bool = false
+    ) async -> Outcome {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
-
-        guard let api = restoredAPI() else {
-            return .needsApp("Open Zekktris to reply.")
-        }
-
-        var wire = trimmed
-        if isE2EE {
-            guard let key = e2eeKey(forChannel: channelId) else {
-                return .needsApp("Unlock this conversation in Zekktris to reply.")
-            }
-            guard let enc = E2EE.encrypt(trimmed, key: key) else {
-                return .failed("Couldn't encrypt your reply.")
-            }
-            wire = enc
-        }
-
+        guard let api = restoredAPI() else { return .signedOut }
+        let before = api.signOuts
         do {
-            _ = try await api.sendMessage(
-                channelId: channelId, content: wire, nonce: UUID().uuidString, notARead: notARead)
+            let dm = try await api.listDMs().first { $0.id == channelId }
+            var key: Data?
+            if dm?.isE2EE ?? isE2EE ?? true {
+                key = E2EE.pickKey(from: storedKeys(), channelId: channelId, verifier: dm?.e2eeVerifier)
+                if key == nil { throw NotSent("Unlock this conversation in Zekktris first.") }
+            } else if isE2EE == true {
+                throw NotSent("This conversation isn't encrypted any more, so your message wasn't sent.")
+            }
+            let wire = try Sealing.seal(trimmed, with: key)
+            guard api.signOuts == before else { return .signedOut }
+            _ = try await api.sendMessage(channelId: channelId, content: wire, nonce: nonce, notARead: notARead)
             return .sent
         } catch {
-            return .failed("Couldn't send your reply — tap to open Zekktris.")
+            guard api.signOuts == before else { return .signedOut }
+            return .failed((error as? NotSent)?.errorDescription ?? "Your message couldn't be sent.")
         }
     }
 
@@ -118,20 +136,10 @@ enum QuickReply {
         return api.token?.isEmpty == false ? api : nil
     }
 
-    /// Per-DM E2EE key by channel id, without needing the signed-in user id (a
-    /// background launch may not have it). Tries the shared app-group keychain
-    /// first, then the app's default group, matching the channel suffix of the
-    /// `e2ee.<userId>.<channelId>` account. Mirrors the extension's lookup.
-    private static func e2eeKey(forChannel channelId: String) -> Data? {
-        let suffix = ".\(channelId)"
-        for store in [KeychainStore(accessGroup: AppGroupConfig.identifier), KeychainStore()] {
-            for (account, b64) in store.allValues(prefix: "e2ee.") where account.hasSuffix(suffix) {
-                if let bytes = Data(base64Encoded: b64), bytes.count == E2EE.keyBytes {
-                    return bytes
-                }
-            }
-        }
-        return nil
+    /// The per-DM keys: the shared app-group keychain's first, then those in
+    /// the app's default group.
+    private static func storedKeys() -> [(account: String, value: String)] {
+        [KeychainStore(accessGroup: AppGroupConfig.identifier), KeychainStore()].flatMap { $0.allValues(prefix: "e2ee.") }
     }
 
     /// The notification reply field (and Poke back) gives no success/failure

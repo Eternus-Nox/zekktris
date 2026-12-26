@@ -80,20 +80,15 @@ final class ShareRulesTests: XCTestCase {
             ("e2ee.me.55", current.base64EncodedString()),
             ("e2ee.me.56", stale.base64EncodedString()),
         ]
-        XCTAssertEqual(ShareRules.pickKey(entries: entries, channelId: "55", userId: "me",
-                                          verifier: verifier, verifierOf: E2EE.verifier(forKey:)), current)
+        XCTAssertEqual(E2EE.pickKey(from: entries, channelId: "55", userId: "me", verifier: verifier), current)
         // No user id: the channel suffix, skipping a stale key for one that fits.
-        XCTAssertEqual(ShareRules.pickKey(entries: entries, channelId: "55", userId: nil,
-                                          verifier: verifier, verifierOf: E2EE.verifier(forKey:)), current)
+        XCTAssertEqual(E2EE.pickKey(from: entries, channelId: "55", userId: nil, verifier: verifier), current)
         // Only a key from before a re-key: locked, never encrypted with it.
-        XCTAssertNil(ShareRules.pickKey(entries: entries, channelId: "56", userId: "me",
-                                        verifier: verifier, verifierOf: E2EE.verifier(forKey:)))
+        XCTAssertNil(E2EE.pickKey(from: entries, channelId: "56", userId: "me", verifier: verifier))
         // No such channel; and a suffix must be a whole channel id.
-        XCTAssertNil(ShareRules.pickKey(entries: entries, channelId: "5", userId: "me",
-                                        verifier: nil, verifierOf: E2EE.verifier(forKey:)))
+        XCTAssertNil(E2EE.pickKey(from: entries, channelId: "5", userId: "me", verifier: nil))
         // Garbage is skipped.
-        XCTAssertNil(ShareRules.pickKey(entries: [("e2ee.me.9", "not base64")], channelId: "9", userId: "me",
-                                        verifier: nil, verifierOf: E2EE.verifier(forKey:)))
+        XCTAssertNil(E2EE.pickKey(from: [("e2ee.me.9", "not base64")], channelId: "9", userId: "me", verifier: nil))
     }
 
     /// What the sheet sends for an encrypted DM decrypts with that DM's key,
@@ -260,6 +255,7 @@ final class ShareRulesTests: XCTestCase {
         let decoded = try JSONDecoder().decode(
             ShareOutboxRecord.self, from: JSONSerialization.data(withJSONObject: json))
         XCTAssertNil(decoded.nonce)
+        XCTAssertNil(decoded.stagedPayload()?["of"])
         XCTAssertEqual(decoded.sessionId, original.sessionId)
         XCTAssertEqual(decoded.keptFiles, ["a"])
         XCTAssertEqual(decoded.text, "hi")
@@ -274,8 +270,9 @@ final class ShareRulesTests: XCTestCase {
         let record = ShareOutboxRecord(
             sessionId: ShareHandoff.sessionPrefix + "abc", channelId: "10", channelName: "Sam",
             keptFiles: ["a", "b"], text: "look", bodyFile: "abc.body", workDir: "work-abc",
-            createdAt: at, nonce: "6F9619FF-8B86-D011-B42D-00C04FC964FF")
+            createdAt: at, nonce: "6F9619FF-8B86-D011-B42D-00C04FC964FF", userId: "7")
         let payload = try XCTUnwrap(record.stagedPayload(at: at))
+        XCTAssertEqual(payload["of"] as? String, "7", "the next person's composer doesn't take it")
         XCTAssertEqual(payload["nonce"] as? String, "6F9619FF-8B86-D011-B42D-00C04FC964FF")
         XCTAssertEqual(payload["channelId"] as? String, "10")
         XCTAssertEqual(payload["text"] as? String, "look")

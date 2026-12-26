@@ -135,6 +135,9 @@ final class TransferProgressTests: XCTestCase {
     }
 
     func testUploadStatus() {
+        XCTAssertEqual(TransferText.uploadStatus(.loading(3, 10), sent: 0, total: 0), "Loading 3/10…")
+        XCTAssertEqual(TransferText.uploadStatus(.loading(0, 1), sent: 0, total: 0), "Loading…")
+        XCTAssertEqual(TransferText.uploadStatus(.waiting, sent: 0, total: 0), "Waiting…")
         XCTAssertEqual(TransferText.uploadStatus(.preparing(nil), sent: 0, total: 0), "Preparing…")
         XCTAssertEqual(TransferText.uploadStatus(.preparing(0.355), sent: 0, total: 0), "Preparing 35%…")
         XCTAssertEqual(TransferText.uploadStatus(.encrypting(2, 3), sent: 0, total: 0), "Encrypting 2/3…")

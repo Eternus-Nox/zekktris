@@ -112,33 +112,6 @@ struct MessageListView: View {
     }
 
     @State private var draft = ""
-
-    /// Per-channel draft persistence.
-    ///
-    /// `draft` is view state, so it died with the view: closing the app — or just
-    /// backing out of a chat — threw away whatever was half-typed. Drafts are
-    /// saved per channel and restored on open, the way every messaging app
-    /// behaves.
-    ///
-    /// UserDefaults rather than the keychain or a file: a draft is small, local,
-    /// and not a secret the app is responsible for beyond the device. Note this
-    /// means a draft in an E2EE channel is stored in plaintext on-device, which
-    /// is the same exposure as the keyboard's own autocorrect history — but say
-    /// it out loud rather than let it be discovered later.
-    private static let draftStoreKey = "zk.drafts.v1"
-
-    private static func loadDraft(_ channelId: String) -> String {
-        (UserDefaults.standard.dictionary(forKey: draftStoreKey)?[channelId] as? String) ?? ""
-    }
-
-    /// Saving an EMPTY draft removes the entry rather than storing "", so the
-    /// dictionary can't grow one dead key per channel ever visited.
-    private static func saveDraft(_ text: String, for channelId: String) {
-        var all = UserDefaults.standard.dictionary(forKey: draftStoreKey) as? [String: String] ?? [:]
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { all.removeValue(forKey: channelId) } else { all[channelId] = text }
-        UserDefaults.standard.set(all, forKey: draftStoreKey)
-    }
     // Plain @State (not @FocusState) because the composer is now a UITextView
     // representable (ComposerTextView) that bridges focus through this binding
     // — see its Coordinator. Image paste needs the UITextView; @FocusState
@@ -156,10 +129,10 @@ struct MessageListView: View {
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
     /// The attach menu's "File" entry (any document, via the system Files
-    /// picker). See addPickedFiles.
+    /// picker).
     @State private var showFileImporter = false
     @State private var showCamera = false
-    @State private var pendingAttachments: [PendingAttachment] = []
+    @StateObject private var attachments = ComposerAttachments()
     /// A send that may already be on the server, which Send repeats with its
     /// nonce while the composer holds it unchanged: a share the share sheet
     /// couldn't finish, or the picks a failed attachment send put back.
@@ -167,6 +140,7 @@ struct MessageListView: View {
     @State private var showPollSheet = false
     @State private var showStickers = false
     @State private var showSchedule = false
+    @State private var isScheduling = false
     @State private var showEmojiPicker = false
     @StateObject private var recorder = VoiceRecorder()
     @State private var showSearch = false
@@ -945,8 +919,21 @@ struct MessageListView: View {
             // Restore whatever was half-typed here. Only when the composer is
             // empty, so a draft can't clobber text the user is already entering
             // (this fires again on returning from a sheet).
-            if draft.isEmpty { draft = Self.loadDraft(channel.id) }
+            if draft.isEmpty { draft = ChatDrafts.of(channel.id) }
+            takeUnsent()
+            takeRecording()
             takePendingShare()
+        }
+        .onDisappear { store.keep(attachments, resend, recorder, of: channel) }
+        // Closed and opened again in one go (its server was tapped once more,
+        // say), the page has never gone: it doesn't appear again.
+        .onChange(of: store.selectedChannel == nil) { _, isClosed in
+            if isClosed, store.isShowingMessages(of: channel) { store.openChannel(channel) }
+        }
+        .onChange(of: store.unsent[channel.id]?.id) { _, _ in takeUnsent() }
+        .onChange(of: waitingRecording) { _, _ in takeRecording() }
+        .onChange(of: gotThere?.id) { _, _ in
+            if let sent = gotThere { drop(sent) }
         }
         // A share can arrive while this conversation is already open.
         .onChange(of: store.pendingShare?.id) { _, _ in takePendingShare() }
@@ -959,7 +946,7 @@ struct MessageListView: View {
         // Persist on every keystroke rather than on disappear: the app can be
         // killed from the switcher without any teardown callback running, which
         // is exactly the "closed the app" case this is meant to survive.
-        .onChange(of: draft) { _, text in Self.saveDraft(text, for: channel.id) }
+        .onChange(of: draft) { _, text in ChatDrafts.save(text, for: channel.id) }
         // Swipe-back is handled at the navigation container (MainView.compactNav)
         // so the page can follow the finger and reveal the screen behind it.
         // `spacing: 0` is load-bearing, not tidying. Without it SwiftUI
@@ -1713,7 +1700,7 @@ struct MessageListView: View {
     /// doesn't count, nor holds a drop back for the rest of the open.
     private var olderPageOnItsWay: Bool {
         guard let from = scrollClock.prependFromId else { return false }
-        return store.loadingOlder || store.messages.first?.id == from
+        return store.loadingOlder || store.oldestId == from
     }
 
     /// listCameToRest once the reader has let go of the list, polled on the
@@ -1936,9 +1923,9 @@ struct MessageListView: View {
     }
 
     /// Ours, and sent from this device: our placeholder, or a send echoing
-    /// its nonce (a sticker, voice note or poll has no placeholder; fetched
-    /// before its own answer it has no nonce either, so any row of ours counts
-    /// while one is on its way). What we send from another device, a webhook's
+    /// its nonce (a sticker, voice note or poll has no placeholder; an older
+    /// server's page doesn't say its nonce either, so any such row of ours
+    /// counts while one is on its way). What we send from another device, a webhook's
     /// post and a scheduled message come under our name too, but nobody sent
     /// them here: they arrive like anyone's, and don't take a reader who is up
     /// in the history down with them.
@@ -1950,7 +1937,7 @@ struct MessageListView: View {
         guard let me = store.currentUserId else { return false }
         if ZekkPet.isNotice(m) { return m.metadata?.actorId == me }
         return (m.authorId ?? m.author?.id) == me && m.webhookId == nil
-            && (m.sendState != nil
+            && (m.sendState == "sending"
                 || m.nonce.map(store.sentHere.contains) ?? (store.sendsWithoutPlaceholder > 0))
     }
 
@@ -2137,7 +2124,7 @@ struct MessageListView: View {
               // A jump just landed: until the reader scrolls up (or is back
               // at the bottom). See ScrollClock.pagingHeldForJump.
               !scrollClock.pagingHeldForJump,
-              let oldest = store.messages.first?.id,
+              let oldest = store.oldestId,
               oldest != scrollClock.stalledAtId else { return }
         // The reading can be the one an older page's own layout left: taken
         // before the page's place was held (holdPlaceForPrepend moves the
@@ -2190,7 +2177,7 @@ struct MessageListView: View {
     /// stall has passed, and their next return to the top should simply try
     /// again. `stall: false` for one that was never asked.
     private func olderRequestBroughtNothing(from: String, stall: Bool = true) {
-        guard scrollClock.prependFromId == from, store.messages.first?.id == from else { return }
+        guard scrollClock.prependFromId == from, store.oldestId == from else { return }
         scrollClock.prependFromId = nil
         if stall, nearTop {
             scrollClock.stalledAtId = from
@@ -3140,7 +3127,7 @@ struct MessageListView: View {
 
     private var composer: some View {
         VStack(spacing: 8) {
-            if let replying = store.replyingTo {
+            if store.replyingTo != nil {
                 HStack(spacing: 8) {
                     Image(systemName: "arrowshape.turn.up.left.fill")
                         .font(.system(size: 12))
@@ -3148,7 +3135,7 @@ struct MessageListView: View {
                     Text("Replying to")
                         .font(.zkSans(13))
                         .foregroundColor(Theme.ink3)
-                    Text(replying.author?.name ?? "Unknown")
+                    Text(store.replyingToName ?? "a message")
                         .font(.zkSans(13, weight: .semibold))
                         .foregroundColor(Theme.ink2)
                         .lineLimit(1)
@@ -3166,39 +3153,11 @@ struct MessageListView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             // ("is typing…" is no longer a line in here: see typingPill.)
-            if !pendingAttachments.isEmpty {
+            if !attachments.all.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(pendingAttachments) { att in
-                            ZStack(alignment: .topTrailing) {
-                                if let preview = att.preview {
-                                    Image(uiImage: preview)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 56, height: 56)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                                } else {
-                                    // Video / non-image: icon placeholder (we
-                                    // don't decode a video frame for the chip).
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 8).fill(Theme.bg3)
-                                        Image(systemName: att.isVideo ? "video.fill" : "doc.fill")
-                                            .font(.system(size: 18))
-                                            .foregroundColor(Theme.ink2)
-                                    }
-                                    .frame(width: 56, height: 56)
-                                }
-                                Button {
-                                    pendingAttachments.removeAll { $0.id == att.id }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 18))
-                                        .symbolRenderingMode(.palette)
-                                        .foregroundStyle(.white, .black.opacity(0.55))
-                                }
-                                .offset(x: 6, y: -6)
-                            }
-                            .frame(width: 56, height: 56)
+                        ForEach(attachments.all) { attachment in
+                            PendingAttachmentTile(attachment: attachment) { attachments.remove(attachment) }
                         }
                     }
                     // The × sits 6pt up and 6pt right of its chip, and the
@@ -3217,16 +3176,18 @@ struct MessageListView: View {
             if recorder.recording || recorder.recordingComplete {
                 VoiceRecorderBar(
                     recorder: recorder,
-                    onSend: { url, dur, wf in
+                    onSend: {
                         // The bar holds the recording until this answers: a
                         // failed send leaves it there to try again.
-                        let rec = recorder
+                        let rec = recorder, sender = store.currentUserId
+                        guard let take = rec.beginSend(replyToId: store.replyingTo?.id) else { return }
                         Task {
-                            let sent = await store.sendVoiceMessage(fileURL: url, duration: dur, waveform: wf, in: channel)
-                            rec.sendFinished(sent)
+                            let sent = await store.sendVoiceMessage(take, in: channel)
+                            rec.sendFinished(sent, mayRepeat: store.mayResend(take.nonce))
+                            guard rec.isLeft, let kept = rec.leave(keepingAll: false) else { return }
+                            if store.currentUserId == sender { store.giveBack(kept, to: channel.id) } else { kept.drop() }
                         }
-                    },
-                    onCancel: {}
+                    }
                 )
             } else {
             HStack(alignment: .bottom, spacing: 8) {
@@ -3256,12 +3217,14 @@ struct MessageListView: View {
                             Button { showPhotoPicker = true } label: {
                                 Label("Photo or video", systemImage: "photo")
                             }
+                            .disabled(attachments.room == 0)
                             // Live camera capture (hidden on Simulator / camera-less
                             // devices). Sends through the same attachment path.
                             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                                 Button { showCamera = true } label: {
                                     Label("Take photo", systemImage: "camera")
                                 }
+                                .disabled(attachments.room == 0)
                             }
                             // Any document (PDF, zip, audio, a photo or video kept
                             // in Files…). Web and Android always had a file
@@ -3269,6 +3232,7 @@ struct MessageListView: View {
                             Button { showFileImporter = true } label: {
                                 Label("File", systemImage: "doc")
                             }
+                            .disabled(attachments.room == 0)
                         }
                         // (Pasting an image is now done straight from the iOS
                         // keyboard — the composer field intercepts an image
@@ -3292,6 +3256,7 @@ struct MessageListView: View {
                             .font(.system(size: 17))
                             .foregroundColor(Theme.ink2)
                             .frame(width: 28, height: 32)
+                            .accessibilityLabel("Attach")
                     }
                     .menuOrder(.fixed)
 
@@ -3307,20 +3272,19 @@ struct MessageListView: View {
                             .font(.system(size: 17))
                             .foregroundColor(Theme.ink2)
                             .frame(width: 28, height: 32)
+                            .accessibilityLabel("Emoji")
                     }
 
                     // Always the arrow: an upload's progress is drawn in its
                     // own bubble in the chat now, where this used to turn into
-                    // a spinner for as long as a video took. An upload in
-                    // flight (one store-wide `uploading` flag, and a big one
-                    // can run for minutes) still blocks a second ATTACHMENT
-                    // send — greyed — never a plain text send.
+                    // a spinner for as long as a video took.
                     Button(action: send) {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 26))
-                            .foregroundColor(sendEnabled ? Theme.accent : Theme.ink4)
+                            .foregroundColor(canSend ? Theme.accent : Theme.ink4)
+                            .accessibilityLabel("Send")
                     }
-                    .disabled(!sendEnabled)
+                    .disabled(!canSend)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -3351,8 +3315,12 @@ struct MessageListView: View {
                 draft += draft.isEmpty || draft.hasSuffix(" ") ? emoji : " " + emoji
             }
         }
-        .onChange(of: pickerItems) { _, newItems in
-            loadPickedItems(newItems)
+        .onChange(of: pickerItems) { _, items in
+            guard !items.isEmpty else { return }
+            // They are the composer's from here on: the next time the picker
+            // opens nothing is ticked, and the same photo can be chosen again.
+            pickerItems = []
+            add(items.map { PendingAttachment($0) })
         }
         .onChange(of: draft) { _, newValue in
             // Return key sends (the multi-line field inserts a newline
@@ -3360,7 +3328,7 @@ struct MessageListView: View {
             // keyboard then dismisses inside send().
             if newValue.hasSuffix("\n") {
                 draft = String(newValue.dropLast())
-                if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty {
+                if canSend {
                     send()
                 }
                 return
@@ -3375,23 +3343,27 @@ struct MessageListView: View {
             }
         }
         .onChange(of: store.replyingTo) { _, newValue in
-            if newValue != nil { composerFocused = true }
+            // (Gone with the chat, which is being left: what waits for the
+            // next visit still is a reply. See takeUnsent.)
+            if newValue == nil, store.selectedChannel?.id != channel.id { return }
+            if let original = newValue?.id, original != resend?.replyToId { composerFocused = true }
             dropStaleResend()
         }
-        .onChange(of: pendingAttachments.map(\.id)) { _, _ in dropStaleResend() }
+        .onChange(of: attachments.all.map(\.id)) { _, _ in dropStaleResend() }
         .sheet(isPresented: $showPollSheet) {
-            CreatePollSheet()
+            CreatePollSheet(channel: channel)
         }
         .sheet(isPresented: $showStickers) {
             EmojiStickerPicker(draft: $draft)
         }
         .sheet(isPresented: $showSchedule) {
-            ScheduleSheet(draft: $draft)
+            ScheduleSheet(channel: channel, draft: $draft, busy: $isScheduling)
         }
         .photosPicker(
             isPresented: $showPhotoPicker,
             selection: $pickerItems,
-            maxSelectionCount: 10,
+            // Never 0: that would be no limit.
+            maxSelectionCount: max(1, attachments.room),
             // Photos + videos everywhere — E2EE videos are encrypted on send
             // and decrypted for playback like any other attachment.
             matching: .any(of: [.images, .videos])
@@ -3403,7 +3375,7 @@ struct MessageListView: View {
         ) { result in
             switch result {
             case .success(let urls):
-                addPickedFiles(urls)
+                add(attachments.documents(urls))
             case .failure(let error):
                 store.errorText = "Couldn't open that file: \(error.localizedDescription)"
             }
@@ -3411,11 +3383,7 @@ struct MessageListView: View {
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker { image in
                 showCamera = false
-                guard pendingAttachments.count < 10,
-                      let data = image.jpegData(compressionQuality: 0.85) else { return }
-                pendingAttachments.append(PendingAttachment(
-                    data: data, filename: "photo.jpg", mime: "image/jpeg",
-                    isVideo: false, preview: image))
+                add([PendingAttachment(image, filename: "photo.jpg")])
             } onCancel: {
                 showCamera = false
             }
@@ -3424,14 +3392,7 @@ struct MessageListView: View {
     }
 
     private var canSend: Bool {
-        !pendingAttachments.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    /// Something to send, and not a second attachment send while one is
-    /// uploading (send() refuses that too). Text with no picks is sendable
-    /// even then.
-    private var sendEnabled: Bool {
-        canSend && !(store.uploading && !pendingAttachments.isEmpty)
+        !attachments.all.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var composerPlaceholder: String {
@@ -3550,30 +3511,29 @@ struct MessageListView: View {
     private func dropStaleResend() {
         guard let pending = resend else { return }
         if pending.nonce(
-            channelId: channel.id, text: draft, attachmentIds: pendingAttachments.map(\.id),
+            channelId: channel.id, text: draft, attachmentIds: attachments.all.map(\.id),
             replyToId: store.replyingTo?.id) == nil {
-            resend = nil
+            hold(nil)
         }
+    }
+
+    /// (A text's is on the device as well: the app can be ended before it is
+    /// sent again.)
+    private func hold(_ sent: ComposerResend?) {
+        resend = sent
+        ChatDrafts.remember(sent, for: channel.id)
     }
 
     private func send() {
         // Sending dismisses the keyboard (mirrors iMessage/Discord).
         composerFocused = false
-        if !pendingAttachments.isEmpty {
-            // One attachment upload at a time, as the Send button enforces —
-            // the Return key lands here too. Two full uploads at once hold
-            // every pick, its prepared copy and both request bodies in memory.
-            // Keep the picks and caption for when the first one finishes.
-            guard !store.uploading else {
-                store.errorText = "Wait for the current upload to finish."
-                return
-            }
+        if !attachments.all.isEmpty {
             // All picked photos/videos go out as ONE message (the server
             // accepts up to 10 attachments per message). Clear the composer
-            // optimistically for responsiveness, but keep a copy so a failed
-            // upload restores the picks instead of silently losing them.
-            let saved = pendingAttachments
-            let caption = draft
+            // optimistically for responsiveness; what comes to nothing comes
+            // back (takeUnsent).
+            let chosen = attachments.take()
+            let caption = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             let replyId = store.replyingTo?.id
             // The same picks, caption and reply as a send that may already be
             // on the server: its nonce again (ComposerResend). Else a new one.
@@ -3582,43 +3542,21 @@ struct MessageListView: View {
             // can only tell its own try's message by a nonce of its own.
             let repeatNonce = store.sendAttemptsEnabled
                 ? resend?.nonce(
-                    channelId: channel.id, text: caption, attachmentIds: saved.map(\.id), replyToId: replyId)
+                    channelId: channel.id, text: draft, attachmentIds: chosen.map(\.id), replyToId: replyId)
                 : nil
             let nonce = repeatNonce ?? UUID().uuidString
-            resend = nil
+            hold(nil)
             draft = ""
-            pendingAttachments = []
-            pickerItems = []
             Task {
                 // To THIS chat (the one on screen), like a text send — not
                 // whatever `selectedChannel` happens to hold.
-                let ok = await store.sendAttachments(
-                    saved.map { (data: $0.data, filename: $0.filename, contentType: $0.mime) },
-                    // The chips' own thumbnails: what the uploading bubble
-                    // draws under its progress rings.
-                    previews: saved.map(\.preview),
+                await store.sendAttachments(
+                    chosen,
                     caption: caption,
                     in: channel,
                     nonce: nonce,
                     isResend: repeatNonce != nil
                 )
-                if !ok {
-                    await MainActor.run {
-                        pendingAttachments = saved
-                        if draft.isEmpty { draft = caption }
-                        // It may have landed even so (an error after the
-                        // server stored it, a connection lost after the
-                        // bytes went up): Send again, unchanged, is a retry
-                        // with this nonce, answered with the stored message
-                        // if there is one. Not after a cancel, or "sent,
-                        // then deleted" (mayResend).
-                        resend = store.mayResend(nonce)
-                            ? ComposerResend(
-                                nonce: nonce, channelId: channel.id, text: caption,
-                                attachmentIds: saved.map(\.id), replyToId: replyId)
-                            : nil
-                    }
-                }
             }
         } else {
             let content = applySlashTransform(draft).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3627,7 +3565,7 @@ struct MessageListView: View {
             // failed text send keeps its own on the bubble's Retry.)
             let nonce = resend?.nonce(
                 channelId: channel.id, text: draft, attachmentIds: [], replyToId: store.replyingTo?.id)
-            resend = nil
+            hold(nil)
             draft = ""
             Task { await store.send(content, in: channel, nonce: nonce) }
         }
@@ -3852,21 +3790,20 @@ struct MessageListView: View {
               store.isShowingMessages(of: channel) else { return }
         store.pendingShare = nil
         // Into an empty composer, the composer then holds just the share.
-        let wasEmpty = draft.isEmpty && pendingAttachments.isEmpty && store.replyingTo == nil
+        let wasEmpty = draft.isEmpty && attachments.all.isEmpty && store.replyingTo == nil
         if let text = share.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
             draft = draft.isEmpty ? text : draft + "\n" + text
         }
-        for file in store.takeSharedFiles(share.files) {
-            // Cap at the server's MAX_FILES_PER_MESSAGE (10).
-            guard pendingAttachments.count < 10 else { break }
+        let shared = store.takeSharedFiles(share.files).map { file in
             let type = UTType(filenameExtension: (file.filename as NSString).pathExtension)
-            let isVideo = type?.conforms(to: .movie) ?? false
-            let preview = (type?.conforms(to: .image) ?? false) ? UIImage(data: file.data) : nil
-            pendingAttachments.append(PendingAttachment(
+            let isImage = type?.conforms(to: .image) ?? false
+            return PendingAttachment(PendingAttachment.File(
                 data: file.data, filename: file.filename,
                 mime: type?.preferredMIMEType ?? "application/octet-stream",
-                isVideo: isVideo, preview: preview))
+                preview: isImage ? ImageDownsampler.decode(file.data, maxPixels: PendingAttachment.previewPixels) : nil))
         }
+        shared.forEach { $0.wasSent = share.resend != nil }
+        add(shared)
         // The share sheet sent this share and it may have landed (a failed
         // upload, re-staged; "Save for Zekktris" after a failure): Send,
         // with nothing changed, repeats that send's nonce, so a copy already
@@ -3874,141 +3811,76 @@ struct MessageListView: View {
         // conversation it was sent to, and only if it is all the composer
         // holds — added to a draft, it is a different message.
         if wasEmpty, let sent = share.resend, sent.channelId == channel.id,
-           !draft.isEmpty || !pendingAttachments.isEmpty {
-            resend = ComposerResend(
+           !draft.isEmpty || !attachments.all.isEmpty {
+            hold(ComposerResend(
                 nonce: sent.nonce, channelId: channel.id, text: draft,
-                attachmentIds: pendingAttachments.map(\.id), replyToId: nil)
+                attachmentIds: attachments.all.map(\.id), replyToId: nil))
         }
     }
 
-    /// Add image(s) as pending attachments (same path as a picked photo).
-    /// Called when the user pastes image(s) into the composer via the iOS
-    /// keyboard (see ComposerTextView). Respects the 10-attachment cap.
+    private func add(_ chosen: [PendingAttachment]) {
+        attachments.add(chosen) { [store] problem in store.pictureProblem = problem }
+    }
+
+    /// What waits for this chat's composer goes before what is here now.
+    private func takeUnsent() {
+        guard let (words, unsent) = store.takeUnsent(for: channel) else { return }
+        if !words.isEmpty { draft = ChatDrafts.above(words, draft) }
+        guard let unsent else { return }
+        let lost = attachments.giveBack(unsent.attachments) { [store] problem in store.pictureProblem = problem }
+        if let lost {
+            let said = store.pictureProblem ?? store.errorText
+            store.pictureProblem = [said, lost].compactMap { $0 }.joined(separator: " ")
+        }
+        hold(unsent.resend)
+        // Left and opened anew, the chat forgot what this answered.
+        if let sent = resend, let original = sent.replyToId,
+           sent.nonce(channelId: channel.id, text: draft, attachmentIds: attachments.all.map(\.id), replyToId: original) != nil {
+            store.setReply(again: original, in: channel)
+        }
+    }
+
+    private var waitingRecording: VoiceTake? {
+        recorder.isIdle ? store.unsentRecordings[channel.id]?.first : nil
+    }
+
+    private func takeRecording() {
+        guard recorder.isIdle, let kept = store.takeRecording(for: channel) else { return }
+        recorder.putBack(kept)
+        if let original = kept.replyToId { store.setReply(again: original, in: channel) }
+    }
+
+    /// What the composer holds to be sent again was only thought to have
+    /// failed: its message has come in.
+    private var gotThere: Message? {
+        resend.flatMap { store.arrived($0.nonce) } ?? voiceNoteThatGotThere
+    }
+
+    private var voiceNoteThatGotThere: Message? {
+        guard !recorder.sending, let take = recorder.take, take.wasSent,
+              take.replyToId == store.replyingTo?.id else { return nil }
+        return store.arrived(take.nonce)
+    }
+
+    private func drop(_ sent: Message) {
+        if voiceNoteThatGotThere == sent {
+            recorder.sendFinished(true)
+        } else {
+            // (Changed in this very moment, it is another message.)
+            dropStaleResend()
+            guard let copy = resend else { return }
+            if !copy.attachmentIds.isEmpty { store.pictureProblem = nil }
+            hold(nil)
+            draft = ""
+            _ = attachments.take()
+        }
+        if store.replyingTo?.id == sent.replyToId { store.replyingTo = nil }
+    }
+
+    /// Pictures pasted into the composer from the iOS keyboard (see
+    /// ComposerTextView).
     private func addPastedImages(_ images: [UIImage]) {
-        for img in images {
-            guard pendingAttachments.count < 10,
-                  let data = img.jpegData(compressionQuality: 0.85) else { break }
-            pendingAttachments.append(PendingAttachment(
-                data: data, filename: "pasted.jpg", mime: "image/jpeg",
-                isVideo: false, preview: img))
-        }
-    }
-
-    /// Add documents picked with the attach menu's "File" entry.
-    ///
-    /// Same ten-per-message cap as every other way in (the server's
-    /// MAX_FILES_PER_MESSAGE), plus PickedFileReader's per-file and
-    /// per-message size caps. The reads run off the main actor — a 100 MB read
-    /// there would freeze the composer — and whatever is left out is said out
-    /// loud rather than silently dropped.
-    private func addPickedFiles(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        // Only read what can still fit: no point pulling ten 100 MB files into
-        // memory to keep two of them.
-        let wanted = Array(urls.prefix(max(0, 10 - pendingAttachments.count)))
-        let overCount = urls.count - wanted.count
-        let pendingBytes = pendingAttachments.reduce(0) { $0 + $1.data.count }
-        Task {
-            let outcomes = await Task.detached(priority: .userInitiated) { () -> [PickedFileReader.Outcome] in
-                // One running budget across the batch, so a file that won't
-                // fit is turned away from its size alone, before it is read.
-                var budget = PickedFileReader.maxTotalBytes - pendingBytes
-                var out: [PickedFileReader.Outcome] = []
-                for url in wanted {
-                    let outcome = PickedFileReader.read(url, budget: budget)
-                    if case .added(let att) = outcome { budget -= att.data.count }
-                    out.append(outcome)
-                }
-                return out
-            }.value
-            await MainActor.run {
-                var added: [PendingAttachment] = []
-                var tooBig: [String] = []
-                var overTotal: [String] = []
-                var unreadable: [String] = []
-                for outcome in outcomes {
-                    switch outcome {
-                    case .added(let att): added.append(att)
-                    case .tooBig(let name): tooBig.append(name)
-                    case .overTotal(let name): overTotal.append(name)
-                    case .unreadable(let name): unreadable.append(name)
-                    }
-                }
-                // Re-check the room and the total: a photo-picker load may have
-                // landed while these were being read.
-                var room = max(0, 10 - pendingAttachments.count)
-                var total = pendingAttachments.reduce(0) { $0 + $1.data.count }
-                var leftOut = overCount
-                for att in added {
-                    if room == 0 {
-                        leftOut += 1
-                    } else if total + att.data.count > PickedFileReader.maxTotalBytes {
-                        overTotal.append(att.filename)
-                    } else {
-                        pendingAttachments.append(att)
-                        room -= 1
-                        total += att.data.count
-                    }
-                }
-
-                var notes: [String] = []
-                if tooBig.count == 1 {
-                    notes.append("\(tooBig[0]) is over 100 MB, so it wasn't added.")
-                } else if tooBig.count > 1 {
-                    notes.append("\(tooBig.count) files are over 100 MB, so they weren't added.")
-                }
-                if overTotal.count == 1 {
-                    notes.append("\(overTotal[0]) wasn't added: a message's attachments can total at most 100 MB.")
-                } else if overTotal.count > 1 {
-                    notes.append("\(overTotal.count) files weren't added: a message's attachments can total at most 100 MB.")
-                }
-                if unreadable.count == 1 {
-                    notes.append("Couldn't read \(unreadable[0]).")
-                } else if unreadable.count > 1 {
-                    notes.append("Couldn't read \(unreadable.count) files.")
-                }
-                if leftOut > 0 {
-                    let which = leftOut == 1 ? "1 file was" : "\(leftOut) files were"
-                    notes.append("A message holds at most 10 attachments, so \(which) left out.")
-                }
-                if !notes.isEmpty { store.errorText = notes.joined(separator: " ") }
-            }
-        }
-    }
-
-    private func loadPickedItems(_ items: [PhotosPickerItem]) {
-        guard !items.isEmpty else { return }
-        Task {
-            var loaded: [PendingAttachment] = []
-            for item in items {
-                guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-                let type = item.supportedContentTypes.first
-                let isVideo = type?.conforms(to: .movie) ?? false
-                let ext = type?.preferredFilenameExtension ?? (isVideo ? "mov" : "jpg")
-                let mime = type?.preferredMIMEType ?? (isVideo ? "video/quicktime" : "image/jpeg")
-                // Images get a thumbnail preview; videos use an icon (decoding
-                // a frame is expensive and not worth it for a 56pt chip). Skip
-                // anything that's neither a decodable image nor a video.
-                let preview = isVideo ? nil : UIImage(data: data)
-                if !isVideo && preview == nil { continue }
-                loaded.append(PendingAttachment(
-                    data: data,
-                    filename: isVideo ? "video.\(ext)" : "image.\(ext)",
-                    mime: mime,
-                    isVideo: isVideo,
-                    preview: preview
-                ))
-            }
-            let toAdd = loaded
-            await MainActor.run {
-                // Cap at the server's MAX_FILES_PER_MESSAGE (10).
-                let room = max(0, 10 - pendingAttachments.count)
-                if room > 0 { pendingAttachments.append(contentsOf: toAdd.prefix(room)) }
-                // Reset the selection so re-picking the same asset re-fires
-                // onChange (and the empty value is ignored by the guard above).
-                pickerItems = []
-            }
-        }
+        add(images.map { PendingAttachment($0, filename: "pasted.jpg") })
     }
 
     // MARK: Grouping
@@ -4053,6 +3925,9 @@ struct MessageListView: View {
         var repeats: [String: RowMemo.Repeat] = [:]
         repeats.reserveCapacity(rows.count)
         defer { rowMemo.repeats = repeats }
+        let firstUnread = store.unreadBoundaryId.flatMap { boundary in
+            rows.firstIndex { isUnread($0, past: boundary) }
+        }
         for index in rows.indices {
             let current = rows[index]
             let dateDivider = shouldShowDateDivider(at: index, in: rows)
@@ -4096,7 +3971,7 @@ struct MessageListView: View {
                     || again
             }
             flags.append(RowFlags(dateDivider: dateDivider,
-                                  unreadDivider: shouldShowUnreadDivider(at: index, in: rows),
+                                  unreadDivider: index == firstUnread,
                                   header: header))
         }
         return flags
@@ -4132,13 +4007,13 @@ struct MessageListView: View {
         return isDifferentDay(rows[index - 1].createdAt, rows[index].createdAt)
     }
 
-    /// Show the "New messages" divider before the first message newer than the
-    /// frozen unread boundary captured when the channel was opened.
-    private func shouldShowUnreadDivider(at index: Int, in rows: [Message]) -> Bool {
-        guard let boundary = store.unreadBoundaryId, index < rows.count else { return false }
-        guard snowflakeGreater(rows[index].id, than: boundary) else { return false }
-        if index == 0 { return true }
-        return !snowflakeGreater(rows[index - 1].id, than: boundary)
+    /// Newer than what the reader had seen when they opened the chat, and news
+    /// to them: "New messages" stands above the first one. Their own never is
+    /// (one whose answer was lost can come in behind the mark), and what
+    /// hasn't been sent has no number yet.
+    private func isUnread(_ message: Message, past boundary: String) -> Bool {
+        message.sendState == nil && message.authorId != store.currentUserId
+            && snowflakeGreater(message.id, than: boundary)
     }
 
     /// The row a guild channel with unread history lands on: the first loaded
@@ -4157,9 +4032,7 @@ struct MessageListView: View {
     /// The divider-landing policy itself is deliberate and matches web — only
     /// the distance is capped.
     private func unreadLandingId(_ boundary: String) -> String? {
-        guard let first = store.messages.firstIndex(where: {
-            snowflakeGreater($0.id, than: boundary)
-        }) else { return nil }
+        guard let first = store.messages.firstIndex(where: { isUnread($0, past: boundary) }) else { return nil }
         let clamped = max(first, store.messages.count - Self.unreadLandingMaxRowsBack)
         guard clamped >= 0, clamped < store.messages.count else { return nil }
         return store.messages[clamped].id
@@ -4361,7 +4234,7 @@ struct MessageRow: View, Equatable {
                 }
             }
             .fullScreenCover(item: $videoToPlay) { item in
-                VideoLightboxView(url: item.url)
+                VideoLightboxView(url: item.url).noStatusBarOnMac()
             }
             .sheet(item: $imageShareItem) { ActivityItemsView(items: [$0.image]) }
             .keepsRow(preparingShare)
@@ -4882,7 +4755,7 @@ struct MessageRow: View, Equatable {
                 Button("Retry") { Task { await store.retrySend(message.id) } }
                     .font(.zkSans(11, weight: .semibold))
                     .foregroundColor(Theme.accent)
-                Button("Delete") { store.discardFailed(message.id) }
+                Button("Delete") { store.discard(message.id) }
                     .font(.zkSans(11, weight: .semibold))
                     .foregroundColor(Theme.ink3)
             }
@@ -5223,8 +5096,8 @@ struct MessageRow: View, Equatable {
                     }
                     if let img = assetURL(e.imageUrl) {
                         CachedImage(url: img, contentMode: .fit) { Color.clear } failure: { Color.clear }
-                            .frame(maxWidth: 240, minHeight: 135, maxHeight: 135, alignment: .leading)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .frame(maxWidth: 240, minHeight: 135, maxHeight: 135, alignment: .leading)
                             .onTapGesture { store.openLightbox(img) }
                     }
                 }
@@ -5478,11 +5351,11 @@ struct MessageRow: View, Equatable {
                 store.openLightbox(full)
             }
             .frame(width: dim?.width, height: dim?.height)
-            .frame(maxWidth: 240, maxHeight: 240, alignment: .leading)
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .overlay(alignment: .bottomLeading) {
                 if att.blobExpired { ExpiredOriginalBadge() }
             }
+            .frame(maxWidth: 240, maxHeight: 240, alignment: .leading)
             // Long-press → the message row's context menu (Add reaction, Reply,
             // …, plus Save/Copy/Share for this photo). NOT a nested .imageActions
             // menu here — that used to swallow the reaction menu on single photos.
@@ -5973,107 +5846,67 @@ private struct EnableE2EESheet: View {
     }
 }
 
-/// A picked-but-not-yet-sent attachment held by the composer. `preview` is
-/// a thumbnail for images; nil for video (the chip shows a film icon
-/// instead of decoding a frame).
-private struct PendingAttachment: Identifiable {
-    let id = UUID()
-    let data: Data
-    let filename: String
-    let mime: String
-    let isVideo: Bool
-    let preview: UIImage?
-}
+/// One of the tiles above the text box.
+private struct PendingAttachmentTile: View {
+    @ObservedObject var attachment: PendingAttachment
+    let onRemove: () -> Void
 
-/// Turns what the composer's "File" picker (`.fileImporter`) hands back into
-/// a PendingAttachment, which then takes the normal MediaPrep → (encrypt) →
-/// upload path. Pure and off-main-safe: call it from a detached task.
-private enum PickedFileReader {
-    /// Per-file cap: the server's default MAX_UPLOAD_SIZE_MB. Checked from the
-    /// file's metadata BEFORE reading where possible, so picking a multi-GB
-    /// video never pulls it into memory only for the server to refuse it.
-    static let maxBytes = 100 * 1024 * 1024
+    static let side: CGFloat = 56
 
-    /// Cap on ALL of one message's attachments together, counting what is
-    /// already in the composer. Two reasons, one number. zekktris.com is
-    /// reached through a Cloudflare Tunnel, which turns away any request body
-    /// over 100 MB with its own 413 before the server sees it. And every
-    /// pending file sits in memory, is copied again into the request body
-    /// (and once more, encrypted, in an E2EE DM): ten files at the per-file
-    /// cap would be 2-3 GB at peak, past what iOS lets a foreground app use —
-    /// the app would be killed mid-send.
-    static let maxTotalBytes = 100 * 1024 * 1024
-
-    /// The everyday photo formats: what the photo picker sends, and what
-    /// MediaPrep is there to shrink. Only these go up as images (see read).
-    private static let photoTypes: [UTType] = [.jpeg, .png, .gif, .webP, .heic, .heif]
-
-    enum Outcome {
-        case added(PendingAttachment)
-        case tooBig(String)
-        /// Under the per-file cap, but more than what `maxTotalBytes` has left.
-        case overTotal(String)
-        case unreadable(String)
+    private var what: String {
+        switch attachment.kind {
+        case .photo: "photo"
+        case .video: "video"
+        case .document: attachment.filename
+        }
     }
 
-    /// `budget` is how many bytes this message can still take (maxTotalBytes
-    /// minus everything already pending or added).
-    static func read(_ url: URL, budget: Int) -> Outcome {
-        let name = url.lastPathComponent.isEmpty ? "file" : url.lastPathComponent
-        // The picker's URLs point outside the sandbox (iCloud Drive, another
-        // app's File Provider) and are only readable inside a security-scoped
-        // access window.
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
-        if let size = values?.fileSize {
-            if size > maxBytes { return .tooBig(name) }
-            if size > budget { return .overTotal(name) }
+    private var symbol: String {
+        switch attachment.kind {
+        case .photo: "photo"
+        case .video: "video.fill"
+        case .document: "doc.fill"
         }
-        // A coordinated read, so a cloud document that is only a placeholder on
-        // this device is fetched by its File Provider first instead of reading
-        // as missing.
-        var contents: Data?
-        var coordinationError: NSError?
-        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readURL in
-            contents = try? Data(contentsOf: readURL)
-        }
-        guard let bytes = contents else { return .unreadable(name) }
-        // The metadata size can be missing or stale (a placeholder reports its
-        // stub), so the caps are checked again on the real bytes.
-        guard bytes.count <= maxBytes else { return .tooBig(name) }
-        guard bytes.count <= budget else { return .overTotal(name) }
+    }
 
-        let type = values?.contentType ?? UTType(filenameExtension: url.pathExtension)
-        var mime = type?.preferredMIMEType ?? "application/octet-stream"
-        var preview: UIImage?
-        if mime.hasPrefix("image/") {
-            // Only an everyday PHOTO format goes up as an image. MediaPrep
-            // re-encodes any single-frame `image/*` it can decode to a 1920 px
-            // WebP/JPEG and renames it: right for a photo, data loss for a
-            // file someone chose to send AS a file. ImageIO decodes PSD, TIFF,
-            // camera RAW, BMP and more, so design.psd would have arrived as a
-            // lossy design.webp. (Web leaves those alone too: compressImage.ts
-            // only touches jpeg/png/webp.)
-            //
-            // And only one this device can DECODE: in an encrypted DM the send
-            // refuses an image it can't build the mandatory thumbnail for (see
-            // AppStore.sendAttachments), and a truncated JPEG is still a
-            // perfectly good FILE. Decoded the same way MediaPrep builds its
-            // preview, so "decodes here" means "gets a thumbnail there".
-            //
-            // Everything else goes as `application/octet-stream`, which
-            // MediaPrep passes through untouched and which needs no thumbnail,
-            // encrypted or not. The server keys the stored type off the
-            // extension anyway.
-            if let type, photoTypes.contains(where: { type.conforms(to: $0) }) {
-                preview = ImageDownsampler.decode(bytes, maxPixels: 168)
+    var body: some View {
+        ZStack {
+            Theme.bg3
+            switch attachment.state {
+            case .arriving:
+                TransferRing(fraction: attachment.progress, size: 22, lineWidth: 2.5,
+                             color: Theme.ink2, track: Theme.ink4.opacity(0.5))
+            case .here(let file):
+                if let preview = file.preview {
+                    Image(uiImage: preview).resizable().scaledToFill()
+                } else {
+                    icon(symbol)
+                }
+            case .missing:
+                icon("exclamationmark.triangle.fill")
             }
-            if preview == nil { mime = "application/octet-stream" }
         }
-        return .added(PendingAttachment(
-            data: bytes, filename: name, mime: mime,
-            isVideo: mime.hasPrefix("video/"), preview: preview))
+        .frame(width: Self.side, height: Self.side)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement()
+        .accessibilityLabel(what.prefix(1).uppercased() + what.dropFirst())
+        .accessibilityValue(attachment.isArriving ? "Loading" : attachment.isMissing ? "Couldn't be loaded" : "")
+        .overlay(alignment: .topTrailing) {
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 18))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .black.opacity(0.55))
+            }
+            .offset(x: 6, y: -6)
+            .accessibilityLabel("Remove \(what)")
+        }
+    }
+
+    private func icon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 18))
+            .foregroundColor(Theme.ink2)
     }
 }
 
@@ -6415,12 +6248,18 @@ private struct PollOptionRow: View {
 struct CreatePollSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    let channel: Channel
 
     @State private var question = ""
     @State private var options: [String] = ["", ""]
     @State private var multipleChoice = false
     @State private var durationHours = 24
+    /// The same poll's, for each try: a failed one can have been posted.
+    @State private var nonce = UUID().uuidString
+    @State private var sending: Task<Void, Never>?
+    @State private var problem: String?
 
+    private var isSending: Bool { sending != nil }
     private let durations: [(String, Int)] = [
         ("1 hour", 1), ("6 hours", 6), ("1 day", 24), ("3 days", 72), ("1 week", 168),
     ]
@@ -6431,11 +6270,24 @@ struct CreatePollSheet: View {
     private var canCreate: Bool {
         !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && trimmedOptions.count >= 2
     }
+    private var poll: [String] { [question, "\(multipleChoice)", "\(durationHours)"] + trimmedOptions }
+
+    private func create() {
+        sending = Task {
+            problem = await store.sendPoll(
+                question: question, options: trimmedOptions, multipleChoice: multipleChoice,
+                durationHours: durationHours, nonce: nonce, in: channel)
+            sending = nil
+            if problem == nil { dismiss() } else if !store.mayResend(nonce) { nonce = UUID().uuidString }
+        }
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if let problem { Text(problem).font(.zkSans(14)).foregroundColor(Theme.danger) }
+
                     section("QUESTION") {
                         TextField("Ask something…", text: $question, axis: .vertical)
                             .lineLimit(1...3)
@@ -6489,8 +6341,16 @@ struct CreatePollSheet: View {
                     }
                 }
                 .padding(16)
+                .disabled(isSending)
             }
             .background(Theme.bg1.ignoresSafeArea())
+            .onChange(of: poll) { _, _ in
+                nonce = UUID().uuidString
+                problem = nil
+            }
+            .onChange(of: store.arrived(nonce)?.id) { _, id in if id != nil { dismiss() } }
+            // Closed while it is being sent, it is given up.
+            .onDisappear { sending?.cancel() }
             .navigationTitle("New Poll")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -6498,15 +6358,11 @@ struct CreatePollSheet: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") {
-                        let q = question
-                        let opts = trimmedOptions
-                        let multi = multipleChoice
-                        let hours = durationHours
-                        dismiss()
-                        Task { await store.sendPoll(question: q, options: opts, multipleChoice: multi, durationHours: hours) }
+                    if isSending {
+                        ProgressView().accessibilityLabel("Creating the poll")
+                    } else {
+                        Button("Create", action: create).disabled(!canCreate)
                     }
-                    .disabled(!canCreate)
                 }
             }
         }
@@ -7758,7 +7614,8 @@ struct MemberListView: View {
                     // showMembers covers the store-driven presentations.
                     Button { dismiss(); store.showMembers = false } label: {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 18, weight: .semibold))
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundColor(Theme.ink2)
                             .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
@@ -7789,6 +7646,7 @@ struct MemberListView: View {
             .environmentObject(store)
             .environmentObject(session)
             .environmentObject(store.voice)
+            .noStatusBarOnMac()
         }
         .sheet(item: $reportTarget) { u in
             ReportUserSheet(user: u).environmentObject(store)
@@ -8255,6 +8113,16 @@ private struct EncryptedThumb: View {
     /// the cache until the row comes back near.
     @State private var released = false
 
+    init(store: AppStore, attachment: Attachment, channel: Channel, e2eeUnlockVersion: Int, onTap: @escaping () -> Void) {
+        self.store = store
+        self.attachment = attachment
+        self.channel = channel
+        self.e2eeUnlockVersion = e2eeUnlockVersion
+        self.onTap = onTap
+        // On the first frame, as EncryptedAttachmentView does.
+        _image = State(initialValue: EncryptedThumbCache.image(attachment.id, 400))
+    }
+
     var body: some View {
         Rectangle()
             .fill(Theme.bg3)
@@ -8629,11 +8497,21 @@ struct EmojiStickerPicker: View {
 struct ScheduleSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    let channel: Channel
     @Binding var draft: String
+    /// Also of a form that was closed meanwhile.
+    @Binding var busy: Bool
 
     @State private var date = Date().addingTimeInterval(3600)
-    @State private var busy = false
     @State private var error: String?
+    @State private var scheduling: Scheduling?
+
+    /// Words on their way to be sent later.
+    private final class Scheduling {
+        let words: String
+        var isFormGone = false
+        init(_ words: String) { self.words = words }
+    }
 
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -8681,7 +8559,21 @@ struct ScheduleSheet: View {
             .navigationTitle("Scheduled").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button { dismiss() } label: { Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(Theme.ink2).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Close") } }
             .task { await store.loadScheduled() }
+            .onDisappear {
+                // It goes on without its form. The words leave with that, or they could
+                // be sent a second time, and come back if they can't be scheduled.
+                guard let scheduling else { return }
+                scheduling.isFormGone = true
+                takeOut(scheduling.words)
+            }
         }
+    }
+
+    private func takeOut(_ words: String) {
+        if trimmedDraft == words { draft = "" }
+        // The chat can have gone too, with its text box.
+        let kept = ChatDrafts.of(channel.id).trimmingCharacters(in: .whitespacesAndNewlines)
+        if kept == words { ChatDrafts.save("", for: channel.id) }
     }
 
     private func scheduledRow(_ sm: ScheduledMessage) -> some View {
@@ -8704,11 +8596,18 @@ struct ScheduleSheet: View {
 
     private func schedule() {
         busy = true; error = nil
-        let content = trimmedDraft
+        let mine = Scheduling(trimmedDraft), sender = store.currentUserId
+        scheduling = mine
         Task {
-            let err = await store.scheduleMessage(content: content, at: date)
+            let why = await store.scheduleMessage(mine.words, in: channel, at: date)
             busy = false
-            if let err { error = err } else { draft = "" }
+            scheduling = nil
+            if !mine.isFormGone {
+                if let why { error = why } else { takeOut(mine.words) }
+            } else if let why, store.currentUserId == sender {
+                store.giveBack(mine.words, to: channel.id)
+                store.errorText = why
+            }
         }
     }
 
@@ -9366,9 +9265,14 @@ private struct ImageShareItem: Identifiable {
 ///   near the screen, named `playbackPrefix`. Swept at launch and sign-out
 ///   only: at a relock, rows of a chat that is still unlocked may be playing
 ///   one.
+/// - A chosen photo or video that was taken away again while the library was
+///   handing it over: the system's copy can stay behind (`handedOver`). Swept
+///   with those.
+/// - A voice recording nobody had sent when the app was closed (VoiceRecorder).
 enum OpenedFileCopies {
     static let prefix = "zk-open-"
     static let playbackPrefix = "zk-plain-"
+    private static let handedOver = [".com.apple.Foundation.NSItemProvider", "CoordinatedZipFile"]
 
     /// A fresh directory for one opened copy of a file from `channelId`.
     static func directory(for channelId: String) -> URL {
@@ -9376,16 +9280,23 @@ enum OpenedFileCopies {
             .appendingPathComponent(prefix + channelId + "-" + UUID().uuidString, isDirectory: true)
     }
 
-    /// Remove the opened copies of `channelId`'s files (every conversation's
-    /// when nil), and the playback files too when `includingPlayback`.
-    static func sweep(channelId: String? = nil, includingPlayback: Bool = false) {
-        let fm = FileManager.default
-        let tmp = fm.temporaryDirectory
-        // The "-" closes the id, so channel 12's sweep can't reach channel 123's.
-        let opened = prefix + (channelId.map { $0 + "-" } ?? "")
-        guard let names = try? fm.contentsOfDirectory(atPath: tmp.path) else { return }
-        for name in names where name.hasPrefix(opened) || (includingPlayback && name.hasPrefix(playbackPrefix)) {
-            try? fm.removeItem(at: tmp.appendingPathComponent(name))
+    /// Remove the opened copies of `channelId`'s files. (The "-" closes the
+    /// id, so channel 12's sweep can't reach channel 123's.)
+    static func sweep(channelId: String) {
+        remove([prefix + channelId + "-"], in: FileManager.default.temporaryDirectory)
+    }
+
+    /// Remove everything named above, of every conversation.
+    static func sweepAll() {
+        let tmp = FileManager.default.temporaryDirectory
+        remove([prefix, playbackPrefix, VoiceRecorder.filePrefix] + handedOver, in: tmp)
+        remove(handedOver, in: tmp.appendingPathComponent("TemporaryItems"))
+    }
+
+    private static func remove(_ prefixes: [String], in folder: URL) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names where prefixes.contains(where: name.hasPrefix) {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
     }
 }
@@ -9779,8 +9690,8 @@ struct EncryptedAttachmentView: View {
             if let image {
                 Image(uiImage: image)
                     .resizable().scaledToFit()
-                    .frame(maxWidth: 240, maxHeight: 240, alignment: .leading)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .frame(maxWidth: 240, maxHeight: 240, alignment: .leading)
                     // Tap → full-screen preview of the DECRYPTED image (no plaintext
                     // URL). Presents IMMEDIATELY with a LAZY encrypted reference —
                     // the lightbox page decrypts + downsamples the full image
@@ -9863,7 +9774,7 @@ struct EncryptedAttachmentView: View {
         // doesn't jump when the encrypted image decrypts. No-op for videos /
         // old messages without dims.
         .frame(width: reservedSize?.width, height: reservedSize?.height, alignment: .leading)
-        .fullScreenCover(item: $playingVideo) { VideoLightboxView(url: $0.url) }
+        .fullScreenCover(item: $playingVideo) { VideoLightboxView(url: $0.url).noStatusBarOnMac() }
         .onDisappear {
             // Decrypted video is written to a temp file (iOS doesn't auto-purge
             // NSTemporaryDirectory); remove it when the row goes away.
@@ -10078,7 +9989,7 @@ struct MediaGalleryView: View {
         // DM-settings sheet) so a tapped photo pops OVER it. The app-root
         // store.lightbox cover sits behind the sheet and wouldn't appear until
         // the sheet was closed.
-        .fullScreenCover(item: $lightbox) { ImageLightboxView(item: $0, store: store) }
+        .fullScreenCover(item: $lightbox) { ImageLightboxView(item: $0, store: store).noStatusBarOnMac() }
     }
 
     private func loadMore() async {

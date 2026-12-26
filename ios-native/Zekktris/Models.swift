@@ -137,6 +137,8 @@ struct SelfUser: Codable, Identifiable, Hashable {
     /// Instance moderator — restricted staff subset of the admin panel.
     var isModerator: Bool?
     var avatarDecoration: String?
+    /// The server bar (ServerBar.swift). nil: never changed.
+    var guildOrder: [String]?
     var guildFolders: [GuildFolder]?
     /// Achievements-on-profile visibility. Carried on the self user so the
     /// Settings toggle reads/writes it through the same durable, launch-
@@ -438,6 +440,27 @@ extension Message {
             expireAfterSeconds: nil, expiresAt: nil,
             sendState: "sending"
         )
+    }
+
+    /// Stands for one that is being answered and isn't loaded.
+    init(notLoaded id: String, channelId: String) {
+        self.init(
+            optimisticNonce: id, channelId: channelId, content: "",
+            author: nil, authorId: nil, replyToId: nil, createdAt: "")
+        sendState = nil
+    }
+
+    /// This text of ours, which wasn't sent. `nonce`: what Retry sends it with.
+    func failed(retriedAs nonce: String) -> Message {
+        var copy = self
+        if nonce != id {
+            copy = Message(
+                optimisticNonce: nonce, channelId: channelId, content: content ?? "",
+                author: author, authorId: authorId, replyToId: replyToId, createdAt: createdAt)
+            copy.expireAfterSeconds = expireAfterSeconds
+        }
+        copy.sendState = "failed"
+        return copy
     }
 }
 

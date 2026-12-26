@@ -65,6 +65,25 @@ enum E2EE {
         return Data(digest).base64EncodedString()
     }
 
+    /// The key for an encrypted conversation among the keychain's
+    /// `e2ee.<userId>.<channelId>` entries. The signed-in user's own entry
+    /// first, where their id is known, then any entry for the channel; but
+    /// only a key whose verifier is the conversation's current one: an old key
+    /// from before a re-key would encrypt a message nobody can read. nil means
+    /// locked on this device.
+    static func pickKey(
+        from entries: [(account: String, value: String)], channelId: String,
+        userId: String? = nil, verifier: String?
+    ) -> Data? {
+        let exact = userId.map { "e2ee.\($0).\(channelId)" }
+        let suffix = ".\(channelId)"
+        let ordered = entries.filter { $0.account == exact }
+            + entries.filter { $0.account != exact && $0.account.hasPrefix("e2ee.") && $0.account.hasSuffix(suffix) }
+        return ordered.lazy.compactMap { Data(base64Encoded: $0.value) }.first {
+            $0.count == keyBytes && (verifier == nil || Self.verifier(forKey: $0) == verifier)
+        }
+    }
+
     /// base64( SHA-256( key ‖ "zkE2EE/purge-v1" ) ) — sent on enable (the
     /// server keeps only its hash) and on disable. Unlike the verifier the
     /// server never hands it out, so only a key holder can purge the history.

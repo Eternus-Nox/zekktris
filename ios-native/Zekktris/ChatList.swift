@@ -426,9 +426,14 @@ final class ChatListController<Row: ChatListRow>: UIViewController, UIScrollView
             note("nothing on the screen is left")
         }
 
-        // What came in after rows that were there before.
+        // What came in after rows that were there before. (Not after a text
+        // that failed: it stood where it was written, or stands where its
+        // message does if that has turned up. What the reader has yet to load
+        // of the time after that goes in below it.)
         let known = Set(before)
-        let first = items.firstIndex { known.contains($0.id) } ?? items.count
+        let sent = Set(old.items.lazy.filter { $0.id != $0.placeholder }.map(\.id))
+        let first = items.firstIndex { sent.contains($0.id) }
+            ?? items.firstIndex { known.contains($0.id) } ?? items.count
         let arrived = items[first...].filter { !known.contains($0.id) }
         note("rows \(old.items.count)→\(items.count): \(first) above, \(arrived.count) arrived, \(before.count + first + arrived.count - items.count) gone")
         guard !arrived.isEmpty else { return }

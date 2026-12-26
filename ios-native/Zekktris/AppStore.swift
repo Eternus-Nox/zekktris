@@ -158,27 +158,6 @@ struct PendingDeviceLogin: Identifiable, Equatable {
 @MainActor
 final class AppStore: ObservableObject {
     @Published var guilds: [Guild] = []
-    /// Per-device custom guild-rail order (ids). Matches the web, which also
-    /// keeps this client-side. Empty = natural API order.
-    @Published var guildOrder: [String] = UserDefaults.standard.stringArray(forKey: "zk.guildOrder") ?? []
-
-    /// Guilds in the user's preferred order: saved ids first (in order), then
-    /// any not-yet-ordered guild appended in natural order.
-    var orderedGuilds: [Guild] {
-        guard !guildOrder.isEmpty else { return guilds }
-        var byId = Dictionary(guilds.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var result: [Guild] = []
-        for id in guildOrder {
-            if let g = byId.removeValue(forKey: id) { result.append(g) }
-        }
-        for g in guilds where byId[g.id] != nil { result.append(g) }
-        return result
-    }
-    func setGuildOrder(_ ids: [String]) {
-        guildOrder = ids
-        UserDefaults.standard.set(ids, forKey: "zk.guildOrder")
-    }
-
     /// Locally-collapsed folder ids (per-device, like the web).
     @Published var collapsedFolders: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "zk.collapsedFolders") ?? [])
     func toggleFolderCollapsed(_ id: String) {
@@ -224,10 +203,7 @@ final class AppStore: ObservableObject {
         // only when `channels` actually changes.
         didSet {
             if bumpingLastMessage { return } // lastMessageId-only bump (see below)
-            sortedChannels = channels.sorted { a, b in
-                let pa = a.position ?? 0, pb = b.position ?? 0
-                return pa != pb ? pa < pb : a.id < b.id
-            }
+            sortedChannels = channels.sorted { ChannelMoves.standsBefore(.init($0), .init($1)) }
             // Group the sorted channels once (single order-preserving pass) so
             // the sidebar indexes per-category instead of re-filtering
             // sortedChannels for every category on every render. Same predicates
@@ -517,6 +493,9 @@ final class AppStore: ObservableObject {
         ShareSuggestions.purgeLegacyDonationsIfNeeded()
         wireCallKit()
         wirePushRouting()
+        api.onEncryptionNews = { [weak self] in
+            Task { @MainActor in self?.encryptionIsNews() }
+        }
         Self.shared = self
     }
 
@@ -1239,18 +1218,13 @@ final class AppStore: ObservableObject {
     /// so the "New messages" divider stays put where the user left off.
     @Published var unreadBoundaryId: String?
     @Published var loadingThreads = false
-    /// Attachment / voice-note uploads in flight. A counter, not a flag: a
-    /// voice note finishing while a large attachment upload is still running
-    /// must not clear `uploading` (it re-enabled the attachment send and hid
-    /// the spinner mid-upload).
-    @Published private var activeUploads = 0
-    var uploading: Bool { activeUploads > 0 }
     /// Sends of ours without a placeholder row (a sticker, voice note or
     /// poll) still on their way. The list takes a row of ours appended
     /// meanwhile for one of them: fetched by the open-channel poll before
-    /// the send's own answer, it carries no nonce (a list fetch never does),
-    /// and that answer then lands on it in place — it would never be taken
-    /// for the sender's own send. Not published: read when rows change.
+    /// the send's own answer, it carries no nonce from a server of before
+    /// 2026-12-26, and that answer then lands on it in place — it would never
+    /// be taken for the sender's own send. Not published: read when rows
+    /// change.
     private(set) var sendsWithoutPlaceholder = 0
     /// The nonces of the sends made on this device since the chat was opened.
     /// The list takes the reader to what they just sent, but not down to what
@@ -1259,6 +1233,15 @@ final class AppStore: ObservableObject {
     private(set) var sentHere: Set<String> = []
     /// Forwarded into the chat that opens next.
     private var sentAhead: String?
+    /// A send came to nothing, as far as this device knows. Should its message
+    /// turn up after all, it comes in like anyone's: nobody is taken to it who
+    /// reads elsewhere by then.
+    private func cameToNothing(_ nonce: String, _ error: Error) {
+        sentHere.remove(nonce)
+        if let refusal = error as? APIError, refusal.status == 409, refusal.reason == "deleted" {
+            unresendableNonces.insert(nonce)
+        }
+    }
     private func newNonce() -> String {
         let nonce = UUID().uuidString
         sentHere.insert(nonce)
@@ -1267,7 +1250,13 @@ final class AppStore: ObservableObject {
     /// The open chat's rows are the server's, no longer (only) the ones this
     /// device remembered. The list chooses where an open begins again when
     /// they come, and pages no older history in before.
-    @Published private(set) var openFromServer = false
+    @Published private(set) var openFromServer = false {
+        didSet { if openFromServer { openHasPage = true } }
+    }
+    /// A page of the open chat is there, the server's or one this device
+    /// remembered. What was only sent or came in since is none: the rest of
+    /// the chat is still to be loaded then.
+    private var openHasPage = false
     /// Where the reader is in the open chat, for a list that takes the place
     /// of the one they had: Face ID took the whole screen away, on an iPad a
     /// page covered it. Opening the chat (selectChannel) begins anew. Not
@@ -1307,10 +1296,15 @@ final class AppStore: ObservableObject {
     @Published var sessions: [UserSession] = []
     @Published var sessionsLoading = false
     @Published var errorText: String?
-    /// Why a picture that somebody picked wasn't saved. Uploading takes a
-    /// while, and people leave the app meanwhile: errorText is wiped when they
-    /// come back (loadGuilds), this waits until there was time to read it.
-    @Published var pictureProblem: String?
+    /// Why a picture that somebody picked wasn't saved, or a message with
+    /// attachments not sent. Uploading takes a while, and people leave the app
+    /// meanwhile: errorText is wiped when they come back (loadGuilds), this
+    /// waits until there was time to read it.
+    @Published var pictureProblem: String? {
+        // It takes the place of an older notice, which would come up again
+        // from under it.
+        didSet { if pictureProblem != nil { errorText = nil } }
+    }
 
     // ── E2EE (DMs) ──────────────────────────────────────────────────────────
     /// Decrypted plaintext by message id (only populated for encrypted ones).
@@ -1470,9 +1464,9 @@ final class AppStore: ObservableObject {
     var applySelfStatus: ((_ chosen: String, _ effective: String?) -> Void)?
     /// The same for our name, pictures and bio, changed on another device.
     var applySelfProfile: ((ProfileChange) -> Void)?
-    /// The server bar's folders as the server has them, for Session (which the
-    /// bar reads them from).
-    var applyFolders: (([GuildFolder]) -> Void)?
+    /// What the server says of the server bar, for Session (which the bar is
+    /// read from). Also without a word on it: that there is a connection again.
+    var applyServerBar: ((ServerBar) -> Void)?
     /// Whether the app lock (Face ID) covers the app right now (set by the
     /// app to Session.locked, read live). The lock screen replaces the chat
     /// while it stays selected here, so readsCountAsSeen holds reads under it;
@@ -1524,7 +1518,7 @@ final class AppStore: ObservableObject {
         // Opened-attachment copies left by a previous run (killed while Quick
         // Look was showing one), and decrypted videos and voice notes left by
         // a crash or kill in an encrypted chat; nothing can be showing one yet.
-        OpenedFileCopies.sweep(includingPlayback: true)
+        OpenedFileCopies.sweepAll()
         // Move any pre-app-group E2EE keys into the shared keychain so the
         // Notification Service Extension can decrypt previews (idempotent).
         migrateE2EEKeysToAppGroupIfNeeded()
@@ -2021,6 +2015,10 @@ final class AppStore: ObservableObject {
         guard let raw else { return false }
         d.removeObject(forKey: ShareHandoff.stagedKey)
         let files = (raw["files"] as? [String]) ?? []
+        if let owner = raw["of"] as? String, let currentUserId, owner != currentUserId {
+            removeSharedFiles(files)
+            return false
+        }
 
         // Ignore anything stale — a payload staged days ago is not what the
         // user is doing now, and silently attaching it would be baffling. A
@@ -2232,8 +2230,16 @@ final class AppStore: ObservableObject {
         // until it is rebuilt from the now-empty lists.
         ZekktrisShortcuts.updateAppShortcutParameters()
         WatchSync.shared.sync(.signedOut)
-        // Opened attachments, decrypted ones included, belong to this account.
-        OpenedFileCopies.sweep(includingPlayback: true)
+        // Opened attachments, decrypted ones included, belong to this account,
+        // and so does what is half-written in its chats. (If nobody was signed
+        // in, the app was started before the device had been unlocked for the
+        // first time, and couldn't read who is.)
+        OpenedFileCopies.sweepAll()
+        if currentUserId != nil {
+            ChatDrafts.forgetAll()
+            EmojiCatalog.forgetRecents()
+        }
+        unsent = [:]
         // So do its attachment sends still uploading: stopped, so none can
         // land in (or be shown to) whoever signs in next.
         for job in uploadJobs.values { job.task?.cancel() }
@@ -2296,7 +2302,7 @@ final class AppStore: ObservableObject {
         // A DM fetch still in flight belongs to the session that ended: the
         // next one's loads must not join it (loadDMs), and its end must not
         // touch their spinner.
-        dmsLoadTask = nil
+        dmsLoad.abandon()
         loadingDMs = false
         relationships = []
         dmNicknames = [:]
@@ -2329,8 +2335,13 @@ final class AppStore: ObservableObject {
         pendingPresence.removeAll()
         presenceFlushScheduled = false
         inDMs = true   // DMs home (matches the default) so a re-login also lands clean
+        railPage = nil
+        showSettingsSheet = false
         stack = []
         threadList = []
+        for id in [voiceChannelId, incomingCall?.channelId].compactMap({ $0 }) {
+            CallManager.shared.callEnded(channelId: id, remoteEnded: false)
+        }
         voiceChannelId = nil
         voiceStates = []
         voiceStatesByUser = [:]
@@ -2349,6 +2360,10 @@ final class AppStore: ObservableObject {
         openSpot = nil
         sentHere = []
         sentAhead = nil
+        failedSend = nil
+        unsentTexts = []
+        unsentRecordings.values.joined().forEach { $0.drop() }
+        unsentRecordings = [:]
         decrypted = [:]
         replyOriginals = [:]
         e2eeKeyCache = [:]
@@ -2374,20 +2389,19 @@ final class AppStore: ObservableObject {
         railPage = nil
         railContent = .normal
         inDMs = false
-        resetStack()
-        selectedChannel = nil
         // Wide layout: re-tapping the current guild shouldn't blank the
         // detail pane — land back on its first text channel.
+        let first = isWideLayout && guild.id == selectedGuild?.id
+            ? channels.first { $0.isText && !$0.isThread } : nil
+        if let first, selectedChannel?.id == first.id, isShowingMessages(of: first) { return }
+        resetStack()
+        leaveOpenConversation()
         if guild.id == selectedGuild?.id {
-            if isWideLayout, let first = channels.first(where: { $0.isText && !$0.isThread }) {
-                selectChannel(first)
-            }
+            if let first { selectChannel(first) }
             return
         }
-        guard guild.id != selectedGuild?.id else { return }
         selectedGuild = guild
         channels = []
-        messages = []
         members = [:]
         Task { await loadChannels(guild) }
         Task { await loadMembers(guild) }
@@ -2680,13 +2694,16 @@ final class AppStore: ObservableObject {
         // refresh + merge server truth. Rows whose disappearing deadline
         // passed while the chat was closed (or the app suspended) stay gone.
         messages = withoutExpired(messageCache[channel.id] ?? [])
+        openHasPage = !messages.isEmpty
         if messageCache[channel.id] != nil { touchMessageCache(channel.id) }
         // Attachment sends still uploading into this chat: their bubbles went
         // with its rows when it was left, but the uploads ran on. (The fetch
         // below keeps them: in-flight sends always survive installWindow.)
-        let uploading = uploadPlaceholders(in: channel.id, besides: messages)
-        if !uploading.isEmpty {
-            messages.append(contentsOf: uploading)
+        // And the texts that aren't sent.
+        let bubbles = uploadPlaceholders(in: channel.id, besides: messages)
+            + takeUnsentTexts(of: channel.id, besides: messages)
+        if !bubbles.isEmpty {
+            messages.append(contentsOf: bubbles)
             messages.sort(by: Message.olderFirst)
         }
         // Drop decrypted E2EE plaintext from the channel we're leaving —
@@ -2889,19 +2906,15 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private var dmsLoadTask: Task<Void, Never>?
+    private var dmsAge = ListAge()
+    private let dmsLoad = SharedLoad()
     /// Single-flight (see loadGuilds): start(), the DMs landing, and a DM
     /// deep-link can all request a load; they share ONE GET /dms and await its
     /// real completion — so openFromPush reliably sees the loaded `dms` (an
     /// early-return guard could leave `dms` empty when it's checked) and we
     /// don't double-fetch.
     func loadDMs() async {
-        if let existing = dmsLoadTask { await existing.value; return }
-        let task = Task { await self.performLoadDMs() }
-        dmsLoadTask = task
-        await task.value
-        // Not a newer session's fetch: a sign-out empties the slot (stop).
-        if dmsLoadTask == task { dmsLoadTask = nil }
+        await dmsLoad.join { [self] in await performLoadDMs() }
     }
 
     /// Apply any buffered PRESENCE_UPDATE events to `presence` in a single
@@ -2952,6 +2965,7 @@ final class AppStore: ObservableObject {
     private func performLoadDMs() async {
         // A sign-out while this is in flight: its answer is the old session's.
         let epochAtStart = sessionEpoch
+        let request = dmsAge.ask(connection: gateway.connection)
         loadingDMs = true
         defer { if sessionEpoch == epochAtStart { loadingDMs = false } }
         // An E2EE change applied while this fetch is in flight (CHANNEL_UPDATE,
@@ -2998,6 +3012,7 @@ final class AppStore: ObservableObject {
             dms = fetched.sorted {
                 snowflakeGreater($0.lastMessageId ?? $0.id, than: $1.lastMessageId ?? $1.id)
             }
+            dmsAge.answer(request)
             watchLists.loadFinished(startedIn: epochAtStart)
             hydratePendingPokes(from: fetched, changedAfter: pokeSeqAtStart)
             // Every legacy encrypted DM we already hold the key for, not just
@@ -3319,56 +3334,62 @@ final class AppStore: ObservableObject {
     /// entire batch and so could only ever reorder inside one group — it could
     /// not express "this channel moved to that category", which is the whole
     /// point of dragging across headings.
-    /// Save a dragged channel order. Returns nil once saved, else why the
-    /// server refused it, with `channels` back to what the server has.
-    func applyChannelOrder(_ entries: [[String: Any]]) async -> String? {
+    /// Save a dragged channel order, which the list shows at once. Returns nil
+    /// once saved, else what to tell the person: why the server refused it, or
+    /// that it left some of it out.
+    func applyChannelOrder(_ changes: [ChannelMoves.Change]) async -> String? {
         guard let g = selectedGuild else { return nil }
         let before = channels
-        // Optimistic: the sidebar renders straight off `channels`, so patch it
-        // before the round-trip. The CHANNEL_UPDATE echoes that follow re-apply
-        // the same values, and a rejection falls back to a refetch below.
-        for entry in entries {
-            guard let id = entry["id"] as? String,
-                  let position = entry["position"] as? Int,
-                  let idx = channels.firstIndex(where: { $0.id == id }) else { continue }
-            channels[idx].position = position
-            // Named only by a row the drag moved to another category. NSNull
-            // (top level) fails the String cast and lands as nil, which is
-            // exactly the value the sidebar treats as "no category".
-            if let parent = entry["parentId"] { channels[idx].parentId = parent as? String }
-        }
+        channels = before.with(changes)
+        let wanted = channelMoves
+        // The server names only the rows it moved, and the page for this sends all.
+        let moves = zip(before, channels).filter { $0 != $1 }.map(\.0.id)
         do {
-            try await api.reorderChannels(guildId: g.id, channels: entries)
-            return nil
-        } catch {
-            let reason = (error as? APIError)?.message ?? error.localizedDescription
-            guard selectedGuild?.id == g.id else { return reason }
-            // Put the old order back first: the reload fails with the save
-            // when the connection is the reason.
-            channels = before
+            let moved = Set(try await channelList(g).save({ $0.with(changes) }, of: before) { [api] in
+                try await api.reorderChannels(guildId: g.id, channels: changes.map(\.json))
+            }.map(\.id))
+            guard selectedGuild?.id == g.id else { return nil }
             await loadChannels(g)
-            return reason
+            // It also leaves out a channel that one moved out of one's own sight.
+            let asWanted = moves.allSatisfy(moved.contains) || selectedGuild?.id != g.id || channelMoves.stands(like: wanted)
+            return asWanted ? nil : "Some channels stay where they were: you can't manage them"
+        } catch {
+            if selectedGuild?.id == g.id { await loadChannels(g) }
+            return "Couldn't save the new order: \((error as? APIError)?.message ?? error.localizedDescription)"
         }
     }
 
     func loadChannels(_ guild: Guild) async {
         loadingChannels = true
-        defer { loadingChannels = false }
+        defer { if guild.id == selectedGuild?.id { loadingChannels = false } }
         do {
-            let all = try await api.channels(guildId: guild.id)
-            // (Another server was chosen meanwhile.)
-            guard guild.id == selectedGuild?.id else { return }
-            // Only this guild, sorted by the server-provided position.
-            channels = all.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+            try await channelList(guild).reload()
             // Wide layout (iPad/Mac): land on the first text channel like the
             // web's "/" route, so the detail pane isn't an empty placeholder.
-            if isWideLayout, stack.isEmpty, guild.id == selectedGuild?.id,
+            if guild.id == selectedGuild?.id, isWideLayout, stack.isEmpty,
                let first = channels.first(where: { $0.isText && !$0.isThread }) {
                 selectChannel(first)
             }
         } catch {
             errorText = (error as? APIError)?.message ?? error.localizedDescription
         }
+    }
+
+    /// The channel list of each server that was looked at.
+    private var channelLists: [String: Reloads<[Channel]>] = [:]
+
+    private func channelList(_ guild: Guild) -> Reloads<[Channel]> {
+        if let list = channelLists[guild.id] { return list }
+        let list = Reloads { [api] in
+            try await api.channels(guildId: guild.id)
+        } show: { [weak self] all in
+            // (Another server was chosen meanwhile.)
+            guard let self, guild.id == selectedGuild?.id else { return }
+            // Only this guild, sorted by the server-provided position.
+            channels = all.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+        }
+        channelLists[guild.id] = list
+        return list
     }
 
     /// The newest page of the open chat, or the window around the message the
@@ -3408,9 +3429,8 @@ final class AppStore: ObservableObject {
             if presentLoad == load { presentLoad = nil }
             loadsUnderWay.remove(load)
             loadingMessages = loadsUnderWay.contains { $0 >= firstLoadThatCounts }
-            // (No rows and no answer either: that is no empty chat. A send of
-            // ours is no row of the server's.)
-            if load >= firstLoadThatCounts, channel.id == selectedChannel?.id, Self.newest(of: messages) != nil { openFromServer = true }
+            // (No rows and no answer either: that is no empty chat.)
+            if load >= firstLoadThatCounts, channel.id == selectedChannel?.id, openHasPage { openFromServer = true }
         }
         let loadedThen = Set(messages.map(\.id))
         // Whatever this loads replaces the rows a buffered older page was
@@ -3423,6 +3443,7 @@ final class AppStore: ObservableObject {
             guard channel.id == selectedChannel?.id, load >= firstLoadThatCounts else { return true }
             // (What was asked for before this has nothing newer to say.)
             firstLoadThatCounts = load
+            openHasPage = true
             // A jump's window ends about 25 rows past the target, so it may
             // stop short of the newest (see openWindowIsGapped).
             let gapped = jumpId.map {
@@ -3634,12 +3655,21 @@ final class AppStore: ObservableObject {
         olderPrefetch = nil
     }
 
+    /// The oldest row that has been sent. (A text that failed can stand above
+    /// it.)
+    var oldestId: String? { messages.first { $0.id.allSatisfy(\.isNumber) }?.id }
+
+    /// The answer to a repeat can be from before all rows here (see
+    /// ConfirmedLanding.drop).
+    private func isBeforeWindow(_ message: Message) -> Bool {
+        hasMoreMessages && oldestId.map { snowflakeGreater($0, than: message.id) } == true
+    }
+
     /// The list's hold while a fling decelerates: have the next older page
     /// fetched, without inserting it yet (see MessageListView.maybeLoadOlder).
     func prefetchOlderMessages() {
-        guard let channel = selectedChannel, hasMoreMessages, !loadingMessages,
-              let oldest = messages.first, oldest.id.allSatisfy(\.isNumber) else { return }
-        startOlderPrefetch(channelId: channel.id, beforeId: oldest.id)
+        guard let channel = selectedChannel, hasMoreMessages, !loadingMessages, let oldestId else { return }
+        startOlderPrefetch(channelId: channel.id, beforeId: oldestId)
     }
 
     /// Page back into older history: the page before the current oldest —
@@ -3657,22 +3687,22 @@ final class AppStore: ObservableObject {
         // (Not a failed send of ours, which may stand in front of all others:
         // the server knows no such message.)
         guard let channel = selectedChannel, !loadingOlder, !loadingMessages,
-              hasMoreMessages, let oldest = messages.first(where: { $0.id.allSatisfy(\.isNumber) }) else { return nil }
+              hasMoreMessages, let oldest = oldestId else { return nil }
         loadingOlder = true
         defer { loadingOlder = false }
         let older: [Message]
-        if let buffered = await takeOlderPrefetch(channelId: channel.id, beforeId: oldest.id) {
+        if let buffered = await takeOlderPrefetch(channelId: channel.id, beforeId: oldest) {
             older = buffered
         } else {
             do {
-                older = try await api.messages(channelId: channel.id, limit: count, before: oldest.id)
+                older = try await api.messages(channelId: channel.id, limit: count, before: oldest)
             } catch {
                 // (The new list asks again as the reader goes on. They are
                 // told once.)
-                if forOldList || olderFailedAt != oldest.id {
+                if forOldList || olderFailedAt != oldest {
                     errorText = (error as? APIError)?.message ?? error.localizedDescription
                 }
-                olderFailedAt = oldest.id
+                olderFailedAt = oldest
                 return false
             }
         }
@@ -3682,23 +3712,23 @@ final class AppStore: ObservableObject {
         // they start somewhere else: put in front of them, the page would
         // leave a hole between the two that no paging reaches (Android's
         // Disappearing.prependOlderPage).
-        guard channel.id == selectedChannel?.id,
-              messages.first(where: { $0.id.allSatisfy(\.isNumber) })?.id == oldest.id else { return false }
+        guard channel.id == selectedChannel?.id, oldestId == oldest else { return false }
         if older.isEmpty { hasMoreMessages = false; return false }
         let sorted = older.sorted(by: Message.olderFirst)
         let existing = Set(messages.map { $0.id })
         let fresh = withoutExpired(sorted.filter { !existing.contains($0.id) })
         if fresh.isEmpty { hasMoreMessages = false; return false }
-        if forOldList { pendingScrollAnchorId = oldest.id }
-        if messages.first?.id == oldest.id {
+        settleSends(with: fresh)
+        if forOldList { pendingScrollAnchorId = oldest }
+        if messages.first?.id == oldest {
             messages.insert(contentsOf: fresh, at: 0)
         } else {
             messages = (fresh + messages).sorted(by: Message.olderFirst)
         }
         hasMoreMessages = older.count >= count
         decryptVisible()
-        if forOldList, hasMoreMessages, let next = messages.first, next.id.allSatisfy(\.isNumber) {
-            startOlderPrefetch(channelId: channel.id, beforeId: next.id)
+        if forOldList, hasMoreMessages, let next = oldestId {
+            startOlderPrefetch(channelId: channel.id, beforeId: next)
         }
         return true
     }
@@ -3772,9 +3802,7 @@ final class AppStore: ObservableObject {
         }
         hasMoreMessages = true
         invalidateOlderPrefetch()
-        if let oldest = messages.first, oldest.id.allSatisfy(\.isNumber) {
-            startOlderPrefetch(channelId: channel.id, beforeId: oldest.id)
-        }
+        if let oldestId { startOlderPrefetch(channelId: channel.id, beforeId: oldestId) }
         return true
     }
 
@@ -3805,6 +3833,7 @@ final class AppStore: ObservableObject {
         let fresh = withoutExpired(newer.sorted(by: Message.olderFirst)
             .filter { !shown.contains($0.id) })
         if !fresh.isEmpty {
+            settleSends(with: fresh)
             // Added then sorted: a send of ours at the window's end (in
             // flight, or one that landed while bringing the present in
             // failed) stays below the rows that came before it.
@@ -3924,6 +3953,7 @@ final class AppStore: ObservableObject {
     private func installWindow(_ page: [Message], in channel: Channel, loadedThen: Set<String>?,
                                keepingOlder: Bool = false) -> [Message] {
         var merged = withoutExpired(page.sorted(by: Message.olderFirst))
+        settleSends(with: merged)
         // Keep anything that arrived over the gateway while the fetch was
         // in flight (it's in `messages` but not in the page) — replacing
         // the array outright dropped those rows.
@@ -4183,7 +4213,8 @@ final class AppStore: ObservableObject {
         // order must never move the cursor back. (After a new connection the
         // last one nothing is missing before: see wholeUpTo.) Nothing loaded
         // yet → a normal load instead.
-        guard let afterId = Self.newest(of: wholeRows) ?? Self.newest(of: messages) else {
+        guard openHasPage || loadingMessages,
+              let afterId = Self.newest(of: wholeRows) ?? Self.newest(of: messages) else {
             let shown = Set(messages.map { $0.id })
             await loadMessages(channel)
             ackCaughtUpRows(channel, shownBefore: shown)
@@ -4848,10 +4879,14 @@ final class AppStore: ObservableObject {
 
     // MARK: Stage channels
 
+    /// The stage whose answer is still to come: the server may have us on it already.
+    private(set) var joiningStageId: String?
+
     func joinStage(_ channel: Channel) async {
         stageConnecting = true
         stageTokenMissing = false
-        defer { stageConnecting = false }
+        joiningStageId = channel.id
+        defer { stageConnecting = false; joiningStageId = nil }
         do {
             // Leaving any plain voice room first (one LiveKit room at a time).
             // Must be a REAL leave: tell the server and disconnect the SFU —
@@ -5510,8 +5545,18 @@ final class AppStore: ObservableObject {
             if u.streak == nil { u.streak = dms[i].streak }
             dms[i] = u
         }
+        let list = updated.guildId.flatMap { channelLists[$0] }
+        list?.changed()
         if let j = channels.firstIndex(where: { $0.id == updated.id }) {
-            channels[j] = updated
+            var u = updated
+            // An order of our own is on its way, and this may be older. The
+            // list is loaded again after that one.
+            if list?.isSaving == true {
+                u.position = channels[j].position
+                u.parentId = channels[j].parentId
+            }
+            u.restricted = channels.lock(of: channels[j], in: u.parentId)
+            channels[j] = u
         }
         if selectedChannel?.id == updated.id {
             let previous = selectedChannel
@@ -5638,6 +5683,62 @@ final class AppStore: ObservableObject {
         return channels.first(where: { $0.id == channel.id }) ?? channel
     }
 
+    /// How what is sent to `channel` has to go: encrypted with this key, or
+    /// readable (nil), or not at all (NotSent). `place`: see `waitingTexts`.
+    private func sendingKey(_ channel: Channel, _ place: Int? = nil) async throws -> Data? {
+        guard channel.isDM else { return nil }
+        let sender = currentUserId
+        func now() async throws -> Data? {
+            let key = try await Sealing.key(
+                isEncrypted: { liveCopy(of: channel).isE2EE },
+                key: { e2eeKey(for: liveCopy(of: channel)) },
+                isUpToDate: dmsAreUpToDate)
+            // That can take a while. Nobody's words go out in the next one's name.
+            guard currentUserId == sender else { throw NotSent.signedOut }
+            return key
+        }
+        let key = try await now()
+        guard let place else { return key }
+        await waitingTexts.turn(of: place)
+        return try await now()
+    }
+
+    private func forTheWire(_ text: String, in channel: Channel, _ place: Int? = nil) async throws -> String {
+        try Sealing.seal(text, with: await sendingKey(channel, place))
+    }
+
+    /// Texts that wait for the list of chats all hear of it at the same
+    /// moment. They go out one after the other, as they were written.
+    private let waitingTexts = Line()
+
+    private func placeIfWaiting(_ channel: Channel) -> Int? {
+        guard channel.isDM, waitingTexts.isAnyone(in: channel.id)
+                || (!isDMListUpToDate && !liveCopy(of: channel).isE2EE) else { return nil }
+        return waitingTexts.place(in: channel.id)
+    }
+
+    private var isDMListUpToDate: Bool {
+        dmsAge.isUpToDate(isConnected: gateway.status == .ready, connection: gateway.connection)
+    }
+
+    /// Asks the server if need be. false: it can't be asked.
+    private func dmsAreUpToDate() async -> Bool {
+        if isDMListUpToDate { return true }
+        let before = dmsAge.requests, asker = currentUserId
+        await loadDMs()
+        guard currentUserId == asker else { return false }
+        if isDMListUpToDate { return true }
+        // That can have been one that was on its way already.
+        if !dmsAge.isNewer(than: before) { await loadDMs() }
+        return dmsAge.isNewer(than: before)
+    }
+
+    /// Which chats are encrypted isn't what we have.
+    private func encryptionIsNews() {
+        dmsAge.forget()
+        Task { await loadDMs() }
+    }
+
     /// `nonce`: a repeat of a send that may already be on the server — a
     /// share the share sheet couldn't finish (ComposerResend) — else a new one.
     func send(_ raw: String, in channel: Channel, nonce resendNonce: String? = nil) async {
@@ -5652,32 +5753,8 @@ final class AppStore: ObservableObject {
         let nonce = resendNonce ?? newNonce()
         leaveGappedWindow(toSendIn: channel)
 
-        // For E2EE DMs, encrypt before sending; remember the plaintext so the
-        // optimistic echo renders decrypted immediately. Encrypted or not is
-        // the conversation's CURRENT state, not the caller's snapshot (see
-        // liveCopy).
-        let live = liveCopy(of: channel)
-        var wire = content
-        if live.isE2EE {
-            guard let key = e2eeKey(for: live) else {
-                e2eeError = "Unlock this conversation to send."
-                return
-            }
-            guard let enc = E2EE.encrypt(content, key: key) else {
-                errorText = "Encryption failed."
-                return
-            }
-            // Ciphertext is ~34% larger than plaintext; reject clearly if it
-            // would exceed the server's content cap rather than failing the
-            // request with a cryptic length error.
-            if enc.count > 4000 {
-                errorText = "This message is too long to send in an encrypted DM."
-                return
-            }
-            wire = enc
-        }
-
-        let replyId = replyingTo?.id
+        let sender = currentUserId
+        let reply = replyingTo, replyId = reply?.id
 
         // Optimistic placeholder: shows instantly, keyed by the nonce so the
         // confirmed message replaces it. Plaintext is mapped so E2EE renders.
@@ -5693,8 +5770,12 @@ final class AppStore: ObservableObject {
         messages.append(placeholder)
         replyingTo = nil
 
+        let place = placeIfWaiting(channel)
+        defer { if let place { waitingTexts.leave(place) } }
         do {
+            let wire = try await forTheWire(content, in: channel, place)
             let message = try await api.sendMessage(channelId: channel.id, content: wire, nonce: nonce, replyToId: replyId)
+            unsentTexts.removeAll { $0.id == nonce }
             // Land the confirmed message when we're still viewing this channel,
             // OR when selection is momentarily unknown (nil) — the placeholder
             // lives in `messages` for the displayed channel, so replacing it in
@@ -5720,8 +5801,16 @@ final class AppStore: ObservableObject {
             // bump above.
             donateShareSuggestion(channel)
         } catch {
-            markSendFailed(nonce)
-            errorText = (error as? APIError)?.message ?? error.localizedDescription
+            if arrived(nonce) != nil || currentUserId != sender { return }
+            if error as? NotSent == .tooLong {
+                // Retry wouldn't help. It is to be made shorter.
+                discard(nonce)
+                giveBack(content, to: channel.id)
+                if replyingTo == nil, selectedChannel?.id == channel.id { replyingTo = reply }
+            } else {
+                markSendFailed(nonce, error)
+            }
+            errorText = error.localizedDescription
         }
     }
 
@@ -5730,25 +5819,16 @@ final class AppStore: ObservableObject {
     func retrySend(_ messageId: String) async {
         guard let idx = messages.firstIndex(where: { $0.id == messageId && $0.sendState == "failed" }),
               let channel = selectedChannel else { return }
-        let placeholder = messages[idx]
+        let placeholder = messages[idx], sender = currentUserId
         let plaintext = decrypted[messageId] ?? placeholder.content ?? ""
-        var wire = plaintext
-        if channel.isE2EE {
-            guard let key = e2eeKey(for: channel), let enc = E2EE.encrypt(plaintext, key: key) else {
-                errorText = "Encryption failed."
-                return
-            }
-            // Consistency with send()/scheduleMessage(): ciphertext is ~34%
-            // larger than plaintext, so reject over-long messages clearly.
-            if enc.count > 4000 {
-                errorText = "This message is too long to send in an encrypted DM."
-                return
-            }
-            wire = enc
-        }
         mutateMessage(at: idx) { $0.sendState = "sending" }
+        sentHere.insert(messageId)
+        let place = placeIfWaiting(channel)
+        defer { if let place { waitingTexts.leave(place) } }
         do {
+            let wire = try await forTheWire(plaintext, in: channel, place)
             let message = try await api.sendMessage(channelId: channel.id, content: wire, nonce: messageId, replyToId: placeholder.replyToId)
+            unsentTexts.removeAll { $0.id == messageId }
             if channel.id == selectedChannel?.id {
                 seedSentText(message, wire: wire, plaintext: plaintext)
                 upsert(message)
@@ -5757,8 +5837,9 @@ final class AppStore: ObservableObject {
             // top immediately (see send()), not wait on the gateway echo.
             bumpChannelLastMessage(channel.id, message.id)
         } catch {
-            markSendFailed(messageId)
-            errorText = (error as? APIError)?.message ?? error.localizedDescription
+            if arrived(messageId) != nil || currentUserId != sender { return }
+            markSendFailed(messageId, error)
+            errorText = error.localizedDescription
         }
     }
 
@@ -5774,18 +5855,38 @@ final class AppStore: ObservableObject {
         decrypted[message.id] = plaintext
     }
 
-    /// Remove a failed optimistic message from the list.
-    func discardFailed(_ messageId: String) {
+    /// Remove an optimistic message from the list.
+    func discard(_ messageId: String) {
+        sentHere.remove(messageId)
+        unsentTexts.removeAll { $0.id == messageId }
         let count = messages.count
         messages.removeAll { $0.id == messageId && $0.sendState != nil }
         // Its plaintext copy, keyed by its id (the send's nonce).
         if messages.count < count { decrypted[messageId] = nil }
     }
 
-    private func markSendFailed(_ id: String) {
+    private func markSendFailed(_ id: String, _ error: Error) {
+        cameToNothing(id, error)
+        // (Sent, then deleted: what Retry sends is another message.)
+        let next = mayResend(id) ? id : UUID().uuidString
         if let idx = messages.firstIndex(where: { $0.id == id }) {
-            mutateMessage(at: idx) { $0.sendState = "failed" }
+            if next != id { decrypted[next] = decrypted.removeValue(forKey: id) }
+            messages[idx] = messages[idx].failed(retriedAs: next)
+        } else if let idx = unsentTexts.firstIndex(where: { $0.id == id }) {
+            unsentTexts[idx] = unsentTexts[idx].failed(retriedAs: next)
         }
+    }
+
+    /// Texts on their way, or failed, in chats that aren't open: their
+    /// bubbles, which are back when the chat is.
+    private var unsentTexts: [Message] = []
+
+    /// (Not one that got there: its row is among `rows`.)
+    private func takeUnsentTexts(of channelId: String, besides rows: [Message]) -> [Message] {
+        let landed = Set(rows.filter(isOwnPlaceholderEcho).compactMap(\.nonce))
+        let texts = unsentTexts.filter { $0.channelId == channelId && !landed.contains($0.id) }
+        unsentTexts.removeAll { $0.channelId == channelId }
+        return texts
     }
 
     /// The signed-in user as a PublicUser, for authoring optimistic messages.
@@ -5823,15 +5924,20 @@ final class AppStore: ObservableObject {
     /// (the sticker reference is stored server-side in plaintext).
     func sendSticker(_ sticker: Sticker) async {
         guard let channel = selectedChannel else { return }
-        if channel.isE2EE { errorText = "Stickers aren't available in encrypted channels."; return }
-        let nonce = newNonce()
+        if liveCopy(of: channel).isE2EE { errorText = "Stickers aren't available in encrypted channels."; return }
+        let what = "sticker \(sticker.id) to \(channel.id)", nonce = nonce(for: what)
         leaveGappedWindow(toSendIn: channel)
         sendsWithoutPlaceholder += 1
         defer { sendsWithoutPlaceholder -= 1 }
         do {
             let message = try await api.sendMessage(channelId: channel.id, content: "", nonce: nonce, stickerId: sticker.id)
-            if channel.id == selectedChannel?.id { upsert(message); replyingTo = nil }
+            if channel.id == selectedChannel?.id {
+                if !isBeforeWindow(message) { upsert(message) }
+                replyingTo = nil
+            }
         } catch {
+            cameToNothing(nonce, error)
+            if mayResend(nonce) { failedSend = (what, nonce) }
             errorText = (error as? APIError)?.message ?? error.localizedDescription
         }
     }
@@ -5937,31 +6043,16 @@ final class AppStore: ObservableObject {
         do { scheduledMessages = try await api.listScheduledMessages() }
         catch { scheduledMessages = [] }
     }
-    func scheduleMessage(content: String, at date: Date) async -> String? {
-        guard let channel = selectedChannel else { return "No channel selected." }
+    func scheduleMessage(_ content: String, in channel: Channel, at date: Date) async -> String? {
         let iso = Self.iso8601.string(from: date)
-        var wireContent = content
-        if channel.isE2EE {
-            // Pre-encrypt: the server stores + fires the ciphertext verbatim
-            // (it never needs the plaintext) and the recipient decrypts on
-            // receipt like any encrypted message. Requires the conversation key.
-            guard let key = e2eeKey(for: channel), let enc = E2EE.encrypt(content, key: key) else {
-                return "Unlock this conversation to schedule encrypted messages."
-            }
-            // Ciphertext is ~34% larger than plaintext; reject clearly here if
-            // it would exceed the server's content cap rather than failing the
-            // request with a cryptic length error.
-            if enc.count > 4000 {
-                return "This message is too long to schedule in an encrypted DM."
-            }
-            wireContent = enc
-        }
         do {
-            let sm = try await api.scheduleMessage(channelId: channel.id, content: wireContent, scheduledFor: iso)
+            // Encrypted, the server keeps it and sends it as it is.
+            let wire = try await forTheWire(content, in: channel)
+            let sm = try await api.scheduleMessage(channelId: channel.id, content: wire, scheduledFor: iso)
             scheduledMessages.append(sm)
             scheduledMessages.sort { $0.scheduledFor < $1.scheduledFor }
             return nil
-        } catch { return (error as? APIError)?.message ?? error.localizedDescription }
+        } catch { return error.localizedDescription }
     }
     func cancelScheduled(_ sm: ScheduledMessage) async {
         do { try await api.cancelScheduledMessage(id: sm.id); scheduledMessages.removeAll { $0.id == sm.id } }
@@ -6017,9 +6108,8 @@ final class AppStore: ObservableObject {
     /// accepts up to 10 attachments). In an E2EE DM every attachment is
     /// encrypted with the channel key (.zke suffix) so the server only ever
     /// sees ciphertext — same scheme as the message text.
-    /// Returns true on a successful send. The composer uses this to restore
-    /// the picked attachments if the upload fails, so the user can retry
-    /// without re-selecting everything.
+    /// If it comes to nothing, the attachments and the caption are the chat's
+    /// again (`unsent`), so the user can retry without re-selecting everything.
     ///
     /// `channel` is the conversation the composer is DISPLAYING, exactly as in
     /// `send(_:in:)`. This used to read `selectedChannel`, which can be nil
@@ -6031,24 +6121,24 @@ final class AppStore: ObservableObject {
     /// `nonce`: the composer's choice (ComposerResend) — a new one, or the
     /// nonce of a send this repeats (`isResend`), whose message may already
     /// be on the server. Either way this try gets an attemptId of its own.
-    @discardableResult
     func sendAttachments(
-        _ attachments: [(data: Data, filename: String, contentType: String)],
-        previews: [UIImage?] = [],
+        _ attachments: [PendingAttachment],
         caption: String,
         in channel: Channel,
         nonce chosenNonce: String? = nil,
         isResend: Bool = false
-    ) async -> Bool {
-        guard !attachments.isEmpty else { return false }
+    ) async {
+        guard !attachments.isEmpty else { return }
+        let sender = currentUserId
+        // As the chat is when Send is tapped: it can be closed or change while
+        // this waits for its files.
+        let channel = liveCopy(of: channel)
         let nonce = chosenNonce ?? newNonce()
         leaveGappedWindow(toSendIn: channel)
         // The reply showing when Send was tapped. Text can be sent while this
         // upload runs, and that send takes (and clears) `replyingTo` or the
         // user picks a new one for it, so don't read it again later.
         let sentReplyId = replyingTo?.id
-        activeUploads += 1
-        defer { activeUploads -= 1 }
         // Switching apps mid-upload used to freeze the send on the spot (and
         // fail it on the way back): ask for background time while it runs.
         let hold = BackgroundHold("zk.attachment-send")
@@ -6063,7 +6153,6 @@ final class AppStore: ObservableObject {
         // replaces it by nonce exactly like a text send's placeholder (upsert),
         // and like that one it is never cached (snapshotCurrentChannel keeps
         // confirmed rows only).
-        let jobPreviews: [UIImage?] = attachments.indices.map { previews.indices.contains($0) ? previews[$0] : nil }
         var placeholder = Message(
             optimisticNonce: nonce, channelId: channel.id, content: caption,
             author: selfPublicUser, authorId: currentUserId,
@@ -6071,11 +6160,11 @@ final class AppStore: ObservableObject {
         )
         placeholder.attachments = attachments.enumerated().map { i, att in
             Attachment(id: "\(nonce)-\(i)", url: "zk-upload://\(nonce)/\(i)",
-                       filename: att.filename, contentType: att.contentType, size: att.data.count)
+                       filename: att.filename, contentType: att.mime, size: att.bytes)
         }
         if channel.isDM { placeholder.expireAfterSeconds = dmTimer(channel.id) }
         let job = UploadJob(
-            id: nonce, channelId: channel.id, placeholder: placeholder, previews: jobPreviews,
+            id: nonce, channelId: channel.id, placeholder: placeholder, attachments: attachments,
             attemptId: UUID().uuidString, isResend: isResend && chosenNonce != nil)
         uploadJobs[nonce] = job
         uploadJobIds.append(nonce)
@@ -6097,15 +6186,79 @@ final class AppStore: ObservableObject {
 
         uploadJobs[nonce] = nil
         uploadJobIds.removeAll { $0 == nonce }
-        // Failed or cancelled: the bubble goes, and the composer puts the
-        // picks and the caption back (it does on `false`) for another go.
-        // Sent: the confirmed message has replaced it by nonce already
-        // (upsert, or the gateway echo); one still here would be drawing a
-        // job that's gone, so it goes too.
+        // Failed or cancelled: the bubble goes. Sent: the confirmed message has
+        // replaced it by nonce already (upsert, or the gateway echo); one still
+        // here would be drawing a job that's gone, so it goes too.
         if let idx = messages.firstIndex(where: { $0.id == nonce && $0.sendState != nil }) {
             messages.remove(at: idx)
         }
-        return ok
+        // Nor does it reach whoever has signed in since.
+        guard !ok, currentUserId == sender else { return }
+        // It may have landed even so (an error after the server stored it, a
+        // connection lost after the bytes went up): Send again, unchanged, is
+        // a retry with this nonce, answered with the stored message if there
+        // is one. Not after a cancel, or "sent, then deleted" (mayResend).
+        let resend = mayResend(nonce)
+            ? ComposerResend(nonce: nonce, channelId: channel.id, text: caption,
+                             attachmentIds: attachments.map(\.id), replyToId: sentReplyId)
+            : nil
+        attachments.forEach { $0.wasSent = resend != nil }
+        // Of what couldn't be had, the user has been told.
+        giveBack(caption, attachments.filter { !$0.isMissing }, resend, to: channel.id)
+    }
+
+    /// What waits for a chat's composer, by chat. Words wait on the device
+    /// (ChatDrafts): the app can be ended before the chat is open again.
+    @Published private(set) var unsent: [String: UnsentMessage] = [:]
+
+    /// From a send that came to nothing.
+    func giveBack(_ text: String, _ attachments: [PendingAttachment] = [], _ resend: ComposerResend? = nil, to channelId: String) {
+        ChatDrafts.giveBack(text, for: channelId)
+        if let resend, !text.isEmpty { ChatDrafts.remember(resend, for: channelId) }
+        let before = unsent[channelId]
+        unsent[channelId] = UnsentMessage(
+            attachments: (before?.attachments ?? []) + attachments, resend: before == nil ? resend : nil)
+    }
+
+    /// The composer goes, but not the chat: the app's lock takes the place of
+    /// every page, and a window of another width has other pages. What was
+    /// chosen or recorded waits for the next one; the text is in ChatDrafts. If
+    /// the user has left the chat, that is a finished recording, which can't be
+    /// made again, and what a send has had, to no avail.
+    func keep(_ composer: ComposerAttachments, _ resend: ComposerResend?, _ recorder: VoiceRecorder, of channel: Channel) {
+        let isOpen = isOpen(channel), recording = recorder.leave(keepingAll: isOpen)
+        guard currentUserId != nil else { recording?.drop(); return }
+        if let recording { giveBack(recording, to: channel.id) }
+        guard resend != nil || (isOpen ? !composer.all.isEmpty : composer.all.contains(where: \.wasSent)) else { return }
+        giveBack("", composer.take(), resend, to: channel.id)
+    }
+
+    /// The same for the chat's recorder.
+    @Published private(set) var unsentRecordings: [String: [VoiceTake]] = [:]
+
+    func giveBack(_ recording: VoiceTake, to channelId: String) {
+        unsentRecordings[channelId, default: []].append(recording)
+    }
+
+    func takeRecording(for channel: Channel) -> VoiceTake? {
+        guard isOpen(channel), let first = unsentRecordings[channel.id]?.first else { return nil }
+        unsentRecordings[channel.id]?.removeFirst()
+        return first
+    }
+
+    /// For the composer of `channel`. Not for a page on its way out, which
+    /// would take it along.
+    func takeUnsent(for channel: Channel) -> (words: String, what: UnsentMessage?)? {
+        guard isOpen(channel) else { return nil }
+        let words = ChatDrafts.takeBack(channel.id)
+        let what = unsent[channel.id]
+            ?? ChatDrafts.resend(for: channel.id).map { UnsentMessage(attachments: [], resend: $0) }
+        if unsent[channel.id] != nil { unsent[channel.id] = nil }
+        return (words, what)
+    }
+
+    private func isOpen(_ channel: Channel) -> Bool {
+        stack.contains { if case .messages(let open) = $0 { open.id == channel.id } else { false } }
     }
 
     /// Attachment sends in flight, by nonce. NOT @Published: each job is its
@@ -6157,6 +6310,33 @@ final class AppStore: ObservableObject {
         Task { try? await api.deleteMessage(channelId: channelId, messageId: messageId) }
     }
 
+    /// The same with a page of the chat, for the echo was lost with the
+    /// connection. (In a direct chat the server lets go of a message for a
+    /// minute only. After that it stays, and shows.)
+    private func takeBackIfCancelled(_ message: Message) {
+        guard let nonce = message.nonce, isOwnPlaceholderEcho(message),
+              cancelledUploadNonces.remove(nonce) != nil else { return }
+        Task { try? await delete(message, from: message.channelId) }
+    }
+
+    /// A page can hold sends of ours whose answer and echo never got here.
+    /// Their rows take the place of the bubbles, which go.
+    private func settleSends(with page: [Message]) {
+        page.forEach(takeBackIfCancelled)
+        let bubbles = Set(messages.lazy.filter { $0.sendState != nil }.map(\.id))
+        for message in page where !bubbles.isEmpty && isOwnPlaceholderEcho(message) {
+            guard let nonce = message.nonce, bubbles.contains(nonce) else { continue }
+            keepPictures(of: uploadJobs[nonce], in: message)
+            discard(nonce)
+        }
+    }
+
+    /// The message of a send of ours, if it is among the rows: it got there,
+    /// whatever became of the answer.
+    func arrived(_ nonce: String) -> Message? {
+        messages.last { $0.nonce == nonce && $0.sendState == nil && isOwnPlaceholderEcho($0) }
+    }
+
     /// The bubbles of sends still uploading into `channelId` — put back when
     /// the chat is reopened mid-upload (leaving it dropped its rows). Not one
     /// whose message is among `rows` already (its echo reached the cache
@@ -6170,14 +6350,36 @@ final class AppStore: ObservableObject {
     }
 
     /// The steps of one attachment send (see sendAttachments), each moving the
-    /// job's phase: Preparing (with a video export's percentage) → Encrypting
-    /// i/n (E2EE) → Uploading → Processing. Returns false on failure or
-    /// cancel; an error is shown for a failure only.
+    /// job's phase: Loading i/n (what wasn't here yet) → Waiting (for the one
+    /// before it) → Preparing (with a video export's percentage) → Encrypting
+    /// i/n (E2EE) → Uploading → Processing. Returns false on failure or cancel;
+    /// an error is shown for a failure only.
     private func performAttachmentSend(
-        _ attachments: [(data: Data, filename: String, contentType: String)],
+        _ attachments: [PendingAttachment],
         caption: String, in channel: Channel,
         nonce: String, replyToId sentReplyId: String?, job: UploadJob
     ) async -> Bool {
+        // STEP 0 — Send doesn't have to wait until everything chosen has been
+        // read: that is waited for here, with the bubble on screen.
+        guard let chosen = await filesOnceHere(attachments, for: job) else { return false }
+        job.setPhase(.waiting)
+        var isSent = false
+        await uploadTurns.take {
+            isSent = await self.upload(chosen, caption: caption, in: channel, nonce: nonce, replyToId: sentReplyId, job: job)
+        }
+        return isSent
+    }
+
+    /// One at a time: what goes up is in memory several times over, as it was
+    /// chosen, smaller, encrypted, and in the request.
+    private let uploadTurns = Turns(1, patience: nil)
+
+    private func upload(
+        _ chosen: [PendingAttachment.File],
+        caption: String, in channel: Channel,
+        nonce: String, replyToId sentReplyId: String?, job: UploadJob
+    ) async -> Bool {
+        job.setPhase(.preparing(nil))
         // STEP 1 — shrink the media BEFORE anything else touches it, and in
         // particular before encryption. Once a blob is encrypted it is opaque
         // `application/octet-stream` to the server, which skips both the WebP
@@ -6189,8 +6391,8 @@ final class AppStore: ObservableObject {
         // never runs on the main actor. A detached task doesn't inherit
         // cancellation, so the job's cancel is handed on to it; and a video
         // export's progress is the bubble's "Preparing NN%".
-        let inputs = attachments.map {
-            MediaPrep.Input(data: $0.data, filename: $0.filename, contentType: $0.contentType)
+        let inputs = chosen.map {
+            MediaPrep.Input(data: $0.data, filename: $0.filename, contentType: $0.mime)
         }
         let prep = Task.detached(priority: .userInitiated) {
             await MediaPrep.prepareAll(inputs, onProgress: { @Sendable fraction in
@@ -6216,16 +6418,16 @@ final class AppStore: ObservableObject {
 
         do {
             var files: [UploadFile] = []
-            var wireCaption = caption
             // Encrypt or not by the conversation's state NOW — after the prep
-            // above, which can take a while for a video — and never by the
-            // route's snapshot in `channel` (see liveCopy).
-            let live = liveCopy(of: channel)
-            if live.isE2EE {
-                guard let key = e2eeKey(for: live) else {
-                    e2eeError = "Unlock this conversation to send."
-                    return false
-                }
+            // above, which can take a while for a video — but never readable
+            // where Send was tapped in an encrypted one.
+            let key = try await sendingKey(channel)
+            if channel.isE2EE, key == nil {
+                pictureProblem = "This conversation isn't encrypted any more, so your message wasn't sent."
+                return false
+            }
+            let wireCaption = try Sealing.seal(caption, with: key)
+            if let key {
                 for (i, att) in prepared.enumerated() {
                     job.setPhase(.encrypting(i + 1, prepared.count))
                     // A THUMBNAIL IS MANDATORY for an E2EE image. The server
@@ -6237,7 +6439,7 @@ final class AppStore: ObservableObject {
                     // Failing the send loudly is the lesser harm: the composer
                     // restores the picks on `false`, so the user just retries.
                     if att.isImage, att.thumbnail == nil {
-                        errorText = "Couldn't build a preview for \(att.filename), so it wasn't sent. Try again, or pick a different photo."
+                        pictureProblem = "Couldn't build a preview for \(att.filename), so it wasn't sent. Try again, or pick a different photo."
                         return false
                     }
                     // Sealed off the main actor: one AES-GCM pass over a whole
@@ -6249,7 +6451,7 @@ final class AppStore: ObservableObject {
                     }.value
                     if Task.isCancelled { return false }
                     guard let enc = sealed.file, !att.isImage || sealed.thumb != nil else {
-                        errorText = "Encryption failed."
+                        pictureProblem = "Encryption failed."
                         return false
                     }
                     // Pixel dims (images only), sent as plaintext metadata so the
@@ -6263,13 +6465,6 @@ final class AppStore: ObservableObject {
                         contentType: "application/octet-stream",
                         width: att.width, height: att.height, thumbData: sealed.thumb
                     ))
-                }
-                if !caption.isEmpty {
-                    guard let encCaption = E2EE.encrypt(caption, key: key) else {
-                        errorText = "Encryption failed."
-                        return false
-                    }
-                    wireCaption = encCaption
                 }
             } else {
                 // The plain path already had a server-side backstop, but doing
@@ -6319,7 +6514,7 @@ final class AppStore: ObservableObject {
             // selection momentarily unknown (nil) while its chat is on screen.
             if selectedChannel == nil || channel.id == selectedChannel?.id {
                 upsert(message)
-                if live.isE2EE, !caption.isEmpty { seedSentText(message, wire: wireCaption, plaintext: caption) }
+                if key != nil, !caption.isEmpty { seedSentText(message, wire: wireCaption, plaintext: caption) }
                 // Only the reply this send carried: not one picked meanwhile.
                 if replyingTo?.id == sentReplyId { replyingTo = nil }
             }
@@ -6328,15 +6523,40 @@ final class AppStore: ObservableObject {
             // A cancel lands here too (URLError.cancelled): the user's own
             // doing, not an error to show.
             if job.cancelRequested || Task.isCancelled { return false }
-            // This nonce's message was stored and has since been deleted (or
-            // has disappeared): Send with it again would only hear that
-            // again (mayResend).
-            if let refusal = error as? APIError, refusal.status == 409, refusal.reason == "deleted" {
-                unresendableNonces.insert(nonce)
+            if arrived(nonce) != nil {
+                if replyingTo?.id == sentReplyId { replyingTo = nil }
+                return true
             }
-            errorText = (error as? APIError)?.message ?? error.localizedDescription
+            cameToNothing(nonce, error)
+            pictureProblem = error.localizedDescription
             return false
         }
+    }
+
+    /// The files of a send, in order; the bubble draws each as soon as it is
+    /// here. nil: cancelled, or one can't be had, and then the user is told.
+    private func filesOnceHere(_ attachments: [PendingAttachment], for job: UploadJob) async -> [PendingAttachment.File]? {
+        var files: [Int: PendingAttachment.File] = [:]
+        await withTaskGroup(of: (Int, PendingAttachment.File?).self) { group in
+            for (i, attachment) in attachments.enumerated() {
+                group.addTask { (i, await attachment.file()) }
+            }
+            for await (i, file) in group {
+                guard let file else { return group.cancelAll() }
+                files[i] = file
+                job.arrived(i, file)
+            }
+        }
+        if Task.isCancelled { return nil }
+        guard files.count == attachments.count else {
+            if let note = PendingAttachment.note(attachments) { pictureProblem = note + " The message wasn't sent." }
+            return nil
+        }
+        if let note = PendingAttachment.tooMuch(attachments) {
+            pictureProblem = note
+            return nil
+        }
+        return attachments.indices.compactMap { files[$0] }
     }
 
     /// Where a fetched ciphertext is: in memory, or in a download's temp file.
@@ -6476,20 +6696,15 @@ final class AppStore: ObservableObject {
     /// `channel` is the conversation on screen — see sendAttachments for why
     /// not `selectedChannel` (a nil selection silently dropped the recording).
     ///
-    /// Returns whether it was sent. The recording (a temp file from
-    /// VoiceRecorder) is deleted only then: a failed send leaves it for the
-    /// composer's recorder bar to send again. It used to be deleted on every
-    /// path, so a failure lost the recording along with the error.
-    @discardableResult
-    func sendVoiceMessage(fileURL: URL, duration: Int, waveform: String, in channel: Channel) async -> Bool {
-        guard let data = try? Data(contentsOf: fileURL) else { errorText = "Couldn't read recording."; return false }
-        let nonce = newNonce()
+    /// Returns whether it was sent. If not, the composer's recorder bar keeps
+    /// the recording, to be sent again.
+    func sendVoiceMessage(_ take: VoiceTake, in channel: Channel) async -> Bool {
+        guard let data = try? Data(contentsOf: take.file) else { errorText = "Couldn't read recording."; return false }
+        let nonce = take.nonce, sentReplyId = take.replyToId, sender = currentUserId
+        sentHere.insert(nonce)
         leaveGappedWindow(toSendIn: channel)
-        // Read once, as in sendAttachments: text can be sent during the upload.
-        let sentReplyId = replyingTo?.id
-        activeUploads += 1
         sendsWithoutPlaceholder += 1
-        defer { activeUploads -= 1; sendsWithoutPlaceholder -= 1 }
+        defer { sendsWithoutPlaceholder -= 1 }
         do {
             var sendData = data
             var sendName = "voice-message.m4a"
@@ -6502,14 +6717,8 @@ final class AppStore: ObservableObject {
             // nothing — a server stores any .zke part as octet-stream whatever
             // it was declared as. Don't "fix" this back to octet-stream.
             let sendType = "audio/mp4"
-            // The conversation's current E2EE state, not the snapshot (see
-            // liveCopy).
-            let live = liveCopy(of: channel)
-            if live.isE2EE {
-                guard let key = e2eeKey(for: live) else {
-                    e2eeError = "Unlock this conversation to send."
-                    return false
-                }
+            let key = try await sendingKey(channel)
+            if let key {
                 // Off the main actor, like an attachment's (sendAttachments).
                 let sealed = await Task.detached(priority: .userInitiated) {
                     E2EE.encryptData(data, key: key)
@@ -6526,23 +6735,27 @@ final class AppStore: ObservableObject {
                 channelId: channel.id, content: "", nonce: nonce, files: [file],
                 replyToId: sentReplyId,
                 // 1…300 whole seconds, or the server refuses the note.
-                voiceMessage: ["durationSeconds": min(VoiceClipFormat.maxDurationSeconds, max(1, duration)),
-                               "waveform": waveform]
+                voiceMessage: ["durationSeconds": min(VoiceClipFormat.maxDurationSeconds, max(1, take.duration)),
+                               "waveform": take.waveform]
             )
-            // Sent: the recording is the server's now.
-            try? FileManager.default.removeItem(at: fileURL)
             // Our own clip, its plaintext already in hand: playing it back
             // needn't download and decrypt what this device just recorded.
             // (Only while the key is still here — the cache goes with it.)
-            if live.isE2EE, e2eeKey(for: live) != nil, let att = message.attachments?.first {
+            if key != nil, hasE2EEKey(for: channel.id), let att = message.attachments?.first {
                 cacheMedia(att.id, data)
             }
             if selectedChannel == nil || channel.id == selectedChannel?.id {
-                upsert(message)
+                if !isBeforeWindow(message) { upsert(message) }
                 if replyingTo?.id == sentReplyId { replyingTo = nil }
             }
             return true
         } catch {
+            if arrived(nonce) != nil {
+                if replyingTo?.id == sentReplyId { replyingTo = nil }
+                return true
+            }
+            guard currentUserId == sender else { return false }
+            cameToNothing(nonce, error)
             errorText = (error as? APIError)?.message ?? error.localizedDescription
             return false
         }
@@ -6552,23 +6765,14 @@ final class AppStore: ObservableObject {
     func editMessage(_ message: Message, newContent: String) async {
         let trimmed = newContent.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let channel = selectedChannel else { return }
-        var wire = trimmed
-        if channel.isE2EE {
-            guard let key = e2eeKey(for: channel) else {
-                e2eeError = "Unlock this conversation to edit."
-                return
-            }
-            guard let enc = E2EE.encrypt(trimmed, key: key) else {
-                errorText = "Encryption failed."
-                return
-            }
-            wire = enc
-        }
+        let sender = currentUserId
         do {
+            let wire = try await forTheWire(trimmed, in: channel)
             let updated = try await api.editMessage(channelId: channel.id, messageId: message.id, content: wire)
-            if channel.isE2EE { decrypted[message.id] = trimmed }
+            if wire != trimmed { decrypted[message.id] = trimmed }
             if channel.id == selectedChannel?.id { upsert(updated) }
         } catch {
+            guard currentUserId == sender else { return }
             errorText = (error as? APIError)?.message ?? error.localizedDescription
         }
     }
@@ -6577,20 +6781,25 @@ final class AppStore: ObservableObject {
     func deleteMessage(_ message: Message) async {
         guard let channel = selectedChannel else { return }
         do {
-            try await api.deleteMessage(channelId: channel.id, messageId: message.id)
-            // Removed here first, the MESSAGE_DELETE echo finds no row to
-            // move lastMessageId back from, so do it now.
-            let before = messages
-            removeMessage(id: message.id)
-            rollBackLastMessage(channel.id, before: before, after: messages)
+            try await delete(message, from: channel.id)
         } catch {
             errorText = (error as? APIError)?.message ?? error.localizedDescription
         }
     }
 
+    private func delete(_ message: Message, from channelId: String) async throws {
+        try await api.deleteMessage(channelId: channelId, messageId: message.id)
+        guard channelId == selectedChannel?.id else { return }
+        // Removed here first, the MESSAGE_DELETE echo finds no row to
+        // move lastMessageId back from, so do it now.
+        let before = messages
+        removeMessage(id: message.id)
+        rollBackLastMessage(channelId, before: before, after: messages)
+    }
+
     /// Persist the open channel's current rows so reopening it paints instantly.
-    /// Caches only server-confirmed rows (drops optimistic placeholders, whose
-    /// ids are send-nonces) so a sending/failed message can't resurrect on reopen.
+    /// Caches only server-confirmed rows. What isn't sent is kept apart
+    /// (unsentTexts, uploadJobs), where its send can find it.
     ///
     /// Only the newest page (50 rows) is kept. On reopen loadMessages replaces
     /// the seed with the server's latest 50 a moment later and drops every
@@ -6599,6 +6808,7 @@ final class AppStore: ObservableObject {
     /// viewport while the open was still settling.
     private func snapshotCurrentChannel() {
         guard let id = selectedChannel?.id, !messages.isEmpty else { return }
+        unsentTexts += messages.filter { $0.sendState != nil && uploadJobs[$0.id] == nil }
         // A window around an older message isn't the conversation's latest
         // page. Cached, it would seed the next open with old history (painted,
         // then swapped for the latest window a moment later), and live
@@ -6840,22 +7050,28 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Create a poll in the current channel. Not used for E2EE channels (the
-    /// composer hides the poll button there).
-    func sendPoll(question: String, options: [String], multipleChoice: Bool, durationHours: Int) async {
-        guard let channel = selectedChannel else { return }
-        let nonce = newNonce()
+    /// Create a poll in `channel`. Not used for E2EE channels (the composer
+    /// hides the poll button there). Returns why it isn't posted, if it isn't.
+    /// `nonce`: the same for another try of the same poll.
+    func sendPoll(
+        question: String, options: [String], multipleChoice: Bool, durationHours: Int, nonce: String, in channel: Channel
+    ) async -> String? {
+        sentHere.insert(nonce)
         leaveGappedWindow(toSendIn: channel)
         sendsWithoutPlaceholder += 1
         defer { sendsWithoutPlaceholder -= 1 }
         do {
+            if try await sendingKey(channel) != nil { throw NotSent("Polls aren't available in encrypted chats.") }
             let message = try await api.sendPoll(
                 channelId: channel.id, question: question, options: options,
                 multipleChoice: multipleChoice, durationHours: durationHours, nonce: nonce
             )
-            if channel.id == selectedChannel?.id { upsert(message) }
+            if channel.id == selectedChannel?.id, !isBeforeWindow(message) { upsert(message) }
+            return nil
         } catch {
-            errorText = (error as? APIError)?.message ?? error.localizedDescription
+            if arrived(nonce) != nil { return nil }
+            cameToNothing(nonce, error)
+            return error.localizedDescription
         }
     }
 
@@ -8803,8 +9019,8 @@ final class AppStore: ObservableObject {
     /// held read), and the server's held-marker CHANNEL_ACK sets back the
     /// marker our own echo moved. The flag changes nothing outside DMs.
     func forwardMessage(_ message: Message, to channel: Channel) async {
+        let what = "\(message.id) to \(channel.id)", nonce = nonce(for: what)
         do {
-            let nonce = newNonce()
             _ = try await api.sendMessage(channelId: channel.id, content: "",
                                           nonce: nonce, forwardFromMessageId: message.id,
                                           notARead: true)
@@ -8817,7 +9033,23 @@ final class AppStore: ObservableObject {
                 sentAhead = nonce
             }
             selectChannel(channel)
-        } catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
+        } catch {
+            cameToNothing(nonce, error)
+            if mayResend(nonce) { failedSend = (what, nonce) }
+            errorText = (error as? APIError)?.message ?? error.localizedDescription
+        }
+    }
+
+    /// The last forward or sticker that came to nothing. There is nothing to
+    /// show for it, but done once more, it repeats its nonce: it may have got
+    /// there even so.
+    private var failedSend: (what: String, nonce: String)?
+
+    private func nonce(for what: String) -> String {
+        defer { failedSend = nil }
+        guard let failed = failedSend, failed.what == what, arrived(failed.nonce) == nil else { return newNonce() }
+        sentHere.insert(failed.nonce)
+        return failed.nonce
     }
 
     // MARK: Saved messages
@@ -8853,13 +9085,27 @@ final class AppStore: ObservableObject {
     func setReply(_ message: Message) { replyingTo = message }
     func cancelReply() { replyingTo = nil }
 
+    /// A reply is back in the composer of `channel`. What it answers need not
+    /// be loaded (the app was closed meanwhile, or it is far up the chat).
+    func setReply(again original: String, in channel: Channel) {
+        guard replyingTo == nil else { return }
+        replyingTo = loaded(original) ?? Message(notLoaded: original, channelId: channel.id)
+    }
+
+    /// Who wrote what is being answered, once that is known.
+    var replyingToName: String? {
+        guard let replyingTo else { return nil }
+        return (loaded(replyingTo.id) ?? replyingTo).author?.name
+    }
+
     /// Resolve a replied-to message from the loaded message list (for
     /// rendering the small quoted preview), or the originals a trim kept for
     /// their quotes (replyOriginals). Nil if it isn't loaded.
     func repliedMessage(for message: Message) -> Message? {
-        guard let rid = message.replyToId else { return nil }
-        return messagesById[rid] ?? replyOriginals[rid]
+        message.replyToId.flatMap(loaded)
     }
+
+    private func loaded(_ id: String) -> Message? { messagesById[id] ?? replyOriginals[id] }
 
     // MARK: Pins
 
@@ -8908,6 +9154,7 @@ final class AppStore: ObservableObject {
             // user backs out and re-enters. Defensively reconcile the open
             // channel (cheap after-cursor fetch, dedup-safe via upsert).
             Task { await reconcileOpenChannel() }
+            applyServerBar?(ServerBar())
         case "READY":
             // Consume the voice_states snapshot the server ships in READY.
             // Without this, two things broke after a reconnect: (a) a stale
@@ -8928,8 +9175,8 @@ final class AppStore: ObservableObject {
                let chosen = u["chosenStatus"] as? String {
                 noteSelfStatus(chosen: chosen, effective: nil)
             }
-            // Folders changed on another device while this one was away.
-            if let folders = [GuildFolder].read(jsonDict(data)?["user"] as? [String: Any]) { applyFolders?(folders) }
+            // Changed on another device while this one was away.
+            applyServerBar?(ServerBar.read(jsonDict(data)?["user"] as? [String: Any]))
             // Zekk Pets come with READY's features. The open 1:1 DM's pet:
             // fetched now on the first READY (a DM opened before it arrived
             // skipped the fetch) and re-read after a reconnect (a
@@ -8998,10 +9245,7 @@ final class AppStore: ObservableObject {
                     // Only its list of channels is open: what is new in them
                     // was missed, too. (Not loadChannels, which opens the
                     // first one in the wide layout.)
-                    Task {
-                        guard let all = try? await api.channels(guildId: g.id), g.id == selectedGuild?.id else { return }
-                        channels = all.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
-                    }
+                    Task { try? await channelList(g).reload() }
                 }
                 // Presence deltas missed while suspended are unrecoverable
                 // (no resume/replay) — refetch members so guild status dots
@@ -9497,7 +9741,7 @@ final class AppStore: ObservableObject {
         case "USER_UPDATE":
             if let change = ProfileChange(jsonDict(data)) { followProfile(change) }
         case "SERVER_BAR_UPDATE":
-            if let folders = [GuildFolder].read(jsonDict(data)) { applyFolders?(folders) }
+            applyServerBar?(ServerBar.read(jsonDict(data)))
         case "GUILD_EMOJIS_UPDATE":
             if let d = jsonDict(data), (d["guild_id"] as? String) == selectedGuild?.id {
                 Task { await loadEmojis() }
@@ -9630,6 +9874,8 @@ final class AppStore: ObservableObject {
             // instead of splicing a partial shape in. loadFamily() keeps the
             // last good snapshot if that fetch fails.
             Task { await loadFamily() }
+            // (An account under supervision has no encrypted chats.)
+            encryptionIsNews()
             // A restriction applied or lifted also opens or closes the open
             // DM's pet actions (GET's canAct), which no pet event covers. A DM
             // that isn't open re-reads its pet when it opens.
@@ -9715,6 +9961,8 @@ final class AppStore: ObservableObject {
         // Neither is ever cleared server-side, so keep what we know.
         if out.expiresAt == nil { out.expiresAt = prev.expiresAt }
         if out.expireAfterSeconds == nil { out.expireAfterSeconds = prev.expireAfterSeconds }
+        // Nor the nonce, by which a send of ours is known (arrived).
+        if out.nonce == nil { out.nonce = prev.nonce }
         return out
     }
 
@@ -9749,6 +9997,24 @@ final class AppStore: ObservableObject {
         return (message.authorId ?? message.author?.id) == me
     }
 
+    /// The server's message takes the place of a bubble of ours: its photos
+    /// are drawn from what the bubble showed, not only once the server's
+    /// copies have loaded. By position: attachments come back in the order of
+    /// the files.
+    private func keepPictures(of job: UploadJob?, in message: Message) {
+        guard let job, let sent = message.attachments, sent.count == job.previews.count else { return }
+        let unlocked = dms.first { $0.id == message.channelId }.map { e2eeKey(for: $0) != nil } ?? false
+        for case let (attachment, picture?) in zip(sent, job.previews) {
+            if attachment.filename?.hasSuffix(".zke") == true {
+                guard unlocked else { continue }
+                EncryptedThumbCache.store(picture, attachment.id, 400)
+                EncryptedThumbCache.store(picture, attachment.id, 720)
+            } else if let thumbnail = assetURL(attachment.thumbnailUrl) {
+                DecodedImageCache.store(picture, for: thumbnail)
+            }
+        }
+    }
+
     private func upsert(_ message: Message) {
         // Disappearing messages: never (re-)insert a row whose deadline has
         // passed — the 3 s poll or a refetch racing the server's sweep would
@@ -9759,6 +10025,7 @@ final class AppStore: ObservableObject {
             if replyingTo?.id == message.id { replyingTo = nil }
             return
         }
+        takeBackIfCancelled(message)
         // If this confirmed message echoes the nonce of an optimistic
         // placeholder, replace the placeholder in place (its id == the nonce).
         if let nonce = message.nonce, isOwnPlaceholderEcho(message),
@@ -9767,11 +10034,13 @@ final class AppStore: ObservableObject {
             // row has once it is replaced: left, nothing would ever clear it —
             // a relock clears only the loaded rows' ids.
             decrypted[nonce] = nil
+            keepPictures(of: uploadJobs[nonce], in: message)
             var confirmed = message
             // A racing REST reconcile may ALREADY have appended this same server
-            // message: the GET-list DTO carries no `nonce` (only the POST reply
-            // and the gateway fan-out do), so it missed the arm above and fell
-            // through to `append`. Two rows would now share `message.id`, and the
+            // message: from a server of before 2026-12-26 the GET-list DTO
+            // carries no `nonce` (only the POST reply and the gateway fan-out
+            // do), so it missed the arm above and fell through to `append`.
+            // Two rows would now share `message.id`, and the
             // list renders `ForEach(…, id: \.element.id)` — duplicate ids there
             // misrender and log "ID … occurs multiple times". The 3s open-channel
             // poll makes this race routine, so evict the twin — but carry over any
@@ -10098,9 +10367,9 @@ final class AppStore: ObservableObject {
     /// isn't provisioned, `set` returns an error and we keep it in the legacy
     /// group so the app still works — only previews are degraded.
     private func e2eeKeychainSet(_ value: String, for account: String) {
-        if e2eeKeychain.set(value, for: account) == errSecSuccess {
-            keychain.delete(account) // single source of truth once the group works
-        } else {
+        // First: it takes the account out of the app group as well.
+        keychain.delete(account)
+        if e2eeKeychain.set(value, for: account) != errSecSuccess {
             keychain.set(value, for: account)
         }
     }

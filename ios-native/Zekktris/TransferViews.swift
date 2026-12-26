@@ -26,8 +26,10 @@ final class UploadJob: ObservableObject, Identifiable {
     let placeholder: Message
     /// The bubble's local thumbnails by file index — what its
     /// `zk-upload://<nonce>/<i>` attachment urls stand for. nil for videos
-    /// and documents, which show a bar row instead.
-    let previews: [UIImage?]
+    /// and documents, which show a bar row instead, and for a photo that is
+    /// still being loaded (`awaited`).
+    @Published private(set) var previews: [UIImage?]
+    @Published private(set) var awaited: Set<Int>
     /// This try of the send: fresh each time, even when `id` (the nonce)
     /// repeats an earlier try's. The server echoes it on the MESSAGE_CREATE
     /// of a message this try stored (AppStore.cancelUpload).
@@ -52,15 +54,24 @@ final class UploadJob: ObservableObject, Identifiable {
     /// The request attempt the readings belong to (see UploadProgress).
     private var attempt = 0
 
-    init(id: String, channelId: String, placeholder: Message, previews: [UIImage?],
+    init(id: String, channelId: String, placeholder: Message, attachments: [PendingAttachment],
          attemptId: String, isResend: Bool) {
         self.id = id
         self.channelId = channelId
         self.placeholder = placeholder
-        self.previews = previews
+        self.previews = attachments.map { $0.here?.preview }
+        self.awaited = Set(attachments.indices.filter { attachments[$0].isArriving })
         self.attemptId = attemptId
         self.isResend = isResend
-        self.perFile = Array(repeating: 0, count: previews.count)
+        self.perFile = Array(repeating: 0, count: attachments.count)
+        if !awaited.isEmpty { phase = .loading(attachments.count - awaited.count, attachments.count) }
+    }
+
+    /// One more of what was chosen is here.
+    func arrived(_ index: Int, _ file: PendingAttachment.File) {
+        guard awaited.remove(index) != nil else { return }
+        previews[index] = file.preview
+        phase = awaited.isEmpty ? .preparing(nil) : .loading(previews.count - awaited.count, previews.count)
     }
 
     /// Whole-send fraction, 0…1.
@@ -277,23 +288,27 @@ struct PendingUploadAttachmentsView: View {
         let index: Int
         let attachment: Attachment
         let preview: UIImage?
+        let isAwaited: Bool
         var id: Int { index }
+        /// Drawn as a photo: it has a preview, or will have one.
+        var isPhoto: Bool { preview != nil || isAwaited && (attachment.contentType ?? "").hasPrefix("image/") }
     }
 
     private var items: [Item] {
         attachments.enumerated().map { i, att in
-            Item(index: i, attachment: att, preview: job.previews.indices.contains(i) ? job.previews[i] : nil)
+            Item(index: i, attachment: att, preview: job.previews.indices.contains(i) ? job.previews[i] : nil,
+                 isAwaited: job.awaited.contains(i))
         }
     }
 
     var body: some View {
         let all = items
-        let photos = all.filter { $0.preview != nil }
-        let others = all.filter { $0.preview == nil }
+        let photos = all.filter(\.isPhoto)
+        let others = all.filter { !$0.isPhoto }
         VStack(alignment: .leading, spacing: 6) {
-            if photos.count == 1, let only = photos.first, let image = only.preview {
-                photoTile(only, image: image)
-                    .frame(width: fittedSize(image).width, height: fittedSize(image).height)
+            if photos.count == 1, let only = photos.first {
+                photoTile(only)
+                    .frame(width: fittedSize(only.preview).width, height: fittedSize(only.preview).height)
             } else if photos.count >= 2 {
                 let pairs = stride(from: 0, to: photos.count, by: 2).map {
                     Array(photos[$0..<min($0 + 2, photos.count)])
@@ -302,11 +317,9 @@ struct PendingUploadAttachmentsView: View {
                     ForEach(pairs, id: \.first?.id) { pair in
                         HStack(spacing: 4) {
                             ForEach(pair) { item in
-                                if let image = item.preview {
-                                    photoTile(item, image: image)
-                                        .aspectRatio(1, contentMode: .fit)
-                                        .frame(maxWidth: .infinity)
-                                }
+                                photoTile(item)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .frame(maxWidth: .infinity)
                             }
                             if pair.count == 1 { Color.clear.frame(maxWidth: .infinity) }
                         }
@@ -319,9 +332,9 @@ struct PendingUploadAttachmentsView: View {
     }
 
     /// The photo's own aspect, fitted into the 240pt box the sent image will
-    /// occupy (imageDisplaySize in MessageRow).
-    private func fittedSize(_ image: UIImage) -> CGSize {
-        let w = max(1, image.size.width), h = max(1, image.size.height)
+    /// occupy (imageDisplaySize in MessageRow). A square until it is known.
+    private func fittedSize(_ image: UIImage?) -> CGSize {
+        let w = max(1, image?.size.width ?? 1), h = max(1, image?.size.height ?? 1)
         let scale = min(240 / w, 240 / h)
         return CGSize(width: w * scale, height: h * scale)
     }
@@ -329,14 +342,16 @@ struct PendingUploadAttachmentsView: View {
     private func ringFraction(_ index: Int) -> Double? {
         switch job.phase {
         case .uploading: return job.fileFraction(index)
-        case .preparing, .encrypting, .processing: return nil
+        case .loading, .waiting, .preparing, .encrypting, .processing: return nil
         }
     }
 
-    private func photoTile(_ item: Item, image: UIImage) -> some View {
+    private func photoTile(_ item: Item) -> some View {
         Rectangle()
             .fill(Theme.bg3)
-            .overlay(Image(uiImage: image).resizable().scaledToFill())
+            .overlay {
+                if let image = item.preview { Image(uiImage: image).resizable().scaledToFill() }
+            }
             .overlay(Color.black.opacity(0.35))
             .overlay {
                 VStack(spacing: 4) {

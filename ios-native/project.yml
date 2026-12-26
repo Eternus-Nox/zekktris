@@ -21,7 +21,7 @@ settings:
     # pushing a watch app whose version and build it already has, which is
     # how months of watch-Siri tests ran against an old build (stuck at 6
     # since Sep 25).
-    CURRENT_PROJECT_VERSION: "16"
+    CURRENT_PROJECT_VERSION: "17"
     # Apple Developer Team — set here (not only in Xcode) so `xcodegen generate`
     # doesn't drop code signing and break the archive. Applies to all targets.
     DEVELOPMENT_TEAM: "4QF34MB8R3"
@@ -731,6 +731,13 @@ targets:
       # When the composer repeats a send's nonce (a share the sheet couldn't
       # finish, a failed attachment send put back).
       - path: Zekktris/ComposerResend.swift
+      # What is chosen for a message shows at once and is loaded behind that
+      # (MediaPrep.swift, below, is what it uses).
+      - path: Zekktris/PendingAttachment.swift
+      - path: Zekktris/ChatDrafts.swift
+      # Whether, and how, something may be sent to a chat that is or isn't
+      # encrypted.
+      - path: Zekktris/Sealing.swift
       # The theme palettes (shared with the watch) and the watch context the
       # phone builds.
       - path: Zekktris/ThemePalette.swift
@@ -745,11 +752,20 @@ targets:
       # When the alert token is sent to the server again, including after a
       # password change dropped this device's registration.
       - path: Zekktris/PushRegistrationLatch.swift
+      # Telling the server of a sign-out until it knows.
+      - path: Zekktris/OwedSignOuts.swift
       # Where a chat's messages stand: places from measured heights only.
       - path: Zekktris/ChatColumn.swift
+      # Dragging in the channel list: the rule the web and Android share.
+      - path: Zekktris/ChannelMoves.swift
+      # Which answer a list shows while a change of our own is on its way.
+      - path: Zekktris/Reloads.swift
       # The server bar's folders: the request the server takes, and what each
       # menu item does to the list. Foundation only.
       - path: Zekktris/GuildFolders.swift
+      # The order of the bar's servers, with the folders among them, and how a
+      # change of it gets to the server. Foundation only.
+      - path: Zekktris/ServerBar.swift
       # Somebody's new name or picture, wherever they are on screen.
       # Foundation only.
       - path: Zekktris/ProfileChange.swift

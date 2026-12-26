@@ -3,16 +3,32 @@ import AVFoundation
 
 // MARK: - Recording
 
+/// A finished recording, to be sent.
+struct VoiceTake: Equatable {
+    let file: URL
+    let duration: Int
+    let waveform: String
+    /// What it is sent with, each time it is.
+    fileprivate(set) var nonce = UUID().uuidString
+    /// Of its last try, which may have got there.
+    fileprivate(set) var wasSent = false
+    fileprivate(set) var replyToId: String?
+
+    func drop() { try? FileManager.default.removeItem(at: file) }
+}
+
 /// Records a voice message to a temporary `.m4a` (AAC) file, sampling the
 /// mic level for a live waveform. On stop, returns the file URL, rounded
 /// duration, and a 48-sample base64 waveform matching the web format.
 @MainActor
 final class VoiceRecorder: ObservableObject {
     @Published var recording = false
-    /// True after the user taps STOP but before they send or discard — the
-    /// recording is finalized and waiting in the composer for review. Lets the
+    /// The recording after the user taps STOP but before it is sent or
+    /// discarded: finalized and waiting in the composer for review. Lets the
     /// bar swap its STOP button for a SEND button without leaving the recorder.
-    @Published var recordingComplete = false
+    @Published private(set) var take: VoiceTake?
+    var recordingComplete: Bool { take != nil }
+    var isIdle: Bool { !recording && take == nil }
     @Published var elapsed: TimeInterval = 0
     @Published var levels: [CGFloat] = []   // recent live levels, 0…1
     /// True from the SEND tap until the store says how the send went. The bar
@@ -20,15 +36,16 @@ final class VoiceRecorder: ObservableObject {
     /// time: a send that fails leaves it there to try again. It used to be
     /// handed off and deleted up front, so a failed send lost the recording.
     @Published private(set) var sending = false
+    /// Its page has gone: whoever is sending decides about the recording.
+    private(set) var isLeft = false
+
+    /// (Of the files in tmp. OpenedFileCopies takes away what was left there.)
+    nonisolated static let filePrefix = "vm-"
 
     private var recorder: AVAudioRecorder?
     private var timer: Timer?
     private var fileURL: URL?
     private var powerSamples: [Float] = []
-    // Captured at stopRecording() time so finalize() can hand them to onSend
-    // (the AVAudioRecorder is torn down on stop, so currentTime is gone).
-    private var finalDuration = 0
-    private var finalWaveform: String?
 
     func start() {
         // Never seize the shared audio session from a live call — recording
@@ -43,14 +60,10 @@ final class VoiceRecorder: ObservableObject {
         } catch { return }
         // A finished take nobody sent or binned (the Settings mic test can
         // stop at the cap and start again) would otherwise stay in tmp.
-        if let old = fileURL {
-            try? FileManager.default.removeItem(at: old)
-            fileURL = nil
-            finalWaveform = nil
-            recordingComplete = false
-        }
+        take?.drop()
+        take = nil
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vm-\(UUID().uuidString).m4a")
+            .appendingPathComponent("\(Self.filePrefix)\(UUID().uuidString).m4a")
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 44100,
@@ -63,6 +76,7 @@ final class VoiceRecorder: ObservableObject {
             rec.record()
             recorder = rec
             fileURL = url
+            isLeft = false
             recording = true
             elapsed = 0
             powerSamples = []
@@ -111,37 +125,66 @@ final class VoiceRecorder: ObservableObject {
     /// Stop recording WITHOUT sending: finalize the duration + waveform and
     /// hold the file so the composer can show a SEND button for review. Idempotent.
     func stopRecording() {
-        guard recording, let rec = recorder else { return }
+        guard recording, let rec = recorder, let url = fileURL else { return }
         timer?.invalidate(); timer = nil
         // Whole seconds, 1…300: what the server takes (the timer can tick a
-        // few ms past the cap before it stops the take).
-        finalDuration = VoiceClipFormat.sendableDuration(rec.currentTime)
+        // few ms past the cap before it stops the take). Asked for before the
+        // stop, which resets it.
+        let duration = VoiceClipFormat.sendableDuration(rec.currentTime)
         rec.stop()
-        finalWaveform = Self.waveformBase64(from: powerSamples, buckets: 48)
+        take = VoiceTake(
+            file: url, duration: duration, waveform: Self.waveformBase64(from: powerSamples, buckets: 48))
+        fileURL = nil
         recorder = nil
         recording = false
-        recordingComplete = true
         // Recording is done — release the session unless a call holds it (see stop()).
         if !VoiceManager.callAudioActive { try? AVAudioSession.sharedInstance().setActive(false) }
     }
 
     /// Hand a stopped-but-unsent recording over for sending. The recording
     /// stays HERE, in review, until `sendFinished` reports back — sent, it is
-    /// let go (the store deletes the file); failed, it is kept for another
-    /// try. nil while a send is already running.
-    func beginSend() -> (URL, Int, String)? {
-        guard recordingComplete, !sending, let url = fileURL, let wf = finalWaveform else { return nil }
+    /// deleted; failed, it is kept for another try. nil while a send is
+    /// already running.
+    func beginSend(replyToId: String?) -> VoiceTake? {
+        guard !sending, var next = take else { return nil }
+        // (Answering something else, it is another message.)
+        if next.wasSent, next.replyToId != replyToId { next.nonce = UUID().uuidString }
+        next.wasSent = true
+        next.replyToId = replyToId
+        take = next
         sending = true
-        return (url, finalDuration, wf)
+        return next
     }
 
-    /// The send started by `beginSend` is over.
-    func sendFinished(_ sent: Bool) {
+    /// The send started by `beginSend` is over. (Or its message came in
+    /// although it seemed to have failed.) `mayRepeat`: whether it can be
+    /// sent again as the same message.
+    func sendFinished(_ sent: Bool, mayRepeat: Bool = true) {
         sending = false
+        if !mayRepeat { take?.nonce = UUID().uuidString }
         guard sent else { return }
-        recordingComplete = false
-        finalWaveform = nil
-        fileURL = nil
+        take?.drop()
+        take = nil
+    }
+
+    /// The page goes. The answer is what waits for the chat's next one: a
+    /// finished recording, and (`all`) one that still goes on. One that is being
+    /// sent stays until that ends.
+    func leave(keepingAll all: Bool) -> VoiceTake? {
+        isLeft = true
+        guard !sending, !isIdle else { return nil }
+        if all { stopRecording() }
+        guard let kept = take else { cancel(); return nil }
+        take = nil
+        return kept
+    }
+
+    /// … and here it is.
+    func putBack(_ kept: VoiceTake) {
+        isLeft = false
+        take = kept
+        elapsed = TimeInterval(kept.duration)
+        levels = Data(base64Encoded: kept.waveform).map { $0.map { CGFloat($0) / 255 } } ?? []
     }
 
     func cancel() {
@@ -152,8 +195,8 @@ final class VoiceRecorder: ObservableObject {
         recorder?.stop()
         recorder = nil
         recording = false
-        recordingComplete = false
-        finalWaveform = nil
+        take?.drop()
+        take = nil
         if let url = fileURL { try? FileManager.default.removeItem(at: url) }
         fileURL = nil
         // See stop(): never deactivate the shared session out from under a call.
@@ -538,8 +581,7 @@ struct VoiceMessageView: View {
 
 struct VoiceRecorderBar: View {
     @ObservedObject var recorder: VoiceRecorder
-    var onSend: (URL, Int, String) -> Void
-    var onCancel: () -> Void
+    var onSend: () -> Void
 
     private var elapsedText: String {
         let s = Int(recorder.elapsed)
@@ -548,7 +590,7 @@ struct VoiceRecorderBar: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button { recorder.cancel(); onCancel() } label: {
+            Button { recorder.cancel() } label: {
                 Image(systemName: "trash").font(.system(size: 18))
                     .foregroundColor(recorder.sending ? Theme.ink4 : Theme.danger)
             }
@@ -579,9 +621,7 @@ struct VoiceRecorderBar: View {
                     .accessibilityLabel("Sending voice message")
             } else {
                 // SEND the stopped recording.
-                Button {
-                    if let (url, dur, wf) = recorder.beginSend() { onSend(url, dur, wf) }
-                } label: {
+                Button(action: onSend) {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)).foregroundColor(Theme.accent)
                 }
                 .buttonStyle(.plain)

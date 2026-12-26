@@ -37,6 +37,7 @@ struct ZekktrisApp: App {
                 .environmentObject(store.voice)
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
+                .noStatusBarOnMac()
                 // Web parity: body text defaults to Space Grotesk at the
                 // 15px base the web sets via `html { font-size: 15px }`.
                 // Explicit .font modifiers still override per-view.
@@ -103,6 +104,7 @@ struct RootView: View {
             if newPhase == .background { session.noteEnteredBackground() }
             if newPhase == .active {
                 session.noteBecameActive()
+                session.tellEnded()
                 // Debounced: a notification tap (openFromPush) may have just
                 // fired the same revive — don't tear the socket down twice.
                 store.foregroundReconnectDebounced()
@@ -173,7 +175,7 @@ struct RootView: View {
                     guard let session, var me = session.currentUser, change.applyToOurselves(&me) else { return }
                     session.currentUser = me
                 }
-                store.applyFolders = { [weak session] folders in session?.followFolders(folders) }
+                store.applyServerBar = { [weak session] bar in session?.followServerBar(bar) }
                 PushManager.shared.requestAuthorizationAndRegister()
                 // Siri on its own, whatever the notification answer is.
                 PushManager.requestSiriAuthorizationIfNeeded()
@@ -183,9 +185,6 @@ struct RootView: View {
                 // session is restored; consume the staged share now instead.
                 store.consumeStagedShare()
             case .signedOut:
-                // Push-token unregister now happens inside Session.logout()
-                // BEFORE session revocation (so the DELETEs are still
-                // authenticated and the server stops ringing this device).
                 store.stop()
             case .loading:
                 break

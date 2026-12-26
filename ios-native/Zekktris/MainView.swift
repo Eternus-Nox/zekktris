@@ -76,15 +76,16 @@ struct MainView: View {
                 .environmentObject(store)
                 .environmentObject(session)
                 .environmentObject(store.voice)
+                .noStatusBarOnMac()
             }
             .fullScreenCover(item: $store.lightbox) { img in
                 // The store is handed over as a plain reference, not injected
                 // as an environment object: the viewer must not re-render on
                 // every store change (see ImageLightboxView.store).
-                ImageLightboxView(item: img, store: store)
+                ImageLightboxView(item: img, store: store).noStatusBarOnMac()
             }
             .fullScreenCover(item: compactRailPageBinding) { page in
-                railPageHost(page)
+                railPageHost(page).noStatusBarOnMac()
             }
             // Guild member list — a POP-UP SHEET (compact + wide) driven by
             // store.showMembers; opened from the channel-list / channel-header
@@ -806,36 +807,19 @@ struct ServerRailView: View {
         }
     }
     private var railEntries: [RailEntry] {
-        let folders = session.guildFolders
-        let ordered = store.orderedGuilds
-        let guildById = Dictionary(ordered.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var folderByGuild: [String: GuildFolder] = [:]
-        for f in folders { for gid in f.guildIds { folderByGuild[gid] = f } }
-        var emitted = Set<String>()
-        var entries: [RailEntry] = []
-        for g in ordered {
-            if let folder = folderByGuild[g.id] {
-                if emitted.contains(folder.id) { continue }
-                emitted.insert(folder.id)
-                let guilds = folder.guildIds.compactMap { guildById[$0] }
-                if guilds.isEmpty { continue }
-                entries.append(.folder(folder, guilds))
-            } else {
-                entries.append(.guild(g))
+        let guilds = Dictionary(store.guilds.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let rows = session.serverBar.rows(store.guilds.map(\.id))
+        return rows.compactMap { row in
+            if row.isFolder {
+                guard let folder = session.guildFolders.first(where: { $0.id == row.id }) else { return nil }
+                return .folder(folder, rows.filter { $0.folder == row.id }.compactMap { guilds[$0.id] })
             }
-        }
-        return entries
-    }
-    /// Saved first, then shown. A refusal is shown too: it used to land in the
-    /// sign-in page's error line, where nobody saw it.
-    private func changeFolders(_ change: @escaping ([GuildFolder]) -> [GuildFolder]) {
-        Task {
-            if let error = await session.changeFolders(change) { store.errorText = error }
+            return row.folder == nil ? guilds[row.id].map { .guild($0) } : nil
         }
     }
-    private func folderColor(_ f: GuildFolder) -> Color {
-        if let hex = f.color, hex.hasPrefix("#"), let v = UInt32(hex.dropFirst(), radix: 16) { return Color(hex: v) }
-        return Theme.accent
+    private func changeFolders(_ change: ([GuildFolder]) -> [GuildFolder]) {
+        guard let saving = session.changeServerBar(ServerBar(guildFolders: change(session.guildFolders))) else { return }
+        Task { if let refusal = await saving.value { store.errorText = refusal } }
     }
 
     @ViewBuilder
@@ -854,6 +838,7 @@ struct ServerRailView: View {
                 .overlay(alignment: .leading) { RailPip(active: isSelected) }
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(guild.name)
         .contextMenu {
             Button { Task { await store.markGuildRead(guild.id) } } label: {
                 Label("Mark as Read", systemImage: "checkmark.message")
@@ -897,18 +882,19 @@ struct ServerRailView: View {
             Button { store.toggleFolderCollapsed(f.id) } label: {
                 ZStack {
                     RoundedRectangle(cornerRadius: 48 * Theme.squircleFraction, style: .continuous)
-                        .fill(folderColor(f).opacity(0.22))
+                        .fill(f.tint.opacity(0.22))
                         .frame(width: 48, height: 48)
                     if collapsed {
                         folderMiniGrid(guilds)
                     } else {
                         Image(systemName: "folder.fill")
-                            .font(.system(size: 18)).foregroundColor(folderColor(f))
+                            .font(.system(size: 18)).foregroundColor(f.tint)
                     }
                 }
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(f.name), folder")
             .contextMenu { folderContextMenu(f) }
             if !collapsed {
                 ForEach(guilds) { g in guildButton(g, inFolder: true) }
@@ -929,6 +915,9 @@ struct ServerRailView: View {
         Button { renameText = f.name; renamingFolder = f } label: {
             Label("Rename Folder", systemImage: "pencil")
         }
+        Button { railSheet = .reorderServers } label: {
+            Label("Reorder Servers", systemImage: "arrow.up.arrow.down")
+        }
         Button(role: .destructive) { changeFolders { $0.deleting(f.id) } } label: {
             Label("Delete Folder", systemImage: "trash")
         }
@@ -941,14 +930,19 @@ struct ChannelListView: View {
     // Forwarded into the GuildSettings sheet (and its nested Members sheet) so
     // they keep env objects on "Designed for iPad on Mac".
     @EnvironmentObject private var session: Session
-    @State private var showCreateChannel = false
+    @State private var newChannel: NewChannel?
     @State private var showGuildSettings = false
     @State private var showGuildInfo = false
     @State private var showReorderChannels = false
     @State private var editingChannel: Channel?
     @State private var deletingChannel: Channel?
-    /// Category pre-selected for channel creation (per-category "+").
-    @State private var createInCategory: Channel?
+    @State private var drag = ChannelDrag()
+
+    /// One that is about to be made, in this category unless another is chosen.
+    private struct NewChannel: Identifiable {
+        let id = UUID()
+        var category: Channel?
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -979,7 +973,7 @@ struct ChannelListView: View {
                 .buttonStyle(.plain)
                 if store.canManageChannels {
                     Menu {
-                        Button { showCreateChannel = true } label: {
+                        Button { newChannel = NewChannel() } label: {
                             Label("Create Channel", systemImage: "plus")
                         }
                         Button { showReorderChannels = true } label: {
@@ -1020,23 +1014,31 @@ struct ChannelListView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(uncategorizedChannels) { channelRow($0) }
+                        ForEach(uncategorizedChannels) { movable($0, channelRow($0)) }
                         ForEach(sortedCategories) { category in
-                            categoryHeader(category)
+                            movable(category, categoryHeader(category))
                             if !store.collapsedCategories.contains(category.id) {
-                                ForEach(channels(in: category)) { channelRow($0) }
+                                ForEach(channels(in: category)) { movable($0, channelRow($0)) }
                             }
                         }
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 8)
+                    .backgroundPreferenceValue(ChannelPlaces.self) { places in
+                        if store.canManageChannels {
+                            GeometryReader { ChannelFingers(drag: drag, store: store, places: places, in: $0, menu: menu) }
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay(alignment: .top) { ChannelDropLine(drag: drag) }
+                    .coordinateSpace(.named(ChannelDragRow.rows))
                 }
             }
         }
         // Web: channel column = bg-2/85 over the abyss.
         .background(Theme.bg2.opacity(0.85))
-        .sheet(isPresented: $showCreateChannel, onDismiss: { createInCategory = nil }) {
-            CreateChannelSheet(categories: sortedCategories, initialParentId: createInCategory?.id)
+        .sheet(item: $newChannel) { new in
+            CreateChannelSheet(categories: sortedCategories, initialParentId: new.category?.id)
         }
         .sheet(isPresented: $showGuildSettings) {
             // Re-inject env objects so the nested Members/Roles sheets (and the
@@ -1054,7 +1056,7 @@ struct ChannelListView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { showGuildSettings = true }
             }, onCreateChannel: {
                 showGuildInfo = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { showCreateChannel = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { newChannel = NewChannel() }
             })
         }
         .sheet(isPresented: $showReorderChannels) {
@@ -1064,17 +1066,28 @@ struct ChannelListView: View {
             EditChannelSheet(channel: ch, categories: sortedCategories)
         }
         .confirmationDialog(
-            "Delete #\(deletingChannel?.name ?? "channel")?",
+            "Delete \(deletingChannel?.isCategory == true ? "" : "#")\(deletingChannel?.name ?? "channel")?",
             isPresented: Binding(get: { deletingChannel != nil }, set: { if !$0 { deletingChannel = nil } }),
-            titleVisibility: .visible
-        ) {
+            titleVisibility: .visible,
+            presenting: deletingChannel
+        ) { channel in
             Button("Delete", role: .destructive) {
-                if let ch = deletingChannel { Task { await store.deleteChannel(ch) } }
+                Task { await store.deleteChannel(channel) }
                 deletingChannel = nil
             }
             Button("Cancel", role: .cancel) { deletingChannel = nil }
-        } message: {
-            Text("This permanently deletes the channel and its messages.")
+        } message: { channel in
+            Text(whatGoes(with: channel))
+        }
+    }
+
+    /// The server deletes a category's channels with it.
+    private func whatGoes(with channel: Channel) -> String {
+        guard channel.isCategory else { return "This permanently deletes the channel and its messages." }
+        switch channels(in: channel).count {
+        case 0: return "This deletes the category. There are no channels in it."
+        case 1: return "This also permanently deletes the channel in it and all its messages."
+        case let n: return "This also permanently deletes the \(n) channels in it and all their messages."
         }
     }
 
@@ -1093,14 +1106,76 @@ struct ChannelListView: View {
         store.channelsByCategory[category.id] ?? []
     }
 
+    /// A row as it is for this member. To hold it opens its menu; who manages
+    /// channels can drag it as well (ChannelFingers).
+    @ViewBuilder
+    private func movable(_ channel: Channel, _ row: some View) -> some View {
+        if store.canManageChannels {
+            row.modifier(ChannelDragRow(channel: channel, drag: drag))
+                .accessibilityActions {
+                    let items = menu(channel).flatMap { $0 }
+                    ForEach(items.indices, id: \.self) { Button(items[$0].title, action: items[$0].action) }
+                }
+        } else if channel.isCategory {
+            row
+        } else {
+            row.contextMenu {
+                Picker("Notifications", selection: Binding(
+                    get: { store.channelLevel(channel.id, guildId: channel.guildId) },
+                    set: { setLevel($0, of: channel) }
+                )) {
+                    ForEach(Self.levels, id: \.level) { Label($0.title, systemImage: $0.symbol).tag($0.level) }
+                }
+            }
+        }
+    }
+
+    // Per-channel notifications — a personal setting for EVERY member (not
+    // gated behind manage). "All messages" = server notifications; "Nothing" =
+    // mute this channel.
+    private static let levels = [(level: "all", title: "All messages", symbol: "bell.fill"),
+                                 (level: "mentions", title: "Only @mentions", symbol: "at"),
+                                 (level: "nothing", title: "Nothing", symbol: "bell.slash.fill")]
+
+    private func setLevel(_ level: String, of channel: Channel) {
+        Task { await store.setChannelLevel(channel.id, level) }
+    }
+
+    /// For those who manage channels.
+    private func menu(_ channel: Channel) -> [[HoldMenuItem]] {
+        if channel.isCategory {
+            return [[HoldMenuItem(title: "Edit Category", symbol: "pencil") { editingChannel = channel },
+                     HoldMenuItem(title: "Create Channel", symbol: "plus") { newChannel = NewChannel(category: channel) },
+                     HoldMenuItem(title: "Delete Category", symbol: "trash", isDestructive: true) { deletingChannel = channel }]]
+        }
+        let now = store.channelLevel(channel.id, guildId: channel.guildId)
+        return [Self.levels.map { level in
+                    HoldMenuItem(title: level.title, symbol: level.symbol, isOn: level.level == now) { setLevel(level.level, of: channel) }
+                },
+                [HoldMenuItem(title: "Edit Channel", symbol: "pencil") { editingChannel = channel },
+                 HoldMenuItem(title: "Delete Channel", symbol: "trash", isDestructive: true) { deletingChannel = channel }]]
+    }
+
+    private func open(_ channel: Channel) {
+        guard !drag.isHolding else { return }
+        if channel.isText {
+            store.selectChannel(channel)
+        } else if channel.isForum {
+            store.openThreads(channel)
+        } else if channel.isLink {
+            if let url = channel.linkUrl.flatMap(URL.init(string:)) { UIApplication.shared.open(url) }
+        } else {
+            store.openVoice(channel)
+        }
+    }
+
     private func categoryHeader(_ category: Channel) -> some View {
         // Web `.zk-cap` header: JetBrains Mono 10.5, uppercase, 0.14em
-        // tracking, ink-3, with a collapse chevron; managers get gear/plus
-        // affordances (always visible on touch, like the web's
-        // [@media(hover:none)] rule).
+        // tracking, ink-3, with a collapse chevron; managers get a gear and a
+        // plus.
         let collapsed = store.collapsedCategories.contains(category.id)
         return HStack(spacing: 4) {
-            Button { store.toggleCategoryCollapsed(category.id) } label: {
+            Button { if !drag.isHolding { store.toggleCategoryCollapsed(category.id) } } label: {
                 HStack(spacing: 4) {
                     Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                         .font(.system(size: 9, weight: .semibold))
@@ -1110,51 +1185,50 @@ struct ChannelListView: View {
                         .lineLimit(1)
                 }
                 .foregroundColor(Theme.ink3)
+                // A tap beside the name would open the channel nearest to it.
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            Spacer(minLength: 0)
             if store.canManageChannels {
-                Button { editingChannel = category } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 11))
-                        .foregroundColor(Theme.ink3)
-                        .frame(width: 20, height: 20)
+                HStack(spacing: 4) {
+                    Button { editingChannel = category } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.ink3)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Edit Category")
+                    Button {
+                        newChannel = NewChannel(category: category)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12))
+                            .foregroundColor(Theme.ink3)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Create Channel")
                 }
-                .buttonStyle(.plain)
-                Button {
-                    createInCategory = category
-                    showCreateChannel = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12))
-                        .foregroundColor(Theme.ink3)
-                        .frame(width: 20, height: 20)
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.frame(in: .named(ChannelDragRow.rows)).minX
+                } action: {
+                    drag.buttonsBegin = $0
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(.leading, 12)
         .padding(.trailing, 4)
-        .padding(.top, 12)
+        .padding(.top, ChannelMoves.gap)
         .padding(.bottom, 2)
-        .contextMenu {
-            if store.canManageChannels {
-                Button { editingChannel = category } label: {
-                    Label("Edit Category", systemImage: "pencil")
-                }
-                Button(role: .destructive) { deletingChannel = category } label: {
-                    Label("Delete Category", systemImage: "trash")
-                }
-            }
-        }
     }
 
     @ViewBuilder
     private func channelRow(_ channel: Channel) -> some View {
         Group {
             if channel.isText {
-                Button { store.selectChannel(channel) } label: {
+                Button { open(channel) } label: {
                     ChannelRowLabel(symbol: "number", iconTint: .accent,
                                     name: channel.name ?? "channel",
                                     restricted: channel.restricted == true,
@@ -1164,7 +1238,7 @@ struct ChannelListView: View {
                 }
                 .buttonStyle(.plain)
             } else if channel.isForum {
-                Button { store.openThreads(channel) } label: {
+                Button { open(channel) } label: {
                     ChannelRowLabel(symbol: "list.bullet.rectangle", iconTint: .accent,
                                     name: channel.name ?? "forum",
                                     restricted: channel.restricted == true,
@@ -1174,11 +1248,7 @@ struct ChannelListView: View {
                 }
                 .buttonStyle(.plain)
             } else if channel.isLink {
-                Button {
-                    if let url = channel.linkUrl.flatMap(URL.init(string:)) {
-                        UIApplication.shared.open(url)
-                    }
-                } label: {
+                Button { open(channel) } label: {
                     ChannelRowLabel(symbol: "arrow.up.right.square", iconTint: .accent,
                                     name: channel.name ?? "link",
                                     restricted: channel.restricted == true,
@@ -1186,7 +1256,7 @@ struct ChannelListView: View {
                 }
                 .buttonStyle(.plain)
             } else if channel.isStage {
-                Button { store.openVoice(channel) } label: {
+                Button { open(channel) } label: {
                     // Theme accent like every other channel icon (text/voice/
                     // forum/link) — was the only one using the muted tertiary tint.
                     ChannelRowLabel(symbol: "dot.radiowaves.left.and.right", iconTint: .accent,
@@ -1199,7 +1269,7 @@ struct ChannelListView: View {
             } else if channel.isVoice {
                 let participants = store.voiceParticipants(in: channel.id)
                 VStack(alignment: .leading, spacing: 2) {
-                    Button { store.openVoice(channel) } label: {
+                    Button { open(channel) } label: {
                         ChannelRowLabel(symbol: "speaker.wave.2.fill", iconTint: .accent,
                                         name: channel.name ?? "voice",
                                         restricted: channel.restricted == true,
@@ -1219,27 +1289,6 @@ struct ChannelListView: View {
                         .padding(.leading, 24)
                         .padding(.bottom, 4)
                     }
-                }
-            }
-        }
-        .contextMenu {
-            // Per-channel notifications — a personal setting for EVERY member
-            // (not gated behind manage). "All messages" = server notifications;
-            // "Nothing" = mute this channel.
-            Picker("Notifications", selection: Binding(
-                get: { store.channelLevel(channel.id, guildId: channel.guildId) },
-                set: { lvl in Task { await store.setChannelLevel(channel.id, lvl) } }
-            )) {
-                Label("All messages", systemImage: "bell.fill").tag("all")
-                Label("Only @mentions", systemImage: "at").tag("mentions")
-                Label("Nothing", systemImage: "bell.slash.fill").tag("nothing")
-            }
-            if store.canManageChannels {
-                Button { editingChannel = channel } label: {
-                    Label("Edit Channel", systemImage: "pencil")
-                }
-                Button(role: .destructive) { deletingChannel = channel } label: {
-                    Label("Delete Channel", systemImage: "trash")
                 }
             }
         }
@@ -2511,10 +2560,12 @@ struct SettingsView: View {
     private func uploadProfileImage(_ item: PhotosPickerItem?, kind: String) {
         guard let item else { return }
         imageUploading = true
+        let whose = session.currentUser?.id
         Task {
             defer { imageUploading = false; avatarPickerItem = nil; bannerPickerItem = nil }
             do {
                 let picture = try await SpotPicture.load(item)
+                guard session.currentUser?.id == whose else { return }
                 let err = kind == "banner"
                     ? await session.uploadBanner(picture)
                     : await session.uploadAvatar(picture)
@@ -5588,7 +5639,7 @@ struct FamilyView: View {
             .navigationTitle("Parental Controls").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { PageBackButton() } }
             .task { await store.loadFamily() }
-            .fullScreenCover(item: $managingChild) { ChildControlsView(child: $0) }
+            .fullScreenCover(item: $managingChild) { ChildControlsView(child: $0).noStatusBarOnMac() }
         }
     }
 
@@ -6638,10 +6689,12 @@ struct GuildSettingsView: View {
     private func uploadGuildImage(_ item: PhotosPickerItem?, kind: String) {
         guard let item, let guildId = store.selectedGuild?.id else { return }
         guildImageUploading = true
+        let whose = store.currentUserId
         Task {
             defer { guildImageUploading = false; guildIconItem = nil; guildBannerItem = nil }
             do {
                 let picture = try await SpotPicture.load(item)
+                guard store.currentUserId == whose else { return }
                 if let err = await store.uploadGuildImage(guildId: guildId, kind: kind, picture) { store.pictureProblem = err }
             } catch { store.pictureProblem = error.localizedDescription }
         }
@@ -7581,7 +7634,7 @@ struct BrowseRolesView: View {
 
     private func roleRow(_ role: Role) -> some View {
         let have = store.currentUserId.map { store.memberHasRole($0, role.id) } ?? false
-        let dot = role.color == 0 ? Theme.ink3 : Color(hex: UInt32(role.color))
+        let dot = store.roleColor(role) ?? Theme.ink3
         return Button {
             Task { await store.toggleSelfRole(role) }
         } label: {
@@ -7780,7 +7833,11 @@ struct EmojiManagerView: View {
                     PhotosPicker(selection: $pickerItem, matching: .images) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 8).fill(Theme.bg3).frame(width: 44, height: 44)
-                            Image(systemName: "photo.badge.plus").font(.system(size: 16)).foregroundColor(Theme.ink3)
+                            if pickerItem == nil {
+                                Image(systemName: "photo.badge.plus").font(.system(size: 16)).foregroundColor(Theme.ink3)
+                            } else {
+                                ProgressView().tint(Theme.ink1)
+                            }
                         }
                     }
                 }
@@ -7824,15 +7881,20 @@ struct EmojiManagerView: View {
 
     private func loadPicked(_ item: PhotosPickerItem?) {
         guard let item else { return }
+        error = nil
         Task {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { return }
+            let data = try? await item.loadTransferable(type: Data.self)
+            // Unless another one was picked meanwhile.
+            guard item == pickerItem else { return }
+            guard let data, let img = UIImage(data: data) else {
+                error = "Couldn't load that picture. If it's in iCloud, check your connection and choose it again."
+                pickerItem = nil
+                return
+            }
             let type = item.supportedContentTypes.first
             let ext = type?.preferredFilenameExtension ?? "png"
             let mime = type?.preferredMIMEType ?? "image/png"
-            let img = UIImage(data: data)
-            await MainActor.run {
-                pendingData = data; pendingFilename = "emoji.\(ext)"; pendingMime = mime; pendingPreview = img
-            }
+            pendingData = data; pendingFilename = "emoji.\(ext)"; pendingMime = mime; pendingPreview = img
         }
     }
     private func resetPending() { pendingData = nil; pendingPreview = nil; pickerItem = nil }
@@ -7905,7 +7967,11 @@ struct StickerManagerView: View {
                     PhotosPicker(selection: $pickerItem, matching: .images) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 10).fill(Theme.bg3).frame(width: 56, height: 56)
-                            Image(systemName: "photo.badge.plus").font(.system(size: 18)).foregroundColor(Theme.ink3)
+                            if pickerItem == nil {
+                                Image(systemName: "photo.badge.plus").font(.system(size: 18)).foregroundColor(Theme.ink3)
+                            } else {
+                                ProgressView().tint(Theme.ink1)
+                            }
                         }
                     }
                 }
@@ -7959,15 +8025,20 @@ struct StickerManagerView: View {
 
     private func loadPicked(_ item: PhotosPickerItem?) {
         guard let item else { return }
+        error = nil
         Task {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { return }
+            let data = try? await item.loadTransferable(type: Data.self)
+            // Unless another one was picked meanwhile.
+            guard item == pickerItem else { return }
+            guard let data, let img = UIImage(data: data) else {
+                error = "Couldn't load that picture. If it's in iCloud, check your connection and choose it again."
+                pickerItem = nil
+                return
+            }
             let type = item.supportedContentTypes.first
             let ext = type?.preferredFilenameExtension ?? "png"
             let mime = type?.preferredMIMEType ?? "image/png"
-            let img = UIImage(data: data)
-            await MainActor.run {
-                pendingData = data; pendingFilename = "sticker.\(ext)"; pendingMime = mime; pendingPreview = img
-            }
+            pendingData = data; pendingFilename = "sticker.\(ext)"; pendingMime = mime; pendingPreview = img
         }
     }
     private func resetPending() { pendingData = nil; pendingPreview = nil; pickerItem = nil }
@@ -8801,6 +8872,8 @@ struct ErrorToast: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 11)
         .background(Theme.danger).clipShape(RoundedRectangle(cornerRadius: 12))
+        // It lies over the page's header, whose buttons are dead meanwhile.
+        .onTapGesture(perform: dismiss)
         .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
         .padding(.horizontal, 16).padding(.top, 6)
         .task(id: message) {
@@ -8844,17 +8917,26 @@ private struct ErrorToastHost: ViewModifier {
 
 // MARK: - Reorder servers
 
-/// Drag-to-reorder the guild rail via a native List in edit mode. Order is
-/// per-device (UserDefaults), matching the web's localStorage approach.
+private extension GuildFolder {
+    @MainActor var tint: Color {
+        if let hex = color, hex.hasPrefix("#"), let v = UInt32(hex.dropFirst(), radix: 16) { return Color(hex: v) }
+        return Theme.accent
+    }
+}
+
+/// The server bar as a list whose rows can be dragged: servers, also into and
+/// out of folders, and whole folders.
 struct ReorderServersView: View {
     @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var session: Session
     @Environment(\.dismiss) private var dismiss
-    @State private var items: [Guild] = []
+    @State private var refusal: String?
 
     var body: some View {
+        let rows = session.serverBar.rows(store.guilds.map(\.id))
         NavigationStack {
             Group {
-                if items.isEmpty {
+                if rows.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "square.stack.3d.up").font(.system(size: 30)).foregroundColor(Theme.ink3)
                         Text("No servers to reorder").font(.system(size: 14)).foregroundColor(Theme.ink3)
@@ -8862,16 +8944,20 @@ struct ReorderServersView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
-                        ForEach(items) { g in
-                            HStack(spacing: 10) {
-                                GuildIcon(guild: g, isSelected: false, size: 32)
-                                Text(g.name).font(.zkSans(15)).foregroundColor(Theme.ink1).lineLimit(1)
+                        Section {
+                            ForEach(rows) { rowView($0) }
+                                .onMove { from, to in from.first.map { move(rows, from: $0, to: to) } }
+                        } header: {
+                            if let refusal {
+                                Text(refusal)
+                                    .font(.zkSans(13)).foregroundColor(Theme.danger)
+                                    .textCase(nil)
                             }
-                            .listRowBackground(Theme.bg2)
-                        }
-                        .onMove { from, to in
-                            items.move(fromOffsets: from, toOffset: to)
-                            store.setGuildOrder(items.map { $0.id })
+                        } footer: {
+                            Text(session.guildFolders.isEmpty
+                                 ? "This is the order on all your devices."
+                                 : "This is the order on all your devices. Drag a server between those of a folder, or right below its name, to put it in there. Dragging a folder takes its servers with it.")
+                                .font(.zkSans(12)).foregroundColor(Theme.ink3)
                         }
                     }
                     .listStyle(.plain)
@@ -8882,7 +8968,33 @@ struct ReorderServersView: View {
             .background(Theme.bg1.ignoresSafeArea())
             .navigationTitle("Reorder Servers").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button { dismiss() } label: { Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(Theme.ink2).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Close") } }
-            .onAppear { items = store.orderedGuilds }
+        }
+    }
+
+    private func move(_ rows: [ServerBar.Row], from: Int, to: Int) {
+        let moved = ServerBar.moving(rows, from: from, to: to)
+        guard moved != rows, let saving = session.changeServerBar(session.serverBar.change(to: moved)) else { return }
+        Task { refusal = await saving.value }
+    }
+
+    @ViewBuilder
+    private func rowView(_ row: ServerBar.Row) -> some View {
+        if row.isFolder {
+            let folder = session.guildFolders.first { $0.id == row.id }
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill").font(.system(size: 16)).foregroundColor(folder?.tint ?? Theme.accent).frame(width: 32)
+                    .accessibilityHidden(true)
+                Text(folder?.name ?? "").font(.zkSans(15, weight: .semibold)).foregroundColor(Theme.ink1).lineLimit(1)
+            }
+            .listRowBackground(Theme.bg3)
+        } else if let guild = store.guilds.first(where: { $0.id == row.id }) {
+            HStack(spacing: 10) {
+                GuildIcon(guild: guild, isSelected: false, size: 32)
+                    .accessibilityHidden(true)
+                Text(guild.name).font(.zkSans(15)).foregroundColor(Theme.ink1).lineLimit(1)
+            }
+            .padding(.leading, row.folder == nil ? 0 : 20)
+            .listRowBackground(Theme.bg2)
         }
     }
 }
@@ -8942,7 +9054,7 @@ struct ReorderChannelsView: View {
                             .onMove(perform: move)
                         } header: {
                             if let saveError {
-                                Text("Couldn't save the new order: \(saveError)")
+                                Text(saveError)
                                     .font(.zkSans(13)).foregroundColor(Theme.danger)
                                     .textCase(nil)
                             }
@@ -8966,14 +9078,8 @@ struct ReorderChannelsView: View {
     /// Flatten the tree the way the sidebar renders it: top-level channels
     /// first, then each category followed by its own channels.
     private func buildRows() {
-        let all = store.channels.sorted { ($0.position ?? 0, $0.id) < ($1.position ?? 0, $1.id) }
-        var out: [Row] = []
-        out += all.filter { !$0.isCategory && !$0.isThread && $0.parentId == nil }.map { Row(channel: $0) }
-        for cat in all.filter({ $0.isCategory }) {
-            out.append(Row(channel: cat))
-            out += all.filter { !$0.isCategory && !$0.isThread && $0.parentId == cat.id }.map { Row(channel: $0) }
-        }
-        rows = out
+        let inCategories = store.categoryChannels.flatMap { [$0] + (store.channelsByCategory[$0.id] ?? []) }
+        rows = (store.uncategorizedChannels + inCategories).map { Row(channel: $0) }
     }
 
     /// A row is a category's child exactly when some category precedes it —
@@ -9018,36 +9124,27 @@ struct ReorderChannelsView: View {
     /// as this sheet, and naming the category of one nobody dragged would undo
     /// a move made elsewhere since (out of a private category, say).
     private func commit() {
-        var entries: [[String: Any]] = []
+        var changes: [ChannelMoves.Change] = []
         var currentCategory: String?
         var categoryIndex = 0
-        var topLevelIndex = 0
-        var childIndex: [String: Int] = [:]
+        // Of the rows since the last heading.
+        var index = 0
         for i in rows.indices {
             let row = rows[i]
             if row.isCategory {
                 currentCategory = row.id
-                entries.append(["id": row.id, "position": categoryIndex])
+                changes.append(.init(id: row.id, position: categoryIndex))
                 categoryIndex += 1
+                index = 0
                 continue
             }
-            var entry: [String: Any] = ["id": row.id]
-            if let parent = currentCategory {
-                entry["position"] = childIndex[parent] ?? 0
-                childIndex[parent, default: 0] += 1
-            } else {
-                entry["position"] = topLevelIndex
-                topLevelIndex += 1
-            }
-            if row.channel.parentId != currentCategory {
-                entry["parentId"] = currentCategory.map { $0 as Any } ?? NSNull()
-                rows[i].channel.parentId = currentCategory
-            }
-            entries.append(entry)
+            changes.append(.init(id: row.id, position: index, moved: row.channel.parentId != currentCategory, parentId: currentCategory))
+            rows[i].channel.parentId = currentCategory
+            index += 1
         }
         saveError = nil
         Task {
-            if let reason = await store.applyChannelOrder(entries) {
+            if let reason = await store.applyChannelOrder(changes) {
                 // Back to what the server has. Left as dragged, every later
                 // drag here would send the refused move again and be refused
                 // with it.

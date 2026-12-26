@@ -58,6 +58,8 @@ struct KeychainStore {
         return value
     }
 
+    /// Without an access group this takes the account out of EVERY group the
+    /// app is in, the shared one too.
     func delete(_ key: String) {
         SecItemDelete(base(account: key) as CFDictionary)
     }

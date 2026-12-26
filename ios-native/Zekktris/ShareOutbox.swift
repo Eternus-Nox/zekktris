@@ -79,8 +79,10 @@ enum ShareHandoff {
     /// `nonce` is the one the share sheet sent this share with, when it did
     /// and the send may have reached the server (see `stagedPayload`).
     @discardableResult
-    static func stage(channelId: String?, text: String?, files: [String], nonce: String? = nil) -> Bool {
-        stage(stagedPayload(channelId: channelId, text: text, files: files, nonce: nonce))
+    static func stage(
+        channelId: String?, text: String?, files: [String], nonce: String? = nil, of userId: String? = nil
+    ) -> Bool {
+        stage(stagedPayload(channelId: channelId, text: text, files: files, nonce: nonce, of: userId))
     }
 
     /// What `stage` writes under `stagedKey`; nil when there is nothing to
@@ -93,11 +95,15 @@ enum ShareHandoff {
     /// composer holds it unchanged (ComposerResend), and the server answers a
     /// repeat of a nonce with the message it stored (migration 0139): a share
     /// that did land arrives once, not twice.
+    ///
+    /// "of": who was signed in. An upload can fail after they have signed out,
+    /// and nobody else's composer may get what they shared.
     static func stagedPayload(
-        channelId: String?, text: String?, files: [String], nonce: String?, at date: Date = Date()
+        channelId: String?, text: String?, files: [String], nonce: String?, of userId: String? = nil, at date: Date = Date()
     ) -> [String: Any]? {
         guard text?.isEmpty == false || !files.isEmpty else { return nil }
         var payload: [String: Any] = ["files": files, "at": date.timeIntervalSince1970]
+        if let userId { payload["of"] = userId }
         if let channelId, !channelId.isEmpty { payload["channelId"] = channelId }
         if let text, !text.isEmpty { payload["text"] = text }
         if let nonce = validNonce(nonce) { payload["nonce"] = nonce }
@@ -188,6 +194,8 @@ struct ShareOutboxRecord: Codable, Equatable {
     /// (ShareHandoff.stagedPayload). nil in a record an older share sheet
     /// wrote: Codable reads a missing optional as nil.
     let nonce: String?
+    /// Who sent it. nil in a record an older share sheet wrote.
+    var userId: String? = nil
 
     static func url(forSession sessionId: String) -> URL? {
         guard ShareHandoff.isPlainName(sessionId) else { return nil }
@@ -228,7 +236,7 @@ struct ShareOutboxRecord: Codable, Equatable {
 
     /// What `restage` stages.
     func stagedPayload(at date: Date = Date()) -> [String: Any]? {
-        ShareHandoff.stagedPayload(channelId: channelId, text: text, files: keptFiles, nonce: nonce, at: date)
+        ShareHandoff.stagedPayload(channelId: channelId, text: text, files: keptFiles, nonce: nonce, of: userId, at: date)
     }
 
     /// The upload failed with the sheet already closed: put the share back
@@ -241,7 +249,8 @@ struct ShareOutboxRecord: Codable, Equatable {
     func handOverFailure() -> Bool {
         let staged = restage()
         clear(keepingOriginals: staged)
-        notifyFailure(staged: staged)
+        // (It names the conversation: not to whoever has the phone since.)
+        if userId == nil || userId == WidgetBridge.account() { notifyFailure(staged: staged) }
         return staged
     }
 
@@ -410,28 +419,6 @@ enum ShareRules {
         if preparedBytes.count > maxFiles { return .tooManyFiles }
         if isE2EE, preparedBytes.contains(where: { $0 > maxEncryptedFileBytes }) { return .tooLarge }
         if preparedBytes.reduce(0, +) > maxTotalBytes { return .tooLarge }
-        return nil
-    }
-
-    /// The key for an encrypted conversation, from the App Group keychain's
-    /// `e2ee.<userId>.<channelId>` entries. The signed-in user's own entry
-    /// first (its id from a token's `sub`), then any entry for the channel —
-    /// the same suffix match Siri's send uses — but only a key whose verifier
-    /// is the conversation's current one: an old key from before a re-key
-    /// would encrypt a message nobody can read. nil means locked here.
-    static func pickKey(
-        entries: [(account: String, value: String)], channelId: String,
-        userId: String?, verifier: String?, verifierOf: (Data) -> String
-    ) -> Data? {
-        let exact = userId.map { "e2ee.\($0).\(channelId)" }
-        let suffix = ".\(channelId)"
-        let ordered = entries.filter { $0.account == exact }
-            + entries.filter { $0.account != exact && $0.account.hasPrefix("e2ee.") && $0.account.hasSuffix(suffix) }
-        for entry in ordered {
-            guard let key = Data(base64Encoded: entry.value), key.count == 32 else { continue }
-            if let verifier, verifierOf(key) != verifier { continue }
-            return key
-        }
         return nil
     }
 

@@ -25,7 +25,11 @@ final class Gateway: ObservableObject {
         case idle, connecting, identifying, ready, reconnecting, closed
     }
 
-    @Published private(set) var status: Status = .idle
+    @Published private(set) var status: Status = .idle {
+        didSet { if (oldValue == .ready) != (status == .ready) { connection += 1 } }
+    }
+    /// Goes up whenever the connection comes or goes.
+    private(set) var connection = 0
 
     /// Whether the server derives presence from device activity (the last
     /// READY's `features.presence_activity`). A RESUMED carries no features

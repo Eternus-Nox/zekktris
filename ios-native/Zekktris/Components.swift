@@ -984,6 +984,17 @@ struct AlienPulse: ViewModifier {
 }
 
 extension View {
+    /// For the whole app and for each page that covers the screen. An iPad app
+    /// on a Mac is given room for a status bar below the title bar, 20 points
+    /// that stay empty: there is none. Everywhere else the system decides.
+    @ViewBuilder func noStatusBarOnMac() -> some View {
+        if ProcessInfo.processInfo.isiOSAppOnMac {
+            statusBarHidden()
+        } else {
+            self
+        }
+    }
+
     /// Web `.zk-alien-pulse`: apply to circular avatars while speaking.
     func alienPulse(_ active: Bool) -> some View {
         modifier(AlienPulse(active: active))
@@ -1075,6 +1086,7 @@ enum EmojiCatalog {
         if r.count > 24 { r = Array(r.prefix(24)) }
         UserDefaults.standard.set(r, forKey: recentKey)
     }
+    static func forgetRecents() { UserDefaults.standard.removeObject(forKey: recentKey) }
 }
 
 /// Unified emoji picker sheet (web EmojiPicker parity): search across

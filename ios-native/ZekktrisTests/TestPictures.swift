@@ -3,7 +3,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// Pictures for the tests: MovingPictureTests, MovingPicturesTests,
-/// SpotPictureTests.
+/// SpotPictureTests, PendingAttachmentTests.
 enum TestPictures {
     /// What the server makes of a GIF (zk-media fit): 40×40, three frames of
     /// 0.1 s, each only what changed since the one before, played three times.

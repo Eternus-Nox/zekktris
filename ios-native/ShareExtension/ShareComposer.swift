@@ -36,12 +36,12 @@ struct ShareItem: Identifiable, Equatable, Sendable {
 ///    list when the plain Zekktris icon was tapped. Whether it is encrypted,
 ///    and with which key, comes from the SERVER's DM list — read when the
 ///    sheet opens and again right before anything is sealed or sent
-///    (recheckTarget), never an old snapshot, because the server does not
-///    stop plaintext going into an encrypted DM. Not in that list (a server
+///    (recheckTarget), never an old snapshot, because not every server stops
+///    plaintext going into an encrypted DM. Not in that list (a server
 ///    channel, which the notification extension donates too, a group DM the
 ///    user left, or one that's gone): staged.
 ///  • Encrypted: only with this iPhone's key for the conversation's CURRENT
-///    verifier (ShareRules.pickKey). No key: "Locked on this iPhone", staged
+///    verifier (E2EE.pickKey). No key: "Locked on this iPhone", staged
 ///    on request. Never plaintext.
 ///  • Text or a link alone: a JSON POST, like Siri's send (any intent token,
 ///    or the access-token copy).
@@ -192,8 +192,7 @@ final class ShareComposer: ObservableObject {
             ?? intentConversationId.flatMap { id in WidgetBridge.siriDMs().first { $0.id == id }?.name }
         picking = intent == nil
         // Whose keychain entries are ours: the account a published token is for.
-        userId = WidgetBridge.intentToken().flatMap(JWTClaims.subject)
-            ?? WidgetBridge.token().flatMap(JWTClaims.subject)
+        userId = WidgetBridge.account()
     }
 
     // MARK: Loading
@@ -327,9 +326,7 @@ final class ShareComposer: ObservableObject {
     private func currentKey(for c: ShareConversation) -> Data? {
         guard c.isE2EE else { return nil }
         let entries = KeychainStore(accessGroup: AppGroupConfig.identifier).allValues(prefix: "e2ee.")
-        return ShareRules.pickKey(
-            entries: entries, channelId: c.id, userId: userId,
-            verifier: c.e2eeVerifier, verifierOf: E2EE.verifier(forKey:))
+        return E2EE.pickKey(from: entries, channelId: c.id, userId: userId, verifier: c.e2eeVerifier)
     }
 
     private func currentUploadAuth() -> ShareUploadAuth {
@@ -610,7 +607,7 @@ final class ShareComposer: ObservableObject {
         let record = ShareOutboxRecord(
             sessionId: sessionId, channelId: target.id, channelName: target.name,
             keptFiles: items.map(\.id), text: text.isEmpty ? nil : text,
-            bodyFile: bodyName, workDir: workName, createdAt: Date(), nonce: sendNonce)
+            bodyFile: bodyName, workDir: workName, createdAt: Date(), nonce: sendNonce, userId: userId)
         do {
             try record.save()
         } catch {
@@ -807,7 +804,7 @@ final class ShareComposer: ObservableObject {
         let target = conversation?.id ?? intentConversationId
         let text = caption.trimmingCharacters(in: .whitespacesAndNewlines)
         guard ShareHandoff.stage(
-            channelId: target, text: text.isEmpty ? nil : text, files: items.map(\.id), nonce: sendNonce
+            channelId: target, text: text.isEmpty ? nil : text, files: items.map(\.id), nonce: sendNonce, of: userId
         ) else {
             fail("Couldn't hand this to Zekktris. Open Zekktris and share from there.", retry: false)
             return

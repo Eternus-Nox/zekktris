@@ -10,6 +10,11 @@ import Foundation
 /// last: once the whole body is up the server is already storing it, so a
 /// "cancel" there could only race the message into the chat anyway.
 enum UploadPhase: Equatable, Sendable {
+    /// Send was tapped before everything chosen had been read from the device
+    /// or iCloud: `i` of `n` are here.
+    case loading(Int, Int)
+    /// For the message with attachments before it.
+    case waiting
     /// Shrinking photos / exporting video to 720p, with the export's fraction
     /// when a video reports one.
     case preparing(Double?)
@@ -81,6 +86,10 @@ enum TransferText {
     /// The bubble footer for an attachment send.
     static func uploadStatus(_ phase: UploadPhase, sent: Int64, total: Int64) -> String {
         switch phase {
+        case .loading(let i, let n):
+            return n > 1 ? "Loading \(i)/\(n)…" : "Loading…"
+        case .waiting:
+            return "Waiting…"
         case .preparing(let f?):
             return "Preparing \(Int((max(0, min(1, f)) * 100).rounded(.down)))%…"
         case .preparing(nil):

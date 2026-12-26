@@ -113,4 +113,31 @@ final class SiriRecipientTests: XCTestCase {
         // Without our handle, the spoken name is ranked as before.
         XCTAssertEqual(SiriDirectory.matches(candidates: ["Dan Rivera"], in: [dan, sam]).map(\.id), ["1"])
     }
+
+    /// Whichever way the conversation is found, whether it is encrypted, and
+    /// with which key, is the server's word: what the app has written down can
+    /// be from before the other side turned encryption on.
+    func testWhatTheServerSaysOfAConversationCounts() {
+        func onServer(_ id: String, _ name: String, verifier: String? = nil) -> SiriRemote.Conversation {
+            SiriRemote.Conversation(id: id, isE2EE: verifier != nil, e2eeVerifier: verifier,
+                                    displayName: name, username: nil, peerUserId: "u-\(id)")
+        }
+        let all = [onServer("1", "Dan Rivera"), onServer("2", "Sam Rivera", verifier: "v")]
+        // The user calls them something else, and the app thinks it is readable.
+        let snapshot = [dm("2", "Captain"), dm("3", "Gone Since")]
+        func target(_ id: String? = nil, _ heard: String...) -> SiriRemote.Conversation? {
+            SiriDirectory.target(conversationId: id, candidates: heard, snapshot: snapshot, in: all)
+        }
+        XCTAssertEqual(target("2", "Dan Rivera"), all[1])
+        XCTAssertEqual(target(nil, "zekktris:u-2", "Dan Rivera"), all[1])
+        XCTAssertEqual(target(nil, "Captain"), all[1])
+        XCTAssertEqual(target(nil, "Sam Rivera"), all[1])
+        XCTAssertEqual(target(nil, "Dan"), all[0])
+        // One that isn't there any more isn't sent to.
+        XCTAssertNil(target("3", "Gone Since"))
+        // The answer to a group's message isn't for its writer alone.
+        XCTAssertNil(SiriDirectory.target(
+            conversationId: "9", isForGroup: true, candidates: ["zekktris:u-2", "Sam Rivera"], snapshot: snapshot, in: all))
+        XCTAssertNil(target())
+    }
 }

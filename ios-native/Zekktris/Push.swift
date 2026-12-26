@@ -56,7 +56,7 @@ final class PushManager: ObservableObject {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
             Task { @MainActor in
                 self.refreshStatus()
-                guard granted else { return }
+                guard granted, APIClient.shared.token != nil else { return }
                 UIApplication.shared.registerForRemoteNotifications()
                 // Siri is NOT asked for here any more: it used to be, only
                 // once notifications were granted, so anyone who declined
@@ -161,10 +161,15 @@ final class PushManager: ObservableObject {
         registerWithServerIfPossible()
     }
 
-    /// Best-effort unregister on logout.
-    func unregister() {
-        guard let token = apnsTokenHex else { return }
-        Task { await APIClient.shared.unregisterDeviceToken(token: token) }
+    /// Nobody is signed in any more. iOS shows a push without asking the app,
+    /// and the server may not know yet: none is to come to this phone at all,
+    /// until the next one signs in (requestAuthorizationAndRegister).
+    func signedOut() {
+        UIApplication.shared.unregisterForRemoteNotifications()
+        apnsTokenHex = nil
+        registration = PushRegistrationLatch()
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        UNUserNotificationCenter.current().setBadgeCount(0) { _ in }
     }
 }
 
@@ -179,12 +184,22 @@ final class VoipPushHandler: NSObject, PKPushRegistryDelegate {
     private var registry: PKPushRegistry?
     private(set) var voipTokenHex: String?
 
+    /// Nobody is signed in, so no call is to ring here. (Not known before the
+    /// phone is unlocked for the first time: then they ring.)
+    private var isClosed: Bool {
+        get { UserDefaults.standard.bool(forKey: "zk.push.closed") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "zk.push.closed")
+            registry?.desiredPushTypes = newValue ? [] : [.voIP]
+        }
+    }
+
     /// Call once at launch (idempotent).
     func start() {
         guard registry == nil else { return }
         let r = PKPushRegistry(queue: .main)
         r.delegate = self
-        r.desiredPushTypes = [.voIP]
+        r.desiredPushTypes = isClosed ? [] : [.voIP]
         registry = r
     }
 
@@ -195,7 +210,12 @@ final class VoipPushHandler: NSObject, PKPushRegistryDelegate {
     /// covers the cold-launch races (radio waking, token refresh in flight);
     /// beyond that the next foreground re-asserts anyway.
     func registerWithServerIfPossible() {
-        guard let token = voipTokenHex, APIClient.shared.token != nil else { return }
+        guard APIClient.shared.token != nil else { return }
+        // And back here with the token (which may still be the same one: then
+        // nothing says that we get to hear it again).
+        if isClosed { isClosed = false }
+        if voipTokenHex == nil { voipTokenHex = registry?.pushToken(for: .voIP).map(Self.hex) }
+        guard let token = voipTokenHex else { return }
         Task {
             let first = await APIClient.shared.registerDeviceToken(token: token, platform: "ios_voip")
             // .serverUnconfigured = the server SAID push isn't set up — a
@@ -212,20 +232,19 @@ final class VoipPushHandler: NSObject, PKPushRegistryDelegate {
         }
     }
 
-    /// Best-effort unregister on logout — without this the server keeps
-    /// sending VoIP rings to a signed-out (or account-switched) device, so
-    /// every call to the OLD account rings this phone full-screen with a
-    /// dead-end answer. See Session.logout for the auth-ordered call.
-    func unregister() {
-        guard let token = voipTokenHex else { return }
-        Task { await APIClient.shared.unregisterDeviceToken(token: token) }
+    /// Nobody is signed in any more (see PushManager.signedOut).
+    func signedOut() {
+        isClosed = true
+        voipTokenHex = nil
     }
 
     func pushRegistry(_ registry: PKPushRegistry, didUpdate pushCredentials: PKPushCredentials, for type: PKPushType) {
         guard type == .voIP else { return }
-        voipTokenHex = pushCredentials.token.map { String(format: "%02x", $0) }.joined()
+        voipTokenHex = Self.hex(pushCredentials.token)
         registerWithServerIfPossible()
     }
+
+    private static func hex(_ token: Data) -> String { token.map { String(format: "%02x", $0) }.joined() }
 
     func pushRegistry(_ registry: PKPushRegistry, didInvalidatePushTokenFor type: PKPushType) {
         voipTokenHex = nil
@@ -239,8 +258,9 @@ final class VoipPushHandler: NSObject, PKPushRegistryDelegate {
     ) {
         guard type == .voIP else { completion(); return }
         let dict = payload.dictionaryPayload
-        let channelId = (dict["channelId"] as? String) ?? ""
-        let callerName = (dict["callerName"] as? String) ?? "Incoming call"
+        // One that was on its way when they signed out is nobody's.
+        let channelId = isClosed ? "" : (dict["channelId"] as? String) ?? ""
+        let callerName = isClosed ? "Zekktris" : (dict["callerName"] as? String) ?? "Incoming call"
         // Apple REQUIRES the incoming call be reported to CallKit BEFORE this
         // method returns. Deferring it (the old `Task { @MainActor in … }`)
         // runs reportNewIncomingCall a run-loop turn too late, so iOS kills
@@ -252,7 +272,7 @@ final class VoipPushHandler: NSObject, PKPushRegistryDelegate {
         // ring from the booting store can't double-ring.)
         MainActor.assumeIsolated {
             if channelId.isEmpty {
-                // Malformed push (our server always includes channelId). Apple
+                // Nobody's, or malformed (our server always includes channelId). Apple
                 // still requires we report a call before returning, but a
                 // call with no channel is unanswerable and the server can't
                 // cancel it (its cancel events are keyed by channelId) — so

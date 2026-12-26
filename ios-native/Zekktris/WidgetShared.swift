@@ -179,6 +179,11 @@ enum WidgetBridge {
         return t
     }
 
+    /// Who is signed in, as far as the extensions know.
+    static func account() -> String? {
+        intentToken().flatMap(JWTClaims.subject) ?? token().flatMap(JWTClaims.subject)
+    }
+
     /// When the intent token expires, exactly as the server wrote it.
     static func intentTokenExpiresAt() -> String? { keychain.get(intentTokenExpiresAtKey) }
 

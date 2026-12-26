@@ -19,7 +19,7 @@ import Foundation
 /// conversation, text, attachments (by their chips' ids) and reply. Anything
 /// changed makes it a different message, which gets a new nonce — the old
 /// one would be answered with the first message, not this one.
-struct ComposerResend: Equatable {
+struct ComposerResend: Equatable, Codable {
     let nonce: String
     let channelId: String
     /// The composer's draft as it was sent (before trimming).
