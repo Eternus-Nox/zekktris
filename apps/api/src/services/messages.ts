@@ -612,7 +612,7 @@ export async function createMessage(input: CreateMessageInput): Promise<CreatedM
     }
 
     // Validate replyTo if given.
-    if (input.replyToId) {
+    if (input.replyToId != null) {
       const ref = await tx
         .select({
           id: schema.messages.id,

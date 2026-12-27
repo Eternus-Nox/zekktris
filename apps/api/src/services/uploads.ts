@@ -391,7 +391,12 @@ export async function saveUploadedFile(
   // same name every time, so the key is what keeps its URL unguessable.
   let thumbnail: SavedFile | null = null;
   if (opts.encryptedThumb) {
-    thumbnail = await saveUploadedFile(opts.encryptedThumb);
+    try {
+      thumbnail = await saveUploadedFile(opts.encryptedThumb);
+    } catch (err) {
+      await deleteAttachmentFile(attachmentId);
+      throw err;
+    }
   } else if (opts.makeServerThumbnail && /^image\//i.test(contentType)) {
     const thumb = await toWebp(buf, { side: 480, quality: 70 }, opts.by);
     if (thumb) {

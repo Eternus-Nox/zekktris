@@ -15,11 +15,11 @@
  */
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { eq, inArray } from 'drizzle-orm';
+import { inArray } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { validate } from '../lib/validate';
 import { RateLimiter } from '../lib/rateLimit';
-import { requireAuth, requireUserId } from '../auth/middleware';
+import { requireAuth, requireHumanSession, requireUserId } from '../auth/middleware';
 import { codedError } from '../lib/clientCodes';
 import { newEmailSchema, snowflakeSchema } from '../lib/validation';
 import { errors } from '../errors';
@@ -28,15 +28,22 @@ import * as supervision from '../services/supervision';
 import * as dms from '../services/dms';
 import * as relationships from '../services/relationships';
 import * as guildsSvc from '../services/guilds';
+import { findInvite } from '../services/invites';
 
 export const familyRouter = new Hono();
+// A bot has no family. Any child can make one, and as its guardian it would lift
+// every limit.
+familyRouter.use('/family/*', requireAuth, requireHumanSession);
 
 // Linking is a privileged action; keep it well under abuse thresholds.
 const linkRl = new RateLimiter(20, 60_000, 'family-link');
 
+// What a child asks its guardians for, friends and servers together. Each is
+// kept for good, and stays in their list until one of them answers.
+const requestRl = new RateLimiter(30, 10 * 60_000, 'family-request');
+
 familyRouter.post(
   '/family/links',
-  requireAuth,
   validate('json', z.object({ username: z.string().min(1).max(64) })),
   async (c) => {
     const userId = requireUserId(c);
@@ -50,7 +57,6 @@ familyRouter.post(
 
 familyRouter.post(
   '/family/links/:parentId/accept',
-  requireAuth,
   validate('param', z.object({ parentId: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
@@ -64,7 +70,6 @@ familyRouter.post(
 // handle /family/me shows in its place.
 familyRouter.delete(
   '/family/links/:otherId',
-  requireAuth,
   validate('param', z.object({ otherId: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
@@ -83,7 +88,6 @@ familyRouter.delete(
 // service caps it per child and per address (requestParentByEmail).
 familyRouter.post(
   '/family/request-parent',
-  requireAuth,
   // newEmailSchema: an invite to a reserved domain could never be delivered.
   validate('json', z.object({ email: newEmailSchema })),
   async (c) => {
@@ -101,7 +105,6 @@ familyRouter.post(
 // apps offer POST /auth/resend-verification.
 familyRouter.post(
   '/family/child-requests/:childId/accept',
-  requireAuth,
   validate('param', z.object({ childId: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
@@ -118,7 +121,7 @@ familyRouter.post(
   },
 );
 
-familyRouter.get('/family/me', requireAuth, async (c) => {
+familyRouter.get('/family/me', async (c) => {
   const userId = requireUserId(c);
   return c.json(await supervision.supervisionSummary(userId));
 });
@@ -133,7 +136,6 @@ const childParam = z.object({ childId: snowflakeSchema });
 /** The child's friends + pending requests. */
 familyRouter.get(
   '/family/children/:childId/friends',
-  requireAuth,
   validate('param', childParam),
   async (c) => {
     const userId = requireUserId(c);
@@ -169,7 +171,6 @@ familyRouter.get(
 /** The child's DM conversations (1:1), with the other participant. */
 familyRouter.get(
   '/family/children/:childId/channels',
-  requireAuth,
   validate('param', childParam),
   async (c) => {
     const userId = requireUserId(c);
@@ -214,7 +215,6 @@ const childMessagesQuery = z.object({
  */
 familyRouter.get(
   '/family/children/:childId/channels/:channelId/messages',
-  requireAuth,
   validate('param', z.object({ childId: snowflakeSchema, channelId: snowflakeSchema })),
   validate('query', childMessagesQuery),
   async (c) => {
@@ -297,7 +297,6 @@ familyRouter.get(
 
 familyRouter.get(
   '/family/children/:childId/restrictions',
-  requireAuth,
   validate('param', childParam),
   async (c) => {
     const userId = requireUserId(c);
@@ -313,7 +312,6 @@ familyRouter.get(
 /** The child's servers, each flagged with whether it's currently blocked. */
 familyRouter.get(
   '/family/children/:childId/guilds',
-  requireAuth,
   validate('param', childParam),
   async (c) => {
     const userId = requireUserId(c);
@@ -356,7 +354,6 @@ export const restrictionsPatch = z.object({
 
 familyRouter.patch(
   '/family/children/:childId/restrictions',
-  requireAuth,
   validate('param', childParam),
   validate('json', restrictionsPatch),
   async (c) => {
@@ -370,7 +367,6 @@ familyRouter.patch(
 
 familyRouter.post(
   '/family/children/:childId/blocked-guilds',
-  requireAuth,
   validate('param', childParam),
   validate('json', z.object({ guildId: snowflakeSchema })),
   async (c) => {
@@ -384,7 +380,6 @@ familyRouter.post(
 
 familyRouter.delete(
   '/family/children/:childId/blocked-guilds/:guildId',
-  requireAuth,
   validate('param', z.object({ childId: snowflakeSchema, guildId: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
@@ -403,7 +398,6 @@ familyRouter.delete(
 
 familyRouter.post(
   '/family/children/:childId/blocked-users',
-  requireAuth,
   validate('param', childParam),
   validate('json', z.object({ userId: snowflakeSchema })),
   async (c) => {
@@ -418,7 +412,6 @@ familyRouter.post(
 
 familyRouter.delete(
   '/family/children/:childId/blocked-users/:userId',
-  requireAuth,
   validate('param', z.object({ childId: snowflakeSchema, userId: snowflakeSchema })),
   async (c) => {
     const parentId = requireUserId(c);
@@ -433,14 +426,13 @@ familyRouter.delete(
 // ── Approval requests ────────────────────────────────────────────────────
 
 /** Parent: pending requests across all supervised children. */
-familyRouter.get('/family/requests', requireAuth, async (c) => {
+familyRouter.get('/family/requests', async (c) => {
   const userId = requireUserId(c);
   return c.json({ requests: await supervision.listParentRequests(userId) });
 });
 
 familyRouter.post(
   '/family/requests/:id/approve',
-  requireAuth,
   validate('param', z.object({ id: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
@@ -451,7 +443,6 @@ familyRouter.post(
 
 familyRouter.post(
   '/family/requests/:id/deny',
-  requireAuth,
   validate('param', z.object({ id: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
@@ -463,10 +454,11 @@ familyRouter.post(
 /** Child: ask a parent to approve adding a friend. */
 familyRouter.post(
   '/family/requests/friend',
-  requireAuth,
   validate('json', z.object({ targetId: snowflakeSchema, note: z.string().max(280).optional() })),
   async (c) => {
     const userId = requireUserId(c);
+    const rl = await requestRl.consume(userId.toString());
+    if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
     const { targetId, note } = c.req.valid('json');
     const id = await supervision.createFriendApproval(userId, BigInt(targetId), note);
     return c.json({ id }, 201);
@@ -476,23 +468,16 @@ familyRouter.post(
 /** Child: ask a parent to approve joining a server (by invite code). */
 familyRouter.post(
   '/family/requests/guild',
-  requireAuth,
   validate('json', z.object({ inviteCode: z.string().min(1).max(64), note: z.string().max(280).optional() })),
   async (c) => {
     const userId = requireUserId(c);
+    const rl = await requestRl.consume(userId.toString());
+    if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
     const { inviteCode, note } = c.req.valid('json');
-    // Resolve the guild for display (best-effort; null if the code is bad).
-    const [inv] = await db
-      .select({ guildId: schema.invites.guildId })
-      .from(schema.invites)
-      .where(eq(schema.invites.code, inviteCode))
-      .limit(1);
-    const id = await supervision.createGuildApproval(
-      userId,
-      inviteCode,
-      inv ? inv.guildId : null,
-      note,
-    );
+    // The server a guardian is shown, and lets the child into even if the
+    // invite is gone by then. Null if the invite is no good already.
+    const found = await findInvite(inviteCode);
+    const id = await supervision.createGuildApproval(userId, inviteCode, found?.guild.id ?? null, note);
     return c.json({ id }, 201);
   },
 );
@@ -501,7 +486,6 @@ familyRouter.post(
 
 familyRouter.get(
   '/family/children/:childId/watch-words',
-  requireAuth,
   validate('param', childParam),
   async (c) => {
     const userId = requireUserId(c);
@@ -512,7 +496,6 @@ familyRouter.get(
 
 familyRouter.post(
   '/family/children/:childId/watch-words',
-  requireAuth,
   validate('param', childParam),
   validate('json', z.object({ word: z.string().min(1).max(512) })),
   async (c) => {
@@ -525,7 +508,6 @@ familyRouter.post(
 
 familyRouter.delete(
   '/family/children/:childId/watch-words',
-  requireAuth,
   validate('param', childParam),
   validate('query', z.object({ word: z.string().min(1).max(64) })),
   async (c) => {
@@ -538,7 +520,6 @@ familyRouter.delete(
 
 familyRouter.get(
   '/family/children/:childId/flags',
-  requireAuth,
   validate('param', childParam),
   async (c) => {
     const userId = requireUserId(c);
@@ -549,7 +530,6 @@ familyRouter.get(
 
 familyRouter.post(
   '/family/flags/:id/reviewed',
-  requireAuth,
   validate('param', z.object({ id: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);

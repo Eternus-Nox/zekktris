@@ -771,6 +771,17 @@ const { cachedResolveEmbed } = await import('../src/services/embedCache');
 const { createRedisEventBus } = await import('../src/gateway/redis-bus');
 vi.unstubAllEnvs();
 
+// Each of them finds none before it.
+it('of several login codes asked for at the same moment one is good', async () => {
+  const minter = { userId: '7', sessionId: '8' };
+  const several = async () => (await Promise.all([1, 2, 3].map(() => quickLoginStore.create(minter)))).map(({ code }) => code);
+  const good = async (codes: string[]) => (await Promise.all(codes.map((code) => quickLoginStore.consume(code)))).filter((whose) => whose !== null);
+  expect(await good(await several())).toHaveLength(1);
+  const codes = await several();
+  await quickLoginStore.cancel('7');
+  expect(await good(codes)).toHaveLength(0);
+});
+
 describe('without Redis', () => {
   const REFUSED = 'refused';
   const limiter = new RateLimiter(1, 60_000, 'test');
@@ -780,16 +791,17 @@ describe('without Redis', () => {
 
   /** What they do, and what comes of it with Redis and without. */
   const parts: Array<[string, () => Promise<unknown>, unknown, unknown]> = [
-    // Nobody is kept out because it is missing.
+    // Each process counts by itself meanwhile.
     [
-      'the rate limits let everyone in',
+      'the rate limits go on',
       async () => {
         await limiter.consume('someone');
         return (await limiter.consume('someone')).ok;
       },
       false,
-      true,
+      false,
     ],
+    // Nobody is kept out because it is missing.
     [
       'a session that was ended lives on until its token runs out',
       async () => {
@@ -813,8 +825,8 @@ describe('without Redis', () => {
     // Nobody is let in because it is missing.
     [
       'no login code is good',
-      async () => quickLoginStore.consume((await quickLoginStore.create('7')).code),
-      '7',
+      async () => quickLoginStore.consume((await quickLoginStore.create({ userId: '7', sessionId: '8' })).code),
+      { userId: '7', sessionId: '8' },
       REFUSED,
     ],
     [

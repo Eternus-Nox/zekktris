@@ -4,7 +4,8 @@
  * Some mutations (adding/removing a passkey, arming 2FA) plant or strip a
  * *login factor*. A transient stolen session must not be enough to do them —
  * the server re-verifies the account password (see auth/stepUp.ts). This hook
- * collects that password without a full-page form:
+ * collects that password (or, with `code`, the second factor) without a
+ * full-page form:
  *
  *   const stepUp = useStepUpPassword();
  *   const pw = await stepUp.request({ message: 'Enter your password to add a passkey.' });
@@ -22,6 +23,7 @@ import { Portal } from './Portal';
 interface Prompt {
   title: string;
   message: string;
+  code: boolean;
 }
 
 export function useStepUpPassword() {
@@ -29,7 +31,7 @@ export function useStepUpPassword() {
   const [value, setValue] = useState('');
   const resolverRef = useRef<((v: string | null) => void) | null>(null);
 
-  const request = useCallback((opts?: { title?: string; message?: string }) => {
+  const request = useCallback((opts?: { title?: string; message?: string; code?: boolean }) => {
     return new Promise<string | null>((resolve) => {
       // If a prompt is somehow already open, cancel the stale one first.
       resolverRef.current?.(null);
@@ -38,6 +40,7 @@ export function useStepUpPassword() {
       setPrompt({
         title: opts?.title ?? "Confirm it's you",
         message: opts?.message ?? 'Enter your account password to continue.',
+        code: opts?.code ?? false,
       });
     });
   }, []);
@@ -67,12 +70,14 @@ export function useStepUpPassword() {
           <div className="text-sm font-medium text-ink-1">{prompt.title}</div>
           <p className="text-xs leading-relaxed text-ink-3">{prompt.message}</p>
           <input
-            type="password"
+            key={String(prompt.code)}
+            type={prompt.code ? 'text' : 'password'}
             autoFocus
-            autoComplete="current-password"
+            autoCapitalize="characters"
+            autoComplete={prompt.code ? 'one-time-code' : 'current-password'}
             value={value}
             onChange={(e) => setValue(e.target.value)}
-            placeholder="Account password"
+            placeholder={prompt.code ? 'Code' : 'Account password'}
             className="w-full rounded-md border border-line bg-bg-2 px-3 py-2 text-sm text-ink-1 outline-none focus:border-accent"
           />
           <div className="flex justify-end gap-2 pt-1">

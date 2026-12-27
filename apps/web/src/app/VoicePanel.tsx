@@ -15,13 +15,31 @@
  * additionally toggle the local audio track. The leave button calls the
  * REST endpoint AND will also disconnect the LiveKit Room.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { ApiError } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppStateSelector, selfVoiceState } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
 import { Volume2, Mic, MicOff, PhoneOff, Headphones, HeadphonesOff } from '../lib/icons';
-import { disconnectVoice, setMicMuted, setDeafened, isDeafened } from '../lib/voice';
+import {
+  CANT_SPEAK,
+  disconnectVoice,
+  getCallRights,
+  getMuteForServer,
+  isDeafened,
+  setDeafened,
+  setMicMuted,
+  subscribeMicrophoneNews,
+  subscribeOwnState,
+  subscribeVoiceError,
+  type MicrophoneNews,
+} from '../lib/voice';
+
+const MICROPHONE_NEWS: Record<MicrophoneNews, string> = {
+  taken: "You can't speak here at the moment. You can still listen.",
+  on: 'You can speak again. Your microphone is on.',
+  back: 'You can speak here now.',
+};
 
 export function VoicePanel({ activeChannelId }: { activeChannelId?: string | null }) {
   // Mounted in the Shell rail — subscribe to the narrow slices this panel
@@ -35,14 +53,33 @@ export function VoicePanel({ activeChannelId }: { activeChannelId?: string | nul
   const { user } = useAuth();
   const toasts = useToasts();
   const my = selfVoiceState(voiceStatesByUser, user?.id);
-  // Local-deafen mirror so toggling re-renders this component.
-  const [deafened, setDeafenedState] = useState(isDeafened());
+  const deafened = useSyncExternalStore(subscribeOwnState, isDeafened);
+  const { microphone: mayTalk } = useSyncExternalStore(subscribeOwnState, getCallRights);
 
   useEffect(() => {
     return () => {
       void disconnectVoice();
     };
   }, []);
+
+  useEffect(
+    () => subscribeVoiceError((err) => toasts.push(err.message, err.code === 'screenshare_ended' ? 'info' : 'error')),
+    [toasts],
+  );
+
+  useEffect(() =>
+    subscribeMicrophoneNews((news) => {
+      toasts.push(MICROPHONE_NEWS[news], 'info');
+      // The microphone of someone who hasn't talked yet stays closed: from now
+      // on it's they who are muted.
+      if (news === 'back' && my?.channelId && !my.selfMute && getMuteForServer()) {
+        const { channelId } = my;
+        rest
+          .updateVoiceState(channelId, { selfMute: true })
+          .catch((e: unknown) => onServerSyncFailed(e, channelId, 'Server mute sync failed'));
+      }
+    }),
+  );
 
   // Memoized channel lookup. Without memo, this walked every guild's
   // channel list on every render (O(guilds × channels)) just to map a
@@ -106,14 +143,11 @@ export function VoicePanel({ activeChannelId }: { activeChannelId?: string | nul
       toasts.push(e instanceof Error ? e.message : 'Failed to toggle mic', 'error');
       return;
     }
-    if (dropDeafen) setDeafenedState(false);
     try {
-      await rest.updateVoiceState(
-        my.channelId,
-        dropDeafen
-          ? { selfMute: nextMuted, selfDeaf: false }
-          : { selfMute: nextMuted },
-      );
+      await rest.updateVoiceState(my.channelId, {
+        selfMute: getMuteForServer(),
+        ...(dropDeafen && { selfDeaf: false }),
+      });
     } catch (e) {
       await onServerSyncFailed(e, my.channelId, 'Server mute sync failed');
     }
@@ -128,7 +162,6 @@ export function VoicePanel({ activeChannelId }: { activeChannelId?: string | nul
       toasts.push(e instanceof Error ? e.message : 'Failed to deafen', 'error');
       return;
     }
-    setDeafenedState(next);
     // Server-side: deafen and mute are coupled in both directions —
     // deafen → also muted (you can't broadcast while not listening);
     // undeafen → also unmuted (the user clicked the symmetric action
@@ -139,7 +172,7 @@ export function VoicePanel({ activeChannelId }: { activeChannelId?: string | nul
     try {
       await rest.updateVoiceState(my.channelId, {
         selfDeaf: next,
-        selfMute: next,
+        selfMute: getMuteForServer(),
       });
     } catch (e) {
       await onServerSyncFailed(e, my.channelId, 'Server deafen sync failed');
@@ -162,20 +195,25 @@ export function VoicePanel({ activeChannelId }: { activeChannelId?: string | nul
             label over the channel title. The guild name is deliberately
             not shown here — iOS only carries the two lines. */}
         <div className="flex-1 min-w-0">
-          <div className="text-[11px] font-semibold text-emerald-500 truncate">
-            Voice Connected
+          <div className={`text-[11px] font-semibold truncate ${mayTalk ? 'text-emerald-500' : 'text-ink-2'}`}>
+            {mayTalk ? 'Voice Connected' : 'Listening Only'}
           </div>
           <div className="text-xs text-ink-2 truncate">{channelLabel}</div>
         </div>
         <button
           onClick={() => void toggleMute()}
+          disabled={!mayTalk}
           className={`w-8 h-8 flex items-center justify-center rounded-full bg-bg-3 transition-colors ${
-            my.selfMute ? 'text-red-400 hover:brightness-110' : 'text-ink-1 hover:brightness-110'
+            !mayTalk
+              ? 'text-ink-3 opacity-50 cursor-not-allowed'
+              : my.selfMute
+                ? 'text-red-400 hover:brightness-110'
+                : 'text-ink-1 hover:brightness-110'
           }`}
-          title={my.selfMute ? 'Unmute' : 'Mute'}
-          aria-label={my.selfMute ? 'Unmute microphone' : 'Mute microphone'}
+          title={!mayTalk ? CANT_SPEAK : my.selfMute ? 'Unmute' : 'Mute'}
+          aria-label={!mayTalk ? CANT_SPEAK : my.selfMute ? 'Unmute microphone' : 'Mute microphone'}
         >
-          {my.selfMute ? <MicOff size={14} /> : <Mic size={14} />}
+          {my.selfMute || !mayTalk ? <MicOff size={14} /> : <Mic size={14} />}
         </button>
         <button
           onClick={() => void toggleDeafen()}

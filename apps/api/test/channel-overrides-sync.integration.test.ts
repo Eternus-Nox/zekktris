@@ -320,4 +320,24 @@ describe.runIf(dbReady)('GET /channels/:id/permissions', () => {
       `member:${f.member}`,
     ]);
   });
+
+  it('what someone who is gone left behind can be cleared, one by one or all at once', async () => {
+    const f = await fixture();
+    const [someone, role] = [await createUser(), await createRole(f.g, P.VIEW_CHANNEL, 9)];
+    const other = await channel(f.g);
+    for (const ch of [f.ops, other]) {
+      await addOverride(ch, 'member', someone, P.VIEW_CHANNEL, 0n);
+      await addOverride(ch, 'role', role, P.VIEW_CHANNEL, 0n);
+    }
+    // While the role is there it stands above the moderator.
+    expect((await req('DELETE', `/channels/${other}/permissions/${role}?type=role`, f.mod)).status).toBe(403);
+    await db.delete(schema.roles).where(eq(schema.roles.id, role));
+    for (const [type, id] of [['member', someone], ['role', role]] as const) {
+      expect((await req('DELETE', `/channels/${other}/permissions/${id}?type=${type}`, f.mod)).status).toBe(200);
+    }
+    expect(await overridesOf(other)).toEqual([]);
+    expect((await syncAll(f.ops, f.mod)).status).toBe(200);
+    expect(await overridesOf(f.ops)).toEqual([]);
+  });
+
 });

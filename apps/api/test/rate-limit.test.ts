@@ -86,23 +86,24 @@ describe('RateLimiter — Redis backend', () => {
     expect((await rl.consume('k')).ok).toBe(true);
   });
 
-  it('FAILS OPEN when Redis errors — never blocks or throws', async () => {
-    const throwing: RateLimitRedis = {
-      async eval() {
-        throw new Error('redis unreachable');
-      },
-      async del() {
-        throw new Error('redis unreachable');
-      },
-    };
-    __setRateLimitRedis(throwing);
-    const rl = new RateLimiter(1, 60_000, 'fail-open');
-    // Even past the nominal limit, a Redis error allows the request.
-    for (let i = 0; i < 5; i++) {
-      const r = await rl.consume('k');
-      expect(r.ok).toBe(true);
-    }
-    // reset never throws either.
+  it('counts by itself while Redis is away, and with the others once it is back', async () => {
+    const redis = fakeRedis();
+    let away = true;
+    const gone = () => Promise.reject(new Error('redis unreachable'));
+    __setRateLimitRedis({
+      eval: (...args) => (away ? gone() : redis.eval(...args)),
+      del: (...keys) => (away ? gone() : redis.del(...keys)),
+    });
+    const rl = new RateLimiter(2, 60_000, 'redis-away');
+    const ok = async (key: string) => (await rl.consume(key)).ok;
+    expect([await ok('k'), await ok('k'), await ok('k'), await ok('other')]).toEqual([true, true, false, true]);
     await expect(rl.reset('k')).resolves.toBeUndefined();
+    expect([await ok('k'), await ok('k'), await ok('k')]).toEqual([true, true, false]);
+    away = false;
+    expect([await ok('k'), await ok('k'), await ok('k')]).toEqual([true, true, false]);
+    // What was counted here meanwhile doesn't wait for the next time.
+    await rl.reset('k');
+    away = true;
+    expect(await ok('k')).toBe(true);
   });
 });

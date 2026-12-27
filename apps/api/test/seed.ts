@@ -75,7 +75,7 @@ export async function assignRole(guildId: bigint, userId: bigint, roleId: bigint
 
 export async function createChannel(
   guildId: bigint,
-  opts: { type?: 'guild_text' | 'guild_category' | 'guild_voice'; parentId?: bigint | null } = {},
+  opts: { type?: 'guild_text' | 'guild_category' | 'guild_voice' | 'public_thread'; parentId?: bigint | null } = {},
 ): Promise<bigint> {
   const id = nextSnowflake();
   await db.insert(schema.channels).values({

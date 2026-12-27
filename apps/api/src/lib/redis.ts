@@ -392,6 +392,10 @@ export class Redis extends EventEmitter<Events> {
   set(key: string, value: string, unit: 'EX' | 'PX', time: number, onlyNew?: 'NX'): Promise<'OK' | null> {
     return this.#call('SET', key, value, unit, time, ...(onlyNew ? [onlyNew] : []));
   }
+  /** The same, and says what was there. From Redis 6.2 on. */
+  swap(key: string, value: string, unit: 'EX' | 'PX', time: number): Promise<string | null> {
+    return this.#call('SET', key, value, unit, time, 'GET');
+  }
   del(...keys: string[]): Promise<number> {
     return this.#call('DEL', ...keys);
   }

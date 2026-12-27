@@ -23,10 +23,11 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { errors } from '../errors';
-import { requireAuth, requireUserId } from '../auth/middleware';
+import { assertStillSignedIn, requireAuth, requireUserId } from '../auth/middleware';
 import { validate } from '../lib/validate';
 import { snowflakeSchema } from '../lib/validation';
 import { toChannel, toStageParticipant } from '../lib/dto';
+import { endCalls, stayOnlyIf } from '../services/joins';
 import * as stage from '../services/stage';
 import * as voice from '../services/voice';
 import { db, schema } from '../db';
@@ -100,28 +101,18 @@ stageRouter.post(
     const userId = requireUserId(c);
     const channelId = BigInt(c.req.valid('param').channelId);
     const channel = await requireStageChannel(channelId);
-    const { participant, publishSources } = await stage.joinStage({
-      channelId,
-      userId,
-      guildId: channel.guildId!,
-    });
-
-    // Mint LiveKit token with publish gated on speaker status, and
-    // sources gated on parental controls (audio-only children must not
-    // get camera/screen-share grants just because they were promoted).
-    // An instance-muted account never gets a publishing grant, even if it
-    // is (still) a speaker — the stage equivalent of joinVoice's clamp.
-    const { getInstanceMute } = await import('../services/instanceMutes');
-    const muted = (await getInstanceMute(userId)) !== null;
-    const token = await voice.mintLivekitToken(
-      userId,
-      channelId,
-      channel.guildId!,
-      participant.isSpeaker && !muted,
-      publishSources,
-    );
+    const seat = { channelId, userId, guildId: channel.guildId! };
+    const { participant, sources } = await stage.joinStage(seat);
+    const token = await voice.mintLivekitToken(userId, channelId, channel.guildId!, sources);
 
     await broadcastParticipants(channel);
+    await stayOnlyIf(
+      async () => {
+        await assertStillSignedIn(c);
+        await stage.assertMayEnter(seat);
+      },
+      () => endCalls(seat.guildId, userId),
+    );
 
     return c.json({
       participant: toStageParticipant(participant),
@@ -140,7 +131,7 @@ stageRouter.post(
     const userId = requireUserId(c);
     const channelId = BigInt(c.req.valid('param').channelId);
     const channel = await requireStageChannel(channelId);
-    await stage.leaveStage({ channelId, userId });
+    await stage.leaveStage({ channelId, userId, guildId: channel.guildId });
     await broadcastParticipants(channel);
     return c.body(null, 204);
   },

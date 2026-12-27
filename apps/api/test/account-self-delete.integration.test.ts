@@ -7,7 +7,7 @@
  * so the promise was unimplementable. These tests pin the behaviour that makes
  * it true, and the step-up gate that keeps a stolen access token from using it.
  */
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, beforeAll } from 'vitest';
 import { Hono } from 'hono';
 import { eq, and, isNull } from 'drizzle-orm';
 import { db, schema } from '../src/db';
@@ -18,7 +18,7 @@ import { signAccessToken } from '../src/auth/tokens';
 import { hashPassword } from '../src/auth/passwords';
 import { nextSnowflake } from '../src/snowflake';
 import { createUser, cleanupAll } from './seed';
-import { probeDb, closeDb } from './db-available';
+import { probeDb, closeDb, holdAlone } from './db-available';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -69,8 +69,13 @@ async function exists(userId: bigint): Promise<boolean> {
 }
 
 describe.runIf(dbReady)('DELETE /users/@me', () => {
+  let release: () => Promise<void>;
+  beforeAll(async () => {
+    release = await holdAlone('field-keys');
+  });
   afterAll(async () => {
     await cleanupAll();
+    await release();
     await closeDb();
   });
 
@@ -217,9 +222,6 @@ describe.runIf(dbReady)('DELETE /users/@me', () => {
       .where(eq(schema.users.id, uid));
     const [code] = generateRecoveryCodes();
     await persistRecoveryCodes(uid, [code!]);
-    // "abcde-fghij": 11 characters, past the old 10-character cap.
-    expect(code!).toMatch(/^.{5}-.{5}$/);
-
     const res = await del(await tokenFor(uid), { password: PASSWORD, totpCode: code! });
     expect(res.status).toBe(200);
     expect(await exists(uid)).toBe(false);

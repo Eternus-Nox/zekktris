@@ -34,6 +34,7 @@ import * as invites from '../services/invites';
 import * as dms from '../services/dms';
 import * as voice from '../services/voice';
 import { getMember } from '../services/members';
+import { getRole } from '../services/roles';
 import { assertNotInstanceMuted } from '../services/instanceMutes';
 import { enforceGuildParticipationGates } from '../services/messageGates';
 import * as dispatch from '../gateway/dispatch';
@@ -184,6 +185,7 @@ channelsRouter.patch(
   validate('json', patchChannelSchema),
   async (c) => {
     const userId = requireUserId(c);
+    await limitPermissionChanges(userId);
     const channelId = BigInt(c.req.valid('param').channelId);
     const existing = await channels.getChannel(channelId);
     if (!existing || !existing.guildId) throw errors.notFound('Channel');
@@ -229,17 +231,17 @@ channelsRouter.patch(
       linkUrl: body.linkUrl,
     });
     const channelDTO = toChannel(updated);
-    if (existing.guildId) {
-      dispatch.channelUpdate({ channelDTO, channelId, guildId: existing.guildId });
-      // Reparenting changes which category's overrides cascade onto this
-      // channel, which can flip VIEW_CHANNEL for members — refresh the
-      // gateway viewable-channel caches or events keep flowing to (or stay
-      // hidden from) the wrong connections until they reconnect. The bulk
-      // reorder route does the same for its reparent case.
-      if (body.parentId !== undefined) {
-        await dispatch.applyGuildPermissionChange({ guildId: existing.guildId });
-      }
+    // Reparenting changes which category's overrides cascade onto this
+    // channel, which can flip VIEW_CHANNEL for members — refresh the
+    // gateway viewable-channel caches or events keep flowing to (or stay
+    // hidden from) the wrong connections until they reconnect. Before the
+    // update, whose name and topic are only for those who can still see it.
+    if (body.parentId !== undefined) {
+      await dispatch.applyGuildPermissionChange({ guildId: existing.guildId });
+    } else if (body.voiceDisabled !== undefined) {
+      voice.speakByRights(existing.guildId);
     }
+    dispatch.channelUpdate({ channelDTO, channelId, guildId: existing.guildId });
     return c.json({ channel: channelDTO });
   },
 );
@@ -277,9 +279,8 @@ channelsRouter.delete(
     const { cascaded } = await channels.deleteChannel(channelId, userId);
 
     // Voice / stage eviction. Without this, anyone currently in the
-    // channel's LiveKit session keeps their token (valid up to ~1
-    // hour) and continues to publish + subscribe in a channel that's
-    // been soft-deleted out of every client's sidebar. Symmetric
+    // channel's LiveKit session continues to publish + subscribe in a
+    // channel that's been soft-deleted out of every client's sidebar. Symmetric
     // with #112 (permission-change eviction) but triggered by the
     // delete path, and it covers the channels that went with a
     // category. Cheap when no one is in the channel — the
@@ -557,15 +558,17 @@ async function assertCanRemoveOverride(
   targetType: 'role' | 'member',
   targetId: bigint,
 ): Promise<void> {
+  // An override left behind by someone no longer in the server (account
+  // purge, the inactivity sweep and bot deletion end the membership but
+  // keep its overrides), or by a role that is gone, applies to nobody, and
+  // the hierarchy check has nothing to compare: anyone who may edit this
+  // channel's overrides may clear it. Without this only the owner could, and
+  // Sync to category, which removes all or nothing, would refuse the whole
+  // channel.
   if (targetType === 'role') {
+    if (!(await getRole(guildId, targetId))) return;
     await assertCanManageRole(guildId, userId, targetId);
   } else {
-    // An override left behind by someone no longer in the server (account
-    // purge, the inactivity sweep and bot deletion end the membership but
-    // keep its overrides) applies to nobody, and the hierarchy check has no
-    // member to compare: anyone who may edit this channel's overrides may
-    // clear it. Without this only the owner could, and Sync to category,
-    // which removes all or nothing, would refuse the whole channel.
     if (targetId !== userId && !(await getMember(guildId, targetId))) return;
     await assertCanManageMember(guildId, userId, targetId);
   }
@@ -651,6 +654,7 @@ guildChannelsRouter.post(
   validate('json', createChannelSchema),
   async (c) => {
     const userId = requireUserId(c);
+    await limitPermissionChanges(userId);
     const guildId = BigInt(c.req.valid('param').guildId);
     await assertGuildPermission(guildId, userId, Permissions.MANAGE_CHANNELS);
 
@@ -791,6 +795,7 @@ guildChannelsRouter.patch(
   validate('json', reorderSchema),
   async (c) => {
     const userId = requireUserId(c);
+    await limitPermissionChanges(userId);
     const guildId = BigInt(c.req.valid('param').guildId);
     await assertGuildPermission(guildId, userId, Permissions.MANAGE_CHANNELS);
 
@@ -820,17 +825,6 @@ guildChannelsRouter.patch(
         ),
     });
 
-    // Dispatch a CHANNEL_UPDATE for each row that actually changed —
-    // skip no-ops to avoid spurious wire chatter on a drag that ended
-    // where it started.
-    for (const ch of changed) {
-      dispatch.channelUpdate({
-        channelDTO: toChannel(ch),
-        channelId: ch.id,
-        guildId,
-      });
-    }
-
     // Moving a channel into (or out of) a category changes its
     // effective permissions because the category's overrides apply
     // first in the resolver. If any reorder row changed `parentId`,
@@ -848,6 +842,17 @@ guildChannelsRouter.patch(
     });
     if (anyReparented) {
       await dispatch.applyGuildPermissionChange({ guildId });
+    }
+
+    // Dispatch a CHANNEL_UPDATE for each row that actually changed —
+    // skip no-ops to avoid spurious wire chatter on a drag that ended
+    // where it started. To those who can see the channel where it is now.
+    for (const ch of changed) {
+      dispatch.channelUpdate({
+        channelDTO: toChannel(ch),
+        channelId: ch.id,
+        guildId,
+      });
     }
 
     // Only channels the caller can still see: a move out of a category can
@@ -1060,6 +1065,13 @@ async function assertCanToggleThreadState(
   }
 }
 
+// Everyone who sees the thread is told of each change.
+const threadStateRl = new RateLimiter(60, 60_000, 'thread-state');
+async function limitThreadChanges(userId: bigint): Promise<void> {
+  const r = await threadStateRl.consume(userId.toString());
+  if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
+}
+
 async function handleArchiveTransition(
   c: import('hono').Context,
   archived: boolean,
@@ -1094,6 +1106,7 @@ async function handleArchiveTransition(
   if (isAlreadyArchived === archived) {
     return c.json({ channel: toChannel(thread) });
   }
+  await limitThreadChanges(userId);
 
   const updated = await import('../services/threads').then((m) =>
     m.archiveThread(threadId, archived),
@@ -1161,6 +1174,7 @@ async function handleResolveTransition(
   if (isAlreadyResolved === resolved) {
     return c.json({ channel: toChannel(thread) });
   }
+  await limitThreadChanges(userId);
 
   const updated = await import('../services/threads').then((m) =>
     m.setThreadResolved(threadId, resolved),

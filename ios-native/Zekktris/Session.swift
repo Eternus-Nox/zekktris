@@ -260,8 +260,9 @@ final class Session: ObservableObject {
     /// Add a passkey to the signed-in account. Returns true on success.
     /// Step-up: `currentPassword` is re-verified server-side before the new
     /// credential is stored (a passkey is a login factor that survives a
-    /// password reset, so adding one must itself require the password).
-    func registerPasskey(currentPassword: String) async -> Bool {
+    /// password reset, so adding one must itself require the password), and
+    /// `code` if the account has two-factor on.
+    func registerPasskey(currentPassword: String, code: String?) async -> Bool {
         do {
             let opt = try await api.passkeyRegisterOptions()
             guard
@@ -273,7 +274,7 @@ final class Session: ObservableObject {
             )
             try await api.passkeyRegisterVerify(
                 challengeId: opt.challengeId, response: response,
-                deviceName: PasskeyManager.currentDeviceName, currentPassword: currentPassword,
+                deviceName: PasskeyManager.currentDeviceName, currentPassword: currentPassword, code: code,
             )
             return true
         } catch PasskeyError.cancelled {
@@ -284,8 +285,8 @@ final class Session: ObservableObject {
         }
     }
 
-    func loadPasskeys() async -> [PasskeyInfo] {
-        (try? await api.listPasskeys()) ?? []
+    func loadPasskeys() async -> PasskeyList? {
+        try? await api.listPasskeys()
     }
     /// Step-up: removing a login factor requires the account password.
     func deletePasskey(_ id: String, currentPassword: String) async -> Bool {

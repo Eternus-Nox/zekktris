@@ -17,7 +17,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { errors, AppError } from '../errors';
 import { requireAuth, requireUserId } from '../auth/middleware';
-import { parseJson, validate } from '../lib/validate';
+import { mended, parseJson, validate } from '../lib/validate';
 import { parseFormBody } from '../middleware/multipartCompat';
 import {
   snowflakeSchema,
@@ -88,12 +88,12 @@ const pokeTargetLimiter = new RateLimiter(1, 10_000, 'poke-target');
 const reactionNotifyLimiter = new RateLimiter(1, 15_000, 'reaction-notify');
 // DM send throttle. Guild sends go through security.checkSpam; DMs had NO
 // server-side rate limit, so a scripted client could flood a 1:1/group DM.
-// Per author+channel, generous enough for real chat (~2/s); fail-open on Redis.
+// Per author+channel, generous enough for real chat (~2/s).
 const dmSendLimiter = new RateLimiter(20, 10_000, 'dm-send');
 // Edit throttle, per user, for everyone. Each edit of guild text runs the
 // content checks (banned words + every automod rule) again, and nothing else
 // limits edits: a MANAGE_MESSAGES holder may edit their own messages at any
-// age. 30 edits in 10 s is far past what a person does; fail-open on Redis.
+// age. 30 edits in 10 s is far past what a person does.
 const messageEditLimiter = new RateLimiter(30, 10_000, 'message-edit');
 
 // Voting and taking a vote back, together. Each goes out to everybody in the
@@ -669,14 +669,14 @@ messagesRouter.post(
     let thumbFiles: (File | null)[] = [];
     let attMeta: ({ width?: number; height?: number; hasThumbnail?: boolean } | null)[] = [];
 
-    if (contentType.startsWith('multipart/form-data')) {
+    if (/^\s*multipart\/form-data\s*(;|$)/i.test(contentType)) {
       const body = await parseFormBody(c, { all: true });
       const rawJson = body['payload_json'];
-      const jsonStr = Array.isArray(rawJson) ? rawJson[0] : rawJson;
+      const jsonStr = Array.isArray(rawJson) ? rawJson.at(-1) : rawJson;
       let parsed: unknown = {};
       if (typeof jsonStr === 'string' && jsonStr.length > 0) {
         try {
-          parsed = parseJson(jsonStr);
+          parsed = mended(parseJson(jsonStr));
         } catch {
           throw errors.badRequest('payload_json is not valid JSON');
         }
@@ -693,8 +693,8 @@ messagesRouter.post(
       for (const [key, value] of Object.entries(body)) {
         if (key === 'payload_json') continue;
         const list = Array.isArray(value) ? value : [value];
-        const mMain = /^files\[(\d+)\]$/.exec(key);
-        const mThumb = /^thumbs\[(\d+)\]$/.exec(key);
+        const mMain = /^files\[(\d{1,3})\]$/.exec(key);
+        const mThumb = /^thumbs\[(\d{1,3})\]$/.exec(key);
         for (const v of list) {
           if (!(v instanceof File)) continue;
           if (mMain) mainByIdx.set(Number(mMain[1]), v);
@@ -714,7 +714,7 @@ messagesRouter.post(
         throw errors.badRequest('thumbnail without a matching attachment');
       }
     } else {
-      const json = await c.req.text().then(parseJson).catch(() => ({}));
+      const json = await c.req.text().then((text) => mended(parseJson(text))).catch(() => ({}));
       payload = sendMessageSchema.parse(json);
     }
     // An intent token can't forward: a forward copies a message from any
@@ -860,7 +860,7 @@ messagesRouter.post(
     }
 
     // DM send throttle — guild sends go through security.checkSpam above; DMs
-    // had no spam gate. Per author+channel, fail-open. Covers 1:1 + group DMs.
+    // had no spam gate. Per author+channel. Covers 1:1 + group DMs.
     if (ctx.isDM) {
       const rl = await dmSendLimiter.consume(`${userId}:${channelId}`);
       if (!rl.ok) return refuseUnlessStored(errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000)));
@@ -1106,19 +1106,28 @@ messagesRouter.post(
     // Save mains; each call may ALSO produce a thumbnail (its own file/row):
     // the client's encrypted thumb for E2EE images, or a server-generated webp
     // for non-E2EE images (saveUploadedFile only thumbnails actual images).
-    const saved =
-      files.length > 0
-        ? await Promise.all(
-            files.map((f, i) =>
-              uploads.saveUploadedFile(f, {
-                encryptedThumb: thumbFiles[i] ?? null,
-                makeServerThumbnail: !thumbFiles[i],
-                capMbOverride: capMb, // per-tier size cap, resolved once above
-                by: userId,
-              }),
-            ),
-          )
-        : [];
+    const saving = await Promise.allSettled(
+      files.map((f, i) =>
+        uploads.saveUploadedFile(f, {
+          encryptedThumb: thumbFiles[i] ?? null,
+          makeServerThumbnail: !thumbFiles[i],
+          capMbOverride: capMb, // per-tier size cap, resolved once above
+          by: userId,
+        }),
+      ),
+    );
+    const saved = saving.flatMap((one) => (one.status === 'fulfilled' ? [one.value] : []));
+    const deleteSaved = async (): Promise<void> => {
+      for (const s of saved) {
+        await uploads.deleteAttachmentFile(s.attachmentId);
+        if (s.thumbnail) await uploads.deleteAttachmentFile(s.thumbnail.attachmentId);
+      }
+    };
+    const refused = saving.find((one) => one.status === 'rejected');
+    if (refused) {
+      await deleteSaved();
+      throw refused.reason;
+    }
 
     // Disappearing messages: a send is a read of what's above it unless the
     // client flags it `notARead`. An unflagged forward is one too: installed
@@ -1240,12 +1249,7 @@ messagesRouter.post(
       // and then the files belong to the stored message: keep them. The
       // upload sweep reclaims files nothing references; a deleted file would
       // be a broken attachment.
-      if (err instanceof AppError || err instanceof messages.DuplicateSendError) {
-        for (const s of saved) {
-          await uploads.deleteAttachmentFile(s.attachmentId);
-          if (s.thumbnail) await uploads.deleteAttachmentFile(s.thumbnail.attachmentId);
-        }
-      }
+      if (err instanceof AppError || err instanceof messages.DuplicateSendError) await deleteSaved();
       if (stored?.id === newMessageId) {
         // This attempt's own message: its commit went through, but the
         // acknowledgement was lost (a dropped database connection). Finish
@@ -1573,17 +1577,16 @@ messagesRouter.post(
         // resolved level then decides whether the push actually goes out (below).
         // Author is always excluded.
         let targetUserIds: bigint[] = [];
-        // Three or more participants — a GROUP DM. Only used to give the iOS
+        // A GROUP DM, also with only two left in it. Only used to give the iOS
         // notification a group name, so it reads as the group conversation it
         // is instead of looking like a 1:1 from whoever happened to speak.
-        let isGroupDM = false;
+        const isGroupDM = ctx.channel.type === 'group_dm';
         const mentioned = new Set<string>(); // who this message actually @mentions
         if (isDM) {
           // Reuse the recipient snapshot from the sync path; only re-query if
           // the re-subscribe block threw before populating it.
           const recipients = dmRecipients ?? (await dms.listAllRecipients(channelId));
           targetUserIds = recipients.filter((id) => id !== userId);
-          isGroupDM = recipients.length > 2;
         } else if (ctx.channel.guildId) {
           // NOTE: this is a full channel-viewer computation per message
           // (O(members) permission math). Acceptable for typical guilds; if a
@@ -2288,9 +2291,11 @@ messagesRouter.post(
 // DELETE /.../reactions                                     — clear all (mod)
 // GET    /...:emoji                                         — list reactors
 
-/** Someone's role came or went with a reaction of theirs: the channels it opens
- *  to them, and what everyone sees of it (their colour, their place in the list). */
-async function announceRoles(guildId: bigint, userId: bigint): Promise<void> {
+/** The role that comes or goes with someone's reaction: the channels it opens to
+ *  them, and what everyone sees of it (their colour, their place in the list). */
+async function changeRolesWith(reaction: Parameters<typeof reactionRolesSvc.reactionChanged>[0]): Promise<void> {
+  if (!(await reactionRolesSvc.reactionChanged(reaction))) return;
+  const { guildId, userId } = reaction;
   await dispatch.applyMemberRoleChange({ userId, guildId });
   const now = await membersSvc.getMemberDetailed(guildId, userId);
   if (now) dispatch.guildMemberUpdate(toGuildMember(now.member, now.user, now.roleIds), guildId);
@@ -2422,19 +2427,7 @@ messagesRouter.put(
       // reaction itself.
       if (ctx.channel.guildId) {
         try {
-          const roleId = await reactionRolesSvc.lookupReactionRole(
-            messageId,
-            decodedAgain(emoji),
-          );
-          if (roleId) {
-            await membersSvc.addMemberRole({
-              guildId: ctx.channel.guildId,
-              userId,
-              roleId,
-              actorId: userId,
-            });
-            await announceRoles(ctx.channel.guildId, userId);
-          }
+          await changeRolesWith({ guildId: ctx.channel.guildId, messageId, emoji: decodedAgain(emoji), userId, added: true });
         } catch {
           // ignored — see service comment for rationale
         }
@@ -2475,19 +2468,7 @@ messagesRouter.delete(
       // the role. Same soft-fail posture as the add path.
       if (ctx.channel.guildId) {
         try {
-          const roleId = await reactionRolesSvc.lookupReactionRole(
-            messageId,
-            decodedAgain(emoji),
-          );
-          if (roleId) {
-            await membersSvc.removeMemberRole({
-              guildId: ctx.channel.guildId,
-              userId,
-              roleId,
-              actorId: userId,
-            });
-            await announceRoles(ctx.channel.guildId, userId);
-          }
+          await changeRolesWith({ guildId: ctx.channel.guildId, messageId, emoji: decodedAgain(emoji), userId, added: false });
         } catch {
           // ignored
         }

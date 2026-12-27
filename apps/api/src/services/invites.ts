@@ -107,7 +107,14 @@ export async function listGuildInvites(guildId: bigint) {
  * before deciding to accept.
  */
 export async function previewInvite(code: string) {
-  const row = await db
+  const found = await findInvite(code);
+  if (!found) throw errors.notFound('Invite');
+  return found;
+}
+
+/** An invite and its server. Expired and spent ones count as gone. */
+export async function findInvite(code: string) {
+  const [found] = await db
     .select({
       invite: schema.invites,
       guild: schema.guilds,
@@ -116,19 +123,11 @@ export async function previewInvite(code: string) {
     .innerJoin(schema.guilds, eq(schema.guilds.id, schema.invites.guildId))
     .where(and(eq(schema.invites.code, code), isNull(schema.guilds.deletedAt)))
     .limit(1);
-  if (!row[0]) throw errors.notFound('Invite');
-
-  const inv = row[0].invite;
-  // Check expiry & uses; expired/spent invites act like 404 to viewers.
-  if (inv.expiresAt && inv.expiresAt.getTime() < Date.now()) {
-    throw errors.notFound('Invite');
-  }
-  if (inv.maxUses != null && inv.uses >= inv.maxUses) {
-    throw errors.notFound('Invite');
-  }
-
-  return { invite: inv, guild: row[0].guild };
+  return found && !isOver(found.invite) ? found : null;
 }
+
+const isOver = ({ expiresAt, maxUses, uses }: schema.Invite): boolean =>
+  (expiresAt !== null && expiresAt.getTime() < Date.now()) || (maxUses !== null && uses >= maxUses);
 
 export async function deleteInvite(code: string, actorId: bigint): Promise<void> {
   const result = await db
@@ -257,6 +256,10 @@ export async function acceptInvite(
     // user clicking the link doesn't burn a slot.
     await assertNotBanned(tx, invite.guildId, userId);
 
+    // Nobody comes in with it, so nobody counts for the join limit: that closes
+    // the server when too many come at once.
+    if (isOver(invite)) throw errors.notFound('Invite');
+
     // Before consuming a use, so that a blocked join doesn't burn one. Skipped
     // when a parent has approved the join.
     if (!opts?.skipSupervisionCheck && !(await assertJoinAllowed(tx, guild, userId))) return guild.id;
@@ -278,10 +281,26 @@ export async function acceptInvite(
       .returning({ userId: schema.guildMembers.userId });
     if (!joined[0]) return { guildId: invite.guildId, channelId: invite.channelId, alreadyMember: true };
 
+    await writeAudit({
+      tx,
+      guildId: invite.guildId,
+      actorId: userId,
+      action: 'member.join',
+      targetType: 'member',
+      targetId: userId,
+      changes: { via: 'invite', code },
+    });
+    await settleIn(tx, invite.guildId, userId);
+    // Join with a clean slate: mark existing channels read (no unread flood),
+    // while the (now unclamped) message list still lets them scroll up.
+    await seedGuildReadOnJoin(tx, invite.guildId, userId);
+
     // Step 4: atomic redemption. The WHERE clause prevents two concurrent
     // accepts from both succeeding past max_uses, and it re-checks the
     // expiry — we read above without locking, so the row could have lapsed
-    // between the SELECT and now. Throwing takes the membership back too.
+    // between the SELECT and now. Throwing takes everything above back too.
+    // Last, because whoever comes in by the same link waits here until we are
+    // done.
     const now = new Date();
     const consumed = await tx
       .update(schema.invites)
@@ -298,20 +317,6 @@ export async function acceptInvite(
       )
       .returning();
     if (consumed.length === 0) throw errors.notFound('Invite');
-
-    await writeAudit({
-      tx,
-      guildId: invite.guildId,
-      actorId: userId,
-      action: 'member.join',
-      targetType: 'member',
-      targetId: userId,
-      changes: { via: 'invite', code },
-    });
-    // Join with a clean slate: mark existing channels read (no unread flood),
-    // while the (now unclamped) message list still lets them scroll up.
-    await settleIn(tx, invite.guildId);
-    await seedGuildReadOnJoin(tx, invite.guildId, userId);
 
     return { guildId: invite.guildId, channelId: invite.channelId, alreadyMember: false };
   });
@@ -382,7 +387,7 @@ export async function joinGuildByApproval(
       targetId: userId,
       changes: { via: 'parent_approval' },
     });
-    await settleIn(tx, guildId);
+    await settleIn(tx, guildId, userId);
     await seedGuildReadOnJoin(tx, guildId, userId);
     return { guildId, alreadyMember: false };
   });

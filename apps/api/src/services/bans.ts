@@ -6,7 +6,7 @@
  * blocked at the join step.
  *
  * Banning is a transaction:
- *   1. delete guild_members + member_roles (no FK cascade exists between them)
+ *   1. end the membership, and those of the bots that belong to them
  *   2. insert bans row (with a unique-violation guard)
  *   3. write audit log
  */
@@ -15,7 +15,7 @@ import { and, asc, eq, gt } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { writeAudit } from './audit';
-import { holdMembership, purgeMemberGuildState } from './members';
+import { endMembership, holdMembership } from './members';
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -57,31 +57,39 @@ export interface BanInput {
   reason?: string | null;
 }
 
-export async function banMember(input: BanInput): Promise<void> {
+/** Returns who has to go, for `announceLeave`: they, member or not, and their
+ *  bots that were in. */
+export async function banMember(input: BanInput): Promise<bigint[]> {
   // The role-hierarchy and "actor isn't banning the owner" checks live in
   // services/permissions.ts (assertCanManageMember), called by the route.
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     const { users } = schema;
     const [account] = await tx.select({ id: users.id }).from(users).where(eq(users.id, input.userId)).limit(1);
     if (!account) throw errors.notFound('User');
     await holdMembership(tx, input.guildId, input.userId);
 
-    // Drop the membership row. Tolerate "no row" — that just means the
-    // user wasn't currently a member.
-    await tx
-      .delete(schema.guildMembers)
-      .where(
-        and(
-          eq(schema.guildMembers.guildId, input.guildId),
-          eq(schema.guildMembers.userId, input.userId),
-        ),
-      );
+    // They may be gone already, or were never here.
+    await endMembership(tx, input.guildId, input.userId);
 
-    // Neither member_roles nor member-target permission_overrides cascade off
-    // guild_members, so the delete above leaves them behind — after an unban +
-    // rejoin the user would silently regain their old roles (incl.
-    // moderator/admin) AND any explicit channel overrides. Purge both here.
-    await purgeMemberGuildState(tx, input.guildId, input.userId);
+    // What their bots hear in here goes to them.
+    const bots = await tx
+      .select({ id: schema.users.id })
+      .from(schema.guildMembers)
+      .innerJoin(schema.users, eq(schema.users.id, schema.guildMembers.userId))
+      .where(and(eq(schema.guildMembers.guildId, input.guildId), eq(schema.users.botOwnerId, input.userId)))
+      .orderBy(asc(schema.users.id));
+    for (const bot of bots) {
+      await endMembership(tx, input.guildId, bot.id);
+      await writeAudit({
+        tx,
+        guildId: input.guildId,
+        actorId: input.actorId,
+        action: 'member.kick',
+        targetType: 'member',
+        targetId: bot.id,
+        reason: 'Its owner was banned',
+      });
+    }
 
     // Insert the ban. ON CONFLICT DO UPDATE so re-banning refreshes the
     // moderator/reason rather than 409'ing.
@@ -107,6 +115,7 @@ export async function banMember(input: BanInput): Promise<void> {
       targetId: input.userId,
       reason: input.reason ?? null,
     });
+    return [input.userId, ...bots.map((bot) => bot.id)];
   });
 }
 

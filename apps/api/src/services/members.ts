@@ -13,22 +13,24 @@ import { db, schema } from '../db';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { writeAudit } from './audit';
+import { mustStillBeThere } from './tombstones';
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /**
- * Purge a departing member's guild-scoped access grants in one transaction:
- * their role assignments AND their member-target channel permission overrides.
- * Neither table FK-cascades off guild_members, so without this a user who
- * rejoins silently regains their old roles AND any explicit channel overrides
- * (e.g. an allow=VIEW_CHANNEL on a private channel) — a privilege-restoration
- * bug. Shared by kick / leave / ban so the three paths can't drift.
+ * Takes someone's membership away, with what came with it: their roles, and
+ * what was set for them alone on channels. Neither hangs on the membership in
+ * the database, and left behind both would be theirs again when they come back.
+ * What was denied to them is kept, like a time-out that is still running:
+ * otherwise going out and in again would lift it. And a guardian's yes to what
+ * they asked before would let them in again without any invite. `false`: they
+ * weren't in.
  */
-export async function purgeMemberGuildState(
-  tx: Tx,
-  guildId: bigint,
-  userId: bigint,
-): Promise<void> {
+export async function endMembership(tx: Tx, guildId: bigint, userId: bigint): Promise<boolean> {
+  const [member] = await tx
+    .delete(schema.guildMembers)
+    .where(and(eq(schema.guildMembers.guildId, guildId), eq(schema.guildMembers.userId, userId)))
+    .returning({ timedOutUntil: schema.guildMembers.communicationDisabledUntil });
   // It may have been handed to them a moment ago, and a server has its owner
   // in it.
   const [guild] = await tx
@@ -43,7 +45,7 @@ export async function purgeMemberGuildState(
     );
   // permission_overrides has no guild_id column and no FK to guild_members;
   // scope the member-target deletes to this guild's channels via a subquery.
-  await tx
+  const forThemAlone = await tx
     .delete(schema.permissionOverrides)
     .where(
       and(
@@ -57,7 +59,81 @@ export async function purgeMemberGuildState(
             .where(eq(schema.channels.guildId, guildId)),
         ),
       ),
-    );
+    )
+    .returning({ channelId: schema.permissionOverrides.channelId, deny: schema.permissionOverrides.deny });
+
+  const denied = Object.fromEntries(
+    forThemAlone.filter((o) => o.deny !== 0n).map((o) => [o.channelId.toString(), o.deny.toString()]),
+  );
+  const timedOutUntil = stillRunning(member?.timedOutUntil);
+  if (timedOutUntil || Object.keys(denied).length > 0) {
+    await tx
+      .insert(schema.keptRestrictions)
+      .values({ guildId, userId, timedOutUntil, denied })
+      .onConflictDoUpdate({
+        target: [schema.keptRestrictions.guildId, schema.keptRestrictions.userId],
+        set: { timedOutUntil, denied },
+      });
+  }
+  const asked = and(
+    eq(schema.childRequests.childId, userId),
+    eq(schema.childRequests.guildId, guildId),
+    eq(schema.childRequests.status, 'pending'),
+  );
+  // The account before what it has asked for, in the order of its deletion.
+  // And only then: a bot's row goes before its memberships.
+  const [asks] = await tx
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .innerJoin(schema.childRequests, eq(schema.childRequests.childId, schema.users.id))
+    .where(asked)
+    .limit(1)
+    .for('key share', { of: schema.users });
+  if (asks) await tx.delete(schema.childRequests).where(asked);
+  return member !== undefined;
+}
+
+const stillRunning = (until: Date | null | undefined): Date | null =>
+  until && until.getTime() > Date.now() ? until : null;
+
+/**
+ * For everyone who comes in, right after they did. Nobody stays in a server that
+ * is deleted at the same moment, nor if their account is, and what
+ * `endMembership` kept of them is theirs again.
+ */
+export async function settleIn(tx: Tx, guildId: bigint, userId: bigint): Promise<void> {
+  const [guild] = await tx
+    .select({ id: schema.guilds.id })
+    .from(schema.guilds)
+    .where(and(eq(schema.guilds.id, guildId), isNull(schema.guilds.deletedAt)))
+    .for('share');
+  if (!guild) throw errors.notFound('Guild');
+  await mustStillBeThere(tx, userId);
+
+  const [kept] = await tx
+    .delete(schema.keptRestrictions)
+    .where(and(eq(schema.keptRestrictions.guildId, guildId), eq(schema.keptRestrictions.userId, userId)))
+    .returning();
+  if (!kept) return;
+  const until = stillRunning(kept.timedOutUntil);
+  if (until) {
+    await tx
+      .update(schema.guildMembers)
+      .set({ communicationDisabledUntil: until })
+      .where(and(eq(schema.guildMembers.guildId, guildId), eq(schema.guildMembers.userId, userId)));
+  }
+  const denied = Object.entries(kept.denied);
+  if (denied.length === 0) return;
+  const still = await tx
+    .select({ id: schema.channels.id })
+    .from(schema.channels)
+    .where(and(eq(schema.channels.guildId, guildId), inArray(schema.channels.id, denied.map(([id]) => BigInt(id)))))
+    .for('key share');
+  const there = new Set(still.map((c) => c.id.toString()));
+  const overrides = denied
+    .filter(([id]) => there.has(id))
+    .map(([id, deny]) => ({ channelId: BigInt(id), targetType: 'member' as const, targetId: userId, deny: BigInt(deny) }));
+  if (overrides.length > 0) await tx.insert(schema.permissionOverrides).values(overrides).onConflictDoNothing();
 }
 
 /**
@@ -69,17 +145,6 @@ export async function holdMembership(tx: Tx, guildId: bigint, userId: bigint): P
   await tx.execute(
     sql`SELECT pg_advisory_xact_lock(hashtextextended(${`member:${guildId}:${userId}`}, 0))`,
   );
-}
-
-/** For everyone who comes in, right after they did: nobody stays in a server
- *  that is deleted at the same moment (services/purge.ts closeGuild). */
-export async function settleIn(tx: Tx, guildId: bigint): Promise<void> {
-  const [guild] = await tx
-    .select({ id: schema.guilds.id })
-    .from(schema.guilds)
-    .where(and(eq(schema.guilds.id, guildId), isNull(schema.guilds.deletedAt)))
-    .for('share');
-  if (!guild) throw errors.notFound('Guild');
 }
 
 export async function getMember(guildId: bigint, userId: bigint) {
@@ -328,7 +393,7 @@ export async function getActiveTimeout(
 /**
  * Add a role to a member. Idempotent: granting an already-granted role is a
  * no-op (the row is just left alone). The role-hierarchy guard runs in the
- * route layer before this is called.
+ * route layer before this is called. `false`: nothing changed.
  */
 export async function addMemberRole(input: {
   guildId: bigint;
@@ -339,21 +404,25 @@ export async function addMemberRole(input: {
    *  so log reviewers can distinguish self-grants from moderator
    *  grants without inferring it from actor==target. */
   selfAssign?: boolean;
-}): Promise<void> {
+  /** For those who ask for it themselves: throws if nobody may. The role can't
+   *  change until they have it. */
+  mayHave?: (tx: Tx, role: schema.Role) => Promise<void>;
+}): Promise<boolean> {
   if (input.roleId === input.guildId) {
     // @everyone is implicit. Pretend success rather than 400, since clients
     // that always include all role IDs in a "set" call shouldn't break here.
-    return;
+    return false;
   }
 
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     // Validate target role belongs to this guild.
-    const role = await tx
-      .select({ id: schema.roles.id })
+    const [role] = await tx
+      .select()
       .from(schema.roles)
       .where(and(eq(schema.roles.id, input.roleId), eq(schema.roles.guildId, input.guildId)))
-      .limit(1);
-    if (!role[0]) throw errors.notFound('Role');
+      .for('share');
+    if (!role) throw errors.notFound('Role');
+    await input.mayHave?.(tx, role);
 
     // Validate member exists — with a ROW LOCK so this serializes against a
     // concurrent kick/leave/ban DELETE on the same guild_members row. Without
@@ -376,10 +445,12 @@ export async function addMemberRole(input: {
     if (!m[0]) throw errors.notFound('Member');
 
     // Insert with ON CONFLICT DO NOTHING so re-grants are no-ops.
-    await tx
+    const added = await tx
       .insert(schema.memberRoles)
       .values({ guildId: input.guildId, userId: input.userId, roleId: input.roleId })
-      .onConflictDoNothing();
+      .onConflictDoNothing()
+      .returning({ roleId: schema.memberRoles.roleId });
+    if (added.length === 0) return false;
 
     await writeAudit({
       tx,
@@ -390,6 +461,7 @@ export async function addMemberRole(input: {
       targetId: input.userId,
       changes: { roleId: input.roleId.toString() },
     });
+    return true;
   });
 }
 
@@ -400,7 +472,7 @@ export async function removeMemberRole(input: {
   actorId: bigint;
   /** Mirror of addMemberRole. Records `member.role_remove_self`. */
   selfAssign?: boolean;
-}): Promise<void> {
+}): Promise<boolean> {
   if (input.roleId === input.guildId) {
     // Can't remove @everyone — every member implicitly has it.
     throw errors.badRequest('Cannot remove the @everyone role');
@@ -429,6 +501,7 @@ export async function removeMemberRole(input: {
       changes: { roleId: input.roleId.toString() },
     });
   }
+  return result.length > 0;
 }
 
 const byId = (a: bigint, b: bigint) => (a < b ? -1 : 1);
@@ -533,22 +606,7 @@ export async function kickMember(input: {
   reason?: string | null;
 }): Promise<void> {
   await db.transaction(async (tx) => {
-    const result = await tx
-      .delete(schema.guildMembers)
-      .where(
-        and(
-          eq(schema.guildMembers.guildId, input.guildId),
-          eq(schema.guildMembers.userId, input.userId),
-        ),
-      )
-      .returning({ userId: schema.guildMembers.userId });
-
-    if (result.length === 0) throw errors.notFound('Member');
-
-    // Clear role assignments AND member-target channel overrides in the same
-    // transaction — neither cascades off guild_members, so without this a
-    // rejoining user regains their old roles and explicit channel access.
-    await purgeMemberGuildState(tx, input.guildId, input.userId);
+    if (!(await endMembership(tx, input.guildId, input.userId))) throw errors.notFound('Member');
 
     await writeAudit({
       tx,

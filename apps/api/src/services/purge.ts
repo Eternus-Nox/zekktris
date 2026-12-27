@@ -48,6 +48,8 @@ import { rollbackChannelWatermarks } from './messages';
 import { dropPetsForUser } from './pets';
 import { deleteAttachmentFile, deleteUnusedPictures } from './uploads';
 
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 /** Messages are deleted in batches so one huge account or server can't hold a
  *  single statement (and its locks) open for minutes. */
 const BATCH = 500;
@@ -340,7 +342,7 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
     );
   await db.delete(schema.pollVotes).where(eq(schema.pollVotes.userId, userId));
 
-  await db.transaction(async (tx) => {
+  const erase = async (tx: Tx) => {
     // ── What others change about the person ──────────────────────────────
     // Before the account row is locked: a block, a ban and a role change take
     // the row they find here first and then insert one that names the
@@ -366,8 +368,8 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
       .from(schema.users)
       .where(eq(schema.users.id, userId))
       .for('update');
-    // What was added in between. Nothing more can be: that takes the account
-    // row too.
+    // What was added in between. Whatever comes after this waits for the
+    // account row and would then stay (tombstones.ts).
     await dropTies();
 
     // ── Credentials and devices ──────────────────────────────────────────
@@ -413,6 +415,7 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
       .delete(schema.messageUserMentions)
       .where(eq(schema.messageUserMentions.userId, userId));
     await tx.delete(schema.subscriptions).where(eq(schema.subscriptions.userId, userId));
+    await tx.delete(schema.eventRsvps).where(eq(schema.eventRsvps.userId, userId));
     // Queued sends would otherwise sit in the table (their text is theirs) and
     // be retried against a deleted author until they fail out.
     await tx
@@ -435,6 +438,15 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
     await tx.delete(schema.childRestrictions).where(eq(schema.childRestrictions.childId, userId));
     await tx.delete(schema.childWatchWords).where(eq(schema.childWatchWords.childId, userId));
     await tx.delete(schema.childBlockedGuilds).where(eq(schema.childBlockedGuilds.childId, userId));
+    // What it asked its guardian for, with the notes, and who asked theirs to
+    // be its friend.
+    await tx
+      .delete(schema.childRequests)
+      .where(or(eq(schema.childRequests.childId, userId), eq(schema.childRequests.targetUserId, userId)));
+    await tx.delete(schema.flaggedMessages).where(eq(schema.flaggedMessages.childId, userId));
+
+    // ── What servers would have asked of them again ──────────────────────
+    await tx.delete(schema.keptRestrictions).where(eq(schema.keptRestrictions.userId, userId));
 
     // ── The tombstone ────────────────────────────────────────────────────
     // Everything that identifies the person goes; the name stays so their side
@@ -480,7 +492,10 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
         updatedAt: new Date(),
       })
       .where(eq(schema.users.id, userId));
-  });
+  };
+  // A friend may go at the same moment: then each has a row that the other one
+  // waits for.
+  await despiteDeadlocks(() => db.transaction(erase));
 
   // Their Zekk Pets. The tombstone keeps the users row, so dm_pets' FK
   // cascade never fires: without this the pet would keep falling asleep and

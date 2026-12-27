@@ -7,7 +7,7 @@
  * join in a short time.
  */
 import type { Database } from '@zekktris/db';
-import { and, eq, gte } from 'drizzle-orm';
+import { and, countDistinct, eq, gte, ne } from 'drizzle-orm';
 import { schema } from '../db';
 import { AppError } from '../errors';
 import { writeAudit } from './audit';
@@ -48,8 +48,13 @@ export async function assertJoinAllowed(tx: DbHandle, guild: schema.Guild, userI
   const [now] = await tx.select({ raidModeEnabled: schema.guilds.raidModeEnabled }).from(schema.guilds).where(here).for('no key update');
   if (now?.raidModeEnabled) closed('raid_mode');
   const since = new Date(Date.now() - seconds * 1000);
-  const { guildId, joinedAt } = schema.guildMembers;
-  if ((await tx.$count(schema.guildMembers, and(eq(guildId, guild.id), gte(joinedAt, since)))) < most) return true;
+  // How many others have joined, by the log: whoever has left again counts too.
+  const { guildId, action, targetId, createdAt } = schema.auditLogEntries;
+  const [others] = await tx
+    .select({ joined: countDistinct(targetId) })
+    .from(schema.auditLogEntries)
+    .where(and(eq(guildId, guild.id), gte(createdAt, since), eq(action, 'member.join'), ne(targetId, userId)));
+  if (others!.joined < most) return true;
   await tx.update(schema.guilds).set({ raidModeEnabled: true, updatedAt: new Date() }).where(here);
   await writeAudit({ tx, guildId: guild.id, actorId: null, action: 'guild.update', targetType: 'guild', targetId: guild.id, changes: { raidModeEnabled: true } });
   return false;

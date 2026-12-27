@@ -37,23 +37,28 @@ import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkStatus
 import com.zekktris.ui.theme.ZkTheme
 
-/** Human-readable audit action, e.g. "member.kick" → "Member kicked". */
+/** The audit entry's code as the server writes it, in words. */
 private fun auditActionLabel(action: String): String = when (action) {
     "member.kick" -> "Kicked a member"
-    "member.ban" -> "Banned a member"
-    "member.unban" -> "Unbanned a member"
-    "member.timeout" -> "Timed out a member"
-    "member.roles" -> "Changed member roles"
+    "ban.add" -> "Banned a member"
+    "ban.remove" -> "Unbanned a member"
+    "member.timeout_set" -> "Timed out a member"
+    "member.timeout_clear" -> "Ended a member's timeout"
+    "member.role_add" -> "Gave a member a role"
+    "member.role_remove" -> "Took a role from a member"
+    "bot.add" -> "Added a bot"
     "role.create" -> "Created a role"
     "role.update" -> "Updated a role"
     "role.delete" -> "Deleted a role"
+    "role.reaction_add" -> "Tied a role to a reaction"
+    "role.reaction_remove" -> "Untied a role from a reaction"
     "channel.create" -> "Created a channel"
     "channel.update" -> "Updated a channel"
     "channel.delete" -> "Deleted a channel"
     "guild.update" -> "Updated the server"
     "message.delete" -> "Deleted a message"
-    "message.purge" -> "Purged messages"
-    else -> action.replace('.', ' ').replaceFirstChar { it.uppercase() }
+    "channel.purge" -> "Purged messages"
+    else -> action.replace('.', ' ').replace('_', ' ').replaceFirstChar { it.uppercase() }
 }
 
 /** Guild audit log — the moderation-action trail (VIEW_AUDIT_LOG). */

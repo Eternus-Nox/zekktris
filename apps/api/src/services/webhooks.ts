@@ -36,6 +36,7 @@ import { nextSnowflake } from '../snowflake';
 import { writeAudit } from './audit';
 import { log } from '../log';
 import { createMessage } from './messages';
+import { isBanned } from './bans';
 import { isCurrentlyBanned } from './instanceBans';
 import { ownerMayAct } from './botOwner';
 import { containsListedWord } from './security';
@@ -366,7 +367,7 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
       ? validateAvatarUrl(input.avatarUrl)
       : wh.avatarUrl;
 
-  // We post as the webhook's owner. Three failure modes to reject:
+  // We post as the webhook's owner. Failure modes to reject:
   //   - createdBy is NULL (owner row hard-deleted; webhook orphaned)
   //   - owner is banned (their REST/gateway is gated, but their
   //     pre-existing webhook token would keep working — an evasion
@@ -374,7 +375,9 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
   //     banned)
   //   - owner is soft-deleted (account-deletion in flight; we
   //     shouldn't keep posting as them)
-  // All three return the generic invalid-token surface so the
+  // The same if this server has banned them, or whoever's bot it was: they
+  // still have its address.
+  // All of these return the generic invalid-token surface so the
   // failure mode of a compromised token from a deleted/banned user
   // looks identical to a wrong token.
   if (!wh.createdBy) {
@@ -392,7 +395,9 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
     isCurrentlyBanned(ownerRows[0]) ||
     ownerRows[0].deletedAt !== null ||
     // Made by a bot: the person behind that must be all right too.
-    !(await ownerMayAct(ownerRows[0]))
+    !(await ownerMayAct(ownerRows[0])) ||
+    (await isBanned(wh.guildId, ownerRows[0].id)) ||
+    (ownerRows[0].botOwnerId !== null && (await isBanned(wh.guildId, ownerRows[0].botOwnerId)))
   ) {
     throw errors.unauthenticated('Invalid webhook id or token');
   }

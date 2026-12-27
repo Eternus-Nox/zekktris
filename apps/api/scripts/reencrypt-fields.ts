@@ -1,8 +1,9 @@
 /**
  * Re-encrypt field-encrypted columns under the current primary key.
  * ----------------------------------------------------------------
- * Field-encrypted columns today: users.totp_secret (2FA) and
- * users.bot_event_secret (bot event-signing). Both live on `users`.
+ * Field-encrypted columns today: users.totp_secret (2FA),
+ * users.bot_event_secret (bot event-signing) and
+ * user_recovery_codes.code_hash.
  *
  * Use this during key rotation, or to backfill after first setting a key:
  *
@@ -21,7 +22,7 @@
  * reported (the script exits non-zero) — never silently dropped.
  */
 
-import { eq, isNotNull, or } from 'drizzle-orm';
+import { and, eq, isNotNull, or } from 'drizzle-orm';
 import { fileURLToPath } from 'node:url';
 import { db, schema, closeDb } from '../src/db';
 import { reencryptToPrimary, isFieldEncryptionEnabled } from '../src/lib/fieldCrypto';
@@ -31,6 +32,7 @@ export interface ReencryptStats {
   updated: number;
   totp: number;
   bot: number;
+  recovery: number;
   failures: Array<{ id: string; error: string }>;
 }
 
@@ -48,7 +50,7 @@ export async function reencryptAllFields(): Promise<ReencryptStats> {
     .from(schema.users)
     .where(or(isNotNull(schema.users.totpSecret), isNotNull(schema.users.botEventSecret)));
 
-  const stats: ReencryptStats = { scanned: 0, updated: 0, totp: 0, bot: 0, failures: [] };
+  const stats: ReencryptStats = { scanned: 0, updated: 0, totp: 0, bot: 0, recovery: 0, failures: [] };
 
   for (const row of rows) {
     stats.scanned++;
@@ -80,6 +82,21 @@ export async function reencryptAllFields(): Promise<ReencryptStats> {
     }
   }
 
+  const codes = schema.userRecoveryCodes;
+  for (const { userId, codeHash } of await db.select().from(codes)) {
+    try {
+      const next = reencryptToPrimary(codeHash);
+      if (next === null) continue;
+      await db
+        .update(codes)
+        .set({ codeHash: next })
+        .where(and(eq(codes.userId, userId), eq(codes.codeHash, codeHash)));
+      stats.recovery++;
+    } catch (err) {
+      stats.failures.push({ id: userId.toString(), error: `a recovery code: ${(err as Error).message}` });
+    }
+  }
+
   return stats;
 }
 
@@ -96,7 +113,8 @@ async function main(): Promise<void> {
   // eslint-disable-next-line no-console
   console.log(
     `re-encrypt complete: scanned ${stats.scanned} user(s), updated ${stats.updated} ` +
-      `(totp ${stats.totp}, bot ${stats.bot}), failed ${stats.failures.length}.`,
+      `(totp ${stats.totp}, bot ${stats.bot}), recovery codes ${stats.recovery}, ` +
+      `failed ${stats.failures.length}.`,
   );
   if (stats.failures.length > 0) {
     for (const f of stats.failures) {

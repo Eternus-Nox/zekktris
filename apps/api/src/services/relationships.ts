@@ -23,6 +23,8 @@
 import { and, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors, AppError } from '../errors';
+import { RateLimiter } from '../lib/rateLimit';
+import { mustStillBeThere } from './tombstones';
 
 type RelType = 'outgoing_request' | 'incoming_request' | 'friend' | 'blocked';
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -110,6 +112,16 @@ async function notifyFriendRequest(senderId: bigint, targetId: bigint): Promise<
   }
 }
 
+// Per person rather than per address, which many may share. Far more than
+// anybody needs, and few enough that nobody floods strangers with requests.
+const friendRequestsByUser = new RateLimiter(30, 10 * 60_000, 'friend-request');
+
+/** Before someone sends one, or their guardian lets them. */
+export async function limitFriendRequests(userId: bigint): Promise<void> {
+  const r = await friendRequestsByUser.consume(userId.toString());
+  if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
+}
+
 /**
  * Send a friend request from `userId` to `targetId`, and a push with it if it
  * is a new one: asking again is not. If they asked first, this accepts. What
@@ -157,6 +169,7 @@ export async function sendFriendRequest(userId: bigint, targetId: bigint): Promi
         .onConflictDoUpdate({ target: [rel.userId, rel.targetId], set: { type } });
     await ask(userId, targetId, 'outgoing_request');
     await ask(targetId, userId, 'incoming_request');
+    await mustStillBeThere(tx, userId, targetId);
     return [undefined, 'outgoing_request'] as const;
   });
   if (!before) void notifyFriendRequest(userId, targetId);

@@ -15,11 +15,10 @@
  *     single-node and tests. **This path is behavior-identical to the original
  *     limiter**, so single-node deployments see no change.
  *
- * Availability: the Redis path FAILS OPEN. Any Redis error (blip, timeout,
- * unreachable) is swallowed and the request is ALLOWED — a cache problem must
- * never lock every user out or hard-fail requests. The trade-off during an
- * outage is the same as having no limiter, which is acceptable (and bounded —
- * the window self-heals when Redis returns).
+ * Availability: a cache problem must never lock every user out or hard-fail
+ * requests, nor may it switch the limits off (whoever can bring Redis down, or
+ * just waits for it, could then try passwords without end). While Redis
+ * doesn't answer, this process counts by itself, with the same limits.
  *
  * Each limiter instance carries a unique `name` so its Redis keys don't collide
  * with another limiter's. In-memory buckets are swept lazily on access.
@@ -74,11 +73,11 @@ function getRedis(): RateLimitRedis | null {
   if (redisInit) return redisClient;
   redisInit = true;
   if (env.REDIS_URL) {
-    // The fail-open guarantee above depends on commands REJECTING when Redis
+    // Counting here instead depends on commands REJECTING when Redis
     // is unhealthy. With the offline queue on and unlimited retries a
     // command issued during an outage is queued indefinitely —
     // `await eval` neither resolves nor rejects, and every limited endpoint
-    // (login, register, …) hangs instead of failing open. So: no offline
+    // (login, register, …) hangs. So: no offline
     // queue (reject immediately while disconnected), one retry, and a hard
     // per-command timeout for the connected-but-unresponsive case.
     const client = new Redis(env.REDIS_URL, {
@@ -88,7 +87,7 @@ function getRedis(): RateLimitRedis | null {
       lazyConnect: false,
     });
     // Swallow connection-level errors; per-op try/catch handles request-time
-    // failures (fail open).
+    // failures.
     client.on('error', () => {});
     redisClient = client;
   } else {
@@ -128,19 +127,6 @@ export class RateLimiter {
   }
 
   /**
-   * Run a Redis op FAIL-OPEN: any error returns `fallback`. A Redis problem
-   * must never block or hard-fail a request — this is the module's core
-   * availability strategy, expressed once.
-   */
-  private async failOpen<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
-    try {
-      return await fn();
-    } catch {
-      return fallback;
-    }
-  }
-
-  /**
    * Returns { ok: true } if this consume is within the limit, or
    * { ok: false, retryAfterMs } if blocked. Async: the Redis backend is
    * network-bound; the in-memory backend resolves synchronously.
@@ -149,34 +135,33 @@ export class RateLimiter {
     key = bucketKey(key);
     const redis = getRedis();
     if (!redis) return this.consumeMemory(key);
-    return this.failOpen<ConsumeResult>(async () => {
-      const res = (await redis.eval(WINDOW_LUA, 1, this.redisKey(key), this.windowMs)) as
-        | [number | string, number | string]
-        | null;
-      const count = Number(res?.[0] ?? 0);
-      const ttl = Number(res?.[1] ?? 0);
-      if (count > this.maxCount) {
-        // PTTL can be -1 (no expiry, shouldn't happen) / -2 (key gone) — fall
-        // back to the full window so retry-after is never negative.
-        return { ok: false, retryAfterMs: ttl > 0 ? ttl : this.windowMs };
-      }
-      return { ok: true };
-    }, { ok: true });
+    let res: [number | string, number | string] | null;
+    try {
+      res = (await redis.eval(WINDOW_LUA, 1, this.redisKey(key), this.windowMs)) as typeof res;
+    } catch {
+      return this.consumeMemory(key);
+    }
+    const count = Number(res?.[0] ?? 0);
+    const ttl = Number(res?.[1] ?? 0);
+    if (count > this.maxCount) {
+      // PTTL can be -1 (no expiry, shouldn't happen) / -2 (key gone) — fall
+      // back to the full window so retry-after is never negative.
+      return { ok: false, retryAfterMs: ttl > 0 ? ttl : this.windowMs };
+    }
+    return { ok: true };
   }
 
   /** Reset the counter for a key — e.g. after a successful login. */
   async reset(key: string): Promise<void> {
     key = bucketKey(key);
-    const redis = getRedis();
-    if (!redis) {
-      this.buckets.delete(key);
-      return;
-    }
+    this.buckets.delete(key);
     // Best-effort; a missed reset just means the existing window stands.
-    await this.failOpen(() => redis.del(this.redisKey(key)), undefined);
+    await getRedis()
+      ?.del(this.redisKey(key))
+      .catch(() => undefined);
   }
 
-  // ── In-memory backend (behavior-identical to the original limiter) ─────────
+  // ── In this process's own memory: without Redis, and while it is away ──────
 
   private consumeMemory(key: string): ConsumeResult {
     const now = Date.now();

@@ -21,7 +21,7 @@
  *     update-participant API server-side. Acceptable for v1.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useNavigate } from '../lib/router';
 import { ApiError, type Channel } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
@@ -39,9 +39,13 @@ import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
 import { computeMemberGuildPerms, hasPermissionBit, memberIsAdmin } from '../lib/permissions';
 import {
+  CANT_SPEAK,
   connectToVoice,
   disconnectVoice,
+  getCallRights,
+  isMicMuted,
   setMicMuted,
+  subscribeOwnState,
   claimVoiceChannel,
   releaseVoiceChannel,
   getCurrentTracks,
@@ -96,9 +100,8 @@ export function StageChannelView({ channel }: { channel: Channel }) {
   const audience = participants.filter((p) => !p.isSpeaker);
   const raisedHands = audience.filter((p) => p.handRaised);
 
-  // Track our own LiveKit mic-mute state. The voice manager keeps
-  // authoritative state; we mirror in React for the toggle button.
-  const [micMuted, setMicMutedLocal] = useState(false);
+  const mayTalk = useSyncExternalStore(subscribeOwnState, getCallRights).microphone;
+  const micMuted = useSyncExternalStore(subscribeOwnState, isMicMuted) || !mayTalk;
   // Re-render when the publish-permission flips: if our row goes
   // speaker→audience or vice-versa, the LiveKit session needs a new
   // token. The effect below handles that.
@@ -294,9 +297,9 @@ export function StageChannelView({ channel }: { channel: Channel }) {
   }
 
   function toggleMic() {
-    const next = !micMuted;
-    setMicMutedLocal(next);
-    setMicMuted(next);
+    setMicMuted(!micMuted).catch((e: unknown) =>
+      toasts.push(e instanceof Error ? e.message : 'Mute toggle failed', 'error'),
+    );
   }
 
   // ── Topic editor ──────────────────────────────────────────────────────
@@ -516,14 +519,19 @@ export function StageChannelView({ channel }: { channel: Channel }) {
           <div className="flex items-center justify-center gap-3">
             <button
               onClick={toggleMic}
+              disabled={!mayTalk}
               // Match VoiceView's ControlButton muted state: a subtle red tint
               // with a red icon, NOT a solid-red flood + white icon (the
               // off-theme look). Unmuted stays the neutral bg-3 button.
               className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors ${
-                micMuted ? 'bg-red-500/20 hover:bg-red-500/30 text-red-400' : 'bg-bg-3 hover:bg-bg-3/70 text-ink-1'
+                !mayTalk
+                  ? 'bg-bg-3/40 text-ink-3 opacity-50 cursor-not-allowed'
+                  : micMuted
+                    ? 'bg-red-500/20 hover:bg-red-500/30 text-red-400'
+                    : 'bg-bg-3 hover:bg-bg-3/70 text-ink-1'
               }`}
-              title={micMuted ? 'Unmute' : 'Mute'}
-              aria-label={micMuted ? 'Unmute microphone' : 'Mute microphone'}
+              title={!mayTalk ? CANT_SPEAK : micMuted ? 'Unmute' : 'Mute'}
+              aria-label={!mayTalk ? CANT_SPEAK : micMuted ? 'Unmute microphone' : 'Mute microphone'}
             >
               {micMuted ? <MicOff size={18} /> : <Mic size={18} />}
             </button>

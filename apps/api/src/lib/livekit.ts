@@ -140,6 +140,8 @@ export interface ParticipantInfo {
   joinedAt: bigint;
   joinedAtMs: bigint;
   tracks: TrackInfo[];
+  /** Null if the answer doesn't say. Without sources: from anywhere. */
+  permission: { canPublish: boolean; canPublishSources: string[] } | null;
 }
 
 // ── Reading the answers ─────────────────────────────────────────────────────
@@ -179,6 +181,10 @@ const int64 = (value: unknown): bigint | undefined =>
 /** The name of an enum's value, or the number of one the server can't name. */
 const enumName = (value: unknown): string | undefined =>
   Number.isInteger(value) ? String(value) : text(value);
+const enumNames = (value: unknown): string[] | undefined => {
+  const names = Array.isArray(value) ? value.map(enumName) : [undefined];
+  return names.every((name) => name !== undefined) ? names : undefined;
+};
 const messages = (value: unknown): Message[] | undefined =>
   Array.isArray(value) && value.every(isMessage) ? value : undefined;
 
@@ -200,6 +206,11 @@ const toTrack = (m: Message): TrackInfo => ({
   height: read(m, 'height', 0, uint32),
 });
 
+const toPermission = (value: unknown): ParticipantInfo['permission'] | undefined =>
+  isMessage(value)
+    ? { canPublish: read(value, 'can_publish', false, flag), canPublishSources: read(value, 'can_publish_sources', [], enumNames) }
+    : undefined;
+
 const toParticipant = (m: Message): ParticipantInfo => ({
   identity: read(m, 'identity', '', text),
   state: read(m, 'state', 'JOINING', enumName),
@@ -208,6 +219,7 @@ const toParticipant = (m: Message): ParticipantInfo => ({
   joinedAt: read(m, 'joined_at', 0n, int64),
   joinedAtMs: read(m, 'joined_at_ms', 0n, int64),
   tracks: read(m, 'tracks', [], messages).map(toTrack),
+  permission: read(m, 'permission', null, toPermission),
 });
 
 // ── The calls ───────────────────────────────────────────────────────────────

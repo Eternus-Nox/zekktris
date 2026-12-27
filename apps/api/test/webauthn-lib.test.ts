@@ -30,7 +30,10 @@ import { nextSnowflake } from '../src/snowflake';
 import { hashPassword } from '../src/auth/passwords';
 import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
+import { encryptField } from '../src/lib/fieldCrypto';
+import { generateSecret, totpCode } from '../src/services/twoFactor';
 import { probeDb, closeDb } from './db-available';
+import { meanwhile } from './helpers/meanwhile';
 
 const hex = (text: string): Buffer => Buffer.from(text, 'hex');
 const b64 = (bytes: Buffer | string): string => Buffer.from(bytes).toString('base64url');
@@ -1187,6 +1190,57 @@ describe.runIf(dbReady)('the routes', () => {
     expect((await call('POST', '/register/verify', wrong, who)).status).toBe(401);
     const right = { ...verify, currentPassword: PASSWORD };
     expect((await call('POST', '/register/verify', right, who)).status).toBe(200);
+  });
+
+  it('want the second factor too, for a new passkey, when there is one', async () => {
+    const [who, device] = [await person(), new Device(-7)];
+    const asked = async () => (await call('GET', '', undefined, who)).body.requires2FA;
+    expect(await asked()).toBe(false);
+    const secret = generateSecret();
+    await db
+      .update(schema.users)
+      .set({ totpEnabled: true, totpSecret: encryptField(secret) })
+      .where(eq(schema.users.id, who.id));
+
+    expect(await asked()).toBe(true);
+    const { body } = await call('POST', '/register/options', undefined, who);
+    const verify = {
+      challengeId: body.challengeId,
+      response: device.create({ challenge: body.options.challenge }),
+      currentPassword: PASSWORD,
+    };
+    const code = totpCode(secret, Date.now() / 1000);
+    const without = await call('POST', '/register/verify', verify, who);
+    expect([without.status, without.body.error.details]).toEqual([400, { requires2FA: true }]);
+    const wrong = await call('POST', '/register/verify', { ...verify, code: '12' }, who);
+    expect(wrong.status).toBe(401);
+    // Whoever doesn't know the password doesn't learn that there is one.
+    const guess = { ...verify, currentPassword: 'no' };
+    expect((await call('POST', '/register/verify', guess, who)).status).toBe(401);
+    expect(await rows(who)).toEqual([]);
+
+    expect((await call('POST', '/register/verify', { ...verify, code }, who)).status).toBe(200);
+    expect((await rows(who)).length).toBe(1);
+  });
+
+  // The owner of an address that somebody else has registered gets the account
+  // by a mail. It takes their passkeys away, and none may slip in behind it.
+  it('let nobody in whose passkey is taken away in this moment, and add none', async () => {
+    const [who, old, another] = [await person(), new Device(-8), new Device(-8)];
+    expect((await add(who, old)).status).toBe(200);
+    const mine = eq(schema.users.id, who.id);
+    const reset = (ask: () => ReturnType<typeof call>) =>
+      meanwhile(async (tx) => {
+        await tx.select().from(schema.users).where(mine).for('update');
+        await tx.update(schema.users).set({ passwordHash: 'another' }).where(mine);
+        await tx.delete(schema.webauthnCredentials).where(eq(schema.webauthnCredentials.userId, who.id));
+      }, ask);
+
+    const signedIn = await reset(() => signIn(who, old));
+    expect([signedIn.status, signedIn.cookies]).toEqual([401, []]);
+    await db.update(schema.users).set({ passwordHash }).where(mine);
+    const added = await reset(() => add(who, another));
+    expect([added.status, await rows(who)]).toEqual([401, []]);
   });
 
   it('say what they always said when something is wrong, and log why', async () => {

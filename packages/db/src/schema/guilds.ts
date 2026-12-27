@@ -285,6 +285,27 @@ export const bans = pgTable(
   }),
 );
 
+/** What follows someone who leaves a server and comes back, or going out and
+ *  in again would lift it (services/members.ts). */
+export const keptRestrictions = pgTable(
+  'kept_restrictions',
+  {
+    guildId: bigint('guild_id', { mode: 'bigint' })
+      .notNull()
+      .references(() => guilds.id, { onDelete: 'cascade' }),
+    userId: bigint('user_id', { mode: 'bigint' })
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    timedOutUntil: timestamp('timed_out_until', { withTimezone: true }),
+    /** Channel id -> the permission bits denied there to them alone. */
+    denied: jsonb('denied').$type<Record<string, string>>().notNull().default({}),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.guildId, t.userId] }),
+    byUser: index('kept_restrictions_user_idx').on(t.userId),
+  }),
+);
+
 /** Servers that are gone for everyone and still have to be emptied
  *  (services/purge.ts). */
 export const guildRemovals = pgTable('guild_removals', {

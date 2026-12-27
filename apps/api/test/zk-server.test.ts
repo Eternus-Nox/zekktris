@@ -131,10 +131,10 @@ describe('zk-server as a child of the api', () => {
 
 describe('the routes in Rust', () => {
   it('answer the addresses that these routes answer in Node, and no others', async () => {
-    const areas = new URL('../../../rust/crates/zk-server/src/areas/', import.meta.url);
-    const rust = readdirSync(areas, { recursive: true, encoding: 'utf8' })
-      .filter((file) => file.endsWith('.rs'))
-      .flatMap((file) => [...readFileSync(new URL(file, areas), 'utf8').matchAll(/^ +([A-Z]+) "(.+?)" => (\w+)/gm)])
+    const crates = new URL('../../../rust/crates/', import.meta.url);
+    const rust = readdirSync(crates, { recursive: true, encoding: 'utf8' })
+      .filter((file) => file.includes('/src/areas/') && file.endsWith('.rs'))
+      .flatMap((file) => [...readFileSync(new URL(file, crates), 'utf8').matchAll(/^ +([A-Z]+) "(.+?)" => (\w+)/gm)])
       .map(([, method, path, who]) => ({ method: method!, path: path!.replace('*', ':'), isLeftToNode: who === 'node' }))
       // Words before names (routes.rs).
       .sort((a, b) => (a.path.replaceAll(':', '\x7f') < b.path.replaceAll(':', '\x7f') ? -1 : 1));

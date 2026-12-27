@@ -53,7 +53,7 @@ describe.runIf(dbReady)('self-assignable role permission ceiling', () => {
       updateRole({ guildId: g, actorId: owner, roleId: role, selfAssignable: true }),
     ).resolves.toBeDefined();
     // Member can self-assign it while unprivileged.
-    await expect(selfAssignRole({ guildId: g, userId: member, roleId: role })).resolves.toBeUndefined();
+    await expect(selfAssignRole({ guildId: g, userId: member, roleId: role })).resolves.toBe(true);
     // Now the role gains a privileged bit out-of-band; self-assign must refuse.
     await db
       .update(schema.roles)

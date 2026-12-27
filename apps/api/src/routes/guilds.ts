@@ -12,7 +12,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db, schema } from '../db';
-import { eq, and, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { eq, and, inArray, isNull, sql } from 'drizzle-orm';
 import { errors, AppError } from '../errors';
 import { log } from '../log';
 import { requireAuth, requireUserId } from '../auth/middleware';
@@ -46,7 +46,7 @@ import {
 import * as guilds from '../services/guilds';
 import * as supervision from '../services/supervision';
 import * as roles from '../services/roles';
-import { announceLeave } from '../services/joins';
+import { announceLeave, endCalls } from '../services/joins';
 import * as members from '../services/members';
 import * as bans from '../services/bans';
 import * as reactionRolesSvc from '../services/reactionRoles';
@@ -58,7 +58,7 @@ import * as permissions from '../services/permissions';
 import * as readStates from '../services/readStates';
 import * as voice from '../services/voice';
 import { writeAudit } from '../services/audit';
-import { leftVoiceStateDTO, toVoiceState } from '../lib/dto';
+import { toVoiceState } from '../lib/dto';
 import * as dispatch from '../gateway/dispatch';
 import {
   Permissions,
@@ -72,6 +72,7 @@ import {
   computeMemberGuildPermissions,
   computeMemberChannelPermissions,
   hasPermission,
+  rankOf,
 } from '../services/permissions';
 import * as botsSvc from '../services/bots';
 import { assertNotInstanceMuted } from '../services/instanceMutes';
@@ -82,100 +83,34 @@ export const guildsRouter = new Hono();
 guildsRouter.use('*', requireAuth);
 
 /**
- * Enforce the role-hierarchy ceiling on a set of TARGET positions. A
- * non-owner without the ADMINISTRATOR bit cannot move — or PATCH — any role
- * to a position at or above their own highest role: doing so would elevate
- * that role's members above the actor and everyone in between, a privilege-
- * escalation backdoor. Owners and admin-bit holders have no ceiling.
- * Shared by the role-reorder endpoint and the single-role PATCH handler
- * (which previously only checked a role's CURRENT position via
- * assertCanManageRole, letting a moderator raise a managed role above
- * themselves through body.position).
- */
-async function assertTargetPositionsWithinCeiling(
-  guildId: bigint,
-  userId: bigint,
-  targets: Array<{ id: bigint; position: number }>,
-): Promise<void> {
-  const guildRow = await db
-    .select({ ownerId: schema.guilds.ownerId })
-    .from(schema.guilds)
-    .where(eq(schema.guilds.id, guildId))
-    .limit(1);
-  if (guildRow[0]?.ownerId === userId) return;
-
-  const callerPerms = await computeMemberGuildPermissions(guildId, userId);
-  if (hasPermission(callerPerms, Permissions.ADMINISTRATOR)) return;
-
-  const callerMember = await members.getMemberDetailed(guildId, userId);
-  const callerRoles = callerMember?.roleIds ?? [];
-  let actorTop = 0;
-  if (callerRoles.length > 0) {
-    const roleRows = await db
-      .select({ position: schema.roles.position })
-      .from(schema.roles)
-      .where(
-        and(
-          eq(schema.roles.guildId, guildId),
-          inArray(schema.roles.id, callerRoles),
-        ),
-      );
-    for (const r of roleRows) {
-      if (r.position > actorTop) actorTop = r.position;
-    }
-  }
-  for (const { id, position } of targets) {
-    if (id === guildId) continue;
-    if (position >= actorTop) {
-      throw errors.forbidden(
-        'You cannot move a role to a position at or above your highest role',
-      );
-    }
-  }
-}
-
-/**
  * Where the actor stands in the role hierarchy, worked out once per request
  * so that a list of role ids costs the same few queries whatever its length
  * (each assertCanManageRole call loads the actor again). Same rules as
- * assertCanManageRole and assertTargetPositionsWithinCeiling: only the owner
- * is above the hierarchy, MANAGE_ROLES is needed, and ADMINISTRATOR lifts the
- * ceiling on target positions but not on which roles an admin may touch.
+ * assertCanManageRole: MANAGE_ROLES is needed, and only the owner is above the
+ * hierarchy.
  */
-async function actorRoleRank(
-  guildId: bigint,
-  actorId: bigint,
-): Promise<{ owner: boolean; admin: boolean; top: number }> {
+async function actorRoleRank(guildId: bigint, actorId: bigint): Promise<{ owner: boolean; top: number }> {
   const [guildRow] = await db
     .select({ ownerId: schema.guilds.ownerId })
     .from(schema.guilds)
     .where(eq(schema.guilds.id, guildId))
     .limit(1);
   if (!guildRow) throw errors.notFound('Guild');
-  if (guildRow.ownerId === actorId) {
-    return { owner: true, admin: true, top: Number.POSITIVE_INFINITY };
+  if (guildRow.ownerId === actorId) return { owner: true, top: Number.POSITIVE_INFINITY };
+  await assertGuildPermission(guildId, actorId, Permissions.MANAGE_ROLES);
+  return { owner: false, top: (await rankOf(guildId, actorId)) ?? 0 };
+}
+
+/**
+ * Nobody can move a role to a position at or above their own highest one,
+ * administrators included: its members would stand above them, and above
+ * everyone in between. An administrator could lift a role of theirs over
+ * another administrator that way, and then kick them.
+ */
+function assertBelow(top: number, positions: number[]): void {
+  if (positions.some((position) => position >= top)) {
+    throw errors.forbidden('You cannot move a role to a position at or above your highest role');
   }
-  const perms = await computeMemberGuildPermissions(guildId, actorId);
-  if (!hasPermission(perms, Permissions.MANAGE_ROLES)) {
-    throw errors.missingPermissions(['MANAGE_ROLES']);
-  }
-  const [row] = await db
-    .select({ top: sql<number | null>`max(${schema.roles.position})` })
-    .from(schema.memberRoles)
-    .innerJoin(schema.roles, eq(schema.roles.id, schema.memberRoles.roleId))
-    .where(
-      and(
-        eq(schema.memberRoles.guildId, guildId),
-        eq(schema.memberRoles.userId, actorId),
-        eq(schema.roles.guildId, guildId),
-        ne(schema.roles.id, guildId),
-      ),
-    );
-  return {
-    owner: false,
-    admin: hasPermission(perms, Permissions.ADMINISTRATOR),
-    top: Number(row?.top ?? 0),
-  };
 }
 
 /** Current positions of the given roles, limited to this guild's roles. */
@@ -454,11 +389,12 @@ guildsRouter.post(
     const { guildId } = c.req.valid('param');
     const { botId } = c.req.valid('json');
     const bots = await import('../services/bots');
-    await bots.addBotToGuild({
+    const joined = await bots.addBotToGuild({
       botId: BigInt(botId),
       guildId: BigInt(guildId),
       actorId,
     });
+    if (!joined) return c.json({ ok: true });
 
     // Surface the bot to connected clients + wire its own gateway
     // (if connected) into the guild, mirroring invite-accept.
@@ -685,6 +621,8 @@ guildsRouter.patch(
     };
     const dto = toGuild(await guilds.updateGuild(guildId, patch, userId));
     dispatch.guildUpdate(dto, guildId);
+    // Nobody speaks in the AFK channel, and in the one it was before they may.
+    if (body.afkChannelId !== undefined) await dispatch.callsFollow(guildId);
     return c.json({ guild: dto });
   },
 );
@@ -892,11 +830,8 @@ guildsRouter.post(
   async (c) => {
     const userId = requireUserId(c);
     const guildId = BigInt(c.req.valid('param').guildId);
-    await guilds.transferGuildOwnership(
-      guildId,
-      userId,
-      BigInt(c.req.valid('json').newOwnerId),
-    );
+    const newOwnerId = BigInt(c.req.valid('json').newOwnerId);
+    const { wasTimedOut } = await guilds.transferGuildOwnership(guildId, userId, newOwnerId);
     // Refresh permission caches. Old owner loses ADMINISTRATOR (derived
     // from ownerId); new owner gains it. Both their cached viewable-
     // channel sets are stale until the gateway refreshes them. The
@@ -905,6 +840,8 @@ guildsRouter.post(
     await dispatch.applyGuildPermissionChange({ guildId });
     const guild = await guilds.getGuild(guildId);
     if (guild) dispatch.guildUpdate(toGuild(guild), guildId);
+    const now = wasTimedOut ? await members.getMemberDetailed(guildId, newOwnerId) : null;
+    if (now) dispatch.guildMemberUpdate(toGuildMember(now.member, now.user, now.roleIds), guildId);
     return c.json({ ok: true });
   },
 );
@@ -1051,6 +988,42 @@ guildsRouter.patch(
     const targetId = uid === '@me' ? callerId : BigInt(uid);
     const body = c.req.valid('json');
 
+    // ── Timeout (communication disabled) ──
+    // Discord-style: while the column is set to a future timestamp,
+    // sends/reactions/voice-joins from this user are rejected with a
+    // TIMED_OUT error. Permission: MODERATE_MEMBERS. Hierarchy: same
+    // as role/kick — you must outrank the target. Self-timeout is
+    // rejected (locks the admin out of their own server, common
+    // footgun). Max future is 28 days; past timestamps coerce to
+    // null (clear) so an admin pasting an old date doesn't end up
+    // with a nominally-set-but-already-expired row that looks active
+    // in the UI.
+    // All of that before the roles are changed: a refusal leaves nothing done.
+    let until: Date | null | undefined;
+    if (body.communicationDisabledUntil !== undefined) {
+      if (targetId === callerId) {
+        throw errors.badRequest('Cannot time yourself out');
+      }
+      await assertGuildPermission(guildId, callerId, Permissions.MODERATE_MEMBERS);
+      await assertCanManageMember(guildId, callerId, targetId);
+
+      until = null;
+      if (body.communicationDisabledUntil !== null) {
+        const parsed = new Date(body.communicationDisabledUntil);
+        if (Number.isNaN(parsed.getTime())) {
+          throw errors.badRequest('Invalid timeout timestamp');
+        }
+        const now = Date.now();
+        const max = now + 28 * 24 * 60 * 60 * 1000;
+        if (parsed.getTime() > max) {
+          throw errors.badRequest('Timeout cannot be more than 28 days in the future');
+        }
+        // Past timestamps → null (clear). An admin pasting an old date
+        // probably meant to clear, and rejecting feels pedantic.
+        until = parsed.getTime() > now ? parsed : null;
+      }
+    }
+
     // ── Roles (replace whole set) ──
     if (body.roleIds !== undefined) {
       await assertGuildPermission(guildId, callerId, Permissions.MANAGE_ROLES);
@@ -1116,45 +1089,14 @@ guildsRouter.patch(
       }
     }
 
-    // ── Timeout (communication disabled) ──
-    // Discord-style: while the column is set to a future timestamp,
-    // sends/reactions/voice-joins from this user are rejected with a
-    // TIMED_OUT error. Permission: MODERATE_MEMBERS. Hierarchy: same
-    // as role/kick — you must outrank the target. Self-timeout is
-    // rejected (locks the admin out of their own server, common
-    // footgun). Max future is 28 days; past timestamps coerce to
-    // null (clear) so an admin pasting an old date doesn't end up
-    // with a nominally-set-but-already-expired row that looks active
-    // in the UI.
-    if (body.communicationDisabledUntil !== undefined) {
-      if (targetId === callerId) {
-        throw errors.badRequest('Cannot time yourself out');
-      }
-      await assertGuildPermission(guildId, callerId, Permissions.MODERATE_MEMBERS);
-      await assertCanManageMember(guildId, callerId, targetId);
-
-      let until: Date | null = null;
-      if (body.communicationDisabledUntil !== null) {
-        const parsed = new Date(body.communicationDisabledUntil);
-        if (Number.isNaN(parsed.getTime())) {
-          throw errors.badRequest('Invalid timeout timestamp');
-        }
-        const now = Date.now();
-        const max = now + 28 * 24 * 60 * 60 * 1000;
-        if (parsed.getTime() > max) {
-          throw errors.badRequest('Timeout cannot be more than 28 days in the future');
-        }
-        // Past timestamps → null (clear). An admin pasting an old date
-        // probably meant to clear, and rejecting feels pedantic.
-        until = parsed.getTime() > now ? parsed : null;
-      }
-
+    if (until !== undefined) {
       await members.setMemberTimeout({
         guildId,
         userId: targetId,
         actorId: callerId,
         until,
       });
+      if (until) await endCalls(guildId, targetId);
     }
 
     const updated = await members.getMemberDetailed(guildId, targetId);
@@ -1301,9 +1243,7 @@ guildsRouter.patch(
     // does not stop a moderator from raising a managed role to (or above)
     // their own top via body.position. Mirror the reorder-endpoint guard.
     if (body.position !== undefined) {
-      await assertTargetPositionsWithinCeiling(guildId, userId, [
-        { id: roleId, position: body.position },
-      ]);
+      assertBelow((await actorRoleRank(guildId, userId)).top, [body.position]);
     }
 
     if (body.permissions !== undefined) {
@@ -1413,25 +1353,7 @@ guildsRouter.patch(
           throw errors.forbidden('You cannot manage a role at or above your highest role');
         }
       }
-      // Caller must ALSO not be able to move any role to a TARGET
-      // position at or above their own top. Without this, a
-      // moderator at position 5 could reorder role X (currently at
-      // position 3 — manageable) to position 7, elevating X above
-      // themselves. After the reorder, members of X outrank the
-      // moderator and every role between 5 and 7, gaining ability
-      // to act on them. Effectively the moderator has promoted X's
-      // members above their own peers via the reorder backdoor.
-      // Owners and ADMINISTRATOR-bit holders have no hierarchy ceiling
-      // (assertTargetPositionsWithinCeiling's rule).
-      if (!rank.admin) {
-        for (const { position } of moved) {
-          if (position >= rank.top) {
-            throw errors.forbidden(
-              'You cannot move a role to a position at or above your highest role',
-            );
-          }
-        }
-      }
+      assertBelow(rank.top, moved.map((p) => p.position));
     }
     for (const role of await roles.reorderRoles(guildId, userId, positions)) {
       dispatch.guildRoleUpdate(toRole(role), guildId);
@@ -1474,17 +1396,17 @@ guildsRouter.put(
     if (targetId === callerId) throw errors.badRequest('You cannot ban yourself');
 
     await assertGuildPermission(guildId, callerId, Permissions.BAN_MEMBERS);
-    await assertCanManageMember(guildId, callerId, targetId);
+    await assertCanManageMember(guildId, callerId, targetId, true);
 
     const body = (c.req.valid('json') as { reason?: string | null } | undefined) ?? {};
-    await bans.banMember({
+    const gone = await bans.banMember({
       guildId,
       userId: targetId,
       actorId: callerId,
       reason: body.reason ?? null,
     });
 
-    await announceLeave(guildId, targetId);
+    for (const id of gone) await announceLeave(guildId, id);
     return c.json({ ok: true });
   },
 );
@@ -1616,7 +1538,7 @@ guildsRouter.delete(
     const { messageId: mid, emoji } = c.req.valid('query');
     const guildId = BigInt(gid);
     await assertGuildPermission(guildId, userId, Permissions.MANAGE_ROLES);
-    const removed = await reactionRolesSvc.deleteMapping({ guildId, messageId: BigInt(mid), emoji });
+    const removed = await reactionRolesSvc.deleteMapping({ guildId, messageId: BigInt(mid), emoji, actorId: userId });
     if (!removed) throw errors.notFound('Reaction role mapping');
     return c.json({ ok: true });
   },
@@ -1951,7 +1873,7 @@ const createReportSchema = z.object({
 // against the SAME target — without this, a member can iterate a
 // channel's history and file one report per message, flooding the
 // moderation queue and the open-count badge. Same shape and rationale
-// as friendRequestRl in routes/users.ts.
+// as limitFriendRequests in services/relationships.ts.
 const reportRl = new RateLimiter(10, 10 * 60_000, 'report-create');
 
 guildsRouter.post(
@@ -2137,14 +2059,14 @@ guildsRouter.patch(
       const targetId = report.targetUserId;
       if (targetId === null) throw errors.badRequest('This report has no user to ban');
       await assertGuildPermission(guildId, userId, Permissions.BAN_MEMBERS);
-      await assertCanManageMember(guildId, userId, targetId);
-      await bans.banMember({
+      await assertCanManageMember(guildId, userId, targetId, true);
+      const gone = await bans.banMember({
         guildId,
         userId: targetId,
         actorId: userId,
         reason: body.note ?? `Report ${reportId.toString()}`,
       });
-      await announceLeave(guildId, targetId);
+      for (const id of gone) await announceLeave(guildId, id);
     } else if (moderation === 'delete_message') {
       if (report.targetType !== 'message' || report.messageId === null) {
         throw errors.badRequest('This report is not about a message');
@@ -2380,7 +2302,8 @@ guildsRouter.put(
     const { getMemberState, getMemberDetailed } = await import('../services/members');
     const memberState = await getMemberState(guildId, userId);
     if (memberState === 'pending') throw errors.pendingAcknowledgment();
-    await roles.selfAssignRole({ guildId, userId, roleId });
+    await consumeOrThrow(memberRolesRl, userId);
+    if (!(await roles.selfAssignRole({ guildId, userId, roleId }))) return c.json({ ok: true });
     // A self-assignable role can carry channel VIEW_CHANNEL overrides —
     // refresh this user's gateway viewable-channel cache (emits
     // CHANNEL_CREATE for newly visible channels) or their connections
@@ -2414,7 +2337,8 @@ guildsRouter.delete(
     const { getMemberState, getMemberDetailed } = await import('../services/members');
     const memberState = await getMemberState(guildId, userId);
     if (memberState === 'pending') throw errors.pendingAcknowledgment();
-    await roles.selfRevokeRole({ guildId, userId, roleId });
+    await consumeOrThrow(memberRolesRl, userId);
+    if (!(await roles.selfRevokeRole({ guildId, userId, roleId }))) return c.json({ ok: true });
     // Mirror of the self-assign path: dropping the role may hide channels
     // — refresh the cache so events stop flowing (and CHANNEL_DELETE is
     // emitted) immediately rather than on reconnect.

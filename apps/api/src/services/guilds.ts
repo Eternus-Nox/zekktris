@@ -20,7 +20,8 @@ import { nextSnowflake } from '../snowflake';
 import { errors } from '../errors';
 import { log } from '../log';
 import { writeAudit } from './audit';
-import { purgeMemberGuildState } from './members';
+import { isCurrentlyBanned } from './instanceBans';
+import { endMembership } from './members';
 import { DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
 import { EVERYONE_ROLE_NAME } from '@zekktris/shared/constants';
 
@@ -386,11 +387,8 @@ export async function transferGuildOwnership(
   guildId: bigint,
   currentOwnerId: bigint,
   newOwnerId: bigint,
-): Promise<void> {
-  if (currentOwnerId === newOwnerId) {
-    throw errors.badRequest('You already own this guild');
-  }
-  await db.transaction(async (tx) => {
+): Promise<{ wasTimedOut: boolean }> {
+  return db.transaction(async (tx) => {
     const guildRow = await tx
       .select({ ownerId: schema.guilds.ownerId })
       .from(schema.guilds)
@@ -401,25 +399,35 @@ export async function transferGuildOwnership(
     if (guildRow[0].ownerId !== currentOwnerId) {
       throw errors.forbidden('Only the current owner can transfer the guild');
     }
+    if (currentOwnerId === newOwnerId) {
+      throw errors.badRequest('You already own this guild');
+    }
 
-    const newMember = await tx
-      .select({ userId: schema.guildMembers.userId })
-      .from(schema.guildMembers)
-      .where(
-        and(eq(schema.guildMembers.guildId, guildId), eq(schema.guildMembers.userId, newOwnerId)),
-      )
+    const { guildMembers: m, users: u } = schema;
+    const membership = and(eq(m.guildId, guildId), eq(m.userId, newOwnerId));
+    const [newOwner] = await tx
+      .select({ until: m.communicationDisabledUntil, isBot: u.isBot, bannedAt: u.bannedAt, bannedUntil: u.bannedUntil, deletedAt: u.deletedAt })
+      .from(m)
+      .innerJoin(u, eq(u.id, m.userId))
+      .where(membership)
       .limit(1)
       // They can't leave, or be thrown out, until it is theirs; then
-      // purgeMemberGuildState refuses it.
-      .for('share');
-    if (!newMember[0]) {
+      // endMembership refuses it.
+      .for('no key update', { of: m });
+    if (!newOwner) {
       throw errors.badRequest('New owner must already be a member of the guild');
+    }
+    // Nobody could do anything in it, or hand it on.
+    if (newOwner.isBot || newOwner.deletedAt !== null || isCurrentlyBanned(newOwner)) {
+      throw errors.badRequest('This account can’t own a server');
     }
 
     await tx
       .update(schema.guilds)
       .set({ ownerId: newOwnerId, updatedAt: new Date() })
       .where(eq(schema.guilds.id, guildId));
+    // Nobody but the owner could lift it, and nobody does it for themselves.
+    if (newOwner.until) await tx.update(m).set({ communicationDisabledUntil: null }).where(membership);
 
     await writeAudit({
       tx,
@@ -429,6 +437,7 @@ export async function transferGuildOwnership(
       targetType: 'member',
       targetId: newOwnerId,
     });
+    return { wasTimedOut: newOwner.until !== null };
   });
 }
 
@@ -446,17 +455,7 @@ export async function leaveGuild(guildId: bigint, userId: bigint): Promise<void>
   }
 
   await db.transaction(async (tx) => {
-    const result = await tx
-      .delete(schema.guildMembers)
-      .where(and(eq(schema.guildMembers.guildId, guildId), eq(schema.guildMembers.userId, userId)))
-      .returning({ userId: schema.guildMembers.userId });
-
-    if (result.length === 0) throw errors.notFound('Membership');
-
-    // Clear the leaver's role rows AND member-target channel overrides (neither
-    // cascades off guild_members) so a later rejoin can't silently restore
-    // their old roles or explicit channel access.
-    await purgeMemberGuildState(tx, guildId, userId);
+    if (!(await endMembership(tx, guildId, userId))) throw errors.notFound('Membership');
 
     await writeAudit({
       tx,

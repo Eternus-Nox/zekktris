@@ -88,6 +88,13 @@ describe.runIf(dbReady)('off the stage', () => {
           deny: P.VIEW_CHANNEL.toString(),
         }),
     ],
+    [
+      'who is timed out',
+      (s) =>
+        request('PATCH', `/guilds/${s.guildId}/members/${s.speaker}`, s.owner, {
+          communicationDisabledUntil: new Date(Date.now() + 60_000).toISOString(),
+        }),
+    ],
     ['muted or banned by staff', (s) => voice.silencePersonAndBots(s.speaker)],
   ];
   it.each(one)('somebody %s, and nobody else', async (_how, act) => {
@@ -113,11 +120,11 @@ describe.runIf(dbReady)('off the stage', () => {
     const s = await stage();
     const late = await createUser();
     await addMember(s.guildId, late);
-    const look = permissions.listViewableGuildChannelIdsForUsers;
-    vi.spyOn(permissions, 'listViewableGuildChannelIdsForUsers').mockImplementationOnce(async (...args) => {
-      const seen = await look(...args);
+    const look = permissions.rightsWhereTheyAre;
+    vi.spyOn(permissions, 'rightsWhereTheyAre').mockImplementationOnce(async (...args) => {
+      const found = await look(...args);
       await db.insert(schema.stageParticipants).values({ channelId: s.channelId, userId: late });
-      return seen;
+      return found;
     });
     await applyGuildPermissionChange({ guildId: s.guildId });
     expect((await seats(s.channelId)).sort()).toEqual([s.speaker, s.listener, late].sort());

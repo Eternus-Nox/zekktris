@@ -3610,20 +3610,34 @@ struct PasskeysSheet: View {
     private enum PwAction { case add; case remove(String) }
     @State private var pwAction: PwAction?
     @State private var pwInput = ""
+    /// Adding one takes a two-factor code as well.
+    @State private var needsCode = false
+    @State private var codeInput = ""
+
+    private var asksCode: Bool {
+        if case .add? = pwAction { needsCode } else { false }
+    }
+
+    private func load() async {
+        guard let list = await session.loadPasskeys() else { return }
+        passkeys = list.passkeys
+        needsCode = list.requires2FA == true
+    }
 
     private func runStepUp() {
         let pw = pwInput
+        let code = codeInput.trimmingCharacters(in: .whitespaces)
         let action = pwAction
         pwInput = ""
+        codeInput = ""
         pwAction = nil
         guard !pw.isEmpty, let action else { return }
         Task {
             switch action {
             case .add:
                 adding = true
-                if await session.registerPasskey(currentPassword: pw) {
-                    passkeys = await session.loadPasskeys()
-                }
+                _ = await session.registerPasskey(currentPassword: pw, code: code.isEmpty ? nil : code)
+                await load() // also when it failed: two-factor may be on since
                 adding = false
             case .remove(let id):
                 if await session.deletePasskey(id, currentPassword: pw) {
@@ -3672,6 +3686,7 @@ struct PasskeysSheet: View {
 
                     Button {
                         pwInput = ""
+                        codeInput = ""
                         pwAction = .add
                     } label: {
                         HStack(spacing: 8) {
@@ -3697,12 +3712,17 @@ struct PasskeysSheet: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button { dismiss() } label: { Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(Theme.ink2).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Close") } }
             .alert("Confirm it's you", isPresented: Binding(get: { pwAction != nil }, set: { if !$0 { pwAction = nil; pwInput = "" } })) {
                 SecureField("Account password", text: $pwInput)
+                if asksCode {
+                    TextField("Two-factor or recovery code", text: $codeInput)
+                        .keyboardType(.numbersAndPunctuation)
+                        .textContentType(.oneTimeCode)
+                }
                 Button("Cancel", role: .cancel) { pwAction = nil; pwInput = "" }
                 Button("Confirm") { runStepUp() }
             } message: {
-                Text("Enter your account password to continue.")
+                Text(asksCode ? "Enter your account password and a two-factor code to continue." : "Enter your account password to continue.")
             }
-            .task { passkeys = await session.loadPasskeys(); loading = false }
+            .task { await load(); loading = false }
         }
     }
 }

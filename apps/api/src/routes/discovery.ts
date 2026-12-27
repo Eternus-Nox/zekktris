@@ -23,10 +23,8 @@ import { RateLimiter } from '../lib/rateLimit';
 import { snowflakeSchema } from '../lib/validation';
 import { toGuild } from '../lib/dto';
 import * as discovery from '../services/discovery';
-import { announceJoin, limitJoins } from '../services/joins';
+import { announceJoin, landingChannel, limitJoins } from '../services/joins';
 import * as guilds from '../services/guilds';
-import { db, schema } from '../db';
-import { and, eq, asc, isNull } from 'drizzle-orm';
 import * as dispatch from '../gateway/dispatch';
 
 export const discoveryRouter = new Hono();
@@ -91,29 +89,13 @@ discoveryRouter.post(
     await limitJoins(userId);
     const result = await discovery.joinPublic({ guildId, userId });
 
-    // Find a channel to land the user on. Pick the first text channel
-    // by position (the same heuristic as invite-accept). If there are
-    // no text channels we still return success without a channel id —
-    // the client will land on the empty-state.
-    const channelRows = await db
-      .select({ id: schema.channels.id })
-      .from(schema.channels)
-      .where(
-        and(
-          eq(schema.channels.guildId, guildId),
-          eq(schema.channels.type, 'guild_text'),
-          isNull(schema.channels.deletedAt),
-        ),
-      )
-      .orderBy(asc(schema.channels.position), asc(schema.channels.id))
-      .limit(1);
-    const landingChannelId = channelRows[0]?.id ?? null;
-
     if (!result.alreadyMember) await announceJoin(guildId, userId);
 
+    // Null if they see no text channel: the client lands on the empty-state.
+    const landing = await landingChannel(guildId, userId);
     return c.json({
       guildId: guildId.toString(),
-      channelId: landingChannelId?.toString() ?? null,
+      channelId: landing?.toString() ?? null,
       alreadyMember: result.alreadyMember,
     });
   },

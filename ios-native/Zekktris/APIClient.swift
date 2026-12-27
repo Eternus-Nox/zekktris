@@ -1886,16 +1886,18 @@ extension APIClient {
     func passkeyRegisterOptions() async throws -> PasskeyRegisterOptions {
         try await send("POST", "/auth/passkey/register/options")
     }
-    func passkeyRegisterVerify(challengeId: String, response: [String: Any], deviceName: String?, currentPassword: String) async throws {
+    /// `code`: a two-factor or recovery code, for an account with two-factor on.
+    func passkeyRegisterVerify(
+        challengeId: String, response: [String: Any], deviceName: String?, currentPassword: String, code: String?,
+    ) async throws {
         var obj: [String: Any] = ["challengeId": challengeId, "response": response, "currentPassword": currentPassword]
         if let deviceName { obj["deviceName"] = deviceName }
+        if let code { obj["code"] = code }
         let body = try JSONSerialization.data(withJSONObject: obj)
         try await sendVoid("POST", "/auth/passkey/register/verify", bodyData: body)
     }
-    func listPasskeys() async throws -> [PasskeyInfo] {
-        struct Wrap: Codable { let passkeys: [PasskeyInfo] }
-        let w: Wrap = try await send("GET", "/auth/passkey")
-        return w.passkeys
+    func listPasskeys() async throws -> PasskeyList {
+        try await send("GET", "/auth/passkey")
     }
     /// Step-up: removing a login factor requires the account password.
     func deletePasskey(id: String, currentPassword: String) async throws {

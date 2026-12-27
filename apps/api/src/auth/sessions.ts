@@ -311,6 +311,13 @@ export type RefreshReuseVerdict =
   | { kind: 'theft'; sessionId: bigint };
 
 /**
+ * Shape of a token this server issues: base64url of 32 random bytes, so
+ * unpadded, 43 characters. Anything else can't be one of ours and isn't looked
+ * for: the lookup has no index, and whoever isn't signed in can ask for it.
+ */
+const REFRESH_TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+
+/**
  * Refresh-token reuse detection. Given a presented token that did NOT match any
  * active session's CURRENT hash, decide whether it matches a session's
  * PREVIOUS (rotated-away) hash — i.e. a superseded token is being replayed —
@@ -322,6 +329,7 @@ export type RefreshReuseVerdict =
 export async function detectRefreshTokenReuse(
   token: string,
 ): Promise<RefreshReuseVerdict | null> {
+  if (!REFRESH_TOKEN_SHAPE.test(token)) return null;
   const hash = hashRefreshToken(token);
   const rows = await db
     .select({ id: schema.sessions.id, lastUsedAt: schema.sessions.lastUsedAt })
@@ -385,14 +393,20 @@ export async function revokeAllUserSessions(
 ): Promise<void> {
   const conditions = [eq(schema.sessions.userId, userId), isNull(schema.sessions.revokedAt)];
   if (except) conditions.push(ne(schema.sessions.id, except.sessionId));
-  const revoked = await db
-    .update(schema.sessions)
-    .set({ revokedAt: new Date() })
-    .where(and(...conditions))
-    .returning({ id: schema.sessions.id });
-  // Blacklist exactly the sessions we just revoked so their live access tokens
-  // stop working on REST right away (mirrors revokeSession).
-  await Promise.all(revoked.map((r) => blacklistSession(r.id)));
+  // Twice, as one of them may let another device in at this moment (a
+  // quick-login code, an approval). The first look doesn't see that session yet,
+  // but the second does; or it begins after that, and finds that the one which
+  // let it in has ended (signIn in routes/auth.ts).
+  for (let look = 0; look < 2; look++) {
+    const revoked = await db
+      .update(schema.sessions)
+      .set({ revokedAt: new Date() })
+      .where(and(...conditions))
+      .returning({ id: schema.sessions.id });
+    // Blacklist exactly the sessions we just revoked so their live access tokens
+    // stop working on REST right away (mirrors revokeSession).
+    await Promise.all(revoked.map((r) => blacklistSession(r.id)));
+  }
   await cancelWhatSessionsLeft(userId);
   // After the revoke has committed, as in revokeSession. Run even when nothing
   // was left to revoke, so a retry finishes the job.
@@ -431,7 +445,7 @@ export async function listUserSessions(userId: bigint): Promise<Session[]> {
         gt(schema.sessions.expiresAt, new Date()),
       ),
     )
-    .orderBy(desc(schema.sessions.lastUsedAt));
+    .orderBy(desc(schema.sessions.lastUsedAt), desc(schema.sessions.id));
 }
 
 /** Find one session by id (used to validate "current" flag and ownership). */

@@ -12,13 +12,13 @@ import { codedError } from '../lib/clientCodes';
 import { validate } from '../lib/validate';
 import { z } from 'zod';
 import { and, desc, eq, gt, isNull } from 'drizzle-orm';
-import { db, schema, isUniqueViolation } from '../db';
+import { db, schema, isUniqueViolation, takenOfAccount } from '../db';
 import { isCurrentlyBanned } from '../services/instanceBans';
 import { errors } from '../errors';
 import { log } from '../log';
 import { nextSnowflake } from '../snowflake';
 import { hashPassword, verifyPassword } from '../auth/passwords';
-import { assertStepUpPassword } from '../auth/stepUp';
+import { assertStepUp, assertStepUpPassword } from '../auth/stepUp';
 import { signAccessToken, signIntentToken } from '../auth/tokens';
 import * as twoFactor from '../services/twoFactor';
 import {
@@ -49,6 +49,7 @@ import {
   requireSessionId,
   requireHumanSession,
   assertSessionLive,
+  isSessionLive,
 } from '../auth/middleware';
 import { isReservedEmailDomain, snowflakeSchema } from '../lib/validation';
 import {
@@ -153,16 +154,36 @@ async function endSessionOfCookie(c: Context): Promise<boolean> {
  * heard of it yet, their session ends with that: its cookie, by which it could
  * still be ended, is replaced. (Not without being told: Safari gives a copy of
  * its cookie to a web app that is put on the Home Screen, and stays signed in.)
+ *
+ * `user` is as we found them when they showed who they are. `by` is the session
+ * whose word let them in here, if it was one.
  */
-async function signIn(c: Context, userId: bigint): Promise<string> {
+async function signIn(c: Context, user: typeof schema.users.$inferSelect, by: bigint | null = null): Promise<string> {
   if (c.req.header(ENDED_SESSION) !== undefined) await endSessionOfCookie(c);
   const { session, refreshToken } = await createSession({
-    userId,
+    userId: user.id,
     userAgent: getUserAgent(c),
     ipAddress: getClientIp(c),
   });
+  // Whoever shuts them out ends all of their sessions, if need be after another
+  // password or a ban. Either they find this one as well, or we find what they
+  // did. The password alone doesn't say it: with the word of another session it
+  // is read after that was given, and it can stay the same.
+  const [now] = await db
+    .select()
+    .from(schema.users)
+    .where(and(eq(schema.users.id, user.id), isNull(schema.users.deletedAt)));
+  if (
+    !now ||
+    now.passwordHash !== user.passwordHash ||
+    isCurrentlyBanned(now) ||
+    (by !== null && !(await isSessionLive(user.id, by)))
+  ) {
+    await revokeSession(session.id);
+    throw errors.invalidCredentials();
+  }
   setRefreshCookie(c, refreshToken);
-  return signAccessToken({ userId, sessionId: session.id });
+  return signAccessToken({ userId: user.id, sessionId: session.id });
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -218,9 +239,9 @@ authRouter.post('/register', validate('json', registerSchema), async (c) => {
   // registration is closed/invite-only).
   await gateSignup({ email: body.email, code: body.code });
 
-  // Identity fields must not contain vulgar words (blocked OR watch) — a
-  // username / display name is visible next to everything the user does.
-  {
+  try {
+    // Identity fields must not contain vulgar words (blocked OR watch) — a
+    // username / display name is visible next to everything the user does.
     const { containsListedWord } = await import('../services/security');
     if (await containsListedWord(body.username)) {
       throw errors.badRequest('That username contains a word that isn’t allowed.');
@@ -228,13 +249,10 @@ authRouter.post('/register', validate('json', registerSchema), async (c) => {
     if (await containsListedWord(body.displayName)) {
       throw errors.badRequest('That display name contains a word that isn’t allowed.');
     }
-  }
 
-  // Insert; rely on DB unique constraints to detect duplicates atomically.
-  const passwordHash = await hashPassword(body.password);
-  const id = nextSnowflake();
-
-  try {
+    // Insert; rely on DB unique constraints to detect duplicates atomically.
+    const passwordHash = await hashPassword(body.password);
+    const id = nextSnowflake();
     const [user] = await db
       .insert(schema.users)
       .values({
@@ -291,7 +309,7 @@ authRouter.post('/register', validate('json', registerSchema), async (c) => {
       if (await promoteIfBootstrapAdmin(user.id)) verifiedUser = { ...verifiedUser, isAdmin: true };
     }
 
-    const accessToken = await signIn(c, user.id);
+    const accessToken = await signIn(c, user);
     log.info('user registered', { userId: user.id.toString(), username: user.username });
 
     return c.json(
@@ -304,19 +322,16 @@ authRouter.post('/register', validate('json', registerSchema), async (c) => {
     );
   } catch (err: unknown) {
     // Registration failed after gateSignup consumed an invite-code use —
-    // refund it so a failed attempt (duplicate email/username) doesn't
-    // permanently burn a redemption. Best-effort; see refundSignupCode.
+    // refund it so a failed attempt (duplicate email/username, a word that
+    // isn't allowed) doesn't permanently burn a redemption. Best-effort; see
+    // refundSignupCode.
     if (env.ALLOW_REGISTRATION === 'invite-only' && body.code) {
       await refundSignupCode(body.code).catch(() => undefined);
     }
-    // Postgres unique violation = 23505. Different message for email vs username
-    // makes the form UX nicer.
-    if (isUniqueViolation(err)) {
-      const detail = (err as { detail?: string }).detail ?? '';
-      if (detail.includes('email')) throw errors.conflict('Email is already registered');
-      if (detail.includes('username')) throw errors.conflict('Username is already taken');
-      throw errors.conflict('Account already exists');
-    }
+    // Different message for email vs username makes the form UX nicer.
+    const taken = takenOfAccount(err);
+    if (taken === 'email') throw errors.conflict('Email is already registered');
+    if (taken === 'username') throw errors.conflict('Username is already taken');
     throw err;
   }
 });
@@ -416,7 +431,7 @@ authRouter.post('/login', validate('json', loginSchema), async (c) => {
   // doesn't lock themselves out by mistyping a few times.
   await loginByEmail.reset(body.email);
 
-  const accessToken = await signIn(c, user.id);
+  const accessToken = await signIn(c, user);
   log.info('user login', { userId: user.id.toString() });
 
   return c.json({
@@ -471,13 +486,17 @@ authRouter.post('/login', validate('json', loginSchema), async (c) => {
 // @deprecated use POST /auth/device-login/start + /approve.
 authRouter.post('/quick-login/create', requireAuth, requireHumanSession, async (c) => {
   const userId = requireUserId(c);
+  const sessionId = requireSessionId(c);
   const rl = await quickLoginCreateByUser.consume(userId.toString());
   if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
   // A code logs a new device in, so a session revoked a moment ago (a reset,
   // log out everywhere) must not mint one: the Bearer path doesn't read the
   // session row and the blacklist fails open.
-  await assertSessionLive(userId, requireSessionId(c));
-  const { code, expiresIn } = await quickLoginStore.create(userId.toString());
+  await assertSessionLive(userId, sessionId);
+  const { code, expiresIn } = await quickLoginStore.create({
+    userId: userId.toString(),
+    sessionId: sessionId.toString(),
+  });
   // Never log the code — it's a bearer login credential.
   return c.json({ code, expiresIn });
 });
@@ -506,13 +525,13 @@ authRouter.post(
     // Manual entry may include spaces; the QR delivers bare digits. Strip
     // whitespace only (don't strip other chars — that could corrupt the code).
     const code = c.req.valid('json').code.replace(/\s+/g, '');
-    const userIdStr = code ? await quickLoginStore.consume(code) : null;
-    if (!userIdStr) throw errors.badRequest('That code is invalid or has expired.');
+    const minter = code ? await quickLoginStore.consume(code) : null;
+    if (!minter) throw errors.badRequest('That code is invalid or has expired.');
 
     const [user] = await db
       .select()
       .from(schema.users)
-      .where(and(eq(schema.users.id, BigInt(userIdStr)), isNull(schema.users.deletedAt)))
+      .where(and(eq(schema.users.id, BigInt(minter.userId)), isNull(schema.users.deletedAt)))
       .limit(1);
     if (!user) throw errors.badRequest('That code is invalid or has expired.');
     // Re-check ban AFTER loading the user so a just-banned account can't be
@@ -520,8 +539,14 @@ authRouter.post(
     if (isCurrentlyBanned(user)) {
       throw errors.forbidden('This account has been disabled');
     }
+    // As in /device-login/poll: the session that minted the code must still be
+    // live. Whoever ended it doesn't want what it lets in.
+    const by = minter.sessionId === null ? null : BigInt(minter.sessionId);
+    if (by !== null && !(await isSessionLive(user.id, by))) {
+      throw errors.badRequest('That code is invalid or has expired.');
+    }
 
-    const accessToken = await signIn(c, user.id);
+    const accessToken = await signIn(c, user, by);
     log.info('quick-login redeemed', { userId: user.id.toString() });
     return c.json({
       user: toSelfUser(user),
@@ -633,15 +658,12 @@ authRouter.post(
     // The session that approved must still be live: a password reset or log
     // out everywhere since the approval voids the grant along with it, so a
     // device approved before either can't sign in after it.
-    if (result.approverSessionId !== null) {
-      try {
-        await assertSessionLive(user.id, BigInt(result.approverSessionId));
-      } catch {
-        throw errors.badRequest('That request is no longer valid.');
-      }
+    const by = result.approverSessionId === null ? null : BigInt(result.approverSessionId);
+    if (by !== null && !(await isSessionLive(user.id, by))) {
+      throw errors.badRequest('That request is no longer valid.');
     }
 
-    const accessToken = await signIn(c, user.id);
+    const accessToken = await signIn(c, user, by);
     log.info('device-login approved session issued', { userId: user.id.toString() });
     return c.json({
       status: 'approved' as const,
@@ -814,15 +836,6 @@ async function refreshSubjectBlocked(userId: bigint): Promise<boolean> {
 }
 
 /**
- * Shape of a token this server issues: base64url of 32 random bytes, so
- * unpadded, 43 characters. Used only to skip the reuse scan for values that
- * cannot possibly be ours (see the note on the scan below) — never to reject a
- * token, so a differently-shaped token from some past format still gets its
- * normal indexed lookup and behaves exactly as before.
- */
-const REFRESH_TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
-
-/**
  * On rate-limiting this endpoint (deliberately NOT done):
  *
  * /refresh is unauthenticated in the middleware sense — anyone can POST a
@@ -836,7 +849,7 @@ const REFRESH_TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
  * exactly the mass-logout this pass exists to stop. Limiting per refresh-cookie
  * value protects nothing, since an attacker just varies the cookie.
  *
- * The cheap, no-lockout mitigations instead: the shape guard above keeps
+ * The cheap, no-lockout mitigations instead: REFRESH_TOKEN_SHAPE keeps
  * garbage cookies from ever reaching the scan (they cost one indexed lookup),
  * and the client ladder is jittered so tabs don't align. The real fix is an
  * index on `sessions.previous_refresh_token_hash` — a migration, so it is
@@ -865,10 +878,8 @@ authRouter.post('/refresh', async (c) => {
   if (!session) {
     // The token didn't match any active session's CURRENT hash. Before we
     // treat it as a benign expired/unknown token, check whether it's a
-    // SUPERSEDED token being replayed (reuse detection). Skipped for values
-    // that can't be one of ours: they'd match nothing, and the scan is the
-    // expensive part of this endpoint.
-    const reuse = REFRESH_TOKEN_SHAPE.test(token) ? await detectRefreshTokenReuse(token) : null;
+    // SUPERSEDED token being replayed (reuse detection).
+    const reuse = await detectRefreshTokenReuse(token);
     if (reuse?.kind === 'concurrent') {
       // Benign: a second tab lost the rotation race, or this is a retry of a
       // refresh whose response never arrived. The session is healthy, so bail
@@ -1758,11 +1769,7 @@ authRouter.post(
     if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
 
     const [user] = await db
-      .select({
-        email: schema.users.email,
-        emailVerified: schema.users.emailVerified,
-        totpEnabled: schema.users.totpEnabled,
-      })
+      .select({ email: schema.users.email, emailVerified: schema.users.emailVerified })
       .from(schema.users)
       .where(eq(schema.users.id, userId))
       .limit(1);
@@ -1772,15 +1779,7 @@ authRouter.post(
       throw errors.badRequest('This account is already verified; change your email in settings.');
     }
 
-    // The password (shared per-user step-up budget), then the second factor:
-    // the same checks, in the same order, with the same errors as deleting
-    // the account (DELETE /users/@me), so a wrong password never says whether
-    // 2FA is on. A recovery code is accepted, and used up.
-    await assertStepUpPassword(userId, currentPassword);
-    if (user.totpEnabled) {
-      if (!code) throw errors.badRequest('A two-factor code is required', { requires2FA: true });
-      if (!(await twoFactor.verifyForLogin({ userId, code }))) throw errors.invalidCredentials();
-    }
+    await assertStepUp(userId, currentPassword, code);
 
     // No-op when unchanged — still re-send so a user who just mistyped can
     // retry the same address without an error.
@@ -1872,6 +1871,8 @@ const passkeyRegVerifySchema = z.object({
   // options endpoint writes to the same challenge store — a challenge minted
   // there could otherwise be redeemed at an ungated verify to bypass /options.
   currentPassword: z.string().min(1).max(1024),
+  // With 2FA on, a code as well: a passkey signs in without one from then on.
+  code: z.string().trim().min(1).max(32).optional(),
 });
 const passkeyLoginVerifySchema = z.object({
   challengeId: z.string().min(1).max(64),
@@ -1901,9 +1902,9 @@ authRouter.post('/passkey/register/options', requireAuth, requireHumanSession, a
 authRouter.post('/passkey/register/verify', requireAuth, requireHumanSession, validate('json', passkeyRegVerifySchema), async (c) => {
   const userId = requireUserId(c);
   const body = c.req.valid('json');
-  // Re-verify the password before consuming the single-use challenge, so a
-  // wrong password doesn't burn the ceremony.
-  await assertStepUpPassword(userId, body.currentPassword);
+  // Before consuming the single-use challenge, so a wrong password or code
+  // doesn't burn the ceremony.
+  const checked = await assertStepUp(userId, body.currentPassword, body.code);
   const challenge = await challengeStore.take(body.challengeId);
   if (!challenge) throw errors.badRequest('Passkey challenge expired — please try again.');
   let passkey;
@@ -1915,15 +1916,25 @@ authRouter.post('/passkey/register/verify', requireAuth, requireHumanSession, va
     throw errors.badRequest('Could not verify the passkey.');
   }
   try {
-    await db.insert(schema.webauthnCredentials).values({
-      id: nextSnowflake(),
-      userId,
-      credentialId: passkey.credentialId,
-      publicKey: passkey.publicKey,
-      counter: passkey.counter,
-      transports: passkey.transports ? JSON.stringify(passkey.transports) : null,
-      deviceName: body.deviceName || null,
-      backedUp: passkey.backedUp,
+    await db.transaction(async (tx) => {
+      // A reset by mail may have taken all passkeys away in the meantime. This
+      // one would slip in behind it.
+      const [account] = await tx
+        .select({ passwordHash: schema.users.passwordHash })
+        .from(schema.users)
+        .where(eq(schema.users.id, userId))
+        .for('update');
+      if (account?.passwordHash !== checked) throw errors.invalidCredentials();
+      await tx.insert(schema.webauthnCredentials).values({
+        id: nextSnowflake(),
+        userId,
+        credentialId: passkey.credentialId,
+        publicKey: passkey.publicKey,
+        counter: passkey.counter,
+        transports: passkey.transports ? JSON.stringify(passkey.transports) : null,
+        deviceName: body.deviceName || null,
+        backedUp: passkey.backedUp,
+      });
     });
   } catch (e) {
     if (isUniqueViolation(e)) throw errors.conflict('That passkey is already registered.');
@@ -1963,12 +1974,16 @@ authRouter.post('/passkey/login/verify', validate('json', passkeyLoginVerifySche
   const credentialId = body.response.id;
   if (!isCredentialId(credentialId)) throw errors.badRequest('Malformed passkey response.');
 
-  const [cred] = await db
-    .select()
+  // Both at once: whoever takes a passkey away by a reset sets another password
+  // with that, and signIn compares with the one from before.
+  const [found] = await db
+    .select({ cred: schema.webauthnCredentials, user: schema.users })
     .from(schema.webauthnCredentials)
+    .innerJoin(schema.users, eq(schema.users.id, schema.webauthnCredentials.userId))
     .where(eq(schema.webauthnCredentials.credentialId, credentialId))
     .limit(1);
-  if (!cred) throw errors.invalidCredentials();
+  if (!found) throw errors.invalidCredentials();
+  const { cred, user } = found;
 
   const challenge = await challengeStore.take(body.challengeId);
   if (!challenge) throw errors.badRequest('Passkey challenge expired — please try again.');
@@ -1991,12 +2006,11 @@ authRouter.post('/passkey/login/verify', validate('json', passkeyLoginVerifySche
     .set({ counter, lastUsedAt: new Date() })
     .where(eq(schema.webauthnCredentials.id, cred.id));
 
-  const [user] = await db.select().from(schema.users).where(eq(schema.users.id, cred.userId)).limit(1);
   // Use isCurrentlyBanned (not raw bannedAt) so an EXPIRED timed ban doesn't
   // wrongly block passkey login — matches /login + /quick-login/redeem.
-  if (!user || user.deletedAt || isCurrentlyBanned(user)) throw errors.invalidCredentials();
+  if (user.deletedAt || isCurrentlyBanned(user)) throw errors.invalidCredentials();
 
-  const accessToken = await signIn(c, user.id);
+  const accessToken = await signIn(c, user);
   return c.json({ user: toSelfUser(user), accessToken, expiresIn: env.ACCESS_TOKEN_TTL_SECONDS });
 });
 
@@ -2014,7 +2028,13 @@ authRouter.get('/passkey', requireAuth, requireHumanSession, async (c) => {
     .from(schema.webauthnCredentials)
     .where(eq(schema.webauthnCredentials.userId, userId))
     .orderBy(desc(schema.webauthnCredentials.createdAt));
+  const [user] = await db
+    .select({ totpEnabled: schema.users.totpEnabled })
+    .from(schema.users)
+    .where(eq(schema.users.id, userId));
   return c.json({
+    /** Whether adding one takes a two-factor code besides the password. */
+    requires2FA: user?.totpEnabled === true,
     passkeys: rows.map((r) => ({
       id: r.id.toString(),
       deviceName: r.deviceName,

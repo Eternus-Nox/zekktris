@@ -243,10 +243,11 @@ export async function dropSubscriptionOfEndedSession(reg: {
   const subs = schema.pushSubscriptions;
   const t = schema.droppedPushEndpoints;
   const now = new Date();
+  // First and by itself: what counts is that it goes, as in dropSubscriptions.
+  await db.delete(subs).where(and(eq(subs.id, reg.id), eq(subs.sessionId, reg.sessionId)));
   await db.transaction(async (tx) => {
     // Gone meanwhile: nobody to remember it for (its rows went with it).
     if (!(await holdAccount(tx, reg.userId))) return;
-    await tx.delete(subs).where(and(eq(subs.id, reg.id), eq(subs.sessionId, reg.sessionId)));
     await tx
       .insert(t)
       .values({ userId: reg.userId, endpointHash: pushEndpointHash(reg.endpoint), droppedAt: now })

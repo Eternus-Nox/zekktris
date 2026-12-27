@@ -173,8 +173,9 @@ export function messageCollapseId(messageId: bigint): string {
   return `msg-${messageId.toString()}`;
 }
 
+/** Not in the middle of an emoji: half of one is no text. */
 function truncate(text: string, max: number): string {
-  return text.length > max ? text.slice(0, max - 1) + '…' : text;
+  return text.length > max ? text.slice(0, max - 1).replace(/[\ud800-\udbff]$/, '') + '…' : text;
 }
 
 /**

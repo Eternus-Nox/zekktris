@@ -30,16 +30,17 @@
  *     for up to ~90 seconds (±1 step) and we do not persist a
  *     last-used step. True single-use would need a per-user
  *     `totp_last_step` column checked on verify.
- *   - Recovery codes are sha256-hashed at rest. Hashing is fine
- *     here (not bcrypt) because the codes ARE random 80-bit
- *     secrets — pre-image attacks on sha256 of an 80-bit secret
- *     are not feasible.
+ *   - Recovery codes are random and stored as their sha256, itself
+ *     encrypted (lib/fieldCrypto). They have 80 bits, which nobody
+ *     tries out. Those made before December 2026 have 50: a copy of
+ *     the database alone would be enough to find them in days, so
+ *     the encryption is what protects them.
  */
 import { createHmac, randomBytes, createHash } from 'node:crypto';
-import { and, eq, isNull, or, lt } from 'drizzle-orm';
+import { and, eq, isNull, or, lt, notLike } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
-import { encryptField, decryptField } from '../lib/fieldCrypto';
+import { encryptField, decryptField, isFieldEncryptionEnabled } from '../lib/fieldCrypto';
 
 // ───────────────────────────────────────────────────────────────────────────
 // base32 (RFC 4648, lowercase output, padding stripped — what authenticator
@@ -209,17 +210,13 @@ export function buildOtpAuthUri(opts: {
 
 const RECOVERY_CODE_COUNT = 10;
 
-/** Generate a batch of recovery codes. Each code is 10 base32 chars
-    (50 bits of entropy) split into two groups of 5 for readability:
-    `H7FQ4-K9PXR`. The plaintext list is returned to the caller so it
-    can be shown to the user once; we persist only the sha256 hashes. */
+/** Generate a batch of recovery codes: 80 bits each, in groups of 4
+    letters and digits (`H7FQ-4K9P-XRMA-2WTC`). The plaintext list is
+    returned to the caller so it can be shown to the user once. */
 export function generateRecoveryCodes(): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < RECOVERY_CODE_COUNT; i++) {
-    const raw = base32Encode(randomBytes(8)).slice(0, 10);
-    out.push(`${raw.slice(0, 5)}-${raw.slice(5)}`);
-  }
-  return out;
+  return Array.from({ length: RECOVERY_CODE_COUNT }, () =>
+    base32Encode(randomBytes(10)).match(/.{4}/g)!.join('-'),
+  );
 }
 
 function hashRecoveryCode(code: string): string {
@@ -232,19 +229,19 @@ function hashRecoveryCode(code: string): string {
 }
 
 /** Store a fresh batch of recovery codes for a user, replacing any
-    existing ones. Plaintexts are returned to the caller; only the
-    sha256 hashes are written to the database. */
+    existing ones. */
 export async function persistRecoveryCodes(
   userId: bigint,
   plaintext: string[],
+  within: Pick<typeof db, 'transaction'> = db,
 ): Promise<void> {
-  await db.transaction(async (tx) => {
+  await within.transaction(async (tx) => {
     await tx.delete(schema.userRecoveryCodes).where(eq(schema.userRecoveryCodes.userId, userId));
     if (plaintext.length === 0) return;
     await tx.insert(schema.userRecoveryCodes).values(
       plaintext.map((p) => ({
         userId,
-        codeHash: hashRecoveryCode(p),
+        codeHash: encryptField(hashRecoveryCode(p)),
         usedAt: null,
       })),
     );
@@ -255,18 +252,38 @@ export async function persistRecoveryCodes(
     (and marks the row used so it can't be reused). */
 export async function consumeRecoveryCode(userId: bigint, code: string): Promise<boolean> {
   const hash = hashRecoveryCode(code);
+  const t = schema.userRecoveryCodes;
+  const unused = and(eq(t.userId, userId), isNull(t.usedAt));
+  const stored = await db.select({ codeHash: t.codeHash }).from(t).where(unused);
+  const match = stored.find((row) => {
+    try {
+      return constantTimeEqual(decryptField(row.codeHash), hash);
+    } catch {
+      return false; // encrypted with a key this server no longer has
+    }
+  });
+  if (!match) return false;
   const rows = await db
-    .update(schema.userRecoveryCodes)
+    .update(t)
     .set({ usedAt: new Date() })
-    .where(
-      and(
-        eq(schema.userRecoveryCodes.userId, userId),
-        eq(schema.userRecoveryCodes.codeHash, hash),
-        isNull(schema.userRecoveryCodes.usedAt),
-      ),
-    )
-    .returning({ codeHash: schema.userRecoveryCodes.codeHash });
+    .where(and(unused, eq(t.codeHash, match.codeHash)))
+    .returning({ codeHash: t.codeHash });
   return rows.length > 0;
+}
+
+/** Encrypts what was stored before recovery codes were encrypted, or before
+    this server had a key. After the first time there is nothing left to do. */
+export async function encryptOldRecoveryCodes(): Promise<number> {
+  if (!isFieldEncryptionEnabled()) return 0;
+  const t = schema.userRecoveryCodes;
+  const old = await db.select().from(t).where(notLike(t.codeHash, 'enc:%'));
+  for (const { userId, codeHash } of old) {
+    await db
+      .update(t)
+      .set({ codeHash: encryptField(codeHash) })
+      .where(and(eq(t.userId, userId), eq(t.codeHash, codeHash)));
+  }
+  return old.length;
 }
 
 /** Count remaining (unused) recovery codes for a user. Surfaced in
@@ -301,20 +318,18 @@ export async function beginEnrollment(opts: {
   accountName: string;
   issuer: string;
 }): Promise<{ secret: string; otpauthUri: string }> {
-  const user = await db
-    .select({ id: schema.users.id, totpEnabled: schema.users.totpEnabled })
-    .from(schema.users)
-    .where(eq(schema.users.id, opts.userId))
-    .limit(1);
-  if (!user[0]) throw errors.notFound('User');
-  if (user[0].totpEnabled) {
-    throw errors.conflict('Two-factor authentication is already enabled');
-  }
   const secret = generateSecret();
-  await db
+  // Asked and written in one step. A new secret under a factor that has just
+  // been switched on would lock its owner out: their app shows codes of the
+  // one before.
+  const begun = await db
     .update(schema.users)
     .set({ totpSecret: encryptField(secret) })
-    .where(eq(schema.users.id, opts.userId));
+    .where(and(eq(schema.users.id, opts.userId), eq(schema.users.totpEnabled, false)))
+    .returning({ id: schema.users.id });
+  if (begun.length === 0) {
+    throw errors.conflict('Two-factor authentication is already enabled');
+  }
   return {
     secret,
     otpauthUri: buildOtpAuthUri({
@@ -332,34 +347,36 @@ export async function confirmEnrollment(opts: {
   userId: bigint;
   code: string;
 }): Promise<{ recoveryCodes: string[] }> {
-  const user = await db
-    .select({
-      id: schema.users.id,
-      totpSecret: schema.users.totpSecret,
-      totpEnabled: schema.users.totpEnabled,
-    })
-    .from(schema.users)
-    .where(eq(schema.users.id, opts.userId))
-    .limit(1);
-  if (!user[0]) throw errors.notFound('User');
-  if (user[0].totpEnabled) {
-    throw errors.conflict('Two-factor authentication is already enabled');
-  }
-  if (!user[0].totpSecret) {
-    throw errors.badRequest('No enrollment in progress; call begin first');
-  }
-  const enrollStep = verifyTotpStep(decryptField(user[0].totpSecret), opts.code);
-  if (enrollStep === null) {
-    throw errors.badRequest('Invalid code');
-  }
   const recoveryCodes = generateRecoveryCodes();
-  await persistRecoveryCodes(opts.userId, recoveryCodes);
-  await db
-    .update(schema.users)
-    // Seed totp_last_step with the enrollment step so this very code can't be
-    // replayed at the first real login (single-use, same as verifyForLogin).
-    .set({ totpEnabled: true, totpVerifiedAt: new Date(), totpLastStep: BigInt(enrollStep) })
-    .where(eq(schema.users.id, opts.userId));
+  await db.transaction(async (tx) => {
+    // Held until all is written. Otherwise, of two that confirm at once each
+    // is given recovery codes and only the last ones are good; and if the
+    // secret is replaced or taken away in this moment, one that nobody has
+    // checked is switched on, and its owner locked out.
+    const [user] = await tx
+      .select({ totpSecret: schema.users.totpSecret, totpEnabled: schema.users.totpEnabled })
+      .from(schema.users)
+      .where(eq(schema.users.id, opts.userId))
+      .for('update');
+    if (!user) throw errors.notFound('User');
+    if (user.totpEnabled) {
+      throw errors.conflict('Two-factor authentication is already enabled');
+    }
+    if (!user.totpSecret) {
+      throw errors.badRequest('No enrollment in progress; call begin first');
+    }
+    const enrollStep = verifyTotpStep(decryptField(user.totpSecret), opts.code);
+    if (enrollStep === null) {
+      throw errors.badRequest('Invalid code');
+    }
+    await persistRecoveryCodes(opts.userId, recoveryCodes, tx);
+    await tx
+      .update(schema.users)
+      // Seed totp_last_step with the enrollment step so this very code can't be
+      // replayed at the first real login (single-use, same as verifyForLogin).
+      .set({ totpEnabled: true, totpVerifiedAt: new Date(), totpLastStep: BigInt(enrollStep) })
+      .where(eq(schema.users.id, opts.userId));
+  });
   // May unlock double_locked (passkey + 2FA). Best-effort, non-blocking.
   void import('./achievements')
     .then((m) => m.syncAndNotifyAchievements(opts.userId))

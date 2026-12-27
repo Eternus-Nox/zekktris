@@ -24,7 +24,7 @@
  * enough — you also have to be *above* the target in the role hierarchy.
  */
 
-import { and, eq, inArray, gte, isNull } from 'drizzle-orm';
+import { and, eq, inArray, gte, isNull, ne, not, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { RateLimiter } from '../lib/rateLimit';
@@ -47,9 +47,9 @@ import {
  * MOVE_MEMBERS, MENTION_EVERYONE, VIEW_AUDIT_LOG et al. became
  * self-grantable). Anything not listed here — every MANAGE_*, kick/ban/
  * timeout, mute/deafen/move, audit-log access, @everyone mentions, priority
- * speaker — counts as power over others. What a self-assignable role may carry
- * (services/roles.ts), and what moving a channel may add to the mover's own
- * permissions in it (routes/channels.ts assertCanReparent).
+ * speaker — counts as power over others. What a role may carry that anyone can
+ * have for the asking (services/roles.ts), and what moving a channel may add to
+ * the mover's own permissions in it (routes/channels.ts assertCanReparent).
  */
 export const PARTICIPATION_PERMISSIONS =
   Permissions.VIEW_CHANNEL |
@@ -66,6 +66,39 @@ export const PARTICIPATION_PERMISSIONS =
   Permissions.USE_VAD |
   Permissions.STREAM |
   Permissions.USE_EMBEDDED_ACTIVITIES;
+
+const POWER = ~PARTICIPATION_PERMISSIONS;
+export const givesPower = (permissions: bigint): boolean => (permissions & POWER) !== 0n;
+
+// For queries on `roles`.
+export const powerInAChannel = sql<boolean>`EXISTS (
+  SELECT 1 FROM permission_overrides o WHERE o.target_id = roles.id AND o.target_type = 'role' AND (o.allow & ${POWER}) <> 0)`;
+export const tiedToAReaction = sql<boolean>`EXISTS (SELECT 1 FROM reaction_roles r WHERE r.role_id = roles.id)`;
+export const roleHasPower = sql<boolean>`((roles.permissions & ${POWER}) <> 0 OR ${powerInAChannel})`;
+/** Every member can have the role, from the list of such roles or by reacting to
+ *  a message. A reaction doesn't give one that has power
+ *  (services/reactionRoles.ts). */
+export const forTheAsking = sql<boolean>`(roles.self_assignable OR (NOT ${roleHasPower} AND ${tiedToAReaction}))`;
+
+/**
+ * Where a member stands in the server: the position of their highest role, 0
+ * without one, null if they aren't in it. Roles for the asking don't count, or
+ * taking one that stands high would put a member above the moderators.
+ */
+export async function rankOf(guildId: bigint, userId: bigint): Promise<number | null> {
+  const { guildMembers, memberRoles, roles } = schema;
+  const [row] = await db
+    .select({ top: sql<number>`coalesce(max(${roles.position}), 0)` })
+    .from(guildMembers)
+    .leftJoin(memberRoles, and(eq(memberRoles.guildId, guildId), eq(memberRoles.userId, userId)))
+    .leftJoin(
+      roles,
+      and(eq(roles.id, memberRoles.roleId), eq(roles.guildId, guildId), ne(roles.id, guildId), not(forTheAsking)),
+    )
+    .where(and(eq(guildMembers.guildId, guildId), eq(guildMembers.userId, userId)))
+    .groupBy(guildMembers.userId);
+  return row ? Number(row.top) : null;
+}
 
 // ── Membership & role lookup ───────────────────────────────────────────────
 
@@ -516,32 +549,6 @@ function reconcileCategoryVisibility(
 }
 
 /**
- * BATCHED version of listViewableGuildChannelIds — computes the
- * viewable-channel set for MANY users in one round of queries.
- *
- * Why this exists: when a role permission changes,
- * applyGuildPermissionChange fans out a permission recompute to every
- * currently-connected member of the guild. The naive implementation
- * (Promise.all over per-user listViewableGuildChannelIds) costs
- * 3 queries per user — loadMember (guild + member-roles + role-rows),
- * the channels query, and the overrides query. On a 200-member guild
- * with most members connected, that's ~600 round-trips for a single
- * role edit.
- *
- * This helper restructures the load:
- *   1. ONE query: guild row + everyone-role (covers isOwner check + the
- *      @everyone permissions/position).
- *   2. ONE query: ALL channels in the guild (shared across users).
- *   3. ONE query: ALL overrides for those channels (shared).
- *   4. ONE query: ALL roles in the guild keyed by id (shared).
- *   5. ONE query: member-role assignments for the listed users only.
- *
- * Then the per-user permission math runs in memory. Constant DB cost
- * regardless of how many users we're computing for. Returns a Map
- * keyed by userId; users with no membership row simply get an empty
- * set (matches listViewableGuildChannelIds returning []).
- */
-/**
  * Short-TTL cache for `listChannelViewerIds`. The ONLY caller is the notification
  * push fan-out (one per guild message), which uses it purely to pick the push
  * AUDIENCE — never for access control. So bounded staleness is safe: a member
@@ -598,12 +605,29 @@ export async function listChannelViewerIds(
   return viewers;
 }
 
-export async function listViewableGuildChannelIdsForUsers(
+interface MembersRights {
+  userId: bigint;
+  /** In the server as a whole. */
+  server: bigint;
+  /** In each of its channels. */
+  perms: Map<bigint, bigint>;
+  channels: Array<{ id: bigint; parentId: bigint | null; type: string }>;
+}
+
+/**
+ * What each of these members may do, one after the other: for a large server
+ * all of it at once is a lot. As many queries for a thousand of them as for
+ * one: a change of a role asks for everyone who is connected.
+ */
+async function withRightsOf(
   guildId: bigint,
   userIds: bigint[],
-): Promise<Map<bigint, Set<bigint>>> {
-  const result = new Map<bigint, Set<bigint>>();
-  if (userIds.length === 0) return result;
+  use: (member: MembersRights) => void,
+  /** Only in these channels. Not for threads: they go by the channel they
+   *  belong to. */
+  channelIds?: bigint[],
+): Promise<void> {
+  if (userIds.length === 0) return;
 
   // Phase 1: load everything that doesn't depend on the channels list.
   // We need the channel ids before we can scope the overrides query,
@@ -622,7 +646,13 @@ export async function listViewableGuildChannelIdsForUsers(
           type: schema.channels.type,
         })
         .from(schema.channels)
-        .where(and(eq(schema.channels.guildId, guildId), isNull(schema.channels.deletedAt))),
+        .where(
+          and(
+            eq(schema.channels.guildId, guildId),
+            isNull(schema.channels.deletedAt),
+            channelIds && inArray(schema.channels.id, channelIds),
+          ),
+        ),
       db
         .select({
           id: schema.roles.id,
@@ -655,7 +685,6 @@ export async function listViewableGuildChannelIdsForUsers(
     ]);
 
   // Phase 2: overrides scoped to the actual channel ids we just loaded.
-  const channelIds = channels.map((c) => c.id);
   const overrideChannelIds = withParents(channels);
   const realOverrides =
     overrideChannelIds.length === 0
@@ -666,7 +695,7 @@ export async function listViewableGuildChannelIdsForUsers(
           .where(inArray(schema.permissionOverrides.channelId, overrideChannelIds));
 
   const guild = guildRow[0];
-  if (!guild) return result; // No guild → no one sees anything.
+  if (!guild) return; // No guild → no one sees anything.
 
   const everyoneRoleRow = allRoles.find((r) => r.id === guildId) ?? {
     id: guildId,
@@ -703,10 +732,7 @@ export async function listViewableGuildChannelIdsForUsers(
 
   // Compute per user.
   for (const userId of userIds) {
-    if (!validMembers.has(userId)) {
-      result.set(userId, new Set());
-      continue;
-    }
+    if (!validMembers.has(userId)) continue;
     const memberRoleIds = rolesByUser.get(userId) ?? [];
     const memberRoles = memberRoleIds
       .map((rid) => rolesById.get(rid))
@@ -719,15 +745,16 @@ export async function listViewableGuildChannelIdsForUsers(
       everyoneRole,
       memberRoles,
     });
+    const perms = new Map<bigint, bigint>();
     if (guild.ownerId === userId || hasPermission(guildPerms, Permissions.ADMINISTRATOR)) {
-      result.set(userId, new Set(channelIds));
+      for (const c of channels) perms.set(c.id, ALL_PERMISSIONS);
+      use({ userId, server: guildPerms, perms, channels });
       continue;
     }
 
     // Channel-by-channel evaluation. Same algorithm as the single-user
     // listViewableGuildChannelIds, just driven from the in-memory
     // overrides table.
-    const viewable = new Set<bigint>();
     const memberRoleIdSet = new Set(memberRoleIds);
 
     // Per-channel: partition overrides into the resolver's buckets.
@@ -762,7 +789,7 @@ export async function listViewableGuildChannelIdsForUsers(
       if (c.type === 'public_thread' && c.parentId) continue;
       const own = buildBuckets(c.id);
       const parent = c.parentId ? buildBuckets(c.parentId) : null;
-      const perms = computeChannelPermissions({
+      const inChannel = computeChannelPermissions({
         isOwner: false,
         everyoneRole,
         memberRoles,
@@ -773,23 +800,50 @@ export async function listViewableGuildChannelIdsForUsers(
         categoryRoleOverrides: parent?.roleOverrides ?? [],
         categoryMemberOverride: parent?.memberOverride ?? null,
       });
-      if (hasPermission(perms, Permissions.VIEW_CHANNEL)) viewable.add(c.id);
+      perms.set(c.id, inChannel);
     }
-    // Second pass: a thread is viewable iff its parent channel is viewable.
-    // (All looked up before any is added: a thread is no parent.)
-    const threads = channels.filter((c) => c.type === 'public_thread' && c.parentId && viewable.has(c.parentId));
-    for (const c of threads) viewable.add(c.id);
+    // Second pass: in a thread it is as in the channel it belongs to.
+    // (All looked up before any is set: a thread is no parent.)
+    const threads = channels.flatMap((c) => (c.type === 'public_thread' && c.parentId ? [[c.id, perms.get(c.parentId) ?? 0n] as const] : []));
+    for (const [id, may] of threads) perms.set(id, may);
+    use({ userId, server: guildPerms, perms, channels });
+  }
+}
+
+/** What each of these may do in the voice channel or stage they are in. 0 for
+ *  whoever isn't a member, and in a channel that isn't there. */
+export async function rightsWhereTheyAre<T extends { userId: bigint; channelId: bigint }>(
+  guildId: bigint,
+  seats: T[],
+): Promise<Array<T & { perms: bigint }>> {
+  const of = new Map<bigint, Map<bigint, bigint>>();
+  await withRightsOf(
+    guildId,
+    [...new Set(seats.map((seat) => seat.userId))],
+    ({ userId, perms }) => void of.set(userId, perms),
+    [...new Set(seats.map((seat) => seat.channelId))],
+  );
+  return seats.map((seat) => ({ ...seat, perms: of.get(seat.userId)?.get(seat.channelId) ?? 0n }));
+}
+
+/** What each of these sees, as listViewableGuildChannelIds says for one of
+ *  them. An empty set for whoever isn't a member. */
+export async function listViewableGuildChannelIdsForUsers(
+  guildId: bigint,
+  userIds: bigint[],
+): Promise<Map<bigint, Set<bigint>>> {
+  const result = new Map<bigint, Set<bigint>>(userIds.map((userId) => [userId, new Set()]));
+  await withRightsOf(guildId, userIds, ({ userId, server, perms, channels }) => {
+    const viewable: bigint[] = [];
+    for (const [id, inChannel] of perms) if (hasPermission(inChannel, Permissions.VIEW_CHANNEL)) viewable.push(id);
     // MANAGE_CHANNELS holders keep empty categories visible so they
     // can place new channels into them from the sidebar; everyone
     // else gets the prune (an empty category looks broken otherwise).
-    // The guildPerms bitfield computed above for the admin short-
-    // circuit is reused — no extra cost.
-    const reconciled = reconcileCategoryVisibility(Array.from(viewable), channels, {
-      preserveEmptyCategories: hasPermission(guildPerms, Permissions.MANAGE_CHANNELS),
+    const reconciled = reconcileCategoryVisibility(viewable, channels, {
+      preserveEmptyCategories: hasPermission(server, Permissions.MANAGE_CHANNELS),
     });
     result.set(userId, new Set(reconciled));
-  }
-
+  });
   return result;
 }
 
@@ -1078,7 +1132,8 @@ export async function computeMemberGuildChannelAccess(
     overrideChannelIds.add(c.id);
     if (c.parentId !== null) overrideChannelIds.add(c.parentId);
   }
-  const [overrides, roleRanks] = await Promise.all([
+  const [rank, overrides, roleRanks] = await Promise.all([
+    rankOf(guildId, userId),
     db
       .select()
       .from(schema.permissionOverrides)
@@ -1088,8 +1143,8 @@ export async function computeMemberGuildChannelAccess(
       .from(schema.roles)
       .where(eq(schema.roles.guildId, guildId)),
   ]);
-  const rankOf = new Map(roleRanks.map((r) => [r.id, r.position]));
-  const top = m.memberRoles.reduce((max, r) => Math.max(max, r.position), 0);
+  const positions = new Map(roleRanks.map((r) => [r.id, r.position]));
+  const top = rank ?? 0;
   // What the roles ranked below them carry server-wide.
   const lowerBase = roleRanks
     .filter((r) => r.id !== guildId && r.position < top)
@@ -1117,7 +1172,7 @@ export async function computeMemberGuildChannelAccess(
       else {
         const held = m.roleIds.includes(ov.targetId);
         if (held) b.roles.push({ allow: ov.allow, deny: ov.deny });
-        if ((rankOf.get(ov.targetId) ?? Infinity) < top) b.lower |= ov.allow;
+        if ((positions.get(ov.targetId) ?? Infinity) < top) b.lower |= ov.allow;
         else if (held) b.bound.push({ allow: ov.allow, deny: ov.deny });
       }
     } else if (ov.targetType === 'member' && ov.targetId === userId) {
@@ -1284,17 +1339,16 @@ export async function assertCanManageRole(
     throw errors.missingPermissions(['MANAGE_ROLES']);
   }
 
-  // The actor's "highest" role determines the hierarchy ceiling.
-  const actorTop = m.memberRoles.reduce((max, r) => (r.position > max ? r.position : max), 0);
-
-  const targetRow = await db
-    .select({ position: schema.roles.position, guildId: schema.roles.guildId })
-    .from(schema.roles)
-    .where(eq(schema.roles.id, targetRoleId))
-    .limit(1);
-  const target = targetRow[0];
+  const [rank, [target]] = await Promise.all([
+    rankOf(guildId, actorId),
+    db
+      .select({ position: schema.roles.position, guildId: schema.roles.guildId })
+      .from(schema.roles)
+      .where(eq(schema.roles.id, targetRoleId))
+      .limit(1),
+  ]);
   if (!target || target.guildId !== guildId) throw errors.notFound('Role');
-  if (target.position >= actorTop) {
+  if (target.position >= (rank ?? 0)) {
     throw errors.forbidden('You cannot manage a role at or above your highest role');
   }
 }
@@ -1308,6 +1362,9 @@ export async function assertCanManageMember(
   guildId: bigint,
   actorId: bigint,
   targetId: bigint,
+  /** For a ban: whoever isn't in the server is kept out of it, too. They rank
+   *  as someone without roles. */
+  orWhoeverIsGone = false,
 ): Promise<void> {
   if (actorId === targetId) return; // self-actions are allowed (e.g. leave)
 
@@ -1323,16 +1380,10 @@ export async function assertCanManageMember(
   }
   if (guild.ownerId === actorId) return; // owner can do anything below
 
-  const actor = await loadMember(guildId, actorId);
-  const target = await loadMember(guildId, targetId);
-  if (!actor) throw errors.notFound('Guild');
-  if (!target) throw errors.notFound('Member');
-
-  const actorTop = actor.memberRoles.reduce((m, r) => (r.position > m ? r.position : m), 0);
-  const targetTop = target.memberRoles.reduce((m, r) => (r.position > m ? r.position : m), 0);
-  if (targetTop >= actorTop) {
-    throw errors.forbidden('Target has an equal or higher role than you');
-  }
+  const [actor, target] = await Promise.all([rankOf(guildId, actorId), rankOf(guildId, targetId)]);
+  if (actor === null) throw errors.notFound('Guild');
+  if (target === null && !orWhoeverIsGone) throw errors.notFound('Member');
+  if ((target ?? 0) >= actor) throw errors.forbidden('Target has an equal or higher role than you');
 }
 
 // ── Re-exports for convenience ─────────────────────────────────────────────

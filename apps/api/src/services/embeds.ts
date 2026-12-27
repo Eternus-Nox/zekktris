@@ -355,9 +355,10 @@ export async function fetchPublic(
             'Mozilla/5.0 (compatible; Zekktris-LinkPreview/1.0; +https://zekktris.com)',
           accept: opts.accept,
           'accept-language': 'en-US,en;q=0.9',
-          // Allow gzip/deflate/br — most sites only serve gzipped HTML
-          // and reject uncompressed accept-encoding.
-          'accept-encoding': 'gzip, deflate, br',
+          // Most sites only serve compressed HTML. The same two as zk-server
+          // (rust/crates/zk-app/src/outside/unpack.rs), so that both get the
+          // same page.
+          'accept-encoding': 'gzip, deflate',
           // What Node's own fetch would add. Bot rules go by such things.
           'sec-fetch-mode': 'cors',
         },
@@ -395,7 +396,9 @@ export async function fetchPublic(
           return null;
         }
         try {
-          current = new URL(loc, current);
+          // Node reads a header as Latin-1. Servers that put more than ASCII
+          // into this one write UTF-8, as browsers expect it.
+          current = new URL(Buffer.from(loc, 'latin1').toString(), current);
         } catch {
           log.info('embed fetch: invalid redirect target', { hostname });
           return null;

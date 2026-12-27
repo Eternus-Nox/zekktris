@@ -58,6 +58,14 @@ export function isUniqueViolation(err: unknown): boolean {
   );
 }
 
+/** What of a new account somebody else has already. Not by the error's `detail`:
+ *  that quotes what was typed, and a username can contain "email". */
+export function takenOfAccount(err: unknown): 'email' | 'username' | null {
+  if (!isUniqueViolation(err)) return null;
+  const index = (err as { constraint_name?: string }).constraint_name;
+  return index === 'users_email_idx' ? 'email' : index === 'users_username_idx' ? 'username' : null;
+}
+
 /** What a new row belongs to went a moment ago (SQLSTATE 23503). */
 export function isOrphan(err: unknown): boolean {
   return (err as { code?: string }).code === '23503';

@@ -6,6 +6,9 @@
  * receive a brand-new session. This holds the pending code between mint and
  * redeem — single-use, short-lived, and per-user (minting a new code
  * invalidates the user's prior one, so "re-randomize" makes the old one dead).
+ * It also says which session minted it: a code is good only as long as that is
+ * (routes/auth.ts /quick-login/redeem), so whoever ends a session ends every
+ * code from it, also one this store has lost count of.
  *
  * Mirrors the WebAuthn challenge store: Redis (GETDEL single-use) when
  * REDIS_URL is set so mint + redeem can land on different replicas, else an
@@ -31,20 +34,28 @@ export function newQuickLoginCode(): string {
   return n.toString().padStart(16, '0');
 }
 
+/** Whose code it is, and the session that minted it. */
+export interface QuickLoginMinter {
+  userId: string;
+  /** null only for a code written before codes carried a session. */
+  sessionId: string | null;
+}
+
 interface QuickLoginStore {
   /** Mint a code for a user; invalidates any prior code for that user. */
-  create(userId: string): Promise<{ code: string; expiresIn: number }>;
-  /** Single-use: return the userId for a code and delete it; null if absent. */
-  consume(code: string): Promise<string | null>;
+  create(minter: QuickLoginMinter): Promise<{ code: string; expiresIn: number }>;
+  /** Single-use: return who minted a code and delete it; null if absent. */
+  consume(code: string): Promise<QuickLoginMinter | null>;
   /** Invalidate the user's active code (they left the section / logged out). */
   cancel(userId: string): Promise<void>;
 }
 
 class MemoryQuickLoginStore implements QuickLoginStore {
-  private readonly byCode = new Map<string, { userId: string; exp: number }>();
+  private readonly byCode = new Map<string, { minter: QuickLoginMinter; exp: number }>();
   private readonly byUser = new Map<string, string>(); // userId → active code
 
-  async create(userId: string): Promise<{ code: string; expiresIn: number }> {
+  async create(minter: QuickLoginMinter): Promise<{ code: string; expiresIn: number }> {
+    const { userId } = minter;
     const prior = this.byUser.get(userId);
     if (prior) this.byCode.delete(prior);
     const now = Date.now();
@@ -63,7 +74,7 @@ class MemoryQuickLoginStore implements QuickLoginStore {
       }
     }
     if (!code) throw new Error('quick-login: could not allocate a unique code');
-    this.byCode.set(code, { userId, exp: now + TTL_SECONDS * 1000 });
+    this.byCode.set(code, { minter, exp: now + TTL_SECONDS * 1000 });
     this.byUser.set(userId, code);
     // Opportunistic sweep so abandoned codes can't grow the map.
     if (this.byCode.size > 500) {
@@ -71,12 +82,12 @@ class MemoryQuickLoginStore implements QuickLoginStore {
     }
     return { code, expiresIn: TTL_SECONDS };
   }
-  async consume(code: string): Promise<string | null> {
+  async consume(code: string): Promise<QuickLoginMinter | null> {
     const v = this.byCode.get(code);
     this.byCode.delete(code);
     if (!v || v.exp <= Date.now()) return null;
-    if (this.byUser.get(v.userId) === code) this.byUser.delete(v.userId);
-    return v.userId;
+    if (this.byUser.get(v.minter.userId) === code) this.byUser.delete(v.minter.userId);
+    return v.minter;
   }
   async cancel(userId: string): Promise<void> {
     const code = this.byUser.get(userId);
@@ -91,33 +102,34 @@ class RedisQuickLoginStore implements QuickLoginStore {
   constructor(redis: Redis) {
     this.redis = redis;
   }
-  async create(userId: string): Promise<{ code: string; expiresIn: number }> {
-    const prior = await this.redis.get(USER_PREFIX + userId);
-    if (prior) await this.redis.del(CODE_PREFIX + prior);
+  async create({ userId, sessionId }: QuickLoginMinter): Promise<{ code: string; expiresIn: number }> {
     // SET ... NX claims the code atomically ONLY if no other user already holds
     // it, so two users can never share a code (which would cross their
     // sessions). Retry on the astronomically rare clash.
     let code = '';
     for (let i = 0; i < 6; i++) {
       const candidate = newQuickLoginCode();
-      const ok = await this.redis.set(CODE_PREFIX + candidate, userId, 'EX', TTL_SECONDS, 'NX');
+      const ok = await this.redis.set(CODE_PREFIX + candidate, `${userId}:${sessionId}`, 'EX', TTL_SECONDS, 'NX');
       if (ok) {
         code = candidate;
         break;
       }
     }
     if (!code) throw new Error('quick-login: could not allocate a unique code');
-    await this.redis.set(USER_PREFIX + userId, code, 'EX', TTL_SECONDS);
+    // The prior code goes, and which one that is comes out of the same step: of
+    // several minted at the same moment each used to find none before it, and
+    // all of them stayed good.
+    const prior = await this.redis.swap(USER_PREFIX + userId, code, 'EX', TTL_SECONDS);
+    if (prior) await this.redis.del(CODE_PREFIX + prior);
     return { code, expiresIn: TTL_SECONDS };
   }
-  async consume(code: string): Promise<string | null> {
-    // GETDEL is atomic single-use (Redis 6.2+).
-    const userId = (await this.redis.getdel(CODE_PREFIX + code)) ?? null;
-    if (!userId) return null;
-    // Clear the user pointer if it still references this (now-consumed) code.
-    const cur = await this.redis.get(USER_PREFIX + userId);
-    if (cur === code) await this.redis.del(USER_PREFIX + userId);
-    return userId;
+  async consume(code: string): Promise<QuickLoginMinter | null> {
+    // GETDEL is atomic single-use (Redis 6.2+). The user pointer may stay: what
+    // it names is gone, and the next code takes its place.
+    const minted = await this.redis.getdel(CODE_PREFIX + code);
+    if (!minted) return null;
+    const [userId = '', sessionId = null] = minted.split(':');
+    return { userId, sessionId };
   }
   async cancel(userId: string): Promise<void> {
     const code = (await this.redis.getdel(USER_PREFIX + userId)) ?? null;

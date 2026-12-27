@@ -335,7 +335,8 @@ webhooksExecuteRouter.post(
     // bucket means the (rejected) bad-token attempts share quota
     // with the legitimate sender, which is the conservative choice.
     {
-      const k = webhookId;
+      // Written in one way: with zeros in front it would be a new bucket.
+      const k = BigInt(webhookId).toString();
       const burst = await webhookExecBurst.consume(k);
       if (!burst.ok) throw errors.rateLimited(Math.ceil(burst.retryAfterMs / 1000));
       const sustained = await webhookExecSustained.consume(k);

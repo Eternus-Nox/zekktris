@@ -764,7 +764,7 @@ export type NewNotificationOverride = typeof notificationOverrides.$inferInsert;
 // ───────────────────────────────────────────────────────────────────────────
 //
 // One-shot bypass codes generated during 2FA enrollment. The user is shown
-// the plaintext exactly once; only the sha256 hash is persisted. On use
+// the plaintext exactly once; only its sha256, encrypted, is persisted. On use
 // we mark the row by setting `usedAt`, leaving it in place for audit but
 // rejecting reuse.
 

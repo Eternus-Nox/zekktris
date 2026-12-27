@@ -35,7 +35,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH } from '@zekktris/shared/constants';
-import { db, schema, isUniqueViolation } from '../db';
+import { db, schema, takenOfAccount } from '../db';
 import { nextSnowflake } from '../snowflake';
 import { hashPassword } from '../auth/passwords';
 import { ACHIEVEMENT_CATALOG } from '../services/achievements';
@@ -191,15 +191,13 @@ export async function createAdmin(input: CreateAdminInput): Promise<CreateAdminR
       });
       return { outcome: 'created', userId: id, email, username };
     } catch (err) {
-      if (!isUniqueViolation(err)) throw err;
-      const detail = (err as { detail?: string }).detail ?? '';
-      if (detail.includes('email')) {
+      const taken = takenOfAccount(err);
+      if (taken === 'email') {
         // Held by a deleted account (live ones were handled above).
         throw new CreateAdminError('That email belongs to a deleted account; use another one.');
       }
-      if (detail.includes('username') && explicitUsername === null) continue;
-      if (detail.includes('username')) throw new CreateAdminError('That username is already taken.');
-      throw err;
+      if (taken !== 'username') throw err;
+      if (explicitUsername !== null) throw new CreateAdminError('That username is already taken.');
     }
   }
   throw new CreateAdminError('Could not find a free username; pass one explicitly.');

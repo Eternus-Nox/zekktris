@@ -407,24 +407,31 @@ const COMMANDS = new Map<string, Carry>(Object.entries<Carry>({
   SET: (keys, [key, value, ...options]) => {
     let expiresAt: number | null = null;
     let onlyNew = false;
+    let saysWhatWas = false;
     while (options.length > 0) {
       const option = options.shift();
       if (option === 'NX') onlyNew = true;
+      else if (option === 'GET') saysWhatWas = true;
       else if (option === 'EX' || option === 'PX') {
         const time = options.shift() ?? '';
         if (!/^\d+$/.test(time)) throw new Error('ERR value is not an integer or out of range');
         expiresAt = Date.now() + Number(time) * (option === 'EX' ? 1000 : 1);
       } else throw new Error('ERR syntax error');
     }
-    if (onlyNew && keys.entry(key!)) return null;
+    const was = saysWhatWas ? keys.read(key!, isText) : null;
+    if (onlyNew && keys.entry(key!)) return was;
     keys.write(key!, value!, expiresAt);
-    return OK;
+    return saysWhatWas ? was : OK;
   },
   DEL: (keys, args) => args.filter((key) => keys.delete(key)).length,
   EXISTS: (keys, args) => args.filter((key) => keys.entry(key)).length,
   EXPIRE: (keys, [key, seconds]) => keys.expire(key!, Number(seconds) * 1000),
   PEXPIRE: (keys, [key, ms]) => keys.expire(key!, Number(ms)),
   PTTL: (keys, [key]) => keys.left(key!),
+  TTL: (keys, [key]) => {
+    const left = keys.left(key!);
+    return left < 0 ? left : Math.round(left / 1000);
+  },
   INCR: (keys, [key]) => count(keys, key!, 1),
   DECR: (keys, [key]) => count(keys, key!, -1),
   HGET: (keys, [key, field]) => keys.read(key!, isHash)?.get(field!) ?? null,
@@ -456,6 +463,7 @@ const COMMANDS = new Map<string, Carry>(Object.entries<Carry>({
     keys.write(key!, set);
     return set.size - before;
   },
+  SCARD: (keys, [key]) => keys.read(key!, isSet)?.size ?? 0,
   SPOP: (keys, [key, count]) => {
     const set = keys.read(key!, isSet);
     const taken = [...(set ?? [])].slice(0, Number(count));
@@ -492,7 +500,7 @@ const SCRIPTS = new Map<string, Script>([
       return [count, call('PTTL', key)];
     },
   ],
-  // auth/refresh-replay.ts: put, spend
+  // auth/refresh-replay.ts: put, spend, note
   [
     fold(`redis.call('HSET', KEYS[1], 'v', ARGV[1], 'n', 0)
           redis.call('EXPIRE', KEYS[1], ARGV[2])
@@ -517,6 +525,19 @@ const SCRIPTS = new Map<string, Script>([
       return spent > Number(cap) ? 0 : 1;
     },
   ],
+  [
+    fold(`local cap = tonumber(ARGV[3])
+          if redis.call('SCARD', KEYS[1]) >= cap then return cap end
+          redis.call('SADD', KEYS[1], ARGV[1])
+          if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
+          return redis.call('SCARD', KEYS[1])`),
+    (call, key, [member, seconds, cap]) => {
+      if (Number(call('SCARD', key)) >= Number(cap)) return Number(cap);
+      call('SADD', key, member!);
+      if (Number(call('TTL', key)) < 0) call('EXPIRE', key, seconds!);
+      return call('SCARD', key);
+    },
+  ],
   // rust/crates/zk-core/src/limits.rs: Node is asked instead, and counts it too
   [
     fold(`if redis.call('EXISTS', KEYS[1]) == 1 then
@@ -527,7 +548,7 @@ const SCRIPTS = new Map<string, Script>([
       return null;
     },
   ],
-  // rust/crates/zk-server/src/ids.rs: keep the lease, if it is still ours
+  // rust/crates/zk-app/src/ids.rs: keep the lease, if it is still ours
   [
     fold(`if redis.call('get', KEYS[1]) == ARGV[1] then
             return redis.call('pexpire', KEYS[1], ARGV[2])

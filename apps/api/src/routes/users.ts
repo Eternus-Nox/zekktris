@@ -28,7 +28,7 @@ import {
   assertSessionLive,
 } from '../auth/middleware';
 import { hashPassword, verifyPassword } from '../auth/passwords';
-import { consumeStepUp, assertStepUpPassword } from '../auth/stepUp';
+import { consumeStepUp, assertStepUp, assertStepUpPassword } from '../auth/stepUp';
 import { clearRefreshCookie } from '../auth/cookies';
 import {
   cancelWhatSessionsLeft,
@@ -95,8 +95,7 @@ usersRouter.get('/@me', requireAuth, async (c) => {
 // and ANY authed user can request ANY user's shelf — a cheap request that
 // amplifies into heavy DB work. Throttle per requester so one client can't
 // hammer the directory of profiles. Generous (a real user opens profiles
-// occasionally); inherits the Redis fail-open contract (degrades to no-limit,
-// never blocks reads, on a Redis outage).
+// occasionally).
 const achievementsRl = new RateLimiter(60, 60_000, 'achievements');
 async function consumeAchievements(requesterId: bigint): Promise<void> {
   const r = await achievementsRl.consume(requesterId.toString());
@@ -525,19 +524,20 @@ usersRouter.patch(
       .where(eq(schema.users.id, userId))
       .limit(1);
     if (!me) throw errors.notFound('User');
-    if (me.dobLocked) {
-      throw new AppError(
+    const locked = () =>
+      new AppError(
         'FORBIDDEN',
         'Your date of birth is locked. Ask an admin to reset it if you need to change it.',
         { dobLocked: true },
       );
-    }
+    if (me.dobLocked) throw locked();
     const [user] = await db
       .update(schema.users)
       .set({ dateOfBirth, dobLocked: true, updatedAt: new Date() })
-      .where(eq(schema.users.id, userId))
+      // Of two at once only one counts.
+      .where(and(eq(schema.users.id, userId), eq(schema.users.dobLocked, false)))
       .returning();
-    if (!user) throw errors.internal('Date of birth update returned no row');
+    if (!user) throw locked();
     // DOB is an input to getEffectiveRestrictions, so this write can move the
     // account between adult / supervised-minor / unlinked-STRICT. The caller's
     // own tab learns that from the response, but their OTHER connected devices
@@ -1831,25 +1831,14 @@ usersRouter.delete(
  * incoming request from the actor, this counts as accepting that
  * request and flips both rows to friend.
  */
-const friendRequestRl = new RateLimiter(30, 10 * 60_000, 'friend-request');
-
 usersRouter.post(
   '/@me/relationships/friends',
   requireAuth,
   validate('json', friendRequestSchema),
   async (c) => {
     const userId = requireUserId(c);
-    // Per-user rate limit. Without this a single user can spam-send
-    // friend requests to hundreds of strangers; each target's
-    // incoming-request inbox swells and we churn relationship
-    // rows. 30 / 10min is far above legitimate use (you don't
-    // friend 30 people in 10 minutes) but shuts down the abuse
-    // pattern. Keyed by userId — IP would over-block users sharing
-    // a NAT.
-    const rl = await friendRequestRl.consume(userId.toString());
-    if (!rl.ok) {
-      throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
-    }
+    const { limitFriendRequests, sendFriendRequest } = await import('../services/relationships');
+    await limitFriendRequests(userId);
     const body = c.req.valid('json');
 
     // Resolve the target. A typed username is matched case-insensitively
@@ -1889,7 +1878,6 @@ usersRouter.post(
         targetUserId: String(targetId),
       });
     }
-    const { sendFriendRequest } = await import('../services/relationships');
     return c.json({ type: await sendFriendRequest(userId, targetId) });
   },
 );
@@ -2342,6 +2330,10 @@ usersRouter.patch(
   async (c) => {
     const userId = requireUserId(c);
     const body = c.req.valid('json');
+    // As at sign-up: it stands next to everything they do.
+    if (await containsListedWord(body.username)) {
+      throw errors.badRequest('That username contains a word that isn’t allowed.');
+    }
     await consumeStepUp(userId);
     const accountSvc = await import('../services/accountChanges');
     let result;
@@ -2673,7 +2665,7 @@ usersRouter.delete(
 const deleteAccountBody = z.object({
   password: z.string().min(1),
   // Required only when the account has TOTP armed. A TOTP code or a recovery
-  // code, which is 11 characters with its dash ("abcde-fghij").
+  // code, which is 19 characters with its dashes.
   totpCode: z.string().trim().min(6).max(32).optional(),
 });
 
@@ -2688,32 +2680,15 @@ usersRouter.delete(
     const userId = requireUserId(c);
     const { password, totpCode } = c.req.valid('json');
 
-    // Step 1 — prove possession of the password. Consumes the shared per-user
-    // step-up budget, so this can't be used to brute-force it.
-    await assertStepUpPassword(userId, password);
-
-    // Step 2 — and the second factor, when armed. Checked AFTER the password
-    // so a wrong password never reveals whether 2FA is on.
+    await assertStepUp(userId, password, totpCode);
     const [me] = await db
-      .select({
-        totpEnabled: schema.users.totpEnabled,
-        username: schema.users.username,
-      })
+      .select({ username: schema.users.username })
       .from(schema.users)
       .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt)))
       .limit(1);
     if (!me) throw errors.notFound('User');
-    if (me.totpEnabled) {
-      if (!totpCode) throw errors.badRequest('A two-factor code is required');
-      // verifyForLogin also accepts a RECOVERY code, which is what we want:
-      // someone who has lost their authenticator must still be able to close
-      // their account rather than being locked into it.
-      const twoFactor = await import('../services/twoFactor');
-      const ok = await twoFactor.verifyForLogin({ userId, code: totpCode });
-      if (!ok) throw errors.invalidCredentials();
-    }
 
-    // Step 3 — owned servers block deletion, because guilds.owner_id is
+    // Owned servers block deletion, because guilds.owner_id is
     // ON DELETE RESTRICT. Surface it as a clear instruction rather than a raw
     // FK violation. Only ACTIVE guilds block: one the user already deleted is
     // gone from their perspective and shouldn't trap their account.
@@ -2731,7 +2706,7 @@ usersRouter.delete(
     const { purgeAccount, purgeFlaggedGuilds } = await import('../services/purge');
     await purgeFlaggedGuilds(userId);
 
-    // Step 4 — boot every session and live socket before the row disappears.
+    // Boot every session and live socket before the row disappears.
     await revokeAllUserSessions(userId);
     const { forceDisconnectUser } = await import('../gateway/dispatch');
     forceDisconnectUser(userId);

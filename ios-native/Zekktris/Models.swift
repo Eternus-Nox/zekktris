@@ -1951,6 +1951,12 @@ struct PasskeyRegUser: Codable { let id: String; let name: String; let displayNa
 struct PasskeyAttestationOptions: Codable { let challenge: String; let user: PasskeyRegUser }
 struct PasskeyRegisterOptions: Codable { let challengeId: String; let options: PasskeyAttestationOptions }
 
+struct PasskeyList: Codable {
+    let passkeys: [PasskeyInfo]
+    /// Adding one takes a two-factor code besides the password.
+    let requires2FA: Bool?
+}
+
 struct PasskeyInfo: Codable, Identifiable {
     let id: String
     let deviceName: String?

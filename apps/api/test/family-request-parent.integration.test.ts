@@ -9,11 +9,13 @@ import { signAccessToken } from '../src/auth/tokens';
 import { errorHandler } from '../src/middleware';
 import { familyRouter } from '../src/routes/family';
 import { authRouter } from '../src/routes/auth';
+import { eventBus, type PublishedEvent } from '../src/gateway/bus';
 import { __setRateLimitRedis } from '../src/lib/rateLimit';
 import {
   guardianInviteHandle,
   MAX_CHILDREN_PER_PARENT,
   PARENT_INVITES_PER_DAY,
+  supervisionStateFor,
 } from '../src/services/supervision';
 
 // POST /family/request-parent (a child invites a guardian by email) and the
@@ -446,6 +448,96 @@ describe.runIf(dbReady)('guardian invites by email (integration)', () => {
     const mine = await familyMe(child);
     expect(mine.outgoingParentRequests).toEqual([]);
     expect(mine.supervisedBy.map((u) => u.id)).toEqual([String(parent.id)]);
+  });
+
+  it('the guardian that a child has already hears at once of another one', async () => {
+    for (const asks of ['child', 'guardian']) {
+      const [child, first, second] = [await minor(), await adult(), await adult()];
+      await invite(child, first.email);
+      if (asks === 'child') await invite(child, second.email);
+      else await call(second.id, 'POST', '/family/links', { username: `u_${child}` });
+      await accept(first.id, child);
+      const heard: PublishedEvent[] = [];
+      const stop = eventBus().subscribe((event) => void heard.push(event));
+      const yes = asks === 'child' ? await accept(second.id, child) : await call(child, 'POST', `/family/links/${second.id}/accept`);
+      stop();
+      expect(yes.status).toBe(200);
+      // Each of them hears what holds for themselves, and nothing of the others.
+      const all = [child, first.id, second.id].map(async (userId) => ({ t: 'FAMILY_SUPERVISION_UPDATE', d: await supervisionStateFor(userId), audience: { kind: 'user', userId } }));
+      expect(heard).toEqual(await Promise.all(all));
+      expect(heard.map((event) => (event.d as { supervised: boolean }).supervised)).toEqual([true, false, false]);
+    }
+  });
+
+  it('a child and a guardian who ask each other at the same moment', async () => {
+    const child = await minor();
+    const parent = await adult();
+    // A session names its owner, too: it would have to wait here.
+    for (const who of [child, parent.id]) await tokenFor(who);
+    const both = await db.transaction(async (tx) => {
+      // Both need the guardian's row, and get to it one after the other.
+      await tx.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, parent.id)).for('update');
+      const byAddress = invite(child, parent.email);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const byName = call(parent.id, 'POST', '/family/links', { username: `u_${child}` });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return () => Promise.all([byAddress, byName]);
+    });
+    expect((await both()).map((res) => res.status)).toEqual([201, 409]);
+    expect(await linkBetween(parent.id, child)).toMatchObject({ status: 'pending', initiatedBy: 'child' });
+  });
+
+  it('a link that begins while the child asks stays as it is', async () => {
+    const child = await minor();
+    const parent = await adult();
+    const asked = await db.transaction(async (tx) => {
+      await tx.insert(schema.parentChildLinks).values({ parentId: parent.id, childId: child, status: 'active' });
+      const byAddress = invite(child, parent.email);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return () => byAddress;
+    });
+    expect((await asked()).status).toBe(201);
+    expect(await linkBetween(parent.id, child)).toMatchObject({ status: 'active', initiatedBy: 'parent' });
+  });
+
+  it('a child that deletes its account while it asks has asked nobody', async () => {
+    const child = await minor();
+    const parent = await adult();
+    await tokenFor(child);
+    const asked = await db.transaction(async (tx) => {
+      const itself = eq(schema.users.id, child);
+      await tx.select({ id: schema.users.id }).from(schema.users).where(itself).for('update');
+      const byAddress = invite(child, parent.email);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await tx.update(schema.users).set({ deletedAt: new Date() }).where(itself);
+      return () => byAddress;
+    });
+    expect((await asked()).status).toBe(404);
+    expect(await linkBetween(parent.id, child)).toBeNull();
+  });
+
+  it('only somebody who was asked hears that there is no place left', async () => {
+    const child = await minor();
+    const [busy, other, stranger] = [await adult(), await adult(), await adult()];
+    const link = (parentId: bigint, childId: bigint, more: Partial<typeof schema.parentChildLinks.$inferInsert> = {}) =>
+      db.insert(schema.parentChildLinks).values({ parentId, childId, status: 'active', ...more });
+    for (const parent of [busy, other]) await link(parent.id, child);
+    for (let i = 1; i < MAX_CHILDREN_PER_PARENT; i++) await link(busy.id, await minor());
+    const yes = async (who: bigint, path: string) => {
+      const res = await call(who, 'POST', `/family/${path}/accept`);
+      return [res.status, ((await res.json()) as { error: { message: string } }).error.message];
+    };
+    for (const path of [`child-requests/${child}`, `links/${busy.id}`]) {
+      expect(await yes(stranger.id, path)).toEqual([400, 'No pending request from that account']);
+    }
+
+    await link(stranger.id, child, { status: 'pending', initiatedBy: 'child' });
+    await link(busy.id, stranger.id, { status: 'pending' });
+    expect(await yes(stranger.id, `child-requests/${child}`)).toEqual([400, 'That account already has the maximum of 2 guardians']);
+    expect(await yes(stranger.id, `links/${busy.id}`)).toEqual([400, 'That guardian is already supervising the maximum of 6 accounts']);
+    for (const [parentId, childId] of [[stranger.id, child], [busy.id, stranger.id]] as const) {
+      expect((await linkBetween(parentId, childId))?.status).toBe('pending');
+    }
   });
 
   it(`caps a child at ${PARENT_INVITES_PER_DAY} invites a day and an address at one email a day`, async () => {

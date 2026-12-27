@@ -1324,15 +1324,16 @@ class AppStore(
         }
     }
 
-    suspend fun fetchPasskeys(): List<com.zekktris.data.model.PasskeyInfo> =
-        runCatching { api.listPasskeys() }.getOrDefault(emptyList())
+    suspend fun fetchPasskeys(): com.zekktris.data.model.PasskeysWrap? =
+        runCatching { api.listPasskeys() }.getOrNull()
 
-    /** Register a new passkey (password step-up required). Returns null on success,
+    /** Register a new passkey (password step-up required, and a [code] if the
+     *  account has two-factor on). Returns null on success,
      *  a sentinel-free error string, or null on user cancellation. */
-    suspend fun addPasskey(activity: android.content.Context, currentPassword: String): String? = try {
+    suspend fun addPasskey(activity: android.content.Context, currentPassword: String, code: String?): String? = try {
         val opt = api.passkeyRegisterOptions()
         val responseJson = com.zekktris.auth.PasskeyManager.register(activity, opt.options.toString())
-        api.passkeyRegisterVerify(opt.challengeId, responseJson, deviceName = android.os.Build.MODEL, currentPassword = currentPassword)
+        api.passkeyRegisterVerify(opt.challengeId, responseJson, deviceName = android.os.Build.MODEL, currentPassword, code)
         null
     } catch (e: com.zekktris.auth.PasskeyCancelled) {
         null

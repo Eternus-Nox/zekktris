@@ -373,7 +373,7 @@ export async function joinPublic(args: {
       targetId: args.userId,
       changes: { via: 'discovery' },
     });
-    await settleIn(tx, args.guildId);
+    await settleIn(tx, args.guildId, args.userId);
     await seedGuildReadOnJoin(tx, args.guildId, args.userId);
     return { alreadyMember: false };
   });

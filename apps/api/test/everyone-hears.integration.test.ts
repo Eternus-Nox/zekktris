@@ -8,7 +8,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
 import { eq } from 'drizzle-orm';
-import { DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
+import { DEFAULT_EVERYONE_PERMISSIONS, Permissions } from '@zekktris/shared/permissions';
 import { db, schema } from '../src/db';
 import { nextSnowflake } from '../src/snowflake';
 import { createApp } from '../src/server';
@@ -21,7 +21,7 @@ import { listViewableGuildChannelIds } from '../src/services/permissions';
 import { approveRequest, createGuildApproval } from '../src/services/supervision';
 import * as push from '../src/services/push';
 import { sweepAfkMutedMembers } from '../src/services/voice';
-import { addMember, cleanupAll, createChannel, createGuild, createUser } from './seed';
+import { addMember, addOverride, cleanupAll, createChannel, createGuild, createUser } from './seed';
 import { closeDb, probeDb } from './db-available';
 
 const dbReady = await probeDb();
@@ -223,4 +223,28 @@ describe.runIf(dbReady)('everybody hears of it', () => {
     expect((await request('POST', `/guilds/${guildId}/transfer`, owner, { newOwnerId: String(member) })).status).toBe(200);
     expect(seen.got('GUILD_UPDATE').at(-1)).toMatchObject({ ownerId: String(member) });
   });
+
+  it('but whoever loses a channel with a change to it does not hear its new name', async () => {
+    const [owner, person] = [await createUser(), await createUser()];
+    const guildId = await createGuild(owner, DEFAULT_EVERYONE_PERMISSIONS);
+    for (const id of [owner, person]) await addMember(guildId, id);
+    const closed = await createChannel(guildId, { type: 'guild_category' });
+    await addOverride(closed, 'role', guildId, 0n, Permissions.VIEW_CHANNEL);
+    const moves: Array<(channelId: bigint) => Promise<Response>> = [
+      (channelId) => request('PATCH', `/channels/${channelId}`, owner, { name: 'secret', parentId: `${closed}` }),
+      (channelId) =>
+        request('PATCH', `/guilds/${guildId}/channels/positions`, owner, {
+          channels: [{ id: `${channelId}`, position: 7, parentId: `${closed}` }],
+        }),
+    ];
+    for (const move of moves) {
+      const channelId = await createChannel(guildId);
+      const [mover, other] = [phone(owner, guildId, [closed, channelId]), phone(person, guildId, [channelId])];
+      expect((await move(channelId)).status).toBe(200);
+      expect(mover.got('CHANNEL_UPDATE')).toMatchObject([{ id: `${channelId}`, parentId: `${closed}` }]);
+      expect(other.got('CHANNEL_UPDATE')).toEqual([]);
+      expect(other.got('CHANNEL_DELETE')).toMatchObject([{ id: `${channelId}` }]);
+    }
+  });
+
 });

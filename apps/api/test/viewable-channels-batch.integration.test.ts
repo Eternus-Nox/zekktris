@@ -127,6 +127,24 @@ describe.runIf(dbReady)('listViewableGuildChannelIdsByGuild (integration)', () =
     expect(ids(await listViewableGuildChannelIds(g, owner))).toContain(left.toString());
   });
 
+  it('a thread is as visible as the channel it belongs to, whatever hides that', async () => {
+    const [owner, user] = [await createUser(), await createUser()];
+    const g = await createGuild(owner, P.VIEW_CHANNEL);
+    for (const who of [owner, user]) await addMember(g, who);
+    const [open, closed] = [await createChannel(g, { type: 'guild_category' }), await createChannel(g, { type: 'guild_category' })];
+    await addOverride(closed, 'role', g, 0n, P.VIEW_CHANNEL);
+    const seen = [open];
+    for (const [parentId, own] of [[open, 0n], [open, P.VIEW_CHANNEL], [closed, 0n]] as const) {
+      const channel = await createChannel(g, { parentId });
+      if (own) await addOverride(channel, 'role', g, 0n, own);
+      const thread = await createChannel(g, { type: 'public_thread', parentId: channel });
+      if (parentId === open && !own) seen.push(channel, thread);
+    }
+    expect(ids(await listViewableGuildChannelIds(g, user))).toEqual(ids(seen));
+    expect(ids((await listViewableGuildChannelIdsByGuild([g], user)).get(g)!)).toEqual(ids(seen));
+    expect(ids((await listViewableGuildChannelIdsForUsers(g, [user])).get(user)!)).toEqual(ids(seen));
+  });
+
   it('omits guilds the user is not a member of', async () => {
     const member = await createUser();
     const stranger = await createUser();
@@ -138,6 +156,8 @@ describe.runIf(dbReady)('listViewableGuildChannelIdsByGuild (integration)', () =
     // Non-member → omitted from the map entirely (mirrors per-guild []).
     expect(batched.has(g)).toBe(false);
     expect(await listViewableGuildChannelIds(g, stranger)).toEqual([]);
+    const many = await listViewableGuildChannelIdsForUsers(g, [stranger, member]);
+    expect([many.get(stranger)!.size, many.get(member)!.size]).toEqual([0, 1]);
   });
 
   it('returns an empty map for an empty guild list', async () => {

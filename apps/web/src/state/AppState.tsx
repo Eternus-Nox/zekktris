@@ -5886,6 +5886,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             // this very rejoin). But a hang-up by the USER while it runs
             // means they want out: don't pull them back in.
             const gen = voiceMod.getHangupGeneration();
+            // Whoever muted or deafened themself stays it, wherever others
+            // put them. (The server forgets both at each join.)
+            const muted = voiceMod.isMicMuted();
+            const deafened = voiceMod.isDeafened();
             let claimed = false;
             try {
               // silent: a moderator dragging us between channels is a move,
@@ -5906,7 +5910,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                     wsUrl: r.wsUrl,
                     sessionId: r.voiceState.sessionId,
                     channelId: newChannelId,
+                    muted,
+                    deafened,
                   });
+                  const selfMute = voiceMod.getMuteForServer();
+                  const selfDeaf = voiceMod.isDeafened();
+                  if (selfMute || selfDeaf) await rest.updateVoiceState(newChannelId, { selfMute, selfDeaf });
                 } catch (e) {
                   // Hung up mid-rejoin. The hang-up's own leave may have
                   // reached the server before this join did; take the join

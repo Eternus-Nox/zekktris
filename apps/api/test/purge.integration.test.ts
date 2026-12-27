@@ -8,7 +8,7 @@
  * and moderation records outlive both.
  */
 import { describe, it, expect, afterAll } from 'vitest';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import { nextSnowflake } from '../src/snowflake';
 import {
@@ -22,7 +22,12 @@ import {
   cleanupAll,
 } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { deleteBot } from '../src/services/bots';
+import { joinGuildByApproval } from '../src/services/invites';
+import { endMembership } from '../src/services/members';
 import { purgeAccount, purgeGuild } from '../src/services/purge';
+import { sendFriendRequest } from '../src/services/relationships';
+import { requestLink } from '../src/services/supervision';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -63,7 +68,7 @@ describe.runIf(dbReady)('purge', () => {
   // and then waited for that row: a deadlock, and one of the two failed.
   it('an account can be deleted while someone else bans it, gives it a role or blocks it', async () => {
     const other = await createUser();
-    const guildId = await createGuild(other);
+    const [guildId, elsewhere] = [await createGuild(other), await createGuild(other)];
     const roleId = await createRole(guildId, 0n);
     type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
     const { bans, guildMembers, memberRoles, relationships } = schema;
@@ -71,6 +76,10 @@ describe.runIf(dbReady)('purge', () => {
       'services/bans.ts banMember': [
         (tx, u) => tx.delete(guildMembers).where(eq(guildMembers.userId, u)),
         (tx, u) => tx.insert(bans).values({ guildId, userId: u, moderatorId: other }),
+      ],
+      'services/bans.ts banMember, where they have only asked to come in': [
+        (tx, u) => endMembership(tx, elsewhere, u),
+        (tx, u) => tx.insert(bans).values({ guildId: elsewhere, userId: u, moderatorId: other }),
       ],
       'services/members.ts setMemberRoles': [
         (tx, u) => tx.select().from(guildMembers).where(eq(guildMembers.userId, u)).for('update'),
@@ -85,6 +94,7 @@ describe.runIf(dbReady)('purge', () => {
       const user = await createUser();
       await addMember(guildId, user);
       await db.insert(relationships).values({ userId: other, targetId: user, type: 'friend' });
+      await db.insert(schema.childRequests).values({ id: nextSnowflake(), childId: user, type: 'guild', guildId: elsewhere });
       let deletion!: Promise<unknown>;
       await db.transaction(async (tx) => {
         await first(tx, user);
@@ -100,6 +110,55 @@ describe.runIf(dbReady)('purge', () => {
       }
       expect(await db.select().from(relationships).where(eq(relationships.targetId, user)), name).toEqual([]);
     }
+  });
+
+  // The other way round: its row goes first, and its memberships with it.
+  it('a bot can be deleted while someone throws it out of a server', async () => {
+    const [owner, bot] = [await createUser(), await createUser()];
+    await db.update(schema.users).set({ isBot: true, botOwnerId: owner }).where(eq(schema.users.id, bot));
+    const guildId = await createGuild(await createUser());
+    await addMember(guildId, bot);
+    let deletion!: Promise<unknown>;
+    await db.transaction(async (tx) => {
+      await tx.delete(schema.guildMembers).where(eq(schema.guildMembers.userId, bot));
+      deletion = deleteBot(bot, owner);
+      await new Promise((r) => setTimeout(r, 150));
+      await endMembership(tx, guildId, bot);
+    });
+    await deletion;
+    expect(await db.select().from(schema.users).where(eq(schema.users.id, bot))).toEqual([]);
+  });
+
+  // Whatever names the account waits for the deletion. It was then written
+  // beside what is left of the account: a member nobody sees, and requests
+  // nobody can answer.
+  it('nobody lets an account in, befriends it or asks to watch over it while it is being deleted', async () => {
+    const { users } = schema;
+    const other = await createUser();
+    const guildId = await createGuild(other);
+    const wishes: Record<string, (gone: bigint) => Promise<unknown>> = {
+      'services/invites.ts joinGuildByApproval': (gone) => joinGuildByApproval(guildId, gone),
+      'services/relationships.ts sendFriendRequest, to them': (gone) => sendFriendRequest(other, gone),
+      'services/relationships.ts sendFriendRequest, by them': (gone) => sendFriendRequest(gone, other),
+      'services/supervision.ts requestLink, to them': (gone) => requestLink(other, `u_${gone}`),
+      'services/supervision.ts requestLink, by them': (gone) => requestLink(gone, `u_${other}`),
+    };
+    const answers: Record<string, unknown> = {};
+    for (const [name, wish] of Object.entries(wishes)) {
+      const gone = await createUser();
+      let answer!: Promise<unknown>;
+      await db.transaction(async (tx) => {
+        await tx.select().from(users).where(eq(users.id, gone)).for('update');
+        answer = wish(gone).then(() => 'done', (err: Error) => err.message);
+        await new Promise((r) => setTimeout(r, 150));
+        await tx.update(users).set({ deletedAt: new Date() }).where(eq(users.id, gone));
+      });
+      answers[name] = await answer;
+    }
+    expect(answers).toEqual(Object.fromEntries(Object.keys(wishes).map((name) => [name, 'User not found'])));
+    expect(await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.guildId, guildId))).toEqual([]);
+    expect(await db.select().from(schema.relationships).where(or(eq(schema.relationships.userId, other), eq(schema.relationships.targetId, other)))).toEqual([]);
+    expect(await db.select().from(schema.parentChildLinks).where(or(eq(schema.parentChildLinks.parentId, other), eq(schema.parentChildLinks.childId, other)))).toEqual([]);
   });
 
   // A friendship is two rows. The other person's request takes their own row
@@ -127,6 +186,32 @@ describe.runIf(dbReady)('purge', () => {
       const [row] = await db.select().from(schema.users).where(eq(schema.users.id, user));
       expect(row!.deletedAt).not.toBeNull();
     }
+  });
+
+  // Each takes the row that names it first, and then waits for the one that the
+  // other has.
+  it('two friends can delete their accounts at the same moment', async () => {
+    const { relationships, users } = schema;
+    const [ann, ben] = [await createUser(), await createUser()];
+    await db.insert(relationships).values([
+      { userId: ann, targetId: ben, type: 'friend' },
+      { userId: ben, targetId: ann, type: 'friend' },
+    ]);
+    const deletions: Array<Promise<unknown>> = [];
+    await db.transaction(async (tx) => {
+      // Ben's deletion begins with this row: it waits until Ann's has the other.
+      await tx
+        .select()
+        .from(relationships)
+        .where(and(eq(relationships.userId, ann), eq(relationships.targetId, ben)))
+        .for('update');
+      for (const user of [ben, ann]) {
+        deletions.push(purgeAccount(user));
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    });
+    await Promise.all(deletions);
+    expect(await db.select().from(users).where(and(inArray(users.id, [ann, ben]), isNull(users.deletedAt)))).toEqual([]);
   });
 
   it('a purged server takes its channels and messages with it', async () => {
@@ -270,6 +355,29 @@ describe.runIf(dbReady)('purge', () => {
       .from(schema.guildMembers)
       .where(eq(schema.guildMembers.userId, member));
     expect(rows).toHaveLength(0);
+  });
+
+  it('drops what a child asked its guardian for, the words found in its messages and its answers to events', async () => {
+    const [uid, guardian, wanted, other] = [await createUser(), await createUser(), await createUser(), await createUser()];
+    const asks = (childId: bigint, targetUserId: bigint) => ({ id: nextSnowflake(), childId, targetUserId, type: 'friend' as const, note: 'a word to mum' });
+    const [its, forIt, another] = [asks(uid, wanted), asks(other, uid), asks(other, wanted)];
+    await db.insert(schema.childRequests).values([its, forIt, another]);
+    const dm = await createDmChannel([uid, other]);
+    const found = (childId: bigint, messageId: bigint) => ({ id: nextSnowflake(), childId, messageId, channelId: dm, matchedWord: 'x', direction: 'sent' as const });
+    const [itsWord, anotherWord] = [found(uid, await createMessage(dm, { authorId: uid })), found(other, await createMessage(dm, { authorId: other }))];
+    await db.insert(schema.flaggedMessages).values([itsWord, anotherWord]);
+    const eventId = nextSnowflake();
+    await db.insert(schema.scheduledEvents).values({ id: eventId, guildId: await createGuild(guardian), name: 'Match', startAt: new Date(), locationKind: 'external' });
+    await db.insert(schema.eventRsvps).values([uid, other].map((userId) => ({ eventId, userId, status: 'going' as const })));
+
+    await purgeAccount(uid);
+
+    const requests = await db.select({ id: schema.childRequests.id }).from(schema.childRequests).where(inArray(schema.childRequests.id, [its.id, forIt.id, another.id]));
+    expect(requests).toEqual([{ id: another.id }]);
+    const words = await db.select({ id: schema.flaggedMessages.id }).from(schema.flaggedMessages).where(eq(schema.flaggedMessages.channelId, dm));
+    expect(words).toEqual([{ id: anotherWord.id }]);
+    const coming = await db.select({ userId: schema.eventRsvps.userId }).from(schema.eventRsvps).where(eq(schema.eventRsvps.eventId, eventId));
+    expect(coming).toEqual([{ userId: other }]);
   });
 
   it('drops the account\'s queued scheduled messages', async () => {

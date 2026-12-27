@@ -1546,7 +1546,14 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
     suspend fun passkeyRegisterOptions(): com.zekktris.data.model.PasskeyOptionsResponse =
         authorized(HttpMethod.Post, "/auth/passkey/register/options") {}.decodeOrThrow()
 
-    suspend fun passkeyRegisterVerify(challengeId: String, responseJson: String, deviceName: String?, currentPassword: String) {
+    /** [code]: a two-factor or recovery code, for an account with two-factor on. */
+    suspend fun passkeyRegisterVerify(
+        challengeId: String,
+        responseJson: String,
+        deviceName: String?,
+        currentPassword: String,
+        code: String?,
+    ) {
         // expectOk: the client is built with expectSuccess=false, so a rejected
         // registration (wrong step-up password, attestation failure) must be
         // surfaced explicitly rather than swallowed as success.
@@ -1557,12 +1564,13 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
                 put("response", Json.parseToJsonElement(responseJson))
                 put("deviceName", deviceName?.let { JsonPrimitive(it) } ?: JsonNull)
                 put("currentPassword", JsonPrimitive(currentPassword))
+                if (code != null) put("code", JsonPrimitive(code))
             }.toString())
         })
     }
 
-    suspend fun listPasskeys(): List<com.zekktris.data.model.PasskeyInfo> =
-        authorized(HttpMethod.Get, "/auth/passkey").decodeOrThrow<com.zekktris.data.model.PasskeysWrap>().passkeys
+    suspend fun listPasskeys(): com.zekktris.data.model.PasskeysWrap =
+        authorized(HttpMethod.Get, "/auth/passkey").decodeOrThrow()
 
     suspend fun deletePasskey(id: String, currentPassword: String) {
         expectOk(authorized(HttpMethod.Delete, "/auth/passkey/$id") {

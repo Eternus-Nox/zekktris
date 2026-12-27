@@ -1,8 +1,8 @@
-import { describe, it, expect, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, afterAll, afterEach, beforeAll } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import { createUser, cleanupAll } from './seed';
-import { probeDb, closeDb } from './db-available';
+import { probeDb, closeDb, holdAlone } from './db-available';
 import {
   encryptField,
   decryptField,
@@ -11,6 +11,7 @@ import {
   __resetKeysForTests,
 } from '../src/lib/fieldCrypto';
 import { reencryptAllFields } from '../scripts/reencrypt-fields';
+import { consumeRecoveryCode, persistRecoveryCodes } from '../src/services/twoFactor';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -37,15 +38,22 @@ async function readUser(id: bigint) {
 }
 
 describe.runIf(dbReady)('reencrypt-fields script (integration)', () => {
+  let release: () => Promise<void>;
+  beforeAll(async () => {
+    release = await holdAlone('field-keys');
+  });
   afterEach(() => __resetKeysForTests());
   afterAll(async () => {
     __resetKeysForTests();
     await cleanupAll();
+    await release();
     await closeDb();
   });
 
-  it('re-encrypts totp + bot secrets from an OLD key to the NEW primary, idempotently', async () => {
+  it('re-encrypts secrets and recovery codes from an OLD key to the NEW primary, idempotently', async () => {
     const id = await createUser();
+    __setKeysForTests(KA, []);
+    await persistRecoveryCodes(id, ['AAAA-BBBB-CCCC-DDDD']);
     // Seed both columns as if written under the old key KA.
     await db
       .update(schema.users)
@@ -61,6 +69,7 @@ describe.runIf(dbReady)('reencrypt-fields script (integration)', () => {
     expect(stats.failures).toEqual([]);
     expect(stats.totp).toBeGreaterThanOrEqual(1);
     expect(stats.bot).toBeGreaterThanOrEqual(1);
+    expect(stats.recovery).toBeGreaterThanOrEqual(1);
 
     // The stored values now read under the NEW key with NO old keys present.
     const row = await readUser(id);
@@ -77,6 +86,9 @@ describe.runIf(dbReady)('reencrypt-fields script (integration)', () => {
     expect(after.botEventSecret).toBe(before.botEventSecret);
     // (stats2.updated counts only rows that changed; this row contributed 0.)
     expect(stats2.failures).toEqual([]);
+    expect(stats2.recovery).toBe(0);
+    __setKeysForTests(KB, []);
+    expect(await consumeRecoveryCode(id, 'AAAA-BBBB-CCCC-DDDD')).toBe(true);
   });
 
   it('leaves a row untouched and reports it when no configured key can decrypt', async () => {

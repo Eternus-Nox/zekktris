@@ -2,11 +2,16 @@
  * What one account could repeat without end, to the harm of others: each of
  * these makes work for everyone who is connected.
  */
+import { eq } from 'drizzle-orm';
 import { afterAll, describe, expect, it } from 'vitest';
+import { DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
 import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
+import { db, schema } from '../src/db';
+import { eventBus, setEventBus } from '../src/gateway/bus';
 import { createApp } from '../src/server';
-import { addMember, cleanupAll, createChannel, createGuild, createUser } from './seed';
+import { nextSnowflake } from '../src/snowflake';
+import { addMember, cleanupAll, createChannel, createGuild, createMessage, createRole, createUser } from './seed';
 import { closeDb, probeDb } from './db-available';
 
 const dbReady = await probeDb();
@@ -76,11 +81,57 @@ describe.runIf(dbReady)('floods', () => {
       () => me('DELETE', `/channels/${channelId}/permissions`),
       () => me('PATCH', `/guilds/${guildId}/roles/${guildId}`, { permissions: '1024' }),
       () => me('DELETE', `/guilds/${guildId}/roles/123456789012345678`),
+      // Who sees a channel follows from where it is.
+      () => me('POST', `/guilds/${guildId}/channels`, { type: 'guild_text', name: 'more' }),
+      () => me('PATCH', `/channels/${channelId}`, { name: 'other' }),
+      () => me('PATCH', `/guilds/${guildId}/channels/positions`, { channels: [{ id: `${channelId}`, position: 1 }] }),
     ];
     const answers: number[] = [];
     for (let n = 0; n < 60; n++) answers.push((await ways[n % ways.length]!()).status);
-    expect(answers.slice(0, 5)).toEqual([200, 200, 200, 200, 404]);
+    expect(answers.slice(0, 8)).toEqual([200, 200, 200, 200, 404, 201, 200, 200]);
     expect(answers).not.toContain(429);
     for (const way of ways) expect((await way()).status).toBe(429);
+  });
+
+  it('roles that someone takes and drops themselves', async () => {
+    const [owner, person] = [await createUser(), await createUser()];
+    const guildId = await createGuild(owner);
+    await addMember(guildId, person);
+    const role = await createRole(guildId, 0n);
+    await db.update(schema.roles).set({ selfAssignable: true }).where(eq(schema.roles.id, role));
+    const me = await as(person);
+    const told: string[] = [];
+    const before = eventBus();
+    setEventBus({ publish: (e) => void told.push(e.t), publishRemote: () => {}, subscribe: () => () => {} });
+    try {
+      const answers: number[] = [];
+      // Taken twice, dropped twice: the second time changes nothing.
+      for (let n = 0; n < 61; n++) {
+        const method = n % 4 < 2 ? 'PUT' : 'DELETE';
+        answers.push((await me(method, `/guilds/${guildId}/members/@me/roles/${role}`)).status);
+      }
+      expect(answers).toEqual([...Array(60).fill(200), 429]);
+      expect(told.filter((t) => t === 'GUILD_MEMBER_UPDATE')).toHaveLength(30);
+      expect(await db.$count(schema.auditLogEntries, eq(schema.auditLogEntries.actorId, person))).toBe(30);
+    } finally {
+      setEventBus(before);
+    }
+  });
+
+  it('a thread that its author closes and opens', async () => {
+    const [owner, person] = [await createUser(), await createUser()];
+    const guildId = await createGuild(owner, DEFAULT_EVERYONE_PERMISSIONS);
+    await addMember(guildId, person);
+    const [channelId, thread] = [await createChannel(guildId), nextSnowflake()];
+    await db.insert(schema.channels).values({ id: thread, type: 'public_thread', guildId, parentId: channelId });
+    await createMessage(thread, { authorId: person });
+    const me = await as(person);
+    const say = async (what: string) => (await me('POST', `/channels/${thread}/${what}`)).status;
+    const answers: number[] = [];
+    for (let n = 0; n < 60; n++) answers.push(await say(['archive', 'resolve', 'unarchive', 'unresolve'][n % 4]!));
+    expect(answers).toEqual(Array(60).fill(200));
+    expect([await say('archive'), await say('resolve')]).toEqual([429, 429]);
+    // Asking for what is so already tells nobody anything.
+    expect([await say('unarchive'), await say('unresolve')]).toEqual([200, 200]);
   });
 });

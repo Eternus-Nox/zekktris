@@ -18,13 +18,32 @@ import { db, schema } from '../db';
 import { errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { writeAudit } from './audit';
-import { PARTICIPATION_PERMISSIONS } from './permissions';
+import { givesPower, powerInAChannel, tiedToAReaction } from './permissions';
 
-/** True when `perms` carries any bit a self-assignable role must not have.
-    selfAssignRole grants a flagged role to any member with NO permission or
-    hierarchy check, so it may only take part (PARTICIPATION_PERMISSIONS). */
-export function carriesPrivilegedBits(perms: bigint): boolean {
-  return (perms & ~PARTICIPATION_PERMISSIONS) !== 0n;
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * For whoever decides what a role may do and who can have it: one after the
+ * other, until the end of the transaction. What anyone can have for the asking,
+ * without a look at their rights or their rank, may only let them take part.
+ */
+export async function holdRole(tx: Tx, guildId: bigint, roleId: bigint): Promise<schema.Role> {
+  const [role] = await tx
+    .select()
+    .from(schema.roles)
+    .where(and(eq(schema.roles.id, roleId), eq(schema.roles.guildId, guildId)))
+    .for('no key update');
+  if (!role) throw errors.notFound('Role');
+  return role;
+}
+
+/** What the role's own row doesn't tell. */
+export async function roleIsUsed(tx: Tx, roleId: bigint): Promise<{ powerInAChannel: boolean; tiedToAReaction: boolean }> {
+  const [used] = await tx
+    .select({ powerInAChannel, tiedToAReaction })
+    .from(schema.roles)
+    .where(eq(schema.roles.id, roleId));
+  return used ?? { powerInAChannel: false, tiedToAReaction: false };
 }
 
 /**
@@ -131,8 +150,11 @@ export interface UpdateRoleInput {
 }
 
 export async function updateRole(input: UpdateRoleInput) {
-  const role = await getRole(input.guildId, input.roleId);
-  if (!role) throw errors.notFound('Role');
+  return db.transaction((tx) => updateRoleIn(tx, input));
+}
+
+async function updateRoleIn(tx: Tx, input: UpdateRoleInput) {
+  const role = await holdRole(tx, input.guildId, input.roleId);
 
   const isEveryone = role.id === input.guildId;
 
@@ -159,20 +181,27 @@ export async function updateRole(input: UpdateRoleInput) {
   if (role.managed && input.selfAssignable !== undefined) {
     throw errors.badRequest('Cannot toggle self-assignable on a managed role');
   }
-  // A self-assignable role can be self-granted by any member with no
-  // permission/hierarchy check, so it must not carry privileged bits.
+  // Any member can take a self-assignable role, or one that a reaction gives,
+  // with no permission/hierarchy check, so it must not carry privileged bits.
   // Check the EFFECTIVE flag and EFFECTIVE permissions (the new values if
   // this call sets them, else the current ones) so you can't flip
   // selfAssignable and raise permissions in one request — and equally
   // can't raise permissions on a role that is ALREADY self-assignable.
-  const willBeSelfAssignable = input.selfAssignable ?? role.selfAssignable;
-  if (willBeSelfAssignable) {
-    const effectivePerms = input.permissions ?? role.permissions;
-    if (carriesPrivilegedBits(effectivePerms)) {
-      throw errors.badRequest(
-        'Self-assignable roles may only carry participation permissions (no management or moderation powers)',
-      );
-    }
+  const permissions = input.permissions ?? role.permissions;
+  const used = await roleIsUsed(tx, role.id);
+  if (
+    (input.selfAssignable ?? role.selfAssignable) &&
+    (givesPower(permissions) || (used.powerInAChannel && !role.selfAssignable))
+  ) {
+    throw errors.badRequest(
+      'Self-assignable roles may only carry participation permissions (no management or moderation powers)',
+    );
+  }
+  // One that has power already isn't given for a reaction (reactionRoles.ts).
+  if (used.tiedToAReaction && givesPower(permissions) && !givesPower(role.permissions) && !used.powerInAChannel) {
+    throw errors.badRequest(
+      'Roles given for a reaction may only carry participation permissions (no management or moderation powers)',
+    );
   }
 
   const update: Record<string, unknown> = {};
@@ -192,7 +221,7 @@ export async function updateRole(input: UpdateRoleInput) {
 
   if (Object.keys(update).length === 0) return role;
 
-  const [updated] = await db
+  const [updated] = await tx
     .update(schema.roles)
     .set(update)
     .where(eq(schema.roles.id, input.roleId))
@@ -200,6 +229,7 @@ export async function updateRole(input: UpdateRoleInput) {
   if (!updated) throw errors.notFound('Role');
 
   await writeAudit({
+    tx,
     guildId: input.guildId,
     actorId: input.actorId,
     action: 'role.update',
@@ -219,18 +249,14 @@ export async function deleteRole(guildId: bigint, roleId: bigint, actorId: bigin
   }
 
   await db.transaction(async (tx) => {
-    const role = await tx
-      .select()
-      .from(schema.roles)
-      .where(and(eq(schema.roles.id, roleId), eq(schema.roles.guildId, guildId)))
-      .limit(1);
-    if (!role[0]) throw errors.notFound('Role');
-    if (role[0].managed) {
+    const role = await holdRole(tx, guildId, roleId);
+    if (role.managed) {
       throw errors.badRequest('Managed roles cannot be deleted');
     }
 
     // Permission overrides for this role need explicit cleanup — targetId is
-    // polymorphic in the schema and isn't covered by an FK.
+    // polymorphic in the schema and isn't covered by an FK. Whoever sets one
+    // holds the role too, so none is added after this.
     await tx
       .delete(schema.permissionOverrides)
       .where(
@@ -310,6 +336,13 @@ export async function reorderRoles(
         sql.empty(),
       );
     const position = sql<number>`CASE ${cases} ELSE ${schema.roles.position} END`;
+    // In a fixed order: two who do this at once would wait for each other.
+    await tx
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(and(eq(schema.roles.guildId, guildId), inArray(schema.roles.id, ids)))
+      .orderBy(asc(schema.roles.id))
+      .for('no key update');
     const moved = await tx
       .update(schema.roles)
       .set({ position })
@@ -367,28 +400,22 @@ export async function listSelfAssignableRoles(guildId: bigint) {
  * client state grant a role that's been admin-locked since the
  * page was opened).
  *
- * Idempotent: granting an already-held role is a no-op success.
- * The underlying addMemberRole handles the INSERT-IF-NOT-EXISTS
- * + audit write + gateway broadcast.
+ * Idempotent: granting an already-held role is a no-op success (`false`).
  */
 export async function selfAssignRole(args: {
   guildId: bigint;
   userId: bigint;
   roleId: bigint;
-}): Promise<void> {
-  const role = await getRole(args.guildId, args.roleId);
-  if (!role) throw errors.notFound('Role');
-  if (!role.selfAssignable) {
-    throw errors.forbidden('This role is not self-assignable');
-  }
-  // Defense in depth: refuse to self-grant a role that carries privileged
-  // bits even if it was somehow flagged self-assignable (e.g. permissions
-  // raised after the flag, or a row from before the updateRole guard).
-  if (carriesPrivilegedBits(role.permissions)) {
-    throw errors.forbidden('This role can no longer be self-assigned');
-  }
+}): Promise<boolean> {
   const { addMemberRole } = await import('./members');
-  await addMemberRole({
+  return addMemberRole({
+    mayHave: async (tx, role) => {
+      if (!role.selfAssignable) throw errors.forbidden('This role is not self-assignable');
+      // One from before that was looked at when it is made self-assignable.
+      if (givesPower(role.permissions) || (await roleIsUsed(tx, role.id)).powerInAChannel) {
+        throw errors.forbidden('This role can no longer be self-assigned');
+      }
+    },
     guildId: args.guildId,
     userId: args.userId,
     roleId: args.roleId,
@@ -407,20 +434,20 @@ export async function selfAssignRole(args: {
  * let members revoke arbitrary roles from themselves, since a
  * punishment role applied by a moderator shouldn't be self-removable.
  *
- * Idempotent: revoking a role the member doesn't have is a no-op.
+ * Idempotent: revoking a role the member doesn't have is a no-op (`false`).
  */
 export async function selfRevokeRole(args: {
   guildId: bigint;
   userId: bigint;
   roleId: bigint;
-}): Promise<void> {
+}): Promise<boolean> {
   const role = await getRole(args.guildId, args.roleId);
   if (!role) throw errors.notFound('Role');
   if (!role.selfAssignable) {
     throw errors.forbidden('This role is not self-assignable');
   }
   const { removeMemberRole } = await import('./members');
-  await removeMemberRole({
+  return removeMemberRole({
     guildId: args.guildId,
     userId: args.userId,
     roleId: args.roleId,

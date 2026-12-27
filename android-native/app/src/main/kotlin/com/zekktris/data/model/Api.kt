@@ -511,7 +511,8 @@ data class SessionInfo(
     val createdAt: String? = null,
     val lastUsedAt: String? = null,
 )
-@Serializable data class PasskeysWrap(val passkeys: List<PasskeyInfo> = emptyList())
+/** [requires2FA]: adding one takes a two-factor code besides the password. */
+@Serializable data class PasskeysWrap(val passkeys: List<PasskeyInfo> = emptyList(), val requires2FA: Boolean = false)
 
 // ── My events (GET /users/@me/events) ────────────────────────────────────────
 @Serializable

@@ -16,7 +16,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { eq } from 'drizzle-orm';
-import { requireAuth, requireUserId } from '../auth/middleware';
+import { assertStillSignedIn, requireAuth, requireUserId } from '../auth/middleware';
 import { validate } from '../lib/validate';
 import { snowflakeSchema } from '../lib/validation';
 import { toVoiceState, leftVoiceStateDTO, toMessage } from '../lib/dto';
@@ -24,6 +24,7 @@ import * as voice from '../services/voice';
 import * as dispatch from '../gateway/dispatch';
 import { getChannel } from '../services/channels';
 import { getOtherRecipient } from '../services/dms';
+import { endCalls, stayOnlyIf } from '../services/joins';
 import * as dms from '../services/dms';
 import { errors } from '../errors';
 import {
@@ -170,11 +171,19 @@ voiceRouter.post(
     }
 
     // Then announce the new state to the NEW channel's audience.
+    const { guildId } = result.voiceState;
     dispatch.voiceStateUpdate({
-      guildId: result.voiceState.guildId,
+      guildId,
       channelId: result.voiceState.channelId,
       voiceState: dto,
     });
+    await stayOnlyIf(
+      async () => {
+        await assertStillSignedIn(c);
+        await (guildId === null ? voice.assertMayCall(channelId, userId) : voice.assertMayEnter(guildId, channelId, userId));
+      },
+      () => (guildId === null ? putOut(channelId, userId) : endCalls(guildId, userId)),
+    );
 
     // Ring push for 1-on-1 DM voice joins. When you start a DM call,
     // the other recipient gets a phone-ring-style notification with
@@ -532,21 +541,22 @@ export async function declineDmCall(
   if (!otherVoice || otherVoice.channelId !== channelId) {
     return 'ok';
   }
-  // Declining is a FORCED removal of the caller — evict them from the SFU
-  // too, or a declined caller whose client doesn't process the leave event
-  // (suspended socket) keeps streaming and ringing into a dead call.
-  const result = await voice.leaveVoice(otherUserId, {
-    evictFromSfu: true,
-    // Only evict from the channel we verified above — not one they may have
-    // raced into since.
-    expectedChannelId: channelId,
-  });
+  await putOut(channelId, otherUserId);
+  return 'ok';
+}
+
+/** Somebody, out of the call of a DM. At LiveKit too, or an app that doesn't
+ *  process the leave event (suspended socket) keeps streaming, and ringing into a
+ *  dead call. */
+async function putOut(channelId: bigint, userId: bigint): Promise<void> {
+  // Not out of a call that they may have raced into since.
+  const result = await voice.leaveVoice(userId, { evictFromSfu: true, expectedChannelId: channelId });
   if (result.priorState) {
     dispatch.voiceStateUpdate({
       guildId: result.priorState.guildId,
       channelId: result.priorState.channelId,
       voiceState: leftVoiceStateDTO({
-        userId: otherUserId,
+        userId,
         guildId: result.priorState.guildId,
         channelId: result.priorState.channelId,
       }),
@@ -558,7 +568,6 @@ export async function declineDmCall(
       result.systemCallMessage,
     );
   }
-  return 'ok';
 }
 
 // ── Move a user between voice channels ─────────────────────────────────

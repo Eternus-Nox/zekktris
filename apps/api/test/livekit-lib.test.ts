@@ -347,6 +347,7 @@ const PERSON_READ = {
     { type: 'AUDIO', source: 'MICROPHONE', muted: false, encryption: 'GCM', width: 0, height: 0 },
     { type: 'VIDEO', source: 'CAMERA', muted: true, encryption: 'NONE', width: 1280, height: 720 },
   ],
+  permission: { canPublish: true, canPublishSources: [] },
 };
 const ROOM_READ = {
   name: 'g42-c99',
@@ -365,7 +366,7 @@ describe('the answers', () => {
     answer = sayJson({ participants: [PERSON, AGENT] });
     expect(await client().listParticipants('g42-c99')).toEqual([
       PERSON_READ,
-      { ...PERSON_READ, identity: 'agent-x', state: 'JOINING', kind: 'AGENT' },
+      { ...PERSON_READ, identity: 'agent-x', state: 'JOINING', kind: 'AGENT', permission: null },
     ]);
     answer = sayJson(PERSON);
     expect(await client().getParticipant('g42-c99', '7')).toEqual(PERSON_READ);
@@ -407,7 +408,16 @@ describe('the answers', () => {
       tracks: [
         { type: 'AUDIO', source: 'UNKNOWN', muted: false, encryption: 'NONE', width: 0, height: 0 },
       ],
+      permission: null,
     });
+    // What someone may send, from which sources.
+    for (const [permission, read] of [
+      [{}, { canPublish: false, canPublishSources: [] }],
+      [{ canPublish: true, canPublishSources: ['MICROPHONE', 7] }, { canPublish: true, canPublishSources: ['MICROPHONE', '7'] }],
+    ]) {
+      answer = sayJson({ permission });
+      expect((await client().getParticipant('g42-c99', '7')).permission).toEqual(read);
+    }
     for (const none of [{}, { rooms: [] }, { rooms: null }]) {
       answer = sayJson(none);
       expect(await client().listRooms()).toEqual([]);
@@ -465,6 +475,10 @@ describe('the answers', () => {
       [{ participants: [{ tracks: [{ muted: null, source: [] }] }] }, 'source'],
       [{ participants: [{ state: 1.5 }] }, 'state'],
       [{ participants: [{ kind: {} }] }, 'kind'],
+      [{ participants: [{ permission: 'all' }] }, 'permission'],
+      [{ participants: [{ permission: { can_publish: 1 } }] }, 'can_publish'],
+      [{ participants: [{ permission: { can_publish_sources: 'MICROPHONE' } }] }, 'can_publish_sources'],
+      [{ participants: [{ permission: { can_publish_sources: [null] } }] }, 'can_publish_sources'],
     ];
     for (const [body, field] of lists) {
       answer = sayJson(body);

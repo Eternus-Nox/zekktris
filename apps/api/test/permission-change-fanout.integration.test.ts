@@ -66,7 +66,7 @@ describe.runIf(dbReady)('applyGuildPermissionChange fan-out (integration)', () =
 
   it('preserves behaviour: hides the channel for all, evicts only the user in voice in it', async () => {
     const owner = await createUser();
-    const guildId = await createGuild(owner, P.VIEW_CHANNEL);
+    const guildId = await createGuild(owner, P.VIEW_CHANNEL | P.CONNECT);
     const m1 = await createUser();
     const m2 = await createUser();
     await addMember(guildId, m1);
@@ -112,7 +112,7 @@ describe.runIf(dbReady)('applyGuildPermissionChange fan-out (integration)', () =
 
   it('evicting a stage-roster member fans out STAGE_PARTICIPANTS_UPDATE without the evicted user', async () => {
     const owner = await createUser();
-    const guildId = await createGuild(owner, P.VIEW_CHANNEL);
+    const guildId = await createGuild(owner, P.VIEW_CHANNEL | P.CONNECT);
     const evictee = await createUser();
     const stayer = await createUser();
     await addMember(guildId, evictee);
@@ -184,7 +184,7 @@ describe.runIf(dbReady)('applyGuildPermissionChange fan-out (integration)', () =
 
   it('scale: one voice_states read regardless of member count', async () => {
     const owner = await createUser();
-    const guildId = await createGuild(owner, P.VIEW_CHANNEL);
+    const guildId = await createGuild(owner, P.VIEW_CHANNEL | P.CONNECT);
     const chHidden = await createChannel(guildId);
     await addOverride(chHidden, 'role', guildId, 0n, P.VIEW_CHANNEL);
     for (let i = 0; i < 30; i++) {
@@ -201,7 +201,7 @@ describe.runIf(dbReady)('applyGuildPermissionChange fan-out (integration)', () =
   // connection is held by another process.
   it('takes someone out of a hidden channel whose connection isn’t here', async () => {
     const owner = await createUser();
-    const guildId = await createGuild(owner, P.VIEW_CHANNEL);
+    const guildId = await createGuild(owner, P.VIEW_CHANNEL | P.CONNECT);
     const [gone, parked, admin, moved] = [await createUser(), await createUser(), owner, await createUser()];
     for (const u of [gone, parked, admin, moved]) await addMember(guildId, u);
     const [hidden, afk, open] = [await createChannel(guildId), await createChannel(guildId), await createChannel(guildId)];

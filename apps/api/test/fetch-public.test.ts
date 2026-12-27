@@ -57,7 +57,7 @@ describe('fetching a link someone else chose', () => {
       const [, what, more = ''] = /^\/(\w+)\??(.*)/.exec(url)!;
       const type = more || 'text/html; charset=UTF-8';
       if (what === 'wait') waiting.push(res);
-      else if (what === 'to') res.writeHead(302, { location: decodeURIComponent(more) }).end(LONG);
+      else if (what === 'to') res.writeHead(302, { location: Buffer.from(decodeURIComponent(more)).toString('latin1') }).end(LONG);
       else if (what === 'hop') {
         const left = Number(more) - 1;
         res
@@ -109,6 +109,10 @@ describe('fetching a link someone else chose', () => {
       'hop-1.test/hop?1',
       'hop-1.test/page',
     ]);
+  });
+
+  it('follows a redirect with more than ASCII in it', async () => {
+    expect((await get(at(`/to?${encodeURIComponent('/page?text/html;ü')}`), PAGE))?.finalUrl.href).toBe(at('/page?text/html;%C3%BC'));
   });
 
   it('gives up after three redirects', async () => {

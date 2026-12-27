@@ -163,13 +163,12 @@ async function authenticateIntent(c: Context, token: string): Promise<void> {
 }
 
 /**
- * Throws 401 unless `sessionId` is a live session of `userId`: present, not
- * revoked, not expired, and its user neither banned nor deleted (the refresh
- * route's own predicate, which an access token gets from refreshing every 15
- * minutes and a 30-day token would otherwise skip). Used by the Intent path
- * and by the route that mints intent tokens.
+ * Whether `sessionId` is a live session of `userId`: present, not revoked, not
+ * expired, and its user neither banned nor deleted (the refresh route's own
+ * predicate, which an access token gets from refreshing every 15 minutes and a
+ * 30-day token would otherwise skip).
  */
-export async function assertSessionLive(userId: bigint, sessionId: bigint): Promise<void> {
+export async function isSessionLive(userId: bigint, sessionId: bigint): Promise<boolean> {
   const rows = await db
     .select({
       userId: schema.sessions.userId,
@@ -184,16 +183,36 @@ export async function assertSessionLive(userId: bigint, sessionId: bigint): Prom
     .where(eq(schema.sessions.id, sessionId))
     .limit(1);
   const s = rows[0];
-  if (
-    !s ||
-    s.userId !== userId ||
-    s.revokedAt !== null ||
-    s.expiresAt <= new Date() ||
-    isCurrentlyBanned(s) ||
-    s.deletedAt !== null
-  ) {
-    throw errors.tokenInvalid('Session revoked');
-  }
+  return (
+    s !== undefined &&
+    s.userId === userId &&
+    s.revokedAt === null &&
+    s.expiresAt > new Date() &&
+    !isCurrentlyBanned(s) &&
+    s.deletedAt === null
+  );
+}
+
+/**
+ * Throws 401 unless that session is live. Used by the Intent path and by the
+ * route that mints intent tokens.
+ */
+export async function assertSessionLive(userId: bigint, sessionId: bigint): Promise<void> {
+  if (!(await isSessionLive(userId, sessionId))) throw errors.tokenInvalid('Session revoked');
+}
+
+/**
+ * For what lasts longer than a request, such as a seat in a call, once it has
+ * begun, and for a request that took its time: a ban ends the sign-in, and then
+ * only what it finds.
+ */
+export async function assertStillSignedIn(c: Context): Promise<void> {
+  const sessionId = c.get('sessionId');
+  if (sessionId !== undefined) return assertSessionLive(requireUserId(c), sessionId);
+  // A bot, which has no session.
+  const bots = await import('../services/bots');
+  const token = c.req.header('authorization')?.replace(/^Bot /, '').trim();
+  if (!token || !(await bots.resolveBotByToken(token))) throw errors.unauthenticated();
 }
 
 /**

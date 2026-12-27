@@ -41,7 +41,7 @@ describe.runIf(dbReady)('guild member mutations (integration)', () => {
     await addMember(g, member);
     await expect(
       addMemberRole({ guildId: g, userId: member, roleId: g, actorId: owner }),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe(false);
     expect(await getMemberRoleIds(g, member)).toHaveLength(0);
   });
 

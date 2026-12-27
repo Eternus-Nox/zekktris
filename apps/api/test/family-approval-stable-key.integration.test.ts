@@ -2,7 +2,10 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import { nextSnowflake } from '../src/snowflake';
-import { createGuildApproval, approveRequest } from '../src/services/supervision';
+import { createSession } from '../src/auth/sessions';
+import { signAccessToken } from '../src/auth/tokens';
+import { familyRouter } from '../src/routes/family';
+import { createGuildApproval, approveRequest, listParentRequests } from '../src/services/supervision';
 import { probeDb, closeDb } from './db-available';
 
 const dbReady = await probeDb();
@@ -100,6 +103,26 @@ describe.runIf(dbReady)('guild-join approval keyed on stable guild id', () => {
     await db
       .delete(schema.guildMembers)
       .where(and(eq(schema.guildMembers.guildId, guildId), eq(schema.guildMembers.userId, childId)));
+  });
+
+  it('an invite that was over when the child asked lets nobody in', async () => {
+    const token = signAccessToken({ userId: childId, sessionId: (await createSession({ userId: childId, userAgent: 'test', ipAddress: null })).session.id });
+    for (const over of [{ expiresAt: new Date(Date.now() - 1000) }, { maxUses: 1, uses: 1 }, 'the server is gone'] as const) {
+      const code = await seedInvite();
+      if (typeof over === 'string') await db.update(schema.guilds).set({ deletedAt: new Date() }).where(eq(schema.guilds.id, guildId));
+      else await db.update(schema.invites).set(over).where(eq(schema.invites.code, code));
+      const asked = await familyRouter.request('/family/requests/guild', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${await token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ inviteCode: code }),
+      });
+      expect(asked.status).toBe(201);
+      const { id } = (await asked.json()) as { id: string };
+      expect((await listParentRequests(parentId))[0]).toMatchObject({ id, guild: null, inviteCode: code });
+      await expect(approveRequest(parentId, BigInt(id))).rejects.toThrow('Invite not found');
+      expect(await isMember()).toBe(false);
+      await db.update(schema.guilds).set({ deletedAt: null }).where(eq(schema.guilds.id, guildId));
+    }
   });
 
   it('legacy fallback: a request with no resolved guild id still joins via the invite code', async () => {

@@ -351,6 +351,10 @@ function expandIpv6(raw: string): string[] | null {
  */
 export function sameNetwork(a: string | null, b: string | null): boolean {
   if (!a || !b) return false;
+  // Some proxies wrap an IPv4 address in an IPv6 one (::ffff:1.2.3.4). The
+  // first groups of those are the same for everybody.
+  a = a.replace(/^::ffff:(?=\d+\.)/i, '');
+  b = b.replace(/^::ffff:(?=\d+\.)/i, '');
   if (a === b) return true;
   const v4 = /^\d{1,3}(\.\d{1,3}){3}$/;
   if (v4.test(a) && v4.test(b)) {

@@ -277,7 +277,9 @@ export const GatewayEvent = {
   // changed: a guardian edited their restrictions, a link was accepted
   // or ended, a server was blocked/unblocked for them, or the age sweep
   // released them at 18. Audience is the subject alone (kind:'user') —
-  // it carries no guardian identity and is never sent to the parent.
+  // it carries no guardian identity. When somebody new watches over a
+  // child, each of its guardians gets one about THEMSELVES as well, to
+  // ask GET /family/me again.
   //
   // Payload (see FamilySupervisionUpdate in @zekktris/client):
   //   { restrictions, supervised, isMinor, restrictedHeavily, blockedGuildIds }

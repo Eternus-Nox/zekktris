@@ -3,7 +3,9 @@ import { eq } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import {
   createSession,
+  detectRefreshTokenReuse,
   findActiveSessionByRefreshToken,
+  listUserSessions,
   rotateSession,
   revokeSession,
 } from '../src/auth/sessions';
@@ -103,5 +105,35 @@ describe.runIf(dbReady)('sessions rotation/refresh (integration)', () => {
       expiresAt: new Date(Date.now() - 1000), // already expired
     });
     expect(await findActiveSessionByRefreshToken(token)).toBeNull();
+  });
+
+  // There is no index for it, and signing out needs no session.
+  it("doesn't look for a token before if it can't be one of ours", async () => {
+    const { session } = await createSession({ userId, userAgent: null, ipAddress: null });
+    const before = async (token: string) => {
+      await db
+        .update(schema.sessions)
+        .set({ previousRefreshTokenHash: hashRefreshToken(token) })
+        .where(eq(schema.sessions.id, session.id));
+      return (await detectRefreshTokenReuse(token))?.sessionId;
+    };
+    expect(await before(generateRefreshToken().token)).toBe(session.id);
+    for (const token of ['a', 'a'.repeat(42), 'a'.repeat(44), `${'a'.repeat(42)}+`, `${'a'.repeat(43)}\n`]) {
+      expect(await before(token)).toBeUndefined();
+    }
+  });
+
+  it('two of the same moment always come in the same order', async () => {
+    const lastUsedAt = new Date(Date.now() + 60_000);
+    const ids = [];
+    for (let i = 0; i < 5; i++) {
+      const { session } = await createSession({ userId, userAgent: null, ipAddress: null });
+      ids.unshift(session.id);
+    }
+    // Written in another order than they were made in.
+    for (const id of [ids[3]!, ids[0]!, ids[4]!, ids[1]!, ids[2]!]) {
+      await db.update(schema.sessions).set({ lastUsedAt }).where(eq(schema.sessions.id, id));
+    }
+    expect((await listUserSessions(userId)).slice(0, 5).map((s) => s.id)).toEqual(ids);
   });
 });

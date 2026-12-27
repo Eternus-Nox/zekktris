@@ -3450,6 +3450,12 @@ function renderAuditEntrySummary(entry: AuditLogEntry): string {
       return 'Updated a role';
     case 'role.delete':
       return 'Deleted a role';
+    case 'role.reaction_add':
+      return 'Tied a role to a reaction';
+    case 'role.reaction_remove':
+      return 'Untied a role from a reaction';
+    case 'bot.add':
+      return 'Added a bot';
     case 'guild.update':
       return 'Updated server settings';
     case 'guild.rules_cleared_auto_activated': {

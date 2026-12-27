@@ -468,6 +468,8 @@ private fun sessionLabel(ua: String?): String = when {
     else -> ua.take(32)
 }
 
+private class StepUp(val wantsCode: Boolean, val go: (password: String, code: String?) -> Unit)
+
 /**
  * Manage passkeys: add one (a WebAuthn registration via CredentialManager,
  * password step-up required) or remove one. Mirrors the iOS Settings passkeys
@@ -483,8 +485,13 @@ fun PasskeysScreen(store: AppStore, onBack: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     // A pending action awaiting the password step-up (add or delete).
-    var pwPrompt by remember { mutableStateOf<((String) -> Unit)?>(null) }
-    suspend fun refresh() { list = store.fetchPasskeys() }
+    var pwPrompt by remember { mutableStateOf<StepUp?>(null) }
+    var needsCode by remember { mutableStateOf(false) }
+    suspend fun refresh() {
+        val got = store.fetchPasskeys()
+        list = got?.passkeys ?: list ?: emptyList()
+        needsCode = got?.requires2FA ?: needsCode
+    }
     LaunchedEffect(Unit) { refresh() }
 
     ScreenScaffold("Passkeys", onBack = onBack) {
@@ -499,12 +506,12 @@ fun PasskeysScreen(store: AppStore, onBack: () -> Unit) {
             error?.let { Text(it, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 12.sp) }
             PrimaryButton(if (busy) "Working…" else "Add a passkey", enabled = !busy) {
                 error = null
-                pwPrompt = { pw ->
+                pwPrompt = StepUp(needsCode) { pw, code ->
                     busy = true; error = null
                     scope.launch {
-                        val e = store.addPasskey(ctx, pw)
+                        error = store.addPasskey(ctx, pw, code)
                         busy = false
-                        if (e == null) refresh() else error = e
+                        refresh() // also when it failed: two-factor may be on since
                     }
                 }
             }
@@ -530,7 +537,7 @@ fun PasskeysScreen(store: AppStore, onBack: () -> Unit) {
                             Icons.Filled.Delete, "Remove", tint = ZkStatus.danger,
                             modifier = Modifier.clip(CircleShape).clickable(enabled = !busy) {
                                 error = null
-                                pwPrompt = { pw ->
+                                pwPrompt = StepUp(wantsCode = false) { pw, _ ->
                                     busy = true; error = null
                                     scope.launch {
                                         val e = store.removePasskey(pk.id, pw)
@@ -546,15 +553,24 @@ fun PasskeysScreen(store: AppStore, onBack: () -> Unit) {
         }
     }
 
-    pwPrompt?.let { action ->
+    pwPrompt?.let { ask ->
         var pw by remember { mutableStateOf("") }
+        var code by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { pwPrompt = null },
             containerColor = p.bg2,
             title = { Text("Confirm your password", color = ZkInk.ink1, fontFamily = ZkSans) },
-            text = { FilledTextField(pw, { pw = it }, "Current password", Modifier.fillMaxWidth(), masked = true) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FilledTextField(pw, { pw = it }, "Current password", Modifier.fillMaxWidth(), masked = true)
+                    if (ask.wantsCode) FilledTextField(code, { code = it }, "Two-factor or recovery code", Modifier.fillMaxWidth())
+                }
+            },
             confirmButton = {
-                TextButton(onClick = { val a = action; pwPrompt = null; a(pw) }, enabled = pw.isNotBlank()) {
+                TextButton(
+                    onClick = { pwPrompt = null; ask.go(pw, code.trim().ifEmpty { null }) },
+                    enabled = pw.isNotBlank() && (!ask.wantsCode || code.isNotBlank()),
+                ) {
                     Text("Continue", color = p.accent, fontFamily = ZkSans)
                 }
             },

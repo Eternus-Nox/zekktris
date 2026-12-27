@@ -26,6 +26,7 @@ import { postPublic } from '../lib/publicPost';
 import { isBanned } from './bans';
 import { botInOrder, botOwner, ownerMayAct } from './botOwner';
 import { isCurrentlyBanned } from './instanceBans';
+import { writeAudit } from './audit';
 import { holdMembership, settleIn } from './members';
 
 const TOKEN_PREFIX = 'zkbot_';
@@ -237,12 +238,13 @@ export async function resolveBotByToken(
  *
  * Bots gain permissions in the guild through roles assigned to them,
  * exactly like human members; this just creates the membership row.
+ * `false`: it was in already.
  */
 export async function addBotToGuild(args: {
   botId: bigint;
   guildId: bigint;
   actorId: bigint;
-}): Promise<void> {
+}): Promise<boolean> {
   const { botId, guildId, actorId } = args;
 
   const { computeMemberGuildPermissions, hasPermission } = await import(
@@ -273,16 +275,28 @@ export async function addBotToGuild(args: {
     throw errors.forbidden('Only the bot’s owner can add it to a server.');
   }
 
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
+    // Banning its owner takes the bot along: it can't come in behind that.
+    await holdMembership(tx, guildId, actorId);
+    const [owner] = await tx
+      .select({ userId: schema.guildMembers.userId })
+      .from(schema.guildMembers)
+      .where(and(eq(schema.guildMembers.guildId, guildId), eq(schema.guildMembers.userId, actorId)))
+      .limit(1);
+    if (!owner) throw errors.missingPermissions(['MANAGE_GUILD']);
     await holdMembership(tx, guildId, botId);
     // Whoever may manage the server may not undo what those did who may ban.
     if (await isBanned(guildId, botId, tx)) throw errors.forbidden('This bot is banned from this server');
-    // It may be in already.
-    await tx
+    const joined = await tx
       .insert(schema.guildMembers)
       .values({ guildId, userId: botId, membershipState: 'active' })
-      .onConflictDoNothing();
-    await settleIn(tx, guildId);
+      .onConflictDoNothing()
+      .returning({ userId: schema.guildMembers.userId });
+    if (joined.length === 0) return false;
+    await settleIn(tx, guildId, botId);
+    // It hears what is said where it can see: who brought it must be known.
+    await writeAudit({ tx, guildId, actorId, action: 'bot.add', targetType: 'member', targetId: botId });
+    return true;
   });
 }
 
@@ -682,12 +696,18 @@ export async function invokeBotCommand(args: {
 
   // Deliver the interaction event (if the bot has a callback). A bot
   // with commands but no event URL can't actually act — surface that.
-  if (!cmd.eventUrl || !cmd.eventSecret) {
+  let secret: string | null = null;
+  try {
+    if (cmd.eventSecret) secret = decryptField(cmd.eventSecret);
+  } catch {
+    // Sealed with a key that this server doesn't have (any more).
+  }
+  if (!cmd.eventUrl || !secret) {
     throw errors.badRequest(
       'This bot has no event callback configured, so it cannot receive commands.',
     );
   }
-  await postEventToBot(cmd.eventUrl, decryptField(cmd.eventSecret), {
+  await postEventToBot(cmd.eventUrl, secret, {
     type: 'interaction.create',
     interaction: {
       command: cmd.name,

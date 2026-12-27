@@ -22,12 +22,13 @@ import { db, schema } from '../db';
 import { env } from '../env';
 import { errors } from '../errors';
 import { runBounded } from '../lib/concurrency';
-import { accessToken, RoomServiceClient, TrackSource } from '../lib/livekit';
+import { accessToken, RoomServiceClient, TrackSource, type ParticipantInfo } from '../lib/livekit';
 import { log } from '../log';
 import { nextSnowflake } from '../snowflake';
-import { ensureMember, hasPermission, computeMemberChannelPermissions, Permissions } from './permissions';
+import { ensureMember, hasPermission, computeMemberChannelPermissions, Permissions, rightsWhereTheyAre } from './permissions';
 import * as channels from './channels';
 import * as dms from './dms';
+import { lookAfter, type Seat } from './oldPasses';
 import * as supervision from './supervision';
 
 /**
@@ -58,6 +59,88 @@ export interface JoinResult {
   wsUrl: string | null;
 }
 
+/** What a guild's voice channel asks of whoever comes in. Returns their
+ *  permissions there. */
+export async function assertMayEnter(guildId: bigint, channelId: bigint, userId: bigint): Promise<bigint> {
+  await ensureMember(guildId, userId);
+  const perms = await computeMemberChannelPermissions(channelId, userId);
+  if (!hasPermission(perms, Permissions.VIEW_CHANNEL)) throw errors.notFound('Voice channel');
+  if (!hasPermission(perms, Permissions.CONNECT)) throw errors.forbidden('Cannot join this voice channel');
+  // Onboarding gate — pending members can't join voice channels
+  // either. Same dynamic-import pattern as the timeout check.
+  const { getMemberState, getActiveTimeout } = await import('./members');
+  const state = await getMemberState(guildId, userId);
+  if (state === 'pending') throw errors.pendingAcknowledgment();
+  // Timeout enforcement — a timed-out member can't join guild voice.
+  // Same enforcement semantic as the message-send and add-reaction
+  // routes: timeouts block all forms of participation, not just
+  // text. DM voice has no guild scope, so no guild-membership timeout
+  // applies to it.
+  const until = await getActiveTimeout(guildId, userId);
+  if (until !== null) throw errors.timedOut(until);
+  return perms;
+}
+
+/** What a DM asks of whoever comes into its call. */
+export async function assertMayCall(channelId: bigint, userId: bigint): Promise<void> {
+  const type = (await channels.getChannel(channelId))?.type;
+  // DM voice: verify the caller is a recipient. ensureRecipient throws
+  // NOT_FOUND if not, which surfaces the same "channel doesn't exist
+  // to you" semantics as a permission failure on guild voice.
+  await dms.ensureRecipient(channelId, userId);
+  // For 1:1 DMs, enforce the full privacy policy: blocks always
+  // deny, friends always allow, server-share allowed only if the
+  // recipient has opted in. Mirrors the dms.getOrCreateDM gate so
+  // the policy is consistent between "open the DM" and "ring inside
+  // the DM." Group DMs (group_dm) are skipped — multi-recipient
+  // privacy semantics are ambiguous and we'd be punishing the
+  // initiator for the toggle state of any one participant.
+  if (type === 'dm') {
+    const other = await dms.getOtherRecipient(channelId, userId);
+    if (other !== null) {
+      const { isBlockedEitherWay, canReachByDmOrCall } = await import('./relationships');
+      // ALWAYS-ENFORCED gates (both ring and answer):
+      //  1. A block in EITHER direction always denies. This must not be
+      //     skipped on the answer path — a block placed DURING the ring
+      //     window (after the caller joined, before the callee answers)
+      //     would otherwise slip through and connect a blocked pair.
+      //  2. Supervision contact policy. dmBlockedBySupervision is symmetric;
+      //     a ring does not satisfy a guardian's dmPolicy the way tapping
+      //     Answer satisfies reachability consent, so it applies to the
+      //     answerer too. Mirrors the text-send + getOrCreateDM gates.
+      if (await isBlockedEitherWay(userId, other)) {
+        throw errors.notFound('Voice channel');
+      }
+      if (await supervision.dmBlockedBySupervision(userId, other)) {
+        throw errors.notFound('Voice channel');
+      }
+      // DIRECTIONAL reachability (server-member "allow DMs" toggle) is gated
+      // to the INITIATOR only. Re-running canReachByDmOrCall when ANSWERING
+      // checks whether the callee can reach the CALLER, which fails whenever
+      // the caller hasn't opened up to server members (the default) — that
+      // surfaced as "Voice channel not found" on answer. If the other party
+      // is already in this DM's voice channel, this user is answering a ring
+      // they consented to by tapping Answer, so skip the reachability gate.
+      // (Blocks + supervision are already enforced unconditionally above.)
+      const [otherPresent] = await db
+        .select({ userId: schema.voiceStates.userId })
+        .from(schema.voiceStates)
+        .where(
+          and(
+            eq(schema.voiceStates.channelId, channelId),
+            ne(schema.voiceStates.userId, userId),
+          ),
+        )
+        .limit(1);
+      if (!otherPresent) {
+        if (!(await canReachByDmOrCall(userId, other))) {
+          throw errors.notFound('Voice channel');
+        }
+      }
+    }
+  }
+}
+
 export async function joinVoice(userId: bigint, channelId: bigint): Promise<JoinResult> {
   const channel = await channels.getChannel(channelId);
   if (!channel) {
@@ -77,82 +160,12 @@ export async function joinVoice(userId: bigint, channelId: bigint): Promise<Join
   let guildPerms: bigint | null = null;
 
   if (isDmVoice) {
-    // DM voice: verify the caller is a recipient. ensureRecipient throws
-    // NOT_FOUND if not, which surfaces the same "channel doesn't exist
-    // to you" semantics as a permission failure on guild voice.
-    await dms.ensureRecipient(channelId, userId);
-    // For 1:1 DMs, enforce the full privacy policy: blocks always
-    // deny, friends always allow, server-share allowed only if the
-    // recipient has opted in. Mirrors the dms.getOrCreateDM gate so
-    // the policy is consistent between "open the DM" and "ring inside
-    // the DM." Group DMs (group_dm) are skipped — multi-recipient
-    // privacy semantics are ambiguous and we'd be punishing the
-    // initiator for the toggle state of any one participant.
-    if (channel.type === 'dm') {
-      const other = await dms.getOtherRecipient(channelId, userId);
-      if (other !== null) {
-        const { isBlockedEitherWay, canReachByDmOrCall } = await import('./relationships');
-        // ALWAYS-ENFORCED gates (both ring and answer):
-        //  1. A block in EITHER direction always denies. This must not be
-        //     skipped on the answer path — a block placed DURING the ring
-        //     window (after the caller joined, before the callee answers)
-        //     would otherwise slip through and connect a blocked pair.
-        //  2. Supervision contact policy. dmBlockedBySupervision is symmetric;
-        //     a ring does not satisfy a guardian's dmPolicy the way tapping
-        //     Answer satisfies reachability consent, so it applies to the
-        //     answerer too. Mirrors the text-send + getOrCreateDM gates.
-        if (await isBlockedEitherWay(userId, other)) {
-          throw errors.notFound('Voice channel');
-        }
-        if (await supervision.dmBlockedBySupervision(userId, other)) {
-          throw errors.notFound('Voice channel');
-        }
-        // DIRECTIONAL reachability (server-member "allow DMs" toggle) is gated
-        // to the INITIATOR only. Re-running canReachByDmOrCall when ANSWERING
-        // checks whether the callee can reach the CALLER, which fails whenever
-        // the caller hasn't opened up to server members (the default) — that
-        // surfaced as "Voice channel not found" on answer. If the other party
-        // is already in this DM's voice channel, this user is answering a ring
-        // they consented to by tapping Answer, so skip the reachability gate.
-        // (Blocks + supervision are already enforced unconditionally above.)
-        const [otherPresent] = await db
-          .select({ userId: schema.voiceStates.userId })
-          .from(schema.voiceStates)
-          .where(
-            and(
-              eq(schema.voiceStates.channelId, channelId),
-              ne(schema.voiceStates.userId, userId),
-            ),
-          )
-          .limit(1);
-        if (!otherPresent) {
-          if (!(await canReachByDmOrCall(userId, other))) {
-            throw errors.notFound('Voice channel');
-          }
-        }
-      }
-    }
+    await assertMayCall(channelId, userId);
   } else {
     if (!channel.guildId) {
       throw errors.internal('Voice channel without guild');
     }
-    await ensureMember(channel.guildId, userId);
-    const perms = await computeMemberChannelPermissions(channelId, userId);
-    guildPerms = perms;
-    if (!hasPermission(perms, Permissions.VIEW_CHANNEL)) throw errors.notFound('Voice channel');
-    if (!hasPermission(perms, Permissions.CONNECT)) throw errors.forbidden('Cannot join this voice channel');
-    // Onboarding gate — pending members can't join voice channels
-    // either. Same dynamic-import pattern as the timeout check.
-    const { getMemberState, getActiveTimeout } = await import('./members');
-    const state = await getMemberState(channel.guildId, userId);
-    if (state === 'pending') throw errors.pendingAcknowledgment();
-    // Timeout enforcement — a timed-out member can't join guild voice.
-    // Same enforcement semantic as the message-send and add-reaction
-    // routes: timeouts block all forms of participation, not just
-    // text. Bypassed for DMs above (DM voice has no guild scope, so
-    // no guild-membership timeout applies to it).
-    const until = await getActiveTimeout(channel.guildId, userId);
-    if (until !== null) throw errors.timedOut(until);
+    guildPerms = await assertMayEnter(channel.guildId, channelId, userId);
   }
 
   // Parental controls: a supervised child can be barred from voice
@@ -179,6 +192,8 @@ export async function joinVoice(userId: bigint, channelId: bigint): Promise<Join
     .from(schema.voiceStates)
     .where(eq(schema.voiceStates.userId, userId))
     .limit(1);
+  // Joining the same one again leaves nothing: nothing to tell anyone about.
+  const left = priorRow && priorRow.channelId !== channelId ? priorRow : null;
 
   // Voice participation stats (achievements: first_contact/event_horizon).
   // A fresh join bumps the join counter; a channel SWITCH banks the elapsed
@@ -221,6 +236,7 @@ export async function joinVoice(userId: bigint, channelId: bigint): Promise<Join
       },
     })
     .returning();
+  if (left) lookAfter([left]);
 
   // ── 1:1 DM call tracking ────────────────────────────────────────────────
   //
@@ -274,84 +290,10 @@ export async function joinVoice(userId: bigint, channelId: bigint): Promise<Join
       .where(eq(schema.channels.id, channelId));
   }
 
-  // Detect AFK-channel join. If the guild has an AFK channel configured
-  // and the user is joining it, mint a non-publishing LiveKit token so
-  // their mic is hardware-disabled at the SFU layer regardless of
-  // their selfMute toggle. UI also surfaces the parked state via the
-  // channel's icon. We don't write a server_mute flag here because
-  // it'd collide with the user's selfMute control; the LiveKit grant
-  // is the source of truth.
-  //
-  // The same no-publish grant applies when the channel itself has voice
-  // disabled (channels.voiceDisabled) — the channel still works as a
-  // presence/hangout space but nobody can talk.
-  let canPublish = true;
-  // Publishable sources implied by guild PERMISSIONS (as opposed to the
-  // parental-controls clamp below). The two are intersected so whichever is
-  // stricter wins.
-  let permissionSources: TrackSource[] | undefined;
-  if (!isDmVoice && channel.guildId) {
-    if (channel.voiceDisabled) {
-      canPublish = false;
-    }
-    const [guildRow] = await db
-      .select({ afkChannelId: schema.guilds.afkChannelId })
-      .from(schema.guilds)
-      .where(eq(schema.guilds.id, channel.guildId))
-      .limit(1);
-    if (guildRow?.afkChannelId === channelId) {
-      canPublish = false;
-    }
-    // SPEAK / STREAM enforcement. CONNECT is checked above, but SPEAK and
-    // STREAM were never enforced anywhere: the token granted canPublish with
-    // every source, so a member explicitly DENIED Speak could still transmit
-    // audio, and one denied Stream could still screen-share. The SFU only
-    // honours what the token says, so this is the one place it can be gated.
-    if (guildPerms !== null) {
-      if (!hasPermission(guildPerms, Permissions.SPEAK)) {
-        canPublish = false;
-      } else if (!hasPermission(guildPerms, Permissions.STREAM)) {
-        // May talk, may not share camera or screen.
-        permissionSources = [TrackSource.MICROPHONE];
-      }
-    }
-  }
-
-  // Instance mute (staff action, Admin → Account Info): the account may still
-  // JOIN and listen — a mute isn't a ban — but may not transmit anything. Applies
-  // to DM calls too, so it sits outside the guild-only block above. Muting also
-  // evicts the account from any call it is already in (admin route), so the
-  // next token it gets comes through here.
-  const { getInstanceMute } = await import('./instanceMutes');
-  if (await getInstanceMute(userId)) {
-    canPublish = false;
-  }
-
-  // Parental controls: a supervised child can be barred from voice
-  // entirely, or limited to audio-only (no camera / no screen share).
-  // We only constrain the SFU token's publishable sources when something
-  // is ACTUALLY restricted — an all-allowed child must behave exactly
-  // like a normal user. (Setting canPublishSources unconditionally, and
-  // with the wrong value type, previously granted zero sources and broke
-  // calls for every supervised account.)
-  // childRestr was already resolved (and the allowVoice bar enforced) above,
-  // before any voice_states/dmActiveCall* writes. Here we only derive the
-  // SFU-token publishable sources from it.
-  let publishSources: TrackSource[] | undefined;
-  if (childRestr && (!childRestr.allowVideo || !childRestr.allowStream)) {
-    publishSources = [TrackSource.MICROPHONE];
-    if (childRestr.allowVideo) publishSources.push(TrackSource.CAMERA);
-    if (childRestr.allowStream) {
-      publishSources.push(TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO);
-    }
-  }
-  // Intersect the permission-derived clamp with the supervision one — a
-  // source must be allowed by BOTH to end up in the grant.
-  if (permissionSources) {
-    publishSources = publishSources
-      ? publishSources.filter((src) => permissionSources.includes(src))
-      : permissionSources;
-  }
+  // childRestr was looked up, and allowVoice enforced, above: before anything
+  // was written.
+  const quiet = !isDmVoice && (await quietOnes([channelId])).has(channelId);
+  const sources = await maySend(userId, allowedToSend(guildPerms, quiet), childRestr);
 
   // If the user MOVED OUT of a 1:1 DM call into this channel, finalize the
   // prior DM's call record. The upsert above already moved their
@@ -362,27 +304,136 @@ export async function joinVoice(userId: bigint, channelId: bigint): Promise<Join
     systemCallMessage: schema.Message | null;
     systemCallChannelId: bigint | null;
   } = { systemCallMessage: null, systemCallChannelId: null };
-  if (priorRow && priorRow.channelId !== channelId && priorRow.guildId === null) {
-    priorCall = await endDmCallBookkeeping(priorRow.channelId, userId);
-  }
+  if (left?.guildId === null) priorCall = await endDmCallBookkeeping(left.channelId, userId);
 
   return {
     voiceState: row!,
-    // Only report a prior state if it pointed at a DIFFERENT channel.
-    // If the user is re-joining the same channel (idempotent ping) we
-    // suppress the leave dispatch — nothing to tell anyone about.
-    priorVoiceState:
-      priorRow && priorRow.channelId !== channelId ? priorRow : null,
+    priorVoiceState: left,
     priorCallSystemMessage: priorCall.systemCallMessage,
     priorCallSystemChannelId: priorCall.systemCallChannelId,
     ...(await mintLivekitToken(
       userId,
       channelId,
       isDmVoice ? null : channel.guildId,
-      canPublish,
-      publishSources,
+      sources,
     )),
   };
+}
+
+// ── Who may speak ───────────────────────────────────────────────────────────
+
+export const EVERY_SOURCE = Object.values(TrackSource);
+
+/** What someone may send who has these rights in a server's voice channel
+ *  (null: in a DM). In a `quiet` channel nobody may. */
+export function allowedToSend(perms: bigint | null, quiet: boolean): TrackSource[] {
+  if (quiet || (perms !== null && !hasPermission(perms, Permissions.SPEAK))) return [];
+  // STREAM is for the camera as well as for the screen.
+  return perms === null || hasPermission(perms, Permissions.STREAM) ? EVERY_SOURCE : [TrackSource.MICROPHONE];
+}
+
+/** Which of these channels nobody speaks in: it was switched off there, or
+ *  people are put there while they are away. One can be in them all the same. */
+export async function quietOnes(channelIds: bigint[]): Promise<Set<bigint>> {
+  const { channels: ch, guilds } = schema;
+  const rows = await db
+    .select({ id: ch.id })
+    .from(ch)
+    .innerJoin(guilds, eq(guilds.id, ch.guildId))
+    .where(and(inArray(ch.id, channelIds), or(ch.voiceDisabled, eq(guilds.afkChannelId, ch.id))));
+  return new Set(rows.map((row) => row.id));
+}
+
+/** Of these, what is left to them by whoever runs this (someone muted may still
+ *  listen) and by their guardian. */
+export async function maySend(
+  userId: bigint,
+  sources: TrackSource[],
+  child: Awaited<ReturnType<typeof supervision.getEffectiveRestrictions>>,
+): Promise<TrackSource[]> {
+  const { getInstanceMute } = await import('./instanceMutes');
+  if (sources.length === 0 || (await getInstanceMute(userId))) return [];
+  return sources.filter((source) =>
+    source === TrackSource.CAMERA ? child?.allowVideo !== false : source === TrackSource.MICROPHONE || child?.allowStream !== false,
+  );
+}
+
+export const asPermission = (sources: TrackSource[]): { canPublish: boolean; canPublishSources?: TrackSource[] } =>
+  sources.length > 0 && sources.length < EVERY_SOURCE.length
+    ? { canPublish: true, canPublishSources: sources }
+    : { canPublish: sources.length > 0 };
+
+/** What LiveKit lets somebody send who is in a room. */
+export const sendsNow = ({ permission }: ParticipantInfo): TrackSource[] => {
+  if (!permission?.canPublish) return [];
+  return permission.canPublishSources.length > 0 ? (permission.canPublishSources as TrackSource[]) : EVERY_SOURCE;
+};
+
+/** The servers whose calls are being looked at, and whether something has
+ *  changed there meanwhile. */
+const lookingAt = new Map<bigint, boolean>();
+
+/**
+ * LiveKit goes by the pass that someone came in with. Whoever has lost the
+ * right to speak since, or got it back, has to be told to it. Nobody waits for
+ * this, and one look at a server follows the other, so that the last one goes
+ * by what is so in the end.
+ */
+export function speakByRights(guildId: bigint): void {
+  const svc = sfuAdmin();
+  if (!svc) return;
+  const isLooking = lookingAt.has(guildId);
+  lookingAt.set(guildId, true);
+  if (!isLooking) void keepLooking(svc, guildId);
+}
+
+async function keepLooking(svc: RoomServiceClient, guildId: bigint): Promise<void> {
+  while (lookingAt.get(guildId)) {
+    lookingAt.set(guildId, false);
+    await tellWhoMaySpeak(svc, guildId).catch(notTold(guildId));
+  }
+  lookingAt.delete(guildId);
+}
+
+const notTold = (guildId: bigint) => (err: unknown) =>
+  log.warn('telling LiveKit who may speak failed', { guildId: guildId.toString(), err: (err as Error).message });
+
+async function tellWhoMaySpeak(svc: RoomServiceClient, guildId: bigint): Promise<void> {
+  const { userId, channelId } = schema.voiceStates;
+  const seats = await db.select({ userId, channelId }).from(schema.voiceStates).where(eq(schema.voiceStates.guildId, guildId));
+  if (seats.length === 0) return;
+  const channelIds = [...new Set(seats.map((seat) => seat.channelId))];
+  const [rights, quiet] = await Promise.all([rightsWhereTheyAre(guildId, seats), quietOnes(channelIds)]);
+  const seatOf = new Map(rights.map((seat) => [`${seat.channelId}:${seat.userId}`, seat]));
+  const told: Array<() => Promise<void>> = [];
+  await runBounded(
+    channelIds.map((id) => async () => {
+      const room = roomNameForRow({ guildId, channelId: id });
+      const inThere = await svc.listParticipants(room).catch(notTold(guildId));
+      for (const person of inThere ?? []) {
+        const { identity } = person;
+        const seat = seatOf.get(`${id}:${identity}`);
+        if (!seat) continue;
+        seatOf.delete(`${id}:${identity}`);
+        const now = sendsNow(person);
+        const isSo = (sources: TrackSource[]) => now.length === sources.length && sources.every((source) => now.includes(source));
+        const allowed = allowedToSend(seat.perms, quiet.has(id));
+        if (isSo(allowed)) continue;
+        const tell = async () => {
+          const sources = await maySend(seat.userId, allowed, await supervision.getEffectiveRestrictions(seat.userId));
+          if (isSo(sources)) return;
+          if (now.some((source) => !sources.includes(source))) lookAfter([{ ...seat, guildId }]);
+          await svc.updateParticipant(room, identity, { canSubscribe: true, canPublishData: false, ...asPermission(sources) });
+        };
+        told.push(() => tell().catch(notTold(guildId)));
+      }
+    }),
+    8,
+  );
+  await runBounded(told, 8);
+  // Perhaps they are just coming in, with a pass from before.
+  const onTheWay = [...seatOf.values()].filter((seat) => allowedToSend(seat.perms, quiet.has(seat.channelId)).length < EVERY_SOURCE.length);
+  lookAfter(onTheWay.map((seat) => ({ ...seat, guildId })));
 }
 
 /**
@@ -424,19 +475,14 @@ export function browserLivekitWsUrl(): string | null {
  * LiveKit env var is unset — the api keeps working as a presence-only
  * voice layer in that case so text chat doesn't depend on voice config.
  *
- * The `canPublish` flag is the publish-permission gate: voice channels
- * always pass true, stage channels pass true only for speakers and
- * false for audience. Audience tokens still get `canSubscribe`, so
- * they hear the speakers; just can't broadcast.
+ * `sources` is what they may send: all of it, none (the audience of a stage,
+ * who hear the speakers all the same), or some.
  */
 export async function mintLivekitToken(
   userId: bigint,
   channelId: bigint,
   guildId: bigint | null,
-  canPublish = true,
-  /** When set, restrict which track sources the participant may publish
-      (parental controls). Omitted = all sources allowed. */
-  publishSources?: TrackSource[],
+  sources: TrackSource[] = EVERY_SOURCE,
 ): Promise<{ token: string | null; wsUrl: string | null }> {
   const apiKey = env.LIVEKIT_API_KEY;
   const apiSecret = env.LIVEKIT_API_SECRET;
@@ -463,18 +509,17 @@ export async function mintLivekitToken(
     // interrupts a live call. Keeping it short matters for security:
     // every forced-removal path (kick/ban/eviction) only DISCONNECTS the
     // participant at the SFU — it can't revoke an already-minted token —
-    // so the TTL is exactly the window in which a kicked user's client
-    // could rejoin the room directly. 5 minutes still leaves generous
-    // slack for slow mic-permission prompts before connect.
-    ttlSeconds: 5 * 60,
+    // so for that long a kicked user's client could rejoin the room
+    // directly, and has to be kept out (oldPasses.ts). 5 minutes still
+    // leaves generous slack for slow mic-permission prompts before connect.
+    ttlSeconds: PASS_SECONDS,
     video: {
       roomJoin: true,
       room: roomName,
-      canPublish,
       canSubscribe: true,
       // No data-channel use yet; round 3 may enable for speaking-state pings.
       canPublishData: false,
-      ...(publishSources ? { canPublishSources: publishSources } : {}),
+      ...asPermission(sources),
     },
   });
 
@@ -530,9 +575,9 @@ export interface LeaveVoiceResult {
 
 /**
  * LiveKit's admin interface; null where voice isn't set up. Its answers are
- * waited for: a decline, move, AFK sweep or channel/guild delete awaits
- * dropFromSfu before it echoes or responds, a stage promote/demote its
- * updateParticipant, and the gateway's disconnect cleanup isStillOnSfu. So a
+ * waited for: a decline, move or AFK sweep awaits dropFromSfu before it echoes
+ * or responds, a stage promote/demote its updateParticipant, and the gateway's
+ * disconnect cleanup isStillOnSfu. So a
  * stalled LiveKit gets three seconds (livekitLive.ts's PER_CALL_TIMEOUT_S); a
  * healthy one answers in milliseconds.
  */
@@ -542,18 +587,20 @@ export function sfuAdmin(): RoomServiceClient | null {
   return key && secret && url ? new RoomServiceClient(url, key, secret, { timeoutMs: 3000 }) : null;
 }
 
+/** How long a pass lets someone into a room. Whoever is in stays in. */
+const PASS_SECONDS = 5 * 60;
+
 /**
- * Drop people from their LiveKit rooms, several at a time. Without it their
- * sound would go on until their token runs out (about an hour). For FORCED
+ * Drop people from their LiveKit rooms, several at a time. Without it they
+ * would go on talking and listening for as long as they like. For FORCED
  * removals (decline, kick, ban, delete); who leaves by themselves disconnects
  * by themselves. A failure is only logged: usually they aren't in the room any
  * more, and the row that is gone and the event tell their app anyway.
  */
-export async function dropFromSfu(
-  rows: Array<Pick<schema.VoiceState, 'userId' | 'guildId' | 'channelId'>>,
-): Promise<void> {
+export async function dropFromSfu(rows: Seat[], opts: { roomGoes?: boolean } = {}): Promise<void> {
   const svc = sfuAdmin();
   if (!svc) return;
+  if (!opts.roomGoes) lookAfter(rows);
   await runBounded(
     rows.map((row) => async () => {
       try {
@@ -700,6 +747,7 @@ export async function leaveVoice(
   void import('./achievements')
     .then((m) => m.syncAndNotifyAchievementsThrottled(userId))
     .catch(() => {});
+  lookAfter([priorState]);
   // Forced removal (decline/kick): the target isn't the one initiating, so
   // their client won't disconnect itself — kick them off the SFU or they
   // keep streaming/ringing until the token expires.
@@ -888,8 +936,8 @@ export async function listGuildVoiceChannels(guildId: bigint): Promise<Map<bigin
  * In addition to the DB delete, we call LiveKit's
  * RoomServiceClient.removeParticipant to drop the user at the SFU
  * level. Without this step the user's audio stream would keep
- * flowing until their token TTL elapsed (~1 hour) even though they
- * no longer have permission to be there. We treat the LiveKit
+ * flowing even though they no longer have permission to be there.
+ * We treat the LiveKit
  * call as best-effort — if the SFU is unreachable the DB-side
  * eviction still lands and the user's client sees the kick via
  * the voice-state broadcast.
@@ -928,8 +976,7 @@ export async function evictFromVoiceInGuild(
  *
  * Like the scoped variant, this also calls LiveKit's
  * RoomServiceClient.removeParticipant on a best-effort basis so the
- * banned user's audio stream stops flowing immediately instead of
- * waiting out the LiveKit token TTL (~1 hour).
+ * banned user's audio stream stops flowing immediately.
  */
 export async function evictFromAllVoice(
   userId: bigint,
@@ -978,18 +1025,18 @@ export async function silencePersonAndBots(userId: bigint): Promise<void> {
  *
  * Like the per-user variant, also calls LiveKit's
  * RoomServiceClient.removeParticipant per evicted user so audio
- * streams stop flowing immediately rather than waiting out the
- * token TTL.
+ * streams stop flowing immediately.
  */
 export async function evictAllVoiceInGuild(
   guildId: bigint,
 ): Promise<schema.VoiceState[]> {
-  await (await import('./stage')).takeOffStages({ guildId });
+  await (await import('./stage')).takeOffStages({ guildId }, { roomGoes: true });
   const rows = await db
     .delete(schema.voiceStates)
     .where(eq(schema.voiceStates.guildId, guildId))
     .returning();
-  await dropFromSfu(rows);
+  // Not waited for: everyone else hears of the deletion after us.
+  void dropFromSfu(rows, { roomGoes: true });
   return rows;
 }
 
@@ -1021,9 +1068,10 @@ export async function evictAllVoiceInChannels(
   // voice_states was empty: a channel could in principle have
   // stage_participants rows for users who joined the roster but
   // hadn't yet connected to the LiveKit room.
-  await (await import('./stage')).takeOffStages({ channelIds });
+  await (await import('./stage')).takeOffStages({ channelIds }, { roomGoes: true });
 
-  await dropFromSfu(rows);
+  // Not waited for: until the caller has told everyone, they see the channel.
+  void dropFromSfu(rows, { roomGoes: true });
   return rows;
 }
 
@@ -1184,13 +1232,15 @@ export async function moveVoiceMember(args: {
   const { callerId, targetUserId, targetChannelId } = args;
 
   // 1. Target's current voice state. Must exist (you can't move
-  //    someone who isn't in voice).
+  //    someone who isn't in voice). Whoever can't see where they are
+  //    hears the same: this must not tell who is in a call.
   const [current] = await db
     .select()
     .from(schema.voiceStates)
     .where(eq(schema.voiceStates.userId, targetUserId))
     .limit(1);
-  if (!current) {
+  const sourcePerms = current ? await computeMemberChannelPermissions(current.channelId, callerId) : 0n;
+  if (!current || !hasPermission(sourcePerms, Permissions.VIEW_CHANNEL)) {
     throw errors.badRequest('User is not in voice');
   }
   if (!current.guildId) {
@@ -1217,10 +1267,6 @@ export async function moveVoiceMember(args: {
   //    is "remove from this channel"; "drop into the new channel"
   //    is the consequence, not the gated action. Mirrors Discord's
   //    permission model.
-  const sourcePerms = await computeMemberChannelPermissions(
-    current.channelId,
-    callerId,
-  );
   if (!hasPermission(sourcePerms, Permissions.MOVE_MEMBERS)) {
     throw errors.missingPermissions(['MOVE_MEMBERS']);
   }

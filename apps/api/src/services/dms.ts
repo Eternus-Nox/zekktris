@@ -316,6 +316,8 @@ export async function getOtherRecipient(
         ne(schema.dmRecipients.userId, selfId),
       ),
     )
+    // In a group, always the same one.
+    .orderBy(asc(schema.dmRecipients.userId))
     .limit(1);
   return r[0]?.userId ?? null;
 }

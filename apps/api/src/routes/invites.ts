@@ -17,7 +17,7 @@ import { validate } from '../lib/validate';
 import { snowflakeSchema } from '../lib/validation';
 import { toInvite, toInvitePreview } from '../lib/dto';
 import * as invites from '../services/invites';
-import { announceJoin, limitJoins } from '../services/joins';
+import { announceJoin, landingChannel, limitJoins } from '../services/joins';
 import {
   Permissions,
   assertGuildPermission,
@@ -69,9 +69,10 @@ invitesRouter.post(
     // Idempotent: whoever is in already isn't announced again.
     if (!result.alreadyMember) await announceJoin(result.guildId, userId);
 
+    const landing = await landingChannel(result.guildId, userId, result.channelId);
     return c.json({
       guildId: result.guildId.toString(),
-      channelId: result.channelId.toString(),
+      channelId: landing?.toString() ?? null,
     });
   },
 );

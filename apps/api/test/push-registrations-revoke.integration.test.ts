@@ -433,7 +433,7 @@ describe.runIf(dbReady)('push registrations and taking access back', () => {
       expect((await app.request('/auth/refresh', { method: 'POST', headers: { cookie: `${REFRESH_COOKIE_NAME}=${cookie}` } })).status).toBe(200);
 
       // Every way in: a code redeemed there ends that session in turn.
-      const { code } = (await (await call('POST', '/auth/quick-login/create', s.a.token)).json()) as { code: string };
+      const { code } = (await (await call('POST', '/auth/quick-login/create', accessToken)).json()) as { code: string };
       const redeemed = await app.request('/auth/quick-login/redeem', {
         method: 'POST',
         headers: headers(s.a.refreshToken, s.a.sessionId),
@@ -666,6 +666,22 @@ describe.runIf(dbReady)('push registrations and taking access back', () => {
       // The entry it had is kept, and the one it wrote is remembered, as the
       // revoke would have had it found the row.
       expect(await dropped(me)).toEqual(hashes(already, fresh));
+    });
+
+    it('one that is too late goes also when it can’t be remembered', async () => {
+      const user = await createUser();
+      const ended = await login(user);
+      await revokeInDbOnly(ended.sessionId);
+      const endpoint = `https://push.example/unremembered-${user}`;
+      const refuse = sql.raw(`refuse_${user}`);
+      await db.execute(sql`CREATE FUNCTION ${refuse}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$`);
+      await db.execute(sql`CREATE TRIGGER ${refuse} BEFORE INSERT ON dropped_push_endpoints FOR EACH ROW WHEN (NEW.user_id = ${sql.raw(`${user}`)}) EXECUTE FUNCTION ${refuse}()`);
+      try {
+        await call('POST', '/users/@me/push-subscriptions', ended.token, subscription(endpoint));
+        expect(await endpointRow(endpoint)).toBeUndefined();
+      } finally {
+        await db.execute(sql`DROP FUNCTION ${refuse} CASCADE`);
+      }
     });
 
     it('a reset that deletes the row while it is being registered keeps its entry', async () => {
@@ -987,6 +1003,20 @@ describe.runIf(dbReady)('push registrations and taking access back', () => {
     const { token, sessionId } = await login(user);
     await revokeInDbOnly(sessionId);
     expect((await call('POST', '/auth/quick-login/create', token)).status).toBe(401);
+  });
+
+  it('nor is one good that it had minted, though nobody has cancelled that', async () => {
+    const user = await createUser();
+    const { token, sessionId } = await login(user);
+    const minted = await call('POST', '/auth/quick-login/create', token);
+    const { code } = (await minted.json()) as { code: string };
+    await revokeInDbOnly(sessionId);
+    const redeemed = await app.request('/auth/quick-login/redeem', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+    expect(redeemed.status).toBe(400);
   });
 
   it('keeps a native token registered from a live session', async () => {

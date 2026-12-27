@@ -26,7 +26,7 @@ import { sweepExpiredDmMessages } from './services/dms';
 import { sweepStreakWarnings } from './services/streaks';
 import { sweepPets } from './services/pets';
 import { pruneDeadInvites } from './services/invites';
-import { sweepParentLinksByAge } from './services/supervisionAgeSweep';
+import { endLinksOfBots, sweepParentLinksByAge } from './services/supervisionAgeSweep';
 import { refreshDiscoverableMemberCounts } from './services/discovery';
 import { startCdnRekey } from './services/cdnRekey';
 import { startGatewayJobs } from './services/gatewayJobs';
@@ -56,6 +56,15 @@ async function main(): Promise<void> {
   await runBootstrapAdmin().catch((err: unknown) => {
     log.error('bootstrap admin task failed', { err });
   });
+
+  await import('./services/twoFactor')
+    .then((m) => m.encryptOldRecoveryCodes())
+    .then((n) => {
+      if (n > 0) log.info('encrypted the stored recovery codes', { codes: n });
+    })
+    .catch((err: unknown) => {
+      log.error('encrypting the stored recovery codes failed', { err });
+    });
 
   // First-install seed of the instance word filter. wordFilterEnabled
   // defaults on, but the list itself was only ever populated by an admin
@@ -353,6 +362,15 @@ async function main(): Promise<void> {
   } else {
     log.info('supervision age sweep disabled (PARENT_LINK_AGE_CHECK_ENABLED=false)');
   }
+
+  // Links from before a bot could be nobody's guardian. Once is enough.
+  leaderTimeout(() => {
+    void endLinksOfBots()
+      .then((ended) => {
+        if (ended > 0) log.info('supervision links of bots ended', { ended });
+      })
+      .catch((err) => log.error('ending supervision links of bots failed', { err }));
+  }, 5 * 60_000);
 
   // Expire lapsed perk tiers (timed gifts): delete the row. Hygiene only; the
   // entitlement reads already treat an expired row as no tier, so cadence

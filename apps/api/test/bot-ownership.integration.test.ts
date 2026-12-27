@@ -107,7 +107,9 @@ describe.runIf(dbReady)('bots belong to people', () => {
     const { bot } = await createBot({ ownerId: owner, username: `heir_${owner}`, displayName: 'Heir' });
     const g = await createGuild(owner, P.VIEW_CHANNEL);
     for (const u of [owner, bot.id]) await addMember(g, u);
-    await transferGuildOwnership(g, owner, bot.id);
+    await expect(transferGuildOwnership(g, owner, bot.id)).rejects.toThrow('own a server');
+    // From before that was refused.
+    await db.update(schema.guilds).set({ ownerId: bot.id }).where(eq(schema.guilds.id, g));
     const refused = await call('DELETE', `/users/@me/bots/${bot.id}`, person);
     expect(refused.status).toBe(400);
     expect(await refused.json()).toMatchObject({ error: { message: expect.stringContaining('owns a server') } });

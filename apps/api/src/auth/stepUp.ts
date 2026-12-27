@@ -1,6 +1,7 @@
 import { and, eq, isNull } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
+import { verifyForLogin } from '../services/twoFactor';
 import { verifyPassword } from './passwords';
 import { RateLimiter } from '../lib/rateLimit';
 
@@ -27,11 +28,14 @@ export async function consumeStepUp(userId: bigint): Promise<void> {
  * and "log out everywhere," because neither remediation deletes login factors.
  * Requiring the password to add or remove a factor is what makes the standard
  * "reset + revoke sessions" recovery actually lock the attacker out.
+ *
+ * Returns the hash it was checked against. Something that a new password would
+ * take away may only be stored while it is still that one.
  */
 export async function assertStepUpPassword(
   userId: bigint,
   currentPassword: string,
-): Promise<void> {
+): Promise<string> {
   await consumeStepUp(userId);
   const [user] = await db
     .select({ passwordHash: schema.users.passwordHash })
@@ -41,4 +45,22 @@ export async function assertStepUpPassword(
   if (!user) throw errors.unauthenticated('Account no longer exists');
   const ok = await verifyPassword(currentPassword, user.passwordHash);
   if (!ok) throw errors.invalidCredentials();
+  return user.passwordHash;
+}
+
+/**
+ * The password, and the second factor when the account has one. A wrong
+ * password never says whether it does. A recovery code counts, and is used up:
+ * whoever has lost their authenticator must be able to go on.
+ */
+export async function assertStepUp(userId: bigint, currentPassword: string, code?: string): Promise<string> {
+  const checked = await assertStepUpPassword(userId, currentPassword);
+  const [user] = await db
+    .select({ totpEnabled: schema.users.totpEnabled })
+    .from(schema.users)
+    .where(eq(schema.users.id, userId));
+  if (!user?.totpEnabled) return checked;
+  if (!code) throw errors.badRequest('A two-factor code is required', { requires2FA: true });
+  if (!(await verifyForLogin({ userId, code }))) throw errors.invalidCredentials();
+  return checked;
 }

@@ -1228,11 +1228,10 @@ async function refreshUserViewableChannels(args: {
 }
 
 /**
- * Who may see what has changed in a guild, for everyone or for one member:
- * take whoever can't see the voice channel they are in any more out of it.
- * Losing the channel in the app is not enough. Their LiveKit token is good for
- * another hour, so they would go on talking and listening in a channel they
- * no longer see.
+ * Take whoever may not be in their voice channel or on their stage any more
+ * out of it: they can't see it now, or not connect to it. To lose the channel
+ * in the app is not enough. LiveKit doesn't look at their pass again, so they
+ * would go on talking and listening there.
  *
  * Decided from the database, once, by the process that made the change. The
  * person's connection may be held by another one, or by the external gateway,
@@ -1240,66 +1239,65 @@ async function refreshUserViewableChannels(args: {
  *
  * Usually nobody is in voice, and this is one query.
  */
-async function evictFromHiddenVoice(guildId: bigint, userId?: bigint): Promise<void> {
+async function evictWhoMayNotConnect(guildId: bigint, userId?: bigint): Promise<void> {
+  const { guilds, channels, stageParticipants: stage } = schema;
   const [inVoice, onStage] = await Promise.all([
     voice.listGuildVoiceChannels(guildId),
     db
-      .select({ userId: schema.stageParticipants.userId })
-      .from(schema.stageParticipants)
-      .innerJoin(schema.channels, eq(schema.channels.id, schema.stageParticipants.channelId))
-      .where(eq(schema.channels.guildId, guildId)),
+      .select({ userId: stage.userId, channelId: stage.channelId })
+      .from(stage)
+      .innerJoin(channels, eq(channels.id, stage.channelId))
+      .where(eq(channels.guildId, guildId)),
   ]);
-  const users = [...new Set([...inVoice.keys(), ...onStage.map((s) => s.userId)])].filter(
-    (user) => userId === undefined || user === userId,
-  );
-  if (users.length === 0) return;
-  const [[guild], viewable] = await Promise.all([
-    db
-      .select({ afkChannelId: schema.guilds.afkChannelId })
-      .from(schema.guilds)
-      .where(eq(schema.guilds.id, guildId))
-      .limit(1),
-    permissions.listViewableGuildChannelIdsForUsers(guildId, users),
+  const seats = [
+    ...[...inVoice].map(([user, channelId]) => ({ userId: user, channelId, isStage: false })),
+    ...onStage.map((seat) => ({ ...seat, isStage: true })),
+  ].filter((seat) => userId === undefined || seat.userId === userId);
+  if (seats.length === 0) return;
+  const [[guild], rights] = await Promise.all([
+    db.select({ afkChannelId: guilds.afkChannelId }).from(guilds).where(eq(guilds.id, guildId)).limit(1),
+    permissions.rightsWhereTheyAre(guildId, seats),
   ]);
-  const sees = (user: bigint, channelId: bigint) => viewable.get(user)?.has(channelId) === true;
-  const hidden = users.filter((user) => {
-    const channelId = inVoice.get(user);
-    // Whoever is parked in the AFK channel may stay: nobody can speak there.
-    return channelId !== undefined && !sees(user, channelId) && channelId !== guild?.afkChannelId;
-  });
+  const gone = rights.filter((seat) => !permissions.hasPermission(seat.perms, permissions.Permissions.CONNECT));
   await runBounded(
-    hidden.map((user) => async () => {
-      // Drops the voice_states row and the LiveKit participant.
-      const evicted = await voice.evictFromVoiceInGuild(user, guildId, inVoice.get(user));
-      if (!evicted) return;
-      // To the whole guild: they have just lost the channel, so an event for
-      // those who see it would not reach them.
-      publish(GatewayEvent.VOICE_STATE_UPDATE, leftVoiceStateDTO({ userId: user, guildId }), {
-        kind: 'guild',
-        guildId,
-      });
-    }),
+    gone
+      // Whoever is parked in the AFK channel may stay: nobody speaks there.
+      .filter((seat) => !seat.isStage && seat.channelId !== guild?.afkChannelId)
+      .map((seat) => async () => {
+        // Drops the voice_states row and the LiveKit participant.
+        const evicted = await voice.evictFromVoiceInGuild(seat.userId, guildId, seat.channelId);
+        if (!evicted) return;
+        // To the whole guild: they may have just lost the channel, and an
+        // event for those who see it would not reach them.
+        publish(GatewayEvent.VOICE_STATE_UPDATE, leftVoiceStateDTO({ userId: seat.userId, guildId }), {
+          kind: 'guild',
+          guildId,
+        });
+      }),
     8,
   );
-  if (onStage.length > 0) {
+  const offStage = gone.filter((seat) => seat.isStage);
+  if (offStage.length > 0) {
     const { takeOffStages } = await import('../services/stage');
     await takeOffStages(
       { guildId, userId },
       // Whoever has joined since wasn't looked at: they have just been let in.
-      { unless: (seat) => !viewable.has(seat.userId) || sees(seat.userId, seat.channelId) },
+      { unless: (seat) => !offStage.some((s) => s.userId === seat.userId && s.channelId === seat.channelId) },
     );
   }
 }
 
-/** The change is made and announced; a failure here must not fail the request
- *  that made it. */
-function thenEvict(guildId: bigint, userId?: bigint): Promise<void> {
-  return evictFromHiddenVoice(guildId, userId).catch((err: unknown) => {
-    log.error('taking people out of a hidden voice channel failed', {
+/** Rights in a server have changed, for everyone or for one member, or what a
+ *  voice channel is for: its calls have to follow. The change is made and
+ *  announced; a failure here must not fail the request that made it. */
+export async function callsFollow(guildId: bigint, userId?: bigint): Promise<void> {
+  await evictWhoMayNotConnect(guildId, userId).catch((err: unknown) => {
+    log.error('taking people out of a closed voice channel failed', {
       guildId: guildId.toString(),
       err: (err as Error).message,
     });
   });
+  voice.speakByRights(guildId);
 }
 
 /**
@@ -1559,7 +1557,7 @@ export async function applyMemberRoleChange(args: {
     d: { scope: 'user', guildId: args.guildId.toString(), userId: args.userId.toString() },
     audience: { kind: 'guild', guildId: args.guildId },
   });
-  await thenEvict(args.guildId, args.userId);
+  await callsFollow(args.guildId, args.userId);
 }
 
 /**
@@ -1590,7 +1588,7 @@ export async function applyGuildPermissionChange(args: {
     d: { scope: 'guild', guildId: args.guildId.toString() },
     audience: { kind: 'guild', guildId: args.guildId },
   });
-  await thenEvict(args.guildId);
+  await callsFollow(args.guildId);
 }
 
 /** Node-local recompute worker — see applyGuildPermissionChange. Runs against

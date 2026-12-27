@@ -64,7 +64,7 @@ export function JoinServerView() {
     try {
       const r = await rest.acceptInvite(preview.code);
       await refreshGuilds();
-      nav(`/channels/${r.guildId}/${r.channelId}`);
+      nav(r.channelId ? `/channels/${r.guildId}/${r.channelId}` : `/channels/${r.guildId}`);
     } catch (e) {
       const restricted =
         e instanceof ApiError &&

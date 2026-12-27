@@ -2848,6 +2848,7 @@ function PasskeysSection() {
   const toasts = useToasts();
   const stepUp = useStepUpPassword();
   const [passkeys, setPasskeys] = useState<PasskeyInfo[] | null>(null);
+  const [needsCode, setNeedsCode] = useState(false);
   const [adding, setAdding] = useState(false);
   const supported =
     typeof window !== 'undefined' && typeof window.PublicKeyCredential !== 'undefined';
@@ -2856,6 +2857,7 @@ function PasskeysSection() {
     try {
       const r = await rest.listPasskeys();
       setPasskeys(r.passkeys);
+      setNeedsCode(r.requires2FA === true);
     } catch {
       setPasskeys([]);
     }
@@ -2872,11 +2874,15 @@ function PasskeysSection() {
       message: 'Enter your account password to add a passkey to your account.',
     });
     if (!currentPassword) return;
+    const code = needsCode
+      ? await stepUp.request({ code: true, message: 'Enter a code from your authenticator app, or a recovery code.' })
+      : undefined;
+    if (code === null) return;
     setAdding(true);
     try {
       const { challengeId, options } = await rest.passkeyRegisterOptions();
       const response = await startRegistration(options);
-      await rest.passkeyRegisterVerify({ challengeId, response, currentPassword });
+      await rest.passkeyRegisterVerify({ challengeId, response, currentPassword, ...(code ? { code } : {}) });
       toasts.push('Passkey added', 'success');
       await refresh();
     } catch (e) {
@@ -2884,6 +2890,7 @@ function PasskeysSection() {
       const name = e instanceof Error ? e.name : '';
       if (name !== 'NotAllowedError' && name !== 'AbortError') {
         toasts.push(e instanceof ApiError ? e.message : 'Could not add passkey', 'error');
+        void refresh(); // two-factor may have been switched on meanwhile
       }
     } finally {
       setAdding(false);

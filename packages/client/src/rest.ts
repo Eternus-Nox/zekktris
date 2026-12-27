@@ -745,6 +745,9 @@ export class RestClient {
     /** Step-up: the account password, re-verified server-side before the
         new credential is stored (adding a login factor is sensitive). */
     currentPassword: string;
+    /** A two-factor or recovery code, when the account has two-factor on
+        (`requires2FA` of listPasskeys). */
+    code?: string;
   }): Promise<{ ok: boolean }> {
     return this.request('POST', '/auth/passkey/register/verify', input);
   }
@@ -754,7 +757,7 @@ export class RestClient {
   passkeyLoginVerify(input: { challengeId: string; response: unknown }): Promise<AuthSession> {
     return this.request('POST', '/auth/passkey/login/verify', input, this.ended());
   }
-  listPasskeys(): Promise<{ passkeys: PasskeyInfo[] }> {
+  listPasskeys(): Promise<{ passkeys: PasskeyInfo[]; requires2FA?: boolean }> {
     return this.request('GET', '/auth/passkey');
   }
   /** Step-up: removing a login factor requires the account password. */
@@ -1279,7 +1282,8 @@ export class RestClient {
     return this.request('GET', `/invites/${code}`);
   }
 
-  acceptInvite(code: string): Promise<{ guildId: string; channelId: string }> {
+  /** `channelId`: where to land. Null if there is nothing they could read. */
+  acceptInvite(code: string): Promise<{ guildId: string; channelId: string | null }> {
     return this.request('POST', `/invites/${code}`);
   }
 
@@ -3842,8 +3846,8 @@ export interface ChildRestrictions {
  * `restrictions` is the same object GET /family/me returns (null = no
  * restrictions), so a client never has to round-trip to re-gate itself.
  *
- * Guardians are deliberately NOT in this payload: it is delivered to the
- * supervised account only. A UI that lists guardians should refetch
+ * Guardians are deliberately NOT in this payload: it is only about the account
+ * it is delivered to. A UI that lists guardians or children should refetch
  * /family/me when this arrives.
  */
 export interface FamilySupervisionUpdate {

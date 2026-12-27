@@ -37,6 +37,8 @@ type RoomLike = {
     setCameraEnabled(on: boolean, opts?: VideoOpts, publishOpts?: VideoPublishOpts): Promise<unknown>;
     setScreenShareEnabled(on: boolean, opts?: ScreenOpts, publishOpts?: ScreenPublishOpts): Promise<unknown>;
     identity: string;
+    permissions?: { canPublish: boolean; canPublishSources: number[] };
+    trackPublications: Map<string, TrackPublicationLike>;
   };
   remoteParticipants: Map<string, unknown>;
   switchActiveDevice(kind: 'audioinput' | 'audiooutput' | 'videoinput', deviceId: string): Promise<unknown>;
@@ -122,12 +124,13 @@ interface ConnectArgs {
       video or screen-share track. The callback receives the current
       list of media tiles to display. */
   onTracksChange?: (tracks: VoiceTrackInfo[]) => void;
-  /** Whether this device should publish its microphone. Defaults to
-      true. Pass false for listen-only joins (stage AUDIENCE, AFK /
-      voice-disabled channels) whose server token has canPublish=false —
-      LiveKit throws a 403 if we try to publish under such a token, so we
-      skip the mic entirely and just subscribe. */
+  /** Pass false for a stage's audience: the stage joins again for whoever
+      becomes a speaker. In any other call the microphone follows the right
+      to talk by itself (see "What the call lets us send"). */
   publish?: boolean;
+  /** As we were in the last call, when it's somebody else who moves us. */
+  muted?: boolean;
+  deafened?: boolean;
   /** Display title for the OS lock-screen / media controls "Now
       Playing" entry. Typically the other DM party's display name
       or the channel name. Omit to fall back to "Voice call". */
@@ -306,6 +309,8 @@ export function getActiveVoiceSessionId(): string | null {
  */
 export function claimVoiceChannel(channelId: string): void {
   pendingChannels.set(channelId, hangupGen);
+  pressed = {};
+  if (!room) publishOwnState({ muted: false, deafened: false });
 }
 
 /**
@@ -1150,6 +1155,114 @@ function mediaErrorToVoiceError(err: unknown): VoiceError {
   }
 }
 
+// ── What the call lets us send ─────────────────────────────────────────────
+//
+// The server decides what each person in a call may send, by their rights in
+// the channel, and those can change while they talk. LiveKit takes away what
+// may no longer be sent. To send it again is up to this app.
+
+export interface CallRights {
+  microphone: boolean;
+  camera: boolean;
+  screen: boolean;
+}
+
+const EVERYTHING: CallRights = { microphone: true, camera: true, screen: true };
+let callRights = EVERYTHING;
+let selfMuted = false;
+let deafenedFlag = false;
+/** What was pressed since the last claim. The buttons are there before the call
+    is, and the server, which forgets both at a join, has heard of it. */
+let pressed: { muted?: boolean; deafened?: boolean } = {};
+const ownStateListeners = new Set<() => void>();
+
+/** The microphone is open exactly while all of these let it be. */
+const isMicOpen = (): boolean =>
+  callRights.microphone && !selfMuted && !deafenedFlag && (getAudioMode() !== 'ptt' || pttKeyDown);
+
+/** Everything, outside of a call. */
+export const getCallRights = (): CallRights => callRights;
+/** By its button, whatever else keeps it closed. */
+export const isMicMuted = (): boolean => selfMuted;
+/** What the server is told of it. Someone who may not talk isn't muted there:
+    after a while it takes the muted for away and moves them. */
+export const getMuteForServer = (): boolean => selfMuted && callRights.microphone;
+/** True if the user is currently deafened (incoming audio muted). */
+export const isDeafened = (): boolean => deafenedFlag;
+
+/** Tells when one of the three above changes. */
+export function subscribeOwnState(listener: () => void): () => void {
+  ownStateListeners.add(listener);
+  return () => {
+    ownStateListeners.delete(listener);
+  };
+}
+
+function publishOwnState(next: { rights?: CallRights; muted?: boolean; deafened?: boolean }): void {
+  const rights = next.rights ?? callRights;
+  const isSame = (Object.keys(rights) as Array<keyof CallRights>).every((what) => rights[what] === callRights[what]);
+  if (!isSame) callRights = rights;
+  selfMuted = next.muted ?? selfMuted;
+  deafenedFlag = next.deafened ?? deafenedFlag;
+  for (const listener of ownStateListeners) listener();
+}
+
+/** The right to talk was `taken` in the middle of a call. Or it is there again:
+    the microphone is `on` by itself, for it was open before, or only `back`. */
+export type MicrophoneNews = 'taken' | 'on' | 'back';
+export const CANT_SPEAK = "You can't speak here";
+const microphoneNewsListeners = new Set<(news: MicrophoneNews) => void>();
+
+export function subscribeMicrophoneNews(listener: (news: MicrophoneNews) => void): () => void {
+  microphoneNewsListeners.add(listener);
+  return () => {
+    microphoneNewsListeners.delete(listener);
+  };
+}
+
+function publishMicrophoneNews(news: MicrophoneNews): void {
+  for (const listener of microphoneNewsListeners) listener(news);
+}
+
+/** LiveKit's numbers for what can be sent (TrackSource in its protocol). */
+const CAMERA = 1;
+const MICROPHONE = 2;
+const SCREEN = 3;
+
+function rightsOf({ permissions }: RoomLike['localParticipant']): CallRights {
+  const { canPublish, canPublishSources } = permissions ?? { canPublish: true, canPublishSources: [] };
+  const may = (source: number) => canPublish && (canPublishSources.length === 0 || canPublishSources.includes(source));
+  return { microphone: may(MICROPHONE), camera: may(CAMERA), screen: may(SCREEN) };
+}
+
+/** Whether the pass into the call lets us talk. Nobody else is asked for their
+    microphone. */
+function mayTalkWith(token: string): boolean {
+  try {
+    const { video } = JSON.parse(atob(token.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/')));
+    return video.canPublish !== false && (!video.canPublishSources?.length || video.canPublishSources.includes('microphone'));
+  } catch {
+    return true;
+  }
+}
+
+const findMicrophone = ({ trackPublications }: RoomLike['localParticipant']) =>
+  Array.from(trackPublications.values()).find((publication) => publication.source === 'microphone');
+
+/** Publishes the microphone of the current call, with all that belongs to it. */
+let openMicrophone: (() => Promise<void>) | null = null;
+
+/** Opens or closes it, after any of what isMicOpen() goes by has changed. */
+async function applyMicrophone(): Promise<void> {
+  if (!room) return;
+  if (isMicOpen() && openMicrophone && !findMicrophone(room.localParticipant)) await openMicrophone();
+  else await room.localParticipant.setMicrophoneEnabled(isMicOpen());
+}
+
+const applyMicrophoneOrSayWhy = (): void => {
+  applyMicrophone().catch((err) => publishVoiceError(mediaErrorToVoiceError(err)));
+};
+
 // ── Connection lifecycle ───────────────────────────────────────────────────
 
 /** True between a successful connect and the end-of-call chime, so the
@@ -1346,7 +1459,7 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
     throw new VoiceError('browser_unsupported', mediaUnavailableMessage());
   }
   const wantPublish = args.publish !== false;
-  if (wantPublish) {
+  if (wantPublish && !args.muted && mayTalkWith(args.token)) {
     try {
       await probeMic(inputDeviceId ? { deviceId: { exact: inputDeviceId } } : true, gen);
     } catch (err) {
@@ -1407,6 +1520,7 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
     await performDisconnect({ keepAudioContext: true, silent: true });
     throwIfHungUp(gen);
   }
+  publishOwnState({ muted: args.muted === true, deafened: args.deafened === true, ...pressed });
 
   // Read the user's current quality preference. The preset caps audio
   // bitrate, video resolution, and video bitrate. Changes take effect
@@ -1681,7 +1795,7 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
     for (const p of speakers as Array<{ identity: string }>) set.add(p.identity);
     // The LOCAL speaking flag is owned exclusively by the local VAD
     // monitor (startLocalLevelMonitor), which is the only signal that
-    // honors mutedFlag. LiveKit's active-speaker set can still contain
+    // honors isMicOpen(). LiveKit's active-speaker set can still contain
     // the local participant (its own audio analysis doesn't know about
     // our client-side mute), so if we let it through here it lights up
     // our own tile while muted. Strip the local identity from the SDK
@@ -1690,7 +1804,7 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
     // genuinely talking, and dark the instant we mute.
     if (localIdentity) {
       set.delete(localIdentity);
-      if (!mutedFlag && currentSpeakers.has(localIdentity)) {
+      if (isMicOpen() && currentSpeakers.has(localIdentity)) {
         set.add(localIdentity);
       }
     }
@@ -2364,52 +2478,165 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
   activeSessionId = args.sessionId ?? null;
   publishConnectionState('connected');
 
-  const localPubs = r.localParticipant as unknown as { trackPublications: Map<string, TrackPublicationLike> };
+  const own = (r as unknown as RoomLike).localParticipant;
+  const isCurrent = () => room?.localParticipant === own;
 
-  // Publish the mic only for publishing contexts. Stage AUDIENCE (and
-  // AFK / voice-disabled channels) get canPublish=false tokens, and
-  // LiveKit throws a 403 PublishTrackError if we try to publish under
-  // one — which is exactly the leak above. `args.publish === false`
-  // marks those listen-only joins so we skip the mic entirely (they
-  // still subscribe and hear everyone).
+  // False: hung up before it was there. Raced against a hang-up rather than
+  // awaited outright: LiveKit can park a publish the hang-up interrupted for
+  // its 15 s publish timeout (see stopOrphanedMicCapture), and the chain — the
+  // next join — must not wait that out.
+  const publishMicrophone = async (): Promise<boolean> => {
+    const deviceId = getSavedInputDeviceId();
+    const publishing = own.setMicrophoneEnabled(true, deviceId ? { deviceId } : undefined);
+    if ((await orHangUp(publishing, gen)) !== HUNG_UP) return true;
+    // The capture LiveKit may still be opening is ours to stop.
+    stopOrphanedMicCapture(own, publishing, ParticipantEvent.AudioStreamAcquired);
+    return false;
+  };
+
+  // What a published microphone needs besides.
+  const equipMicrophone = async (): Promise<void> => {
+    const track = findMicrophone(own)?.track;
+    if (!track || !isCurrent()) return;
+
+    // Start the local-level monitor so the user's own tile shows the
+    // green ring when they speak.
+    if (track.mediaStreamTrack) startLocalLevelMonitor(track.mediaStreamTrack);
+
+    // Manual gain mode: replace the captured mic track with a
+    // Web-Audio-gained version so the user's `micGain` slider
+    // actually affects the published signal. Only relevant when
+    // gainMode === 'manual' — 'agc' and 'off' both leave the
+    // LiveKit-captured track alone. Best-effort: if the replace
+    // fails (browser compat edge case, LiveKit internal change in
+    // a future version) we keep the un-gained track and log; voice
+    // still works, the slider just has no effect.
+    //
+    // Skipped once the user has hung up: it opens a second mic capture.
+    if (audioPrefs.gainMode === 'manual' && gen === hangupGen && 'replaceTrack' in track) {
+      try {
+        const { activateManualGain } = await import('./manualGain');
+        await activateManualGain({
+          liveKitTrack: track as unknown as Parameters<typeof activateManualGain>[0]['liveKitTrack'],
+          inputDeviceId: getSavedInputDeviceId(),
+        });
+      } catch (err) {
+        // Non-fatal — voice continues with the un-gained track.
+        // The user will see the slider in settings but it won't
+        // affect the live published signal until next reconnect.
+        // eslint-disable-next-line no-console
+        console.warn('manual gain activation failed:', err);
+      }
+    }
+
+    // Noise/compression processing chain — runs as a LiveKit
+    // TrackProcessor on top of whatever the mic track is at this
+    // point (raw browser-captured OR manual-gain-replaced if the
+    // user is in that mode). Adds high-pass / compressor / low-pass
+    // / makeup-gain stages targeting the noise classes browser-
+    // native noiseSuppression doesn't catch — desk thumps, AC hum,
+    // dynamic-range swings, hiss above the speech band. See
+    // ./audioProcessor.ts for tuning rationale per stage.
+    //
+    // Gated on the existing noiseSuppression preference: if the
+    // user has turned suppression off (they explicitly want raw
+    // mic — maybe for music or for accessibility/processing
+    // downstream), we skip this chain too. Consistent with their
+    // intent rather than silently overriding it. (Skipped after a
+    // hang-up too, like manual gain above.)
+    if (audioPrefs.noiseSuppression && gen === hangupGen && 'setProcessor' in track) {
+      try {
+        const { createNoiseCompressor } = await import('./audioProcessor');
+        await (track as unknown as {
+          setProcessor: (p: ReturnType<typeof createNoiseCompressor>) => Promise<void>;
+        }).setProcessor(createNoiseCompressor());
+      } catch (err) {
+        // Non-fatal — voice continues without the processing
+        // chain. The user is on the un-processed signal which
+        // is still better than no audio. Log so a future bug
+        // hunt has a starting point.
+        // eslint-disable-next-line no-console
+        console.warn('noise compressor activation failed:', err);
+      }
+    }
+  };
+
+  // In push-to-talk the microphone is published and closed again: published
+  // only when the key goes down, it would swallow the first words.
+  const closeUnlessOpen = async (): Promise<void> => {
+    if (!isMicOpen()) await own.setMicrophoneEnabled(false);
+  };
+
+  const followRights = async (): Promise<void> => {
+    if (!isCurrent()) return;
+    const could = callRights.microphone;
+    publishOwnState({ rights: rightsOf(own) });
+    if (callRights.microphone === could) return;
+    if (could) {
+      // LiveKit has unpublished it by now.
+      stopLocalLevelMonitor();
+      publishSpeakers(new Set(Array.from(currentSpeakers).filter((id) => id !== localIdentity)));
+      void import('./manualGain').then((m) => m.deactivateManualGain()).catch(() => {});
+      publishMicrophoneNews('taken');
+      return;
+    }
+    if (!selfMuted && !deafenedFlag) {
+      try {
+        await openMicrophone?.();
+        await closeUnlessOpen();
+      } catch (err) {
+        if (!isCurrent()) return;
+        publishOwnState({ muted: true });
+        publishVoiceError(mediaErrorToVoiceError(err));
+      }
+    }
+    if (isCurrent() && callRights.microphone) publishMicrophoneNews(isMicOpen() ? 'on' : 'back');
+  };
+
   if (wantPublish) {
-    // Raced against a hang-up rather than awaited outright: LiveKit can park
-    // a publish the hang-up interrupted for its 15 s publish timeout (see
-    // stopOrphanedMicCapture), and the chain — the next join — must not
-    // wait that out.
-    const publishing = r.localParticipant.setMicrophoneEnabled(
-      true,
-      inputDeviceId ? { deviceId: inputDeviceId } : undefined,
-    );
-    let published: Awaited<typeof publishing> | typeof HUNG_UP;
+    const rights = rightsOf(own);
+    // Whoever may not talk here (a quiet channel, no right to speak) listens.
+    // Their microphone wasn't open yet, and a right that comes later doesn't
+    // open it either. In push-to-talk the key does.
+    publishOwnState({ rights, muted: selfMuted || (!rights.microphone && getAudioMode() !== 'ptt') });
+    r.on(RoomEvent.ParticipantPermissionsChanged, () => void followRights());
+    openMicrophone = async () => {
+      try {
+        if (await publishMicrophone()) await equipMicrophone();
+      } catch (err) {
+        // Not a failure if the call ended, or the right to talk went, meanwhile.
+        if (isCurrent() && callRights.microphone && gen === hangupGen) throw mediaErrorToVoiceError(err);
+      }
+    };
+  }
+  if (wantPublish && callRights.microphone && !selfMuted) {
+    let isThere = true;
     try {
-      published = await orHangUp(publishing, gen);
+      isThere = await publishMicrophone();
     } catch (err) {
-      // Publishing failed on a token we believed could publish — tear
-      // the whole connection down (now safe because `room` is set) and
-      // surface a clear error rather than stranding a half-joined room.
-      // Raw teardown — we're inside the serial chain (see performConnect).
-      await performDisconnect();
       // A hang-up closed the engine under the pending publish (that is
       // what rejected it): cancelled, not a microphone failure.
-      if (gen !== hangupGen) throw cancelledError();
-      throw new VoiceError(
-        'connect_failed',
-        `Couldn't start your microphone: ${(err as Error)?.message ?? 'unknown error'}`,
-      );
+      if (gen !== hangupGen) {
+        await performDisconnect();
+        throw cancelledError();
+      }
+      if (rightsOf(own).microphone) {
+        // Tear the whole connection down (now safe because `room` is set) and
+        // surface a clear error rather than stranding a half-joined room.
+        // Raw teardown — we're inside the serial chain (see performConnect).
+        await performDisconnect();
+        throw new VoiceError(
+          'connect_failed',
+          `Couldn't start your microphone: ${(err as Error)?.message ?? 'unknown error'}`,
+        );
+      }
+      // The right to talk went at this very moment.
     }
-    if (published === HUNG_UP) {
-      // Hung up mid-publish: the capture LiveKit may still be opening is
-      // ours to stop, then the same silent teardown as the checkpoint below.
-      stopOrphanedMicCapture(r.localParticipant, publishing, ParticipantEvent.AudioStreamAcquired);
+    if (!isThere) {
+      // Hung up mid-publish: the same silent teardown as the checkpoint below.
       await performDisconnect();
       throw cancelledError();
     }
-    // Mic is live after the call above, so the local mute state is false.
-    // Reset explicitly: mutedFlag is module-scoped and could otherwise
-    // carry a stale `true` from a previous session into this join (the PTT
-    // branch below re-sets it to true when appropriate).
-    mutedFlag = false;
   }
 
   // Hung up during the publish, or as it resolved: the join never finished,
@@ -2452,108 +2679,19 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
   // first track event before rendering empty/non-empty state.
   rebuildTracks();
 
-  // Mic-publish-dependent setup. None of this applies to a listen-only
-  // join (no published track to monitor, gain, process, or PTT-toggle).
   if (wantPublish) {
     // PTT keyboard listeners. Installed once per page load — checking
     // the audio mode from localStorage on each event so changes from the
     // settings UI take effect immediately without re-installing.
     installPttListeners();
-
-    // If the user is in PTT mode, mute by default. They have to push the
-    // key to talk. This MUST happen after setMicrophoneEnabled(true)
-    // above; LiveKit otherwise wouldn't have a published audio track to
-    // toggle on/off via the keyboard listener.
-    if (getAudioMode() === 'ptt') {
-      mutedFlag = true;
-      try {
-        await r.localParticipant.setMicrophoneEnabled(false);
-      } catch (err) {
-        // A hang-up closed the Room under us: the checkpoint at the end of
-        // this setup ends the join. Anything else fails it, as before.
-        if (gen === hangupGen) throw err;
-      }
+    try {
+      await closeUnlessOpen();
+    } catch (err) {
+      // A hang-up closed the Room under us: the checkpoint at the end of
+      // this setup ends the join. Anything else fails it, as before.
+      if (gen === hangupGen) throw err;
     }
-
-    // Start the local-level monitor so the user's own tile shows the
-    // green ring when they speak. The monitor reads the actual published
-    // mic track, so we need to grab it after setMicrophoneEnabled(true).
-    // Walk the local participant's track publications to find the audio
-    // track LiveKit just published.
-    for (const [, pub] of localPubs.trackPublications) {
-      if (pub.kind === 'audio' && pub.track?.mediaStreamTrack) {
-        startLocalLevelMonitor(pub.track.mediaStreamTrack);
-        break;
-      }
-    }
-
-    // Manual gain mode: replace the captured mic track with a
-    // Web-Audio-gained version so the user's `micGain` slider
-    // actually affects the published signal. Only relevant when
-    // gainMode === 'manual' — 'agc' and 'off' both leave the
-    // LiveKit-captured track alone. Best-effort: if the replace
-    // fails (browser compat edge case, LiveKit internal change in
-    // a future version) we keep the un-gained track and log; voice
-    // still works, the slider just has no effect.
-    //
-    // Skipped once the user has hung up: it opens a second mic capture,
-    // and the checkpoint below is about to end the call anyway.
-    if (audioPrefs.gainMode === 'manual' && gen === hangupGen) {
-      for (const [, pub] of localPubs.trackPublications) {
-        if (pub.kind === 'audio' && pub.track && 'replaceTrack' in pub.track) {
-          try {
-            const { activateManualGain } = await import('./manualGain');
-            await activateManualGain({
-              liveKitTrack: pub.track as unknown as Parameters<typeof activateManualGain>[0]['liveKitTrack'],
-              inputDeviceId,
-            });
-          } catch (err) {
-            // Non-fatal — voice continues with the un-gained track.
-            // The user will see the slider in settings but it won't
-            // affect the live published signal until next reconnect.
-            // eslint-disable-next-line no-console
-            console.warn('manual gain activation failed:', err);
-          }
-          break;
-        }
-      }
-    }
-
-    // Noise/compression processing chain — runs as a LiveKit
-    // TrackProcessor on top of whatever the mic track is at this
-    // point (raw browser-captured OR manual-gain-replaced if the
-    // user is in that mode). Adds high-pass / compressor / low-pass
-    // / makeup-gain stages targeting the noise classes browser-
-    // native noiseSuppression doesn't catch — desk thumps, AC hum,
-    // dynamic-range swings, hiss above the speech band. See
-    // ./audioProcessor.ts for tuning rationale per stage.
-    //
-    // Gated on the existing noiseSuppression preference: if the
-    // user has turned suppression off (they explicitly want raw
-    // mic — maybe for music or for accessibility/processing
-    // downstream), we skip this chain too. Consistent with their
-    // intent rather than silently overriding it. (Skipped after a
-    // hang-up too, like manual gain above.)
-    if (audioPrefs.noiseSuppression && gen === hangupGen) {
-      for (const [, pub] of localPubs.trackPublications) {
-        if (pub.kind === 'audio' && pub.track && 'setProcessor' in pub.track) {
-          try {
-            const { createNoiseCompressor } = await import('./audioProcessor');
-            await (pub.track as unknown as {
-              setProcessor: (p: ReturnType<typeof createNoiseCompressor>) => Promise<void>;
-            }).setProcessor(createNoiseCompressor());
-          } catch (err) {
-            // Non-fatal — voice continues without the processing
-            // chain. The user is on the un-processed signal which
-            // is still better than no audio. Log so a future bug
-            // hunt has a starting point.
-            // eslint-disable-next-line no-console
-            console.warn('noise compressor activation failed:', err);
-          }
-          break;
-        }
-      }
-    }
+    await equipMicrophone();
   }
 
   // Hung up during the setup above, right after the connect chime. The
@@ -2777,7 +2915,7 @@ async function performDisconnect(
   }
   room = null;
   localIdentity = null;
-  mutedFlag = false;
+  openMicrophone = null;
   // Tear down the E2EE worker (if this was an encrypted call) now that
   // the Room is gone, so its frame-crypto machinery is freed and no
   // worker lingers into the next call.
@@ -2809,7 +2947,7 @@ async function performDisconnect(
   publishQuality(new Map());
   publishRemoteParticipants(NO_REMOTES);
   publishConnectionState('disconnected');
-  deafenedFlag = false;
+  publishOwnState({ rights: EVERYTHING, muted: false, deafened: false });
 }
 
 /**
@@ -2819,12 +2957,17 @@ async function performDisconnect(
  * `POST /voice/state`); the UI calls both so other clients see the
  * mute icon even before they receive media activity changes.
  *
- * No-op when not connected.
+ * While a call is still connecting, it is remembered.
  */
 export async function setMicMuted(muted: boolean): Promise<void> {
-  if (!room) return;
-  mutedFlag = muted;
-  await room.localParticipant.setMicrophoneEnabled(!muted);
+  pressed = { ...pressed, muted };
+  publishOwnState({ muted });
+  try {
+    await applyMicrophone();
+  } catch (err) {
+    publishOwnState({ muted: true });
+    throw err;
+  }
 }
 
 /**
@@ -2840,11 +2983,21 @@ export async function setMicMuted(muted: boolean): Promise<void> {
  * enforces this coupling on the voice_state row; we mirror it here
  * so the local track follows.
  *
- * No-op when not connected.
+ * While a call is still connecting, it is remembered. If the microphone
+ * can't be opened again, we stay muted, and [subscribeVoiceError] says why.
  */
 export async function setDeafened(deafened: boolean): Promise<void> {
+  pressed = { muted: deafened, deafened };
+  // Deafen couples the mic on the way in AND the way out — pressing
+  // deafen disables the mic so other users see the right icon and you
+  // don't accidentally broadcast while you're not listening; pressing
+  // undeafen re-enables it so you're fully back in the conversation
+  // without having to click unmute separately. Previously only the
+  // deafen direction was handled, which left users muted after
+  // undeafening with no visible indication of why their mic was off.
+  // Where we may not talk, it stays closed.
+  publishOwnState({ deafened, muted: deafened || !callRights.microphone });
   if (!room) return;
-  deafenedFlag = deafened;
   // The gain chains route via WebAudio (see joinVoice's audioChain
   // setup). Trigger a re-apply by walking the room's chain map. We
   // can't reach into joinVoice's local scope from here, so stash a
@@ -2870,24 +3023,12 @@ export async function setDeafened(deafened: boolean): Promise<void> {
         (el as HTMLMediaElement).volume = deafened ? 0 : 1;
       });
   }
-  // Deafen couples the mic on the way in AND the way out — pressing
-  // deafen disables the mic so other users see the right icon and you
-  // don't accidentally broadcast while you're not listening; pressing
-  // undeafen re-enables it so you're fully back in the conversation
-  // without having to click unmute separately. Previously only the
-  // deafen direction was handled, which left users muted after
-  // undeafening with no visible indication of why their mic was off.
-  if (deafened) {
-    await room.localParticipant.setMicrophoneEnabled(false);
-  } else {
-    await room.localParticipant.setMicrophoneEnabled(true);
+  try {
+    await applyMicrophone();
+  } catch (err) {
+    publishOwnState({ muted: true });
+    publishVoiceError(mediaErrorToVoiceError(err));
   }
-}
-
-let deafenedFlag = false;
-/** True if the user is currently deafened (incoming audio muted). */
-export function isDeafened(): boolean {
-  return deafenedFlag;
 }
 
 /** How far below the requested capture size we tolerate before calling
@@ -3186,7 +3327,7 @@ export async function setCameraEnabled(on: boolean): Promise<void> {
     // their camera on. The second setMicrophoneEnabled call here is
     // a no-op if the mic was already in the right state, and a
     // corrective re-mute if it wasn't.
-    if (mutedFlag) {
+    if (!isMicOpen()) {
       await room.localParticipant.setMicrophoneEnabled(false);
     }
   } catch (err) {
@@ -3273,7 +3414,7 @@ export async function setScreenShareEnabled(on: boolean): Promise<void> {
       await room.localParticipant.setScreenShareEnabled(false);
     }
     // Re-assert mic mute state — see setCameraEnabled for rationale.
-    if (mutedFlag) {
+    if (!isMicOpen()) {
       await room.localParticipant.setMicrophoneEnabled(false);
     }
   } catch (err) {
@@ -3787,7 +3928,7 @@ function startLocalLevelMonitor(track: MediaStreamTrack): void {
       const level = sum / (buf.length * 255);
       currentLevel = level;
       for (const l of levelListeners) l(level);
-      const speakingNow = level > SPEAKING_THRESHOLD && !mutedFlag;
+      const speakingNow = level > SPEAKING_THRESHOLD && isMicOpen();
       if (speakingNow !== lastSpeaking) {
         lastSpeaking = speakingNow;
         const newSet = new Set(currentSpeakers);
@@ -3815,7 +3956,6 @@ function stopLocalLevelMonitor(): void {
 }
 
 let localIdentity: string | null = null;
-let mutedFlag = false;
 
 // ── Push-to-talk ───────────────────────────────────────────────────────────
 //
@@ -3849,21 +3989,7 @@ export function setAudioMode(mode: AudioMode): void {
   try {
     localStorage.setItem(STORAGE_AUDIO_MODE, mode);
   } catch {}
-  // Re-apply mute state immediately if a call is in flight.
-  if (room) {
-    if (mode === 'ptt') {
-      // Switching INTO ptt → mute right now (user has to push to talk).
-      mutedFlag = true;
-      void room.localParticipant.setMicrophoneEnabled(false);
-    } else if (!deafenedFlag) {
-      // Switching OUT of ptt → unmute — but NOT while deafened (deafen
-      // implies muted; force-unmuting here would start broadcasting
-      // while the user is supposed to be silent). The deafen toggle
-      // owns the mic in that state and will re-enable it on undeafen.
-      mutedFlag = false;
-      void room.localParticipant.setMicrophoneEnabled(true);
-    }
-  }
+  applyMicrophoneOrSayWhy();
 }
 
 export function getPttKey(): string {
@@ -3938,19 +4064,15 @@ function installPttListeners(): void {
       else void setDeafened(!deafenedFlag);
       return;
     }
-    if (getAudioMode() !== 'ptt') return;
+    if (!room || getAudioMode() !== 'ptt') return;
     if (e.code !== getPttKey()) return;
     if (pttKeyDown) return;
-    // Deafened implies muted (Discord's invariant, enforced across the
-    // rest of the voice code). A PTT key tap must NOT punch through it
-    // and start transmitting while the UI + server still show the user
-    // as deaf+muted — that broadcasts audio they believe is silenced.
-    if (deafenedFlag) return;
+    // A PTT key tap must NOT punch through a mute or deafen and start
+    // transmitting while the UI + server still show the user as muted —
+    // that broadcasts audio they believe is silenced.
+    if (!callRights.microphone || selfMuted || deafenedFlag) return;
     pttKeyDown = true;
-    if (room) {
-      mutedFlag = false;
-      void room.localParticipant.setMicrophoneEnabled(true);
-    }
+    applyMicrophoneOrSayWhy();
     e.preventDefault();
   };
 
@@ -3959,10 +4081,7 @@ function installPttListeners(): void {
     if (e.code !== getPttKey()) return;
     if (!pttKeyDown) return;
     pttKeyDown = false;
-    if (room) {
-      mutedFlag = true;
-      void room.localParticipant.setMicrophoneEnabled(false);
-    }
+    applyMicrophoneOrSayWhy();
   };
 
   // Window blur clears the held state — otherwise alt-tabbing while
@@ -3970,10 +4089,7 @@ function installPttListeners(): void {
   const onBlur = () => {
     if (pttKeyDown) {
       pttKeyDown = false;
-      if (room && getAudioMode() === 'ptt') {
-        mutedFlag = true;
-        void room.localParticipant.setMicrophoneEnabled(false);
-      }
+      applyMicrophoneOrSayWhy();
     }
   };
 

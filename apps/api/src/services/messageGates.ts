@@ -73,8 +73,8 @@ export async function assertNothingReadable(
 /**
  * Request-shape check for every path that creates a message row directly in
  * a GUILD channel (live send, scheduled create and fire): forums hold posts
- * (threads), not messages of their own, and link channels hold nothing. A
- * row in either would be invisible (no message stream renders there) while
+ * (threads), not messages of their own, and link channels and categories hold
+ * nothing. A row in one of them would be invisible (no message stream renders there) while
  * still moving the channel's lastMessageId / unread state. Kept separate from
  * enforceGuildSendGates because the forum-post route runs those gates against
  * the forum itself.
@@ -85,6 +85,9 @@ export function assertChannelAcceptsMessages(channel: Pick<schema.Channel, 'type
   }
   if (channel.type === 'guild_link') {
     throw errors.badRequest('Link channels are bookmarks — they don\'t carry messages');
+  }
+  if (channel.type === 'guild_category') {
+    throw errors.badRequest('Categories hold channels, not messages');
   }
 }
 
@@ -204,6 +207,8 @@ export async function enforceGuildContentModeration(args: {
       const until = new Date(Date.now() + violation.timeoutSeconds * 1000);
       await membersSvc.setMemberTimeout({ guildId, userId, actorId: userId, until });
       timeoutApplied = true;
+      const { endCalls } = await import('./joins');
+      await endCalls(guildId, userId);
       const updated = await membersSvc.getMemberDetailed(guildId, userId);
       if (updated) {
         dispatch.guildMemberUpdate(

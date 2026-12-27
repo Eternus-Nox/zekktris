@@ -11,7 +11,7 @@
  * stale link stops appearing in parent dashboards and the table doesn't carry
  * dead "active" rows.
  */
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { adultCutoffDob } from '../lib/age';
 import { notifySupervisionChanged } from './supervision';
@@ -44,4 +44,27 @@ export async function sweepParentLinksByAge(): Promise<{ revoked: number }> {
     await notifySupervisionChanged(childId);
   }
   return { revoked: revoked.length };
+}
+
+/**
+ * Ends the links in which a bot is the guardian, also those that wait for a
+ * yes. There can be no new ones, but a child could once ask itself with a bot
+ * of its own, and lift all its limits with it.
+ */
+export async function endLinksOfBots(): Promise<number> {
+  const bots = db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.isBot, true));
+  const ended = await db
+    .update(schema.parentChildLinks)
+    .set({ status: 'revoked', revokedAt: new Date() })
+    .where(
+      and(
+        inArray(schema.parentChildLinks.status, ['pending', 'active']),
+        inArray(schema.parentChildLinks.parentId, bots),
+      ),
+    )
+    .returning({ childId: schema.parentChildLinks.childId });
+  for (const childId of new Set(ended.map((r) => r.childId))) {
+    await notifySupervisionChanged(childId);
+  }
+  return ended.length;
 }

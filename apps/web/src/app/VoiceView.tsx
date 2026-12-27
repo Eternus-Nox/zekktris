@@ -47,13 +47,17 @@ import {
   subscribeVoicePrefs,
 } from '../lib/voicePrefs';
 import {
+  CANT_SPEAK,
   connectToVoice,
   disconnectVoice,
+  getCallRights,
+  getMuteForServer,
   setMicMuted,
   setDeafened,
   setCameraEnabled,
   setScreenShareEnabled,
   isDeafened,
+  subscribeOwnState,
   subscribeSpeakers,
   getCurrentSpeakers,
   subscribeTracks,
@@ -222,6 +226,7 @@ export function VoiceView({
   const toasts = useToasts();
   const navigate = useNavigate();
 
+  const rights = useSyncExternalStore(subscribeOwnState, getCallRights);
   // Memoized: voiceStatesForChannel and selfVoiceState both walk
   // the voiceStatesByUser map every call. Without memoization they
   // produce fresh arrays/objects every render, which makes every
@@ -230,8 +235,11 @@ export function VoiceView({
   // identity (the reducer only swaps that ref when a state actually
   // changes) confines recomputation to actual voice transitions.
   const participants = useMemo(
-    () => voiceStatesForChannel(voiceStatesByUser, channel.id),
-    [voiceStatesByUser, channel.id],
+    () =>
+      voiceStatesForChannel(voiceStatesByUser, channel.id).map((v) =>
+        v.userId === user?.id && !rights.microphone ? { ...v, selfMute: true } : v,
+      ),
+    [voiceStatesByUser, channel.id, user?.id, rights.microphone],
   );
   const myVoice = useMemo(
     () => selfVoiceState(voiceStatesByUser, user?.id),
@@ -261,9 +269,7 @@ export function VoiceView({
   // state; we don't persist it because users typically want it
   // active only for as long as they're focused on the share.
   const [theater, setTheater] = useState(false);
-  // Local-deafen state shadowed in React because `isDeafened()` is
-  // read-when-asked; we want re-renders when it flips.
-  const [deafened, setDeafenedState] = useState(isDeafened());
+  const deafened = useSyncExternalStore(subscribeOwnState, isDeafened);
 
   // Leaving-participant tracking. When someone disappears from
   // `participants`, we capture their last orbital position and the
@@ -530,12 +536,11 @@ export function VoiceView({
       toasts.push(e instanceof Error ? e.message : 'Mute toggle failed', 'error');
       return;
     }
-    if (dropDeafen) setDeafenedState(false);
     try {
-      await rest.updateVoiceState(
-        myVoice.channelId,
-        dropDeafen ? { selfMute: next, selfDeaf: false } : { selfMute: next },
-      );
+      await rest.updateVoiceState(myVoice.channelId, {
+        selfMute: getMuteForServer(),
+        ...(dropDeafen && { selfDeaf: false }),
+      });
     } catch (e) {
       await onServerSyncFailed(e, myVoice.channelId, 'Mute sync failed');
     }
@@ -572,8 +577,7 @@ export function VoiceView({
       toasts.push(e instanceof Error ? e.message : 'Deafen toggle failed', 'error');
       return;
     }
-    setDeafenedState(next);
-    // Deafen → mute coupling.
+    // Deafen → mute coupling, in setDeafened as on the server.
     //   ON  (next=true)  → also force mute. Matches Discord: there's
     //                      no scenario where you'd want others to
     //                      hear you while you can't hear them.
@@ -583,15 +587,9 @@ export function VoiceView({
     //                      they'd un-deafen but stay silent because
     //                      mute was forced on when they deafened.
     try {
-      await setMicMuted(next);
-    } catch {
-      // Soft fail — server state below is the audible source of
-      // truth for other participants.
-    }
-    try {
       await rest.updateVoiceState(myVoice.channelId, {
         selfDeaf: next,
-        selfMute: next,
+        selfMute: getMuteForServer(),
       });
     } catch (e) {
       await onServerSyncFailed(e, myVoice.channelId, 'Deafen sync failed');
@@ -883,6 +881,13 @@ export function VoiceView({
           <div className="flex-1 min-w-0 text-sm text-amber-200">
             Reconnecting to voice…
           </div>
+        </div>
+      )}
+
+      {inThis && !rights.microphone && (
+        <div className="shrink-0 bg-bg-2/80 border-b border-line px-4 py-2 flex items-center gap-3 text-sm text-ink-2">
+          <MicOff size={14} className="shrink-0" />
+          You can only listen here.
         </div>
       )}
 
@@ -1258,12 +1263,14 @@ export function VoiceView({
         {inThis ? (
           <div className="flex items-center justify-center gap-2 px-3 py-2 rounded-full bg-bg-2/90 backdrop-blur-md border border-line shadow-xl">
             <ControlButton
-              active={!myVoice?.selfMute}
+              active={!myVoice?.selfMute && rights.microphone}
               activeIcon={<Mic size={16} />}
               inactiveIcon={<MicOff size={16} />}
               activeLabel="Mute"
               inactiveLabel="Unmute"
               onClick={toggleMute}
+              disabled={!rights.microphone}
+              disabledTitle={CANT_SPEAK}
             />
             <ControlButton
               active={!deafened}
@@ -1281,8 +1288,8 @@ export function VoiceView({
                 activeLabel="Turn on camera"
                 inactiveLabel="Turn off camera"
                 onClick={toggleCamera}
-                disabled={videoRestricted}
-                disabledTitle="Video is restricted by your parent"
+                disabled={videoRestricted || !rights.camera}
+                disabledTitle={videoRestricted ? 'Video is restricted by your parent' : "You can't turn on your camera here"}
               />
             )}
             {canScreenShare && (
@@ -1294,8 +1301,8 @@ export function VoiceView({
                 inactiveLabel="Stop sharing"
                 onClick={toggleScreenShare}
                 danger={screenOn}
-                disabled={streamRestricted}
-                disabledTitle="Screen sharing is restricted by your parent"
+                disabled={streamRestricted || !rights.screen}
+                disabledTitle={streamRestricted ? 'Screen sharing is restricted by your parent' : "You can't share your screen here"}
               />
             )}
             <MasterVolumeControl />

@@ -37,7 +37,7 @@ describe.runIf(dbReady)('bans (integration)', () => {
     const g = await createGuild(owner, 0n);
     await expect(
       banMember({ guildId: g, userId: target, actorId: owner }),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual([target]);
     expect(await isBanned(g, target)).toBe(true);
   });
 

@@ -20,7 +20,7 @@
  * live participant's `canPublish` bit at the SFU level. Token
  * re-issue alone is a cooperative-client model — a demoted
  * speaker who refuses to disconnect/reconnect could keep
- * publishing for up to the token TTL (~1 hour). UpdateParticipant
+ * publishing for as long as they stay. UpdateParticipant
  * makes the change authoritative regardless of whether the
  * client cooperates, and best-effort so a SFU outage doesn't
  * break the DB-side state change.
@@ -36,28 +36,9 @@ import {
   computeMemberChannelPermissions,
   hasPermission,
 } from './permissions';
-import { dropFromSfu, sfuAdmin } from './voice';
+import { lookAfter, type Seat } from './oldPasses';
+import { asPermission, dropFromSfu, EVERY_SOURCE, maySend, sfuAdmin } from './voice';
 import * as supervision from './supervision';
-
-/**
- * The LiveKit publish-source whitelist for a supervised participant, or
- * `undefined` (no per-source restriction) for an unrestricted user. When the
- * guardian disabled video and/or screen-share, publishing is clamped to the
- * still-allowed sources so the SFU grant matches the token. Shared by joinStage
- * (token mint) AND the promote path (setSpeaker's updateParticipant) so a stage
- * moderator can't hand a restricted child full sources by promoting them —
- * updateParticipant with canPublishSources omitted means "all sources allowed".
- */
-function supervisedPublishSources(
-  restr: { allowVideo: boolean; allowStream: boolean } | null | undefined,
-): TrackSource[] | undefined {
-  if (!restr) return undefined;
-  if (restr.allowVideo && restr.allowStream) return undefined;
-  const sources: TrackSource[] = [TrackSource.MICROPHONE];
-  if (restr.allowVideo) sources.push(TrackSource.CAMERA);
-  if (restr.allowStream) sources.push(TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO);
-  return sources;
-}
 
 // ── Reads ────────────────────────────────────────────────────────────────
 
@@ -86,6 +67,29 @@ export async function getParticipant(channelId: bigint, userId: bigint) {
 
 // ── Join ─────────────────────────────────────────────────────────────────
 
+/** What a stage asks of whoever comes in. Returns their permissions there. */
+export async function assertMayEnter(args: { channelId: bigint; userId: bigint; guildId: bigint }): Promise<bigint> {
+  // Audience-side join needs VIEW_CHANNEL + CONNECT (we reuse the voice
+  // CONNECT permission for stage too).
+  const perms = await computeMemberChannelPermissions(args.channelId, args.userId);
+  if (!hasPermission(perms, Permissions.VIEW_CHANNEL)) {
+    throw errors.notFound('Channel');
+  }
+  if (!hasPermission(perms, Permissions.CONNECT)) {
+    throw errors.missingPermissions(['CONNECT']);
+  }
+  // Participation gates — a stage join is voice participation, so the
+  // same gates joinVoice enforces for guild voice apply here. Without
+  // them the stage endpoint is a side door around onboarding, timeouts,
+  // and parental controls.
+  const { getMemberState, getActiveTimeout } = await import('./members');
+  const state = await getMemberState(args.guildId, args.userId);
+  if (state === 'pending') throw errors.pendingAcknowledgment();
+  const until = await getActiveTimeout(args.guildId, args.userId);
+  if (until !== null) throw errors.timedOut(until);
+  return perms;
+}
+
 /**
  * Join a stage channel.
  *
@@ -106,55 +110,32 @@ export async function joinStage(args: {
 }): Promise<{
   participant: schema.StageParticipant;
   isFirstJoiner: boolean;
-  /** Parental-controls source restriction for the LiveKit token (see
-      joinVoice). Undefined = all sources allowed. */
-  publishSources?: TrackSource[];
+  /** What they may send. */
+  sources: TrackSource[];
 }> {
-  // Check membership and permissions on the channel. Audience-side
-  // join needs VIEW_CHANNEL + CONNECT (we reuse the voice CONNECT
-  // permission for stage too); moderators need MANAGE_CHANNELS for
-  // the host-as-speaker bootstrap. All checks run BEFORE the
-  // idempotent early-return because the route re-mints a LiveKit
-  // token on every join call (that's the promotion-refresh path) —
-  // the gates must hold for re-joins too.
-  const perms = await computeMemberChannelPermissions(args.channelId, args.userId);
-  if (!hasPermission(perms, Permissions.VIEW_CHANNEL)) {
-    throw errors.notFound('Channel');
-  }
-  if (!hasPermission(perms, Permissions.CONNECT)) {
-    throw errors.missingPermissions(['CONNECT']);
-  }
+  // All checks run BEFORE the idempotent early-return because the route
+  // re-mints a LiveKit token on every join call (that's the
+  // promotion-refresh path) — the gates must hold for re-joins too.
+  const perms = await assertMayEnter(args);
+  // Moderators need MANAGE_CHANNELS for the host-as-speaker bootstrap.
   const isMod = hasPermission(perms, Permissions.MANAGE_CHANNELS);
 
-  // Participation gates — a stage join is voice participation, so the
-  // same gates joinVoice enforces for guild voice apply here. Without
-  // them the stage endpoint is a side door around onboarding, timeouts,
-  // and parental controls.
-  const { getMemberState, getActiveTimeout } = await import('./members');
-  const state = await getMemberState(args.guildId, args.userId);
-  if (state === 'pending') throw errors.pendingAcknowledgment();
-  const until = await getActiveTimeout(args.guildId, args.userId);
-  if (until !== null) throw errors.timedOut(until);
-
-  // Parental controls: barred from voice entirely, or limited sources
-  // (audio-only / no screen share) — mirrors joinVoice exactly.
   const childRestr = await supervision.getEffectiveRestrictions(args.userId);
   if (childRestr && !childRestr.allowVoice) {
     throw errors.forbidden('Voice calls are restricted by your parent');
   }
-  const publishSources = supervisedPublishSources(childRestr);
+  const sources = await maySend(args.userId, EVERY_SOURCE, childRestr);
 
   const existing = await getParticipant(args.channelId, args.userId);
-  if (existing) return { participant: existing, isFirstJoiner: false, publishSources };
+  if (existing) return { participant: existing, isFirstJoiner: false, sources: existing.isSpeaker ? sources : [] };
 
   // Empty-room check: the first user with MANAGE_CHANNELS becomes
   // the speaker. This avoids the "host stuck as audience" deadlock
   // that would otherwise require a second moderator to promote them.
   const occupants = await listParticipants(args.channelId);
   const isFirstJoiner = occupants.length === 0;
-  // A muted host doesn't get the first-joiner speaker bootstrap either.
-  const { getInstanceMute } = await import('./instanceMutes');
-  const startAsSpeaker = isFirstJoiner && isMod && (await getInstanceMute(args.userId)) === null;
+  // Not somebody who is muted: they may send nothing.
+  const startAsSpeaker = isFirstJoiner && isMod && sources.length > 0;
 
   const [row] = await db
     .insert(schema.stageParticipants)
@@ -164,18 +145,18 @@ export async function joinStage(args: {
       isSpeaker: startAsSpeaker,
       handRaised: false,
     })
+    .onConflictDoNothing()
     .returning();
-  if (!row) throw errors.internal('Stage participant insert returned no row');
-  return { participant: row, isFirstJoiner, publishSources };
+  // None if another device of theirs was faster.
+  const participant = row ?? (await getParticipant(args.channelId, args.userId));
+  if (!participant) throw errors.internal('Stage participant insert returned no row');
+  return { participant, isFirstJoiner, sources: participant.isSpeaker ? sources : [] };
 }
 
 // ── Leave ────────────────────────────────────────────────────────────────
 
 /** Leave a stage channel. Idempotent — leaving when not present is a no-op. */
-export async function leaveStage(args: {
-  channelId: bigint;
-  userId: bigint;
-}): Promise<schema.StageParticipant | null> {
+export async function leaveStage(args: Seat): Promise<schema.StageParticipant | null> {
   const [row] = await db
     .delete(schema.stageParticipants)
     .where(
@@ -185,6 +166,7 @@ export async function leaveStage(args: {
       ),
     )
     .returning();
+  if (row) lookAfter([args]);
   return row ?? null;
 }
 
@@ -195,7 +177,7 @@ export async function leaveStage(args: {
  */
 export async function takeOffStages(
   who: { userId?: bigint; guildId?: bigint; channelIds?: bigint[] },
-  opts: { evictFromSfu?: boolean; unless?: (seat: { userId: bigint; channelId: bigint }) => boolean } = {},
+  opts: { evictFromSfu?: boolean; roomGoes?: boolean; unless?: (seat: { userId: bigint; channelId: bigint }) => boolean } = {},
 ): Promise<void> {
   const seats = (
     await db
@@ -229,7 +211,8 @@ export async function takeOffStages(
         ),
       );
     // Not waited for: a kick waits for us before it is announced.
-    if (opts.evictFromSfu !== false) void dropFromSfu(here);
+    if (opts.evictFromSfu === false) lookAfter(here);
+    else void dropFromSfu(here, { roomGoes: opts.roomGoes });
     const { guildId } = here[0]!;
     if (!guildId) continue;
     dispatch.stageParticipantsUpdate({
@@ -287,8 +270,8 @@ export async function setSpeaker(args: {
   if (!row) throw errors.internal('Stage promote update returned no row');
 
   // Force the live participant's permissions at the SFU. Without
-  // this call, a demoted speaker can keep publishing audio for up
-  // to the token TTL (~1h) even though our DB says they're now
+  // this call, a demoted speaker can keep publishing audio for as
+  // long as they stay, even though our DB says they're now
   // audience — LiveKit tokens are validated at join, not refreshed.
   // We need the channel's guild id to construct the room name; the
   // stage_participants row carries the channelId, the channels
@@ -303,20 +286,16 @@ export async function setSpeaker(args: {
       .limit(1);
     if (chRow?.guildId) {
       const roomName = `g${chRow.guildId.toString()}-c${args.channelId.toString()}`;
-      // When promoting, re-derive the target's supervised source whitelist so a
-      // moderator's promote can't lift a restricted child's audio-only/no-stream
-      // clamp at the SFU. Omitting canPublishSources = "all sources allowed", so
-      // we MUST pass the same clamp joinStage's token mint uses. Demotion
-      // (canPublish:false) needs no source list.
-      const publishSources = args.isSpeaker
-        ? supervisedPublishSources(await supervision.getEffectiveRestrictions(args.targetUserId))
-        : undefined;
+      if (!args.isSpeaker) lookAfter([{ userId: args.targetUserId, channelId: args.channelId, guildId: chRow.guildId }]);
+      // Made a speaker, a child still sends only what their guardian allows.
+      const sources = args.isSpeaker
+        ? await maySend(args.targetUserId, EVERY_SOURCE, await supervision.getEffectiveRestrictions(args.targetUserId))
+        : [];
       try {
         await svc.updateParticipant(roomName, args.targetUserId.toString(), {
-          canPublish: args.isSpeaker,
           canSubscribe: true,
           canPublishData: false,
-          ...(publishSources ? { canPublishSources: publishSources } : {}),
+          ...asPermission(sources),
         });
       } catch (err) {
         // Participant likely not currently connected (token issued

@@ -14,7 +14,7 @@
  * enforcement on top of these primitives; this module is the foundation.
  */
 import { createHash, createHmac } from 'node:crypto';
-import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { Database } from '@zekktris/db';
 import { db, schema } from '../db';
 import { env } from '../env';
@@ -27,6 +27,7 @@ import { looksOffline } from '../lib/dto';
 import { cutText } from '../lib/text';
 import { isCurrentlyBanned } from './instanceBans';
 import type { EmailVerificationLink } from './emailVerification';
+import { mustStillBeThere } from './tombstones';
 import * as dispatch from '../gateway/dispatch';
 
 /**
@@ -203,58 +204,69 @@ export async function requestLink(parentId: bigint, childUsername: string) {
     where: and(
       sql`lower(${schema.users.username}) = lower(${handle})`,
       eq(schema.users.isBot, false),
+      isNull(schema.users.deletedAt),
     ),
     columns: { id: true, username: true, displayName: true, avatarUrl: true },
   });
   if (!child) throw errors.badRequest('No account with that username');
   if (child.id === parentId) throw errors.badRequest("You can't supervise your own account");
 
-  // Reject a duplicate (pending or active) in either direction so we
-  // can't create a supervision cycle or a redundant request.
-  const existing = await db
-    .select({ status: schema.parentChildLinks.status })
-    .from(schema.parentChildLinks)
-    .where(
-      or(
-        and(
-          eq(schema.parentChildLinks.parentId, parentId),
-          eq(schema.parentChildLinks.childId, child.id),
-        ),
-        and(
-          eq(schema.parentChildLinks.parentId, child.id),
-          eq(schema.parentChildLinks.childId, parentId),
-        ),
-      ),
-    );
-  if (existing.some((r) => r.status !== 'revoked')) {
-    throw errors.conflict('A supervision link with this account already exists');
-  }
+  await db.transaction(async (tx) => {
+    await holdPair(tx, parentId, child.id);
 
-  // Capacity caps (active links only — a pending request isn't control).
-  // Independent lookups; run them together.
-  const [activeChildren, activeParents] = await Promise.all([
-    getActiveChildIds(parentId),
-    getActiveParentIds(child.id),
-  ]);
-  if (activeChildren.length >= MAX_CHILDREN_PER_PARENT) {
-    throw errors.badRequest(`You can supervise up to ${MAX_CHILDREN_PER_PARENT} accounts`);
-  }
-  if (activeParents.length >= MAX_PARENTS_PER_CHILD) {
-    throw errors.badRequest(
-      `That account already has the maximum of ${MAX_PARENTS_PER_CHILD} guardians`,
-    );
-  }
+    // Reject a duplicate (pending or active) in either direction so we
+    // can't create a supervision cycle or a redundant request.
+    const existing = await tx
+      .select({ status: schema.parentChildLinks.status })
+      .from(schema.parentChildLinks)
+      .where(linkBetween(parentId, child.id));
+    if (existing.some((r) => r.status !== 'revoked')) {
+      throw errors.conflict('A supervision link with this account already exists');
+    }
 
-  await db
-    .insert(schema.parentChildLinks)
-    .values({ parentId, childId: child.id, status: 'pending' })
-    .onConflictDoUpdate({
-      target: [schema.parentChildLinks.parentId, schema.parentChildLinks.childId],
-      set: { status: 'pending', createdAt: new Date(), acceptedAt: null, revokedAt: null },
-    });
+    // Capacity caps (active links only — a pending request isn't control).
+    const [activeChildren, activeParents] = await Promise.all([
+      getActiveChildIds(parentId, tx),
+      getActiveParentIds(child.id, tx),
+    ]);
+    if (activeChildren.length >= MAX_CHILDREN_PER_PARENT) {
+      throw errors.badRequest(`You can supervise up to ${MAX_CHILDREN_PER_PARENT} accounts`);
+    }
+    if (activeParents.length >= MAX_PARENTS_PER_CHILD) {
+      throw errors.badRequest(
+        `That account already has the maximum of ${MAX_PARENTS_PER_CHILD} guardians`,
+      );
+    }
+
+    // A link that is over may have been the child's wish. This one isn't: it
+    // is the child who has to accept it, and who sees who asks.
+    const pending = { status: 'pending', initiatedBy: 'parent', createdAt: new Date(), acceptedAt: null, revokedAt: null } as const;
+    await tx
+      .insert(schema.parentChildLinks)
+      .values({ parentId, childId: child.id, ...pending })
+      .onConflictDoUpdate({
+        target: [schema.parentChildLinks.parentId, schema.parentChildLinks.childId],
+        set: pending,
+      });
+    await mustStillBeThere(tx, parentId, child.id);
+  });
 
   return child;
 }
+
+/** Before one of two people asks for a link. If they ask each other at the same
+ *  moment, both would find none, or each would wait for a row of the other's. */
+async function holdPair(tx: Tx, a: bigint, b: bigint): Promise<void> {
+  const pair = a < b ? `${a}:${b}` : `${b}:${a}`;
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`suplink:${pair}`}, 0))`);
+}
+
+/** The link between two people, whichever of them is the guardian. */
+const linkBetween = (a: bigint, b: bigint) =>
+  or(
+    and(eq(schema.parentChildLinks.parentId, a), eq(schema.parentChildLinks.childId, b)),
+    and(eq(schema.parentChildLinks.parentId, b), eq(schema.parentChildLinks.childId, a)),
+  );
 
 /** Child accepts a pending request, activating supervision. */
 export async function acceptLink(childId: bigint, parentId: bigint) {
@@ -275,16 +287,6 @@ export async function acceptLink(childId: bigint, parentId: bigint) {
       getActiveParentIds(childId, tx),
       getActiveChildIds(parentId, tx),
     ]);
-    if (activeParents.length >= MAX_PARENTS_PER_CHILD) {
-      throw errors.badRequest(
-        `You already have the maximum of ${MAX_PARENTS_PER_CHILD} guardians`,
-      );
-    }
-    if (activeChildren.length >= MAX_CHILDREN_PER_PARENT) {
-      throw errors.badRequest(
-        `That guardian is already supervising the maximum of ${MAX_CHILDREN_PER_PARENT} accounts`,
-      );
-    }
     const updated = await tx
       .update(schema.parentChildLinks)
       .set({ status: 'active', acceptedAt: new Date() })
@@ -301,13 +303,25 @@ export async function acceptLink(childId: bigint, parentId: bigint) {
         ),
       )
       .returning({ childId: schema.parentChildLinks.childId });
+    // Before the caps: who has how many guardians or children is only for those
+    // who were asked. Throwing takes the link back.
     if (updated.length === 0) throw errors.badRequest('No pending request from that account');
+    if (activeParents.length >= MAX_PARENTS_PER_CHILD) {
+      throw errors.badRequest(
+        `You already have the maximum of ${MAX_PARENTS_PER_CHILD} guardians`,
+      );
+    }
+    if (activeChildren.length >= MAX_CHILDREN_PER_PARENT) {
+      throw errors.badRequest(
+        `That guardian is already supervising the maximum of ${MAX_CHILDREN_PER_PARENT} accounts`,
+      );
+    }
   });
   // Make sure a restrictions row exists with defaults.
   await ensureRestrictions(childId);
   // Activation changes the child's effective restrictions (an unlinked minor
   // goes from STRICT lockdown to the guardian's row); push it now.
-  await notifySupervisionChanged(childId);
+  await notifyNewGuardian(childId);
 }
 
 /**
@@ -397,18 +411,7 @@ export async function requestParentByEmail(
     const existing = await db
       .select({ status: schema.parentChildLinks.status })
       .from(schema.parentChildLinks)
-      .where(
-        or(
-          and(
-            eq(schema.parentChildLinks.parentId, holder.id),
-            eq(schema.parentChildLinks.childId, childId),
-          ),
-          and(
-            eq(schema.parentChildLinks.parentId, childId),
-            eq(schema.parentChildLinks.childId, holder.id),
-          ),
-        ),
-      );
+      .where(linkBetween(holder.id, childId));
     // Already asked or linked: nothing to add, and no different answer. The
     // guardian's own cap is enforced when they accept.
     if (
@@ -416,6 +419,7 @@ export async function requestParentByEmail(
       (await parentRequestsByAddress.consume(addressKey)).ok
     ) {
       await db.transaction(async (tx) => {
+        await holdPair(tx, holder.id, childId);
         // Only while the account still has the typed address, checked under
         // its row lock: an address change (which drops these invites, see
         // dropGuardianInvitesTo) that lands after the lookup above would
@@ -438,7 +442,10 @@ export async function requestParentByEmail(
               acceptedAt: null,
               revokedAt: null,
             },
+            // One that has begun since the look above is no wish any more.
+            setWhere: eq(schema.parentChildLinks.status, 'revoked'),
           });
+        await mustStillBeThere(tx, childId);
       });
     }
   } else if (!holder || liveHuman) {
@@ -510,14 +517,6 @@ export async function acceptChildInitiatedLink(parentId: bigint, childId: bigint
       getActiveParentIds(childId, tx),
       getActiveChildIds(parentId, tx),
     ]);
-    if (activeParents.length >= MAX_PARENTS_PER_CHILD) {
-      throw errors.badRequest(
-        `That account already has the maximum of ${MAX_PARENTS_PER_CHILD} guardians`,
-      );
-    }
-    if (activeChildren.length >= MAX_CHILDREN_PER_PARENT) {
-      throw errors.badRequest(`You can supervise up to ${MAX_CHILDREN_PER_PARENT} accounts`);
-    }
     const updated = await tx
       .update(schema.parentChildLinks)
       .set({ status: 'active', acceptedAt: new Date() })
@@ -530,11 +529,20 @@ export async function acceptChildInitiatedLink(parentId: bigint, childId: bigint
         ),
       )
       .returning({ childId: schema.parentChildLinks.childId });
+    // First, as in acceptLink.
     if (updated.length === 0) throw errors.badRequest('No pending request from that account');
+    if (activeParents.length >= MAX_PARENTS_PER_CHILD) {
+      throw errors.badRequest(
+        `That account already has the maximum of ${MAX_PARENTS_PER_CHILD} guardians`,
+      );
+    }
+    if (activeChildren.length >= MAX_CHILDREN_PER_PARENT) {
+      throw errors.badRequest(`You can supervise up to ${MAX_CHILDREN_PER_PARENT} accounts`);
+    }
   });
   await ensureRestrictions(childId);
   // Same activation transition as acceptLink, parent-accepted direction.
-  await notifySupervisionChanged(childId);
+  await notifyNewGuardian(childId);
 }
 
 /**
@@ -548,51 +556,49 @@ export async function acceptChildInitiatedLink(parentId: bigint, childId: bigint
  * dormant if no active link remains (re-linking reuses them).
  */
 export async function removeLinkBetween(actorId: bigint, otherId: bigint) {
-  const [link] = await db
-    .select({
-      parentId: schema.parentChildLinks.parentId,
-      childId: schema.parentChildLinks.childId,
-      status: schema.parentChildLinks.status,
-      initiatedBy: schema.parentChildLinks.initiatedBy,
-    })
-    .from(schema.parentChildLinks)
-    .where(
-      or(
+  const childId = await db.transaction(async (tx) => {
+    // Locked, or it could be accepted between this look and the deletion. One
+    // that is over can lie beside one the other way round that isn't.
+    const [link] = await tx
+      .select({
+        parentId: schema.parentChildLinks.parentId,
+        childId: schema.parentChildLinks.childId,
+        status: schema.parentChildLinks.status,
+        initiatedBy: schema.parentChildLinks.initiatedBy,
+      })
+      .from(schema.parentChildLinks)
+      .where(linkBetween(actorId, otherId))
+      .orderBy(eq(schema.parentChildLinks.status, 'revoked'), schema.parentChildLinks.parentId)
+      .limit(1)
+      .for('update');
+    if (!link) return null;
+
+    const actorIsChild = link.childId === actorId;
+    // The child is never shown the account behind a guardian invite before it's
+    // accepted, so a raw user id here can only be a guess at it. Ignore it, or
+    // "did my invite disappear?" would confirm the guess. The handle cancels it.
+    if (actorIsChild && link.status === 'pending' && link.initiatedBy === 'child') return null;
+    if (actorIsChild && link.status === 'active') {
+      throw errors.forbidden('Only a guardian can remove parental supervision');
+    }
+
+    await tx
+      .delete(schema.parentChildLinks)
+      .where(
         and(
-          eq(schema.parentChildLinks.parentId, actorId),
-          eq(schema.parentChildLinks.childId, otherId),
+          eq(schema.parentChildLinks.parentId, link.parentId),
+          eq(schema.parentChildLinks.childId, link.childId),
         ),
-        and(
-          eq(schema.parentChildLinks.parentId, otherId),
-          eq(schema.parentChildLinks.childId, actorId),
-        ),
-      ),
-    )
-    .limit(1);
-  if (!link) {
+      );
+    return link.childId;
+  });
+  if (childId === null) {
     // Not a user this account is linked with: maybe the handle /family/me
-    // shows for one of its own guardian invites.
+    // shows for one of its own guardian invites. Otherwise there is nothing to
+    // remove (idempotent).
     await cancelGuardianInvite(actorId, otherId);
-    return; // otherwise nothing to remove (idempotent)
+    return;
   }
-
-  const actorIsChild = link.childId === actorId;
-  // The child is never shown the account behind a guardian invite before it's
-  // accepted, so a raw user id here can only be a guess at it. Ignore it, or
-  // "did my invite disappear?" would confirm the guess. The handle cancels it.
-  if (actorIsChild && link.status === 'pending' && link.initiatedBy === 'child') return;
-  if (actorIsChild && link.status === 'active') {
-    throw errors.forbidden('Only a guardian can remove parental supervision');
-  }
-
-  await db
-    .delete(schema.parentChildLinks)
-    .where(
-      and(
-        eq(schema.parentChildLinks.parentId, link.parentId),
-        eq(schema.parentChildLinks.childId, link.childId),
-      ),
-    );
 
   // Ending a link flips the child's effective restrictions the other way — an
   // adult child is released outright, a 13–17 child drops to the unlinked
@@ -600,7 +606,7 @@ export async function removeLinkBetween(actorId: bigint, otherId: bigint) {
   // Audience is the child even when the PARENT removed the link (they're the
   // subject of the state that changed); the removing parent already has the
   // result in their own response.
-  await notifySupervisionChanged(link.childId);
+  await notifySupervisionChanged(childId);
 }
 
 /** The child withdrawing a pending guardian invite by its handle. Nothing to
@@ -663,24 +669,30 @@ export async function getActiveParentIds(childId: bigint, exec: DbHandle = db): 
   return rows.map((r) => r.parentId);
 }
 
-/** Active child ids supervised by a parent. */
+/** Active child ids supervised by a parent. As in getActiveParentIds, somebody
+ *  who is 18 by now is none of them, before the sweep has ended the link. */
 export async function getActiveChildIds(parentId: bigint, exec: DbHandle = db): Promise<bigint[]> {
   const rows = await exec
     .select({ childId: schema.parentChildLinks.childId })
     .from(schema.parentChildLinks)
+    .innerJoin(schema.users, eq(schema.users.id, schema.parentChildLinks.childId))
     .where(
       and(
         eq(schema.parentChildLinks.parentId, parentId),
         eq(schema.parentChildLinks.status, 'active'),
+        or(isNull(schema.users.dateOfBirth), gt(schema.users.dateOfBirth, adultCutoffDob())),
       ),
     );
   return rows.map((r) => r.childId);
 }
 
+/** Whether the caller actively supervises the given child. */
+const isParentOf = async (parentId: bigint, childId: bigint): Promise<boolean> =>
+  (await getActiveParentIds(childId)).includes(parentId);
+
 /** Throw unless the caller actively supervises the given child. */
 export async function assertParentOf(parentId: bigint, childId: bigint): Promise<void> {
-  const parents = await getActiveParentIds(childId);
-  if (!parents.includes(parentId)) {
+  if (!(await isParentOf(parentId, childId))) {
     throw errors.forbidden('You do not supervise this account');
   }
 }
@@ -1050,6 +1062,16 @@ export async function notifySupervisionChanged(userId: bigint): Promise<void> {
   }
 }
 
+/**
+ * Somebody new watches over a child. Its guardians hear of that too, those it
+ * had before and the new one: their apps then ask again who belongs to the
+ * family. Each gets their own state, which says nothing of the others.
+ */
+async function notifyNewGuardian(childId: bigint): Promise<void> {
+  const guardians = await getActiveParentIds(childId).catch(() => []);
+  for (const userId of [childId, ...guardians]) await notifySupervisionChanged(userId);
+}
+
 export type RestrictionPatch = Partial<{
   canAddFriends: boolean;
   canRemoveFriends: boolean;
@@ -1083,7 +1105,8 @@ export async function listBlockedGuildIds(childId: bigint): Promise<string[]> {
   const rows = await db
     .select({ guildId: schema.childBlockedGuilds.guildId })
     .from(schema.childBlockedGuilds)
-    .where(eq(schema.childBlockedGuilds.childId, childId));
+    .where(eq(schema.childBlockedGuilds.childId, childId))
+    .orderBy(schema.childBlockedGuilds.guildId);
   return rows.map((r) => r.guildId.toString());
 }
 
@@ -1137,6 +1160,22 @@ export async function isGuildBlockedForChild(
 
 // ── Approval requests ────────────────────────────────────────────────────
 
+const MAX_OPEN_REQUESTS = 50;
+
+async function saveRequest(request: typeof schema.childRequests.$inferInsert): Promise<void> {
+  await db.transaction(async (tx) => {
+    const open = await tx.$count(
+      schema.childRequests,
+      and(eq(schema.childRequests.childId, request.childId), eq(schema.childRequests.status, 'pending')),
+    );
+    if (open >= MAX_OPEN_REQUESTS) {
+      throw errors.badRequest(`${MAX_OPEN_REQUESTS} of your requests are still waiting for an answer`);
+    }
+    await tx.insert(schema.childRequests).values(request);
+    await mustStillBeThere(tx, request.childId, ...(request.targetUserId ? [request.targetUserId] : []));
+  });
+}
+
 export async function createFriendApproval(childId: bigint, targetUserId: bigint, note?: string) {
   // Must actually be supervised + restricted, else there's nothing to approve.
   const restr = await getEffectiveRestrictions(childId);
@@ -1144,13 +1183,7 @@ export async function createFriendApproval(childId: bigint, targetUserId: bigint
     throw errors.badRequest('You can add this friend yourself');
   }
   const id = nextSnowflake();
-  await db.insert(schema.childRequests).values({
-    id,
-    childId,
-    type: 'friend',
-    targetUserId,
-    note: note ?? null,
-  });
+  await saveRequest({ id, childId, type: 'friend', targetUserId, note: note ?? null });
   try {
     const [childName, targetName] = await Promise.all([
       displayNameFor(childId),
@@ -1175,15 +1208,11 @@ export async function createGuildApproval(
   guildId: bigint | null,
   note?: string,
 ) {
+  if (!(await getEffectiveRestrictions(childId))) {
+    throw errors.badRequest('You can join this server yourself');
+  }
   const id = nextSnowflake();
-  await db.insert(schema.childRequests).values({
-    id,
-    childId,
-    type: 'guild',
-    inviteCode,
-    guildId,
-    note: note ?? null,
-  });
+  await saveRequest({ id, childId, type: 'guild', inviteCode, guildId, note: note ?? null });
   try {
     const childName = await displayNameFor(childId);
     let guildName = 'a server';
@@ -1239,7 +1268,8 @@ export async function listParentRequests(parentId: bigint) {
         eq(schema.childRequests.status, 'pending'),
       ),
     )
-    .orderBy(sql`${schema.childRequests.createdAt} desc`);
+    .orderBy(desc(schema.childRequests.createdAt), desc(schema.childRequests.id))
+    .limit(MAX_CHILDREN_PER_PARENT * MAX_OPEN_REQUESTS);
 
   // Hydrate friend targets + guild names in small follow-up queries.
   const targetIds = await db
@@ -1288,14 +1318,19 @@ export async function approveRequest(parentId: bigint, requestId: bigint) {
     .from(schema.childRequests)
     .where(eq(schema.childRequests.id, requestId))
     .limit(1);
-  if (!req || req.status !== 'pending') throw errors.badRequest('Request not found');
-  await assertParentOf(parentId, req.childId);
+  // Nobody else learns that there is one.
+  if (!req || req.status !== 'pending' || !(await isParentOf(parentId, req.childId))) {
+    throw errors.badRequest('Request not found');
+  }
 
   let joined: { guildId: bigint; alreadyMember: boolean } | null = null;
   if (req.type === 'friend' && req.targetUserId) {
-    const { sendFriendRequest } = await import('./relationships');
+    const { limitFriendRequests, sendFriendRequest } = await import('./relationships');
+    await limitFriendRequests(req.childId);
     await sendFriendRequest(req.childId, req.targetUserId);
-  } else if (req.type === 'guild') {
+  } else if (req.guildId || req.inviteCode) {
+    const { limitJoins } = await import('./joins');
+    await limitJoins(req.childId);
     // Key the join on the STABLE guild id (resolved + stored when the child
     // made the request), NOT the mutable invite code — which may have been
     // revoked / expired / regenerated since, breaking or mis-associating an
@@ -1326,8 +1361,10 @@ export async function denyRequest(parentId: bigint, requestId: bigint) {
     .from(schema.childRequests)
     .where(eq(schema.childRequests.id, requestId))
     .limit(1);
-  if (!req || req.status !== 'pending') throw errors.badRequest('Request not found');
-  await assertParentOf(parentId, req.childId);
+  // Nobody else learns that there is one.
+  if (!req || req.status !== 'pending' || !(await isParentOf(parentId, req.childId))) {
+    throw errors.badRequest('Request not found');
+  }
   await db
     .update(schema.childRequests)
     .set({ status: 'denied', resolvedAt: new Date() })
@@ -1346,6 +1383,10 @@ export async function listWatchWords(parentId: bigint, childId: bigint): Promise
   return rows.map((r) => r.word);
 }
 
+/** For each child, whoever of the guardians adds them: every message is looked
+ *  through for all of them. */
+const MAX_WATCH_WORDS = 500;
+
 export async function addWatchWord(parentId: bigint, childId: bigint, input: string) {
   await assertParentOf(parentId, childId);
   // Accept a single word or a comma-separated list. Normalize each:
@@ -1359,10 +1400,17 @@ export async function addWatchWord(parentId: bigint, childId: bigint, input: str
     ),
   ];
   if (words.length === 0) throw errors.badRequest('Enter at least one word');
-  await db
-    .insert(schema.childWatchWords)
-    .values(words.map((word) => ({ childId, word })))
-    .onConflictDoNothing();
+  await db.transaction(async (tx) => {
+    // One at a time, or two guardians could both find room for theirs.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`watch-words:${childId}`}, 0))`);
+    await tx
+      .insert(schema.childWatchWords)
+      .values(words.map((word) => ({ childId, word })))
+      .onConflictDoNothing();
+    if ((await tx.$count(schema.childWatchWords, eq(schema.childWatchWords.childId, childId))) > MAX_WATCH_WORDS) {
+      throw errors.badRequest(`You can watch for up to ${MAX_WATCH_WORDS} words`);
+    }
+  });
   return listWatchWords(parentId, childId);
 }
 
@@ -1519,7 +1567,7 @@ export async function listFlags(parentId: bigint, childId: bigint, limit = 100) 
         isNull(schema.flaggedMessages.reviewedAt),
       ),
     )
-    .orderBy(sql`${schema.flaggedMessages.createdAt} desc`)
+    .orderBy(desc(schema.flaggedMessages.createdAt), desc(schema.flaggedMessages.id))
     .limit(limit);
   return rows.map((r) => ({
     id: r.id.toString(),
@@ -1535,15 +1583,17 @@ export async function listFlags(parentId: bigint, childId: bigint, limit = 100) 
 }
 
 export async function markFlagReviewed(parentId: bigint, flagId: bigint) {
-  const [f] = await db
-    .select({ childId: schema.flaggedMessages.childId })
-    .from(schema.flaggedMessages)
-    .where(eq(schema.flaggedMessages.id, flagId))
-    .limit(1);
-  if (!f) throw errors.badRequest('Flag not found');
-  await assertParentOf(parentId, f.childId);
-  await db
+  // In one statement, so that somebody else's flag is no different from none:
+  // which messages are flagged is for the guardians alone.
+  const seen = await db
     .update(schema.flaggedMessages)
     .set({ reviewedAt: new Date() })
-    .where(eq(schema.flaggedMessages.id, flagId));
+    .where(
+      and(
+        eq(schema.flaggedMessages.id, flagId),
+        inArray(schema.flaggedMessages.childId, await getActiveChildIds(parentId)),
+      ),
+    )
+    .returning({ id: schema.flaggedMessages.id });
+  if (seen.length === 0) throw errors.badRequest('Flag not found');
 }

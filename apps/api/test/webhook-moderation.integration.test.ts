@@ -141,6 +141,20 @@ describe.runIf(dbReady)('webhook execute content moderation', () => {
     expect((await execute({ url: 'https://fine.example/forbiddenword' })).status).toBe(204);
   });
 
+  it('has one limit, however its id is written', async () => {
+    const { ch, wh } = await fixture('block');
+    const execute = (id: string) =>
+      app.request(`/api/webhooks/${id}/${wh.token}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: 'all fine' }),
+      });
+    const id = wh.id.toString();
+    for (let i = 0; i < 10; i++) expect((await execute(i % 2 ? id : id.padStart(20, '0'))).status).toBe(204);
+    for (const same of [id, `0${id}`]) expect((await execute(same)).status).toBe(429);
+    expect(await count(ch)).toBe(10);
+  });
+
   // A webhook's posts are checked under time allowances like anyone's, but
   // they used to be charged to its creator: anyone with the token could use
   // up the creator's allowance and get the creator's own messages refused

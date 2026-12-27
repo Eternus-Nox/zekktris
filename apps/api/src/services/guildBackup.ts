@@ -42,7 +42,7 @@ import {
 } from './uploads';
 import { readImageHeader } from '../lib/imageHeader';
 import { nameFromFile, textFromFile } from '../lib/validation';
-import { carriesPrivilegedBits } from './roles';
+import { givesPower } from './permissions';
 
 export const BACKUP_FORMAT = 'zekktris.guild-backup' as const;
 export const BACKUP_VERSION = 1 as const;
@@ -394,7 +394,7 @@ export async function importGuild(
   }
 
   // Anybody could take such a role for themselves, whoever the file is from.
-  const powerful = new Set(backup.overrides.filter((o) => carriesPrivilegedBits(BigInt(o.allow))).map((o) => o.roleKey));
+  const powerful = new Set(backup.overrides.filter((o) => givesPower(BigInt(o.allow))).map((o) => o.roleKey));
 
   // What the routes would refuse is put right: the file is good all the same.
   const rulesContent = textFromFile(backup.guild.rulesContent, 10_000);
@@ -426,7 +426,7 @@ export async function importGuild(
         permissions: BigInt(r.permissions),
         hoist: r.hoist,
         mentionable: r.mentionable,
-        selfAssignable: r.selfAssignable && !carriesPrivilegedBits(BigInt(r.permissions)) && !powerful.has(r.key),
+        selfAssignable: r.selfAssignable && !r.isEveryone && !givesPower(BigInt(r.permissions)) && !powerful.has(r.key),
         // Only @everyone is managed; cloned custom roles are normal roles.
         managed: r.isEveryone,
         description: textFromFile(r.description, 200),

@@ -22,7 +22,8 @@ import { db, schema } from '../db';
 import { AppError, errors } from '../errors';
 import { nextSnowflake } from '../snowflake';
 import { writeAudit } from './audit';
-import { assertCanManageRole, computeMemberGuildPermissions, PARTICIPATION_PERMISSIONS } from './permissions';
+import { assertCanManageRole, computeMemberGuildPermissions, givesPower, PARTICIPATION_PERMISSIONS, rankOf } from './permissions';
+import { holdRole, roleIsUsed } from './roles';
 
 type Channel = typeof schema.channels.$inferSelect;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -672,57 +673,76 @@ export async function upsertOverride(input: UpsertOverrideInput) {
     return null;
   }
 
-  // Validate the target exists and belongs to the same guild.
-  if (input.targetType === 'role') {
-    const r = await db
-      .select({ id: schema.roles.id })
-      .from(schema.roles)
-      .where(and(eq(schema.roles.id, input.targetId), eq(schema.roles.guildId, channel.guildId)))
-      .limit(1);
-    if (!r[0]) throw errors.notFound('Role');
-  } else {
-    const m = await db
-      .select({ userId: schema.guildMembers.userId })
-      .from(schema.guildMembers)
-      .where(
-        and(
-          eq(schema.guildMembers.guildId, channel.guildId),
-          eq(schema.guildMembers.userId, input.targetId),
-        ),
-      )
-      .limit(1);
-    if (!m[0]) throw errors.notFound('Member');
-  }
+  const { guildId } = channel;
+  await db.transaction(async (tx) => {
+    // Held to the end: the role is deleted, and the member goes, before or
+    // after this, and takes the override along then.
+    if (input.targetType === 'role') {
+      const role = await holdRole(tx, guildId, input.targetId);
+      if (givesPower(input.allow)) {
+        const [now] = await tx
+          .select({ allow: schema.permissionOverrides.allow })
+          .from(schema.permissionOverrides)
+          .where(
+            and(
+              eq(schema.permissionOverrides.channelId, input.channelId),
+              eq(schema.permissionOverrides.targetType, 'role'),
+              eq(schema.permissionOverrides.targetId, input.targetId),
+            ),
+          );
+        const used = await roleIsUsed(tx, role.id);
+        const forTheAsking =
+          role.selfAssignable ||
+          (used.tiedToAReaction && !givesPower(role.permissions) && !used.powerInAChannel);
+        // Clients send the whole set with each change: what is there may stay.
+        if (forTheAsking && givesPower(input.allow & ~(now?.allow ?? 0n))) {
+          throw errors.badRequest(
+            'Every member can take this role, so it may only carry participation permissions (no management or moderation powers)',
+          );
+        }
+      }
+    } else {
+      const m = await tx
+        .select({ userId: schema.guildMembers.userId })
+        .from(schema.guildMembers)
+        .where(
+          and(eq(schema.guildMembers.guildId, guildId), eq(schema.guildMembers.userId, input.targetId)),
+        )
+        .for('key share');
+      if (!m[0]) throw errors.notFound('Member');
+    }
 
-  await db
-    .insert(schema.permissionOverrides)
-    .values({
-      channelId: input.channelId,
-      targetType: input.targetType,
-      targetId: input.targetId,
-      allow: input.allow,
-      deny: input.deny,
-    })
-    .onConflictDoUpdate({
-      target: [
-        schema.permissionOverrides.channelId,
-        schema.permissionOverrides.targetType,
-        schema.permissionOverrides.targetId,
-      ],
-      set: { allow: input.allow, deny: input.deny },
+    await tx
+      .insert(schema.permissionOverrides)
+      .values({
+        channelId: input.channelId,
+        targetType: input.targetType,
+        targetId: input.targetId,
+        allow: input.allow,
+        deny: input.deny,
+      })
+      .onConflictDoUpdate({
+        target: [
+          schema.permissionOverrides.channelId,
+          schema.permissionOverrides.targetType,
+          schema.permissionOverrides.targetId,
+        ],
+        set: { allow: input.allow, deny: input.deny },
+      });
+
+    await writeAudit({
+      tx,
+      guildId,
+      actorId: input.actorId,
+      action: 'channel.override_upsert',
+      targetType: 'channel',
+      targetId: input.channelId,
+      changes: {
+        target: { type: input.targetType, id: input.targetId.toString() },
+        allow: input.allow.toString(),
+        deny: input.deny.toString(),
+      },
     });
-
-  await writeAudit({
-    guildId: channel.guildId,
-    actorId: input.actorId,
-    action: 'channel.override_upsert',
-    targetType: 'channel',
-    targetId: input.channelId,
-    changes: {
-      target: { type: input.targetType, id: input.targetId.toString() },
-      allow: input.allow.toString(),
-      deny: input.deny.toString(),
-    },
   });
 
   return { ...input };
@@ -928,8 +948,9 @@ export async function computeOverrideGrantPermissions(
   }
 
   const guildId = channel.guildId;
-  const [base, roleRows, overrideRows, canEditEveryone] = await Promise.all([
+  const [base, rank, roleRows, overrideRows, canEditEveryone] = await Promise.all([
     computeMemberGuildPermissions(guildId, userId),
+    rankOf(guildId, userId),
     db
       .select({ roleId: schema.memberRoles.roleId, position: schema.roles.position })
       .from(schema.memberRoles)
@@ -948,8 +969,7 @@ export async function computeOverrideGrantPermissions(
     // its parent's call.
     canEditEveryoneOverride(guildId, userId),
   ]);
-  const rankOf = new Map(roleRows.map((r) => [r.roleId, r.position]));
-  const top = Math.max(0, ...rankOf.values());
+  const positions = new Map(roleRows.map((r) => [r.roleId, r.position]));
 
   type Tier = {
     everyone: ResolvableOverride | null;
@@ -963,8 +983,8 @@ export async function computeOverrideGrantPermissions(
     if (ov.targetType === 'role') {
       if (ov.targetId === guildId) {
         tier.everyone = { allow: ov.allow, deny: canEditEveryone ? 0n : ov.deny };
-      } else if (rankOf.has(ov.targetId)) {
-        const liftable = canEditEveryone && rankOf.get(ov.targetId)! < top;
+      } else if (positions.has(ov.targetId)) {
+        const liftable = canEditEveryone && positions.get(ov.targetId)! < (rank ?? 0);
         tier.roles.push({ allow: ov.allow, deny: liftable ? 0n : ov.deny });
       }
     } else if (ov.targetId === userId) {

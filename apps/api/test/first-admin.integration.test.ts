@@ -479,6 +479,12 @@ describe.runIf(dbReady)('first admin', () => {
       await expect(
         createAdmin({ email: 'c@example.test', password: 'operator-chosen-pw', username: 'boss' }),
       ).rejects.toThrow('That username is already taken.');
+
+      // The database's own words quote the name, and this one has "email" in it.
+      await createAdmin({ email: 'd@example.test', password: 'operator-chosen-pw', username: 'email_lover' });
+      await expect(
+        createAdmin({ email: 'e@example.test', password: 'operator-chosen-pw', username: 'email_lover' }),
+      ).rejects.toThrow('That username is already taken.');
     });
 
     it('rejects bad input with a readable error and creates nothing', async () => {

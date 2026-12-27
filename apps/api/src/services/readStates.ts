@@ -89,7 +89,7 @@ export async function bumpMentions(channelId: bigint, userIds: bigint[], message
       target: [schema.readStates.userId, schema.readStates.channelId],
       set: {
         mentionCount: sql`${schema.readStates.mentionCount} + 1`,
-        updatedAt: new Date(),
+        updatedAt: sql`now()`,
       },
       setWhere: or(isNull(schema.readStates.lastMessageId), lt(schema.readStates.lastMessageId, messageId)),
     });

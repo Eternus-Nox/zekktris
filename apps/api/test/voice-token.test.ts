@@ -33,8 +33,8 @@ describe('voice token (LiveKit) minting', () => {
     expect(grantOf(token!).room).toBe('dm-c99');
   });
 
-  it('mints a non-publishing (audience / AFK) token when canPublish is false', async () => {
-    const { token } = await mintLivekitToken(7n, 99n, 42n, false);
+  it('mints a non-publishing (audience / AFK) token for nothing to send', async () => {
+    const { token } = await mintLivekitToken(7n, 99n, 42n, []);
     const grant = grantOf(token!);
     expect(grant.canPublish).toBe(false);
     // Audience still subscribes — they can hear, just not broadcast.
@@ -42,7 +42,7 @@ describe('voice token (LiveKit) minting', () => {
   });
 
   it('restricts publish sources when supplied (parental controls)', async () => {
-    const { token } = await mintLivekitToken(7n, 99n, 42n, true, [
+    const { token } = await mintLivekitToken(7n, 99n, 42n, [
       TrackSource.MICROPHONE,
     ]);
     // In small letters: LiveKit compares the names as they are.
