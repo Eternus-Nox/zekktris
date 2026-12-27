@@ -1,4 +1,4 @@
-// bot.mjs: answers "Pong!" when somebody writes "!ping".
+// bot.mjs: answers "Pong!" when somebody writes "!ping" or runs the command /ping.
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 
@@ -33,9 +33,12 @@ async function receive(request, response) {
   }
   response.writeHead(204).end(); // Say "got it" at once, then do the work.
 
-  const { type, message } = JSON.parse(body);
+  const { type, message, interaction } = JSON.parse(body);
   if (type === 'message.create' && message.content === '!ping') {
     await say(message.channelId, 'Pong!', message.id);
+  }
+  if (type === 'interaction.create' && interaction.command === 'ping') {
+    await say(interaction.channelId, 'Pong!');
   }
 }
 

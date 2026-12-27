@@ -96,6 +96,7 @@ import { Virtualizer, type VirtualizerHandle } from 'virtua';
 import { EmojiPicker } from './EmojiPicker';
 import { useMentionAutocomplete } from '../lib/useMentionAutocomplete';
 import { useEmojiAutocomplete } from '../lib/useEmojiAutocomplete';
+import { useBotCommands } from '../lib/useBotCommands';
 import { ErrorBoundary } from '../lib/ErrorBoundary';
 import { clearDraft, readDraft, writeDraft } from '../lib/drafts';
 import { computeMemberGuildPerms, hasBit, threadToggleErrorMessage } from '../lib/permissions';
@@ -3093,6 +3094,8 @@ function Composer({
     textareaRef: taRef,
     setValue: setText,
   });
+  const { rest } = useAuth();
+  const slash = useBotCommands({ channel, rest, textareaRef: taRef, setValue: setText });
 
   // Persist the in-progress text to the per-channel draft store on
   // every change. Cleared on send (see `submit`). Files are NOT
@@ -3192,6 +3195,13 @@ function Composer({
     if ((!trimmed && files.length === 0 && !pollDraft) || pending) return;
     setPending(true);
     try {
+      const ran = files.length === 0 && !pollDraft ? await slash.run(trimmed) : null;
+      if (ran) {
+        toasts.push(`Sent /${ran.commandName} to ${ran.botName}`, 'success');
+        setText('');
+        clearDraft(channel.id);
+        return;
+      }
       // Resolves once the bubble is in the chat (not when an upload lands),
       // so the composer is free again at once — or false when the send was
       // refused before it went out, which keeps the draft (a toast says why;
@@ -3615,21 +3625,26 @@ function Composer({
             const caret = e.target.selectionStart ?? e.target.value.length;
             mentionAC.onChange(e.target.value, caret);
             emojiAC.onChange(e.target.value, caret);
+            slash.onChange(e.target.value, caret);
           }}
           onKeyUp={(e) => {
             // Cursor moves via arrow keys / Home / End / mouse without
             // changing the value — re-detect to handle "cursor moved
-            // out of (or into) an @-zone or :-zone".
+            // out of (or into) an @-zone or :-zone". Not after Escape: that
+            // has just closed the list, and this would open it again.
+            if (e.key === 'Escape') return;
             const ta = e.target as HTMLTextAreaElement;
             const caret = ta.selectionStart ?? 0;
             mentionAC.onChange(ta.value, caret);
             emojiAC.onChange(ta.value, caret);
+            slash.onChange(ta.value, caret);
           }}
           onClick={(e) => {
             const ta = e.target as HTMLTextAreaElement;
             const caret = ta.selectionStart ?? 0;
             mentionAC.onChange(ta.value, caret);
             emojiAC.onChange(ta.value, caret);
+            slash.onChange(ta.value, caret);
           }}
           onKeyDown={(e) => {
             // Autocompletes consume ArrowUp/ArrowDown/Enter/Tab/Esc
@@ -3637,6 +3652,7 @@ function Composer({
             // so the same key doesn't ALSO submit the message.
             if (mentionAC.onKeyDown(e)) return;
             if (emojiAC.onKeyDown(e)) return;
+            if (slash.onKeyDown(e)) return;
 
             // Enter sends; Shift+Enter inserts a newline.
             if (e.key === 'Enter' && !e.shiftKey) {
@@ -3678,6 +3694,7 @@ function Composer({
         />
         {mentionAC.popover}
         {emojiAC.popover}
+        {slash.popover}
 
         {/* Right-side icon cluster — poll, sticker, emoji, voice.
             All on the right of the textarea (Fluxer-style). The Send

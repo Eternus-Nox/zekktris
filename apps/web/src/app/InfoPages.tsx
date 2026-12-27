@@ -82,6 +82,7 @@ function Code({ children }: { children: string }) {
 }
 
 const NEW: Array<[what: string, more: string]> = [
+  ['Commands of bots', 'Type “/” in a server on the website and you see what its bots can do.'],
   ['Your photos show at once', 'Pick up to ten and they are above the text box immediately. You can press Send without waiting for them.'],
   ['Servers in folders, the same everywhere', 'Drag servers into folders. Their order is the same on all your devices.'],
   ['Channels move by dragging', 'Hold a channel and move it, also into another category, with the mouse or with a finger.'],
@@ -166,6 +167,17 @@ const EVENT = `{
   }
 }`;
 
+const COMMAND = `{
+  "type": "interaction.create",
+  "interaction": {
+    "command": "ping",
+    "argText": "",
+    "channelId": "393989645670109186",
+    "guildId": "393989643149332480",
+    "invokerId": "393989629843341312"
+  }
+}`;
+
 export function BotGuidePage() {
   const server = window.location.origin;
   return (
@@ -213,7 +225,7 @@ export function BotGuidePage() {
 
       <H>Step 3: let it answer</H>
       <p>
-        Save this as <Word>bot.mjs</Word>. It answers “Pong!” when somebody writes “!ping”.
+        Save this as <Word>bot.mjs</Word>. It answers “Pong!” when somebody writes “!ping” or runs the command /ping.
       </p>
       <Code>{botExample.replace('https://zekktris.com', server).trim()}</Code>
       <List numbered>
@@ -224,6 +236,18 @@ export function BotGuidePage() {
       </List>
       <Code>{'BOT_TOKEN=zkbot_… BOT_SECRET=zkbsec_… node bot.mjs'}</Code>
       <p>Now write <Word>!ping</Word> in your server.</p>
+
+      <H>Step 4: give it commands</H>
+      <p>
+        Open <B>Slash commands</B> on your bot in <B>Settings → Security → Bots</B> and add <Word>ping</Word> with a short
+        description. Whoever types <Word>/</Word> in the server on the website now sees it, with what it does. A command
+        goes to your bot and not into the channel. What is written behind it arrives as <Word>argText</Word>:
+      </p>
+      <Code>{COMMAND}</Code>
+      <p>
+        A bot can have 50 commands; me, shrug, tableflip, unflip and spoiler are taken by Zekktris itself. The phone apps can’t run them yet: there <Word>/ping</Word> is an ordinary message.
+        If your bot should work everywhere, let it listen to a word such as “!ping” as well.
+      </p>
 
       <H>What your program receives</H>
       <p>One request for each new message, shortened here:</p>

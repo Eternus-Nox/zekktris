@@ -68,6 +68,16 @@ describe('the bot of the guide', () => {
     ]);
   });
 
+  it('answers the command /ping, and no other', async () => {
+    const before = said.length;
+    const ran = (command: string) => ({ type: 'interaction.create', interaction: { command, argText: '', channelId: '6', guildId: '1', invokerId: '2' } });
+    expect((await tell(ran('roll'))).status).toBe(204);
+    expect((await tell(ran('ping'))).status).toBe(204);
+    expect((await heard(before + 1)).slice(before)).toEqual([
+      { to: 'POST /api/v1/channels/6/messages', as: 'Bot zkbot_test', body: { content: 'Pong!' } },
+    ]);
+  });
+
   it('turns away what Zekktris did not sign', async () => {
     const before = said.length;
     expect((await tell(written('!ping'), 'another secret')).status).toBe(401);
