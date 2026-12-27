@@ -70,6 +70,23 @@ export function rowsOf(pages: readonly StorageWeights[]): StorageWeight[] {
   return [...byId.values()];
 }
 
+/**
+ * Which pages to ask for. With "Show more" the last open one comes along again:
+ * whoever left the front of the list meanwhile moved the others up, and the one
+ * between the two pages would be in neither.
+ */
+export function pagesToAsk(open: number, what: 'all' | 'more'): number[] {
+  const from = what === 'more' ? Math.max(1, open) : 1;
+  const to = what === 'more' ? open + 1 : Math.max(1, open);
+  return Array.from({ length: to - from + 1 }, (_, i) => from + i);
+}
+
+/** Whether these numbers are from a later measurement than the ones before. */
+export function isNewer(measuredAt: string | null, before: string | null | undefined): boolean {
+  if (before === undefined || measuredAt === null) return false;
+  return before === null || Date.parse(measuredAt) > Date.parse(before);
+}
+
 export function hasMore(pages: readonly StorageWeights[]): boolean {
   const last = pages.at(-1);
   return !!last && last.rows.length > 0 && last.page * last.pageSize < last.total;

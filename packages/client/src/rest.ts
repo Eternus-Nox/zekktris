@@ -3605,8 +3605,9 @@ export class RestClient {
   }
 
   /** Delete one stored file (by attachment id) from disk. */
-  adminDeleteStorageItem(id: string): Promise<{ deleted: boolean }> {
-    return this.request('DELETE', `/admin/storage/items/${id}`);
+  /** `shownUnused`: the page said that nothing uses it. Fails if something does by now. */
+  adminDeleteStorageItem(id: string, shownUnused = false): Promise<{ deleted: boolean }> {
+    return this.request('DELETE', `/admin/storage/items/${id}${shownUnused ? '?unused=1' : ''}`);
   }
 
   /** Re-compress one stored image on the server to reclaim space. */

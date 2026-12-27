@@ -32,7 +32,9 @@ import {
   barPercent,
   counted,
   hasMore,
+  isNewer,
   measuredText,
+  pagesToAsk,
   rowsOf,
   WEIGHT_SORTS,
   whoText,
@@ -90,7 +92,8 @@ export function AdminStorageTab() {
         if (measuring === undefined || !order.take(question)) return;
         setNow(Date.now());
         setStatus({ measuredAt, measuring });
-        if (lastMeasured.current !== undefined && lastMeasured.current !== measuredAt) changed();
+        if (isNewer(measuredAt, lastMeasured.current)) changed();
+        else if (lastMeasured.current !== undefined) return;
         lastMeasured.current = measuredAt;
       },
     }),
@@ -311,8 +314,7 @@ function Weights({
     (what: 'all' | 'more') => {
       const before = shownNow.current.key === key ? shownNow.current.pages : [];
       // With new numbers all pages that are open are asked for again.
-      const wanted =
-        what === 'more' ? [before.length + 1] : Array.from({ length: Math.max(1, before.length) }, (_, i) => i + 1);
+      const wanted = pagesToAsk(before.length, what);
       const mine = order.ask();
       const question = measurement.ask();
       setLoading(what);
@@ -320,7 +322,7 @@ function Weights({
       Promise.all(wanted.map((page) => rest.adminStorageWeights({ of, sort, q: q || undefined, page })))
         .then((answers) => {
           measurement.note(question, answers[0]!);
-          if (order.isLast(mine)) setShown({ key, pages: what === 'more' ? [...before, ...answers] : answers });
+          if (order.isLast(mine)) setShown({ key, pages: [...before.slice(0, wanted[0]! - 1), ...answers] });
         })
         .catch((e) => {
           if (order.isLast(mine)) setError(reason(e, 'Failed to load the list'));
@@ -607,11 +609,13 @@ function StorageItemsManager({
     if (!window.confirm(`Delete ${label} from disk?${warn}`)) return;
     setBusy((s) => new Set(s).add(item.id));
     try {
-      await rest.adminDeleteStorageItem(item.id);
+      await rest.adminDeleteStorageItem(item.id, !item.referenced);
       toasts.push('File deleted', 'success');
       onChanged();
     } catch (e) {
       toasts.push(reason(e, 'Delete failed'), 'error');
+      // It came into use since: show that.
+      if (e instanceof ApiError && e.status === 409) onChanged();
     } finally {
       setBusy((s) => {
         const n = new Set(s);
@@ -836,7 +840,8 @@ function StorageItemsManager({
                     className="flex-1 min-w-0 truncate text-ink-1"
                     title={name ?? item.id}
                   >
-                    {name ?? <span className="text-ink-3">(unnamed)</span>}
+                    {/* The server keeps to itself what somebody sent in a direct chat. */}
+                    {name ?? <span className="text-ink-3">{userId ? 'File from a direct chat' : '(unnamed)'}</span>}
                   </span>
                   {item.compressed === false && (
                     <button

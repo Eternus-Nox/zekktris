@@ -7,7 +7,9 @@ import {
   barPercent,
   counted,
   hasMore,
+  isNewer,
   measuredText,
+  pagesToAsk,
   rowsOf,
   whoText,
 } from '../src/lib/adminStorage';
@@ -114,6 +116,33 @@ describe('pages', () => {
   });
 });
 
+describe('pagesToAsk', () => {
+  it('asks for all open pages again, at least the first', () => {
+    expect(pagesToAsk(0, 'all')).toEqual([1]);
+    expect(pagesToAsk(3, 'all')).toEqual([1, 2, 3]);
+  });
+
+  it('leaves nobody out who moved up between two pages', () => {
+    // The first page was "a", "b". Then "a" went to the end.
+    const now = ['b', 'c', 'd', 'a'];
+    const answers = pagesToAsk(1, 'more').map((n) => page(n, now.slice((n - 1) * 2, n * 2), 4));
+    expect(rowsOf(answers).map((r) => r.id)).toEqual(now);
+    expect(pagesToAsk(4, 'more')).toEqual([4, 5]);
+  });
+});
+
+describe('isNewer', () => {
+  it('is so for later numbers only, or a page would load forever between two servers', () => {
+    expect(isNewer(before(1), before(5))).toBe(true);
+    expect(isNewer(before(5), before(1))).toBe(false);
+    expect(isNewer(before(5), before(5))).toBe(false);
+    expect(isNewer(before(5), null)).toBe(true);
+    // The first answer is what the page has loaded already.
+    expect(isNewer(before(5), undefined)).toBe(false);
+    expect(isNewer(null, null)).toBe(false);
+  });
+});
+
 describe('AnswerOrder', () => {
   it('does not let a late answer replace a newer one', () => {
     const order = new AnswerOrder();
@@ -157,10 +186,14 @@ describe('what is asked of the server', () => {
     await rest.adminStorageWeights({ of: 'users', sort: 'quiet', q: 'a&b', page: 2 });
     await rest.adminMeasureStorage();
     await rest.adminStorageItems({ sort: 'smallest', userId: '7' });
+    await rest.adminDeleteStorageItem('8', true);
+    await rest.adminDeleteStorageItem('9');
     expect(asked).toEqual([
       'GET /admin/storage/weights?of=users&sort=quiet&q=a%26b&page=2',
       'POST /admin/storage/measure',
       'GET /admin/storage/items?sort=smallest&userId=7',
+      'DELETE /admin/storage/items/8?unused=1',
+      'DELETE /admin/storage/items/9',
     ]);
   });
 });
