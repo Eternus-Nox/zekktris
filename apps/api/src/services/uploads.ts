@@ -37,7 +37,7 @@ import { readImageHeader } from '../lib/imageHeader';
 import { canShrinkPictures, toWebp } from '../lib/media';
 import { likeLiteral } from '../lib/text';
 import { nextSnowflake } from '../snowflake';
-import { storedFileChanged } from './storageWeights';
+import { isUsedAfterAll, storedFileChanged } from './storageWeights';
 
 /** A storage key: 16 CSPRNG bytes as base64url (22 characters). */
 export const STORAGE_KEY_PATTERN = /^[A-Za-z0-9_-]{22}$/;
@@ -381,6 +381,8 @@ export async function saveUploadedFile(
 
   const diskPath = path.join(dir, safeName);
   await fs.writeFile(diskPath, buf);
+  // A measurement may have seen half of it.
+  await storedFileChanged(attachmentId);
 
   // Inline thumbnail (its OWN attachment id/dir/row so the CDN can serve it +
   // GC keeps it referenced). Two sources:
@@ -758,9 +760,13 @@ async function storedFileRelPath(dirPath: string): Promise<string | null> {
  * Delete a single stored attachment directory by id (admin action).
  * Returns whether a directory was actually present. Does not touch the
  * DB — if the id is still referenced, the caller has chosen to remove
- * the underlying bytes regardless (the URL will then 404).
+ * the underlying bytes regardless (the URL will then 404). Only not if the page
+ * called it unused and that is no longer true: then nobody was warned.
  */
-export async function deleteStorageItem(attachmentId: bigint): Promise<boolean> {
+export async function deleteStorageItem(attachmentId: bigint, wasShownUnused = false): Promise<boolean> {
+  if (await isUsedAfterAll(attachmentId, wasShownUnused)) {
+    throw errors.conflict('This file is in use now, so it was not deleted. Load the list again to see it.');
+  }
   const dirPath = path.join(env.UPLOAD_DIR, attachmentId.toString());
   const isThere = await fs.stat(dirPath).then(() => true, () => false);
   if (isThere) await fs.rm(dirPath, { recursive: true, force: true });

@@ -18,7 +18,7 @@ import { log } from '../src/log';
 import { createApp } from '../src/server';
 import { runCompressionSweep } from '../src/services/imageCompression';
 import { forgetMeasurement, measureStorage } from '../src/services/storageWeights';
-import { deleteAttachmentFile, deleteUnusedPictures, newStorageKey } from '../src/services/uploads';
+import { deleteAttachmentFile, deleteUnusedPictures, newStorageKey, saveUploadedFile } from '../src/services/uploads';
 import { minSnowflakeForDate, nextSnowflake } from '../src/snowflake';
 import { closeDb, probeDb } from './db-available';
 import { png } from './helpers/pictures';
@@ -457,6 +457,71 @@ describe.runIf(ready)('what the stored files weigh', () => {
     open();
     await measuring;
     expect(await find('users', user)).toMatchObject({ bytes: 300, files: 1 });
+  });
+
+  it('keeps a file that came into use after it was measured', async () => {
+    const user = await createUser();
+    const channel = await createChannel(await createGuild(user));
+    const [sent, worn, seen, loose] = [await store(10), await store(20), await store(40), await store(80)];
+    await measureStorage();
+    await attach(await createMessage(channel, { authorId: user }), sent);
+    await look(user, { avatarUrl: worn.url });
+    const there = (file: Stored) => fs.stat(path.join(folder, file.id.toString())).then(() => true, () => false);
+
+    // The page still calls them unused, so nobody was warned.
+    for (const file of [sent, worn]) {
+      expect((await call(admin, 'DELETE', `/storage/items/${file.id}`)).status).toBe(409);
+      expect(await there(file)).toBe(true);
+    }
+    expect(await find('users', user)).toMatchObject({ bytes: 30, files: 2 });
+    // Now it says that they are in use: whoever still wants to may.
+    expect((await call(admin, 'DELETE', `/storage/items/${sent.id}`)).json).toEqual({ deleted: true });
+
+    // Measured again since, but the page in front of the admin is an old one.
+    await look(user, { bannerUrl: seen.url });
+    await measureStorage();
+    expect((await call(admin, 'DELETE', `/storage/items/${seen.id}?unused=1`)).status).toBe(409);
+    expect(await there(seen)).toBe(true);
+    expect((await call(admin, 'DELETE', `/storage/items/${loose.id}?unused=1`)).json).toEqual({ deleted: true });
+    expect(await there(loose)).toBe(false);
+  });
+
+  it('knows the whole size of a file that was being written while it measured', async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const write = fs.writeFile as (...args: unknown[]) => Promise<void>;
+    let isHalf = false;
+    vi.spyOn(fs, 'writeFile').mockImplementation((async (file: string, bytes: Uint8Array) => {
+      await write(file, bytes.subarray(0, 100));
+      isHalf = true;
+      await gate;
+      await write(file, bytes);
+    }) as never);
+    const saving = saveUploadedFile(new File([new Uint8Array(1000)], 'a.bin', { type: 'application/octet-stream' }));
+    await expect.poll(() => isHalf).toBe(true);
+    await measureStorage();
+    open();
+    const { attachmentId } = await saving;
+    const { items } = (await call(admin, 'GET', '/storage/items?category=unused')).json;
+    expect(items.find((i: any) => i.id === attachmentId.toString())).toMatchObject({ sizeBytes: 1000 });
+  });
+
+  it("shows how much a person sent in direct chats, not what", async () => {
+    const user = await createUser();
+    const channel = await createChannel(await createGuild(user));
+    const dm = await createDmChannel([user]);
+    const [open, direct] = [await send(channel, user, 5), await send(dm, user, 7)];
+    const gone = await send(dm, user, 9, { deletedAt: new Date() });
+    await look(user, { avatarUrl: (await store(3)).url });
+    await measureStorage();
+    const of = async (more: string) => (await call(admin, 'GET', `/storage/items?userId=${user}${more}`)).json;
+    const { items, filteredBytes } = await of('');
+    expect(filteredBytes).toBe(24);
+    const name = (file: Stored) => items.find((i: any) => i.id === file.id.toString()).filename;
+    expect(name(open)).toMatch(/a\.png$/);
+    expect([name(direct), name(gone)]).toEqual([null, null]);
+    // Nor can the search be used to guess it.
+    expect((await of('&q=a.png')).total).toBe(2);
   });
 
   it.runIf(canShrinkPictures())('knows the new size of what was compressed', async () => {

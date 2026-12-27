@@ -53,8 +53,13 @@ export interface StorageItem {
   guildId: string | null;
 }
 
-/** With the person whose file it is: who sent it, whose picture it is, who added the emoji. */
-type OwnedItem = StorageItem & { userId: string | null };
+type OwnedItem = StorageItem & {
+  /** Whose file it is: who sent it, whose picture it is, who added the emoji. */
+  userId: string | null;
+  /** Sent in a direct chat. */
+  isDirect: boolean;
+};
+const NOBODYS = { category: 'unused', referenced: false, guildId: null, userId: null, isDirect: false } as const;
 
 export interface StorageListing {
   items: StorageItem[];
@@ -165,6 +170,29 @@ export async function storedFileChanged(attachmentId: bigint): Promise<void> {
   if (last?.items.has(id)) await readAgain(last, id);
 }
 
+/**
+ * Whether a file is in use, although the admin's page said it isn't. The page
+ * and the measurement can be some time old, and a photo may have been sent
+ * since. The measurement knows it from then on.
+ */
+export async function isUsedAfterAll(attachmentId: bigint, wasShownUnused: boolean): Promise<boolean> {
+  const id = attachmentId.toString();
+  const measured = last;
+  const item = measured?.items.get(id);
+  if (item?.referenced) return wasShownUnused;
+  if (!item && !wasShownUnused) return false;
+
+  const file = await readFolder(id);
+  if (!file) return false;
+  const found: OwnedItem = { id, ...file, ...NOBODYS };
+  await findOwners(new Map([[id, found]]), attachmentId);
+  if (found.referenced && item) {
+    Object.assign(item, found);
+    measured!.sums = null;
+  }
+  return found.referenced;
+}
+
 async function readAgain(into: Measurement, id: string): Promise<void> {
   const file = await readFolder(id);
   // Asked for after the reading: it may have been deleted meanwhile.
@@ -184,7 +212,7 @@ async function measure(): Promise<Measurement> {
   const readSome = async () => {
     for (const id of ids) {
       const file = await readFolder(id);
-      if (file) items.set(id, { id, ...file, category: 'unused', referenced: false, guildId: null, userId: null });
+      if (file) items.set(id, { id, ...file, ...NOBODYS });
     }
   };
   await Promise.all(Array.from({ length: FOLDERS_AT_ONCE }, readSome));
@@ -261,9 +289,10 @@ function compressionState(format: string | null): boolean | null {
 /**
  * Writes on every file what it is used for and whose it is. The first place
  * that shows it decides, messages before pictures: anyone may take the address
- * of a photo in someone's message as their own picture.
+ * of a photo in someone's message as their own picture. `only` looks for that
+ * one file.
  */
-async function findOwners(items: Map<string, OwnedItem>): Promise<void> {
+async function findOwners(items: Map<string, OwnedItem>, only?: bigint): Promise<void> {
   const { db, schema: s } = await import('../db');
   const own = (item: OwnedItem, guildId: bigint | null, userId: bigint | null) => {
     item.guildId ??= guildId?.toString() ?? null;
@@ -288,12 +317,13 @@ async function findOwners(items: Map<string, OwnedItem>): Promise<void> {
       .from(s.attachments)
       .innerJoin(s.messages, eq(s.messages.id, s.attachments.messageId))
       .innerJoin(s.channels, eq(s.channels.id, s.messages.channelId))
-      .where(gt(s.attachments.id, after))
+      .where(only === undefined ? gt(s.attachments.id, after) : eq(s.attachments.id, only))
       .orderBy(asc(s.attachments.id))
       .limit(ROWS_AT_ONCE);
     for (const row of rows) {
       const item = items.get(row.id.toString());
       if (!item) continue;
+      item.isDirect = row.guildId === null;
       if (!row.isShown) {
         left.push([item, row.guildId, row.userId]);
         continue;
@@ -306,7 +336,7 @@ async function findOwners(items: Map<string, OwnedItem>): Promise<void> {
   }
 
   for (const place of await picturePlaces()) {
-    for await (const { url, guildId, userId } of picturesOf(place)) {
+    for await (const { url, guildId, userId } of picturesOf(place, only)) {
       const item = items.get(parseCdnAttachmentId(url)?.toString() ?? '');
       if (!item) continue;
       use(item, place.is);
@@ -323,10 +353,10 @@ interface Picture {
 }
 
 /** A place's pictures, some thousands at a time. */
-async function* picturesOf({ column, shows, guild, user, by }: PicturePlace): AsyncGenerator<Picture> {
+async function* picturesOf({ column, shows, guild, user, by }: PicturePlace, only?: bigint): AsyncGenerator<Picture> {
   const { db } = await import('../db');
   if (!by) {
-    const rows = await db.selectDistinct({ url: sql<string>`${column}` }).from(column.table).where(shows());
+    const rows = await db.selectDistinct({ url: sql<string>`${column}` }).from(column.table).where(shows(only));
     for (const { url } of rows) yield { url, guildId: null, userId: null };
     return;
   }
@@ -341,7 +371,7 @@ async function* picturesOf({ column, shows, guild, user, by }: PicturePlace): As
         second: second ? sql<string>`${second}` : sql<null>`NULL`,
       })
       .from(column.table)
-      .where(and(shows(), after))
+      .where(and(shows(only), after))
       .orderBy(asc(first), ...(second ? [asc(second)] : []))
       .limit(ROWS_AT_ONCE);
     for (const { url, guildId, userId } of rows) {
@@ -464,12 +494,15 @@ export async function listStorageItems(opts?: {
   const measured = await measurement();
   const { servers: _servers, users: _users, ...totals } = sumsOf(measured);
 
+  // Of a person's direct chats only how much they sent there, not what: a list
+  // of someone's private photos is nothing to manage a disk with.
+  const nameOf = (i: OwnedItem) => (userId && i.isDirect ? null : i.filename);
   const filtered = [...measured.items.values()].filter(
     (i) =>
       (!guildId || i.guildId === guildId) &&
       (!userId || i.userId === userId) &&
       (category === 'all' || i.category === category) &&
-      (!query || (i.filename ?? i.id).toLowerCase().includes(query)),
+      (!query || (nameOf(i) ?? i.id).toLowerCase().includes(query)),
   );
   const order = {
     size: (a: StorageItem, b: StorageItem) => b.sizeBytes - a.sizeBytes,
@@ -480,7 +513,10 @@ export async function listStorageItems(opts?: {
 
   const start = (page - 1) * PAGE_SIZE;
   return {
-    items: filtered.slice(start, start + PAGE_SIZE).map(({ userId: _userId, ...item }) => item),
+    items: filtered.slice(start, start + PAGE_SIZE).map((i) => {
+      const { userId: _userId, isDirect: _isDirect, ...item } = i;
+      return { ...item, filename: nameOf(i) };
+    }),
     page,
     pageSize: PAGE_SIZE,
     total: filtered.length,

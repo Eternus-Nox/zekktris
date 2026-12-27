@@ -1618,8 +1618,8 @@ adminRouter.post('/storage/measure', (c) => {
 // GET /admin/storage/items — every stored file with size + usage
 // ───────────────────────────────────────────────────────────────────────────
 //
-// Reports each attachment dir of the last measurement with its size, an approximate upload time, and whether it's still
-// referenced anywhere in the DB. Unused (orphaned) items are flagged so
+// Reports each attachment dir of the last measurement with its size, an
+// approximate upload time, and whether it's still referenced anywhere in the DB. Unused (orphaned) items are flagged so
 // the operator can see — and reclaim — what's not being used.
 
 adminRouter.get('/storage/items', async (c) => {
@@ -1646,11 +1646,12 @@ adminRouter.get('/storage/items', async (c) => {
 // Deletes the on-disk bytes for one attachment id. Allowed even when
 // the item is still referenced (the operator's call) — the URL will
 // 404 afterward. Primarily used to clear orphaned/unused files.
+// `unused=1`: the page showed it as unused. If it isn't any more, 409.
 
 adminRouter.delete('/storage/items/:id', async (c) => {
   const raw = c.req.param('id');
   if (!isSnowflake(raw)) throw errors.badRequest('Invalid storage item id');
-  const deleted = await deleteStorageItem(BigInt(raw));
+  const deleted = await deleteStorageItem(BigInt(raw), c.req.query('unused') === '1');
   return c.json({ deleted });
 });
 
