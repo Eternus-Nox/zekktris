@@ -1,16 +1,19 @@
 /**
  * Whoever a server sends notifications to: Apple, Google, the push services of
- * the browsers. And LiveKit, which it tells who has to leave a call. It has all
- * of their names, so nothing leaves this computer. It opens every letter, looks
- * at the signature, and says what they would say.
+ * the browsers. And LiveKit, which it tells who has to leave a call, the mail
+ * server, and whatever people's links lead to. It has all of their names, so
+ * nothing leaves this computer. It opens every letter, looks at the signature,
+ * and says what they would say.
  */
 import { createDecipheriv, createECDH, createHmac, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, verify, type KeyObject } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createSecureServer, type Http2SecureServer, type Http2ServerRequest, type Http2ServerResponse } from 'node:http2';
-import type { AddressInfo, Socket } from 'node:net';
+import { createServer as createDoor, type AddressInfo, type Server as Door, type Socket } from 'node:net';
 import { createSecureContext } from 'node:tls';
 import { makeAuthority, makeCertificate } from '../test/certificates';
+import { startMailServer, type Talk, type TestMailServer } from '../test/helpers/mailServer';
+import { readMail } from '../test/helpers/readMail';
 import { generateVapidKeys } from '../src/lib/webPush';
 import { parse, type Json } from './json';
 
@@ -45,8 +48,20 @@ browser.generateKeys();
 const auth = randomBytes(16);
 export const subscriber = { p256dh: browser.getPublicKey('base64url'), auth: auth.toString('base64url') };
 
+/** What each bot with an address of its own shares with the server. */
+export const SECRET_OF_BOTS = 'only a bot and its server know';
+
 /** The headers that say something to one of them. */
 const SAYS_SOMETHING = /^(content-type|content-encoding|ttl|urgency|topic|apns-.*)$/;
+
+/** What somebody finds who follows a link. */
+export interface Page {
+  status?: number;
+  headers?: Record<string, string>;
+  body?: string | Buffer;
+  /** It breaks off after that. */
+  cut?: boolean;
+}
 
 export class PostOffice {
   /** Every letter so far, in no order: a server writes to many at once. */
@@ -57,13 +72,21 @@ export class PostOffice {
   /** What LiveKit says to all it is told: it did it, there is no such person,
    *  or not a word. */
   livekitSays: 'yes' | 'not_found' | 'nothing' = 'yes';
-  private readonly server: Http2SecureServer;
+  /** By address, without the `https://`. */
+  readonly pages = new Map<string, Page>();
+  /** Who is in which of its rooms, and what they may send there. */
+  private readonly rooms = new Map<string, Map<string, Json>>();
+  private readonly door: Door;
   private readonly livekit: Server;
+  private readonly mail: TestMailServer;
+  /** The connections over which a mail is on its way. */
+  private readonly mailing = new Set<number>();
   private readonly sockets = new Set<Socket>();
 
-  private constructor(server: Http2SecureServer, livekit: Server) {
-    this.server = server;
+  private constructor(door: Door, livekit: Server, mail: TestMailServer) {
+    this.door = door;
     this.livekit = livekit;
+    this.mail = mail;
   }
 
   static async open(): Promise<PostOffice> {
@@ -76,11 +99,24 @@ export class PostOffice {
         done(null, certificates.get(name));
       },
     });
+    const plain = createServer();
+    const door = createDoor((socket) => {
+      socket.once('readable', () => {
+        const first = socket.read(1) as Buffer | null;
+        if (!first) return;
+        socket.unshift(first);
+        // That is how TLS begins, and no HTTP.
+        (first[0] === 22 ? server : plain).emit('connection', socket);
+      });
+      socket.on('error', () => undefined);
+    });
     const livekit = createServer();
-    const office = new PostOffice(server, livekit);
+    const mail = await startMailServer({ answer: (line, talk) => office.hearMail(line, talk) });
+    const office: PostOffice = new PostOffice(door, livekit, mail);
     server.on('request', (request, response) => void office.take(request, response));
+    plain.on('request', (request, response) => void office.take(request, response));
     livekit.on('request', (request, response) => void office.takeForLivekit(request, response));
-    for (const one of [server, livekit]) {
+    for (const one of [door, livekit]) {
       one.on('connection', (socket: Socket) => {
         office.activity++;
         office.sockets.add(socket.once('close', () => office.sockets.delete(socket)));
@@ -92,7 +128,13 @@ export class PostOffice {
   }
 
   get address(): string {
-    return addressOf(this.server);
+    return addressOf(this.door);
+  }
+
+  /** Their app goes into a room of LiveKit's, with a pass for everything. */
+  enter(room: string, identity: string): void {
+    if (!this.rooms.has(room)) this.rooms.set(room, new Map());
+    this.rooms.get(room)!.set(identity, { canPublish: true });
   }
 
   /** Where the API finds LiveKit: next door, so without TLS. */
@@ -100,12 +142,17 @@ export class PostOffice {
     return `http://${addressOf(this.livekit)}`;
   }
 
+  /** Where it takes mails: next door as well. */
+  get mailPort(): number {
+    return this.mail.port;
+  }
+
   async close(): Promise<void> {
-    const servers = [this.server, this.livekit];
+    const servers = [this.door, this.livekit];
     const closed = servers.map((one) => once(one, 'close'));
     for (const one of servers) one.close();
     for (const socket of this.sockets) socket.destroy();
-    await Promise.all(closed);
+    await Promise.all([...closed, this.mail.close()]);
   }
 
   /** Its body. Null: it changed its mind. */
@@ -125,33 +172,86 @@ export class PostOffice {
     return Buffer.concat(parts);
   }
 
+  /** To an address that begins with a number it says that: `550.sam@…`. */
+  private hearMail(line: string, { connection, socket }: Talk): string | undefined {
+    const isOver = () => void (this.mailing.delete(connection) && this.underWay--);
+    this.activity++;
+    if (line === '') socket.once('close', isOver);
+    if ((line === '' || line.startsWith('MAIL ')) && !this.mailing.has(connection)) {
+      this.mailing.add(connection);
+      this.underWay++;
+    }
+    if (line === '.') this.letters.push(this.mailRead());
+    const no = /^RCPT TO:<(\d{3})\./.exec(line)?.[1];
+    if (no || line === '.' || line === 'QUIT') isOver();
+    return no && `${no} no`;
+  }
+
+  /** The last one that came. Its secret stands by itself, so that a story can use
+   *  it, and the two servers' can be told apart from the text around them. */
+  private mailRead(): { [key: string]: Json } {
+    const { from, to, message, encrypted, user } = this.mail.mails.at(-1)!;
+    const { fields, text, html } = readMail(message);
+    const token = /\?token=([\w%-]+)/.exec(text)?.[1];
+    const same = (what: string) => (token ? what.replaceAll(token, '…') : what);
+    const known = fields.map(([name, value]) => {
+      const isNow = name === 'Date' && Math.abs(Date.parse(value) - Date.now()) < 5000;
+      return `${name}: ${isNow ? 'now' : value.replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|=_[0-9a-f]{32}/, 'of its own')}`;
+    });
+    return { to: 'mail', path: to, from, known, text: same(text), html: html && same(html), token: token ?? null, encrypted, user, wrongs: this.mail.wrongs.splice(0) };
+  }
+
   private async takeForLivekit(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const read = await this.read(request, response);
     if (!read) return;
     const body = json(read);
     const [head = '', claims = '', signature = ''] = String(request.headers.authorization).replace(/^Bearer /, '').split('.');
     const checked = signature === createHmac('sha256', settings.LIVEKIT_API_SECRET!).update(`${head}.${claims}`).digest('base64url');
-    const { room, identity } = body as { room?: string; identity?: string };
-    this.letters.push({
-      to: 'livekit', method: request.method!, path: request.url!, type: request.headers['content-type'] ?? null, device: `${room} ${identity}`, body,
-      authorization: { checked, head: json(Buffer.from(head, 'base64url')), claims: json(Buffer.from(claims, 'base64url')) },
-    });
+    const { room = '', identity = '', permission } = body as { room?: string; identity?: string; permission?: Json };
+    const there = this.rooms.get(room) ?? new Map<string, Json>();
+    const what = request.url!.split('/').at(-1);
+    // It is asked who is there at moments of each server's own, and as often as
+    // it likes. That is no letter if it is well put.
+    const asks = what === 'ListRooms' || what === 'ListParticipants';
+    if (!asks || !checked) {
+      this.letters.push({
+        to: 'livekit', method: request.method!, path: request.url!, type: request.headers['content-type'] ?? null, device: `${room} ${identity}`, body,
+        authorization: { checked, head: json(Buffer.from(head, 'base64url')), claims: json(Buffer.from(claims, 'base64url')) },
+      });
+    }
+    if (what === 'RemoveParticipant') there.delete(identity);
+    if (what === 'UpdateParticipant') there.set(identity, permission ?? null);
     if (this.livekitSays === 'nothing') return;
-    const found = this.livekitSays === 'yes';
+    const found = asks || this.livekitSays === 'yes';
     response.writeHead(found ? 200 : 404, { 'content-type': 'application/json' });
-    response.end(found ? '{}' : JSON.stringify({ code: 'not_found', msg: 'participant does not exist' }));
+    // For whoever looks for old passes: nobody in a story has come in with one.
+    if (what === 'ListRooms') response.end('{"rooms":[]}');
+    else if (what === 'ListParticipants') response.end(JSON.stringify({ participants: [...there].map(([person, may]) => ({ identity: person, permission: inItsWords(may) })) }));
+    else response.end(found ? '{}' : JSON.stringify({ code: 'not_found', msg: 'participant does not exist' }));
   }
 
-  private async take(request: Http2ServerRequest, response: Http2ServerResponse): Promise<void> {
+  private giveOut(letter: { [key: string]: Json }, { headers, socket }: IncomingMessage, response: ServerResponse): void {
+    // Only Node says how long the connection is to stay.
+    const { host: _host, connection: _connection, ...said } = headers;
+    this.letters.push({ ...letter, secure: 'encrypted' in socket, headers: said as Json });
+    const { status = 200, headers: its = {}, body = '', cut } = this.pages.get(`${letter.to}${letter.path}`) ?? { status: 404 };
+    response.writeHead(status, its);
+    if (cut) response.write(body, () => socket.destroy());
+    else response.end(body);
+  }
+
+  private async take(request: Http2ServerRequest | IncomingMessage, response: Http2ServerResponse | ServerResponse): Promise<void> {
     const body = await this.read(request, response);
     if (!body) return;
-    const to = (request.authority || String(request.headers.host)).replace(/:443$/, '');
+    const to = (('authority' in request && request.authority) || String(request.headers.host)).replace(/:443$/, '');
     const headers: { [name: string]: Json } = {};
     for (const [name, value] of Object.entries(request.headers)) if (SAYS_SOMETHING.test(name)) headers[name] = String(value);
-    const letter: { [key: string]: Json } = { to, by: `HTTP/${request.httpVersion}`, method: request.method, path: request.url, headers };
+    const [method, url] = [request.method!, request.url!];
+    const letter: { [key: string]: Json } = { to, by: `HTTP/${request.httpVersion}`, method, path: url, headers };
+    if (method === 'GET') return this.giveOut(letter, request as IncomingMessage, response as ServerResponse);
     const authorization = String(request.headers.authorization ?? '');
     const answer = (status: number, said?: Json) => {
-      response.writeHead(status, said === undefined ? {} : { 'content-type': 'application/json' });
+      (response as ServerResponse).writeHead(status, said === undefined ? {} : { 'content-type': 'application/json' });
       response.end(said === undefined ? '' : JSON.stringify(said));
     };
 
@@ -162,7 +262,7 @@ export class PostOffice {
       const { assertion, ...rest } = Object.fromEntries(form);
       const token = signed(assertion ?? '', google.publicKey) as { [key: string]: { [key: string]: Json } };
       const right =
-        JSON.stringify([request.method, request.url, headers['content-type'], rest]) ===
+        JSON.stringify([method, url, headers['content-type'], rest]) ===
           JSON.stringify(['POST', '/token', 'application/x-www-form-urlencoded', { grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer' }]) &&
         token.checked && token.claims!.iss === settings.FCM_CLIENT_EMAIL && token.claims!.aud === 'https://oauth2.googleapis.com/token' &&
         token.claims!.scope === 'https://www.googleapis.com/auth/firebase.messaging' && Number(token.claims!.exp) - Number(token.claims!.iat) === 3600;
@@ -170,27 +270,36 @@ export class PostOffice {
       return answer(right ? 200 : 400, { access_token: 'ya29.twin', expires_in: 3600, token_type: 'Bearer' });
     }
     if (to === 'api.push.apple.com') {
-      const device = request.url.split('/').at(-1)!;
+      const device = url.split('/').at(-1)!;
       this.letters.push({ ...letter, authorization: signed(authorization.replace(/^bearer /, ''), apple.publicKey), body: json(body) });
       const [, status, reason] = APPLE_SAYS.find(([start]) => device.startsWith(start)) ?? [];
       return answer(status ?? 200, reason === undefined ? undefined : { reason });
     }
-    if (to === 'fcm.googleapis.com' && request.url.startsWith('/v1/')) {
+    if (to === 'fcm.googleapis.com' && url.startsWith('/v1/')) {
       const message = json(body) as { message?: { token?: string } };
       const device = message.message?.token ?? '';
       this.letters.push({ ...letter, device, authorization, body: message as Json });
       const [, status, error] = GOOGLE_SAYS.find(([start]) => device.startsWith(start)) ?? [];
       return answer(status ?? 200, error ? { error: { code: status!, ...error } } : { name: `projects/twin-run/messages/${this.letters.length}` });
     }
-    const [, token, key] = /^vapid t=(\S+), k=(\S+)$/.exec(authorization) ?? [];
-    const sender = signed(token ?? '', vapidKey);
-    const { accept, 'user-agent': agent } = request.headers;
-    this.letters.push({ ...letter, authorization: { ...(sender as object), k: key ?? '' }, accept: accept ?? null, agent: agent ?? null, body: opened(body) });
-    const [, says = '201', after] = /^\/(\d{3})(?:-after-(\d+))?\//.exec(request.url) ?? [];
+    const { accept, 'user-agent': agent, 'x-zekktris-event': event, 'x-zekktris-signature': signature } = request.headers;
+    const from = { ...letter, accept: accept ?? null, agent: agent ?? null };
+    if (event === undefined) {
+      const [, token, key] = /^vapid t=(\S+), k=(\S+)$/.exec(authorization) ?? [];
+      this.letters.push({ ...from, authorization: { ...(signed(token ?? '', vapidKey) as object), k: key ?? '' }, body: opened(body) });
+    } else {
+      const checked = signature === createHmac('sha256', SECRET_OF_BOTS).update(body).digest('hex');
+      this.letters.push({ ...from, event: String(event), checked, body: json(body) });
+    }
+    const [, says = '201', after] = /^\/(\d{3})(?:-after-(\d+))?\//.exec(url) ?? [];
     if (after) await new Promise((resolve) => setTimeout(resolve, Number(after)));
     answer(Number(says));
   }
 }
+
+/** LiveKit takes `canPublish`, and answers with `can_publish`. */
+const inItsWords = (permission: Json): Json =>
+  Object.fromEntries(Object.entries(permission ?? {}).map(([name, value]) => [name.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`), value as Json]));
 
 const addressOf = (server: { address(): unknown }): string => `127.0.0.1:${(server.address() as AddressInfo).port}`;
 

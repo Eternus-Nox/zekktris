@@ -3,27 +3,64 @@
  * ids, tokens and times of its own. Such a value must be of the same kind on
  * both sides, and from then on the one of A always stands where B has its own.
  */
+import { createHash, createHmac } from 'node:crypto';
 import { SNOWFLAKE_EPOCH_MS, TIMESTAMP_SHIFT } from '@zekktris/shared/snowflake';
+import { hashRefreshToken } from '../src/auth/tokens';
 import { decryptField, isEncrypted } from '../src/lib/fieldCrypto';
 import { parse, type Json } from './json';
+import { settings } from './post-office';
 import type { Answer, Effects, RowChange } from './side';
 
-/** Values nobody can foresee, by the name they stand under. */
+/** Values nobody can foresee, by the name they stand under. `same` is the part
+ *  that can be. */
 const RANDOM: Record<string, RegExp> = {
+  /** Of a deleted account. */
+  email: /^(?<same>deleted-\d+)-[0-9a-f]{24}@deleted\.invalid$/,
   'the key of a file': /^[\w-]{22}$/,
   accessToken: /^eyJ/,
   refreshToken: /^eyJ/,
   requestId: /^[\w-]{8,}$/,
-  /** Of an invite. */
-  code: /^[a-hjkmnp-zA-HJKMNP-Z2-9]{8}$/,
-  /** Of a bot, of a webhook. */
-  token: /^(zkbot_[\w-]{43}|[\w-]{32})$/,
+  /** Of an invite, of a device that signs in. */
+  code: /^([a-hjkmnp-zA-HJKMNP-Z2-9]{8}|\d{16})$/,
+  /** Of a bot, of a webhook, in the link of a mail, of the iPhone's widgets. And
+   *  a pass for a call. */
+  token: /^((zkbot_)?[\w-]{43}|[\w-]{32}|eyJ[\w-]+\.[\w-]+\.[\w-]+)$/,
+  /** Whoever is rung can decline with it. */
+  declineToken: /^v1(\.\d+){5}\.[\w-]{43}$/,
+  /** Of somebody in a call. */
+  sessionId: /^vc-[0-9a-z]{12}$/,
+  session_id: /^vc-[0-9a-z]{12}$/,
+  token_hash: /^[0-9a-f]{64}$/,
   bot_token_hash: /^[0-9a-f]{64}$/,
+  password_hash: /^scrypt-v1\$[0-9a-f]{32}\$[0-9a-f]{128}$/,
+  /** In the cookie that keeps somebody signed in. */
+  refresh_token: /^[\w-]{43}$/,
+  /** If nobody has got the token: with the cookie it is known already. */
+  refresh_token_hash: /^[0-9a-f]{64}$/,
+  deviceCode: /^[\w-]{43}$/,
+  userCode: /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/,
+  /** Of the second factor, and by which a bot sees that an event is from here. */
+  secret: /^([A-Z2-7]{32}|zkbsec_[0-9a-f]{48})$/,
+  recoveryCodes: /^([A-Z2-7]{4}-){3}[A-Z2-7]{4}$/,
+};
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+/** What the servers keep of such a value, and look for. */
+const KEPT: Record<string, (value: string) => string[]> = {
+  refresh_token: (token) => [hashRefreshToken(token), hashRefreshToken(token).slice(0, 16)],
+  deviceCode: (code) => [sha256(code)],
+  userCode: (code) => [code.replace('-', '')],
+  recoveryCodes: (code) => [sha256(code.replaceAll('-', ''))],
 };
 /** Numbers that depend on when a request came in, and by how much. */
-const RUNNING: Record<string, number> = { iat: 3, nbf: 3, exp: 3, uptimeSeconds: 60, retryAfterMs: 3000, retryAfterSeconds: 3, 'retry-after': 3, timestamp: 3 };
+const RUNNING: Record<string, number> = {
+  iat: 3, nbf: 3, exp: 3, uptimeSeconds: 60, retryAfterMs: 3000, retryAfterSeconds: 3, 'retry-after': 3, timestamp: 3, expiresIn: 1, createdAt: 3000, expiresAt: 3000, remainingMs: 3000,
+  total_seconds: 3, durationMs: 3000, 'apns-expiration': 3,
+};
+/** The pass that goes with a letter: each program makes one when it needs the
+ *  first, and keeps it. */
+const PASS = /\.authorization\.claims\.(iat|exp)$/;
 /** Lists whose order means nothing, and which the servers don't put in any. */
-const SETS = /\.viewableChannelIds$|^events\[\d+\]\.a\.(guildIds|userIds)$/;
+const SETS = /\.viewableChannelIds$|^events\[\d+\]\.a\.(guildIds|userIds|dmChannelIds)$/;
 /** Headers that say something about the connection, or the moment. */
 const NOT_COMPARED = new Set(['date', 'connection', 'keep-alive', 'content-length', 'transfer-encoding', 'x-request-id', 'x-answered-here']);
 /** Whether there is one has to be the same. */
@@ -32,6 +69,10 @@ const FRAMING = ['content-length', 'transfer-encoding', 'x-request-id'];
 const ID = /^\d{15,20}$/;
 const FILE = /^\/cdn\/(\d+)\/([\w-]{22})\/([^/]+)$/;
 const TIME = /^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d(:?\d\d)?)$/;
+const COOKIE = /^zekktris_refresh=([^;]+)(;.*)$/;
+/** In Redis: a refresh token under seal, and when a device may ask again. */
+const SEALED = /^v=[A-Za-z0-9+/]+=*$/;
+const NOT_BEFORE = /^(\d{13}):(\d+)$/;
 const SLOW_MS = 3000;
 
 export class Comparison {
@@ -64,8 +105,10 @@ export class Comparison {
     this.differences = [];
     this.leaf(a.status, b.status, 'status');
     const names = new Set([...Object.keys(a.headers), ...Object.keys(b.headers)]);
-    for (const name of names) if (!NOT_COMPARED.has(name)) this.compare(a.headers[name], b.headers[name], `header ${name}`);
-    for (const name of FRAMING) this.leaf(name in a.headers, name in b.headers, `has a header ${name}`);
+    for (const name of names) if (!NOT_COMPARED.has(name)) this.header(name, a.headers[name], b.headers[name]);
+    // Nothing can be sent as no bytes, or as no pieces.
+    const framing = a.body.length || b.body.length ? FRAMING : ['x-request-id'];
+    for (const name of framing) this.leaf(name in a.headers, name in b.headers, `has a header ${name}`);
     if (b.ms > a.ms + 500) this.differ('time', `${Math.round(a.ms)} ms`, `${Math.round(b.ms)} ms`);
     if (a.json !== undefined && b.json !== undefined) this.compare(a.json, b.json, 'body');
     else if (!a.body.equals(b.body)) this.differ('body', a.body.toString().slice(0, 300), b.body.toString().slice(0, 300));
@@ -101,6 +144,13 @@ export class Comparison {
     this.differences.push(`${path}\n      A ${show(a)}\n      B ${show(b)}`);
   }
 
+  private header(name: string, a: string | undefined, b: string | undefined): void {
+    const [cookieA, cookieB] = [COOKIE.exec(a ?? ''), COOKIE.exec(b ?? '')];
+    if (name !== 'set-cookie' || !cookieA || !cookieB) return this.compare(a, b, `header ${name}`);
+    this.leaf(cookieA[2], cookieB[2], `header ${name}`);
+    this.leaf(cookieA[1], cookieB[1], `header ${name}: refresh_token`);
+  }
+
   private compare(a: Json | undefined, b: Json | undefined, path: string): void {
     if (Array.isArray(a) && Array.isArray(b)) {
       if (a.length !== b.length) return this.differ(path, a, b);
@@ -116,32 +166,47 @@ export class Comparison {
     if (typeof a === 'string' && typeof b === 'string') {
       if (this.sameText(a, b, key, path)) return;
     } else if (a === b) return;
-    const slack = RUNNING[key];
+    const slack = PASS.test(path) ? RUNNING[key]! + (Date.now() - this.since) / 1000 : RUNNING[key];
     if (slack !== undefined && a !== undefined && b !== undefined && Math.abs(Number(a) - Number(b)) <= slack) return;
     this.differ(path, a, b);
   }
 
   private sameText(a: string, b: string, key: string, path: string): boolean {
-    if (ID.test(a) && ID.test(b)) return this.isNew(a) && this.isNew(b) ? this.bind(a, b) : a === b;
+    if (ID.test(a) && ID.test(b) && this.isNew(a) && this.isNew(b)) return this.bind(a, b);
     if (TIME.test(a) && TIME.test(b)) return this.sameTime(a, b, path);
     if (a === b) return true;
     if (this.toB.get(a) === b || this.forB(a) === b) return true;
     if (isEncrypted(a) && isEncrypted(b)) return this.sameText(decryptField(a), decryptField(b), key, path);
+    if (SEALED.test(a) && SEALED.test(b)) return a.length === b.length;
+    const [waitA, waitB] = [NOT_BEFORE.exec(a), NOT_BEFORE.exec(b)];
+    if (waitA && waitB) return waitA[2] === waitB[2] && Math.abs(Number(waitA[1]) - Number(waitB[1])) < SLOW_MS;
+    if (a.startsWith('{') && b.startsWith('{')) return this.sameParts(parse(a), parse(b), path);
     const [fileA, fileB] = [FILE.exec(a), FILE.exec(b)];
     if (fileA && fileB) {
       const parts = ['id', 'the key of a file', 'name'];
       return parts.every((part, i) => this.sameText(fileA[i + 1]!, fileB[i + 1]!, part, path));
     }
     const kind = RANDOM[key];
-    if (!kind?.test(a) || !kind.test(b) || a.length !== b.length) return false;
-    if (a.startsWith('eyJ') && !this.sameClaims(a, b, path)) return false;
-    return this.bind(a, b);
+    if (!kind?.test(a) || !kind.test(b) || a.length !== b.length || kind.exec(a)!.groups?.same !== kind.exec(b)!.groups?.same) return false;
+    if (a.startsWith('eyJ') || key === 'declineToken') {
+      // Two of the same second are one text, for which the other may have two.
+      this.toB.set(a, b);
+      // Nobody here goes into a call, where a wrong one would be noticed.
+      return key === 'declineToken' ? isSameCall(a, b) : this.sameClaims(a, b, path) && isForLivekit(a) === isForLivekit(b);
+    }
+    const kept = KEPT[key] ?? (() => []);
+    return this.bind(a, b) && kept(a).every((trace, i) => this.bind(trace, kept(b)[i]!));
   }
 
   private sameClaims(a: string, b: string, path: string): boolean {
-    const before = this.differences.length;
     const part = (token: string, i: number) => parse(Buffer.from(token.split('.')[i]!, 'base64url').toString());
-    for (const i of [0, 1]) this.compare(part(a, i), part(b, i), `${path} (${i ? 'claims' : 'head'})`);
+    return [0, 1].every((i) => this.sameParts(part(a, i), part(b, i), `${path} (${i ? 'claims' : 'head'})`));
+  }
+
+  /** What stands in a text. */
+  private sameParts(a: Json, b: Json, path: string): boolean {
+    const before = this.differences.length;
+    this.compare(a, b, path);
     return this.differences.length === before;
   }
 
@@ -176,7 +241,7 @@ export class Comparison {
   }
 
   private rows(a: RowChange[], b: RowChange[]): void {
-    const name = ({ table, key }: RowChange) => `${table} ${key.join(' ')}`;
+    const name = ({ table, key }: RowChange) => `${table} ${key.map(opened).join(' ')}`;
     const left = new Map(b.map((change) => [name(change), change]));
     const unknown: RowChange[] = [];
     for (const change of a) {
@@ -194,16 +259,16 @@ export class Comparison {
     const others = [...left.values()].sort(order);
     for (const change of unknown.sort(order)) {
       const i = others.findIndex((other) => other.table === change.table);
-      if (i < 0) this.differ(`row ${name(change)}`, whatChanged(change), undefined);
-      else this.row(change, others.splice(i, 1)[0]!);
+      if (i >= 0) this.row(change, others.splice(i, 1)[0]!);
+      else if (!hasOnlyRunOn(change)) this.differ(`row ${name(change)}`, whatChanged(change), undefined);
     }
-    for (const change of others) this.differ(`row ${name(change)}`, undefined, whatChanged(change));
+    for (const change of others) if (!hasOnlyRunOn(change)) this.differ(`row ${name(change)}`, undefined, whatChanged(change));
   }
 
   private row(a: RowChange, b: RowChange): void {
     // By themselves, because of the clocks: the times in a new row are often
     // those of the database, on both sides.
-    this.compare(a.row, b.row, a.made ? a.table : `changed ${a.table}`);
+    this.compare(a.row, b.row, a.before ? `changed ${a.table}` : a.table);
   }
 
   private redis(a: Effects['redis'], b: Effects['redis']): void {
@@ -214,7 +279,8 @@ export class Comparison {
       left.delete(inB);
       if (other === undefined) this.differ(`redis ${key}`, now, undefined);
       else {
-        this.compare(now?.value, other?.value, `redis ${key}`);
+        const value = Array.isArray(now?.value) ? now.value.toSorted((x, y) => (this.forB(x) < this.forB(y) ? -1 : 1)) : now?.value;
+        this.compare(value, other?.value, `redis ${key}`);
         if ((now?.msLeft == null) !== (other?.msLeft == null) || Math.abs((now?.msLeft ?? 0) - (other?.msLeft ?? 0)) > SLOW_MS) {
           this.differ(`redis ${key}, time left`, now?.msLeft, other?.msLeft);
         }
@@ -224,11 +290,39 @@ export class Comparison {
   }
 }
 
+function isForLivekit(pass: string): boolean {
+  const end = pass.lastIndexOf('.');
+  return pass.slice(end + 1) === createHmac('sha256', settings.LIVEKIT_API_SECRET!).update(pass.slice(0, end)).digest('base64url');
+}
+
+/** `v1.<who is rung>.<channel>.<who calls>.<since when, ms>.<until, s>.<signature>` */
+function isSameCall(a: string, b: string): boolean {
+  const slack = [0, 0, 0, 0, SLOW_MS, SLOW_MS / 1000, Infinity];
+  const those = b.split('.');
+  return a.split('.').every((part, i) => part === those[i] || slack[i] === Infinity || Math.abs(Number(part) - Number(those[i])) < slack[i]!);
+}
+
 function isObject(value: Json | undefined): value is Record<string, Json> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Nothing but time that was counted, and so little of it that for the other one
+ *  it may not have been a whole second. */
+function hasOnlyRunOn({ before, row, changed }: RowChange): boolean {
+  const counted = changed.filter((column) => column !== 'updated_at');
+  return !!before && !!row && counted.length > 0 && counted.every((column) => column in RUNNING && Math.abs(Number(row[column]) - Number(before[column])) <= RUNNING[column]!);
+}
+
 const whatChanged = ({ row, changed }: RowChange) => row && Object.fromEntries(changed.map((column) => [column, row[column]]));
+
+/** What is under a seal, unless its key is lost. */
+function opened(text: string): string {
+  try {
+    return decryptField(text);
+  } catch {
+    return text;
+  }
+}
 
 function isCoarse(time: string): boolean {
   return (/\.(\d+)/.exec(time)?.[1] ?? '').length <= 3;

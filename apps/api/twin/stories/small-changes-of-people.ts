@@ -6,7 +6,7 @@ import type { Person, Town } from '../world';
 const everyone = (town: Town) => [...town.everyone, ...Object.values(town.family)].toReversed();
 
 /** Nobody can see some of these, or not what is in them. */
-const NAMES: Json[] = [
+export const NAMES: Json[] = [
   'Rosie', '  Rosie  ', 'é "x" \\', '🌷 tulip', '👨‍👩‍👧', '🏴󠁧󠁢󠁥󠁮󠁧󠁿', '🏴󠁧󠁢 x', '', ' ', '\u200b', '\u200b\u200d', 'a\u200bb', 'a\u202eb', 'می‌خواهم', 'ന്‍', 'a\nb', '\ta\t', 'a\u2028b', 'x\u0000y', '\ud83c', 'a\u0301\u0302',
   'x'.repeat(32), 'x'.repeat(33), '🌷'.repeat(32), '🌷'.repeat(33), `${' '.repeat(40)}x`, `${'\u200b'.repeat(990)}x`, 'x'.repeat(1025), 'ǆur', 'ßa', 'ﬁ', 'weeds', 'WEEDS', 'some weeds here', 'seaweeds', 'we\u00adeds', 'ｗｅｅｄｓ', '𝐰𝐞𝐞𝐝𝐬', 'weeds_', '(weeds)', 'nettle', 5, null, ['x'],
 ];

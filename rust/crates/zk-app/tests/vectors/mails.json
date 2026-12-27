@@ -1,0 +1,944 @@
+{
+ "public_url": "https://chat.example.com",
+ "addresses": [
+  [
+   "sam@example.com",
+   "sam@example.com"
+  ],
+  [
+   "Sam.O'Neil+x@Example.COM",
+   "Sam.O'Neil+x@example.com"
+  ],
+  [
+   "!#$%&'*+/=?^_`{|}~-@example.com",
+   "!#$%&'*+/=?^_`{|}~-@example.com"
+  ],
+  [
+   "sam@example",
+   "sam@example"
+  ],
+  [
+   "sam@localhost",
+   "sam@localhost"
+  ],
+  [
+   "sam@a-b.c-d.example",
+   "sam@a-b.c-d.example"
+  ],
+  [
+   "sam@1.2.example",
+   "sam@1.2.example"
+  ],
+  [
+   "sam@example.c0m",
+   "sam@example.c0m"
+  ],
+  [
+   "sam@xn--bcher-kva.example",
+   "sam@xn--bcher-kva.example"
+  ],
+  [
+   "sam@bücher.example",
+   "sam@xn--bcher-kva.example"
+  ],
+  [
+   "sam@BÜCHER.example",
+   "sam@xn--bcher-kva.example"
+  ],
+  [
+   "sam@例え.テスト",
+   "sam@xn--r8jz45g.xn--zckzah"
+  ],
+  [
+   "sam@ß.example",
+   "sam@xn--zca.example"
+  ],
+  [
+   "sam@faß.example",
+   "sam@xn--fa-hia.example"
+  ],
+  [
+   "sam@Kelvin.example",
+   "sam@kelvin.example"
+  ],
+  [
+   "sam@İ.example",
+   "sam@xn--i-9bb.example"
+  ],
+  [
+   "sam@ΑΣ.example",
+   "sam@xn--mxa0b.example"
+  ],
+  [
+   "sam@☃.example",
+   "sam@xn--n3h.example"
+  ],
+  [
+   "sam@😀.example",
+   "sam@xn--e28h.example"
+  ],
+  [
+   "sam@ａ.example",
+   "sam@a.example"
+  ],
+  [
+   "sam@a。example",
+   "sam@a.example"
+  ],
+  [
+   "sam@a­.example",
+   "sam@a.example"
+  ],
+  [
+   "sam@1２.example",
+   "sam@12.example"
+  ],
+  [
+   "sam@example.１",
+   null
+  ],
+  [
+   "sam@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example",
+   "sam@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example"
+  ],
+  [
+   "sam@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example",
+   null
+  ],
+  [
+   "sam@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "sam@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ],
+  [
+   "sam@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   null
+  ],
+  [
+   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com"
+  ],
+  [
+   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com"
+  ],
+  [
+   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com",
+   null
+  ],
+  [
+   "sam@üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü.example",
+   "sam@xn--tdaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example"
+  ],
+  [
+   "sam@üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü.example",
+   null
+  ],
+  [
+   "",
+   null
+  ],
+  [
+   "@",
+   null
+  ],
+  [
+   "sam",
+   null
+  ],
+  [
+   "sam@",
+   null
+  ],
+  [
+   "@example.com",
+   null
+  ],
+  [
+   "sam@@example.com",
+   null
+  ],
+  [
+   "sam@a@example.com",
+   null
+  ],
+  [
+   ".sam@example.com",
+   null
+  ],
+  [
+   "sam.@example.com",
+   null
+  ],
+  [
+   "sam..o@example.com",
+   null
+  ],
+  [
+   "jörg@example.com",
+   null
+  ],
+  [
+   "\"sam\"@example.com",
+   null
+  ],
+  [
+   "\"a b\"@example.com",
+   null
+  ],
+  [
+   "sam o@example.com",
+   null
+  ],
+  [
+   "sam,o@example.com",
+   null
+  ],
+  [
+   "sam:o@example.com",
+   null
+  ],
+  [
+   "sam;o@example.com",
+   null
+  ],
+  [
+   "sam<o@example.com",
+   null
+  ],
+  [
+   "sam>@example.com",
+   null
+  ],
+  [
+   "sam(x)@example.com",
+   null
+  ],
+  [
+   "sam[x]@example.com",
+   null
+  ],
+  [
+   "sam\\o@example.com",
+   null
+  ],
+  [
+   " sam@example.com",
+   null
+  ],
+  [
+   "sam@example.com ",
+   null
+  ],
+  [
+   "sam@example.com\n",
+   null
+  ],
+  [
+   "sam@example.com\r\nRCPT TO:<x@example.com>",
+   null
+  ],
+  [
+   "sam\r\n@example.com",
+   null
+  ],
+  [
+   "sam@exa\tmple.com",
+   null
+  ],
+  [
+   "sam@exa\u0000mple.com",
+   null
+  ],
+  [
+   "sam@example.com.",
+   null
+  ],
+  [
+   "sam@.example.com",
+   null
+  ],
+  [
+   "sam@a..example",
+   null
+  ],
+  [
+   "sam@-a.example",
+   null
+  ],
+  [
+   "sam@a-.example",
+   null
+  ],
+  [
+   "sam@a_b.example",
+   null
+  ],
+  [
+   "sam@example.-com",
+   null
+  ],
+  [
+   "sam@example.com-",
+   null
+  ],
+  [
+   "sam@127.0.0.1",
+   null
+  ],
+  [
+   "sam@127.1",
+   null
+  ],
+  [
+   "sam@[127.0.0.1]",
+   null
+  ],
+  [
+   "sam@[::1]",
+   null
+  ],
+  [
+   "sam@2130706433",
+   null
+  ],
+  [
+   "sam@0x7f.1",
+   null
+  ],
+  [
+   "sam@example.1",
+   null
+  ],
+  [
+   "sam@example.1a",
+   null
+  ],
+  [
+   "sam@bücher.1",
+   null
+  ],
+  [
+   "sam@example.com/x",
+   null
+  ],
+  [
+   "sam@bücher.example/x",
+   null
+  ],
+  [
+   "sam@bücher.example:25",
+   null
+  ],
+  [
+   "sam@bücher.example?x",
+   null
+  ],
+  [
+   "sam@bücher%2eexample",
+   null
+  ],
+  [
+   "sam@bü cher.example",
+   null
+  ],
+  [
+   "sam@xn--a.example",
+   "sam@xn--a.example"
+  ],
+  [
+   "sam@bü.xn--a",
+   null
+  ],
+  [
+   "sam@‍.example",
+   null
+  ],
+  [
+   "sam@ü‍.example",
+   null
+  ],
+  [
+   "sam@ü..example",
+   null
+  ],
+  [
+   "sam@ü.example.",
+   null
+  ],
+  [
+   "sam@１２７.０.０.１",
+   null
+  ]
+ ],
+ "texts": [
+  [
+   "",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\r\n"
+  ],
+  [
+   "x",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nx\r\n"
+  ],
+  [
+   " ",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=20\r\n"
+  ],
+  [
+   "\t",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=09\r\n"
+  ],
+  [
+   "x ",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nx=20\r\n"
+  ],
+  [
+   "x\t",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nx=09\r\n"
+  ],
+  [
+   " x",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n x\r\n"
+  ],
+  [
+   "a = b",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\na =3D b\r\n"
+  ],
+  [
+   "=",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=3D\r\n"
+  ],
+  [
+   ".",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n.\r\n"
+  ],
+  [
+   "..\n.",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n..\r\n.\r\n"
+  ],
+  [
+   "a\r\nb\nc\rd\r\r\ne\n",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\na\r\nb\r\nc\r\nd\r\n\r\ne\r\n\r\n"
+  ],
+  [
+   "ä",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=C3=A4\r\n"
+  ],
+  [
+   "🔑",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=F0=9F=94=91\r\n"
+  ],
+  [
+   "",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=7F\r\n"
+  ],
+  [
+   "\u0000",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=00\r\n"
+  ],
+  [
+   " ",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=C2=A0\r\n"
+  ],
+  [
+   " ",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=E2=80=A8\r\n"
+  ],
+  [
+   "x y",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nx=E2=80=A8y\r\n"
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n"
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\nx\r\n"
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\nxx\r\n"
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\nx\r\n"
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\n=20\r\n"
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\n=20\r\n"
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\n=3D\r\n"
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxä",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\n=C3=A4\r\n"
+  ],
+  [
+   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx🔑",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\n=F0=9F=94=91\r\n"
+  ],
+  [
+   "🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=\r\n=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=\r\n=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=\r\n=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=\r\n=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91=F0=9F=94=91\r\n"
+  ],
+  [
+   "                                                                                                                                                                                                        ",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n                                                                           =\r\n                                                                           =\r\n                                                 =20\r\n"
+  ],
+  [
+   "the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox the quick brown fox ",
+   "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nthe quick brown fox the quick brown fox the quick brown fox the quick brown=\r\n fox the quick brown fox the quick brown fox the quick brown fox the quick =\r\nbrown fox the quick brown fox the quick brown fox the quick brown fox the q=\r\nuick brown fox the quick brown fox the quick brown fox the quick brown fox =\r\nthe quick brown fox the quick brown fox the quick brown fox the quick brown=\r\n fox the quick brown fox=20\r\n"
+  ]
+ ],
+ "mails": [
+  {
+   "what": "reset",
+   "args": {
+    "resetUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+    "expiresInMinutes": 30
+   },
+   "mail": {
+    "subject": "Reset your Zekktris password",
+    "text": "Someone (hopefully you) requested a password reset for your Zekktris account.\r\n\r\nTo choose a new password, click the link below:\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 30 minutes. If you didn't request the reset, you can ignore this email — your password won't change.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>Someone (hopefully you) requested a password reset for your Zekktris account.</p>\r\n      <p>To choose a new password, click the button below:</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Reset password\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">This link expires in 30 minutes. If you didn&rsquo;t request the reset, you can ignore this email &mdash; your password won&rsquo;t change.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "removed",
+   "args": {
+    "removed": {
+     "passkeys": 0,
+     "twoFactor": false,
+     "botTokens": 0,
+     "pendingFamilyInvites": 0
+    }
+   },
+   "mail": null
+  },
+  {
+   "what": "removed",
+   "args": {
+    "removed": {
+     "passkeys": 1,
+     "twoFactor": false,
+     "botTokens": 0,
+     "pendingFamilyInvites": 0
+    }
+   },
+   "mail": {
+    "subject": "Your Zekktris password was reset",
+    "text": "Your Zekktris password was just reset, which also confirmed your email address for the first time.\r\n\r\nSo that nobody else who signed up with your address keeps a way in, the reset also removed what was set up on the account before then:\r\n  - 1 passkey\r\n\r\nIf you set these up yourself, nothing is wrong: you can set them up again in Settings.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>Your Zekktris password was just reset, which also confirmed your email address for the first time.</p>\r\n      <p>So that nobody else who signed up with your address keeps a way in, the reset also removed what was set up on the account before then:</p>\r\n      <ul><li>1 passkey</li></ul>\r\n      <p style=\"font-size: 14px; color: #666;\">If you set these up yourself, nothing is wrong: you can set them up again in Settings.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "removed",
+   "args": {
+    "removed": {
+     "passkeys": 2,
+     "twoFactor": true,
+     "botTokens": 0,
+     "pendingFamilyInvites": 0
+    }
+   },
+   "mail": {
+    "subject": "Your Zekktris password was reset",
+    "text": "Your Zekktris password was just reset, which also confirmed your email address for the first time.\r\n\r\nSo that nobody else who signed up with your address keeps a way in, the reset also removed what was set up on the account before then:\r\n  - 2 passkeys\r\n  - two-factor authentication, with its recovery codes\r\n\r\nIf you set these up yourself, nothing is wrong: you can set them up again in Settings.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>Your Zekktris password was just reset, which also confirmed your email address for the first time.</p>\r\n      <p>So that nobody else who signed up with your address keeps a way in, the reset also removed what was set up on the account before then:</p>\r\n      <ul><li>2 passkeys</li><li>two-factor authentication, with its recovery codes</li></ul>\r\n      <p style=\"font-size: 14px; color: #666;\">If you set these up yourself, nothing is wrong: you can set them up again in Settings.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "removed",
+   "args": {
+    "removed": {
+     "passkeys": 0,
+     "twoFactor": false,
+     "botTokens": 1,
+     "pendingFamilyInvites": 1
+    }
+   },
+   "mail": {
+    "subject": "Your Zekktris password was reset",
+    "text": "Your Zekktris password was just reset, which also confirmed your email address for the first time.\r\n\r\nSo that nobody else who signed up with your address keeps a way in, the reset also removed what was set up on the account before then:\r\n  - 1 bot token\r\n  - 1 pending family invite\r\n\r\nIf you set these up yourself, nothing is wrong: you can set them up again in Settings.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>Your Zekktris password was just reset, which also confirmed your email address for the first time.</p>\r\n      <p>So that nobody else who signed up with your address keeps a way in, the reset also removed what was set up on the account before then:</p>\r\n      <ul><li>1 bot token</li><li>1 pending family invite</li></ul>\r\n      <p style=\"font-size: 14px; color: #666;\">If you set these up yourself, nothing is wrong: you can set them up again in Settings.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "removed",
+   "args": {
+    "removed": {
+     "passkeys": 3,
+     "twoFactor": true,
+     "botTokens": 2,
+     "pendingFamilyInvites": 4
+    }
+   },
+   "mail": {
+    "subject": "Your Zekktris password was reset",
+    "text": "Your Zekktris password was just reset, which also confirmed your email address for the first time.\r\n\r\nSo that nobody else who signed up with your address keeps a way in, the reset also removed what was set up on the account before then:\r\n  - 3 passkeys\r\n  - two-factor authentication, with its recovery codes\r\n  - 2 bot tokens\r\n  - 4 pending family invites\r\n\r\nIf you set these up yourself, nothing is wrong: you can set them up again in Settings.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>Your Zekktris password was just reset, which also confirmed your email address for the first time.</p>\r\n      <p>So that nobody else who signed up with your address keeps a way in, the reset also removed what was set up on the account before then:</p>\r\n      <ul><li>3 passkeys</li><li>two-factor authentication, with its recovery codes</li><li>2 bot tokens</li><li>4 pending family invites</li></ul>\r\n      <p style=\"font-size: 14px; color: #666;\">If you set these up yourself, nothing is wrong: you can set them up again in Settings.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "verify",
+   "args": {
+    "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+    "expiresInMinutes": 1440
+   },
+   "mail": {
+    "subject": "Verify your Zekktris email",
+    "text": "Welcome to Zekktris! Please confirm your email address to start using your account.\r\n\r\nVerify your email by clicking the link below. You'll be asked to sign in if you aren't already:\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 1440 minutes.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>Welcome to Zekktris! Please confirm your email address to start using your account.</p>\r\n      <p>Click the button below. You&rsquo;ll be asked to sign in if you aren&rsquo;t already.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Verify email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">This link expires in 1440 minutes.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "verify",
+   "args": {
+    "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+    "expiresInMinutes": 60,
+    "alreadyVerified": true
+   },
+   "mail": {
+    "subject": "Confirm your Zekktris email address",
+    "text": "Please confirm that this email address belongs to your Zekktris account.\r\n\r\nVerify your email by clicking the link below. You'll be asked to sign in if you aren't already:\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>Please confirm that this email address belongs to your Zekktris account.</p>\r\n      <p>Click the button below. You&rsquo;ll be asked to sign in if you aren&rsquo;t already.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Verify email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">This link expires in 60 minutes.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "Kim"
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"Kim\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nTo approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.\r\nhttps://chat.example.com/register\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nAlready on Zekktris with a different email address? Send them a request from Parental Controls → Supervise a child account (ask them for their username): https://chat.example.com/login?next=/family\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>Kim</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>To approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/register\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Create account\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/register</span></p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">Already on Zekktris with a different email address? Send them a request from <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a> → <strong>Supervise a child account</strong> (ask them for their username).</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "Kim",
+    "confirm": {
+     "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+     "expiresInMinutes": 60
+    }
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"Kim\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nThere's a Zekktris account with this email address that hasn't confirmed it yet, so the request can't reach it. If the account is yours, confirm the address with the link below (you'll be asked to sign in to it if you aren't already), then ask them to send the invite again.\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes.\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nIf you didn't create that account, someone else signed up with your address. Resetting its password makes the account yours: https://chat.example.com/forgot-password\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>Kim</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>There&rsquo;s a Zekktris account with this email address that hasn&rsquo;t confirmed it yet, so the request can&rsquo;t reach it. If the account is yours, confirm the address with the button below (you&rsquo;ll be asked to sign in to it if you aren&rsquo;t already), then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Confirm email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888;\">This link expires in 60 minutes.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you didn&rsquo;t create that account, someone else signed up with your address. <a href=\"https://chat.example.com/forgot-password\">Resetting its password</a> makes the account yours.</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": ""
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nTo approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.\r\nhttps://chat.example.com/register\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nAlready on Zekktris with a different email address? Send them a request from Parental Controls → Supervise a child account (ask them for their username): https://chat.example.com/login?next=/family\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>To approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/register\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Create account\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/register</span></p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">Already on Zekktris with a different email address? Send them a request from <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a> → <strong>Supervise a child account</strong> (ask them for their username).</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "",
+    "confirm": {
+     "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+     "expiresInMinutes": 60
+    }
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nThere's a Zekktris account with this email address that hasn't confirmed it yet, so the request can't reach it. If the account is yours, confirm the address with the link below (you'll be asked to sign in to it if you aren't already), then ask them to send the invite again.\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes.\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nIf you didn't create that account, someone else signed up with your address. Resetting its password makes the account yours: https://chat.example.com/forgot-password\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>There&rsquo;s a Zekktris account with this email address that hasn&rsquo;t confirmed it yet, so the request can&rsquo;t reach it. If the account is yours, confirm the address with the button below (you&rsquo;ll be asked to sign in to it if you aren&rsquo;t already), then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Confirm email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888;\">This link expires in 60 minutes.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you didn&rsquo;t create that account, someone else signed up with your address. <a href=\"https://chat.example.com/forgot-password\">Resetting its password</a> makes the account yours.</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "​"
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nTo approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.\r\nhttps://chat.example.com/register\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nAlready on Zekktris with a different email address? Send them a request from Parental Controls → Supervise a child account (ask them for their username): https://chat.example.com/login?next=/family\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>To approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/register\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Create account\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/register</span></p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">Already on Zekktris with a different email address? Send them a request from <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a> → <strong>Supervise a child account</strong> (ask them for their username).</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "​",
+    "confirm": {
+     "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+     "expiresInMinutes": 60
+    }
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nThere's a Zekktris account with this email address that hasn't confirmed it yet, so the request can't reach it. If the account is yours, confirm the address with the link below (you'll be asked to sign in to it if you aren't already), then ask them to send the invite again.\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes.\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nIf you didn't create that account, someone else signed up with your address. Resetting its password makes the account yours: https://chat.example.com/forgot-password\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>There&rsquo;s a Zekktris account with this email address that hasn&rsquo;t confirmed it yet, so the request can&rsquo;t reach it. If the account is yours, confirm the address with the button below (you&rsquo;ll be asked to sign in to it if you aren&rsquo;t already), then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Confirm email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888;\">This link expires in 60 minutes.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you didn&rsquo;t create that account, someone else signed up with your address. <a href=\"https://chat.example.com/forgot-password\">Resetting its password</a> makes the account yours.</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "a\nb  c"
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"a b c\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nTo approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.\r\nhttps://chat.example.com/register\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nAlready on Zekktris with a different email address? Send them a request from Parental Controls → Supervise a child account (ask them for their username): https://chat.example.com/login?next=/family\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>a b c</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>To approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/register\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Create account\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/register</span></p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">Already on Zekktris with a different email address? Send them a request from <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a> → <strong>Supervise a child account</strong> (ask them for their username).</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "a\nb  c",
+    "confirm": {
+     "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+     "expiresInMinutes": 60
+    }
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"a b c\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nThere's a Zekktris account with this email address that hasn't confirmed it yet, so the request can't reach it. If the account is yours, confirm the address with the link below (you'll be asked to sign in to it if you aren't already), then ask them to send the invite again.\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes.\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nIf you didn't create that account, someone else signed up with your address. Resetting its password makes the account yours: https://chat.example.com/forgot-password\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>a b c</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>There&rsquo;s a Zekktris account with this email address that hasn&rsquo;t confirmed it yet, so the request can&rsquo;t reach it. If the account is yours, confirm the address with the button below (you&rsquo;ll be asked to sign in to it if you aren&rsquo;t already), then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Confirm email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888;\">This link expires in 60 minutes.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you didn&rsquo;t create that account, someone else signed up with your address. <a href=\"https://chat.example.com/forgot-password\">Resetting its password</a> makes the account yours.</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "<b>\"Kim\" & 'co'</b>"
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"<b>\"Kim\" & 'co'</b>\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nTo approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.\r\nhttps://chat.example.com/register\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nAlready on Zekktris with a different email address? Send them a request from Parental Controls → Supervise a child account (ask them for their username): https://chat.example.com/login?next=/family\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>&lt;b&gt;&quot;Kim&quot; &amp; &#39;co&#39;&lt;/b&gt;</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>To approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/register\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Create account\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/register</span></p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">Already on Zekktris with a different email address? Send them a request from <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a> → <strong>Supervise a child account</strong> (ask them for their username).</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "<b>\"Kim\" & 'co'</b>",
+    "confirm": {
+     "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+     "expiresInMinutes": 60
+    }
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"<b>\"Kim\" & 'co'</b>\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nThere's a Zekktris account with this email address that hasn't confirmed it yet, so the request can't reach it. If the account is yours, confirm the address with the link below (you'll be asked to sign in to it if you aren't already), then ask them to send the invite again.\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes.\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nIf you didn't create that account, someone else signed up with your address. Resetting its password makes the account yours: https://chat.example.com/forgot-password\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>&lt;b&gt;&quot;Kim&quot; &amp; &#39;co&#39;&lt;/b&gt;</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>There&rsquo;s a Zekktris account with this email address that hasn&rsquo;t confirmed it yet, so the request can&rsquo;t reach it. If the account is yours, confirm the address with the button below (you&rsquo;ll be asked to sign in to it if you aren&rsquo;t already), then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Confirm email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888;\">This link expires in 60 minutes.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you didn&rsquo;t create that account, someone else signed up with your address. <a href=\"https://chat.example.com/forgot-password\">Resetting its password</a> makes the account yours.</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "‮kim"
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"kim\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nTo approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.\r\nhttps://chat.example.com/register\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nAlready on Zekktris with a different email address? Send them a request from Parental Controls → Supervise a child account (ask them for their username): https://chat.example.com/login?next=/family\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>kim</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>To approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/register\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Create account\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/register</span></p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">Already on Zekktris with a different email address? Send them a request from <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a> → <strong>Supervise a child account</strong> (ask them for their username).</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "‮kim",
+    "confirm": {
+     "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+     "expiresInMinutes": 60
+    }
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"kim\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nThere's a Zekktris account with this email address that hasn't confirmed it yet, so the request can't reach it. If the account is yours, confirm the address with the link below (you'll be asked to sign in to it if you aren't already), then ask them to send the invite again.\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes.\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nIf you didn't create that account, someone else signed up with your address. Resetting its password makes the account yours: https://chat.example.com/forgot-password\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>kim</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>There&rsquo;s a Zekktris account with this email address that hasn&rsquo;t confirmed it yet, so the request can&rsquo;t reach it. If the account is yours, confirm the address with the button below (you&rsquo;ll be asked to sign in to it if you aren&rsquo;t already), then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Confirm email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888;\">This link expires in 60 minutes.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you didn&rsquo;t create that account, someone else signed up with your address. <a href=\"https://chat.example.com/forgot-password\">Resetting its password</a> makes the account yours.</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀y"
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nTo approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.\r\nhttps://chat.example.com/register\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nAlready on Zekktris with a different email address? Send them a request from Parental Controls → Supervise a child account (ask them for their username): https://chat.example.com/login?next=/family\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>To approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/register\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Create account\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/register</span></p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">Already on Zekktris with a different email address? Send them a request from <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a> → <strong>Supervise a child account</strong> (ask them for their username).</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀y",
+    "confirm": {
+     "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+     "expiresInMinutes": 60
+    }
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nThere's a Zekktris account with this email address that hasn't confirmed it yet, so the request can't reach it. If the account is yours, confirm the address with the link below (you'll be asked to sign in to it if you aren't already), then ask them to send the invite again.\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes.\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nIf you didn't create that account, someone else signed up with your address. Resetting its password makes the account yours: https://chat.example.com/forgot-password\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>There&rsquo;s a Zekktris account with this email address that hasn&rsquo;t confirmed it yet, so the request can&rsquo;t reach it. If the account is yours, confirm the address with the button below (you&rsquo;ll be asked to sign in to it if you aren&rsquo;t already), then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Confirm email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888;\">This link expires in 60 minutes.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you didn&rsquo;t create that account, someone else signed up with your address. <a href=\"https://chat.example.com/forgot-password\">Resetting its password</a> makes the account yours.</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nTo approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.\r\nhttps://chat.example.com/register\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nAlready on Zekktris with a different email address? Send them a request from Parental Controls → Supervise a child account (ask them for their username): https://chat.example.com/login?next=/family\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>To approve, create a Zekktris account with this email address and open the confirmation link we email you, then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/register\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Create account\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/register</span></p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">Already on Zekktris with a different email address? Send them a request from <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a> → <strong>Supervise a child account</strong> (ask them for their username).</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "supervise",
+   "args": {
+    "childName": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+    "confirm": {
+     "verifyUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+     "expiresInMinutes": 60
+    }
+   },
+   "mail": {
+    "subject": "A Zekktris user asked you to supervise their account",
+    "text": "A Zekktris user named \"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\" added your email as their guardian on Zekktris (a chat app) and is asking you to supervise their account.\r\n\r\nThere's a Zekktris account with this email address that hasn't confirmed it yet, so the request can't reach it. If the account is yours, confirm the address with the link below (you'll be asked to sign in to it if you aren't already), then ask them to send the invite again.\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes.\r\n\r\nThe new invite will wait for your approval in Parental Controls: https://chat.example.com/login?next=/family\r\nIn the iPhone and Android apps, turn on \"Parental controls\" in Settings to see it.\r\n\r\nIf you didn't create that account, someone else signed up with your address. Resetting its password makes the account yours: https://chat.example.com/forgot-password\r\n\r\nIf you don't recognize this, you can ignore this email — nothing happens without your approval.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>A Zekktris user named <strong>😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀</strong> added your email as their guardian on Zekktris and is asking you to supervise their account.</p>\r\n      <p>There&rsquo;s a Zekktris account with this email address that hasn&rsquo;t confirmed it yet, so the request can&rsquo;t reach it. If the account is yours, confirm the address with the button below (you&rsquo;ll be asked to sign in to it if you aren&rsquo;t already), then ask them to send the invite again.</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Confirm email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888;\">This link expires in 60 minutes.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">The new invite will wait for your approval in <a href=\"https://chat.example.com/login?next=/family\">Parental Controls</a>. In the iPhone and Android apps, turn on &quot;Parental controls&quot; in Settings to see it.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you didn&rsquo;t create that account, someone else signed up with your address. <a href=\"https://chat.example.com/forgot-password\">Resetting its password</a> makes the account yours.</p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">If you don&#39;t recognize this, you can ignore this email — nothing happens without your approval.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "change",
+   "args": {
+    "confirmUrl": "https://chat.example.com/x?token=a-b_c&next=\"<'>",
+    "expiresInMinutes": 60
+   },
+   "mail": {
+    "subject": "Confirm your new Zekktris email",
+    "text": "Someone (hopefully you) asked to change their Zekktris account's email to this address.\r\n\r\nTo confirm the change, click the link below:\r\nhttps://chat.example.com/x?token=a-b_c&next=\"<'>\r\n\r\nThis link expires in 60 minutes. If you didn't request this change, you can safely ignore the email — nothing will be changed.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>Someone (hopefully you) asked to change their Zekktris account&rsquo;s email to this address.</p>\r\n      <p>To confirm the change, click the button below:</p>\r\n      <p style=\"margin: 24px 0;\">\r\n        <a href=\"https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;\" style=\"display: inline-block; padding: 10px 18px; background: #5865f2; color: white; text-decoration: none; border-radius: 6px; font-weight: 500;\">\r\n          Confirm new email\r\n        </a>\r\n      </p>\r\n      <p style=\"font-size: 14px; color: #666;\">Or copy this link:<br><span style=\"font-family: monospace; word-break: break-all;\">https://chat.example.com/x?token=a-b_c&amp;next=&quot;&lt;&#39;&gt;</span></p>\r\n      <p style=\"font-size: 13px; color: #888; margin-top: 24px;\">This link expires in 60 minutes. If you didn&rsquo;t request this change, you can safely ignore the email &mdash; nothing will be changed.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed_by_staff",
+   "args": {
+    "newEmail": "jordan@example.com"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed by the Zekktris team.\r\n\r\nNew address: j***@example.com\r\n\r\nIf you asked for this, there's nothing else to do. If you didn't, reply to this email or contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed by the Zekktris team.</p>\r\n      <p><strong>New address:</strong> j***@example.com</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you asked for this, there&rsquo;s nothing else to do. If you didn&rsquo;t, reply to this email or contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed",
+   "args": {
+    "newEmail": "jordan@example.com"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed to j***@example.com.\r\n\r\nIf you made this change, there's nothing else to do. If you didn't, someone else may be signed in to your account: contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed to <strong>j***@example.com</strong>.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you made this change, there&rsquo;s nothing else to do. If you didn&rsquo;t, someone else may be signed in to your account: contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed_by_staff",
+   "args": {
+    "newEmail": "😀x@example.com"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed by the Zekktris team.\r\n\r\nNew address: 😀***@example.com\r\n\r\nIf you asked for this, there's nothing else to do. If you didn't, reply to this email or contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed by the Zekktris team.</p>\r\n      <p><strong>New address:</strong> 😀***@example.com</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you asked for this, there&rsquo;s nothing else to do. If you didn&rsquo;t, reply to this email or contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed",
+   "args": {
+    "newEmail": "😀x@example.com"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed to 😀***@example.com.\r\n\r\nIf you made this change, there's nothing else to do. If you didn't, someone else may be signed in to your account: contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed to <strong>😀***@example.com</strong>.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you made this change, there&rsquo;s nothing else to do. If you didn&rsquo;t, someone else may be signed in to your account: contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed_by_staff",
+   "args": {
+    "newEmail": "@example.com"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed by the Zekktris team.\r\n\r\nNew address: ***\r\n\r\nIf you asked for this, there's nothing else to do. If you didn't, reply to this email or contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed by the Zekktris team.</p>\r\n      <p><strong>New address:</strong> ***</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you asked for this, there&rsquo;s nothing else to do. If you didn&rsquo;t, reply to this email or contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed",
+   "args": {
+    "newEmail": "@example.com"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed to ***.\r\n\r\nIf you made this change, there's nothing else to do. If you didn't, someone else may be signed in to your account: contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed to <strong>***</strong>.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you made this change, there&rsquo;s nothing else to do. If you didn&rsquo;t, someone else may be signed in to your account: contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed_by_staff",
+   "args": {
+    "newEmail": "nobody"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed by the Zekktris team.\r\n\r\nNew address: ***\r\n\r\nIf you asked for this, there's nothing else to do. If you didn't, reply to this email or contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed by the Zekktris team.</p>\r\n      <p><strong>New address:</strong> ***</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you asked for this, there&rsquo;s nothing else to do. If you didn&rsquo;t, reply to this email or contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed",
+   "args": {
+    "newEmail": "nobody"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed to ***.\r\n\r\nIf you made this change, there's nothing else to do. If you didn't, someone else may be signed in to your account: contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed to <strong>***</strong>.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you made this change, there&rsquo;s nothing else to do. If you didn&rsquo;t, someone else may be signed in to your account: contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed_by_staff",
+   "args": {
+    "newEmail": "a&b@example.com"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed by the Zekktris team.\r\n\r\nNew address: a***@example.com\r\n\r\nIf you asked for this, there's nothing else to do. If you didn't, reply to this email or contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed by the Zekktris team.</p>\r\n      <p><strong>New address:</strong> a***@example.com</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you asked for this, there&rsquo;s nothing else to do. If you didn&rsquo;t, reply to this email or contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  },
+  {
+   "what": "changed",
+   "args": {
+    "newEmail": "a&b@example.com"
+   },
+   "mail": {
+    "subject": "Your Zekktris email address was changed",
+    "text": "The email address on your Zekktris account was changed to a***@example.com.\r\n\r\nIf you made this change, there's nothing else to do. If you didn't, someone else may be signed in to your account: contact support straight away — this address will no longer receive password resets for the account.",
+    "html": "\r\n    <div style=\"font-family: system-ui, -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #1a1a1a; line-height: 1.5;\">\r\n      <p>The email address on your Zekktris account was changed to <strong>a***@example.com</strong>.</p>\r\n      <p style=\"font-size: 14px; color: #666;\">If you made this change, there&rsquo;s nothing else to do. If you didn&rsquo;t, someone else may be signed in to your account: contact support straight away &mdash; this address will no longer receive password resets for the account.</p>\r\n    </div>\r\n  "
+   }
+  }
+ ]
+}

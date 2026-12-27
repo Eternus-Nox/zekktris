@@ -2,9 +2,9 @@
 
 How the API (`apps/api`, about 69,000 lines of TypeScript, 323 routes) moves to
 Rust, one step at a time, while people use it. Pictures (`crates/zk-media`), the
-gateway (`crates/zk-gateway`), the frame (`crates/zk-server`) and steps 1 to 6 are
-done: 181 routes. The twin run finds no difference, whether a route is answered
-there or passed on. How the owner of a server switches between the two:
+gateway (`crates/zk-gateway`), the frame (`crates/zk-server`) and steps 1 to 7 are
+done: 265 routes. The twin
+run finds no difference, whether a route is answered there or passed on. How the owner of a server switches between the two:
 [`docs/RUST.md`](../../docs/RUST.md).
 
 Three documents belong to this plan. Whoever ports something reads the parts that
@@ -105,16 +105,15 @@ else's, because getting it wrong is dangerous and others have been attacked for
 years: `tokio`, `hyper` (HTTP/1.1; HTTP/2 only as a client, for Apple's push
 service), `rustls` and `aws-lc-rs` (TLS, signatures, AES-GCM, hashes), `scrypt`,
 `tokio-postgres`, `serde`/`serde_json`, `url` with `idna` (the check against
-private addresses hangs on it), `regex` (linear time, so AutoMod's patterns can
-come back; one that it can't read is shown to the owner as not working). Unicode's
-tables, where the standard library has none, are made by Node. Link previews ask
-for no compression. No web framework, no ORM, no macros from others beyond serde's.
+private addresses hangs on it). Unicode's tables, where the standard library has none, are made by Node. `flate2` unpacks the
+pages that links lead to. No web framework, no ORM, no macros from others beyond serde's.
 They get an image layer of their own, or every update would compile them
 all again on the owner's machine.
 
 ## How the code looks
 
-One folder per area in `zk-server/src/areas/`. A route is a function; a list says
+One folder per area in `src/areas/` of `zk-accounts`, `zk-admin`, `zk-chat`, `zk-guilds` and
+`zk-people`. A route is a function; a list says
 which address leads to it and who may ask:
 
 ```rust
@@ -154,12 +153,37 @@ async fn add(cx: &Cx, me: Caller) -> Answer {
 - **What comes from outside is copied into one piece** (`all_of` in `upload.rs`),
   never kept as it came: each piece keeps the whole buffer that it was read into,
   and whoever sends one byte at a time would have 8 KB kept for each.
+- **Other people's servers** are asked with `outside.get` and nothing else
+  (`outside/get.rs`): only what is in the internet, looked up anew at every step of
+  a redirect, for so long and so many bytes, packed or not. Whoever wants the same
+  at the same moment waits for the same answer (`shared.rs`), and there is a limit
+  to how much is fetched at once.
 - **Nobody waits for what one person asked for.** Of each person four changes are
   worked on at a time, the others wait for their turn (`routes!` sees to it), and
   20 uploads. What reads or deletes a lot has a connection of its own, or a lane in
   which there is one at a time (`turns.rs`).
 - **A limit counts a request once**, also when Node answers it in the end: what was
   counted here is taken back before Node is asked (`Counted` in `limits.rs`).
+- **Whatever others get to read in a server goes through one gate** (`gates.rs`),
+  the title of a thread as well as a message: rights, time-outs, slow mode, the
+  words of the site, AutoMod. How fast somebody writes, and how long the checks of
+  their texts took, each program knows only of itself. As long as both let people
+  write, somebody can write twice as fast.
+- **What is good once is used up once.** The database notices by itself that
+  something was changed, and then Node isn't asked any more. A code that is taken out
+  of Redis is nothing it can see: `changing()` goes before that.
+- **A cookie** is put on the request (`cx.set_cookie`) and goes out with whatever
+  the answer is, also with a refusal.
+- **What somebody signs in with** is only changed after they have shown their
+  password or a code once more (`step_up.rs`). All of these routes together have one
+  limit, or each of them would be another ten guesses.
+- **A server or an account goes in one place each** (`removing/server.rs`,
+  `removing/account.rs`), whoever wants it gone: its owner, the staff, a job. Every
+  column that names an account is either emptied there or on the list of those that
+  stay; a test asks the database for new ones.
+- **The status dot** is worked out by the same rules here and in the gateway
+  (`status.rs` in zk-core). What somebody picks is settled one pick after the other
+  (`presence.rs`), or others could hear of the one before last.
 - **SQL is written out**, one `const` with a name per statement, close to where
   it is used. Where the fields that were sent decide what is changed, one small
   helper joins `column = $n` from names in the code. Nothing that comes from
@@ -229,6 +253,8 @@ const once: Story = {
   nasty values for each kind (`shake.ts`; traps, part 12), someone else's id,
   another person asking, a request sent twice, two at the same instant, a client
   that hangs up in the middle.
+- **At the same moment**: what happens while somebody else is in the middle of
+  something has tests against a database, next to the code (`scene.rs`).
 - **Mixed**: one database, one Redis, both programs. Each request goes to one of
   them, chosen by the seed, two at the same instant to one each. The result has to
   equal Node alone. This is what finds two programs that each agree only with
@@ -242,7 +268,8 @@ Rows that earlier versions left in a real database are in no story. So there is 
 more gate on every live server (`proof.rs`): Node is asked as well for what only
 reads, until 100 answers in a row were the same and then for every fiftieth. If the
 two differ, the client gets Node's, and only the route and the place in the JSON are
-logged. A route that goes wrong three times is left to Node for an hour.
+logged. A route that goes wrong three times is left to Node for an hour. Not so with
+pictures from elsewhere (`NEVER_COMPARED`): their server would be asked twice.
 `/health/rust` says how it goes; scripts/doctor.sh and scripts/rust.sh read that.
 
 ## Order

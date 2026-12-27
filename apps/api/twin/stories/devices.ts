@@ -165,7 +165,7 @@ const dropped: Story = {
     drop(nick, 'over', -60 * DAY - HOUR);
     for (const name of ['c', 'a', 'b']) drop(otto, name, -DAY);
   },
-  async tell({ get, post, delete: remove, world, town }) {
+  async tell({ get, post, delete: remove, databaseRefuses, world, town }) {
     const { nick, nora, bea, otto, kid } = town;
     const again = seconds.get(world)!;
     for (const who of [nick, nora, bea, otto, kid]) await get(who, BROWSERS);
@@ -180,12 +180,18 @@ const dropped: Story = {
     }
     await remove(otto, `${BROWSERS}/${(json as { subscription: { id: string } }).subscription.id}`);
     await get(otto, BROWSERS);
+    // It goes also when it can't be remembered.
+    await databaseRefuses('INSERT ON dropped_push_endpoints');
+    await post(again.ended!, BROWSERS, { endpoint: at('forgotten'), keys });
+    await get(again.ended!, BROWSERS);
+    await databaseRefuses(null);
   },
 };
 
 /** Takes half a minute: a browser's push service that is slow is waited for. */
 const slow: Story = {
   name: 'devices: a browser that is slow',
+  alone: 'each program counts for itself how often a push service was slow',
   more(world, { kid, bea, nick, nora }) {
     world.browser(kid, '201-after-4900');
     world.browser(kid, '201-after-100');

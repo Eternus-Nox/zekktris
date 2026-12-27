@@ -20,23 +20,29 @@ WORKDIR /src
 # Of our own programs only the names have to be there for that. Then each
 # program, so that a change to one doesn't make the other compile again.
 COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/crates/zk-accounts/Cargo.toml crates/zk-accounts/
+COPY rust/crates/zk-admin/Cargo.toml crates/zk-admin/
+COPY rust/crates/zk-app/Cargo.toml crates/zk-app/
+COPY rust/crates/zk-chat/Cargo.toml crates/zk-chat/
 COPY rust/crates/zk-core/Cargo.toml crates/zk-core/
 COPY rust/crates/zk-gateway/Cargo.toml crates/zk-gateway/
+COPY rust/crates/zk-guilds/Cargo.toml crates/zk-guilds/
 COPY rust/crates/zk-load/Cargo.toml crates/zk-load/
 COPY rust/crates/zk-media/Cargo.toml crates/zk-media/
+COPY rust/crates/zk-people/Cargo.toml crates/zk-people/
 COPY rust/crates/zk-server/Cargo.toml crates/zk-server/
+COPY ops/compile.sh /usr/local/bin/compile
 RUN for c in crates/*; do mkdir $c/src && echo 'fn main() {}' > $c/src/main.rs; done \
-    && mv crates/zk-core/src/main.rs crates/zk-core/src/lib.rs \
-    && cargo build --release --locked -p zk-media \
-    && cargo build --profile server --locked -p zk-server
+    && for c in accounts admin app chat core guilds people; do mv crates/zk-$c/src/main.rs crates/zk-$c/src/lib.rs; done \
+    && sh /usr/local/bin/compile --release -p zk-media \
+    && sh /usr/local/bin/compile --profile server -p zk-server
 # touch: cargo goes by the time of a file, and these may be older than that layer.
 COPY rust/crates/zk-media crates/zk-media
 RUN touch crates/zk-media/src/main.rs \
-    && cargo build --release --locked -p zk-media && cp target/release/zk-media /zk-media
-COPY rust/crates/zk-core crates/zk-core
-COPY rust/crates/zk-server crates/zk-server
-RUN touch crates/zk-core/src/lib.rs crates/zk-server/src/main.rs \
-    && cargo build --profile server --locked -p zk-server && cp target/server/zk-server /zk-server \
+    && sh /usr/local/bin/compile --release -p zk-media && cp target/release/zk-media /zk-media
+COPY rust/crates crates
+RUN touch crates/*/src/lib.rs crates/*/src/main.rs \
+    && sh /usr/local/bin/compile --profile server -p zk-server && cp target/server/zk-server /zk-server \
     && echo built > /built
 
 # ─── Stage 2: build ────────────────────────────────────────────────────────

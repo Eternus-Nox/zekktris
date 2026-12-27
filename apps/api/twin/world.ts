@@ -3,7 +3,7 @@
  * the very same rows. Every story has a town of its own, so what a server
  * remembers of the last one can't matter to the next.
  */
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { Permissions as P, DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
 import { SNOWFLAKE_EPOCH_MS, TIMESTAMP_SHIFT, WORKER_SHIFT } from '@zekktris/shared/snowflake';
 import { signHs256 } from '../src/lib/jwt';
@@ -13,6 +13,7 @@ import type { Row } from './side';
 export interface Person {
   id: string;
   name: string;
+  email: string;
   session: string;
   /** What stands in the Authorization header. */
   token: string;
@@ -68,9 +69,10 @@ export class World {
 
   person(name: string, more: Row = {}): Person {
     const id = this.id();
+    const email = String(more.email ?? `${name}.${this.number}@example.test`);
     this.add('users', {
       id,
-      email: `${name}.${this.number}@example.test`,
+      email,
       email_verified: true,
       username: `${name}_${this.number}`,
       display_name: name[0]!.toUpperCase() + name.slice(1),
@@ -81,13 +83,21 @@ export class World {
     });
     const session = this.id();
     this.add('sessions', { id: session, user_id: id, refresh_token_hash: `h${session}`, expires_at: this.at(24 * HOUR) });
-    return { id, name, session, token: `Bearer ${this.token(id, session)}` };
+    return { id, name, email, session, token: `Bearer ${this.token(id, session)}` };
   }
 
   token(userId: string, sessionId: string, more: Row = {}): string {
     const iat = Math.floor(this.now / 1000);
     const claims = { sid: sessionId, sub: userId, iat, exp: iat + 3600, iss: 'zekktris', aud: 'zekktris-web', ...more };
     return signHs256(claims, Buffer.from(this.secret));
+  }
+
+  /** To decline a call with: who is rung, where, who calls, since when (ms) and
+   *  until when (s). As the servers make it, whatever the parts are. */
+  declines(...parts: Array<string | number>): string {
+    const said = ['v1', ...parts].join('.');
+    const key = createHmac('sha256', this.secret).update('zekktris/call-decline/v1').digest();
+    return `${said}.${createHmac('sha256', key).update(said).digest('base64url')}`;
   }
 
   guild(name: string, owner: Person, more: Row = {}): string {

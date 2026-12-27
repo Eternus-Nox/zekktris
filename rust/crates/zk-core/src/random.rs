@@ -1,5 +1,7 @@
 //! What nobody can guess.
 
+use crate::hex;
+
 /// So many bytes from the system.
 pub fn bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
@@ -9,7 +11,7 @@ pub fn bytes<const N: usize>() -> [u8; N] {
 
 /// Sixteen bytes in hexadecimal.
 pub fn hex() -> String {
-    hex_of(&bytes::<16>())
+    hex::of(&bytes::<16>())
 }
 
 /// A UUID (version 4).
@@ -17,7 +19,7 @@ pub fn uuid() -> String {
     let mut b = bytes::<16>();
     b[6] = b[6] & 0x0f | 0x40;
     b[8] = b[8] & 0x3f | 0x80;
-    let h = hex_of(&b);
+    let h = hex::of(&b);
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
@@ -44,10 +46,6 @@ pub fn below(n: u32) -> u32 {
 pub fn code(alphabet: &str, len: usize) -> String {
     let alphabet = alphabet.as_bytes();
     (0..len).map(|_| char::from(alphabet[below(alphabet.len() as u32) as usize])).collect()
-}
-
-fn hex_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

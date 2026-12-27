@@ -20,6 +20,7 @@ const { values: options } = parseArgs({
     show: { type: 'string', default: '20' },
     first: { type: 'boolean', default: false },
     tally: { type: 'boolean', default: false },
+    mixed: { type: 'string' },
   },
 });
 
@@ -34,6 +35,8 @@ const env: Record<string, string> = {
   JWT_SECRET: secret,
   JWT_REFRESH_SECRET: randomBytes(32).toString('hex'),
   FIELD_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+  COOKIE_DOMAIN: 'twin.test',
+  COOKIE_SECURE: 'true',
   // Or Rust would ask Node as well, and give its answer where the two differ.
   RUST_PROOF: 'off',
 };
@@ -64,10 +67,21 @@ const b = await Side.create('B', program(options.b, options['b-env']), folder, p
 let failed = 0;
 try {
   const covered = join(folder, 'coverage');
-  await Promise.all([a.start(env, options.cover.length ? covered : undefined), b.start(env)]);
+  let settings: string | undefined;
   for (const [i, story] of stories.entries()) {
+    if (options.mixed !== undefined && story.alone) {
+      console.log(`not mixed ${story.name}: ${story.alone}`);
+      continue;
+    }
+    const wanted = JSON.stringify(story.settings ?? {});
+    if (settings !== wanted) {
+      await Promise.all([a.stop(), b.stop()]);
+      const its = { ...env, ...story.settings };
+      await Promise.all([a.start(its, options.cover.length ? covered : undefined), b.start(its)]);
+      settings = wanted;
+    }
     const world = new World(now, i + 1, secret);
-    const twin = new Twin({ a, b }, comparison, world, town(world), options.first);
+    const twin = new Twin({ a, b }, comparison, world, town(world), options);
     story.more?.(world, twin.town);
     await Promise.all([a.insert(world), b.insert(world)]);
     const began = Date.now();

@@ -1,13 +1,13 @@
 # The server in Rust
 
 The server began as one program in Node. It is moving to Rust piece by piece: that
-takes less memory, answers faster, and an update cuts nobody off. More than half of
-it has moved. The apps notice nothing: same addresses, same answers.
+takes less memory, answers faster, and an update cuts nobody off. Most of it has
+moved. The apps notice nothing: same addresses, same answers.
 
 | Program | What it does |
 |---|---|
 | `zk-gateway` | Holds the apps' live connections. More about it: [`GATEWAY.md`](GATEWAY.md) |
-| `zk-server` | Stands in front of the api. It answers 181 of the 323 kinds of requests, among them all lists that the apps load, and passes the rest on: sending messages, accounts, the admin pages |
+| `zk-server` | Stands in front of the api. It answers 265 of the 323 kinds of requests, among them all lists that the apps load, sending messages, calls, signing up and in, and one's own profile, and passes the rest on: passkeys, the admin pages |
 | `zk-media` | Makes pictures smaller. It has been there since December 2026 and isn't part of the switch below |
 
 ## What it saves
@@ -70,7 +70,7 @@ then. The next update switches back to Rust, unless you had switched it off.
 
 | Setting | |
 |---|---|
-| `RUST_AREAS` | `all`; `off`; `none`: in front, but it only passes on; or names with commas between them, one for each file in [`rust/crates/zk-server/src/areas`](../rust/crates/zk-server/src/areas) (`messages,people,servers`). Empty: not decided yet, the next update does. It needs the gateway |
+| `RUST_AREAS` | `all`; `off`; `none`: in front, but it only passes on; or names with commas between them, one for each file in an `areas` folder under [`rust/crates`](../rust/crates) (`messages,people,servers`). Empty: not decided yet, the next update does. It needs the gateway |
 | `COMPOSE_PROFILES` | `gateway` starts the gateway |
 
 - `docker compose logs api | grep zk-server` shows what it says. It runs in the api's

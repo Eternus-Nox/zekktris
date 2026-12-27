@@ -1,7 +1,7 @@
 // What Node makes of the addresses of pictures (apps/api/src/lib/mediaProxyUrl.ts),
-// for the test of crates/zk-server/src/pictures.rs. From apps/api, with
+// for the test of crates/zk-app/src/pictures.rs. From apps/api, with
 // JWT_SECRET, PUBLIC_URL and whatever else src/env.ts wants:
-//   node --import @zekktris/tsconfig/run ../../rust/tools/picture-vectors.mjs ../../rust/crates/zk-server/tests/vectors/pictures.json
+//   node --import @zekktris/tsconfig/run ../../rust/tools/picture-vectors.mjs ../../rust/crates/zk-app/tests/vectors/pictures.json
 import { writeFileSync } from 'node:fs';
 
 const { proxiedImageUrl } = await import(new URL('../../apps/api/src/lib/mediaProxyUrl.ts', import.meta.url).href);

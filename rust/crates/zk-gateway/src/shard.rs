@@ -18,7 +18,7 @@ use crate::presence::People;
 use crate::refresh::Refresh;
 use crate::request::{self, Identify, Request, Resume};
 use crate::signin::Pending;
-use crate::status::may_set_away;
+use zk_core::status::may_set_away;
 use zk_core::time::{ticks_ms, unix_ms};
 use zk_core::token::Claims;
 use crate::views::View;

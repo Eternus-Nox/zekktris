@@ -8,6 +8,7 @@ pub mod log;
 pub mod bus;
 #[macro_use]
 pub mod db;
+pub mod hex;
 pub mod id;
 pub mod js;
 pub mod json;
@@ -15,5 +16,6 @@ pub mod limits;
 pub mod random;
 pub mod redis;
 pub mod settings;
+pub mod status;
 pub mod time;
 pub mod token;

@@ -1,10 +1,10 @@
 // What Node lets people do in made-up servers and their channels, for the tests
-// of crates/zk-server/src/rights.rs. Some of the servers are damaged: roles and
+// of crates/zk-app/src/rights.rs. Some of the servers are damaged: roles and
 // parents that aren't there, threads in a circle.
 //
 // DATABASE_URL has to name an empty database of the current version, and a user
 // who may switch foreign keys off. From apps/api:
-//   node --import @zekktris/tsconfig/run ../../rust/tools/rights-vectors.mjs ../../rust/crates/zk-server/tests/vectors/rights.json
+//   node --import @zekktris/tsconfig/run ../../rust/tools/rights-vectors.mjs ../../rust/crates/zk-app/tests/vectors/rights.json
 import { writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 const api = new URL('../../apps/api/', import.meta.url);
 const require = createRequire(new URL('package.json', api));
 const { default: postgres } = await import(pathToFileURL(require.resolve('postgres')).href);
-const { assertCanManageMember, assertCanManageRole, computeMemberChannelPermissions, computeMemberGuildChannelAccess, computeMemberGuildPermissions, ensureMember, listViewableGuildChannelIds } = await import(new URL('src/services/permissions.ts', api).href);
+const { assertCanManageMember, assertCanManageRole, computeMemberChannelPermissions, computeMemberGuildChannelAccess, computeMemberGuildPermissions, ensureMember, listViewableGuildChannelIds, PARTICIPATION_PERMISSIONS } = await import(new URL('src/services/permissions.ts', api).href);
 const { computeOverrideGrantPermissions } = await import(new URL('src/services/channels.ts', api).href);
 const { Permissions } = await import(new URL('../../packages/shared/src/permissions.ts', api).href);
 
@@ -31,6 +31,12 @@ const position = (from, to) => {
   height = (height * 1_103_515_245 + 12_345) % 2 ** 31;
   return String(from + Math.floor((height / 2 ** 31) * (to - from + 1)));
 };
+// So has who can take a role without being given it.
+let taken = 13;
+const now = (p) => {
+  taken = (taken * 1_103_515_245 + 12_345) % 2 ** 31;
+  return taken / 2 ** 31 < p;
+};
 const some = (from, p) => from.filter(() => chance(p));
 
 let last = 1000n;
@@ -42,7 +48,7 @@ const bits = (p) => {
   return chance(0.03) ? all | 1n : all;
 };
 
-const rows = { guilds: [], roles: [], guild_members: [], member_roles: [], channels: [], permission_overrides: [], dm_recipients: [] };
+const rows = { guilds: [], roles: [], guild_members: [], member_roles: [], channels: [], permission_overrides: [], reaction_roles: [], dm_recipients: [] };
 const gone = '2026-01-01T00:00:00Z';
 const people = Array.from({ length: 5 }, id);
 const asked = [];
@@ -61,6 +67,13 @@ for (let world = 0; world < 40; world++) {
     if (chance(0.85)) rows.guild_members.push({ guild_id: guild, user_id: user });
     if (chance(0.85)) for (const role of some(roles, 0.4)) rows.member_roles.push({ guild_id: guild, user_id: user, role_id: role });
   }
+  const harmless = new Set(roles.filter(() => now(0.6)));
+  const harm = (whose, bits) => String(harmless.has(whose) ? BigInt(bits) & PARTICIPATION_PERMISSIONS : bits);
+  for (const role of rows.roles.filter((r) => roles.includes(r.id))) {
+    role.permissions = harm(role.id, role.permissions);
+    role.self_assignable = now(0.25);
+    if (now(0.5)) rows.reaction_roles.push({ message_id: role.id, emoji: '👍', guild_id: guild, channel_id: guild, role_id: role.id });
+  }
   const channels = [];
   const channel = (type, parent) => {
     const row = { id: id(), type, guild_id: guild, parent_id: parent, deleted_at: chance(0.12) ? gone : null };
@@ -75,7 +88,7 @@ for (let world = 0; world < 40; world++) {
   for (const { id: where } of channels) {
     const targets = [['role', guild], ...roles.map((r) => ['role', r]), ...people.map((p) => ['member', p]), ['member', guild], ['role', people[0]]];
     for (const [target_type, target_id] of some(targets, 0.3)) {
-      rows.permission_overrides.push({ channel_id: where, target_type, target_id, allow: String(bits(0.3)), deny: String(bits(0.4)) });
+      rows.permission_overrides.push({ channel_id: where, target_type, target_id, allow: harm(target_id, bits(0.3)), deny: String(bits(0.4)) });
     }
   }
   asked.push(...channels.map((c) => c.id));
@@ -125,6 +138,7 @@ for (const user of people) {
       grants: Object.fromEntries(await Promise.all(inIt.map(async (c) => [c.id, String(await computeOverrideGrantPermissions({ id: BigInt(c.id), guildId: g, type: c.type, parentId: big(c.parent_id) }, u))]))),
       roles: Object.fromEntries(await Promise.all(roles.map(async (r) => [r, await said(assertCanManageRole(g, u, BigInt(r)))]))),
       people: Object.fromEntries(await Promise.all([...people, String(last)].map(async (p) => [p, await said(assertCanManageMember(g, u, BigInt(p)))]))),
+      banned: Object.fromEntries(await Promise.all([...people, String(last)].map(async (p) => [p, await said(assertCanManageMember(g, u, BigInt(p), true))]))),
     }];
   };
   answers[user] = {

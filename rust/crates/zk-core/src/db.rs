@@ -155,6 +155,21 @@ impl<A: FromRow, B: FromRow> FromRow for (A, B) {
     }
 }
 
+/// What may not be there, from a `LEFT JOIN`. Its first column is an id, and
+/// null if it isn't.
+impl<A: FromRow> FromRow for Option<A> {
+    fn columns() -> impl Iterator<Item = &'static str> {
+        A::columns()
+    }
+    fn read(row: &Row, at: &mut usize) -> Result<Self, Error> {
+        if row.try_get::<_, Option<Id>>(*at)?.is_some() {
+            return A::read(row, at).map(Some);
+        }
+        *at += A::columns().count();
+        Ok(None)
+    }
+}
+
 /// For a statement that answers with nothing but ids.
 impl FromRow for Id {
     fn columns() -> impl Iterator<Item = &'static str> {
@@ -310,6 +325,17 @@ impl Transaction {
         self.connection = None;
         Ok(())
     }
+
+    /// What isn't worth all the rest. If it fails, nothing of it stays, and the
+    /// transaction goes on.
+    pub async fn attempt<T>(&self, work: impl Future<Output = Result<T, Failed>>) -> Result<T, Failed> {
+        self.run(&ATTEMPT, []).await?;
+        let done = work.await;
+        if done.is_err() && self.run(&WITHOUT_IT, []).await.is_ok() {
+            self.failed.store(false, Ordering::Relaxed);
+        }
+        done
+    }
 }
 
 impl Drop for Transaction {
@@ -328,6 +354,8 @@ impl Drop for Transaction {
 const BEGIN: Query = Query { name: "begin", sql: "BEGIN" };
 const COMMIT: Query = Query { name: "commit", sql: "COMMIT" };
 const ROLLBACK: Query = Query { name: "rollback", sql: "ROLLBACK" };
+const ATTEMPT: Query = Query { name: "attempt", sql: "SAVEPOINT attempt" };
+const WITHOUT_IT: Query = Query { name: "go on without it", sql: "ROLLBACK TO SAVEPOINT attempt" };
 
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -817,6 +845,19 @@ mod tests {
         assert_eq!(db.slots[0].busy.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test]
+    async fn reads_what_is_not_there_as_nothing() {
+        let Some(config) = for_tests() else { return };
+        row! {
+            #[derive(Debug, PartialEq)]
+            struct Name { id: Id, name: Option<String> }
+        }
+        let sql = "SELECT a AS id, 'a' AS name, b AS id, 'b' || b AS name, a AS id FROM (VALUES (1::int8, NULL::int8), (2, 3)) x (a, b) ORDER BY a";
+        let rows: Vec<((Name, Option<Name>), Id)> = Db::start(&config, 1).all(&Query { name: "names", sql }, []).await.unwrap();
+        let name = |id, name: &str| Name { id: Id(id), name: Some(name.into()) };
+        assert_eq!(rows, [((name(1, "a"), None), Id(1)), ((name(2, "a"), Some(name(3, "b3"))), Id(2))]);
+    }
+
     /// The API changes the tables while we read them.
     #[tokio::test]
     async fn a_migration_and_our_queries_leave_each_other_alone() {
@@ -986,7 +1027,19 @@ mod tests {
 
         // An error that nobody passed on.
         assert!(fourth.run(&FAIL, []).await.is_err());
+        assert!(fourth.attempt(fourth.run(&MAKE, [])).await.is_err());
         assert_eq!(fourth.commit().await.unwrap_err().query, "commit");
+        // What it can do without.
+        let fifth = db.begin().await.unwrap();
+        for last in [&FAIL, &FAIL, &LOCK] {
+            let tried = async {
+                fifth.run(&MAKE, []).await?;
+                fifth.run(last, []).await
+            };
+            assert_eq!(fifth.attempt(tried).await.is_ok(), last.name == "lock");
+        }
+        assert_eq!(fifth.commit().await, Ok(()));
+        assert!(there().await);
         // The connection of the third breaks in the middle of it.
         third.line.broken.notify_one();
         sleep(Duration::from_millis(20)).await;

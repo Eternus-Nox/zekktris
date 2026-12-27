@@ -5,13 +5,14 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { Agent, request as httpRequest, type ClientRequest } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import postgres from 'postgres';
-import { FakeRedis } from '../test/helpers/fakeRedis';
+import { FakeRedis, type Trouble } from '../test/helpers/fakeRedis';
 import { parse, type Json } from './json';
 import { authority, PostOffice, settings } from './post-office';
 
@@ -59,8 +60,8 @@ export interface RowChange {
   row: Record<string, Json> | null;
   /** The columns that are not what they were. */
   changed: string[];
-  /** It wasn't there before. */
-  made: boolean;
+  /** Null: it wasn't there. */
+  before: Record<string, Json> | null;
 }
 
 export interface Effects {
@@ -69,7 +70,7 @@ export interface Effects {
   redis: Map<string, { value: string | string[]; msLeft: number | null } | null>;
   /** What is in the new ones, in short. And which of a world's own are gone. */
   files: string[];
-  /** Notifications, as Apple, Google and the browsers got them. */
+  /** Notifications, as Apple, Google and the browsers got them, and mails. */
   letters: PostOffice['letters'];
   complaints: string[];
 }
@@ -166,6 +167,8 @@ export class Side {
     // Old attachments have their keys (services/cdnRekey.ts): that job would
     // begin in the middle of a story.
     await side.sql`INSERT INTO instance_settings (key, value) VALUES ('cdn.attachment_rekey_v1.covered_below', ${'9223372036854775807'})`;
+    // A story asks more in a second than a person writes in a minute.
+    await side.sql`UPDATE security_config SET spam_enabled = false`;
     await side.keepLog();
     return side;
   }
@@ -179,9 +182,13 @@ export class Side {
 
   /** `coverage`: a folder that gets, at the end, what was carried out. */
   async start(env: Record<string, string>, coverage?: string): Promise<void> {
+    const media = this.program.env.ZK_MEDIA ?? join(this.program.dir, '../../rust/target/release/zk-media');
+    if (!existsSync(media)) throw new Error(`${media} is missing. Without it pictures stay as they came, on both sides, and nothing differs.`);
     this.port ||= await freePorts();
     // Nobody leads, so no job writes in the middle of a story.
     this.redis.call('SET', 'zekktris:cluster:leader', 'the twin run');
+    // The numbers of a process that was here before (`isReady`).
+    for (const key of this.redis.contents().keys()) if (key.startsWith('zekktris:cluster:worker:')) this.redis.call('DEL', key);
     const astray = pathToFileURL(join(import.meta.dirname, 'lead-astray.ts')).href;
     const child = spawn(process.execPath, ['--import', '@zekktris/tsconfig/run', '--import', astray, 'src/index.ts'], {
       cwd: this.program.dir,
@@ -195,9 +202,14 @@ export class Side {
         UPLOAD_DIR: this.uploads,
         ZK_STAND_IN: this.office.address,
         LIVEKIT_HTTP_URL: this.office.livekitUrl,
+        // Without SMTP_FROM no mail is sent: a story can have that.
+        SMTP_HOST: '127.0.0.1',
+        SMTP_PORT: String(this.office.mailPort),
         NODE_EXTRA_CA_CERTS: this.trusted,
         // Or an id made on one side could be, by chance, one of the other's.
         WORKER_ID: this.name === 'A' ? '1' : '2',
+        // Several runs share one Postgres.
+        DB_POOL_MAX: '8',
         // There is no limit for films by itself.
         MAX_VIDEO_UPLOAD_SIZE_MB: '2',
         ...settings,
@@ -267,13 +279,14 @@ export class Side {
 
   // ── Asking ─────────────────────────────────────────────────────────────
 
-  send({ method, path, headers, body }: Request): Promise<Answer> {
+  /** `behind`: straight to the Node behind a zk-server, as if that weren't there. */
+  send({ method, path, headers, body }: Request, behind = false): Promise<Answer> {
     const began = performance.now();
     return new Promise((resolve) => {
       const nothing = (error: NodeJS.ErrnoException) =>
         resolve({ status: 0, headers: {}, body: Buffer.from(error.code ?? error.message), json: undefined, ms: performance.now() - began });
       const request = httpRequest(
-        { host: '127.0.0.1', port: this.port, agent: this.agent, method, path, headers },
+        { host: '127.0.0.1', port: this.port + (behind ? 1 : 0), agent: this.agent, method, path, headers },
         (response) => {
           const parts: Buffer[] = [];
           response.on('data', (part: Buffer) => parts.push(part));
@@ -364,19 +377,29 @@ export class Side {
     const whom = ({ to, path, device }: PostOffice['letters'][number]) => `${to}${path}${device ?? ''}`;
     const letters = this.office.letters.slice(this.lettersRead).sort((a, b) => whom(a).localeCompare(whom(b)));
     this.lettersRead = this.office.letters.length;
-    const complaints = this.output.slice(this.outputRead).filter((line) => /"level":"error"|^\S*Error:/.test(line));
+    // "http" and "app error" only repeat an answer, and "aborted" says that
+    // somebody has hung up.
+    const complaints = this.output.slice(this.outputRead).filter((line) => /"level":"error"|^\S*Error:/.test(line) && !/"msg":"(http|app error)"|"message":"aborted"/.test(line));
     this.outputRead = this.output.length;
     return { events: byPerson(events), rows, redis, files: newFiles.sort(), letters, complaints };
   }
 
-  /** Every file and folder there is now. Some may go while we look. */
+  /** Every file and folder there is now. Some may go while we look, and those of
+   *  an upload that was refused go right after the answer: they get a second. */
   private async stored(): Promise<Set<string>> {
-    for (;;) {
+    for (let tries = 1; ; tries++) {
       try {
-        return new Set(await readdir(this.uploads, { recursive: true }));
+        const found = await readdir(this.uploads, { recursive: true, withFileTypes: true });
+        const all = found.map((one) => ({ isFolder: one.isDirectory(), path: relative(this.uploads, join(one.parentPath, one.name)) }));
+        const isGoing = all.some(({ path, isFolder }) => {
+          if (this.filesBefore.has(path)) return false;
+          return isFolder ? !all.some((other) => other.path.startsWith(`${path}/`)) : basename(path) === 'upload';
+        });
+        if (!isGoing || tries > 40) return new Set(all.map(({ path }) => path));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
+      await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }
 
@@ -391,6 +414,11 @@ export class Side {
       for (let at = file; at !== '.'; at = dirname(at)) this.placed.add(at);
     }
     this.filesBefore = await this.stored();
+    const guildOf = new Map(tables.get('channels')?.map((row) => [row.id, row.guild_id]));
+    for (const { channel_id, user_id } of [...(tables.get('voice_states') ?? []), ...(tables.get('stage_participants') ?? [])]) {
+      const guild = guildOf.get(channel_id);
+      this.office.enter(guild ? `g${guild}-c${channel_id}` : `dm-c${channel_id}`, String(user_id));
+    }
     await this.unseen(async (tx) => {
       for (const [table, rows] of tables) {
         // Whoever leaves a column out gets its default, so by columns.
@@ -410,6 +438,20 @@ export class Side {
     for (const key of this.redis.contents().keys()) if (names.test(key)) this.redis.call('DEL', key);
     this.redisBefore = this.redis.contents();
     this.redisReadAt = Date.now();
+  }
+
+  /** From now on Redis has only an error for commands with such a name in them. */
+  redisRefuses(names: RegExp | null): void {
+    this.trouble(names, { error: 'ERR no, for a try' });
+  }
+
+  /** From now on it takes its time for them. */
+  redisIsSlow(names: RegExp | null): void {
+    this.trouble(names, { delayMs: 20 });
+  }
+
+  private trouble(names: RegExp | null, trouble: Trouble): void {
+    this.redis.trouble = names && ((command) => (command.some((part) => names.test(part)) ? trouble : undefined));
   }
 
   async unseen(change: (tx: postgres.TransactionSql) => Promise<unknown>): Promise<void> {
@@ -451,6 +493,8 @@ export class Side {
     const rows = new Map<string, { table: string; key: string[]; before: Record<string, Json> | null; row: RowChange['row'] }>();
     for (const { table, ...entry } of log) {
       const [old, row] = [entry.old, entry.new].map((text) => text && (parse(text) as Record<string, Json>)) as [RowChange['row'], RowChange['row']];
+      // Nobody ever reads this one, and Node writes it with every message.
+      if (table === 'dm_streaks') for (const one of [old, row]) delete one?.updated_at;
       const key = this.primaryKeys.get(table)!.map((column) => String((row ?? old)![column]));
       const name = JSON.stringify([table, ...key]);
       rows.set(name, { table, key, before: rows.has(name) ? rows.get(name)!.before : old, row });
@@ -459,7 +503,7 @@ export class Side {
     return [...rows.values()].flatMap(({ table, key, before, row }) => {
       if (!before && !row) return []; // Made and gone again.
       const changed = Object.keys(row ?? before!).filter((column) => !same(before?.[column], row?.[column]));
-      return changed.length ? [{ table, key, row, changed, made: before === null }] : [];
+      return changed.length ? [{ table, key, row, changed, before }] : [];
     });
   }
 }
@@ -485,17 +529,20 @@ async function inShort(file: string): Promise<string> {
 
 const given = new Set<number>();
 
-/** One, and the next one too: that is Node's when zk-server is in front. */
+/** One, and the next one too: that is Node's when zk-server is in front. Two
+ *  runs that begin at the same moment must not find the same: one of them would
+ *  talk to the other's server. */
 async function freePorts(): Promise<number> {
-  for (;;) {
-    const first = createServer().listen(0, '127.0.0.1');
-    await once(first, 'listening');
-    const { port } = first.address() as AddressInfo;
-    const next = createServer().listen(port + 1, '127.0.0.1');
-    const both = await once(next, 'listening').then(() => true, () => false);
-    for (const server of both ? [first, next] : [first]) await once(server.close(), 'close');
-    if (!both || given.has(port) || given.has(port + 1)) continue;
-    given.add(port).add(port + 1);
-    return port;
+  for (let port = 20_000 + (process.pid % 2000) * 10; ; port += 2) {
+    if (given.has(port)) continue;
+    given.add(port);
+    if ((await isFree(port)) && (await isFree(port + 1))) return port;
   }
+}
+
+async function isFree(port: number): Promise<boolean> {
+  const server = createServer().listen(port, '127.0.0.1');
+  const free = await once(server, 'listening').then(() => true, () => false);
+  if (free) await once(server.close(), 'close');
+  return free;
 }

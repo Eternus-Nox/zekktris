@@ -1,6 +1,6 @@
 // What Node reads in forms with files, good ones and odd ones, for the tests of
-// crates/zk-server/src/form.rs. From apps/api:
-//   node --import @zekktris/tsconfig/run ../../rust/tools/form-vectors.mjs [how many at random] [seed] > ../../rust/crates/zk-server/tests/vectors/forms.json
+// crates/zk-app/src/form.rs. From apps/api:
+//   node --import @zekktris/tsconfig/run ../../rust/tools/form-vectors.mjs [how many at random] [seed] > ../../rust/crates/zk-app/tests/vectors/forms.json
 //
 // Left out is what Rust does in another way: one part that has to be mended
 // changes how Node reads bare words in the others, base64 inside a part, and a

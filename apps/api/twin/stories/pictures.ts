@@ -5,7 +5,7 @@ import type { Options, Story } from '../twin';
 import { KEY, type Person, type Town, type World } from '../world';
 import { clerk, everyone, made } from './small-changes-of-servers';
 
-const MB = 1024 * 1024;
+export const MB = 1024 * 1024;
 const small = png(20, 30, scene);
 const PNG = 'image/png';
 
@@ -51,7 +51,7 @@ export function overflowing(file: Buffer, width: number, height: number): Buffer
 export const TIFF = Buffer.from('II*\0\x08\0\0\0\x02\0\0\x01\x03\0\x01\0\0\0\x14\0\0\0\x01\x01\x03\0\x01\0\0\0\x1e\0\0\0\0\0\0\0', 'latin1');
 
 /** What people have on their phones, and what others make up. */
-const FILES: Array<[name: string, file: Buffer]> = [
+export const FILES: Array<[name: string, file: Buffer]> = [
   ['large.png', png(1300, 900, scene)],
   ['see-through.png', png(700, 200, (x, y) => [x & 255, y & 255, 7, x & 128 ? 255 : 90])],
   ['wide.png', png(3000, 20, scene)],

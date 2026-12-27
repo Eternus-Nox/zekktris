@@ -34,7 +34,6 @@ mod request;
 mod shard;
 mod signin;
 mod start;
-mod status;
 mod views;
 mod ws;
 

@@ -1,6 +1,6 @@
 // How large Node takes pictures to be, whole ones, cut off ones and damaged
-// ones, for the tests of crates/zk-server/src/image.rs. From apps/api:
-//   node --import @zekktris/tsconfig/run ../../rust/tools/header-vectors.mjs [how many at random] [seed] > ../../rust/crates/zk-server/tests/vectors/headers.json
+// ones, for the tests of crates/zk-app/src/image.rs. From apps/api:
+//   node --import @zekktris/tsconfig/run ../../rust/tools/header-vectors.mjs [how many at random] [seed] > ../../rust/crates/zk-app/tests/vectors/headers.json
 const api = new URL('../../apps/api/', import.meta.url);
 const { readImageHeader } = await import(new URL('src/lib/imageHeader.ts', api).href);
 

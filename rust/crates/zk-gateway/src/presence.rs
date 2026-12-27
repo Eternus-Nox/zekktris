@@ -33,7 +33,7 @@ use crate::leavers::{LIST, Leavers, Verdict};
 use crate::person;
 use zk_core::redis::{Commands, Reply};
 use crate::shard::Shard;
-use crate::status::{Counts, Decision, Hold, Occasion, Row, STALE_MS, Status, Tally, decide, sum};
+use zk_core::status::{Counts, Decision, Hold, Occasion, Row, STALE_MS, Status, Tally, decide, sum};
 use zk_core::time::{iso, ticks_ms, unix_ms};
 use ahash::{AHashMap, AHashSet};
 use std::cell::{Cell, RefCell};

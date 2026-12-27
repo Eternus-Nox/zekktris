@@ -1,6 +1,6 @@
-// What Node makes of names, for the tests of crates/zk-server/src/names.rs and
+// What Node makes of names, for the tests of crates/zk-app/src/names.rs and
 // words.rs. In apps/api:
-//   node --import @zekktris/tsconfig/run ../../rust/tools/name-vectors.mjs ../../rust/crates/zk-server/tests/vectors/names.json
+//   node --import @zekktris/tsconfig/run ../../rust/tools/name-vectors.mjs ../../rust/crates/zk-app/tests/vectors/names.json
 import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';

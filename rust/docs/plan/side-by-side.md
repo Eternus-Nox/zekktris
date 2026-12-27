@@ -50,7 +50,7 @@ program.** Of the caches in memory none is dangerous; the worst is 30 seconds la
 | Migrations, run by Node at every start, before it answers | `startup-checks.ts:150-160`, `packages/db/src/migrate.ts` | once | – | `zk-server` never serves on a schema it was not built for. `update.sh:285` starts the new api first: from then until the new `zk-server` starts, the **old** one runs on the new schema | In `update.sh`: stop `zk-server`, start the api, wait until it is healthy, start `zk-server`. Meanwhile Caddy sends everything to Node. `zk-server` compares the newest row of `drizzle.__drizzle_migrations` with the one `tables.rs` was made from; if they differ it passes everything to Node and says so in the log |
 | Work at every start: first admin, default word list, fitting old pictures (after 3 min), re-key of old files (after 30 s), probe file in the upload folder, listing people in voice | `index.ts:54,65,671,741`, `bootstrap-admin.ts:60`, `services/gatewayJobs.ts:284`, `startup-checks.ts:226` | once | – | Rust does none of it | Stays in Node to the last wave. Write it down there: the plan's wave 7 names only "the jobs" |
 | Settings read once at start | `env.ts:616` | split | all | Both programs run with the same `.env`. If only one container was recreated after a change, tokens, signatures and encrypted fields don't fit each other | One shared block of variables in `docker-compose.yml` for both services. Both write a hash of the settings they share to Redis at start; `scripts/doctor.sh` compares |
-| Secrets turned into keys once: access and intent tokens, refresh hash, media-proxy signature, call-decline token, handle of a guardian invite, field encryption | `auth/tokens.ts:30-37,196`, `lib/mediaProxyUrl.ts:42-51`, `auth/callDeclineToken.ts:37-57`, `services/supervision.ts:101-117`, `lib/fieldCrypto.ts:51-55` | same | sign-in on every route; `GET /media-proxy`, `/unfurl` and every message with a preview; `POST /call-decline`; `/family/me` | What one signs the other accepts. A message list from Rust carries media-proxy addresses that Node answers | Test vectors made by Node, checked by Rust, before wave 1 (tokens, media-proxy) and before the others move |
+| Secrets turned into keys once: access and intent tokens, refresh hash, media-proxy signature, call-decline token, handle of a guardian invite, field encryption | `auth/tokens.ts:30-37,196`, `lib/mediaProxyUrl.ts:42-51`, `auth/callDeclineToken.ts:37-57`, `services/supervision.ts:122-128`, `lib/fieldCrypto.ts:51-55` | same | sign-in on every route; `GET /media-proxy`, `/unfurl` and every message with a preview; `POST /call-decline`; `/family/me` | What one signs the other accepts. A message list from Rust carries media-proxy addresses that Node answers | Test vectors made by Node, checked by Rust, before wave 1 (tokens, media-proxy) and before the others move |
 | Stop: Node gives itself 10 s, then exits; work after an answer is not waited for | `index.ts:746-836` | split | – | Requests passed on by Rust end when Node goes, as they do today | Stop order: `zk-server` first (Caddy goes to Node), then Node. `scripts/restore.sh:236` stops only `api`: it has to stop `zk-server` too, or Rust writes into the database that is being replaced, and its open transactions hold up `pg_restore --clean` |
 | `isUniqueViolation`, error texts, access log: no state | `db.ts:46`, `middleware/index.ts` | harmless | – | A passed-on request appears in two logs | `zk-server` sets `X-Request-Id` if there is none; Node takes it over (`middleware/index.ts:46`) |
 
@@ -116,10 +116,10 @@ than its routes.
 | Messages listed, message acknowledged (DM) | `routes/messages.ts:1894,2977` | "read" stamps, `MESSAGE_VIEWED` | publisher |
 | Vote in a poll | `routes/messages.ts:3546` | achievements of the author | |
 | Timer of a DM changed | `routes/dms.ts:393` | achievements, not throttled | |
-| Friends: request, accept | `routes/users.ts:1915`, `services/supervision.ts:1275`, `services/relationships.ts:311` | push; achievements of both | |
+| Friends: request, accept | `routes/users.ts:1915`, `services/supervision.ts:1303`, `services/relationships.ts:311` | push; achievements of both | |
 | Profile saved, 2FA or passkey added | `routes/users.ts:506`, `services/twoFactor.ts:364`, `routes/auth.ts:1931` | achievements, not throttled | |
 | Voice joined, left | `routes/voice.ts:201`, `services/voice.ts:187,189,699,701` | ring (VoIP, push), `VOICE_STATE_UPDATE` straight to the other person, time counters, achievements | |
-| Sign-up, password forgotten or reset, address changed, guardian invited | `routes/auth.ts:232,1235`, `services/passwordReset.ts:216`, `services/accountChanges.ts:188,464`, `services/supervision.ts:444` | mail. For "forgotten" the delay is on purpose: the time of the answer must not tell whether the account exists | mail |
+| Sign-up, password forgotten or reset, address changed, guardian invited | `routes/auth.ts:232,1235`, `services/passwordReset.ts:216`, `services/accountChanges.ts:188,464`, `services/supervision.ts:467` | mail. For "forgotten" the delay is on purpose: the time of the answer must not tell whether the account exists | mail |
 | Token renewed after a lost answer | `routes/auth.ts:913` | counts, maybe a security event | Redis |
 | Picture replaced | `routes/users.ts:449,455,2100,2154`, `routes/guilds.ts:850,906,2982`, `services/guilds.ts:296,302`, `services/webhooks.ts:239,288` | deletes the old file | upload folder |
 | Server rules removed | `services/guilds.ts:321` | `GUILD_MEMBER_UPDATE` per member | |
@@ -165,7 +165,7 @@ under `zekktris:ratelimit:<name>:<key>` by one small script (`:57`). Mark: **sam
 |---|---|---|---|
 | Name, count, window, key | `lib/rateLimit.ts:57-64,118-140` | Rust uses the same name and window, or both count separately and a person gets twice as much | List the names once: a test reads them out of the TypeScript and compares with the Rust table |
 | Key of an address: IPv6 counts by /64 | `lib/request.ts:90-104` | The gateway's version (`zk-gateway/src/limits.rs:40-52`) also unwraps IPv4 written as IPv6. For the shared limiters both must write the same key | One function in `zk-core`, the test cases from Node |
-| Shared by routes of different areas | `spot-picture` (avatar, banner, server icon and banner, webhook avatar: waves 3, 5, 6), `step-up-verify` (9 routes in `auth.ts` and `users.ts`) | nothing: Redis holds it | – |
+| Shared by routes of different areas | `spot-picture` (avatar, banner, server icon and banner, webhook avatar: waves 3, 5, 6), `step-up-verify` (9 routes in `auth.ts` and `users.ts`), `friend-request` and `guild-join` (a guardian's yes counts for the child) | nothing: Redis holds it | – |
 | Redis away: everything is allowed | `lib/rateLimit.ts:128-134` | same in Rust; a timeout of 1 s | – |
 | Reset after a sign-in | `lib/rateLimit.ts:160` (`login-email`) | `DEL` of the same key | – |
 
@@ -186,11 +186,11 @@ lanes (G), number of preview images fetched at once (E). Slowmode is in Postgres
 | Compiled word lists of AutoMod; owner of a bot | `services/automod.ts:416,525,527` | harmless | same | – ("neither ever changes", `:415`) | Rust: compile per rule, keep by `rule id + updated_at`, or not at all |
 | Who can see a channel, 30 s | `services/permissions.ts:553-598` | harmless | `POST …/messages`, only for notifications | – | Goes with push |
 | Upload limits by perk tier, 30 s | `services/monetization.ts:124-160`, emptied at `:188` | split | read by 12 upload routes and `GET /instance/monetization`; written by `PUT /admin/monetization` | After a change the other program allows the old size for 30 s, and the admin page can show the old value back | Rust reads the eleven rows each time (one query by key). `GET /instance/monetization` stays with the program that has `PUT /admin/monetization` |
-| Children under supervision, 15 s | `services/supervision.ts:1388-1410` | harmless | send, edit, pet rename | A new link is scanned up to 15 s late, as today | – |
+| Children under supervision, 15 s | `services/supervision.ts:1418-1440` | harmless | send, edit, pet rename | A new link is scanned up to 15 s late, as today | – |
 | Achievements at most once a minute per person | `services/achievements.ts:1377-1394` | harmless | 9 routes, the drain | One more computation a minute, same result (primary key) | Leave it to Node through the set (C) |
 | "Say it once" for the log: muted webhook, AutoMod out of time, Redis away, missing key | `services/webhooks.ts:342`, `services/automod.ts:638`, `gateway/presence.ts:317`, `lib/fieldCrypto.ts:56` | harmless | – | – | – |
 | Link previews: cache in Redis `zekktris:embed:v1:<sha256>`, 6 h / 10 min; and "being fetched now" in memory | `services/embedCache.ts:33-72,99-150` | same / harmless | send, edit, `GET /unfurl` | Same JSON in the cache, same key. Two programs may fetch a page twice | – |
-| Preview pictures: 48 MB in memory, 16 at once | `services/mediaProxy.ts:37-40,226-228` | harmless | `GET /media-proxy` | A copy in each program. **48 MB does not fit the plan's target of 60 MB for everything** | In Rust: files in a temporary folder, or 8 MB |
+| Preview pictures: 48 MB in memory, 16 at once | `services/mediaProxy.ts:37-40,226-228` | harmless | `GET /media-proxy` | A copy in each program. **48 MB does not fit the plan's target of 60 MB for everything** | In Rust: 16 MB. Each app keeps them for a week |
 | Sending twice is one message (nonce) | `services/messages.ts:649-669`, `routes/messages.ts:741-812` | same | `POST …/messages` | Unique index in Postgres, nothing in memory. If Rust dies after the commit and the app tries again at Node, Node finds the row | Rust stores the nonce and follows the same steps, `withdrawUnsent` included (`routes/messages.ts:1128`) |
 | Two functions insert messages. `createMessage`: send, forum post, webhook post, scheduled messages. `createSystemMessage`: 14 routes (calls, joins, pets, DM timer) and the streak and pet jobs | `services/messages.ts:538,615,857` | – | five areas | Once one of them is in Rust it exists twice for months: number, read marker, mention badges, expiry. Every fix has to be made twice | Accept. A note at the top of both |
 
@@ -209,7 +209,7 @@ fallback: a value written by Rust is read by Node a second later.
 | How often a session needed that: `zekktris:refreshreplaycount:<session>` | `auth/refresh-replay.ts:67,332,538` | same | same | Same script, same threshold | – |
 | Two tabs renew at the same instant: the loser waits 50 ms for the winner's token | `routes/auth.ts:1003-1007` | order | same | Works over two programs, because the token is in Redis | – |
 | Sign-in with another device: four key families, the request as JSON | `auth/device-login-store.ts:91-94,551,565,650` | same | 5 device-login routes | Same field names; a field left out must read as Node expects it | JSON written by Node as a test case |
-| Sign-in by code, passkey challenge | `auth/quick-login-store.ts:23-24,99-121`, `auth/webauthn-challenges.ts:24-65` | same | 2 and 4 routes | `GETDEL`; challenge fails closed | – |
+| Sign-in by code, passkey challenge | `auth/quick-login-store.ts:26-27,105-133`, `auth/webauthn-challenges.ts:24-65` | same | 2 and 4 routes | `GETDEL`; challenge fails closed | – |
 | Hash for unknown addresses, computed once at start | `routes/auth.ts:766-774` | harmless | `POST /auth/login` | Rust needs one too, with the same cost, or the time of the answer tells who has an account | At start, not at the first request |
 | Status after a change: `presence().recompute`, a queue per person in memory, compare-and-set in the row | `gateway/presence.ts:277,404-412,927` | split | `PATCH /users/@me` with `status`, `POST /auth/disconnect-beacon` | A program without connections must not conclude "offline" when Redis fails (`holdsConnections: false`), and must have Redis ready first | The Rust gateway has the whole computation (`presence.rs`, `status.rs`): put it in `zk-core`. Until then `PATCH /users/@me` stays in Node |
 | Closing connections: ban, password, sessions, deletion | `gateway/dispatch.ts:1354,1383` | same | 9 routes | One signal each. Nothing local to do in Rust | – |
@@ -260,17 +260,29 @@ no error. It simply stops protecting, and only when both work on the same thing 
 | Order of channels | `hashtextextended('channel-layout:<guild id>', 0)` | `services/channels.ts:214` |
 | Number of AutoMod rules | `hashtextextended('automod-rules:<guild id>', 0)` | `services/automod.ts:115` |
 | Scheduled messages of a person | `hashtextextended('scheduled-messages:<user id>', 0)` | `services/scheduledMessages.ts:99` |
+| Number of watched words of a child | `hashtextextended('watch-words:<child>', 0)` | `services/supervision.ts:1405` |
 | Change of address | `hashtextextended('email-change:<user id>', 0)` | `services/accountChanges.ts:228` |
-| Guardians, children | `hashtext('supchild:<id>')`, **then** `hashtext('supparent:<id>')` | `services/supervision.ts:258-259,495-496` |
+| Guardians, children | `hashtext('supchild:<id>')`, **then** `hashtext('supparent:<id>')` | `services/supervision.ts:281-282,513-514` |
+| Asking to be somebody's guardian, or for one | `hashtextextended('suplink:<lower id>:<higher id>', 0)`, before the guardian's row | `services/supervision.ts:261` |
 | Stored file | `hashtextextended('cdnfile:<id>', 0)` | `services/uploads.ts:138` |
 | Re-key job | `pg_try_…(hashtextextended('zekktris:cdn-attachment-rekey', 0))` | `services/cdnRekey.ts:84,414` |
 
-Row locks whose order matters: account before its sessions, tokens and addresses
-(`routes/auth.ts:1609`, `services/purge.ts:270-285`); relationships, memberships and roles before the
-account when it is deleted (`services/purge.ts:256-268`); pet lock before the two `users` rows
+Row locks whose order matters: account before its sessions, tokens, addresses and what it asks its
+guardians for (`routes/auth.ts:1609`, `services/purge.ts:370-445`); relationships, memberships and roles
+before the account when it is deleted (`services/purge.ts:353-359`), but after it with a bot, whose row
+really goes (`services/bots.ts:187`); pet lock before the two `users` rows
 (`services/pets.ts:654-662`); member row before its roles (`services/members.ts:328-343,435`); channel
 row `FOR NO KEY UPDATE`, not `FOR UPDATE`, before the newest message is worked out
 (`services/messages.ts:1295-1320`); read markers with `SKIP LOCKED` (`services/readStates.ts:275`).
+
+A row that names an account waits for the deletion of that account, and would then stay with someone who
+is gone: a new member, a friend request, a link to a guardian. Whoever writes one looks right after it,
+in the same transaction, whether the account is still there (`services/tombstones.ts`,
+`must_still_be_there` in `zk-app`). Not before it: that would be a new order of locks.
+
+Two friends whose accounts go at the same moment each have a row that the other one waits for. Another
+order would clash with somebody who blocks the account, so the deletion is done again when Postgres
+takes it back (`despiteDeadlocks`).
 
 Simplest way: `zk-core` has one file `locks.rs` with a function per row of this table and nobody writes
 `pg_advisory` anywhere else. A test reads the expressions out of the TypeScript and compares the
@@ -315,6 +327,7 @@ at the same time.
 | Old sessions, dropped push endpoints | 24 h | `:171` | fine |
 | Inactive accounts are deleted | 24 h | `:187`, `services/inactivitySweep.ts:61` | fine |
 | Guardian links at 18 | 24 h | `:337` | fine |
+| Links in which a bot is the guardian, from before there could be none | once, 5 min after the start | `:368`, `services/supervisionAgeSweep.ts` | fine; can go after a release |
 | Compression of old pictures | 24 h | `:289` | fine (lock per file) |
 | Old files expire | 24 h | `:723`, `services/uploads.ts:1245` | twice the work |
 | Old pictures are fitted | once, 3 min after the start | `:671` | twice the work |
@@ -363,7 +376,7 @@ Rust has to match all of it (`rust/crates/zk-gateway` does already for the lines
 | `zekktris:refreshreplay:<hash>` | hash `v`, `n`, 120 s | `POST /auth/refresh` |
 | `zekktris:refreshreplaycount:<session>` | set, 6 h | same |
 | `zekktris:devicelogin:req:` / `uc:` / `term:` / `poll:` | JSON 300 s / hash 300 s / text 60 s / `<ms>:<seconds>`, rest of the request | device sign-in |
-| `zekktris:quicklogin:code:` / `user:` | text, 90 s | sign-in by code |
+| `zekktris:quicklogin:code:` / `user:` | `<user>:<session>` / the code, 90 s | sign-in by code |
 | `zekktris:webauthn:challenge:<id>` | text, 120 s | passkeys |
 | `zekktris:embed:v1:<sha256 of the address, base64url>` | JSON or `null`, 6 h / 10 min | link previews |
 
@@ -374,7 +387,7 @@ Rust has to match all of it (`rust/crates/zk-gateway` does already for the lines
 Eleven places have a version in memory for that case: the bus (`index.ts:82`), worker number 0 and
 "always leader" (`cluster.ts:148,191`), limits (`lib/rateLimit.ts:76`), ended sessions
 (`auth/session-blacklist.ts:130`), refresh replay (`auth/refresh-replay.ts:400`), device, code and passkey
-sign-in (`auth/device-login-store.ts:651`, `quick-login-store.ts:125`, `webauthn-challenges.ts:68`), link
+sign-in (`auth/device-login-store.ts:651`, `quick-login-store.ts:140`, `webauthn-challenges.ts:68`), link
 previews (`services/embedCache.ts:61`), presence (`gateway/presence.ts:911`), the jobs for the gateway
 (`services/gatewayJobs.ts:323`).
 
@@ -463,7 +476,7 @@ written out; locks in Node's order; jobs in Node until late; `later()`; nothing 
    single Node goes on delivering events without it.
 
 8. **60 MB for API and gateway together** and the 48 MB of preview pictures that Node keeps in memory
-   (`services/mediaProxy.ts:39`) don't go together. Files, or 8 MB.
+   (`services/mediaProxy.ts:39`) don't go together. It is 16 MB in Rust.
 
 9. **What only Node does and no wave names:** migrations, the first admin, the default word list, two
    one-time picture jobs, the checks at start, six commands for the owner, of which `install.sh` and

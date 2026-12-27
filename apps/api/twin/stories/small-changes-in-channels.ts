@@ -2,15 +2,15 @@ import type { Json } from '../json';
 import type { Story } from '../twin';
 import type { Person, Town, World } from '../world';
 
-const said = (world: World, channel: string) =>
+export const said = (world: World, channel: string) =>
   (world.tables.get('messages') ?? []).filter((row) => row.channel_id === channel).map((row) => row.id as string).sort();
 
 const inServer = ({ channels, thread, threads, area }: Town) => [...Object.values(channels), thread, ...Object.values(threads), area];
-const places = (town: Town) => [...inServer(town), ...Object.values(town.dms)];
+export const places = (town: Town) => [...inServer(town), ...Object.values(town.dms)];
 /** Those who may the least go first: what they are refused is still there for the rest. */
 const everyone = (town: Town) => [...town.everyone, ...Object.values(town.family)].toReversed();
 
-const EMOJI = ['👍', 'é', 'z', '👍👍', 'x'.repeat(64), 'x'.repeat(65), `é${'x'.repeat(62)}`, `é${'x'.repeat(63)}`, 'é'.repeat(40), '%', 'a/b', '.', '..', '%2e%2e', ' ', '+', '\u0000', ':wave:12', 'a?b', 'a;b', '1.5'];
+export const EMOJI = ['👍', 'é', 'z', '👍👍', 'x'.repeat(64), 'x'.repeat(65), `é${'x'.repeat(62)}`, `é${'x'.repeat(63)}`, 'é'.repeat(40), '%', 'a/b', '.', '..', '%2e%2e', ' ', '+', '\u0000', ':wave:12', 'a?b', 'a;b', '1.5'];
 
 /** What was written a moment ago can be taken back. */
 function justNow(world: World, channel: string, by: Person | null, more: { [column: string]: Json } = {}): string {

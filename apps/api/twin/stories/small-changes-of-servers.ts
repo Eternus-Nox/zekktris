@@ -8,9 +8,9 @@ export const made = (world: World, table: string, column: string, of: string) =>
 export const clerk = (town: Town, right: string) => town.clerks.find((one) => one.name === right)!;
 /** Whom a story has put into the town itself. */
 export const someone = (world: World, name: string): Person => {
-  const { id } = world.tables.get('users')!.find((one) => one.username === `${name}_${world.number}`)! as { id: string };
+  const { id, email } = world.tables.get('users')!.find((one) => one.username === `${name}_${world.number}`)! as { id: string; email: string };
   const session = String(world.tables.get('sessions')!.find((one) => one.user_id === id)!.id);
-  return { id, name, session, token: `Bearer ${world.token(id, session)}` };
+  return { id, name, email, session, token: `Bearer ${world.token(id, session)}` };
 };
 /** From now, not from when the run began. */
 const soon = (ms: number) => new Date(Date.now() + ms).toISOString();

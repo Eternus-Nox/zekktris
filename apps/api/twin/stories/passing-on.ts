@@ -66,7 +66,9 @@ const givenUp: Story = {
   async tell({ post, get, town }) {
     const to = `/channels/${town.channels.general}/messages`;
     for (const chunked of [false, true]) {
-      await post(town.nick, to, undefined, file(40 * MB, { chunked, stopAt: 5 * MB, field: 'files[0]' }));
+      const some = file(40 * MB, { chunked, stopAt: 5 * MB, field: 'files[0]' });
+      await post(town.nick, to, undefined, some);
+      await post(town.stan, '/admin/backup/restore', undefined, some);
     }
     await get(town.nick, `${to}?limit=2`);
   },

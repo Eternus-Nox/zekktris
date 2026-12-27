@@ -17,7 +17,7 @@
 use crate::bus::{Audience, Event, OwnStatus};
 use crate::frame::{Shared, SharedFrame};
 use crate::replay::Replay;
-use crate::status::{Counts, Window};
+use zk_core::status::{Counts, Window};
 use crate::views::View;
 use ahash::{AHashMap, AHashSet};
 

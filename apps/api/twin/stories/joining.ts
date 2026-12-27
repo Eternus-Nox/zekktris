@@ -9,10 +9,10 @@ const MINUTE = 60_000;
 const everybody = (town: Town) => [...everyone(town), ...Object.values(town.family)];
 const row = (world: World, table: string, id: string) => world.tables.get(table)!.find((one) => one.id === id)!;
 /** Servers of stan, by name, that each ask something else of whoever comes. */
-const servers = (world: World) => Object.fromEntries(world.tables.get('guilds')!.filter((one) => String(one.name).startsWith('The ')).map((one) => [String(one.name).slice(4), String(one.id)]));
-const codeOf = (world: World, name: string) => `${name}-${world.number}`;
+export const servers = (world: World) => Object.fromEntries(world.tables.get('guilds')!.filter((one) => String(one.name).startsWith('The ')).map((one) => [String(one.name).slice(4), String(one.id)]));
+export const codeOf = (world: World, name: string) => `${name}-${world.number}`;
 
-function open(world: World, town: Town): void {
+export function open(world: World, town: Town): void {
   const { stan, kid, bea, family } = town;
   const server = (name: string, more = {}, channels: Array<[string, string, Row?]> = [['guild_text', 'general']]) => {
     const id = world.guild(`The ${name}`, stan, { discoverable: true, ...more });

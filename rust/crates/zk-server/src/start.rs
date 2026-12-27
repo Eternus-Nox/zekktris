@@ -1,9 +1,10 @@
 //! Starting and stopping.
 
-use crate::app::App;
-use crate::config::Config;
-use crate::front::{self, Door};
-use crate::pass_on::Node;
+use crate::areas;
+use zk_app::app::App;
+use zk_app::config::Config;
+use zk_app::front::{self, Door};
+use zk_app::pass_on::Node;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt as _;
@@ -51,7 +52,7 @@ async fn serve(config: Config) -> i32 {
         }
     };
     log!(Info, "zk-server listening", host = config.listen.0, port = config.listen.1, node = config.node.to_string(), areas = config.areas.join(","));
-    let app = config.app.map(|app| Arc::new(App::start(app, &config.areas)));
+    let app = config.app.map(|app| Arc::new(App::start(app, areas::named(&config.areas))));
     let door = Door { node: Node::new(config.node), behind_proxy: config.behind_proxy, app: app.clone() };
     let done = front::serve(listener, door, stop_signal(), PATIENCE).await;
     if !done {

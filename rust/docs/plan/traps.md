@@ -389,6 +389,9 @@ by its text, not by its idea. With another key somebody has both limits, one per
 - Errors: only `23505` (already there) is handled, in a dozen places, by asking the error's
   code; everything else is a 500. One transaction that failed is over: Node uses
   savepoints (`tx.transaction` inside a transaction) where it goes on afterwards. Copy them.
+- A statement that had to wait for a row looks at that row as it is by then, but its sub-selects
+  still count what was there when it began. Two who come into a call at the same moment would both
+  be the first. So: lock the row with a statement of its own, then count (`voice/joining.rs`).
 - Raw `sql` gives times as text in Postgres's format, not as `Date`.
 - `EXTRACT(HOUR FROM created_at)` (the "Night Owl" achievement, `services/achievements.ts:547`) uses the time zone of the
   *connection*. Set `TimeZone=UTC` on every connection of both programs, or a server with
@@ -415,7 +418,7 @@ happened to give the rows. With other statements, other joins or `= ANY($1)` in 
 | `services/voice.ts:1154` | who is in a voice channel | when they joined |
 | `services/bots.ts:115,503,535`, `services/reactionRoles.ts:51` | bots, commands, reaction roles | `id` |
 | `services/roles.ts:357`, `services/channels.ts` lists | equals: two roles with the same `position` | then `id` |
-| `services/supervision.ts:1361` | "matched words" in a notice to parents | `word` |
+| `services/supervision.ts:1481` | "matched words" in a notice to parents | `word` |
 
 More of them in your area: every `.from(` without `.orderBy(` whose rows reach an answer. The
 twin run sees such a difference only now and then; that makes these the worst ones.
@@ -489,7 +492,7 @@ Measured with the real reader (`middleware/multipartCompat.ts` on Node 26):
   number of files so far, and may replace `files[1]`. The order in the message is by N, and
   `attachments[N]` in `payload_json` belongs to N, not to the position.
 - The boundary: at most 70 characters, the whole header at most 256 bytes, else 400.
-- The reader is `zk-server/src/form.rs`. It has this table as its test, and 60,000 random and damaged
+- The reader is `zk-app/src/form.rs`. It has this table as its test, and 60,000 random and damaged
   forms were read by both (`rust/tools/form-vectors.mjs`). Different on purpose: more than 200 parts,
   16 KB of lines above one of them or 8 MB of text in all are refused (Node has no limit there), and so
   is a part that says it is base64. Where one part has to be mended for an old Android app, Node reads
@@ -580,8 +583,10 @@ as in JavaScript without `u`. The third column was run, the last one follows fro
   decoded with `&amp;` first, so `&amp;lt;` becomes `<` (`services/embeds.ts:239`). Copy the order.
 - Cut texts end in `…` at `max - 1` units, stored in `jsonb`: with half an emoji Postgres refuses the
   whole list, and the message has no preview (PG). Use `cut16`.
-- The request asks for `gzip, deflate, br`. Without a brotli decoder in Rust, don't ask for `br`; and the plan's
-  list has no gzip either.
+- Both ask for `gzip, deflate`; Node asked for `br` as well before. If a server sends that all the same, Node unpacks
+  it, and in Rust there is no preview.
+- `Location` is UTF-8, although Node reads headers as Latin-1: `/ü` becomes `/%C3%BC`, not `/%C3%83%C2%BC`.
+- Rust has 4.5 s for all of it. Node has 5 s, and the time for looking up the names.
 - `encodeURIComponent` leaves `! ' ( ) * ~ - _ .` as they are. The signature in
   `lib/mediaProxyUrl.ts:50` is over the text *before* it, the first 16 bytes of the HMAC in base64url. Both programs
   sign and check each other's, so a doubt here breaks every picture in old messages.
@@ -713,7 +718,7 @@ embed's `color` is safe (`jsonb`). In Rust `i32::try_from` fails earlier. One an
   semaphore around scrypt (as many as cores, at most 4). The plan's "under 60 MB" holds only without a sign-in.
 - Unknown account: a hash is made anyway (`verifyAgainstDummy`), so that the time doesn't tell. Keep it, also for bots' `bot-account-no-password-login`.
 - **2FA** (`services/twoFactor.ts`): spaces inside the code are fine (`123 456`), `[0-9]{6}` only. Steps are tried in the order -1, 0, +1; the first that fits is stored,
-  and it has to be larger than the last one. Base32 without padding, 10 characters of a recovery code from 8 random bytes, `XXXXX-XXXXX`; when read, `-` and whitespace go, then
+  and it has to be larger than the last one. Base32 without padding, a recovery code from 10 random bytes, `XXXX-XXXX-XXXX-XXXX`; when read, `-` and whitespace go, then
   upper case. `otpauth://`: the label with `encodeURIComponent` (`Zekk%20tris%3Ajo'n%40x.y`), the query with `URLSearchParams` (`Zekk+tris`).
 - **Codes for another device**: O becomes 0, I and L become 1, everything outside `0-9A-Z` goes (`ab-cd oi1l 9é` is `ABCD01119`). The device's name: only printable ASCII, 48
   characters, *not* trimmed again after the cut.
@@ -721,14 +726,17 @@ embed's `color` is safe (`jsonb`). In Rust `i32::try_from` fails earlier. One an
 - **Date of birth**: exact issues for a bad one: `2010-1-1` gives "Enter your date of birth." *and* "Enter a valid date of birth."; `2026-02-30` gives the second one *and* "You must be at
   least 13 years old…"; the four rules all run (measured).
 - `Accept-Language`: the first entry up to `,` and `;`, only if it looks like `de-DE`; `en_US` and `*` give null.
-- "Same network" (`auth/device-login-store.ts:352`): the first three numbers of IPv4, the first 48 bits of IPv6; `1.2.3.04` and `1.2.3.4` are compared as text first.
+- "Same network" (`sameNetwork` in `auth/device-login-store.ts`): the first three numbers of IPv4, also of one that is wrapped (11.19), the first 48 bits of IPv6. An intended difference: what is no
+  address at all (`1.2.3.400`) has no network in Rust, while Node reads some of that. No proxy writes such a thing.
 - **Sign-in tokens** (`lib/jwt.ts:68`): the order of the checks decides between `TOKEN_EXPIRED` (the app gets a new one) and `TOKEN_INVALID` (it signs out): three parts, signature as
   *text*, `alg`, `crit`, then issuer and audience, and only then the time. Expired with a wrong audience is INVALID. `exp <= now` is expired, no leeway. A crate with a leeway of 60 seconds
   (`jsonwebtoken`'s default) or one that checks the time first is wrong. A signature with `=` at the end is INVALID.
 - Passkeys (`lib/webauthn.ts`): `fromBase64url` is the one strict decoder (value or value with padding, no other spelling). The checks throw plain errors, which become one 400; the texts are only for the log.
   A counter that is not higher is refused only if one of both is above 0.
-- **Words parents watch for** (`services/supervision.ts:1328,1412`): split at `,`, `trim()`, `toLowerCase()`, 1 to 64 *units* each (longer ones are dropped without a word). Found *anywhere* in the text
+- **Words parents watch for** (`services/supervision.ts:1364,1478`): split at `,`, `trim()`, `toLowerCase()`, 1 to 64 *units* each (longer ones are dropped without a word). Found *anywhere* in the text
   (`includes`, no word boundary), both in lower case; an edit only counts for words that weren't there before. All that were found, joined with `, `, 200 units.
+  At most 500 for each child; of a request for which there isn't room none is added.
+- **What a guardian reads of a chat** (`routes/family.ts`): deleted and disappeared messages too, as they were. No other list shows them. A flag of another family is not found, like one that doesn't exist.
 - Mails (`lib/mime.ts`, `services/email.ts`): subject in encoded words of at most 39 bytes, cut between characters; quoted-printable with 76 per line, spaces at the end of a line as `=20`; `Date` from
   `toUTCString()` with `+0000` in place of `GMT`; host names through `domainToASCII` (the `url`/`idna` crates). `maskEmail` keeps the first *code point*.
 
@@ -848,8 +856,8 @@ All patterns are built once and hold no state, but those with `g` or `y` used wi
 | Mail links, password reset | 32 bytes base64url, stored SHA-256 hex | `services/emailVerification.ts:49`, `passwordReset.ts:31` |
 | Decline a call | `v1.<user>.<channel>.<caller>.<ms>.<exp>.<sig>`, key HMAC(`JWT_SECRET`, `zekktris/call-decline/v1`) | `auth/callDeclineToken.ts:36` |
 | Picture proxy | first 16 bytes of HMAC, base64url, key HMAC(`JWT_SECRET`, `zekktris/media-proxy/v1`) | `lib/mediaProxyUrl.ts:44` |
-| Guardian's invite | first 8 bytes of HMAC big-endian `>> 2` as a number, key `…/guardian-invite-handle/v1` | `services/supervision.ts:111` |
-| Bot events | `X-Zekktris-Signature`: HMAC-SHA256 hex, key the *text* `zkbsec_…`, not its bytes | `services/bots.ts:353` |
+| Guardian's invite | first 8 bytes of HMAC big-endian `>> 2` as a number, key `…/guardian-invite-handle/v1` | `services/supervision.ts:122` |
+| Bot events | `X-Zekktris-Signature`: HMAC-SHA256 hex, key the *text* `zkbsec_…`, not its bytes. Stored as an encrypted field: `zkbsec_` and 24 bytes in hex | `services/bots.ts:317-391` |
 | Purge proof | SHA-256 hex of the text | `services/dms.ts:565` |
 
 - User agent for the extra data: the 512 units of `getUserAgent`, Latin-1 bytes turned into characters and then hashed as **UTF-8** (1.7). With an `é` in it a careless port
@@ -900,6 +908,38 @@ Found while step 6 was written, and mended the same way:
 | 11.16 | `/cdn/<id>/<key>/..%2F…` is 404, and nobody on the way may remember a file that isn't there |
 | 11.17 | A server's file: 3.5 |
 
+Found while step 8 was written:
+
+| | What Node does now |
+|---|---|
+| 11.18 | Signing out, too, looks for the token before the last only if it can be one of ours (43 characters). There is no index on `sessions.previous_refresh_token_hash`, and nobody has to be signed in to ask |
+| 11.19 | Two addresses like `::ffff:1.2.3.4` are one network only if the IPv4 ones in them are. Before, they all were, and whoever was asked to let a device in was told that it is close by |
+| 11.20 | A second factor is switched on in one transaction that holds the account from looking at the secret until all is written, and beginning anew asks and writes in one step. Before, of two that confirmed at once each got codes to write down and only the last ones were good, and a secret that nobody had shown a code of could be switched on: its owner was locked out |
+| 11.21 | After a session has begun, one more look at the account: is the password still the one that was checked, and are they neither banned nor gone? If not, the session ends and the answer is that of a wrong password. Before, whoever signed in with the old password while its owner changed it could stay: the change ends all sessions, but not one that is only about to begin |
+
+And while calls were written:
+
+| | What Node does now |
+|---|---|
+| 11.22 | Moving somebody tells nothing about a call that one can't see: `User is not in voice` for each of them. Before, anybody could find out who was in which call |
+| 11.23 | Who of a group is told straight that somebody has hung up: the one with the lowest id, not whoever the database names first |
+| 11.24 | Two devices of one person can come to a stage at once. Before, the second one got a 500 |
+
+And while signing up was written:
+
+| | What Node does now |
+|---|---|
+| 11.25 | Whoever may not have the name they want gets the use of their invite code back. Before, it was gone, and with a code for one person nobody could come with it any more |
+| 11.26 | Whether the address or the name is taken is read from the name of the index. Before, it was looked for in the text of the error, and whoever wanted a taken name with `email` in it was told that their address is registered already |
+
+And when the sign-ins were looked over once more:
+
+| | What Node does now |
+|---|---|
+| 11.27 | A code for another device belongs to the session that has made it, and is good only as long as that is. And of several that are asked for at the same moment one is good. Before, all of them were, but only the last could be cancelled: another password, or signing out everywhere, left the others |
+| 11.28 | Whoever is let in by a code, or by a yes on another device, stays only if that device is still signed in once their own session has begun (11.21 can't tell: the password is read after the code). And whoever ends all sessions looks twice: the second time also finds one that began during the first |
+| 11.29 | Signing in with a passkey reads it together with the account, and a new passkey is stored only while the password is still the one that was asked for. A reset by mail can take all passkeys away. Before, one that was used or added in that moment got past it |
+
 ---
 
 ## 12. For the twin run
@@ -918,4 +958,10 @@ text: `""`, `" "`, U+FEFF, U+0085, U+0000, `"\ud800"`, U+2800, an emoji across t
 Invites named `warm+1` hid for days that joining by one was hardly compared: an address with a `+` in it goes to Node. `--tally` says `(Rust)` where Rust has answered.
 
 **Intended differences**: what is a 500 in Node may be a 400 in both; hyper's 400 for a bare `"`, `<` or `>`
-in an address (1.7). Parts 1.4, 1.5, 1.10, 3.2, 3.7, 4 and 11 have the first dozen.
+in an address (1.7). Parts 1.4, 1.5, 1.10, 3.2, 3.7, 4 and 11 have the first dozen. And:
+
+- Another password and the end of what was signed in with the old one are one transaction in Rust: both or neither. In Node
+  the sessions are ended after it. If the database fails in between, the password is new, and whoever was there stays.
+- Of several who sign up at the same moment with a code for one more, Node may tell one that the code is used up, although
+  their name is taken: it counts the use first and gives it back afterwards. Rust counts it in the transaction of the account.
+- A date of birth in the years 1 to 99: Node reads the year 1 as 2001. Rust says what is stored.
