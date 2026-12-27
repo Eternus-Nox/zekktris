@@ -2,7 +2,8 @@
  * What Admin > Storage says and in which order answers count. No DOM in here,
  * so all of it is tested (test/adminStorage.test.ts).
  */
-import type { StorageWeight, StorageWeights, StorageWeightSort } from '@zekktris/client';
+import type { AdminStorage, StorageCategory, StorageWeight, StorageWeights, StorageWeightSort } from '@zekktris/client';
+import { bytesText } from './transferProgress';
 
 export const WEIGHT_SORTS: ReadonlyArray<{ value: StorageWeightSort; label: string }> = [
   { value: 'largest', label: 'Largest first' },
@@ -21,6 +22,23 @@ export interface FileOwner {
 /** "1 file", "1,204 files" */
 export function counted(n: number, one: string): string {
   return `${n.toLocaleString('en-US')} ${one}${n === 1 ? '' : 's'}`;
+}
+
+const KINDS: ReadonlyArray<[kind: StorageCategory, name: string]> = [
+  ['attachment', 'Message files'],
+  ['avatar', 'Avatars'],
+  ['banner', 'Banners'],
+  ['emoji', 'Custom emojis'],
+  ['sticker', 'Stickers'],
+  ['other', 'Other pictures'],
+];
+
+/** What lies on the disk, by kind: only what is there, and unused files have a place of their own. */
+export function kindTexts(kinds: AdminStorage['onDisk']['kinds']): Array<[name: string, value: string]> {
+  return KINDS.filter(([kind]) => kinds[kind].files > 0).map(([kind, name]) => [
+    name,
+    `${kinds[kind].files.toLocaleString('en-US')} · ${bytesText(kinds[kind].bytes)}`,
+  ]);
 }
 
 const MINUTE = 60_000;

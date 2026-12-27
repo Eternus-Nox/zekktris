@@ -12,6 +12,7 @@ import {
   pagesToAsk,
   rowsOf,
   whoText,
+  kindTexts,
 } from '../src/lib/adminStorage';
 
 const NOW = Date.parse('2026-12-27T12:00:00Z');
@@ -43,6 +44,24 @@ const page = (n: number, ids: string[], total: number): StorageWeights => ({
   measuredAt: null,
   measuring: false,
   rows: ids.map((id) => row({ id, name: `page ${n}` })),
+});
+
+describe('the overview', () => {
+  const none = { bytes: 0, files: 0 };
+  const kinds = { attachment: none, avatar: none, banner: none, emoji: none, sticker: none, other: none, unused: none };
+
+  it('names the kinds that are there, with number and weight', () => {
+    expect(
+      kindTexts({ ...kinds, sticker: { bytes: 2048, files: 1 }, attachment: { bytes: 5 * 1024 * 1024, files: 1204 } }),
+    ).toEqual([
+      ['Message files', '1,204 · 5.0 MB'],
+      ['Stickers', '1 · 2 KB'],
+    ]);
+  });
+
+  it('leaves unused files to their own number', () => {
+    expect(kindTexts({ ...kinds, unused: { bytes: 900, files: 3 } })).toEqual([]);
+  });
 });
 
 describe('texts', () => {

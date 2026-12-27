@@ -91,6 +91,7 @@ interface Sums {
   unusedBytes: number;
   unusedCount: number;
   categoryCounts: Record<StorageCategory, number>;
+  kinds: Record<StorageCategory, Weight>;
   servers: Map<string, Weight>;
   users: Map<string, Weight>;
 }
@@ -438,6 +439,15 @@ function sumsOf(m: Measurement): Sums {
     unusedBytes: 0,
     unusedCount: 0,
     categoryCounts: { attachment: 0, avatar: 0, banner: 0, emoji: 0, sticker: 0, other: 0, unused: 0 },
+    kinds: {
+      attachment: { bytes: 0, files: 0 },
+      avatar: { bytes: 0, files: 0 },
+      banner: { bytes: 0, files: 0 },
+      emoji: { bytes: 0, files: 0 },
+      sticker: { bytes: 0, files: 0 },
+      other: { bytes: 0, files: 0 },
+      unused: { bytes: 0, files: 0 },
+    },
     servers: new Map(),
     users: new Map(),
   };
@@ -451,6 +461,8 @@ function sumsOf(m: Measurement): Sums {
   for (const { category, referenced, sizeBytes, guildId, userId } of m.items.values()) {
     sums.totalBytes += sizeBytes;
     sums.categoryCounts[category]++;
+    sums.kinds[category].bytes += sizeBytes;
+    sums.kinds[category].files++;
     if (referenced) {
       // One sent in a server counts for both.
       add(sums.servers, guildId, sizeBytes);
@@ -470,8 +482,8 @@ const byId = (a: { id: string }, b: { id: string }) => a.id.length - b.id.length
 
 /** All that lies on the disk, in numbers. */
 export async function storageTotals() {
-  const { totalBytes, totalCount, unusedBytes, unusedCount } = sumsOf(await measurement());
-  return { onDisk: { totalBytes, totalCount, unusedBytes, unusedCount }, ...stateNow() };
+  const { totalBytes, totalCount, unusedBytes, unusedCount, kinds } = sumsOf(await measurement());
+  return { onDisk: { totalBytes, totalCount, unusedBytes, unusedCount, kinds }, ...stateNow() };
 }
 
 /** The stored files one by one, 50 to a page. */
@@ -492,7 +504,7 @@ export async function listStorageItems(opts?: {
   const userId = opts?.userId?.trim() || undefined;
 
   const measured = await measurement();
-  const { servers: _servers, users: _users, ...totals } = sumsOf(measured);
+  const { servers: _servers, users: _users, kinds: _kinds, ...totals } = sumsOf(measured);
 
   // Of a person's direct chats only how much they sent there, not what: a list
   // of someone's private photos is nothing to manage a disk with.

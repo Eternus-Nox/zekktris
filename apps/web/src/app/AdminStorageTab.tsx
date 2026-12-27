@@ -31,6 +31,7 @@ import {
   AnswerOrder,
   barPercent,
   counted,
+  kindTexts,
   hasMore,
   isNewer,
   measuredText,
@@ -239,14 +240,7 @@ function Overview({ measurement, version, first }: { measurement: Measuring; ver
     return <p className="text-sm text-ink-3">{first ? FIRST_TIME : 'Loading…'}</p>;
   }
 
-  const { onDisk, attachments } = storage;
-  const kinds: Array<[name: string, value: string]> = [
-    ['Message files', `${attachments.count.toLocaleString()} · ${bytesText(attachments.totalBytes)}`],
-    ['Avatars', storage.avatars.count.toLocaleString()],
-    ['Banners', storage.banners.count.toLocaleString()],
-    ['Custom emojis', storage.emojis.count.toLocaleString()],
-    ['Stickers', storage.stickers.count.toLocaleString()],
-  ];
+  const { onDisk } = storage;
   return (
     <section className="space-y-3" aria-label="Overview">
       <div className="grid grid-cols-2 gap-3">
@@ -258,7 +252,7 @@ function Overview({ measurement, version, first }: { measurement: Measuring; ver
         />
       </div>
       <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink-3">
-        {kinds.map(([name, value]) => (
+        {kindTexts(onDisk.kinds).map(([name, value]) => (
           <li key={name}>
             {name} <span className="text-ink-1 tabular-nums">{value}</span>
           </li>

@@ -4302,6 +4302,8 @@ export interface AdminStorage {
     totalCount: number;
     unusedBytes: number;
     unusedCount: number;
+    /** What the files are; together they are the total. */
+    kinds: Record<StorageCategory, { bytes: number; files: number }>;
   };
 }
 

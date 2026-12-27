@@ -403,7 +403,12 @@ describe.runIf(ready)('what the stored files weigh', () => {
     const { measuredAt } = await weights('of=users');
     const bytes = async () => {
       const [server, person] = [await find('servers', guild), await find('users', user)];
-      const { onDisk } = (await call(admin, 'GET', '/storage')).json.storage;
+      const { kinds, ...onDisk } = (await call(admin, 'GET', '/storage')).json.storage.onDisk;
+      // The kinds always add up to what lies on the disk.
+      const all = Object.values<{ bytes: number; files: number }>(kinds);
+      expect(all.reduce((n, kind) => n + kind.bytes, 0)).toBe(onDisk.totalBytes);
+      expect(all.reduce((n, kind) => n + kind.files, 0)).toBe(onDisk.totalCount);
+      expect(kinds.unused).toEqual({ bytes: onDisk.unusedBytes, files: onDisk.unusedCount });
       return { server: server.bytes, person: person.bytes, files: person.files, ...onDisk };
     };
     let was = await bytes();
