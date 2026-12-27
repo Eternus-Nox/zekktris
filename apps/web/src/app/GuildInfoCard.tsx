@@ -12,6 +12,7 @@
  *   - Mark all as read (per-guild client-side bulk ack of every channel
  *     with unread state)
  *   - Server settings (any member; tabs gate by ownership server-side)
+ *   - Copy Server ID (its owner, its administrators, admins of the instance)
  *   - Leave server (members only — owner can't leave their own server,
  *     they delete it from the Danger tab)
  *
@@ -20,7 +21,7 @@
  * the MemberList; baking a count into the Guild DTO is a separate,
  * cheap improvement we can do later.
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from '../lib/router';
 import { ApiError, type Guild, type GuildFolder } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
@@ -28,7 +29,10 @@ import { useAppState, isChannelMuted } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
 import { MenuFrame, type MenuPlace } from './ChannelMenu';
 import { avatarColor, avatarInitials } from '../lib/avatar';
-import { Plus, UserPlus, Settings, LogOut, Shield, Calendar } from '../lib/icons';
+import { mayCopyIds } from '../lib/channelRights';
+import { copyText } from '../lib/clipboard';
+import { parsePerms } from '../lib/permissions';
+import { Copy, Plus, UserPlus, Settings, LogOut, Shield, Calendar } from '../lib/icons';
 
 /** Between the card and what it was opened from. */
 const GAP = 8;
@@ -80,13 +84,30 @@ export function GuildInfoCard({
   onCreateFolderWithGuild?: (name: string) => void;
 }) {
   const { rest, user } = useAuth();
-  const { state, ackChannel, setNotificationOverride } = useAppState();
+  const { state, ackChannel, setNotificationOverride, loadChannels } = useAppState();
   const toasts = useToasts();
   const nav = useNavigate();
   const [pending, setPending] = useState(false);
   const [confirmingLeave, setConfirmingLeave] = useState(false);
 
   const isOwner = user?.id === guild.ownerId;
+  const rights = state.guildPermissions[guild.id];
+  const mayCopyId = mayCopyIds(guild, user, parsePerms(rights));
+
+  // From the server bar the card also opens for a server that wasn't open yet.
+  // What one may do there comes with its channels.
+  const rightsUnknown = rights === undefined;
+  useEffect(() => {
+    if (rightsUnknown) void loadChannels(guild.id).catch(() => undefined);
+  }, [rightsUnknown, guild.id, loadChannels]);
+
+  function copyId() {
+    void copyText(guild.id).then(
+      () => toasts.push('Server ID copied', 'success'),
+      () => toasts.push('Could not copy the ID', 'error'),
+    );
+    onClose();
+  }
 
   /**
    * Mark every channel in this guild as read. We do this client-side by
@@ -331,6 +352,16 @@ export function GuildInfoCard({
                 onClose();
               }}
             />
+          )}
+
+          {mayCopyId && (
+            <button
+              onClick={copyId}
+              className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-1 transition-colors"
+            >
+              <Copy size={14} />
+              <span>Copy Server ID</span>
+            </button>
           )}
 
           {!isOwner && (

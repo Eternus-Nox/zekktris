@@ -28,7 +28,7 @@ import { ChannelRemoval, type Removal } from './ChannelRemoval';
 import { ConfirmDialog } from './ConfirmDialog';
 import { BrowseRolesModal } from './BrowseRolesModal';
 import { EventsModal } from './EventsModal';
-import { AtSign, Bell, BellOff, Check, Hash, ChevronRight, ChevronDown, Edit, Volume2, MicOff, HeadphonesOff, Radio, Lock, Plus, Forum, Settings, ExternalLink, Trash, Users as UsersIcon } from '../lib/icons';
+import { AtSign, Bell, BellOff, Check, Copy, Hash, ChevronRight, ChevronDown, Edit, Volume2, MicOff, HeadphonesOff, Radio, Lock, Plus, Forum, Settings, ExternalLink, Trash, Users as UsersIcon } from '../lib/icons';
 import { Portal } from '../lib/Portal';
 import { SpeakingRing } from '../lib/SpeakingRing';
 import { AvatarImage } from '../lib/AvatarImage';
@@ -47,7 +47,8 @@ import {
   isVoiceJoinCancelled,
 } from '../lib/voice';
 import { memberIsAdmin, parsePerms } from '../lib/permissions';
-import { channelRights, mayManageChannels, type ChannelRights } from '../lib/channelRights';
+import { channelRights, mayCopyIds, mayManageChannels, type ChannelRights } from '../lib/channelRights';
+import { copyText } from '../lib/clipboard';
 import { byPlace, isWithin, sameOrder, withOrder } from '../lib/channelLists';
 import { useChannelDragReorder, type DropPosition } from '../lib/useChannelDragReorder';
 import { useProfileCard } from '../lib/useProfileCard';
@@ -64,7 +65,7 @@ interface Props {
 }
 
 export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }: Props) {
-  const { rest } = useAuth();
+  const { rest, user } = useAuth();
   const serverRights = useAppStateSelector((v) => parsePerms(guild && v.state.guildPermissions[guild.id]));
   const rolesLoaded = useAppStateSelector((v) => !!guild && !!v.state.rolesByGuild[guild.id]);
   const loadRoles = useAppStateSelector((v) => v.loadRoles);
@@ -110,6 +111,7 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
   }, [guildId]);
 
   const mayManage = mayManageChannels(serverRights);
+  const mayCopyId = mayCopyIds(guild, user, serverRights);
   /** Moving it about, or if it is a category making channels in it. */
   const mayManageIn = (channel: Channel) => mayManage && channelRights(channel, serverRights).settings;
   const byId = useMemo(() => new Map((channels ?? []).map((c) => [c.id, c])), [channels]);
@@ -136,7 +138,9 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
     },
     onMenu: (id, place) => {
       const channel = byId.get(id);
-      if (!channel || (channel.type === 'guild_category' && !channelRights(channel, serverRights).edit)) return false;
+      if (!channel) return false;
+      // A category's menu would be empty for everybody else.
+      if (channel.type === 'guild_category' && !channelRights(channel, serverRights).edit && !mayCopyId) return false;
       setMenu({ id, place });
       return true;
     },
@@ -341,6 +345,7 @@ export function ChannelList({ guild, channels, activeChannelId, onOpenMembers }:
           place={menu.place}
           rights={channelRights(open, serverRights)}
           mayCreate={mayManageIn(open)}
+          mayCopyId={mayCopyId}
           onEdit={setEditing}
           onCreate={setCreatingIn}
           onRemove={setRemoving}
@@ -456,6 +461,7 @@ function RowMenu({
   place,
   rights,
   mayCreate,
+  mayCopyId,
   onEdit,
   onCreate,
   onRemove,
@@ -466,6 +472,7 @@ function RowMenu({
   rights: ChannelRights;
   /** Channels, in a category. */
   mayCreate: boolean;
+  mayCopyId: boolean;
   onEdit: (channel: Channel) => void;
   onCreate: (category: Channel) => void;
   onRemove: (removal: Removal) => void;
@@ -531,12 +538,26 @@ function RowMenu({
       onClick: () => onRemove({ what: 'channel', channel }),
     });
   }
+  // For bots and other programs.
+  const copying: MenuItem[] = mayCopyId
+    ? [
+        {
+          label: `Copy ${kind} ID`,
+          icon: <Copy size={14} />,
+          onClick: () =>
+            void copyText(channel.id).then(
+              () => toasts.push(`${kind} ID copied`, 'success'),
+              () => toasts.push('Could not copy the ID', 'error'),
+            ),
+        },
+      ]
+    : [];
 
   return (
     <ChannelMenu
       anchor={place}
       onClose={onClose}
-      items={[reading, notifications, managing]
+      items={[reading, notifications, managing, copying]
         .filter((group) => group.length > 0)
         .flatMap((group, i) => group.map((item, j) => ({ ...item, apart: i > 0 && j === 0 })))}
     />

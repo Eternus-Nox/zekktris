@@ -58,3 +58,17 @@ export function changesManaging(before: string | undefined, after: string | unde
     hasPermissionBit(changed, bit),
   );
 }
+
+/**
+ * Who finds "Copy Channel ID" and "Copy Server ID" in the menus: the server's
+ * owner, its administrators, and the admins of the whole instance. An id is no
+ * secret, it is only of no use to most.
+ */
+export function mayCopyIds(
+  server: { ownerId: string } | undefined,
+  user: { id: string; isAdmin?: boolean } | null | undefined,
+  serverRights: bigint,
+): boolean {
+  if (!server || !user) return false;
+  return user.isAdmin === true || server.ownerId === user.id || hasPermissionBit(serverRights, ADMINISTRATOR);
+}

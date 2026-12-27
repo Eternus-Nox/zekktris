@@ -216,8 +216,10 @@ export function BotGuidePage() {
 
       <H>Step 2: let it say hello</H>
       <p>
-        Open a channel in your browser. The address ends with two numbers, <Word>/channels/SERVER/CHANNEL</Word>. Put the
-        last one and your token into this command and run it in a terminal:
+        The bot needs the ID of a channel. If you own the server or are an administrator there, right-click the channel on
+        the website, or hold it on a phone’s browser, and choose <B>Copy Channel ID</B>. Everybody else finds it in the
+        address of the open channel: <Word>/channels/SERVER/CHANNEL</Word>, the last number. Put it and your token into this
+        command and run it in a terminal:
       </p>
       <Code>{`curl ${server}/api/v1/channels/CHANNEL/messages \\
   -H "Authorization: Bot YOUR_TOKEN" \\
@@ -304,6 +306,10 @@ export function BotGuidePage() {
 
       <H>Connecting another app</H>
       <p>To pass messages between Zekktris and another chat app, use both: a bot to read and a webhook to write.</p>
+      <p>
+        If the other app asks for a channel’s ID, right-click the channel or hold it and choose <B>Copy Channel ID</B>. The
+        server’s owner and its administrators have that. <B>Copy Server ID</B> is in the menu behind the server’s name.
+      </p>
       <List>
         <li><B>Read</B> with the bot, as in step 3. After a break, ask for what came <Word>after</Word> the last message you know, until nothing is left.</li>
         <li>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Channel } from '@zekktris/client';
-import { changesManaging, channelRights, managesAnything, mayManageChannels } from '../src/lib/channelRights';
+import { changesManaging, channelRights, managesAnything, mayCopyIds, mayManageChannels } from '../src/lib/channelRights';
 
 const MESSAGES = 1n << 4n;
 const CHANNELS = 1n << 10n;
@@ -90,4 +90,24 @@ it('knows whether one manages anything, if only in one channel', () => {
   expect(managesAnything([quiet, channel('guild_text', MESSAGES)], 0n)).toBe(true);
   expect(managesAnything([quiet, channel('guild_category', ROLES)], 0n)).toBe(true);
   expect(managesAnything([], ALL)).toBe(false);
+});
+
+describe('mayCopyIds', () => {
+  const server = { ownerId: 'owner' };
+
+  it('is for the owner, administrators and admins of the instance', () => {
+    expect(mayCopyIds(server, { id: 'owner' }, 0n)).toBe(true);
+    expect(mayCopyIds(server, { id: 'x' }, 1n)).toBe(true);
+    expect(mayCopyIds(server, { id: 'x', isAdmin: true }, 0n)).toBe(true);
+  });
+
+  it('is not for others, however much they may manage', () => {
+    expect(mayCopyIds(server, { id: 'x' }, ALL & ~1n)).toBe(false);
+    expect(mayCopyIds(server, { id: 'x', isAdmin: false }, 0n)).toBe(false);
+  });
+
+  it('waits until server and person are known', () => {
+    expect(mayCopyIds(undefined, { id: 'x', isAdmin: true }, 1n)).toBe(false);
+    expect(mayCopyIds(server, null, 1n)).toBe(false);
+  });
 });
