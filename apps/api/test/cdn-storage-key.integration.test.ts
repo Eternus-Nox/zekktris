@@ -11,13 +11,12 @@ import { nextSnowflake } from '../src/snowflake';
 import { exportGuild, importGuild } from '../src/services/guildBackup';
 import {
   compressStorageItem,
-  invalidateStorageScan,
-  listStorageItems,
   newStorageKey,
   parseCdnAttachmentId,
   saveUploadedFile,
   storageKeyOfCdnUrl,
 } from '../src/services/uploads';
+import { listStorageItems, measureStorage } from '../src/services/storageWeights';
 import { createUser, createGuild, createChannel, createMessage, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
 import { canShrinkPictures } from '../src/lib/media';
@@ -220,7 +219,7 @@ describe.runIf(dbReady)('cdn: random storage keys + private caching', () => {
     const name = `listing-${nextSnowflake()}.txt`;
     const saved = await saveUploadedFile(new File(['12345'], name, { type: 'text/plain' }));
     track(saved.attachmentId);
-    invalidateStorageScan(); // the scan is cached for 20s
+    await measureStorage(); // the last one is from before it
     const listing = await listStorageItems({ q: name });
     const item = listing.items.find((i) => i.id === saved.attachmentId.toString());
     expect(item).toBeDefined();

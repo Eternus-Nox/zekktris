@@ -60,13 +60,8 @@ import { env } from '../env';
 import { log } from '../log';
 import { minSnowflakeForDate } from '../snowflake';
 import { getSetting } from './instanceSettings';
-import {
-  invalidateStorageScan,
-  isStorageKey,
-  newStorageKey,
-  withStoredFileLock,
-  type StoredFileTx,
-} from './uploads';
+import { storedFileChanged } from './storageWeights';
+import { isStorageKey, newStorageKey, withStoredFileLock, type StoredFileTx } from './uploads';
 
 /** instance_settings key: an attachment id (decimal) such that every row
  *  below it has been through a pass. Absent until the first pass ends. */
@@ -386,6 +381,7 @@ export async function runCdnRekey(
       try {
         const outcome = await rekeyRow(id);
         if (outcome !== 'gone') result[outcome] += 1;
+        if (outcome === 'moved' || outcome === 'resumed') await storedFileChanged(id);
       } catch (err) {
         result.failed += 1;
         firstFailed ??= id;
@@ -426,7 +422,6 @@ export async function runCdnRekey(
       break;
     }
     if (step === 'end') break;
-    invalidateStorageScan();
     if (Date.now() - lastProgress >= PROGRESS_EVERY_MS) {
       lastProgress = Date.now();
       log.info('cdn re-key progress', {
@@ -436,7 +431,6 @@ export async function runCdnRekey(
       });
     }
   }
-  invalidateStorageScan();
 
   // Every row below the first one this pass did not finish has been through
   // it, so the next pass starts there. Best effort: without it the next pass

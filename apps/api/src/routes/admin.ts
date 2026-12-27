@@ -15,6 +15,7 @@
  *   POST   /api/v1/admin/users/:id/role  set instance role (administrator/moderator/none)
  *   GET    /api/v1/admin/guilds          list all guilds with member counts
  *   GET    /api/v1/admin/storage         disk usage breakdown
+ *   GET    /api/v1/admin/storage/weights servers or people with what their files weigh
  *
  * Permission model: NOT per-guild — these are server-operator
  * actions. The is_admin flag should be set by the operator directly
@@ -48,12 +49,8 @@ import { toAttachment } from '../lib/dto';
 import { decodedAgain, likeLiteral } from '../lib/text';
 import { MAINTENANCE_ACTIONS } from '../services/backupSnapshots';
 import { announceProfile } from '../services/profileUpdates';
-import {
-  listStorageItems,
-  deleteStorageItem,
-  compressStorageItem,
-  runAttachmentGcSweep,
-} from '../services/uploads';
+import { deleteStorageItem, compressStorageItem, runAttachmentGcSweep } from '../services/uploads';
+import { listStorageItems, startMeasuring, storageTotals, storageWeights } from '../services/storageWeights';
 import { logEvent, type SecurityEventKind } from '../services/security';
 
 export const adminRouter = new Hono();
@@ -1572,9 +1569,9 @@ adminRouter.get('/storage', async (c) => {
   const attachBytes = Number(attachSizeRow[0]?.bytes ?? '0');
 
   // Live on-disk totals (actual bytes/files present, with the unused/reclaimable
-  // split) from the same scan that powers the file list — so the headline
+  // split) from the same measurement that powers the file list — so the headline
   // numbers reflect reality and update after deletions, not just DB metadata.
-  const disk = await listStorageItems({ page: 1 });
+  const { onDisk, ...measured } = await storageTotals();
 
   return c.json({
     storage: {
@@ -1586,22 +1583,42 @@ adminRouter.get('/storage', async (c) => {
       banners: { count: bannerCountRow[0]?.n ?? 0 },
       emojis: { count: emojiCountRow[0]?.n ?? 0 },
       stickers: { count: stickerCountRow[0]?.n ?? 0 },
-      onDisk: {
-        totalBytes: disk.totalBytes,
-        totalCount: disk.totalCount,
-        unusedBytes: disk.unusedBytes,
-        unusedCount: disk.unusedCount,
-      },
+      onDisk,
     },
+    ...measured,
   });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// GET /admin/storage/weights — all servers or all people, by weight or activity
+// ───────────────────────────────────────────────────────────────────────────
+//
+// Answers from the last measurement and never waits for one: `measuring` says
+// that a new one runs, `measuredAt` how old these numbers are.
+
+const storageWeightsQuery = z.object({
+  of: z.enum(['servers', 'users']),
+  sort: z.enum(['largest', 'smallest', 'active', 'quiet']).default('largest'),
+  // Postgres takes no NUL in a text.
+  q: z.string().max(100).transform((q) => q.replaceAll('\0', '')).optional(),
+  page: z.coerce.number().int().min(1).max(1_000_000).default(1),
+});
+
+adminRouter.get('/storage/weights', validate('query', storageWeightsQuery), async (c) =>
+  c.json(await storageWeights(c.req.valid('query'))),
+);
+
+// POST /admin/storage/measure — measure now, unless it is being done already.
+adminRouter.post('/storage/measure', (c) => {
+  startMeasuring();
+  return c.json({ measuring: true });
 });
 
 // ───────────────────────────────────────────────────────────────────────────
 // GET /admin/storage/items — every stored file with size + usage
 // ───────────────────────────────────────────────────────────────────────────
 //
-// Walks the on-disk upload directory and reports each attachment dir
-// with its size, an approximate upload time, and whether it's still
+// Reports each attachment dir of the last measurement with its size, an approximate upload time, and whether it's still
 // referenced anywhere in the DB. Unused (orphaned) items are flagged so
 // the operator can see — and reclaim — what's not being used.
 
@@ -1611,11 +1628,14 @@ adminRouter.get('/storage/items', async (c) => {
   const category = c.req.query('category') as
     | 'attachment' | 'avatar' | 'banner' | 'emoji' | 'sticker' | 'other' | 'unused' | 'all'
     | undefined;
-  const sort = c.req.query('sort') === 'recent' ? 'recent' : 'size';
+  const sortRaw = c.req.query('sort');
+  const sort = sortRaw === 'recent' || sortRaw === 'smallest' ? sortRaw : 'size';
   const q = c.req.query('q') ?? undefined;
   const guildIdRaw = c.req.query('guildId');
   const guildId = guildIdRaw && isSnowflake(guildIdRaw) ? guildIdRaw : undefined;
-  const listing = await listStorageItems({ page, category: category ?? 'all', sort, q, guildId });
+  const userIdRaw = c.req.query('userId');
+  const userId = userIdRaw && isSnowflake(userIdRaw) ? userIdRaw : undefined;
+  const listing = await listStorageItems({ page, category: category ?? 'all', sort, q, guildId, userId });
   return c.json(listing);
 });
 
