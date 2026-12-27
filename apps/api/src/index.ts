@@ -697,6 +697,13 @@ async function main(): Promise<void> {
   leaderTimeout(runAttachmentGc, 5 * 60 * 1000);
   attachmentGcTimer = leaderInterval(runAttachmentGc, 60 * 60 * 1000);
 
+  // So that Admin > Storage has its numbers before anyone asks. In every
+  // process: each keeps its own.
+  setTimeout(() => {
+    if (shuttingDown) return;
+    void import('./services/storageWeights').then(({ startMeasuring }) => startMeasuring());
+  }, 90_000).unref();
+
   // Deleted servers that weren't empty yet when their process ended.
   const runGuildRemovals = () =>
     void import('./services/purge')

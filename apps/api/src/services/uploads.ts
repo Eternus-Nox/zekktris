@@ -37,6 +37,7 @@ import { readImageHeader } from '../lib/imageHeader';
 import { canShrinkPictures, toWebp } from '../lib/media';
 import { likeLiteral } from '../lib/text';
 import { nextSnowflake } from '../snowflake';
+import { isUsedAfterAll, storedFileChanged } from './storageWeights';
 
 /** A storage key: 16 CSPRNG bytes as base64url (22 characters). */
 export const STORAGE_KEY_PATTERN = /^[A-Za-z0-9_-]{22}$/;
@@ -380,6 +381,8 @@ export async function saveUploadedFile(
 
   const diskPath = path.join(dir, safeName);
   await fs.writeFile(diskPath, buf);
+  // A measurement may have seen half of it.
+  await storedFileChanged(attachmentId);
 
   // Inline thumbnail (its OWN attachment id/dir/row so the CDN can serve it +
   // GC keeps it referenced). Two sources:
@@ -494,6 +497,7 @@ export async function deleteAttachmentFile(attachmentId: bigint): Promise<void> 
     // Already gone, or permission issue. Surfacing the error here would
     // poison every message-delete cleanup; just swallow.
   }
+  await storedFileChanged(attachmentId);
 }
 
 /**
@@ -562,33 +566,52 @@ export type StorageCategory =
   | 'other'
   | 'unused';
 
-interface PicturePlace {
+export interface PicturePlace {
   is: StorageCategory;
   column: PgColumn;
   /** Where the file with that number is shown, or any of ours. */
   shows: (id?: bigint) => SQL | undefined;
+  /** Whose it is: the server it belongs to, and the person it shows or who added it. */
+  guild?: PgColumn;
+  user?: PgColumn;
+  /** What to read its table by, some rows at a time. Without: a table so big
+   *  that only its different addresses are read. */
+  by?: [PgColumn, PgColumn?];
 }
 
 /** Every column that holds the address of a picture. */
-async function picturePlaces(): Promise<PicturePlace[]> {
+export async function picturePlaces(): Promise<PicturePlace[]> {
   const { schema: s } = await import('../db');
-  const place = (is: StorageCategory, column: PgColumn): PicturePlace => ({
+  const place = (is: StorageCategory, column: PgColumn, more?: Partial<PicturePlace>): PicturePlace => ({
     is,
     column,
+    ...more,
     shows: (id) => like(column, id === undefined ? '/cdn/%' : `/cdn/${id}/%`),
   });
   const wrote = s.messages.authorOverrideAvatar;
   return [
-    place('avatar', s.users.avatarUrl),
-    place('banner', s.users.bannerUrl),
-    place('other', s.guilds.iconUrl),
-    place('banner', s.guilds.bannerUrl),
-    place('avatar', s.guildMembers.avatarUrl),
-    place('other', s.scheduledEvents.imageUrl),
-    place('emoji', s.guildEmojis.url),
-    place('sticker', s.stickers.url),
-    place('avatar', s.webhooks.avatarUrl),
-    place('other', s.channels.dmIconUrl),
+    place('avatar', s.users.avatarUrl, { user: s.users.id, by: [s.users.id] }),
+    place('banner', s.users.bannerUrl, { user: s.users.id, by: [s.users.id] }),
+    place('other', s.guilds.iconUrl, { guild: s.guilds.id, by: [s.guilds.id] }),
+    place('banner', s.guilds.bannerUrl, { guild: s.guilds.id, by: [s.guilds.id] }),
+    place('avatar', s.guildMembers.avatarUrl, {
+      guild: s.guildMembers.guildId,
+      user: s.guildMembers.userId,
+      by: [s.guildMembers.guildId, s.guildMembers.userId],
+    }),
+    place('other', s.scheduledEvents.imageUrl, {
+      guild: s.scheduledEvents.guildId,
+      user: s.scheduledEvents.creatorId,
+      by: [s.scheduledEvents.id],
+    }),
+    place('emoji', s.guildEmojis.url, {
+      guild: s.guildEmojis.guildId,
+      user: s.guildEmojis.uploadedBy,
+      by: [s.guildEmojis.id],
+    }),
+    place('sticker', s.stickers.url, { guild: s.stickers.guildId, user: s.stickers.uploadedBy, by: [s.stickers.id] }),
+    place('avatar', s.webhooks.avatarUrl, { by: [s.webhooks.id] }),
+    place('other', s.channels.dmIconUrl, { by: [s.channels.id] }),
     {
       // What a webhook looked like when it wrote. As the index has it.
       ...place('avatar', wrote),
@@ -613,20 +636,15 @@ export async function isPictureAt(id: bigint, url: string): Promise<boolean> {
 }
 
 /**
- * Build a map of attachment id (string) -> category for every file
- * currently referenced anywhere in the DB. Shared by the GC sweep and
- * the admin storage listing so "unused" and the category labels are
- * computed identically. First reference wins if a file is somehow
- * referenced by more than one column. `only` looks for that one file.
+ * The ids of all files that something in the DB still shows; the others are
+ * unused. The admin's storage page asks the same places in the same way
+ * (services/storageWeights.ts findOwners). `only` looks for that one file.
  *
  * Fails if one of its queries does: what isn't in here gets deleted.
  */
-async function buildReferencedAttachmentMap(only?: bigint): Promise<Map<string, StorageCategory>> {
+async function buildReferencedAttachmentSet(only?: bigint): Promise<Set<string>> {
   const { db, schema } = await import('../db');
-  const map = new Map<string, StorageCategory>();
-  const setIf = (id: string, cat: StorageCategory) => {
-    if (!map.has(id)) map.set(id, cat);
-  };
+  const used = new Set<string>();
 
   // attachments table: each row references a chat-message file. A file counts
   // as referenced only while its message AND the message's channel are still
@@ -648,20 +666,15 @@ async function buildReferencedAttachmentMap(only?: bigint): Promise<Map<string, 
         only === undefined ? undefined : eq(schema.attachments.id, only),
       ),
     );
-  for (const r of attRows) setIf(r.id.toString(), 'attachment');
+  for (const r of attRows) used.add(r.id.toString());
 
-  for (const { is, column, shows } of await picturePlaces()) {
+  for (const { column, shows } of await picturePlaces()) {
     for (const { url } of await db.selectDistinct({ url: column }).from(column.table).where(shows(only))) {
       const id = parseCdnAttachmentId(url as string);
-      if (id) setIf(id.toString(), is);
+      if (id) used.add(id.toString());
     }
   }
-  return map;
-}
-
-/** Set of referenced ids (used by the GC sweep). */
-async function buildReferencedAttachmentSet(only?: bigint): Promise<Set<string>> {
-  return new Set((await buildReferencedAttachmentMap(only)).keys());
+  return used;
 }
 
 /**
@@ -689,6 +702,7 @@ export async function deleteUnusedPictures(urls: Iterable<string | null | undefi
       await fs.rm(file, { recursive: true, force: true });
       // Only if that was all.
       await fs.rmdir(path.dirname(file)).catch(() => undefined);
+      await storedFileChanged(id);
       gone++;
     }
   } catch (err) {
@@ -712,78 +726,6 @@ function fileAt(url: string | null | undefined): { id: bigint; path: string } | 
   } catch {
     return null; // not an address that we gave out
   }
-}
-
-/**
- * Map of attachment-id → owning guild-id, so the admin storage manager can
- * filter files by server. Covers message attachments (via channel→guild) and
- * guild-scoped assets (icon/banner/emoji/sticker/member-avatar/event image).
- * Global files (user avatars/banners, DM attachments, webhook avatars) have no
- * guild and are simply absent from this map.
- */
-async function buildAttachmentGuildMap(): Promise<Map<string, string>> {
-  const { db, schema } = await import('../db');
-  const { eq } = await import('drizzle-orm');
-  const m = new Map<string, string>();
-  const set = (id: string, gid: bigint | null) => {
-    if (gid != null && !m.has(id)) m.set(id, gid.toString());
-  };
-
-  // Message attachments → channel → guild (DM channels have a null guildId).
-  const att = await db
-    .select({ id: schema.attachments.id, guildId: schema.channels.guildId })
-    .from(schema.attachments)
-    .innerJoin(schema.messages, eq(schema.messages.id, schema.attachments.messageId))
-    .innerJoin(schema.channels, eq(schema.channels.id, schema.messages.channelId));
-  for (const r of att) set(r.id.toString(), r.guildId);
-
-  // Guild-scoped assets, by parsing the CDN id out of each URL column.
-  type GP = { run: () => Promise<Array<{ url: string | null; guildId: bigint | null }>> };
-  const pullers: GP[] = [
-    { run: () => db.select({ url: schema.guilds.iconUrl, guildId: schema.guilds.id }).from(schema.guilds) },
-    { run: () => db.select({ url: schema.guilds.bannerUrl, guildId: schema.guilds.id }).from(schema.guilds) },
-    { run: () => db.select({ url: schema.guildEmojis.url, guildId: schema.guildEmojis.guildId }).from(schema.guildEmojis) },
-    { run: () => db.select({ url: schema.stickers.url, guildId: schema.stickers.guildId }).from(schema.stickers) },
-    { run: () => db.select({ url: schema.guildMembers.avatarUrl, guildId: schema.guildMembers.guildId }).from(schema.guildMembers) },
-    { run: () => db.select({ url: schema.scheduledEvents.imageUrl, guildId: schema.scheduledEvents.guildId }).from(schema.scheduledEvents) },
-  ];
-  for (const p of pullers) {
-    try {
-      const rows = await p.run();
-      for (const r of rows) {
-        const id = parseCdnAttachmentId(r.url);
-        if (id) set(id.toString(), r.guildId);
-      }
-    } catch (err) {
-      console.warn('guild-map puller failed', err);
-    }
-  }
-  return m;
-}
-
-async function dirSizeBytes(dirPath: string, depth = 1): Promise<number> {
-  const fs = await import('node:fs/promises');
-  const path = await import('node:path');
-  let total = 0;
-  let names: string[];
-  try {
-    names = await fs.readdir(dirPath);
-  } catch {
-    return 0;
-  }
-  for (const name of names) {
-    try {
-      const st = await fs.stat(path.join(dirPath, name));
-      if (st.isFile()) total += st.size;
-      // Keyed files sit one directory down (<id>/<key>/<name>).
-      else if (st.isDirectory() && depth > 0) {
-        total += await dirSizeBytes(path.join(dirPath, name), depth - 1);
-      }
-    } catch {
-      // skip
-    }
-  }
-  return total;
 }
 
 /**
@@ -815,232 +757,22 @@ async function storedFileRelPath(dirPath: string): Promise<string | null> {
 }
 
 /**
- * Heuristic: is this file already in a space-efficient (lossy-
- * compressed) image format? true = jpg/webp/avif, false = png/gif/bmp/
- * tiff (lossless or uncompressed — candidates for compression), null =
- * not an image we reason about.
- */
-function compressionState(format: string | null): boolean | null {
-  if (!format) return null;
-  const f = format.toLowerCase();
-  if (['jpg', 'jpeg', 'webp', 'avif'].includes(f)) return true;
-  if (['png', 'gif', 'bmp', 'tiff', 'tif'].includes(f)) return false;
-  return null;
-}
-
-const PAGE_SIZE = 50;
-
-export interface StorageItem {
-  /** Attachment snowflake id (string — may exceed JS safe int). */
-  id: string;
-  /** The stored file, relative to the attachment dir: "<key>/<name>", or
-   *  "<name>" for a file saved before keys. Admin clients build the preview
-   *  URL as /cdn/<id>/<filename>, which is why the key stays in it. */
-  filename: string | null;
-  /** Lowercased file extension (no dot), or null. */
-  format: string | null;
-  /** Format-based compression heuristic (see compressionState). */
-  compressed: boolean | null;
-  /** What the file is used for. */
-  category: StorageCategory;
-  /** On-disk size of the attachment directory, in bytes. */
-  sizeBytes: number;
-  /** Last-modified time (ms epoch) — approx upload / last-written time. */
-  mtimeMs: number;
-  /** True if still referenced somewhere in the DB. */
-  referenced: boolean;
-  /** Owning guild id (message attachments via channel, or guild assets), or
-   *  null for global files (user avatars/banners, DM attachments, webhooks). */
-  guildId: string | null;
-}
-
-export interface StorageListing {
-  items: StorageItem[];
-  page: number;
-  pageSize: number;
-  /** Count of items matching the current category filter. */
-  total: number;
-  /** On-disk bytes of the items matching the current filters (incl. guild). */
-  filteredBytes: number;
-  /** Overall totals across ALL categories (for the summary line). */
-  totalBytes: number;
-  totalCount: number;
-  unusedBytes: number;
-  unusedCount: number;
-  /** Item count per category (across everything, unfiltered). */
-  categoryCounts: Record<StorageCategory, number>;
-}
-
-/**
- * Enumerate on-disk attachment directories with size, category, and
- * compression state. Supports category filtering, sort, and 50-per-page
- * pagination. Powers the admin storage manager.
- */
-interface StorageScan {
-  all: StorageItem[];
-  totalBytes: number;
-  totalCount: number;
-  unusedBytes: number;
-  unusedCount: number;
-  categoryCounts: Record<StorageCategory, number>;
-}
-
-// Short-lived cache of the full disk scan. The scan walks every upload
-// directory (stat + readdir each) AND queries every URL-bearing table
-// to build the referenced-map — expensive with many files. The admin
-// UI hits this repeatedly while paging/filtering/sorting, all of which
-// operate on the SAME underlying snapshot, so we cache the snapshot for
-// a few seconds and serve those interactions from memory. Mutations
-// (delete/compress/gc) call invalidateStorageScan() to force a refresh.
-let storageScanCache: { at: number; data: StorageScan } | null = null;
-const STORAGE_SCAN_TTL_MS = 20_000;
-
-export function invalidateStorageScan(): void {
-  storageScanCache = null;
-}
-
-async function scanStorage(): Promise<StorageScan> {
-  const now = Date.now();
-  if (storageScanCache && now - storageScanCache.at < STORAGE_SCAN_TTL_MS) {
-    return storageScanCache.data;
-  }
-  const fs = await import('node:fs/promises');
-  const path = await import('node:path');
-
-  const emptyCounts: Record<StorageCategory, number> = {
-    attachment: 0, avatar: 0, banner: 0, emoji: 0, sticker: 0, other: 0, unused: 0,
-  };
-
-  let entries: string[];
-  try {
-    entries = await fs.readdir(env.UPLOAD_DIR);
-  } catch {
-    const empty: StorageScan = {
-      all: [], totalBytes: 0, totalCount: 0, unusedBytes: 0, unusedCount: 0,
-      categoryCounts: emptyCounts,
-    };
-    storageScanCache = { at: now, data: empty };
-    return empty;
-  }
-
-  const refMap = await buildReferencedAttachmentMap();
-  const guildMap = await buildAttachmentGuildMap();
-  const all: StorageItem[] = [];
-  let totalBytes = 0;
-  let unusedBytes = 0;
-  let unusedCount = 0;
-  const categoryCounts = { ...emptyCounts };
-
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue; // skip stray non-snowflake names
-    const dirPath = path.join(env.UPLOAD_DIR, entry);
-    let stat;
-    try {
-      stat = await fs.stat(dirPath);
-    } catch {
-      continue;
-    }
-    if (!stat.isDirectory()) continue;
-
-    const sizeBytes = await dirSizeBytes(dirPath);
-    const filename = await storedFileRelPath(dirPath);
-    const cat: StorageCategory = refMap.get(entry) ?? 'unused';
-    const isReferenced = cat !== 'unused';
-    const dot = filename ? filename.lastIndexOf('.') : -1;
-    const format = dot > -1 ? filename!.slice(dot + 1).toLowerCase() : null;
-
-    totalBytes += sizeBytes;
-    categoryCounts[cat] += 1;
-    if (!isReferenced) {
-      unusedBytes += sizeBytes;
-      unusedCount += 1;
-    }
-    all.push({
-      id: entry,
-      filename,
-      format,
-      compressed: compressionState(format),
-      category: cat,
-      sizeBytes,
-      mtimeMs: stat.mtime.getTime(),
-      referenced: isReferenced,
-      guildId: guildMap.get(entry) ?? null,
-    });
-  }
-
-  const data: StorageScan = {
-    all, totalBytes, totalCount: all.length, unusedBytes, unusedCount, categoryCounts,
-  };
-  storageScanCache = { at: now, data };
-  return data;
-}
-
-export async function listStorageItems(opts?: {
-  page?: number;
-  category?: StorageCategory | 'all';
-  sort?: 'size' | 'recent';
-  q?: string;
-  /** Restrict to files belonging to one guild (server). */
-  guildId?: string;
-}): Promise<StorageListing> {
-  const page = Math.max(1, Math.floor(opts?.page ?? 1));
-  const category = opts?.category ?? 'all';
-  const sort = opts?.sort ?? 'size';
-  const query = (opts?.q ?? '').trim().toLowerCase();
-  const guildId = opts?.guildId?.trim() || undefined;
-
-  const scan = await scanStorage();
-
-  const filtered = scan.all.filter((i) => {
-    if (guildId && i.guildId !== guildId) return false;
-    if (category !== 'all' && i.category !== category) return false;
-    if (query) {
-      const hay = (i.filename ?? i.id).toLowerCase();
-      if (!hay.includes(query)) return false;
-    }
-    return true;
-  });
-  filtered.sort((a, b) =>
-    sort === 'recent' ? b.mtimeMs - a.mtimeMs : b.sizeBytes - a.sizeBytes,
-  );
-
-  const total = filtered.length;
-  const filteredBytes = filtered.reduce((n, i) => n + i.sizeBytes, 0);
-  const startIdx = (page - 1) * PAGE_SIZE;
-  const items = filtered.slice(startIdx, startIdx + PAGE_SIZE);
-
-  return {
-    items,
-    page,
-    pageSize: PAGE_SIZE,
-    total,
-    filteredBytes,
-    totalBytes: scan.totalBytes,
-    totalCount: scan.totalCount,
-    unusedBytes: scan.unusedBytes,
-    unusedCount: scan.unusedCount,
-    categoryCounts: scan.categoryCounts,
-  };
-}
-
-/**
  * Delete a single stored attachment directory by id (admin action).
  * Returns whether a directory was actually present. Does not touch the
  * DB — if the id is still referenced, the caller has chosen to remove
- * the underlying bytes regardless (the URL will then 404).
+ * the underlying bytes regardless (the URL will then 404). Only not if the page
+ * called it unused and that is no longer true: then nobody was warned.
  */
-export async function deleteStorageItem(attachmentId: bigint): Promise<boolean> {
-  invalidateStorageScan();
-  const fs = await import('node:fs/promises');
-  const path = await import('node:path');
-  const dirPath = path.join(env.UPLOAD_DIR, attachmentId.toString());
-  try {
-    await fs.stat(dirPath);
-  } catch {
-    return false;
+export async function deleteStorageItem(attachmentId: bigint, wasShownUnused = false): Promise<boolean> {
+  if (await isUsedAfterAll(attachmentId, wasShownUnused)) {
+    throw errors.conflict('This file is in use now, so it was not deleted. Load the list again to see it.');
   }
-  await fs.rm(dirPath, { recursive: true, force: true });
-  return true;
+  const dirPath = path.join(env.UPLOAD_DIR, attachmentId.toString());
+  const isThere = await fs.stat(dirPath).then(() => true, () => false);
+  if (isThere) await fs.rm(dirPath, { recursive: true, force: true });
+  // Also if it was gone already: then the page still shows it.
+  await storedFileChanged(attachmentId);
+  return isThere;
 }
 
 /**
@@ -1230,7 +962,7 @@ async function compressStorageItemLocked(
   }
 
   await rewriteFileReferences(tx, attachmentId, key, newName, webp.data.length, webp.width, webp.height);
-  invalidateStorageScan();
+  await storedFileChanged(attachmentId);
 
   return { changed: true, beforeBytes: before, afterBytes: webp.data.length };
 }
@@ -1270,12 +1002,12 @@ export async function runAttachmentGcSweep(): Promise<{
       if (stat.mtime.getTime() > cutoff.getTime()) continue;
       await fs.rm(dirPath, { recursive: true, force: true });
       deleted++;
+      await storedFileChanged(BigInt(entry));
     } catch (err) {
       console.warn(`attachment GC: failed to process ${entry}`, err);
     }
   }
 
-  if (deleted > 0) invalidateStorageScan();
   return { scanned: entries.length, deleted };
 }
 
@@ -1470,6 +1202,5 @@ export async function runAttachmentRetentionSweep(opts: {
   }
   await flushMarks();
 
-  if (result.expired > 0) invalidateStorageScan();
   return result;
 }

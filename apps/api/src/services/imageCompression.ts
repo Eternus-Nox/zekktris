@@ -39,6 +39,7 @@ import { lt, isNull, and, eq } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { canShrinkPictures, sameAgain } from '../lib/media';
+import { storedFileChanged } from './storageWeights';
 import { findStoredFileDir, storedFileDir, withStoredFileLock } from './uploads';
 
 /**
@@ -182,6 +183,7 @@ export async function runCompressionSweep(): Promise<{
     if (result.compressed) {
       compressed += 1;
       bytesSaved += result.bytesSaved;
+      await storedFileChanged(row.id);
     }
   }
 
