@@ -142,6 +142,7 @@ const CAN: Array<[ask: string, does: string]> = [
   ['GET /guilds/SERVER/channels', 'The channels it can see'],
   ['GET /guilds/SERVER/members?limit=50', 'The members'],
   ['GET /channels/CHANNEL/messages?limit=50', 'Read the latest messages'],
+  ['GET /channels/CHANNEL/messages?after=MESSAGE&limit=100', 'What was written after that message, oldest first'],
   ['POST /channels/CHANNEL/messages', 'Write: {"content": "…", "replyToId": "…"}'],
   ['PATCH /channels/CHANNEL/messages/MESSAGE', 'Change its own message: {"content": "…"}'],
   ['DELETE /channels/CHANNEL/messages/MESSAGE', 'Delete its own, or any with the right to manage messages'],
@@ -274,9 +275,11 @@ export function BotGuidePage() {
       <H>Good to know</H>
       <List>
         <li><B>Be quick.</B> Zekktris waits 4 seconds for your program. Answer first and work afterwards. A message that didn’t get through isn’t sent again.</li>
-        <li><B>Don’t flood.</B> After about eight messages in a row a bot has to wait, usually a minute. The answer says how long.</li>
-        <li><B>Bots don’t hear each other,</B> so two of them can’t talk forever.</li>
-        <li><B>Bots live in servers.</B> They don’t hear direct chats, and nobody but the people in it can read an encrypted chat.</li>
+        <li><B>Don’t flood.</B> A bot may send 8 messages in 10 seconds, counted over all its servers. After more than that it may send only one a minute for the next 10 minutes. (Whoever runs the server can change these numbers.)</li>
+        <li><B>No endless loops.</B> Zekktris never sends your program what a bot or a webhook wrote. If your program loads messages itself, it does get them: leave out a message if <Word>author.isBot</Word> is true <B>or</B> <Word>webhookId</Word> isn’t null. A webhook’s message names the person who made the webhook as its author, so <Word>isBot</Word> alone is not enough.</li>
+        <li><B>What your program isn’t told:</B> changed and deleted messages, reactions, and who comes or goes. The live connection (WebSocket) of the apps is not open to bots.</li>
+        <li><B>Bots live in servers.</B> There are no direct chats with a bot.</li>
+        <li>A message can have 4,000 characters.</li>
         <li><B>Only you can add your bot</B> to a server, and only where you have the right to manage the server.</li>
         <li>You can have 25 bots. If your account is closed or banned, they stop.</li>
       </List>
@@ -292,11 +295,24 @@ export function BotGuidePage() {
       <H>Only want to post something?</H>
       <p>
         Then you don’t need a bot. Open a channel’s settings, choose <B>Webhooks</B>, create one and copy its address.
-        Anything that can send a web request can post there, at most 10 times in 5 seconds and 60 times a minute:
+        Anything that can send a web request can post there, at most 10 times in 5 seconds and 60 times a minute, with up
+        to 2,000 characters each:
       </p>
       <Code>{`curl WEBHOOK_ADDRESS \\
   -H "Content-Type: application/json" \\
   -d '{"content": "The backup is done."}'`}</Code>
+
+      <H>Connecting another app</H>
+      <p>To pass messages between Zekktris and another chat app, use both: a bot to read and a webhook to write.</p>
+      <List>
+        <li><B>Read</B> with the bot, as in step 3. After a break, ask for what came <Word>after</Word> the last message you know, until nothing is left.</li>
+        <li>
+          <B>Write</B> through a webhook. With <Word>username</Word> and <Word>avatar_url</Word> every message shows who
+          wrote it over there: <Word>{'{"content": "Hi!", "username": "Sam", "avatar_url": "https://…"}'}</Word>
+        </li>
+        <li><B>Never pass on</B> what has a <Word>webhookId</Word> or was written by a bot. Otherwise your own messages come back.</li>
+        <li><B>Files:</B> each of a message’s <Word>attachments</Word> has a <Word>url</Word> on this server. To send files as a bot, send a form with the fields <Word>payload_json</Word> and <Word>files[0]</Word>, <Word>files[1]</Word> and so on.</li>
+      </List>
     </InfoLayout>
   );
 }
