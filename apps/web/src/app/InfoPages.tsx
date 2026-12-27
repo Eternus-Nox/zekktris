@@ -17,7 +17,9 @@ function InfoLayout({ title, intro, children }: { title: string; intro: string; 
   return (
     <div className="zk-screen overflow-y-auto bg-bg-1 text-ink-1 relative">
       <div className="abyss" aria-hidden />
-      <div className="relative z-10 mx-auto w-full max-w-2xl px-5 py-10 safe-area-padded">
+      {/* Two boxes: safe-area-padded sets the padding itself, and would take these margins away. */}
+      <div className="relative z-10 safe-area-padded">
+      <div className="mx-auto w-full max-w-2xl px-5 py-10">
         <nav className="flex items-center gap-4 mb-8 text-sm text-ink-3">
           <Link to="/" className="flex items-center gap-2 text-ink-1">
             <ZekktrisMark size={28} className="w-7 h-7 shrink-0" />
@@ -30,6 +32,7 @@ function InfoLayout({ title, intro, children }: { title: string; intro: string; 
         <h1 className="text-3xl font-bold tracking-tight">{title}</h1>
         <p className="mt-3 mb-8 text-base leading-relaxed text-ink-2">{intro}</p>
         <div className="zk-select-text space-y-5 text-[0.95rem] leading-relaxed text-ink-2">{children}</div>
+      </div>
       </div>
     </div>
   );
