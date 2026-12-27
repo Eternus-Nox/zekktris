@@ -1,0 +1,102 @@
+/**
+ * What Admin > Storage says and in which order answers count. No DOM in here,
+ * so all of it is tested (test/adminStorage.test.ts).
+ */
+import type { StorageWeight, StorageWeights, StorageWeightSort } from '@zekktris/client';
+
+export const WEIGHT_SORTS: ReadonlyArray<{ value: StorageWeightSort; label: string }> = [
+  { value: 'largest', label: 'Largest first' },
+  { value: 'smallest', label: 'Smallest first' },
+  { value: 'active', label: 'Most active' },
+  { value: 'quiet', label: 'Longest quiet' },
+];
+
+/** Whose files are shown. */
+export interface FileOwner {
+  of: 'servers' | 'users';
+  id: string;
+  name: string;
+}
+
+/** "1 file", "1,204 files" */
+export function counted(n: number, one: string): string {
+  return `${n.toLocaleString('en-US')} ${one}${n === 1 ? '' : 's'}`;
+}
+
+const MINUTE = 60_000;
+const SPANS: ReadonlyArray<[ms: number, name: string]> = [
+  [365 * 24 * 60 * MINUTE, 'year'],
+  [30 * 24 * 60 * MINUTE, 'month'],
+  [24 * 60 * MINUTE, 'day'],
+  [60 * MINUTE, 'hour'],
+  [MINUTE, 'minute'],
+];
+
+/** "5 minutes ago". A clock that runs ahead of the server's says "just now". */
+export function agoText(at: string | number, now: number): string {
+  const past = now - new Date(at).getTime();
+  for (const [ms, name] of SPANS) {
+    if (past >= ms) return `${counted(Math.floor(past / ms), name)} ago`;
+  }
+  return 'just now';
+}
+
+/** The line about the numbers' age. `undefined`: no answer yet. */
+export function measuredText(measuredAt: string | null | undefined, now: number): string {
+  if (measuredAt === undefined) return '';
+  return measuredAt === null ? 'Not measured yet' : `Measured ${agoText(measuredAt, now)}`;
+}
+
+/** Behind the name: "@sam", or "12 members". */
+export function whoText(row: StorageWeight): string | null {
+  if (row.handle) return `@${row.handle.replace(/^@/, '')}`;
+  return row.members === null || row.gone ? null : counted(row.members, 'member');
+}
+
+export function activityText(row: StorageWeight, now: number): string {
+  return row.lastActiveAt ? `active ${agoText(row.lastActiveAt, now)}` : 'never active';
+}
+
+/** How long the bar is, in percent of the heaviest. Little is still to be seen, nothing isn't. */
+export function barPercent(bytes: number, largest: number): number {
+  if (bytes <= 0 || largest <= 0) return 0;
+  return Math.min(100, Math.max(1, (bytes / largest) * 100));
+}
+
+/** The rows of all pages. While numbers change, a row can slip onto the next page: it is listed once. */
+export function rowsOf(pages: readonly StorageWeights[]): StorageWeight[] {
+  const byId = new Map<string, StorageWeight>();
+  for (const page of pages) for (const row of page.rows) if (!byId.has(row.id)) byId.set(row.id, row);
+  return [...byId.values()];
+}
+
+export function hasMore(pages: readonly StorageWeights[]): boolean {
+  const last = pages.at(-1);
+  return !!last && last.rows.length > 0 && last.page * last.pageSize < last.total;
+}
+
+/**
+ * Answers don't always come in the order of their questions. One counts only if
+ * none to a later question was taken before it.
+ */
+export class AnswerOrder {
+  private asked = 0;
+  private taken = 0;
+
+  /** Asks: keep the number for the answer. */
+  ask(): number {
+    return ++this.asked;
+  }
+
+  /** Whether to take the answer to this question. */
+  take(question: number): boolean {
+    if (question < this.taken) return false;
+    this.taken = question;
+    return true;
+  }
+
+  /** Whether nothing was asked since. */
+  isLast(question: number): boolean {
+    return question === this.asked;
+  }
+}

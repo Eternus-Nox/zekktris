@@ -1497,3 +1497,47 @@ export interface MonetizationConfigPatch {
   camera?: Partial<MonetizationMatrix>;
   uploadCapsMb?: Partial<MonetizationConfig['uploadCapsMb']>;
 }
+
+/** When the upload folder was last measured, and whether it is being measured now. */
+export interface StorageMeasurement {
+  /** Null: never yet. */
+  measuredAt: string | null;
+  measuring: boolean;
+}
+
+/** `quiet`: longest without activity first. */
+export type StorageWeightSort = 'largest' | 'smallest' | 'active' | 'quiet';
+
+/** One server or person in Admin > Storage. */
+export interface StorageWeight {
+  id: string;
+  name: string;
+  /** People only. */
+  handle: string | null;
+  imageUrl: string | null;
+  /** Servers only. */
+  members: number | null;
+  /** People only. */
+  isBot?: boolean;
+  bytes: number;
+  files: number;
+  lastActiveAt: string | null;
+  /** Messages of the last 30 days. */
+  messages30d: number;
+  /** Deleted, but files are still on the disk. */
+  gone: boolean;
+}
+
+export interface StorageWeights extends StorageMeasurement {
+  of: 'servers' | 'users';
+  sort: StorageWeightSort;
+  page: number;
+  pageSize: number;
+  /** Rows, bytes and files of all that fits the search. */
+  total: number;
+  bytes: number;
+  files: number;
+  /** The heaviest row of the section, whatever is searched for. */
+  largestBytes: number;
+  rows: StorageWeight[];
+}

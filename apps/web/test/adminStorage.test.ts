@@ -1,0 +1,166 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RestClient, type StorageWeight, type StorageWeights } from '@zekktris/client';
+import {
+  activityText,
+  agoText,
+  AnswerOrder,
+  barPercent,
+  counted,
+  hasMore,
+  measuredText,
+  rowsOf,
+  whoText,
+} from '../src/lib/adminStorage';
+
+const NOW = Date.parse('2026-12-27T12:00:00Z');
+const before = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+
+const row = (over: Partial<StorageWeight> = {}): StorageWeight => ({
+  id: '1',
+  name: 'Sam',
+  handle: null,
+  imageUrl: null,
+  members: null,
+  bytes: 0,
+  files: 0,
+  lastActiveAt: null,
+  messages30d: 0,
+  gone: false,
+  ...over,
+});
+
+const page = (n: number, ids: string[], total: number): StorageWeights => ({
+  of: 'servers',
+  sort: 'largest',
+  page: n,
+  pageSize: 2,
+  total,
+  bytes: 0,
+  files: 0,
+  largestBytes: 0,
+  measuredAt: null,
+  measuring: false,
+  rows: ids.map((id) => row({ id, name: `page ${n}` })),
+});
+
+describe('texts', () => {
+  it('counts one and many', () => {
+    expect(counted(0, 'file')).toBe('0 files');
+    expect(counted(1, 'file')).toBe('1 file');
+    expect(counted(1204, 'file')).toBe('1,204 files');
+  });
+
+  it('says how long ago something was', () => {
+    expect(agoText(before(0.5), NOW)).toBe('just now');
+    expect(agoText(before(1), NOW)).toBe('1 minute ago');
+    expect(agoText(before(59.9), NOW)).toBe('59 minutes ago');
+    expect(agoText(before(120), NOW)).toBe('2 hours ago');
+    expect(agoText(before(60 * 24 * 3), NOW)).toBe('3 days ago');
+    expect(agoText(before(60 * 24 * 65), NOW)).toBe('2 months ago');
+    expect(agoText(before(60 * 24 * 800), NOW)).toBe('2 years ago');
+    // The server's clock is ahead.
+    expect(agoText(before(-5), NOW)).toBe('just now');
+  });
+
+  it('says how old the numbers are', () => {
+    expect(measuredText(undefined, NOW)).toBe('');
+    expect(measuredText(null, NOW)).toBe('Not measured yet');
+    expect(measuredText(before(5), NOW)).toBe('Measured 5 minutes ago');
+  });
+
+  it('tells people from servers', () => {
+    expect(whoText(row({ handle: 'sam' }))).toBe('@sam');
+    expect(whoText(row({ handle: '@sam' }))).toBe('@sam');
+    expect(whoText(row({ members: 1 }))).toBe('1 member');
+    expect(whoText(row({ members: 0, gone: true }))).toBeNull();
+    expect(whoText(row())).toBeNull();
+  });
+
+  it('says when somebody was active', () => {
+    expect(activityText(row({ lastActiveAt: before(120) }), NOW)).toBe('active 2 hours ago');
+    expect(activityText(row(), NOW)).toBe('never active');
+  });
+});
+
+describe('barPercent', () => {
+  it('measures against the heaviest', () => {
+    expect(barPercent(50, 200)).toBe(25);
+    expect(barPercent(200, 200)).toBe(100);
+    // It grew since the heaviest was found.
+    expect(barPercent(300, 200)).toBe(100);
+  });
+
+  it('shows a little of something, and nothing of nothing', () => {
+    expect(barPercent(1, 1e9)).toBe(1);
+    expect(barPercent(0, 1e9)).toBe(0);
+    expect(barPercent(0, 0)).toBe(0);
+  });
+});
+
+describe('pages', () => {
+  it('lists a row once that slipped onto the next page', () => {
+    const rows = rowsOf([page(1, ['a', 'b'], 4), page(2, ['b', 'c'], 4)]);
+    expect(rows.map((r) => r.id)).toEqual(['a', 'b', 'c']);
+    expect(rows[1]!.name).toBe('page 1');
+  });
+
+  it('knows whether there are more', () => {
+    expect(hasMore([])).toBe(false);
+    expect(hasMore([page(1, ['a', 'b'], 3)])).toBe(true);
+    expect(hasMore([page(1, ['a', 'b'], 3), page(2, ['c'], 3)])).toBe(false);
+    expect(hasMore([page(1, ['a', 'b'], 2)])).toBe(false);
+    // An empty page would be asked for again and again.
+    expect(hasMore([page(1, [], 3)])).toBe(false);
+  });
+});
+
+describe('AnswerOrder', () => {
+  it('does not let a late answer replace a newer one', () => {
+    const order = new AnswerOrder();
+    const first = order.ask();
+    const second = order.ask();
+    expect(order.take(second)).toBe(true);
+    expect(order.take(first)).toBe(false);
+    expect(order.take(order.ask())).toBe(true);
+  });
+
+  it('takes answers that come in order', () => {
+    const order = new AnswerOrder();
+    const first = order.ask();
+    const second = order.ask();
+    expect(order.take(first)).toBe(true);
+    expect(order.take(second)).toBe(true);
+  });
+
+  it('knows the last question', () => {
+    const order = new AnswerOrder();
+    const first = order.ask();
+    expect(order.isLast(first)).toBe(true);
+    const second = order.ask();
+    expect(order.isLast(first)).toBe(false);
+    expect(order.isLast(second)).toBe(true);
+  });
+});
+
+describe('what is asked of the server', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('asks as agreed', async () => {
+    const asked: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: { method: string }) => {
+      asked.push(`${init.method} ${url.replace('https://example.test/api', '')}`);
+      return new Response('{}', { status: 200 });
+    });
+    const rest = new RestClient({ baseUrl: 'https://example.test/api', getToken: () => 't' });
+    await rest.adminStorageWeights({ of: 'users', sort: 'quiet', q: 'a&b', page: 2 });
+    await rest.adminMeasureStorage();
+    await rest.adminStorageItems({ sort: 'smallest', userId: '7' });
+    expect(asked).toEqual([
+      'GET /admin/storage/weights?of=users&sort=quiet&q=a%26b&page=2',
+      'POST /admin/storage/measure',
+      'GET /admin/storage/items?sort=smallest&userId=7',
+    ]);
+  });
+});

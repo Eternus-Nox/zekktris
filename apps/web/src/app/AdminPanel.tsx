@@ -13,7 +13,7 @@
  *   - Overview  → /admin/stats          (counts + recent activity)
  *   - Users     → /admin/users          (search + ban/role actions)
  *   - Guilds    → /admin/guilds         (server list with member counts)
- *   - Storage   → /admin/storage        (attachment + avatar disk usage)
+ *   - Storage   → ./AdminStorageTab     (what servers and people have on the disk)
  *
  * Each tab does its own fetch on mount. There's no global admin store
  * because admin traffic is rare and the data is intentionally
@@ -36,14 +36,11 @@ import {
   type InstanceRestoreResult,
   type MonetizationConfig,
   type MonetizationTier,
-  type AdminStorage,
-  type StorageItem,
-  type StorageListing,
-  type StorageCategory,
   type AdminUser,
 } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { AdminSecurityTab } from './AdminSecurityTab';
+import { AdminStorageTab } from './AdminStorageTab';
 import { AdminAccountPage } from './AdminAccountPage';
 import { AdminTabHeader, StatCard, fmtUptime } from './AdminUI';
 import { useToasts } from '../state/Toasts';
@@ -53,7 +50,7 @@ import { AvatarImage } from '../lib/AvatarImage';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { TierBadge } from '../lib/TierBadge';
 import { ExpiredBadge, ExpiredMediaCard, EXPIRED_TITLE } from '../lib/mediaRetention';
-import { storageFileName, storageFileUrl } from '../lib/adminStorageName';
+import { bytesText } from '../lib/transferProgress';
 import { Hash, Lock, Search as SearchIcon, Shield, Volume2, X as CloseIcon, Users, Archive, BarChart, ChevronLeft, ChevronRight, Eye, Trash } from '../lib/icons';
 
 type Tab =
@@ -189,7 +186,7 @@ export function AdminPanel() {
                 onObserve={(guildId, guildName) => setObserving({ guildId, guildName })}
               />
             )}
-            {effectiveTab === 'storage' && <StorageTab />}
+            {effectiveTab === 'storage' && <AdminStorageTab />}
             {effectiveTab === 'security' && <AdminSecurityTab />}
             {effectiveTab === 'monetization' && <MonetizationTab />}
             {effectiveTab === 'backup' && <BackupAdminTab />}
@@ -748,495 +745,6 @@ function GuildsTab({ onObserve }: { onObserve: (guildId: string, guildName: stri
   );
 }
 
-// ── Storage tab ───────────────────────────────────────────────────────────
-
-function StorageTab() {
-  const { rest } = useAuth();
-  const [storage, setStorage] = useState<AdminStorage | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    void rest
-      .adminStorage()
-      .then((r) => {
-        if (cancelled) return;
-        setStorage(r.storage);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        setError(e instanceof ApiError ? e.message : 'Failed to load storage');
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [rest]);
-
-  if (error) return <p className="text-sm text-red-400">{error}</p>;
-  if (!storage) return <p className="text-sm text-ink-3">Loading…</p>;
-
-  return (
-    <div className="space-y-4 max-w-3xl">
-      <AdminTabHeader
-        icon={Archive}
-        title="Storage"
-        subtitle="Attachment and avatar usage, with a file-level breakdown."
-      />
-      <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <StatCard
-          label="On-disk usage"
-          value={formatBytes(storage.onDisk.totalBytes)}
-          subtle={`${storage.onDisk.totalCount.toLocaleString()} file${storage.onDisk.totalCount === 1 ? '' : 's'} stored`}
-        />
-        <StatCard
-          label="Reclaimable"
-          value={formatBytes(storage.onDisk.unusedBytes)}
-          subtle={`${storage.onDisk.unusedCount.toLocaleString()} unused file${storage.onDisk.unusedCount === 1 ? '' : 's'}`}
-        />
-        <StatCard label="Avatars" value={storage.avatars.count.toLocaleString()} subtle="users with custom avatars" />
-        <StatCard label="Banners" value={storage.banners.count.toLocaleString()} subtle="users with custom banners" />
-        <StatCard label="Custom emojis" value={storage.emojis.count.toLocaleString()} subtle="across all servers" />
-        <StatCard label="Stickers" value={storage.stickers.count.toLocaleString()} subtle="across all servers" />
-      </section>
-      <p className="text-xs text-ink-3 leading-relaxed">
-        On-disk usage and the reclaimable figure are read from the actual files
-        each time this page loads. Avatar / banner / emoji / sticker sizes aren't
-        tracked in the database — counts only. The list below reads real on-disk
-        sizes and flags anything no longer referenced so you can reclaim it.
-      </p>
-
-      <StorageItemsManager />
-    </div>
-  );
-}
-
-// ── Per-file storage manager ──────────────────────────────────────────────
-//
-// Lists every on-disk attachment with its size and whether it's still
-// referenced. Lets the operator delete individual files and clear all
-// unused ones in one sweep.
-
-const CAT_LABELS: Record<StorageCategory, string> = {
-  attachment: 'Attachments',
-  avatar: 'Avatars',
-  banner: 'Banners',
-  emoji: 'Emoji',
-  sticker: 'Stickers',
-  other: 'Other',
-  unused: 'Unused',
-};
-const CAT_ORDER: Array<StorageCategory | 'all'> = [
-  'all', 'attachment', 'avatar', 'banner', 'emoji', 'sticker', 'other', 'unused',
-];
-const IMG_FORMATS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'svg'];
-const VIDEO_FORMATS = ['mp4', 'webm', 'mov', 'm4v', 'ogv'];
-const AUDIO_FORMATS = ['mp3', 'ogg', 'wav', 'm4a', 'flac', 'aac', 'opus'];
-
-function StorageItemsManager() {
-  const { rest } = useAuth();
-  const toasts = useToasts();
-  const [category, setCategory] = useState<StorageCategory | 'all'>('all');
-  const [sort, setSort] = useState<'size' | 'recent'>('size');
-  const [guildId, setGuildId] = useState<string>(''); // '' = all servers
-  const [guilds, setGuilds] = useState<{ id: string; name: string }[]>([]);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [page, setPage] = useState(1);
-  const [q, setQ] = useState('');
-  const [qInput, setQInput] = useState('');
-  const [listing, setListing] = useState<StorageListing | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState<Set<string>>(new Set());
-  const [sweeping, setSweeping] = useState(false);
-  const [nonce, setNonce] = useState(0);
-
-  // Debounce the filter input so we don't fire a request per keystroke.
-  useEffect(() => {
-    const t = setTimeout(() => {
-      setQ(qInput.trim());
-      setPage(1);
-    }, 300);
-    return () => clearTimeout(t);
-  }, [qInput]);
-
-  // Load the server list once for the "filter by server" dropdown.
-  useEffect(() => {
-    let cancelled = false;
-    rest
-      .adminListGuilds({ limit: 200 })
-      .then((r) => {
-        if (!cancelled) {
-          setGuilds(
-            r.guilds
-              .map((g) => ({ id: g.id, name: g.name }))
-              .sort((a, b) => a.name.localeCompare(b.name)),
-          );
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [rest]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    rest
-      .adminStorageItems({ page, category, sort, q: q || undefined, guildId: guildId || undefined })
-      .then((r) => {
-        if (!cancelled) {
-          setListing(r);
-          setError(null);
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) setError(e instanceof ApiError ? e.message : 'Failed to load files');
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [page, category, sort, q, guildId, nonce, rest]);
-
-  async function remove(item: StorageItem) {
-    const label = item.filename ? `"${storageFileName(item.filename)}"` : `item ${item.id}`;
-    const warn = item.referenced
-      ? `\n\nThis file is STILL IN USE — deleting it will break wherever it's shown.`
-      : '';
-    if (!window.confirm(`Delete ${label} from disk?${warn}`)) return;
-    setBusy((s) => new Set(s).add(item.id));
-    try {
-      await rest.adminDeleteStorageItem(item.id);
-      toasts.push('File deleted', 'success');
-      setNonce((n) => n + 1);
-    } catch (e) {
-      toasts.push(e instanceof ApiError ? e.message : 'Delete failed', 'error');
-    } finally {
-      setBusy((s) => {
-        const n = new Set(s);
-        n.delete(item.id);
-        return n;
-      });
-    }
-  }
-
-  async function compress(item: StorageItem) {
-    setBusy((s) => new Set(s).add(item.id));
-    try {
-      const r = await rest.adminCompressStorageItem(item.id);
-      if (r.changed) {
-        const saved = r.beforeBytes - r.afterBytes;
-        toasts.push(
-          `Compressed — saved ${formatBytes(saved)} (${formatBytes(r.beforeBytes)} → ${formatBytes(r.afterBytes)})`,
-          'success',
-        );
-        setNonce((n) => n + 1);
-      } else {
-        toasts.push('Already as small as it gets — no change', 'info');
-      }
-    } catch (e) {
-      toasts.push(e instanceof ApiError ? e.message : 'Compression failed', 'error');
-    } finally {
-      setBusy((s) => {
-        const n = new Set(s);
-        n.delete(item.id);
-        return n;
-      });
-    }
-  }
-
-  async function cleanUnused() {
-    if (!listing || listing.unusedCount === 0) return;
-    if (
-      !window.confirm(
-        `Delete all ${listing.unusedCount} unused file${listing.unusedCount === 1 ? '' : 's'} (${formatBytes(listing.unusedBytes)})? Only files older than the 1-hour grace window are removed.`,
-      )
-    )
-      return;
-    setSweeping(true);
-    try {
-      const r = await rest.adminStorageGc();
-      toasts.push(`Removed ${r.deleted} unused file${r.deleted === 1 ? '' : 's'}`, 'success');
-      setPage(1);
-      setNonce((n) => n + 1);
-    } catch (e) {
-      toasts.push(e instanceof ApiError ? e.message : 'Cleanup failed', 'error');
-    } finally {
-      setSweeping(false);
-    }
-  }
-
-  const totalPages = listing ? Math.max(1, Math.ceil(listing.total / listing.pageSize)) : 1;
-
-  return (
-    <section className="space-y-3">
-      {/* Category tabs */}
-      <div className="flex flex-wrap gap-1.5">
-        {CAT_ORDER.map((c) => {
-          const count =
-            c === 'all'
-              ? listing?.totalCount
-              : listing?.categoryCounts[c as StorageCategory];
-          const active = category === c;
-          return (
-            <button
-              key={c}
-              type="button"
-              onClick={() => {
-                setCategory(c);
-                setPage(1);
-              }}
-              className={`text-xs px-2.5 py-1 rounded-md border transition-colors ${
-                active
-                  ? 'bg-accent/15 border-accent/40 text-ink-1'
-                  : 'bg-bg-2 border-line text-ink-2 hover:bg-bg-3'
-              }`}
-            >
-              {c === 'all' ? 'All' : CAT_LABELS[c as StorageCategory]}
-              {typeof count === 'number' && (
-                <span className="ml-1 text-ink-3">{count}</span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Toolbar: totals + sort + cleanup */}
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div className="text-sm text-ink-2">
-          {listing ? (
-            <>
-              <span className="font-semibold text-ink-1">{listing.total.toLocaleString()}</span>{' '}
-              shown ·{' '}
-              {guildId
-                ? `${formatBytes(listing.filteredBytes)} in this server`
-                : `${formatBytes(listing.totalBytes)} total`}
-              {!guildId && listing.unusedCount > 0 && (
-                <span className="text-ink-3">
-                  {' '}· <span className="text-amber-400">{listing.unusedCount} unused</span> (
-                  {formatBytes(listing.unusedBytes)})
-                </span>
-              )}
-            </>
-          ) : (
-            'Loading…'
-          )}
-        </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          <label className="text-xs text-ink-3">Server</label>
-          <select
-            value={guildId}
-            onChange={(e) => {
-              setGuildId(e.target.value);
-              setPage(1);
-            }}
-            className="text-xs bg-bg-2 border border-line rounded-md px-2 py-1 text-ink-1 max-w-[12rem]"
-          >
-            <option value="">All servers</option>
-            {guilds.map((g) => (
-              <option key={g.id} value={g.id}>
-                {g.name}
-              </option>
-            ))}
-          </select>
-          <input
-            type="text"
-            value={qInput}
-            onChange={(e) => setQInput(e.target.value)}
-            placeholder="Filter by filename…"
-            className="text-xs bg-bg-2 border border-line rounded-md px-2 py-1 text-ink-1 placeholder:text-ink-3 w-44"
-          />
-          <label className="text-xs text-ink-3">Sort</label>
-          <select
-            value={sort}
-            onChange={(e) => {
-              setSort(e.target.value as 'size' | 'recent');
-              setPage(1);
-            }}
-            className="text-xs bg-bg-2 border border-line rounded-md px-2 py-1 text-ink-1"
-          >
-            <option value="size">Largest</option>
-            <option value="recent">Last modified</option>
-          </select>
-          <button
-            type="button"
-            onClick={() => void cleanUnused()}
-            disabled={sweeping || !listing || listing.unusedCount === 0}
-            className="text-xs px-3 py-1.5 rounded-md border border-line bg-bg-2 text-ink-1 hover:bg-bg-3 disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            {sweeping ? 'Cleaning…' : 'Clean up unused'}
-          </button>
-        </div>
-      </div>
-
-      {error ? (
-        <p className="text-sm text-red-400">{error}</p>
-      ) : !listing ? (
-        <p className="text-sm text-ink-3">Loading files…</p>
-      ) : listing.items.length === 0 ? (
-        <p className="text-sm text-ink-3">No files in this category.</p>
-      ) : (
-        <ul
-          className={`rounded-md border border-line divide-y divide-line overflow-hidden ${loading ? 'opacity-60' : ''}`}
-        >
-          {listing.items.map((item) => {
-            // filename is "<key>/<name>" for newer uploads: show the name,
-            // build the URL from all of it (lib/adminStorageName).
-            const name = item.filename ? storageFileName(item.filename) : null;
-            const viewUrl = item.filename ? storageFileUrl(item.id, item.filename) : null;
-            return (
-              <li
-                key={item.id}
-                className="px-3 py-2 bg-bg-2/40 text-sm"
-              >
-                <div
-                  onClick={
-                    viewUrl
-                      ? () => setExpandedId((cur) => (cur === item.id ? null : item.id))
-                      : undefined
-                  }
-                  title={
-                    viewUrl
-                      ? expandedId === item.id
-                        ? 'Click to collapse'
-                        : 'Click to preview'
-                      : undefined
-                  }
-                  className={viewUrl ? 'cursor-pointer' : ''}
-                >
-                  <div className="flex items-center gap-2">
-                  <span
-                    className="flex-1 min-w-0 truncate text-ink-1"
-                    title={name ?? item.id}
-                  >
-                    {name ?? <span className="text-ink-3">(unnamed)</span>}
-                  </span>
-                  {item.compressed === false && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void compress(item);
-                      }}
-                      disabled={busy.has(item.id)}
-                      className="shrink-0 text-xs px-2 py-1 rounded border border-line text-ink-2 hover:bg-bg-3 hover:text-ink-1 disabled:opacity-40"
-                      title="Re-compress this image on the server to reclaim space"
-                    >
-                      {busy.has(item.id) ? '…' : 'Compress'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void remove(item);
-                    }}
-                    disabled={busy.has(item.id)}
-                    className="shrink-0 text-xs px-2 py-1 rounded border border-red-500/30 text-red-300 hover:bg-red-500/10 disabled:opacity-40"
-                  >
-                    {busy.has(item.id) ? '…' : 'Delete'}
-                  </button>
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
-                  <span
-                    className={`px-1.5 py-0.5 rounded ${item.referenced ? 'bg-bg-3 text-ink-3' : 'bg-amber-500/15 text-amber-400'}`}
-                  >
-                    {CAT_LABELS[item.category]}
-                  </span>
-                  {item.referenced && (
-                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400">
-                      In use
-                    </span>
-                  )}
-                  {item.format && <span className="uppercase">{item.format}</span>}
-                  <span className="tabular-nums text-ink-2">{formatBytes(item.sizeBytes)}</span>
-                  <span
-                    className="tabular-nums"
-                    title={new Date(item.mtimeMs).toLocaleString()}
-                  >
-                    {relativeTime(new Date(item.mtimeMs).toISOString())}
-                  </span>
-                </div>
-                </div>
-                {viewUrl && expandedId === item.id && (
-                  <div className="mt-2" onClick={(e) => e.stopPropagation()}>
-                    {IMG_FORMATS.includes(item.format ?? '') ? (
-                      <img
-                        src={viewUrl}
-                        alt={name ?? ''}
-                        loading="lazy"
-                        className="max-h-80 max-w-full rounded-lg border border-line object-contain bg-bg-0"
-                      />
-                    ) : VIDEO_FORMATS.includes(item.format ?? '') ? (
-                      <video
-                        src={viewUrl}
-                        controls
-                        className="max-h-80 max-w-full rounded-lg border border-line bg-black"
-                      />
-                    ) : AUDIO_FORMATS.includes(item.format ?? '') ? (
-                      <audio src={viewUrl} controls className="w-full" />
-                    ) : (
-                      <div className="text-xs text-ink-3">
-                        No inline preview for {item.format ? `.${item.format}` : 'this file type'}.
-                      </div>
-                    )}
-                    <div className="mt-1">
-                      <a
-                        href={viewUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-xs text-ink-3 hover:text-accent"
-                      >
-                        Open original ↗
-                      </a>
-                    </div>
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-
-      {/* Pagination */}
-      {listing && listing.total > listing.pageSize && (
-        <div className="flex items-center justify-center gap-3 text-sm">
-          <button
-            type="button"
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-            disabled={page <= 1 || loading}
-            className="px-2.5 py-1 rounded-md border border-line bg-bg-2 text-ink-1 hover:bg-bg-3 disabled:opacity-40"
-          >
-            Prev
-          </button>
-          <span className="text-ink-3">
-            Page {page} of {totalPages}
-          </span>
-          <button
-            type="button"
-            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            disabled={page >= totalPages || loading}
-            className="px-2.5 py-1 rounded-md border border-line bg-bg-2 text-ink-1 hover:bg-bg-3 disabled:opacity-40"
-          >
-            Next
-          </button>
-        </div>
-      )}
-    </section>
-  );
-}
-
-function formatBytes(n: number): string {
-  if (n === 0) return '0 B';
-  const k = 1024;
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(k)));
-  return `${(n / Math.pow(k, i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
-}
-
 // ── Observe view (ghost mode) ─────────────────────────────────────────────
 //
 // Read-only inspection of any guild's channels and message history. The
@@ -1612,12 +1120,12 @@ function PeekAttachment({ a }: { a: Attachment }) {
   // or an image predating thumbnails. Show it as present-but-unopenable
   // rather than offering a link that 404s.
   if (expired) {
-    return <ExpiredMediaCard filename={a.filename} subtitle={formatBytes(a.size)} />;
+    return <ExpiredMediaCard filename={a.filename} subtitle={bytesText(a.size)} />;
   }
 
   return (
     <a href={a.url} target="_blank" rel="noreferrer" className="text-xs text-accent hover:underline">
-      📎 {a.filename} ({formatBytes(a.size)})
+      📎 {a.filename} ({bytesText(a.size)})
     </a>
   );
 }

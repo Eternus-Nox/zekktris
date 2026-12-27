@@ -48,6 +48,9 @@ import type {
   EventRsvp,
   Sticker,
   StageParticipant,
+  StorageMeasurement,
+  StorageWeights,
+  StorageWeightSort,
   DiscoverableGuild,
   SecurityConfig,
   SecurityEvent,
@@ -3554,8 +3557,29 @@ export class RestClient {
     return this.request('DELETE', `/admin/guilds/${guildId}`);
   }
 
-  adminStorage(): Promise<{ storage: AdminStorage }> {
+  /** From the last measurement of the disk; waits only for the very first one. */
+  adminStorage(): Promise<{ storage: AdminStorage } & Partial<StorageMeasurement>> {
     return this.request('GET', '/admin/storage');
+  }
+
+  /** What each server or person has on the disk, and when they were last
+   *  active (50 a page). Answers at once, even while it is being measured. */
+  adminStorageWeights(opts: {
+    of: 'servers' | 'users';
+    sort?: StorageWeightSort;
+    q?: string;
+    page?: number;
+  }): Promise<StorageWeights> {
+    const qs = new URLSearchParams({ of: opts.of });
+    if (opts.sort) qs.set('sort', opts.sort);
+    if (opts.q) qs.set('q', opts.q);
+    if (opts.page) qs.set('page', String(opts.page));
+    return this.request('GET', `/admin/storage/weights?${qs.toString()}`);
+  }
+
+  /** Measures the disk anew, unless that is under way. */
+  adminMeasureStorage(): Promise<{ measuring: true }> {
+    return this.request('POST', '/admin/storage/measure');
   }
 
   /** Per-file storage listing (paginated, 50/page) with sizes,
@@ -3563,16 +3587,19 @@ export class RestClient {
   adminStorageItems(opts?: {
     page?: number;
     category?: StorageCategory | 'all';
-    sort?: 'size' | 'recent';
+    sort?: 'size' | 'smallest' | 'recent';
     q?: string;
     guildId?: string;
-  }): Promise<StorageListing> {
+    /** Only what belongs to this person. */
+    userId?: string;
+  }): Promise<StorageListing & Partial<StorageMeasurement>> {
     const qs = new URLSearchParams();
     if (opts?.page) qs.set('page', String(opts.page));
     if (opts?.category) qs.set('category', opts.category);
     if (opts?.sort) qs.set('sort', opts.sort);
     if (opts?.q) qs.set('q', opts.q);
     if (opts?.guildId) qs.set('guildId', opts.guildId);
+    if (opts?.userId) qs.set('userId', opts.userId);
     const q = qs.toString();
     return this.request('GET', `/admin/storage/items${q ? `?${q}` : ''}`);
   }
