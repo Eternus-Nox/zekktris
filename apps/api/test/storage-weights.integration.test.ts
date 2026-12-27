@@ -229,7 +229,8 @@ describe.runIf(ready)('what the stored files weigh', () => {
       seen: i % 30 === 1 ? now - i * 1000 : i % 9 === 0 ? now - 5 * DAY : null,
     }));
     await db.insert(schema.users).values(
-      made.map(({ id, bytes, seen }, i) => ({
+      // Not in the order of their numbers: the database gives them as they came.
+      [...made].sort((a, b) => Number((a.id * 7919n) % 1009n) - Number((b.id * 7919n) % 1009n)).map(({ id, bytes, seen }, i) => ({
         id,
         email: `${tag}-${i}@test.local`,
         username: `${tag}_${i}`,
