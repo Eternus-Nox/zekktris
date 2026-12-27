@@ -54,6 +54,7 @@ function AuthShell({
         >
           <ZekktrisMark size={120} className="w-28 h-28 shrink-0" />
           <span className="text-4xl font-bold tracking-tight">Zekktris</span>
+          <span className="text-sm text-ink-3 text-center">Built in Rust. Free and open source.</span>
         </div>
         {/* Form column. */}
         <div className="p-8 sm:p-10">
@@ -65,6 +66,12 @@ function AuthShell({
           {heading && <h1 className="text-2xl font-bold text-center mb-6">{heading}</h1>}
           {children}
           <DesktopServerRow />
+          <p className="mt-6 text-center text-xs text-ink-3">
+            <span className="md:hidden">Built in Rust · </span>
+            <Link to="/about" className="hover:text-accent hover:underline">What’s new</Link>
+            {' · '}
+            <Link to="/bots" className="hover:text-accent hover:underline">Make a bot</Link>
+          </p>
         </div>
         </div>
       </div>

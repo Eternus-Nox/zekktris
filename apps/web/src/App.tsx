@@ -16,6 +16,7 @@ import { ConfirmEmailPage } from './app/ConfirmEmailPage';
 import { VerifyEmailPage } from './app/VerifyEmail';
 import { InvitePage } from './app/InvitePage';
 import { TermsPage, PrivacyPage } from './app/LegalPage';
+import { AboutPage, BotGuidePage } from './app/InfoPages';
 import { ApproveDevicePage } from './app/DeviceApproval';
 import { AppStateProvider } from './state/AppState';
 import { TypingProvider } from './state/Typing';
@@ -57,6 +58,8 @@ const SCREENS: Array<[path: string, screen: ReactElement]> = [
   ['/reset-password', <ResetPasswordPage />],
   ['/terms', <TermsPage />],
   ['/privacy', <PrivacyPage />],
+  ['/about', <AboutPage />],
+  ['/bots', <BotGuidePage />],
   ['/invite/:code', <InviteRoute />],
   ['/admin', <Shell />],
   ['/mentions', <Shell />],

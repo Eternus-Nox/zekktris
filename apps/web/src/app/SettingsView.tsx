@@ -964,6 +964,15 @@ export function SettingsView() {
                 >
                   Privacy Policy
                 </a>
+                <span className="text-ink-3">·</span>
+                <a
+                  href="/about"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-accent hover:underline"
+                >
+                  What’s new
+                </a>
               </div>
             </div>
             {/* Sign out — last thing on the profile page, matching where the
@@ -4533,7 +4542,10 @@ function BotsSection() {
           <div className="text-xs uppercase tracking-wider text-ink-3">Bots</div>
           <p className="text-sm text-ink-3 mt-1 max-w-md">
             Bot accounts authenticate with a token and act through the API.
-            Create one, copy its token, and add it to your servers.
+            Create one, copy its token, and add it to your servers.{' '}
+            <a href="/bots" target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">
+              How to make a bot
+            </a>
           </p>
         </div>
         {!creating && (
@@ -4587,7 +4599,7 @@ function BotsSection() {
             <input
               value={newUsername}
               onChange={(e) => setNewUsername(e.target.value)}
-              placeholder="my-cool-bot"
+              placeholder="my_cool_bot"
               className="w-full bg-bg-1 border border-line rounded-md px-2.5 py-1.5 text-sm text-ink-1 focus:outline-none focus:ring-1 focus:ring-accent"
             />
           </div>
