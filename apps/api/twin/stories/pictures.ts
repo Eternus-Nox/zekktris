@@ -251,8 +251,8 @@ const ofOthers: Story = {
     world.picture();
   },
   async tell({ get, patch, town, world }) {
-    for (const file of world.files) {
-      await patch(town.olga, `/guilds/${town.garden}`, { iconUrl: `/cdn/${file}` });
+    for (const { path } of world.files) {
+      await patch(town.olga, `/guilds/${town.garden}`, { iconUrl: `/cdn/${path}` });
       await patch(town.olga, `/guilds/${town.garden}`, { iconUrl: null });
     }
     await get(town.olga, `/guilds/${town.garden}`);
@@ -264,11 +264,11 @@ const madeUp: Story = {
   name: 'pictures: addresses that somebody made up',
   more(world) {
     const [id, other] = [world.id(), world.id()];
-    for (const place of [`${KEY}/a.png`, `${KEY}/b.png`, `${SECOND}/a.png`, `${THIRD}/ü 🌷.png`, 'a.png', 'b c.png', 'more.png', 'folder/a.png']) world.files.push(`${id}/${place}`);
-    world.files.push(`${other}/a.png`);
+    for (const place of [`${KEY}/a.png`, `${KEY}/b.png`, `${SECOND}/a.png`, `${THIRD}/ü 🌷.png`, 'a.png', 'b c.png', 'more.png', 'folder/a.png']) world.stored(`${id}/${place}`);
+    world.stored(`${other}/a.png`);
   },
   async tell({ patch, town, world }) {
-    const [[id], [other]] = [world.files.at(-2)!, world.files.at(-1)!].map((file) => file.split('/')) as [[string], [string]];
+    const [[id], [other]] = [world.files.at(-2)!, world.files.at(-1)!].map(({ path }) => path.split('/')) as [[string], [string]];
     for (const [n, address] of [
       id, `${id}/`, `${id}/.`, `${id}/..`, `${id}/%2e%2e`, `${id}/%2E`, `${id}/x.png`, `${id}/${KEY}`, `${id}/${KEY}/`, `${id}/${KEY}%2Fa.png`, `${id}/${KEY}/a/b`, `${id}//a.png`, `${id}/%`, `${id}/%FF`, `${id}/a.png/`, `${id}/a.png/b`, `${id}/./a.png`, `7/../${id}/a.png`, `7/a.png`, `${id}/..%2F${other}%2Fa.png`,
       `x${id}/a.png`, ` ${id}/a.png`, `${id}/a.png?x`, `${id}/A.PNG`, `99999999999999999999/a.png`, `${id}/${KEY.toLowerCase()}/a.png`, `${id}/${KEY}x/a.png`, `${other}/${KEY}/a.png`,
@@ -363,7 +363,7 @@ const ofEvents: Story = {
     const walk = { name: 'A walk', startAt: '2030-01-01T00:00:00Z', locationKind: 'external', locationText: 'the pond', imageUrl: url };
     const { event } = (await post(planner, `/guilds/${garden}/events`, walk)).json as { event: { id: string } };
     await get(null, url);
-    for (const imageUrl of ['/cdn/', url, null]) {
+    for (const imageUrl of ['/cdn/', url, null, `https://twin.test${url}`]) {
       await patch(planner, `/guilds/${garden}/events/${event.id}`, { imageUrl });
       await get(null, url);
     }

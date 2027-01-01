@@ -16,7 +16,7 @@ streaming quality (`services/monetization.ts`).
 
 ## 1. Service topology
 
-Five containers on one bridge network. Only `proxy` is publicly exposed.
+Six containers on one bridge network. Only `proxy` is publicly exposed.
 
 ```
                          ┌──────────────┐
@@ -24,17 +24,16 @@ Five containers on one bridge network. Only `proxy` is publicly exposed.
    Clients ─────────────▶│   (caddy)    │  SPA host, /livekit signaling proxy
                          └──────┬───────┘
                                 │
-              ┌─────────────────┼───────────────────┐
-              ▼                 ▼                    ▼
-        ┌──────────┐     ┌──────────┐         ┌──────────────┐
-        │   api    │     │  livekit │◀─UDP────│  client WebRTC│
-        │   Node   │     │   SFU    │  7882    │  media        │
-        │ Hono REST│     └──────────┘         └──────────────┘
-        │ + WS     │
-        └──┬────┬──┘
-           │    │
-     ┌─────┘    └──────┐
-     ▼                 ▼
+        ┌────────────┬──────────┴────────┐
+        ▼            ▼                   ▼
+  ┌──────────┐ ┌───────────┐       ┌──────────┐         ┌───────────────┐
+  │   api    │ │  gateway  │       │  livekit │◀──UDP───│ client WebRTC │
+  │ zk-server│ │ zk-gateway│       │   SFU    │  7882   │ media         │
+  │  (Rust)  │ │  (Rust)   │       └──────────┘         └───────────────┘
+  └──┬────┬──┘ └──┬─────┬──┘
+     │    └───────┼──┐  │
+     ├────────────┘  ├──┘
+     ▼               ▼
 ┌──────────┐     ┌──────────┐
 │   db     │     │  cache   │
 │ Postgres │     │  Redis   │  gateway event bus + session blacklist
@@ -44,7 +43,8 @@ Five containers on one bridge network. Only `proxy` is publicly exposed.
 | Service | Image / build | Exposed | Role |
 |---|---|---|---|
 | `proxy` | `ops/Dockerfile.web` (Caddy + baked SPA) | host 80/443 (or 5550/5551) | TLS, reverse proxy, static SPA host |
-| `api` | `ops/Dockerfile.api` (Node 26) | no | REST API + WebSocket gateway |
+| `api` | `ops/Dockerfile.api` (Rust, with Node 26 behind it) | no | REST API, and what the server does by itself. `zk-server` stands in front; the same API in Node stands behind it as a safety net and can be left out ([`docs/RUST.md`](docs/RUST.md)) |
+| `gateway` | `ops/Dockerfile.gateway` (Rust) | no | The apps' live connections ([`docs/GATEWAY.md`](docs/GATEWAY.md)) |
 | `db` | `postgres:16-alpine` | no | Primary data store |
 | `cache` | `redis:7-alpine` | no | Cross-replica gateway bus + session-revocation blacklist |
 | `livekit` | `livekit/livekit-server` | host network | WebRTC SFU for voice/video |
@@ -64,7 +64,8 @@ Five containers on one bridge network. Only `proxy` is publicly exposed.
 
 | Layer | Choice | Notes |
 |---|---|---|
-| API runtime | Node 26 | One bundled file without `node_modules` (`apps/api/build.mjs`). In development Node runs the TypeScript as it is (`packages/tsconfig/run.mjs`) |
+| Server | Rust | `zk-server` and `zk-gateway` ([`rust/docs/server.md`](rust/docs/server.md), [`rust/docs/gateway.md`](rust/docs/gateway.md)). They do everything that this paper describes with the names of the Node files, and give the same answers |
+| Behind it | Node 26 | One bundled file without `node_modules` (`apps/api/build.mjs`). In development Node runs the TypeScript as it is (`packages/tsconfig/run.mjs`) |
 | HTTP / WS | [Hono](https://hono.dev) | REST routers + a `ws`-based WebSocket gateway |
 | DB | PostgreSQL 16 | Full-text search, JSON, real relational integrity |
 | ORM | [Drizzle](https://orm.drizzle.team) | SQL-first; migrations auto-applied on boot |
@@ -217,12 +218,15 @@ with its access token; the server replies `READY` with a session snapshot
   `INVALID_SESSION{resumable:false}` and the client does a fresh IDENTIFY.
 - **Multi-device presence.** A user's chosen status (`users.chosen_status`,
   set by `PATCH /users/@me {status}`) is kept apart from the effective one
-  everyone sees (`users.status`). Each connection reports its device's
-  activity — `presence: {active}` in IDENTIFY/RESUME, then op 3
-  `PRESENCE_UPDATE {active}` on each change (READY advertises
-  `features.presence_activity`) — and the server recomputes: offline with no
-  connection, the chosen dnd / idle / invisible as is, and chosen online reads
-  online if any device is in use, else idle. A client that never reports
+  everyone sees (`users.status`). Each connection says what is done with its
+  device — `presence: {active, away}` in IDENTIFY/RESUME, then op 3
+  `PRESENCE_UPDATE {active, away}` on each change (READY advertises
+  `features.presence_activity`) — and the server recomputes. A device is in use
+  (`active`), or away (on the screen, but untouched for some minutes), or not
+  there (in the background, or locked). Nobody there on any device: offline,
+  whatever was chosen. Otherwise the chosen dnd / idle / invisible as is, and
+  chosen online reads online if any device is in use, else idle. Less counts
+  after ten seconds, more at once. A client that never reports
   counts as in use. `PRESENCE_UPDATE` dispatches also reach the user's own
   devices, whose frame alone carries `chosen_status`. Across replicas the per-replica summaries meet in Redis (see
   `docs/SHARDING.md`). Code: `apps/api/src/gateway/presence.ts`.

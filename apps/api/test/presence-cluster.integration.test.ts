@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import type { WebSocket } from 'ws';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../src/db';
+import type { Activity } from '../src/gateway/activity';
 import { Connection } from '../src/gateway/connection';
 import { Registry } from '../src/gateway/registry';
 import { PresenceEngine, resetPresenceOnBoot } from '../src/gateway/presence';
@@ -85,7 +86,7 @@ function replica(
 }
 
 /** A live authenticated connection for `userId` on `registry`. */
-function connect(registry: Registry, userId: bigint, active: boolean): Connection {
+function connect(registry: Registry, userId: bigint, activity: Activity): Connection {
   const ws = {
     readyState: 1,
     OPEN: 1,
@@ -94,7 +95,7 @@ function connect(registry: Registry, userId: bigint, active: boolean): Connectio
   } as unknown as WebSocket;
   const conn = new Connection(ws);
   conn.markAuthenticated(userId, [], [], []);
-  conn.presenceActive = active;
+  conn.activity = activity;
   registry.add(conn);
   registry.index(conn);
   liveConns.push({ registry, conn });
@@ -114,6 +115,12 @@ async function statusOf(userId: bigint): Promise<string> {
     .where(eq(schema.users.id, userId))
     .limit(1);
   return u!.status;
+}
+
+/** What this replica tells the others of the user. */
+async function entryOf(userId: bigint, replicaId: string): Promise<unknown> {
+  const raw = await clients[0]!.hget(`zekktris:presence:u:${userId}`, replicaId);
+  return raw && JSON.parse(raw);
 }
 
 async function setAutoIdle(userId: bigint): Promise<void> {
@@ -155,9 +162,9 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const r2 = replica('replica-2', { staleMs: STALE_MS });
     const u = await newUser();
 
-    connect(r1.registry, u, false);
+    connect(r1.registry, u, 'away');
     expect(await r1.engine.recompute(u)).toBe('idle');
-    connect(r2.registry, u, true);
+    connect(r2.registry, u, 'active');
     expect(await r2.engine.recompute(u)).toBe('online');
     // Replica 1 alone would say idle; aggregated it agrees with replica 2.
     expect(await r1.engine.recompute(u)).toBe('online');
@@ -181,8 +188,8 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const r1 = replica('replica-1');
     const r2 = replica('replica-2');
     const u = await newUser();
-    const oldPhone = connect(r1.registry, u, true); // an old phone build: active, never reports
-    const mac = connect(r2.registry, u, false);
+    const oldPhone = connect(r1.registry, u, 'active'); // an old phone build: active, never reports
+    const mac = connect(r2.registry, u, 'away');
     mac.reportsActivity = true;
     await r2.engine.recompute(u);
     expect(await r1.engine.recompute(u)).toBe('online');
@@ -192,7 +199,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     expect(await r1.engine.recompute(u)).toBe('idle');
 
     // The Mac comes into use: replica 2 publishes it (r)…
-    mac.presenceActive = true;
+    mac.activity = 'active';
     expect(await r2.engine.recompute(u)).toBe('online');
     expect(JSON.parse((await admin.hget(`zekktris:presence:u:${u}`, 'replica-2'))!)).toMatchObject({
       l: 1,
@@ -208,9 +215,9 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     expect(await chosenOf(u)).toEqual({ chosenStatus: 'idle', auto: true });
     // The Mac idles again: the old phone, connected but untouched, doesn't
     // hold them online.
-    mac.presenceActive = false;
+    mac.activity = 'away';
     expect(await r2.engine.recompute(u)).toBe('idle');
-    mac.presenceActive = true;
+    mac.activity = 'active';
     expect(await r2.engine.recompute(u)).toBe('online');
 
     // The old phone leaves replica 1; replica 1 sees no old device anywhere
@@ -220,27 +227,25 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     expect(await chosenOf(u)).toEqual({ chosenStatus: 'online', auto: false });
   });
 
-  it('a legacy automatic away: a held device counts as in use only if it was an updated one', async () => {
+  it('a legacy automatic away: a device that has just closed counts as in use only if it was an updated one', async () => {
     const r1 = replica('replica-1');
     const r2 = replica('replica-2');
     const u = await newUser();
-    connect(r1.registry, u, true); // the old phone, auto-idle below
+    connect(r1.registry, u, 'active'); // the old phone, auto-idle below
     await setAutoIdle(u);
     expect(await r1.engine.recompute(u)).toBe('idle'); // publishes replica 1's entry
     // The Mac (updated, in use) on replica 2 drops its socket: through the
     // close grace it still counts as in use — no idle blip on a reconnect.
-    r2.engine.hold(u, true, true);
+    r2.engine.countOn(u, { activity: 'active', reported: true }, 60_000);
     expect(await r2.engine.recompute(u)).toBe('online');
-    // Once settled it stops counting (something else is still connected).
-    r2.engine.settleHold(u);
+    r2.engine.forgetClosed();
     expect(await r2.engine.recompute(u)).toBe('idle');
-    r2.engine.release(u);
-    // A held pre-update device never counts while the away stands.
+    // A pre-update device never counts while the away stands.
     const r3 = replica('replica-3');
     await r3.engine.whenReady(); // else its first recompute runs on its own view
-    r3.engine.hold(u, true, false);
+    r3.engine.countOn(u, { activity: 'active', reported: false }, 60_000);
     expect(await r3.engine.recompute(u)).toBe('idle');
-    r3.engine.release(u);
+    r3.engine.forgetClosed();
     await r3.engine.recompute(u);
     expect(await chosenOf(u)).toEqual({ chosenStatus: 'idle', auto: true });
   });
@@ -249,8 +254,8 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const r1 = replica('replica-a');
     const r2 = replica('replica-b');
     const u = await newUser();
-    const onR1 = connect(r1.registry, u, true);
-    connect(r2.registry, u, false);
+    const onR1 = connect(r1.registry, u, 'active');
+    connect(r2.registry, u, 'away');
     await r1.engine.recompute(u);
     expect(await r2.engine.recompute(u)).toBe('online');
 
@@ -263,8 +268,8 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const A = replica('replica-race-a');
     const B = replica('replica-race-b');
     const u = await newUser();
-    const a = connect(A.registry, u, true);
-    const b = connect(B.registry, u, true);
+    const a = connect(A.registry, u, 'active');
+    const b = connect(B.registry, u, 'active');
     expect(await A.engine.recompute(u)).toBe('online');
     expect(await B.engine.recompute(u)).toBe('online');
 
@@ -272,8 +277,8 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     // Redis snapshot while B's entry still reads active, then stalls before
     // reading the row; meanwhile replica B writes online → idle. A then
     // reads 'idle' and its compare-and-set idle → online succeeds.
-    a.presenceActive = false;
-    b.presenceActive = false;
+    a.activity = 'away';
+    b.activity = 'away';
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const original = A.engine.clusterSummary.bind(A.engine);
@@ -293,57 +298,61 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     expect(await statusOf(u)).toBe('idle');
   });
 
-  it('a device whose replica holds it after its last socket closed stops counting as in use after the close grace', async () => {
+  it('a device that has closed counts on for the close grace on every replica, and its call keeps nobody online', async () => {
     const r1 = replica('replica-mac');
     const r2 = replica('replica-phone');
     const u = await newUser();
-    connect(r1.registry, u, false); // the Mac, idle
-    const phone = connect(r2.registry, u, true);
+    const mac = connect(r1.registry, u, 'away');
+    const phone = connect(r2.registry, u, 'active');
     await r1.engine.recompute(u);
     expect(await r2.engine.recompute(u)).toBe('online');
 
-    // The phone's socket was replica 2's last for this user: the gateway
-    // holds it through the voice grace (onUserFullyDisconnected)…
+    // The phone's socket was replica 2's last for this user. It counts as it
+    // was until the close grace is over, and then that replica says so itself.
     r2.registry.remove(phone);
-    liveConns.splice(
-      liveConns.findIndex((c) => c.conn === phone),
-      1,
-    );
-    r2.engine.hold(u, true);
-    // …counting as in use only until the close grace settles it.
+    r2.engine.countOn(u, { activity: 'active', reported: false }, 400);
+    r2.engine.left(u);
     expect(await r2.engine.recompute(u)).toBe('online');
-    expect(r2.engine.settleHold(u)).toBe(true);
-    expect(await r2.engine.recompute(u)).toBe('idle');
-    // What replica 2 publishes says the same to every replica.
+    expect(await r1.engine.recompute(u)).toBe('online');
+    await sleep(700);
+    expect(await statusOf(u)).toBe('idle');
+
+    // Whether they are still in a call isn't decided yet. Their entry says so,
+    // and the status doesn't wait: the Mac leaves, and they read offline.
+    expect(await entryOf(u, 'replica-phone')).toMatchObject({ l: 1, a: 0, h: 1 });
+    r1.registry.remove(mac);
+    expect(await r1.engine.recompute(u)).toBe('offline');
     await r2.engine.heartbeat();
-    expect(await r1.engine.recompute(u)).toBe('idle');
-    // The hold still keeps the user from reading offline: the Mac leaves too.
-    const [mac] = liveConns.filter((c) => c.registry === r1.registry);
-    r1.registry.remove(mac!.conn);
-    expect(await r1.engine.recompute(u)).toBe('online'); // only held devices left: the last activity, as before
+    expect(await statusOf(u)).toBe('offline');
+    expect(await entryOf(u, 'replica-phone')).toMatchObject({ h: 1 });
     r2.engine.release(u);
     expect(await r2.engine.recompute(u)).toBe('offline');
+    expect(await entryOf(u, 'replica-phone')).toBeNull();
   });
 
-  it('a settled hold alone keeps its last activity until released (single-device disconnect timing unchanged)', async () => {
-    const r = replica('replica-solo');
+  it('a phone in a pocket is connected, and keeps nobody online on any replica', async () => {
+    const r1 = replica('replica-pocket');
+    const r2 = replica('replica-desk');
     const u = await newUser();
-    const dev = connect(r.registry, u, true);
-    expect(await r.engine.recompute(u)).toBe('online');
-    r.registry.remove(dev);
-    r.engine.hold(u, true);
-    r.engine.settleHold(u);
-    expect(await r.engine.recompute(u)).toBe('online');
-    r.engine.release(u);
-    expect(await r.engine.recompute(u)).toBe('offline');
+    connect(r1.registry, u, 'absent');
+    expect(await r1.engine.recompute(u)).toBe('offline');
+    const mac = connect(r2.registry, u, 'active');
+    expect(await r2.engine.recompute(u)).toBe('online');
+    expect(await r1.engine.recompute(u)).toBe('online');
+    r2.registry.remove(mac);
+    expect(await r2.engine.recompute(u)).toBe('offline');
+    // Nor does a heartbeat or a sweep bring them back.
+    await r1.engine.heartbeat();
+    await r1.engine.sweep({ userIds: [u] });
+    expect(await statusOf(u)).toBe('offline');
   });
 
   it('the heartbeat recomputes a user whose entry had gone missing (another replica computed without it)', async () => {
     const r1 = replica('replica-mac-2');
     const r2 = replica('replica-phone-2');
     const u = await newUser();
-    connect(r1.registry, u, false);
-    connect(r2.registry, u, true);
+    connect(r1.registry, u, 'away');
+    connect(r2.registry, u, 'active');
     await r1.engine.recompute(u);
     expect(await r2.engine.recompute(u)).toBe('online');
 
@@ -360,8 +369,8 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const r1 = replica('replica-mac-3');
     const r2 = replica('replica-phone-3');
     const u = await newUser();
-    connect(r1.registry, u, true); // the Mac, in use
-    const phone = connect(r2.registry, u, true);
+    connect(r1.registry, u, 'active'); // the Mac, in use
+    const phone = connect(r2.registry, u, 'active');
     await r1.engine.recompute(u);
     expect(await r2.engine.recompute(u)).toBe('online');
 
@@ -371,7 +380,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     failing.multi = () => {
       throw new Error('redis down');
     };
-    phone.presenceActive = false;
+    phone.activity = 'away';
     expect(await r2.engine.recompute(u)).toBe('idle');
     delete (failing as { multi?: unknown }).multi; // Redis is back
     await r2.engine.heartbeat();
@@ -382,7 +391,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const live = replica('replica-live');
     const connected = await newUser();
     const stranded = await newUser();
-    connect(live.registry, connected, true);
+    connect(live.registry, connected, 'active');
     expect(await live.engine.recompute(connected)).toBe('online');
     // A row left "online" by a replica that crashed, with no entry anywhere.
     await db.update(schema.users).set({ status: 'online' }).where(eq(schema.users.id, stranded));
@@ -399,8 +408,8 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const u = await newUser();
     // Updated clients (an old app's device would stay counted as
     // reconnecting — see the next test).
-    connect(leaving.registry, u, true).reportsActivity = true;
-    connect(other.registry, u, false).reportsActivity = true;
+    connect(leaving.registry, u, 'active').reportsActivity = true;
+    connect(other.registry, u, 'away').reportsActivity = true;
     await other.engine.recompute(u);
     expect(await leaving.engine.recompute(u)).toBe('online');
     await leaving.engine.withdraw();
@@ -414,7 +423,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
   it('the heartbeat heals a user it holds whose row reads offline', async () => {
     const r1 = replica('replica-heal');
     const u = await newUser();
-    connect(r1.registry, u, true);
+    connect(r1.registry, u, 'active');
     expect(await r1.engine.recompute(u)).toBe('online');
     // e.g. another replica's boot reset ran while Redis was unreachable.
     await db.update(schema.users).set({ status: 'offline' }).where(eq(schema.users.id, u));
@@ -426,7 +435,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const leader = replica('replica-leader-p', { staleMs: STALE_MS });
     const part = replica('replica-partitioned', { staleMs: STALE_MS });
     const u = await newUser();
-    connect(part.registry, u, true);
+    connect(part.registry, u, 'active');
     expect(await part.engine.recompute(u)).toBe('online');
 
     // The partition: the replica's Redis client now reaches nothing.
@@ -468,7 +477,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     await setAutoIdle(u);
     // Its own view: an updated device in use and no old device — it reads
     // online, but can't know the old phone is gone, so the away stands.
-    const mac = connect(down.registry, u, true);
+    const mac = connect(down.registry, u, 'active');
     mac.reportsActivity = true;
     expect(await down.engine.recompute(u)).toBe('online');
     expect(await chosenOf(u)).toEqual({ chosenStatus: 'idle', auto: true });
@@ -478,18 +487,18 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     expect(await chosenOf(u)).toEqual({ chosenStatus: 'idle', auto: true });
   });
 
-  it('a legacy automatic away: an old device reconnecting on another replica (held, resume-window ghost) still counts', async () => {
+  it('a legacy automatic away: an old device reconnecting on another replica (a resume-window ghost) still counts', async () => {
     const r1 = replica('replica-1');
     const r2 = replica('replica-2');
     const u = await newUser();
     await setAutoIdle(u);
-    const mac = connect(r1.registry, u, true);
+    const mac = connect(r1.registry, u, 'active');
     mac.reportsActivity = true;
     // The old phone's socket on replica 2 just dropped: a detached ghost
-    // waiting for RESUME, and replica 2 holds the user.
-    const ghost = connect(r2.registry, u, true);
+    // waiting for RESUME, and it was the user's last there.
+    const ghost = connect(r2.registry, u, 'active');
     ghost.detached = true;
-    r2.engine.hold(u, true, false);
+    r2.engine.left(u);
     await r2.engine.recompute(u);
     expect(JSON.parse((await admin.hget(`zekktris:presence:u:${u}`, 'replica-2'))!)).toMatchObject({
       l: 1,
@@ -512,7 +521,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     await r1.engine.whenReady();
     const u = await newUser();
     await setAutoIdle(u);
-    connect(r1.registry, u, true); // the old app, launched again
+    connect(r1.registry, u, 'active'); // the old app, launched again
     r1.redis.disconnect(); // Redis drops (no offline queue: commands fail)
     expect(await r1.engine.recompute(u, { legacyIdentified: true })).toBe('idle');
     expect(await chosenOf(u)).toEqual({ chosenStatus: 'idle', auto: true });
@@ -528,7 +537,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     await r1.engine.whenReady();
     const u = await newUser();
     await setAutoIdle(u);
-    connect(r1.registry, u, true); // the old app, launched again
+    connect(r1.registry, u, 'active'); // the old app, launched again
     r1.redis.disconnect();
     expect(await r1.engine.recompute(u, { legacyIdentified: true })).toBe('idle');
     // The user picks Online (a PATCH replaces the away), still with Redis down…
@@ -576,7 +585,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const u = await newUser();
     await setAutoIdle(u);
     // The Mac reconnects in use before the old phone does.
-    const mac = connect(registry, u, true);
+    const mac = connect(registry, u, 'active');
     mac.reportsActivity = true;
     expect(await engine.recompute(u)).toBe('online');
     expect(await chosenOf(u)).toEqual({ chosenStatus: 'idle', auto: true });
@@ -594,8 +603,8 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     const u = await newUser();
     await setAutoIdle(u);
     // Replica A holds the old phone (auto-idle) and the Mac.
-    connect(a.registry, u, true);
-    const macOnA = connect(a.registry, u, false);
+    connect(a.registry, u, 'active');
+    const macOnA = connect(a.registry, u, 'away');
     macOnA.reportsActivity = true;
     await a.engine.recompute(u);
     // A stops gracefully (its sockets close first, then it withdraws).
@@ -607,7 +616,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     });
     // The Mac reconnects to B (up for long) in use before the old phone:
     // the away stands — the old phone is only reconnecting.
-    const mac = connect(b.registry, u, true);
+    const mac = connect(b.registry, u, 'active');
     mac.reportsActivity = true;
     expect(await b.engine.recompute(u)).toBe('online');
     expect(await chosenOf(u)).toEqual({ chosenStatus: 'idle', auto: true });
@@ -655,7 +664,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     }
     await resetPresenceOnBoot(engine, { userIds: [gone, back] });
     expect(await chosenOf(gone)).toEqual({ chosenStatus: 'idle', auto: true });
-    connect(registry, back, true);
+    connect(registry, back, 'active');
     await engine.recompute(back);
     await sleep(600);
     // Nothing came back: it ends, so the old app reads Online when launched.
@@ -681,7 +690,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
     await setAutoIdle(u);
     // The Mac (updated, idle) is live here; the old phone was on a replica
     // that died — its entry is stale — and was killed meanwhile.
-    const mac = connect(registry, u, false);
+    const mac = connect(registry, u, 'away');
     mac.reportsActivity = true;
     await engine.recompute(u);
     await admin.hset(
@@ -716,7 +725,7 @@ describe.runIf(redisReady)('presence across replicas (integration, Redis)', () =
   it("Redis unreachable: falls back to this replica's own view (never hangs, never throws)", async () => {
     const down = replica('replica-down', { url: 'redis://127.0.0.1:1/0' });
     const u = await newUser();
-    connect(down.registry, u, false);
+    connect(down.registry, u, 'away');
     const started = Date.now();
     expect(await down.engine.recompute(u)).toBe('idle');
     expect(Date.now() - started).toBeLessThan(3000);

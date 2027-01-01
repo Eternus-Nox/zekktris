@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { Permissions as P } from '@zekktris/shared/permissions';
-import { db, schema } from '../src/db';
+import { client, db, schema } from '../src/db';
 import { errors } from '../src/errors';
+import { jobs, runJob } from '../src/jobs';
 import { nextSnowflake } from '../src/snowflake';
 import { createRule, checkTimeBudget } from '../src/services/automod';
 import { getConfig } from '../src/services/security';
@@ -321,6 +322,34 @@ describe.runIf(dbReady)('scheduled message fire-time gates', () => {
       .from(schema.scheduledMessages)
       .where(eq(schema.scheduledMessages.id, id));
     expect(row!.attempts).toBe(3);
+  });
+
+  it('does not send what its author took back while those before it were sent', async () => {
+    const u = await createUser();
+    const { ch } = await guildWith(u);
+    const [first, second] = [1, 2].map((nth) => ({
+      id: nextSnowflake(),
+      authorId: u,
+      channelId: ch,
+      content: `m${nth}`,
+      scheduledFor: new Date(Date.now() - 10_000 + nth),
+    }));
+    await db.insert(schema.scheduledMessages).values([first!, second!]);
+    const fn = `zk_test_taken_back_${ch}`;
+    await client.unsafe(
+      `CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM scheduled_messages WHERE id = ${second!.id}; RETURN NULL; END $$`,
+    );
+    await client.unsafe(
+      `CREATE TRIGGER ${fn} AFTER INSERT ON messages FOR EACH ROW WHEN (NEW.channel_id = ${ch}) EXECUTE FUNCTION ${fn}()`,
+    );
+    try {
+      await runJob(jobs.find(({ name }) => name === 'scheduled-messages')!);
+    } finally {
+      await client.unsafe(`DROP TRIGGER IF EXISTS ${fn} ON messages`);
+      await client.unsafe(`DROP FUNCTION IF EXISTS ${fn}()`);
+    }
+    expect((await messagesIn(ch)).map((message) => message.content)).toEqual(['m1']);
+    expect(await listForUser(u)).toEqual([]);
   });
 
   // Deliberate: scheduling is not a way around the instance flood limit, so

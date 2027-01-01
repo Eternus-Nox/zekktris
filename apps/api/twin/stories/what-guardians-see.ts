@@ -165,16 +165,61 @@ const people: Story = {
     for (const who of [bea, kid]) await get(who, '/users/@me/relationships');
     await post(family.gina, `/family/children/${family.kim.id}/blocked-users`, { userId: mona.id }, { shaken: true });
     await remove(family.gina, `/family/children/${family.kim.id}/blocked-users/${mona.id}`, { any: 'thing' }, { shaken: true });
+    // What a child has blocked itself, whoever watches over it takes back, and nobody else.
+    for (const child of [kid, family.kim, family.alone]) {
+      await post(child, '/users/@me/relationships/blocks', { targetId: mona.id });
+      await remove(child, `/users/@me/relationships/friends/${mona.id}`);
+      await remove(child, `/users/@me/relationships/blocks/${mona.id}`);
+      await get(child, '/users/@me/relationships');
+      for (const who of [child, mona, olga, family.gina, pam]) {
+        await remove(who, `/family/children/${child.id}/blocked-users/${mona.id}`);
+        await get(child, '/users/@me/relationships');
+      }
+    }
   },
 };
 
+const HIDDEN = ['Nobody knows', 'Of pam', 'Of gus', 'Was in', 'Asked for'];
+
 const servers: Story = {
   name: 'family: everyone keeps a child out of servers',
-  more(world, { family, garden }) {
+  more(world, { family, garden, meadow, lost, kid, pam, olga }) {
     for (const child of [family.unsaid, family.toby]) world.add('child_blocked_guilds', { child_id: child.id, guild_id: garden });
+    // One that is no more, some that they are in, and one of their own.
+    for (const guild_id of [lost, meadow]) world.add('child_blocked_guilds', { child_id: family.kim.id, guild_id });
+    for (const child of [family.unsaid, family.kim]) world.member(garden, child);
+    world.member(world.guild('Tree house', kid), family.kim);
+    // Their bots go with them, but for one in a server of its own.
+    const bots = [family.kim, kid, family.kim].map((owner, n) => world.person(`bot ${n}`, { is_bot: true, bot_owner_id: owner.id }));
+    for (const bot of bots.slice(0, 2)) world.member(garden, bot);
+    world.member(world.guild('Bot house', bots[2]!), family.kim);
+    // That not everybody can find, and what makes somebody know of them.
+    const { gus, unsaid } = family;
+    const [, ofPam, ofGus, wasIn, asksFor] = HIDDEN.map((name) => world.guild(name, olga)) as [string, string, string, string, string];
+    world.member(ofPam, pam);
+    world.member(ofGus, gus);
+    world.add('audit_log_entries', { id: world.id(), guild_id: wasIn, actor_id: unsaid.id, target_type: 'member', target_id: unsaid.id, action: 'member.leave', created_at: world.at(-HOUR) });
+    world.add('child_requests', { id: world.id(), child_id: unsaid.id, type: 'guild', guild_id: asksFor, status: 'denied', created_at: world.at(-HOUR), resolved_at: world.at(-HOUR) });
   },
-  async tell({ get, post, delete: remove, town }) {
-    const { pam, kid, garden, meadow, lost, nick, family } = town;
+  async tell({ get, post, delete: remove, town, world }) {
+    const { pam, kid, garden, meadow, lost, nick, olga, invites, family } = town;
+    const server = (name: string) => String(world.tables.get('guilds')!.find((one) => one.name === name)!.id);
+    const house = server('Tree house');
+    // Out of it, for everybody there. The other one lifts it, and they come back.
+    const { gina, gil, kim, gus, unsaid } = family;
+    const blocked = (child: Person) => `/family/children/${child.id}/blocked-guilds`;
+    for (const [one, other, child, guild] of [[gina, gil, kim, garden], [gil, gina, kim, house], [gil, gina, kim, server('Bot house')], [pam, gus, unsaid, garden], [pam, pam, kid, garden], [pam, pam, kid, house]] as const) {
+      await post(one, blocked(child), { guildId: guild });
+      for (const who of [one, other]) await get(who, `/family/children/${child.id}/guilds`);
+      for (const what of ['/guilds', '/family/me']) await get(child, what);
+      await post(child, `/invites/${invites[0]}`);
+      await post(child, `/guilds/${guild}/discovery/join`);
+      for (const what of ['/members', '/audit-log']) await get(guild === house ? kid : olga, `/guilds/${guild}${what}`);
+      await post(other, blocked(child), { guildId: guild });
+      await remove(other, `${blocked(child)}/${guild}`);
+      await get(one, `/family/children/${child.id}/guilds`);
+      await post(child, `/invites/${invites[0]}`);
+    }
     for (const who of [...everybody(town), null]) {
       for (const child of children(town)) {
         const blocks = `/family/children/${child}/blocked-guilds`;
@@ -182,6 +227,8 @@ const servers: Story = {
         await remove(who, `${blocks}/${garden}`);
       }
     }
+    for (const name of HIDDEN) for (const who of [pam, gus, pam]) await post(who, blocked(unsaid), { guildId: server(name) });
+    for (const who of [pam, gus]) await get(who, `/family/children/${unsaid.id}/guilds`);
     const blocks = `/family/children/${kid.id}/blocked-guilds`;
     const some = [meadow, garden, lost, garden, nick.id, '1'];
     for (const guildId of some) await post(pam, blocks, { guildId });

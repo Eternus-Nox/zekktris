@@ -1089,7 +1089,8 @@ export async function sweepPets(): Promise<{
       }
     }
   };
-  const ids = (rows: Array<{ channelId: bigint }>) => rows.map((r) => r.channelId);
+  const ids = (rows: Array<{ channelId: bigint }>) =>
+    rows.map((r) => r.channelId).sort((a, b) => (a < b ? -1 : 1));
 
   // 1. Lapsed invites.
   const lapsed = await db

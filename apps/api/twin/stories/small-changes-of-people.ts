@@ -69,6 +69,7 @@ const settings: Story = {
 
 const nicknames: Story = {
   name: 'small changes: everyone gives nicknames',
+  alone: 'each program looks at the list of words a few times a minute, unless it has changed it itself',
   async tell({ get, post, put, delete: remove, patch, town }) {
     const { olga, nick, nora, otto, stan, dan, dms } = town;
     for (const [word, severity] of [['weeds', 'blocked'], ['nettle', 'watch']] as const) await post(stan, '/admin/security/words', { word, severity });

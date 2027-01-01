@@ -31,6 +31,7 @@ import {
   AnswerOrder,
   barPercent,
   counted,
+  filesOfKind,
   kindTexts,
   hasMore,
   isNewer,
@@ -694,10 +695,7 @@ function StorageItemsManager({
       {/* Category tabs */}
       <div className="flex flex-wrap gap-1.5">
         {CAT_ORDER.map((c) => {
-          const count =
-            c === 'all'
-              ? listing?.totalCount
-              : listing?.categoryCounts[c as StorageCategory];
+          const count = listing && filesOfKind(listing.categoryCounts, c);
           const active = category === c;
           return (
             <button

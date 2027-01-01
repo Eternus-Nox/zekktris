@@ -11,6 +11,7 @@
 
 import { createDb } from '@zekktris/db';
 import { env } from './env';
+import { AppError, errors } from './errors';
 import { log } from './log';
 
 const { db, client } = createDb(env.DATABASE_URL, {
@@ -87,4 +88,11 @@ export async function despiteDeadlocks<T>(run: () => Promise<T>): Promise<T> {
 /** A text with a zero byte in it, which Postgres can't hold. */
 export function isUnstorableText(err: unknown): boolean {
   return ['22021', '22P05'].includes((err as { code?: string }).code ?? '');
+}
+
+/** If whoever asked can do something about it: what they are told. */
+export function refusalFor(err: unknown): AppError | null {
+  if (isUnstorableText(err)) return errors.badRequest('This text cannot be stored');
+  if (isOrphan(err)) return new AppError('NOT_FOUND', 'This was just deleted');
+  return null;
 }

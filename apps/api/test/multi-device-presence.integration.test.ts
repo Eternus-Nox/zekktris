@@ -9,7 +9,7 @@ import { Hono } from 'hono';
 // user's effective status (users.status) must follow the device actually in
 // use — see apps/api/src/gateway/presence.ts and the acceptance scenarios it
 // was built against. Grace periods are shortened through attachGateway's
-// test options; the op-3 rate limit runs at its real 2 s.
+// test options.
 
 process.env.TRUST_PROXY = 'true';
 
@@ -32,8 +32,11 @@ if (!dbReady) {
   console.warn('[integration] skipping multi-device presence tests — no database reachable');
 }
 
+/** So long a device that closes, or is put away, counts as it was. */
 const CLOSE_GRACE_MS = 300;
-const VOICE_GRACE_MS = 700;
+/** So long it isn't decided whether a call goes on. Long enough to see that the
+ *  status doesn't wait for it. */
+const VOICE_GRACE_MS = 2_000;
 /** How long a closed socket is kept for RESUME (a pre-update one still counts
  *  as that old device being about until then). */
 const RESUME_WINDOW_MS = 1_500;
@@ -45,6 +48,12 @@ app.route('/auth', authRouter);
 
 const freshIp = () => `10.${randomInt(256)}.${randomInt(256)}.${randomInt(1, 255)}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** What a device says of itself: it is used, it is on the screen but nobody has
+ *  touched it for a while, or it is in a pocket. */
+const IN_USE = { active: true };
+const AWAY = { active: false, away: true };
+const ABSENT = { active: false };
 
 type Frame = { op: number; t?: string; d?: Record<string, unknown> };
 
@@ -63,8 +72,8 @@ class Device {
   send(op: number, d: unknown): void {
     this.ws.send(JSON.stringify({ op, d }));
   }
-  setActive(active: boolean): void {
-    this.send(GatewayOp.PRESENCE_UPDATE, { active });
+  says(presence: typeof IN_USE | typeof AWAY): void {
+    this.send(GatewayOp.PRESENCE_UPDATE, presence);
   }
   ready(): Frame | undefined {
     return this.frames.find((f) => f.t === 'READY');
@@ -162,7 +171,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
    *  omitted = a legacy client. */
   async function connect(
     userId: bigint,
-    presence?: { active: boolean },
+    presence?: { active: boolean; away?: boolean },
     userAgent?: string,
   ): Promise<Device> {
     const { token, refreshToken } = await signIn(userId);
@@ -199,7 +208,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
 
   it('READY advertises features.presence_activity and returns chosenStatus', async () => {
     const u = await createUser();
-    const dev = await connect(u, { active: true });
+    const dev = await connect(u, IN_USE);
     const ready = dev.ready()!.d!;
     // zekk_pet_color is no longer advertised (pets follow each viewer's own
     // theme again); poke_state and send_attempts are.
@@ -217,70 +226,77 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     await dev.close();
   });
 
-  it('scenarios 1-5: the status follows the device in use, then goes offline after the graces', async () => {
+  it('the status follows the device that is used most, and goes offline once none is there', async () => {
     const u = await createUser();
     const lastSeenStart = (await row(u)).lastSeenAt;
 
-    // 1. A ("Mac") connected but idle, B not connected → idle.
-    const mac = await connect(u, { active: false });
+    // A phone in a pocket is connected, and nobody is there.
+    const pocket = await connect(u, ABSENT);
+    // A Mac on the desk that nobody has touched for a while: idle.
+    const mac = await connect(u, AWAY);
     await expectStatus(u, 'idle');
 
-    // 2. B ("phone") connects in use → online.
-    const phone = await connect(u, { active: true });
+    // The phone is used: online. Each device hears its own person's status.
+    const phone = await connect(u, IN_USE);
     await expectStatus(u, 'online');
-    // Each device hears the user's own effective status.
     await waitFor(
       () => mac.presenceOf(u).includes('online'),
       'self PRESENCE_UPDATE online on the Mac',
     );
 
-    // 3. B goes idle/background (A still connected, still idle) → idle, NOT online.
-    phone.setActive(false);
+    // It is put away. Not at once (who looks at another app for a moment
+    // hasn't gone), but after the grace: idle, for the Mac is still there.
+    phone.says(ABSENT);
+    await sleep(CLOSE_GRACE_MS / 3);
+    expect(await statusOf(u)).toBe('online');
     await expectStatus(u, 'idle');
     await waitFor(
       () => mac.presenceOf(u).at(-1) === 'idle',
       'self PRESENCE_UPDATE idle on the Mac',
     );
 
-    // B in use again → online; then B disconnects.
-    await sleep(2100); // past op 3's per-connection 2 s spacing
-    phone.setActive(true);
+    // Used again, and closed: the same.
+    phone.says(IN_USE);
     await expectStatus(u, 'online');
     await phone.close();
-    // 4. Not immediately (a reconnect blip mustn't flap the dot)…
     await sleep(CLOSE_GRACE_MS / 3);
     expect(await statusOf(u)).toBe('online');
-    // …but after the short grace: idle, since only the idle Mac remains.
     await expectStatus(u, 'idle');
 
-    // 5. A disconnects → still idle through the voice grace, then offline.
+    // The Mac is closed: offline after the grace, although the phone in the
+    // pocket is still connected, and long before a call would be given up.
+    const closed = Date.now();
     await mac.close();
-    await sleep(VOICE_GRACE_MS / 3);
+    await sleep(CLOSE_GRACE_MS / 3);
     expect(await statusOf(u)).toBe('idle');
     await expectStatus(u, 'offline');
+    expect(Date.now() - closed).toBeLessThan(VOICE_GRACE_MS);
+    expect(pocket.closedCode).toBeNull();
     // "Last online" stamped on the way out.
     const lastSeen = (await row(u)).lastSeenAt;
     expect(lastSeen).not.toBeNull();
     expect(lastSeen!.getTime()).toBeGreaterThan(lastSeenStart?.getTime() ?? 0);
     expect((await row(u)).chosenStatus).toBe('online');
+    await pocket.close();
   });
 
-  it('two devices closing within the short grace still wait for the voice grace', async () => {
+  it('two devices that close together go like one', async () => {
     const u = await createUser();
-    const a = await connect(u, { active: true });
-    const b = await connect(u, { active: true });
+    const a = await connect(u, IN_USE);
+    const b = await connect(u, IN_USE);
     await expectStatus(u, 'online');
+    const closed = Date.now();
     await b.close();
     await a.close();
-    // b's short-grace recompute runs while a's full-disconnect grace holds.
-    await sleep(CLOSE_GRACE_MS + 150);
+    await sleep(CLOSE_GRACE_MS / 3);
     expect(await statusOf(u)).toBe('online');
     await expectStatus(u, 'offline');
+    expect(Date.now() - closed).toBeLessThan(VOICE_GRACE_MS);
   });
 
   it('scenario 6: a chosen dnd survives a full disconnect and reconnect', async () => {
     const u = await createUser();
-    const dev = await connect(u, { active: true });
+    const dev = await connect(u, IN_USE);
     await expectStatus(u, 'online');
     const res = await patchStatus(await tokenFor(u), 'dnd');
     expect(res.status).toBe(200);
@@ -292,11 +308,11 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     await expectStatus(u, 'offline');
     expect((await row(u)).chosenStatus).toBe('dnd');
 
-    const again = await connect(u, { active: true });
+    const again = await connect(u, IN_USE);
     await expectStatus(u, 'dnd');
     expect((again.ready()!.d!.user as { chosenStatus: string }).chosenStatus).toBe('dnd');
     // Device activity doesn't override dnd.
-    again.setActive(false);
+    again.says(AWAY);
     await sleep(200);
     expect(await statusOf(u)).toBe('dnd');
     await again.close();
@@ -315,18 +331,18 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
       .set({ chosenStatus: 'invisible', status: 'invisible' })
       .where(eq(schema.users.id, u));
     const frozenLastSeen = (await row(u)).lastSeenAt;
-    const w = await connect(watcher, { active: true });
+    const w = await connect(watcher, IN_USE);
 
-    const a = await connect(u, { active: false });
-    const b = await connect(u, { active: true });
+    const a = await connect(u, AWAY);
+    const b = await connect(u, IN_USE);
     await sleep(100);
-    b.setActive(false);
+    b.says(AWAY);
     await sleep(200);
     await b.close();
     await sleep(CLOSE_GRACE_MS + 100);
     expect(await statusOf(u)).toBe('invisible');
     await a.close();
-    await sleep(VOICE_GRACE_MS + 300);
+    await sleep(CLOSE_GRACE_MS + 300);
 
     expect(await statusOf(u)).toBe('invisible');
     // Not even that they are offline: said each time they connect, it told
@@ -344,7 +360,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
 
   it('scenario 8: a legacy connection that never reports counts as active', async () => {
     const u = await createUser();
-    const mac = await connect(u, { active: false });
+    const mac = await connect(u, AWAY);
     await expectStatus(u, 'idle');
     const legacy = await connect(u); // no presence field, never sends op 3
     await expectStatus(u, 'online');
@@ -365,7 +381,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     });
     expect(await statusOf(u)).toBe('offline');
 
-    const dev = await connect(u, { active: false });
+    const dev = await connect(u, AWAY);
     await expectStatus(u, 'idle');
     // Away by hand stays Away whatever the device does.
     res = await patchStatus(token, 'idle', 'manual');
@@ -428,14 +444,15 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     await expectStatus(u, 'idle');
 
     // It is killed before it can PATCH 'online' back (that flag lived in its
-    // memory). The full disconnect ends the automatic away in the same write
-    // that offlines the user — as the old server's disconnect/reconnect did.
+    // memory). They read offline at once; the automatic away ends when the old
+    // app can't be reconnecting any more.
     await phone.close();
     await expectStatus(u, 'offline');
-    expect(await row(u)).toMatchObject({ chosenStatus: 'online', chosenStatusAuto: false });
+    await waitFor(async () => !(await row(u)).chosenStatusAuto, 'away ended', 5_000);
+    expect(await row(u)).toMatchObject({ status: 'offline', chosenStatus: 'online' });
 
     // On the next connect — any device — they read online, not Away.
-    const mac = await connect(u, { active: true });
+    const mac = await connect(u, IN_USE);
     await expectStatus(u, 'online');
     expect(mac.ready()!.d!.user).toMatchObject({ status: 'online', chosenStatus: 'online' });
     await mac.close();
@@ -448,7 +465,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     // The owner's setup during an upgrade: an old iPhone build plus an
     // always-on Mac running the updated client, idle for now.
     const oldPhone = await connect(u);
-    const mac = await connect(u, { active: false });
+    const mac = await connect(u, AWAY);
     await patchStatus(token, 'idle'); // the old build's automatic away
     expect(await row(u)).toMatchObject({ chosenStatus: 'idle', chosenStatusAuto: true });
     await expectStatus(u, 'idle');
@@ -464,7 +481,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
       chosenStatusAuto: true,
     });
     // …and the owner coming back to the Mac reads online at once.
-    mac.setActive(true);
+    mac.says(IN_USE);
     await expectStatus(u, 'online');
     // Once it's gone for good, the away ends, so the old app reads Online
     // when opened again: no need to repick Online or for every device to
@@ -479,7 +496,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     // With nothing else in use it stands even once the old device is gone —
     // an old app whose network dropped comes back still auto-idle — until a
     // device is in use. (The Mac is swapped for an idle one first.)
-    const idleMac = await connect(u, { active: false });
+    const idleMac = await connect(u, AWAY);
     await mac.close();
     await expectStatus(u, 'idle');
     const oldPhone2 = await connect(u);
@@ -492,17 +509,17 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
       chosenStatus: 'idle',
       chosenStatusAuto: true,
     });
-    const laptop = await connect(u, { active: true });
+    const laptop = await connect(u, IN_USE);
     await expectStatus(u, 'online');
     expect(await row(u)).toMatchObject({ chosenStatus: 'online', chosenStatusAuto: false });
 
     // A PICKED Away is never ended by device activity.
     await patchStatus(token, 'idle', 'manual');
     await expectStatus(u, 'idle');
-    laptop.setActive(false);
-    await sleep(2_300); // op 3 changes apply at most every 2 s per connection
-    laptop.setActive(true);
-    await sleep(2_300);
+    laptop.says(AWAY);
+    await sleep(CLOSE_GRACE_MS + 200);
+    laptop.says(IN_USE);
+    await sleep(200);
     expect(await row(u)).toMatchObject({
       status: 'idle',
       chosenStatus: 'idle',
@@ -516,7 +533,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     const u = await createUser();
     const token = await tokenFor(u);
     // The Mac (updated) is in use; an old phone build sits open, untouched.
-    const mac = await connect(u, { active: true });
+    const mac = await connect(u, IN_USE);
     const oldPhone = await connect(u);
     await expectStatus(u, 'online');
     const selfFrames = () =>
@@ -549,7 +566,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
 
     // The Mac goes idle too: nothing is in use — the untouched old phone,
     // though connected, no longer counts — so they read idle…
-    mac.setActive(false);
+    mac.says(AWAY);
     await expectStatus(u, 'idle');
     // (Still showing Online as the pick on the frame that says so.)
     await waitFor(() => selfFrames().at(-1)?.d?.status === 'idle', 'idle self frame');
@@ -557,7 +574,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     // An updated device connecting doesn't end it (only an old app's new
     // session does). Its IDENTIFY's recompute has run once its own self
     // frame arrives.
-    const laptop = await connect(u, { active: false });
+    const laptop = await connect(u, AWAY);
     await waitFor(
       () =>
         laptop.frames.some(
@@ -576,8 +593,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     expect(await row(u)).toMatchObject({ chosenStatus: 'idle', chosenStatusAuto: true });
     await laptop.close();
     // …and online again as soon as the Mac is used.
-    await sleep(2_300); // op 3 changes apply at most every 2 s per connection
-    mac.setActive(true);
+    mac.says(IN_USE);
     await expectStatus(u, 'online');
     expect(await row(u)).toMatchObject({ chosenStatus: 'idle', chosenStatusAuto: true });
 
@@ -601,7 +617,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
   it("an old app's out-of-date automatic away over a status picked elsewhere is a pick, not an automatic away", async () => {
     const u = await createUser();
     const token = await tokenFor(u);
-    const mac = await connect(u, { active: true });
+    const mac = await connect(u, IN_USE);
     const oldPhone = await connect(u); // launched while the pick was Online
     await expectStatus(u, 'online');
     // Away picked on the Mac. The old app never hears of it…
@@ -633,7 +649,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
   it('an unmarked idle from a client that never set Away by itself is a pick', async () => {
     const u = await createUser();
     const token = await tokenFor(u);
-    const mac = await connect(u, { active: true });
+    const mac = await connect(u, IN_USE);
     const oldDevice = await connect(u);
     await expectStatus(u, 'online');
     // Old Android (Ktor's default User-Agent) and a pre-update web tab in a
@@ -666,7 +682,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
   it("picking Online on an updated device leaves an old app's automatic away standing; the old app's own return ends it", async () => {
     const u = await createUser();
     const token = await tokenFor(u);
-    const mac = await connect(u, { active: true });
+    const mac = await connect(u, IN_USE);
     const oldPhone = await connect(u);
     await patchStatus(token, 'idle'); // the old phone's automatic away
     expect(await row(u)).toMatchObject({ chosenStatus: 'idle', chosenStatusAuto: true });
@@ -692,7 +708,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
   it("an old app's new session ends its automatic away; its automatic reconnect (RESUME) does not", async () => {
     const u = await createUser();
     const token = await tokenFor(u);
-    const mac = await connect(u, { active: false });
+    const mac = await connect(u, AWAY);
     const oldPhone = await connect(u);
     // Its arrival, which ends an earlier automatic away, is dealt with after
     // READY: not before that, or it ends this one.
@@ -742,7 +758,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
   it('an old app falling back to IDENTIFY after its RESUME is refused (a restarted server) is not a new session', async () => {
     const u = await createUser();
     const token = await tokenFor(u);
-    const mac = await connect(u, { active: false });
+    const mac = await connect(u, AWAY);
     const oldPhone = await connect(u);
     // Its arrival, which ends an earlier automatic away, is dealt with after
     // READY: not before that, or it ends this one.
@@ -912,7 +928,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
   it('a manually picked Away survives a full disconnect and reconnect', async () => {
     const u = await createUser();
     const token = await tokenFor(u);
-    const dev = await connect(u, { active: true });
+    const dev = await connect(u, IN_USE);
     const oldPhone = await connect(u);
     await expectStatus(u, 'online');
     // An automatic idle first (the old phone's), then the user picks Away by
@@ -926,7 +942,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     await dev.close();
     await expectStatus(u, 'offline');
     expect(await row(u)).toMatchObject({ chosenStatus: 'idle', chosenStatusAuto: false });
-    const again = await connect(u, { active: true });
+    const again = await connect(u, IN_USE);
     await expectStatus(u, 'idle');
     expect(again.ready()!.d!.user).toMatchObject({ status: 'idle', chosenStatus: 'idle' });
     await again.close();
@@ -963,9 +979,9 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     await addMember(g, watcher);
     await addRelationship(u, watcher, 'friend');
     await addRelationship(watcher, u, 'friend');
-    const w = await connect(watcher, { active: true });
-    const mac = await connect(u, { active: true });
-    const phone = await connect(u, { active: true });
+    const w = await connect(watcher, IN_USE);
+    const mac = await connect(u, IN_USE);
+    const phone = await connect(u, IN_USE);
     await expectStatus(u, 'online');
 
     // Picked on the phone: the Mac learns the pick, not just the masked dot.
@@ -999,8 +1015,8 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
 
   it("the page-hide beacon closes only that browser's sockets, not the user's other devices", async () => {
     const u = await createUser();
-    const phone = await connect(u, { active: true });
-    const browser = await connect(u, { active: false });
+    const phone = await connect(u, IN_USE);
+    const browser = await connect(u, AWAY);
     await expectStatus(u, 'online');
     const res = await app.request('/auth/disconnect-beacon', {
       method: 'POST',
@@ -1016,7 +1032,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
 
   it('turning invisible looks like leaving: "last online" is that moment, and stays it', async () => {
     const u = await createUser();
-    const phone = await connect(u, { active: true });
+    const phone = await connect(u, IN_USE);
     await expectStatus(u, 'online');
     // Hours ago, as when they had connected then.
     await db.update(schema.users).set({ lastSeenAt: new Date('2026-01-02T03:04:05Z') }).where(eq(schema.users.id, u));
@@ -1026,7 +1042,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     const { lastSeenAt } = await row(u);
     expect(lastSeenAt!.getTime()).toBeGreaterThanOrEqual(turned);
     await phone.close();
-    await sleep(VOICE_GRACE_MS + 300);
+    await sleep(CLOSE_GRACE_MS + 300);
     expect((await row(u)).lastSeenAt).toEqual(lastSeenAt);
   });
 
@@ -1046,7 +1062,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     expect((await row(u)).lastSeenAt).toEqual(frozen);
   });
 
-  it('op 3: ignored before IDENTIFY, coalesced at 2 s per connection, never closes the socket', async () => {
+  it('op 3: ignored before IDENTIFY, more counts at once and less after the grace, never closes the socket', async () => {
     const u = await createUser();
     const token = await tokenFor(u);
     const ws = new WebSocket(url, { headers: { 'x-real-ip': freshIp() } });
@@ -1054,35 +1070,36 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
     const dev = new Device(ws);
     await waitFor(() => dev.frames.some((f) => f.op === GatewayOp.HELLO), 'HELLO');
     // Before IDENTIFY: ignored, socket stays open.
-    dev.setActive(false);
-    dev.send(GatewayOp.IDENTIFY, { token, presence: { active: true } });
+    dev.says(AWAY);
+    dev.send(GatewayOp.IDENTIFY, { token, presence: IN_USE });
     await waitFor(() => dev.ready() !== undefined, 'READY');
     await expectStatus(u, 'online');
 
-    // First change applies at once.
-    dev.setActive(false);
+    // Less counts after the grace…
+    dev.says(AWAY);
+    await sleep(CLOSE_GRACE_MS / 3);
+    expect(await statusOf(u)).toBe('online');
     await expectStatus(u, 'idle');
-    // A burst inside the 2 s window: nothing applies until it reopens, and
-    // the burst collapses to its LAST value.
-    dev.setActive(true);
-    dev.setActive(false);
-    dev.setActive(true);
-    dev.setActive(true);
-    // Malformed payloads are ignored too.
-    dev.send(GatewayOp.PRESENCE_UPDATE, { active: 'yes' });
-    dev.send(GatewayOp.PRESENCE_UPDATE, null);
-    await sleep(1000);
-    expect(await statusOf(u)).toBe('idle');
+    // …more at once.
+    const touched = Date.now();
+    dev.says(IN_USE);
     await expectStatus(u, 'online');
+    expect(Date.now() - touched).toBeLessThan(CLOSE_GRACE_MS);
 
-    // A burst that ends where it started applies nothing.
-    await sleep(2100);
-    dev.setActive(false);
-    await expectStatus(u, 'idle');
-    dev.setActive(true);
-    dev.setActive(false);
-    await sleep(2300);
-    expect(await statusOf(u)).toBe('idle');
+    // What is taken back in time never was, however often. Nobody hears of it.
+    const heard = dev.presenceOf(u).length;
+    for (let i = 0; i < 5; i++) {
+      dev.says(AWAY);
+      dev.says(ABSENT);
+      await sleep(CLOSE_GRACE_MS / 3);
+      dev.says(IN_USE);
+    }
+    // What makes no sense is ignored too.
+    dev.send(GatewayOp.PRESENCE_UPDATE, { active: 'no', away: true });
+    dev.send(GatewayOp.PRESENCE_UPDATE, null);
+    await sleep(CLOSE_GRACE_MS + 200);
+    expect(await statusOf(u)).toBe('online');
+    expect(dev.presenceOf(u)).toHaveLength(heard);
 
     expect(dev.closedCode).toBeNull();
     await dev.close();
@@ -1091,12 +1108,12 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
   it('RESUME carries the device activity', async () => {
     const u = await createUser();
     const token = await tokenFor(u);
-    const dev = await connect(u, { active: true });
+    const dev = await connect(u, IN_USE);
     await expectStatus(u, 'online');
     const sessionId = dev.ready()!.d!.session_id as string;
     const lastSeq = Math.max(...dev.frames.map((f) => (f as { s?: number }).s ?? 0));
     // Drop the socket without a clean handshake, then resume on a new one,
-    // reporting the device now idle.
+    // where nobody has touched the device meanwhile.
     dev.ws.terminate();
     await sleep(100);
     const ws = new WebSocket(url, { headers: { 'x-real-ip': freshIp() } });
@@ -1107,7 +1124,7 @@ describe.runIf(dbReady)('multi-device presence (integration)', () => {
       token,
       session_id: sessionId,
       seq: lastSeq,
-      presence: { active: false },
+      presence: AWAY,
     });
     await waitFor(() => next.frames.some((f) => f.t === 'RESUMED'), 'RESUMED');
     await expectStatus(u, 'idle');

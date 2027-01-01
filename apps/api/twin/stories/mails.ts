@@ -19,7 +19,7 @@ const devices = new WeakMap<World, Device[]>();
 
 /** Whatever somebody can have set up before they forget their password, and that
  *  somebody else could have who has signed up with their address. */
-function setUp(world: World, { family, stan }: Town, who: Person): void {
+export function setUp(world: World, { family, stan }: Town, who: Person): void {
   const own = (table: string, more: Row = {}) => {
     const id = world.id();
     world.add(table, { id, user_id: who.id, ...more });
@@ -44,7 +44,7 @@ function setUp(world: World, { family, stan }: Town, who: Person): void {
   for (const status of ['pending', 'approved']) world.add('child_requests', { id: world.id(), child_id: who.id, type: 'friend', target_user_id: stan.id, status, created_at: world.at(-HOUR) });
   const one = device(world, who);
   leftBehind(world, one);
-  devices.get(world)!.push(one, device(world, who));
+  devices.get(world)?.push(one, device(world, who));
 }
 
 const forgotten: Story = {

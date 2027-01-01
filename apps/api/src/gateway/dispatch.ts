@@ -884,7 +884,7 @@ export function familyRequestCreate(args: {
   parentIds: bigint[];
   childId: bigint;
   childName: string;
-  kind: 'friend' | 'guild';
+  kind: 'friend' | 'guild' | 'guardian';
   label: string;
 }): void {
   const payload = {

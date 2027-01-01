@@ -17,6 +17,7 @@ import { qrEncode, qrToSvg } from '../lib/qr';
 import { localDeviceLabel } from '../lib/deviceInfo';
 import { tokenRejected, useOneTimeUrlToken } from '../lib/urlToken';
 import { Link, Navigate, ownAddress, useNavigate, useSearchParams } from '../lib/router';
+import { GUIDES } from '../lib/sourceCode';
 import { ApiError } from '@zekktris/client';
 import { LAST_EMAIL_KEY, useAuth } from './AuthContext';
 
@@ -70,7 +71,9 @@ function AuthShell({
             <span className="md:hidden">Built in Rust · </span>
             <Link to="/about" className="hover:text-accent hover:underline">What’s new</Link>
             {' · '}
-            <Link to="/bots" className="hover:text-accent hover:underline">Make a bot</Link>
+            <a href={GUIDES.selfHosting} target="_blank" rel="noopener noreferrer" className="hover:text-accent hover:underline">
+              Run your own server
+            </a>
           </p>
         </div>
         </div>

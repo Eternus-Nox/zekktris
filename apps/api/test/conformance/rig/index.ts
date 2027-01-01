@@ -15,9 +15,11 @@ export {
 } from '../../seed';
 export {
   ACK,
+  activity,
   type BaseClient,
   type Frame,
   HELLO,
+  type InUse,
   INVALID_SESSION,
   type Match,
 } from './base-client';

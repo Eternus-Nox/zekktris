@@ -365,6 +365,9 @@ export const roleNameSchema = singleLineNameSchema('Role name', ROLE_NAME_MIN_LE
 /** RGB packed as integer 0..0xFFFFFF. */
 export const colorSchema = z.number().int().min(0).max(0xffffff);
 
+/** What an integer column holds. */
+export const int32 = () => z.number().int().min(-0x80000000).max(0x7fffffff);
+
 /**
  * Webhook username override — the per-message persona name that
  * renders as the author label in chat. Same hygiene as user names:

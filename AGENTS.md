@@ -49,7 +49,7 @@ app. People use it every day at zekktris.com, and anybody can run their own.
 | Folder | What it is |
 |---|---|
 | `apps/api` | The server in Node: Hono, Drizzle, Postgres. Routes in `src/routes`, the work in `src/services` |
-| `rust` | The server in Rust. It answers most requests in production, see section 5 |
+| `rust` | The server in Rust. It answers every request in production, see section 5 |
 | `apps/web` | The website: React, Vite, Tailwind. Screens in `src/app`, logic without a screen in `src/lib`, the state in `src/state/AppState.tsx` |
 | `packages/client` | What the website uses to talk to the server: `rest.ts`, `gateway.ts`, `types.ts` |
 | `packages/shared` | Rights, events, limits, ids. For the server and the website |
@@ -57,6 +57,7 @@ app. People use it every day at zekktris.com, and anybody can run their own.
 | `ios-native` | iPhone, iPad and watch: SwiftUI. **The model for how things look**; the website follows it |
 | `android-native` | Android: Kotlin and Compose |
 | `desktop` | Electron, a window around the website |
+| `docs/SELF-HOSTING.md`, `BOTS.md`, `WEBHOOKS.md` | The guides for people who run a server or write programs; the website links to them (`GUIDES` in `apps/web/src/lib/sourceCode.ts`). Their examples are in `docs/examples`: tests run them and compare them with the guides |
 | `ops`, `scripts`, `docker-compose.yml` | Images and the operator's commands. Leave them alone unless the task is about them |
 
 `ARCHITECTURE.md`, `docs/FINDINGS.md` and `AUDIT_NOTES.md` are partly older than the code. Right and
@@ -147,11 +148,13 @@ When you are done, stop both servers and drop your own databases
 
 ## 5. The biggest trap: two servers
 
-In production the Rust server stands in front and answers about four fifths of all kinds of requests
-(265 routes). Node only gets the rest: admin pages, passkeys, health, and whatever bots ask. So **a change in `apps/api` alone often has no effect for real people**, although all
-Node tests pass and it works in the local start from section 3, which runs Node only.
+In production the Rust server stands in front. It answers every kind of request (327 routes), also what
+bots ask, and does what the server does by itself, like sending what was written for later. Node stands
+behind it for safety, or isn't even started (`docs/RUST.md`). So **a change in `apps/api` alone has no
+effect for real people**, although all Node tests pass and it works in the local start from section 3,
+which runs Node only.
 
-Before you change what a request does, look whether Rust answers it:
+Before you change what a request does, find it in Rust:
 
 ```bash
 grep -rnE '(GET|POST|PATCH|PUT|DELETE) "/' rust/crates/*/src/areas | grep '/roles'
@@ -159,11 +162,12 @@ grep -rnE '(GET|POST|PATCH|PUT|DELETE) "/' rust/crates/*/src/areas | grep '/role
 
 Search with a short piece of the address and without parameters, because their names may differ.
 
-- **Found:** change both, the route in `apps/api/src/routes` and the one in `rust/crates`, so that
-  both give exactly the same answer, events and rows. The comparison in `apps/api/twin` plays the
-  same story to both and shows every difference; its README says how. Add your case to a story.
-- **Not found:** Node alone is enough.
-- A new route goes into Node first.
+- **Change both**, the route in `apps/api/src/routes` and the one in `rust/crates`, so that both give
+  exactly the same answer, events and rows. The comparison in `apps/api/twin` plays the same story to
+  both and shows every difference; its README says how. Add your case to a story.
+- **A new route goes into both**, too. Where Node isn't started, one that only Node knows doesn't exist.
+- **What the server does by itself** stands in `apps/api/src/jobs.ts` and, under the same names, in
+  `rust/crates/*/src/jobs.rs`. The same goes for it.
 
 **The live connections are Rust as well:** `rust/crates/zk-gateway`, not `apps/api/src/gateway`. If you
 change what READY contains, who gets an event, who is online or a limit on connections, change both
@@ -212,6 +216,9 @@ what the owner wants: don't "fix" it, ask.
 - Options to edit a channel: only for people who have the right, on a computer when the mouse is over
   it, on a touch screen by holding. Dragging stays dragging.
 - A pet has the colours of whoever looks at it.
+- Somebody is online only while an app of theirs is open in front of them, or they are in a call. App
+  closed or in the background, phone locked: offline, ten seconds later. Open but untouched for some
+  minutes: idle. To be connected alone counts for nothing.
 - Nothing is sold. `subscriptions.ts` and `monetization.ts` have old names: they hold the perk tiers
   Scout, Guardian and Legend, which an admin gives away and which allow larger uploads and better
   streaming. Those limits stay.
@@ -233,7 +240,7 @@ what the owner wants: don't "fix" it, ask.
 
 ## 9. Before you say "done"
 
-- [ ] I looked whether Rust answers this request too (section 5).
+- [ ] A change in the server is in both, Node and Rust (section 5).
 - [ ] There is a test, and it fails without my change.
 - [ ] Types are clean, and all tests of the parts I touched pass. I looked at the number of skipped ones.
 - [ ] A changed screen: I looked at it on a computer and at phone width.
@@ -243,13 +250,11 @@ what the owner wants: don't "fix" it, ask.
 
 ## 10. Good first tasks
 
-Don't start on these, somebody is at it already: the rest of the server in Rust (admin pages, passkeys,
-background jobs), rules for guardians in family accounts, encryption for every chat between two people,
-Siri on the watch.
+Don't start on these, somebody is at it already: taking Node out of the server, the desktop app in Rust,
+encryption for every chat between two people, Siri on the watch.
 
 | Size | Task | Done when |
 |---|---|---|
-| Tiny | **iPhone: the form for a new bot suggests a name the server refuses.** `ios-native/Zekktris/BotViews.swift` shows `my-cool-bot`; hyphens aren't allowed (`USERNAME_REGEX` in `packages/shared/src/constants.ts`). The website was corrected already | It suggests an allowed name, the same as the website |
-| Small | **Admin > Storage: the numbers on the buttons All, Attachments, Avatars … ignore the filter.** With one server or person chosen they still count every file. `listStorageItems` in `apps/api/src/services/storageWeights.ts`, `apps/web/src/app/AdminStorageTab.tsx` | With `guildId` or `userId`, `categoryCounts` counts only those files, and "All" shows their sum. The search by file name doesn't change the numbers. `totalCount`, `totalBytes`, `unusedCount` and `unusedBytes` stay those of the whole instance: the question before "Clean up unused" uses them. Without a filter nothing changes. Tests prove it (`apps/api/test/storage-weights.integration.test.ts`, `apps/web/test/adminStorage.test.ts`) |
-| Medium | **Android: "Copy Channel ID" and "Copy Server ID"**, as on the website: for the server's owner, its administrators and admins of the instance (`mayCopyIds` in `apps/web/src/lib/channelRights.ts`). The menus are `ChannelMenuSheet` and `GuildMenuSheet` in `ui/screens/GuildSheets.kt`. Don't use `myGuildPerms`, it only knows the members that are loaded: `GET /guilds/:guildId/channels` also returns `permissions`, the person's real rights in the server | Those people have both entries, also an administrator in a server with hundreds of members; others don't. The right number is copied, and it compiles |
-| Large | **Android or iPhone: typing "/" shows the commands of a server's bots**, as on the website (`apps/web/src/lib/botCommands.ts` and `useBotCommands.tsx`). The iPhone has a list for the app's own commands already (`slashCommands` in `MessageViews.swift`): extend that one | A command goes to the bot and not into the channel. The app's own commands win over a bot's with the same name (`OWN_COMMANDS` on the website). A text that is no command is sent as before |
+| Small | **A bot in Python.** `docs/examples/bot.mjs` is one in Node. Python is what many beginners know: the same bot in `docs/examples/bot.py`, without packages, and shown in `docs/BOTS.md` behind the one in Node | The guide shows the file word for word, and a test starts it and talks to it, as `apps/web/test/botGuide.test.ts` does with the other one |
+| Medium | **Android: the webhooks of a channel.** The website and the iPhone have a screen for them: list, make, copy the address, delete (`listChannelWebhooks` and the lines after it in `ios-native/Zekktris/APIClient.swift`, the screen in `MainView.swift`). Android has none. It belongs into the menu of a channel, `ChannelMenuSheet` in `ui/screens/GuildSheets.kt`, for whoever has the right "Manage Webhooks" | It does what the iPhone's does and looks like it. The address is a secret and stands in no log. It compiles, and you tried it in the emulator |
+| Large | **Codes for signing up.** With `ALLOW_REGISTRATION=invite-only` somebody needs a code, and the only way to make one is a line of SQL (`docs/SELF-HOSTING.md`, table `signup_codes`). Admin > Users gets them: a list, a new one (how often it counts, until when), copy its link, take it back. New routes in both servers (section 5), only for admins, each with a line in the log of what the staff did | It works on the website with both servers, the stories of the comparison have it, and the guide names the button instead of the SQL |

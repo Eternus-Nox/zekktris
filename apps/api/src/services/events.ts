@@ -720,8 +720,10 @@ export async function runEventStatusSweep(): Promise<{
     )
     .returning();
 
-  // Fan out gateway broadcasts for every transitioned event.
-  const all = [...activated, ...completed];
+  // Fan out gateway broadcasts for every transitioned event, the earliest first.
+  const earlierFirst = (a: schema.ScheduledEvent, b: schema.ScheduledEvent) =>
+    a.startAt.getTime() - b.startAt.getTime() || (a.id < b.id ? -1 : 1);
+  const all = [...activated.sort(earlierFirst), ...completed.sort(earlierFirst)];
   if (all.length > 0) {
     const creatorIds = Array.from(
       new Set(all.map((e) => e.creatorId).filter((id): id is bigint => id !== null)),
@@ -744,9 +746,13 @@ export async function runEventStatusSweep(): Promise<{
 
   // Fire-and-forget event-start pushes for newly-activated events.
   // Only `activated` (scheduled→active); `completed` doesn't warrant
-  // a push since "event ended" is rarely useful as a notification.
-  if (activated.length > 0) {
-    void sendEventStartPushes(activated).catch(() => {
+  // a push since "event ended" is rarely useful as a notification. Nor is
+  // "starting now" for one that is over already: that was while the server was
+  // off.
+  const over = new Set(completed.map((ev) => ev.id));
+  const starting = activated.filter((ev) => !over.has(ev.id));
+  if (starting.length > 0) {
+    void sendEventStartPushes(starting).catch(() => {
       // Per-event errors are already logged by sendToUser; this
       // catch is here so an unexpected failure (e.g. push module
       // throwing during init) doesn't bubble out of the sweep.

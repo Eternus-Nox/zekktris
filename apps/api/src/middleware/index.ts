@@ -14,7 +14,7 @@ import type { Context, MiddlewareHandler } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { ZodError } from 'zod';
 import { AppError, errors as e } from '../errors';
-import { isOrphan, isUnstorableText } from '../db';
+import { refusalFor } from '../db';
 import { randomId } from '../lib/ids';
 import { log } from '../log';
 import { isProd } from '../env';
@@ -62,13 +62,17 @@ export const requestId: MiddlewareHandler = async (c, next) => {
  * write a usable credential on every webhook call. The id is kept so a log
  * line still identifies the webhook. An upload's random key (/cdn/<id>/<key>/
  * <name>) is all that guards a private photo, so it goes too, as do the
- * address of a phone and the code of an invite, which lets anyone in.
+ * address of a phone and the code of an invite, which lets anyone in. What
+ * somebody typed doesn't belong into a log either: the name of a file, a word
+ * that nobody may write. Where no id stands in front, all of it goes. With a
+ * slash too many it leads nowhere and is still what somebody has, and so is a
+ * webhook's secret in an address that a library made in its own way.
  */
 export function redactPathForLog(path: string): string {
   return path
-    .replace(/^(\/api\/webhooks\/[^/]+\/)[^/]+/i, '$1[redacted]')
-    .replace(/^(\/cdn\/\d+\/)[A-Za-z0-9_-]{22}(?=\/)/, '$1[redacted]')
-    .replace(/^(\/api\/v1\/(?:users\/@me\/device-tokens|invites)\/)[^/]+/i, '$1[redacted]');
+    .replace(/^(\/+(?:api\/+webhooks|cdn)\/+)(\d+\/+)?[^]+/i, '$1$2[redacted]')
+    .replace(/(\/webhooks\/+[^/]+\/+)[^/]{20,}/i, '$1[redacted]')
+    .replace(/^(\/+api\/+v1\/+(?:users\/+@me\/+device-tokens|invites|admin\/+security\/+words)\/+)[^/]+/i, '$1[redacted]');
 }
 
 export const accessLog: MiddlewareHandler = async (c, next) => {
@@ -139,8 +143,8 @@ export function errorHandler(err: Error, c: Context): Response {
     return c.json(err.toResponseBody(), err.status as 400);
   }
 
-  if (isUnstorableText(err)) return c.json(e.badRequest('This text cannot be stored').toResponseBody(), 400);
-  if (isOrphan(err)) return c.json(new AppError('NOT_FOUND', 'This was just deleted').toResponseBody(), 404);
+  const refusal = refusalFor(err);
+  if (refusal) return c.json(refusal.toResponseBody(), refusal.status as 400);
 
   // Anything else is a bug. Log full detail; expose generic message in prod.
   log.error('unhandled error', { requestId: c.get('requestId'), err });

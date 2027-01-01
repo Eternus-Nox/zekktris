@@ -33,9 +33,10 @@
  * stays in the config shape, pinned to 'none', so older apps that still read
  * it unlock their Appearance UI.
  *
- * Reads are cached in-memory for 30s (the config is consulted on every
- * message-with-attachment); saveConfig invalidates, so the admin panel sees
- * its own writes immediately. Other API nodes converge within the TTL.
+ * What is read for uploads is cached in-memory for 30s (the config is consulted
+ * on every message-with-attachment); saveConfig invalidates it, and other API
+ * nodes converge within the TTL. Whoever asks for the config itself always gets
+ * it as it is now, whichever node has changed it (readConfig).
  */
 
 import { env } from '../env';
@@ -129,15 +130,15 @@ export function invalidateCache(): void {
   cached = null;
 }
 
-export async function getConfig(): Promise<MonetizationConfig> {
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.config;
+/** As it is set now. */
+export async function readConfig(): Promise<MonetizationConfig> {
   const raw = await getSettings(ALL_KEYS);
   const matrix = (surface: MonetizedSurface): QualityMatrix => ({
     p1080: parseTier(raw[settingKey(surface, 'p1080')] ?? null, DEFAULTS[surface].p1080),
     k2: parseTier(raw[settingKey(surface, 'k2')] ?? null, DEFAULTS[surface].k2),
     k4: parseTier(raw[settingKey(surface, 'k4')] ?? null, DEFAULTS[surface].k4),
   });
-  const config: MonetizationConfig = {
+  return {
     stream: {
       ...matrix('stream'),
       fps60: parseTier(raw[FPS60_KEY] ?? null, DEFAULTS.stream.fps60),
@@ -151,6 +152,12 @@ export async function getConfig(): Promise<MonetizationConfig> {
       legend: parseCapMb(raw[capKey('legend')] ?? null),
     },
   };
+}
+
+/** The same for uploads: what it was half a minute ago is good enough. */
+export async function getConfig(): Promise<MonetizationConfig> {
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.config;
+  const config = await readConfig();
   cached = { config, at: Date.now() };
   return config;
 }

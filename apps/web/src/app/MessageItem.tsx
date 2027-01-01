@@ -1280,10 +1280,11 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
           there, with a slightly more compact look so it doesn't dominate
           the row. The arbitrary variant `[@media(hover:none)]:` is
           Tailwind's escape hatch for media queries it doesn't ship a
-          preset for. */}
+          preset for. Keeps clear of the pet that floats over the chat at
+          this side (--zk-pet-room, MessageView): a row can't come above it. */}
       {!editing && !message.pending && !message.failed && (
         <div
-          className={`absolute right-1 sm:right-2 top-1 z-[1] items-center gap-0 sm:gap-0.5 bg-bg-2 border border-line rounded-md p-0.5 shadow-sm ${
+          className={`absolute right-[calc(4px+var(--zk-pet-room,0px))] sm:right-[calc(8px+var(--zk-pet-room,0px))] top-1 z-[1] items-center gap-0 sm:gap-0.5 bg-bg-2 border border-line rounded-md p-0.5 shadow-sm ${
             actionsOpen ? 'flex' : 'hidden group-hover:flex'
           }`}
         >

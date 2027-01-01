@@ -255,6 +255,8 @@ export type PetPart =
   | 'belly'
   | 'antenna'
   | 'face'
+  /** An open eye, which can blink. */
+  | 'eye'
   | 'crack'
   | 'crown'
   | 'sparkle'
@@ -381,8 +383,8 @@ export function petFaceShapes(eyes: PetEyes, mood: PetMood): PetShape[] {
   };
   const roundEyes = (dy = 0) => {
     for (const ex of [ex1, ex2]) {
-      out.push(circle('face', ex, ey + dy, er, PET_INK.eye));
-      out.push(circle('face', ex - 0.35 * er, ey + dy - 0.35 * er, 0.35 * er, PET_INK.highlight));
+      out.push(circle('eye', ex, ey + dy, er, PET_INK.eye));
+      out.push(circle('eye', ex - 0.35 * er, ey + dy - 0.35 * er, 0.35 * er, PET_INK.highlight));
     }
   };
 
@@ -533,7 +535,7 @@ export function petHeartShapes(x = PET_HEART_ORIGIN.x, y = PET_HEART_ORIGIN.y): 
 }
 
 /** The idle animation: asleep pets breathe (no bob), eggs wobble, the rest
-    bob. Reduced-motion settings turn all of them off (index.css). */
+    bob (lib/petMotion). */
 export function petMotion(stage: PetStage, mood: PetMood): 'breathe' | 'wobble' | 'bob' {
   if (mood === 'asleep') return 'breathe';
   if (stage === 'egg') return 'wobble';

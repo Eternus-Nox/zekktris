@@ -53,6 +53,39 @@ async function between<T>(
   });
 }
 
+/** What was between the two, and what is now. */
+async function ask(
+  tx: Tx,
+  userId: bigint,
+  targetId: bigint,
+  mine: RelType | undefined,
+  theirs: RelType | undefined,
+): Promise<readonly [RelType | undefined, RelType]> {
+  if (mine === 'blocked') {
+    throw errors.forbidden('Unblock this user before sending a friend request');
+  }
+  if (theirs === 'blocked') {
+    // Don't leak the block to the requester — pretend the user just
+    // doesn't accept requests right now.
+    throw errors.forbidden('This user is not accepting friend requests');
+  }
+  if (mine === 'incoming_request') {
+    await befriend(tx, userId, targetId, mine, theirs);
+    return [mine, 'friend'];
+  }
+  if (mine) return [mine, mine];
+  const write = (from: bigint, to: bigint, type: RelType) =>
+    tx
+      .insert(rel)
+      .values({ userId: from, targetId: to, type })
+      // Left over from something that was undone on one side only.
+      .onConflictDoUpdate({ target: [rel.userId, rel.targetId], set: { type } });
+  await write(userId, targetId, 'outgoing_request');
+  await write(targetId, userId, 'incoming_request');
+  await mustStillBeThere(tx, userId, targetId);
+  return [undefined, 'outgoing_request'];
+}
+
 /** Both of them have to have said so: one asked, the other was asked. */
 async function befriend(
   tx: Tx,
@@ -122,12 +155,25 @@ export async function limitFriendRequests(userId: bigint): Promise<void> {
   if (!r.ok) throw errors.rateLimited(Math.ceil(r.retryAfterMs / 1000));
 }
 
+/** A guardian says yes, and their child is kept from it by a block of its own
+ *  side. That wins. */
+export const blockedForThem = (): AppError =>
+  errors.conflict('This is blocked for them. Lift the block first.', { reason: 'blocked' });
+
+/** A guardian's yes to a friend. */
+interface Approval {
+  /** Lifts the child's block with it, if there is one. */
+  unblock: boolean;
+  /** Belongs to it: all of it or nothing. */
+  answer: (tx: Tx) => Promise<void>;
+}
+
 /**
  * Send a friend request from `userId` to `targetId`, and a push with it if it
  * is a new one: asking again is not. If they asked first, this accepts. What
  * is between the two afterwards.
  */
-export async function sendFriendRequest(userId: bigint, targetId: bigint): Promise<RelType> {
+export async function sendFriendRequest(userId: bigint, targetId: bigint, approval?: Approval): Promise<RelType> {
   if (userId === targetId) {
     throw errors.badRequest('Cannot friend yourself');
   }
@@ -148,29 +194,14 @@ export async function sendFriendRequest(userId: bigint, targetId: bigint): Promi
   if (!target) throw errors.notFound('User');
 
   const [before, now] = await between(userId, targetId, async (tx, mine, theirs) => {
-    if (mine === 'blocked') {
-      throw errors.forbidden('Unblock this user before sending a friend request');
+    if (approval && mine === 'blocked') {
+      if (!approval.unblock) throw blockedForThem();
+      await tx.delete(rel).where(row(userId, targetId));
+      mine = undefined;
     }
-    if (theirs === 'blocked') {
-      // Don't leak the block to the requester — pretend the user just
-      // doesn't accept requests right now.
-      throw errors.forbidden('This user is not accepting friend requests');
-    }
-    if (mine === 'incoming_request') {
-      await befriend(tx, userId, targetId, mine, theirs);
-      return [mine, 'friend'] as const;
-    }
-    if (mine) return [mine, mine] as const;
-    const ask = (from: bigint, to: bigint, type: RelType) =>
-      tx
-        .insert(rel)
-        .values({ userId: from, targetId: to, type })
-        // Left over from something that was undone on one side only.
-        .onConflictDoUpdate({ target: [rel.userId, rel.targetId], set: { type } });
-    await ask(userId, targetId, 'outgoing_request');
-    await ask(targetId, userId, 'incoming_request');
-    await mustStillBeThere(tx, userId, targetId);
-    return [undefined, 'outgoing_request'] as const;
+    const change = await ask(tx, userId, targetId, mine, theirs);
+    await approval?.answer(tx);
+    return change;
   });
   if (!before) void notifyFriendRequest(userId, targetId);
   if (before === 'incoming_request') syncBadges(userId, targetId);

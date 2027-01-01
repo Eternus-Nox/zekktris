@@ -110,3 +110,32 @@ test('unlock trusts the event even if the OS still reads locked for a moment', (
   c.advance(120);
   assert.equal(t.unlockScreen(input(0, true)), false);
 });
+
+test('the screen is off only while locked or asleep, not because nobody types', () => {
+  const t = new IdleTracker(THRESHOLD);
+  t.poll(input(5000));
+  assert.equal(t.screenOff, false);
+  t.lockScreen();
+  assert.equal(t.screenOff, true);
+  t.poll(input(3));
+  assert.equal(t.screenOff, true);
+  t.unlockScreen(input(0, true));
+  assert.equal(t.screenOff, false);
+  t.suspend();
+  assert.equal(t.screenOff, true);
+  // Awake on the lock screen: the OS says locked, until it doesn't.
+  t.resume(input(0, true));
+  assert.equal(t.screenOff, true);
+  t.poll(null);
+  assert.equal(t.screenOff, true);
+  t.poll(input(2));
+  assert.equal(t.screenOff, false);
+});
+
+test('an unlock that cannot be read turns the screen on', () => {
+  const t = new IdleTracker(THRESHOLD);
+  t.poll(input(0, true));
+  assert.equal(t.screenOff, true);
+  t.unlockScreen(null);
+  assert.equal(t.screenOff, false);
+});

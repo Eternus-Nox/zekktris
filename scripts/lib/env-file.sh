@@ -1,11 +1,15 @@
 # shellcheck shell=bash
 # ─────────────────────────────────────────────────────────────────────────────
-# One setting in .env, read and written. Sourced by scripts/gateway.sh,
-# scripts/rust.sh and scripts/update.sh, which run in the folder it is in.
+# One setting in .env, read and written. Sourced by the scripts next to this
+# folder, which run in the one that .env is in.
 # ─────────────────────────────────────────────────────────────────────────────
 
 # env_val NAME → as .env has it; nothing if it isn't there.
-env_val() { grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"'"'"' \r' || true; }
+# What stands behind a closing quote, or behind a blank and a #, is a comment.
+env_val() {
+    grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- |
+        sed -E -e 's/^("[^"]*").*/\1/' -e "s/^('[^']*').*/\1/" -e "/^[\"']/!s/[[:space:]]+#.*//" | tr -d '"'"'"' \r' || true
+}
 
 # set_env NAME VALUE: in place, and only that line.
 set_env() {

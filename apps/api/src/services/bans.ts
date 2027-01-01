@@ -15,7 +15,7 @@ import { and, asc, eq, gt } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { errors } from '../errors';
 import { writeAudit } from './audit';
-import { endMembership, holdMembership } from './members';
+import { botsIn, endMembership, holdMembership } from './members';
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -71,22 +71,16 @@ export async function banMember(input: BanInput): Promise<bigint[]> {
     // They may be gone already, or were never here.
     await endMembership(tx, input.guildId, input.userId);
 
-    // What their bots hear in here goes to them.
-    const bots = await tx
-      .select({ id: schema.users.id })
-      .from(schema.guildMembers)
-      .innerJoin(schema.users, eq(schema.users.id, schema.guildMembers.userId))
-      .where(and(eq(schema.guildMembers.guildId, input.guildId), eq(schema.users.botOwnerId, input.userId)))
-      .orderBy(asc(schema.users.id));
+    const bots = await botsIn(tx, input.guildId, input.userId);
     for (const bot of bots) {
-      await endMembership(tx, input.guildId, bot.id);
+      await endMembership(tx, input.guildId, bot);
       await writeAudit({
         tx,
         guildId: input.guildId,
         actorId: input.actorId,
         action: 'member.kick',
         targetType: 'member',
-        targetId: bot.id,
+        targetId: bot,
         reason: 'Its owner was banned',
       });
     }
@@ -115,7 +109,7 @@ export async function banMember(input: BanInput): Promise<bigint[]> {
       targetId: input.userId,
       reason: input.reason ?? null,
     });
-    return [input.userId, ...bots.map((bot) => bot.id)];
+    return [input.userId, ...bots];
   });
 }
 

@@ -21,7 +21,7 @@ describe('the gateway', () => {
   it('O1 says goodbye when it is stopped, and nobody goes offline for it', async () => {
     const { A, B, C } = await createCast();
     const inUse = await world.connect(A);
-    const idle = await world.connect(B, { active: false });
+    const idle = await world.connect(B, { active: 'away' });
     const oldApp = await world.connect(C, { device: 'ios', active: null });
     const nobodyYet = await world.open();
 
@@ -41,13 +41,13 @@ describe('the gateway', () => {
     );
     const t = expect.closeTo(Date.now(), -4); // give or take 5 s
     // Node takes its entries back, except that old apps are on their way back.
-    // Rust leaves everybody's, as devices that have just closed: so they keep
-    // their status until they return.
-    const left = { l: 1, a: 0, h: 1, c: t, t };
+    // Rust leaves everybody's, as devices that have just closed and still count:
+    // so they keep their status until they return.
+    const left = { l: 1, a: 1, h: 1, c: t, t };
     expect(entries).toEqual(
       TARGET === 'node'
         ? [[], [], [{ l: 0, a: 0, g: 1, t }]]
-        : [[{ ...left, ha: 1, hr: 1 }], [{ ...left, ha: 0 }], [{ ...left, ha: 1, g: 1 }]],
+        : [[{ ...left, r: 1 }], [{ ...left, a: 0, w: 1 }], [{ ...left, g: 1 }]],
     );
     expect(world.redis.call('PTTL', key(C))).toBeGreaterThan(80_000);
   });
@@ -85,7 +85,7 @@ describe('the API', () => {
       await world.connect(O),
       await world.connect(A),
       await world.connect(B),
-      await world.connect(C, { active: false }),
+      await world.connect(C, { active: 'away' }),
     ];
     const statuses = () => Promise.all([O, A, B, C].map(statusOf));
     expect(await statuses()).toEqual(['online', 'dnd', 'invisible', 'idle']);

@@ -27,6 +27,15 @@
 # ─────────────────────────────────────────────────────────────────────────────
 set -eu
 
+# All of it in Rust, and no Node behind it (scripts/rust.sh alone). Without the
+# gateway nobody would hold the live connections: then Node does everything.
+case "${1:-},${RUST_AREAS:-},${GATEWAY:-}," in
+    node,alone,gateway,* | node,alone,*,gateway,*)
+        export NODE_ADDRESS=none
+        set -- zk-server
+        ;;
+esac
+
 RUN_AS=node
 as_node() { setpriv --reuid "$RUN_AS" --regid "$RUN_AS" --clear-groups "$@"; }
 

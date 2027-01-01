@@ -4,14 +4,15 @@
 # -----------
 # Three stages:
 #   1. `rust` compiles our own programs: zk-media, which makes pictures smaller,
-#      and zk-server, which takes over the API bit by bit (rust/docs/server.md).
+#      and zk-server, which is the API in Rust (rust/docs/server.md).
 #   2. `build` turns the API and everything it uses into a few plain
 #      JavaScript files (apps/api/build.mjs).
 #   3. `runtime` is Node and those files: no package manager, no node_modules.
 #
-# The container runs `node bin/index.js` as the unprivileged `node` user (see
-# ops/api-entrypoint.sh). On boot, the API runs all startup checks inline —
-# including database migrations — before binding the HTTP port.
+# The container runs `node bin/index.js`, which starts zk-server, or zk-server
+# alone (scripts/rust.sh), as the unprivileged `node` user (ops/api-entrypoint.sh).
+# On boot, either runs all startup checks inline — including database migrations —
+# before binding the HTTP port.
 
 # ─── Stage 1: rust ─────────────────────────────────────────────────────────
 FROM rust:1.100-alpine AS rust

@@ -3,7 +3,8 @@
  * -----------------
  * A guardian ("parent") account can supervise one or more "child"
  * accounts. Supervision is CONSENT-GATED: the parent sends a request,
- * the child account accepts it (status pending → active). Only an active
+ * the child account accepts it (status pending → active), or the other way
+ * round. A second guardian also needs the yes of the first. Only an active
  * link grants the parent a scoped read view of the child's messages and
  * contacts, and only an active link changes the child's behavior
  * (restrictions, watch-word flagging, and the E2EE policy). This consent
@@ -58,6 +59,9 @@ export const parentChildLinks = pgTable(
         to avoid a second enum migration; values are exactly parent|child. */
     initiatedBy: text('initiated_by').notNull().default('parent'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    /** When whoever was asked said yes, for a child that has a guardian: that
+        one has to say yes too. Means nothing once the child has none any more. */
+    agreedAt: timestamp('agreed_at', { withTimezone: true }),
     acceptedAt: timestamp('accepted_at', { withTimezone: true }),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
   },

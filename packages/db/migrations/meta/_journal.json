@@ -1037,6 +1037,13 @@
       "when": 1786673930000,
       "tag": "0148_server_safety",
       "breakpoints": true
+    },
+    {
+      "idx": 148,
+      "version": "7",
+      "when": 1786760330000,
+      "tag": "0149_second_guardian",
+      "breakpoints": true
     }
   ]
 }

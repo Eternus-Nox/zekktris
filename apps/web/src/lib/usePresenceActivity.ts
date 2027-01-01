@@ -1,18 +1,20 @@
 import { useEffect, useRef } from 'react';
 import { useAuth } from '../auth/AuthContext';
-import { DeviceActivity } from './presenceActivity';
-import { subscribeSpeakers } from './voice';
+import type { PresenceActivity as Presence } from '@zekktris/client';
+import { DeviceActivity, type DeviceState } from './presenceActivity';
+import { isOnScreen, onScreenUnknown, subscribeOnScreen } from './onScreen';
+import { getConnectionState, subscribeConnectionState } from './voice';
 import { currentSelfStatus, recordSelfUser } from './selfStatus';
 
 /**
  * Report whether this device is in use, so the user's presence follows the
  * device they're actually on (see lib/presenceActivity for the rule).
  *
- * Every active↔idle transition goes to gateway.setPresenceActive(), which
- * folds the current value into each IDENTIFY / RESUME and — only on a server
- * whose READY advertised `features.presence_activity` — sends the change as
- * PRESENCE_UPDATE (op 3), once. The server derives the effective status from
- * it; this device never PATCHes the user's status on its own.
+ * Every change goes to gateway.setPresence(), which folds the current value
+ * into each IDENTIFY / RESUME and — only on a server whose READY advertised
+ * `features.presence_activity` — sends the change as PRESENCE_UPDATE (op 3),
+ * once. The server derives the effective status from it; this device never
+ * PATCHes the user's status on its own.
  *
  * Older servers (no flag): the desktop app keeps its previous auto-away
  * exactly — when the machine has been idle or locked past the shell's
@@ -39,9 +41,17 @@ function idleBridge(): ZekktrisIdleBridge | undefined {
   return (window as unknown as { zekktris?: ZekktrisIdleBridge }).zekktris;
 }
 
+/** What the gateway says for each state. */
+const SAYS: Record<DeviceState, Presence> = {
+  active: { active: true },
+  away: { active: false, away: true },
+  gone: { active: false },
+};
+
 /** Input that means someone is at this page. Passive capture listeners see
- *  everything and never delay scrolling; DeviceActivity throttles them. */
-const INPUT_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'] as const;
+ *  everything and never delay scrolling; DeviceActivity throttles them.
+ *  The moving mouse is listened to apart (onMove). */
+const INPUT_EVENTS = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
 
 export function usePresenceActivity(): void {
   const { rest, gateway, user, updateUser } = useAuth();
@@ -55,29 +65,69 @@ export function usePresenceActivity(): void {
 
   useEffect(() => {
     if (!userId) return;
-    const zk = idleBridge();
-    const onIdleStateChange = zk?.onIdleStateChange;
     const cleanups: Array<() => void> = [];
 
     const activity = new DeviceActivity({
-      mode: onIdleStateChange ? 'desktop' : 'browser',
-      visible: document.visibilityState === 'visible',
-      onChange: (active) => gateway.setPresenceActive(active),
+      inFront: isOnScreen(),
+      onChange: (state) => gateway.setPresence(SAYS[state]),
     });
     // The starting value rides on the next IDENTIFY / RESUME (or goes out as
     // op 3 if the socket is already live and the server held another value).
-    gateway.setPresenceActive(activity.isActive());
+    gateway.setPresence(SAYS[activity.state()]);
     cleanups.push(() => activity.dispose());
+    // What a new connection is told has to be true now.
+    cleanups.push(gateway.onStatus(() => activity.check()));
 
-    // Talking in a call counts as using the device. The speaker set changes
-    // only when someone starts or stops, and its ids are user ids.
-    cleanups.push(subscribeSpeakers((speakers) => activity.setSpeaking(speakers.has(userId))));
+    const onInput = () => activity.input();
+    for (const ev of INPUT_EVENTS) {
+      window.addEventListener(ev, onInput, { capture: true, passive: true });
+    }
+    // A browser also reports a move when something moves under a mouse that lies
+    // still (a message, the pet): nobody has touched anything then.
+    let mouseAt = '';
+    const onMove = (e: PointerEvent) => {
+      const at = `${e.screenX},${e.screenY}`;
+      if (at === mouseAt) return;
+      mouseAt = at;
+      activity.input();
+    };
+    window.addEventListener('pointermove', onMove, { capture: true, passive: true });
+    // Coming back to the window (alt-tab, click into it) is a touch even when
+    // it never stopped being visible.
+    window.addEventListener('focus', onInput);
+    cleanups.push(() => {
+      for (const ev of INPUT_EVENTS) window.removeEventListener(ev, onInput, { capture: true });
+      window.removeEventListener('pointermove', onMove, { capture: true });
+      window.removeEventListener('focus', onInput);
+    });
 
-    if (onIdleStateChange) {
-      // ── Desktop shell: the system-wide signal ──────────────────────────
-      let shellIdle = false;
-      // Legacy auto-away runs only once a READY has said the server lacks
-      // the feature; a change before any READY waits for it (below).
+    // A call, a voice channel or a stage this tab is connected to.
+    const onCall = () => activity.setInCall(getConnectionState() !== 'disconnected');
+    onCall();
+    cleanups.push(subscribeConnectionState(onCall));
+
+    // An installed desktop app from before the shell could say whether its
+    // window is on the screen tells two things: its focus, and that the
+    // computer is locked or nobody has touched it for ten minutes.
+    let shellIdle = false;
+    const onScreen = () => activity.setInFront(isOnScreen() && !(onScreenUnknown && shellIdle));
+    cleanups.push(subscribeOnScreen(onScreen));
+    if (onScreenUnknown) {
+      const onFocus = () => activity.setFocused(document.hasFocus());
+      onFocus();
+      window.addEventListener('focus', onFocus);
+      window.addEventListener('blur', onFocus);
+      cleanups.push(() => {
+        window.removeEventListener('focus', onFocus);
+        window.removeEventListener('blur', onFocus);
+      });
+    }
+
+    const zk = idleBridge();
+    if (zk?.onIdleStateChange) {
+      // ── Desktop app on an older server: auto-away ──────────────────────
+      // Only once a READY has said the server lacks the feature; a change
+      // before any READY waits for it (below).
       let serverKnown = false;
       let autoSet = false;
       const legacyApply = async (idle: boolean) => {
@@ -109,10 +159,10 @@ export function usePresenceActivity(): void {
       const onShellIdle = (idle: boolean) => {
         if (idle === shellIdle) return;
         shellIdle = idle;
-        activity.setSystemIdle(idle);
+        onScreen();
         void legacyApply(idle);
       };
-      cleanups.push(onIdleStateChange(onShellIdle));
+      cleanups.push(zk.onIdleStateChange(onShellIdle));
       // Sync the current state on mount (e.g. after a reload while away).
       zk.getIdleState?.()
         .then(onShellIdle)
@@ -124,24 +174,6 @@ export function usePresenceActivity(): void {
           if (shellIdle) void legacyApply(true);
         }),
       );
-    } else {
-      // ── Browser: visible + recent input ────────────────────────────────
-      const onInput = () => activity.input();
-      const onVisibility = () => activity.setVisible(document.visibilityState === 'visible');
-      for (const ev of INPUT_EVENTS) {
-        window.addEventListener(ev, onInput, { capture: true, passive: true });
-      }
-      document.addEventListener('visibilitychange', onVisibility);
-      // Coming back to the window (alt-tab, click into it) is an interaction
-      // even when the tab never stopped being visible.
-      window.addEventListener('focus', onInput);
-      cleanups.push(() => {
-        for (const ev of INPUT_EVENTS) {
-          window.removeEventListener(ev, onInput, { capture: true });
-        }
-        document.removeEventListener('visibilitychange', onVisibility);
-        window.removeEventListener('focus', onInput);
-      });
     }
 
     return () => {

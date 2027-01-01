@@ -41,6 +41,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { and, desc, eq, inArray, isNotNull, isNull, lt, or } from 'drizzle-orm';
+import { blacklistSession } from '../auth/session-blacklist';
 import { db, despiteDeadlocks, schema } from '../db';
 import { errors } from '../errors';
 import { log } from '../log';
@@ -239,8 +240,12 @@ export async function finishRemovals(): Promise<void> {
   const left = await db
     .select({ guildId: schema.guildRemovals.guildId })
     .from(schema.guildRemovals)
-    .where(lt(schema.guildRemovals.begunAt, new Date(Date.now() - 60 * 60 * 1000)));
-  for (const { guildId } of left) await emptyGuild(guildId);
+    .where(lt(schema.guildRemovals.begunAt, new Date(Date.now() - 60 * 60 * 1000)))
+    .orderBy(schema.guildRemovals.begunAt, schema.guildRemovals.guildId);
+  for (const { guildId } of left) {
+    // None is in the way of the others.
+    await emptyGuild(guildId).catch((err: unknown) => log.warn('a deleted server is still not empty', { guildId: guildId.toString(), err }));
+  }
 }
 
 /** Servers this person deleted back when deletion was only a flag: all that was
@@ -303,6 +308,28 @@ async function purgeServerMessages(userId: bigint): Promise<PurgeResult> {
   return { messages, files: removed };
 }
 
+/** Their reactions and votes in servers go with their messages there. The DM
+ *  ones stay, for the same reason the DM messages do. */
+async function purgeServerActivity(userId: bigint): Promise<PurgeResult> {
+  const result = await purgeServerMessages(userId);
+
+  const serverMessageIds = db
+    .select({ id: schema.messages.id })
+    .from(schema.messages)
+    .innerJoin(schema.channels, eq(schema.channels.id, schema.messages.channelId))
+    .where(isNotNull(schema.channels.guildId));
+  await db
+    .delete(schema.reactions)
+    .where(
+      and(
+        eq(schema.reactions.userId, userId),
+        inArray(schema.reactions.messageId, serverMessageIds),
+      ),
+    );
+  await db.delete(schema.pollVotes).where(eq(schema.pollVotes.userId, userId));
+  return result;
+}
+
 /**
  * Delete the account: scrub the row to a tombstone, drop every piece of
  * personal data, and purge their server content. DM history stays.
@@ -323,24 +350,7 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
     .limit(1);
   if (!user) throw errors.notFound('User');
 
-  const result = await purgeServerMessages(userId);
-
-  // Their reactions and votes in servers go with the rest of their server
-  // activity. The DM ones stay, for the same reason the DM messages do.
-  const serverMessageIds = db
-    .select({ id: schema.messages.id })
-    .from(schema.messages)
-    .innerJoin(schema.channels, eq(schema.channels.id, schema.messages.channelId))
-    .where(isNotNull(schema.channels.guildId));
-  await db
-    .delete(schema.reactions)
-    .where(
-      and(
-        eq(schema.reactions.userId, userId),
-        inArray(schema.reactions.messageId, serverMessageIds),
-      ),
-    );
-  await db.delete(schema.pollVotes).where(eq(schema.pollVotes.userId, userId));
+  const result = await purgeServerActivity(userId);
 
   const erase = async (tx: Tx) => {
     // ── What others change about the person ──────────────────────────────
@@ -371,9 +381,20 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
     // What was added in between. Whatever comes after this waits for the
     // account row and would then stay (tombstones.ts).
     await dropTies();
+    // The caller has asked before. Nobody could look after a server that they
+    // have got since.
+    const [owned] = await tx
+      .select({ id: schema.guilds.id })
+      .from(schema.guilds)
+      .where(and(eq(schema.guilds.ownerId, userId), isNull(schema.guilds.deletedAt)))
+      .limit(1);
+    if (owned) throw errors.badRequest('This account owns a server by now. Transfer or delete it first.');
 
     // ── Credentials and devices ──────────────────────────────────────────
-    await tx.delete(schema.sessions).where(eq(schema.sessions.userId, userId));
+    const sessions = await tx
+      .delete(schema.sessions)
+      .where(eq(schema.sessions.userId, userId))
+      .returning({ id: schema.sessions.id, revokedAt: schema.sessions.revokedAt });
     await tx.delete(schema.apnsDeviceTokens).where(eq(schema.apnsDeviceTokens.userId, userId));
     await tx.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, userId));
     // What the caller's revokeAllUserSessions just recorded as dropped (the
@@ -489,13 +510,22 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
         voicePrefs: {},
         mentionsClearedMessageId: null,
         publicKey: null,
+        bannedAt: null,
+        bannedUntil: null,
         updatedAt: new Date(),
       })
       .where(eq(schema.users.id, userId));
+    return sessions.filter((session) => session.revokedAt === null);
   };
   // A friend may go at the same moment: then each has a row that the other one
   // waits for.
-  await despiteDeadlocks(() => db.transaction(erase));
+  const since = await despiteDeadlocks(() => db.transaction(erase));
+  // Sessions from after the caller had ended them all.
+  if (since.length > 0) {
+    await Promise.all(since.map((session) => blacklistSession(session.id)));
+    const { forceDisconnectUser } = await import('../gateway/dispatch');
+    forceDisconnectUser(userId);
+  }
 
   // Their Zekk Pets. The tombstone keeps the users row, so dm_pets' FK
   // cascade never fires: without this the pet would keep falling asleep and
@@ -515,5 +545,13 @@ export async function purgeAccount(userId: bigint): Promise<PurgeResult> {
   }
 
   result.files += await deleteUnusedPictures([user.avatarUrl, user.bannerUrl]);
+  // What was on its way when it began has come in behind us.
+  try {
+    const late = await purgeServerActivity(userId);
+    result.messages += late.messages;
+    result.files += late.files;
+  } catch (err) {
+    log.warn('purge: the last messages of an account were not looked for', { userId: userId.toString(), err });
+  }
   return result;
 }

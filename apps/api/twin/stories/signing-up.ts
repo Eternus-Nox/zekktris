@@ -44,6 +44,7 @@ async function looksAround({ get, patch, post }: Twin, who: Device): Promise<voi
 const everyone: Story = {
   name: 'signing up: where everybody may',
   settings: withMail,
+  alone: 'each program looks at the list of words a few times a minute, unless it has changed it itself',
   async tell(twin) {
     const { get, post, patch, atOnce, again, change: store, mailed, world, town } = twin;
     const join = signUp(twin);
@@ -129,6 +130,7 @@ const withoutMail: Story = {
 const closed: Story = {
   name: 'signing up: where nobody can',
   settings: { ALLOW_REGISTRATION: 'closed', ...withMail },
+  alone: 'each program looks at the list of words a few times a minute, unless it has changed it itself',
   async tell(twin) {
     const join = signUp(twin);
     await join('zoe');
@@ -142,6 +144,7 @@ const closed: Story = {
 const invited: Story = {
   name: 'signing up: by invitation',
   settings: { ALLOW_REGISTRATION: 'invite-only', ...withMail },
+  alone: 'each program looks at the list of words a few times a minute, unless it has changed it itself',
   more(world, { olga }) {
     for (const [code, more] of Object.entries({
       once: {}, thrice: { max_uses: 3 }, used: { uses: 1 }, over: { expires_at: world.at(-1000) }, soon: { expires_at: world.at(HOUR), max_uses: 9 }, theirs: { email: `theirs.${world.number}@example.test`, max_uses: 9 }, none: { max_uses: 0 },

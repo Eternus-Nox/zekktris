@@ -6,11 +6,13 @@ import { isDeepStrictEqual } from 'node:util';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
   ACK,
+  activity,
   addRelationship,
   type Client,
   createCast,
   createUser,
   eventually,
+  type InUse,
   INVALID_SESSION,
   signIn,
   sql,
@@ -72,18 +74,23 @@ const own = (app: Client) =>
   );
 const ownNow = (app: Client) => own(app).split(' ').at(-1);
 
-const setActive = (app: Client, active: unknown) => app.send({ op: 3, d: { active } });
+const setActive = (app: Client, active: InUse) => app.send({ op: 3, d: activity(active) });
 
 const presenceKey = (user: bigint) => `zekktris:presence:u:${user}`;
 
 /** What the gateway says in Redis about somebody's devices, without the times:
- *  `l` of them, `a` in use, `g` old apps that may have set Away, and so on. */
+ *  `l` of them, `a` in use, `w` away, `g` old apps that may have set Away, and
+ *  so on. */
 function devices(world: World, user: bigint): Record<string, number> | null {
   const [entry] = Object.values(world.redis.hash(presenceKey(user)));
   if (!entry) return null;
   const { t: _t, c: _c, ...counts } = JSON.parse(entry);
   return counts;
 }
+
+const LAST_SEEN = '2026-01-02T03:04:05.000Z';
+const lastSeenIsUntouched = async (user: bigint) =>
+  (await sql`SELECT 1 FROM users WHERE id = ${user} AND last_seen_at = ${LAST_SEEN}`).length > 0;
 
 /** A new person, and friend of this one. */
 async function friendOf(friend: bigint): Promise<bigint> {
@@ -100,8 +107,8 @@ async function withFriend(world: World) {
 }
 
 describe.concurrent('presence', () => {
-  const CLOSE_GRACE_MS = 300;
-  const VOICE_GRACE_MS = 1_500;
+  const CLOSE_GRACE_MS = 800;
+  const VOICE_GRACE_MS = 2_500;
   const world = useWorld({
     sideBySide: true,
     seams: {
@@ -139,9 +146,9 @@ describe.concurrent('presence', () => {
     patchStatus(app, { status }, userAgent);
 
   describe('devices come and go', () => {
-    it('J2 the dot follows the device in use, and goes out after the graces', async () => {
+    it('J2 the dot follows the device in use, and goes out after the grace', async () => {
       const { user, friend } = await withFriend(world);
-      const mac = await world.connect(user, { active: false });
+      const mac = await world.connect(user, { active: 'away' });
       await expectSoon(() => dots(friend, user), 'idle');
       const phone = await world.connect(user, { device: 'ios' });
       await expectSoon(() => dots(friend, user), 'idle online');
@@ -160,21 +167,47 @@ describe.concurrent('presence', () => {
       const macLeft = Date.now();
       mac.close();
       await expectSoon(() => dots(friend, user), 'idle online idle online idle offline');
-      expectWait(macLeft, VOICE_GRACE_MS);
+      expectWait(macLeft, CLOSE_GRACE_MS);
       expect(await row(user)).toEqual(OFFLINE);
+      // Whether they are still in a call is another question, and still open.
+      expect(devices(world, user)).toEqual({ l: 1, a: 0, h: 1 });
       const stamped = await sql`
         SELECT 1 FROM users WHERE id = ${user} AND last_seen_at >= ${new Date(macLeft).toISOString()}`;
       expect(stamped).toHaveLength(1);
     });
 
-    it('J2 two that leave together go like one, after the long grace', async () => {
+    it('J2 a phone in a pocket is connected, and its owner offline', async () => {
+      const { user, friend } = await withFriend(world);
+      await sql`UPDATE users SET last_seen_at = ${LAST_SEEN} WHERE id = ${user}`;
+      const phone = await world.connect(user, { device: 'ios', active: false });
+      expect(own(phone)).toBe('offline/online');
+      expect(await row(user)).toEqual(OFFLINE);
+      expect(devices(world, user)).toEqual({ l: 1, a: 0 });
+      expect(await lastSeenIsUntouched(user)).toBe(true);
+
+      setActive(phone, true);
+      await expectSoon(() => dots(friend, user), 'online');
+      const locked = Date.now();
+      setActive(phone, false);
+      await expectSoon(() => dots(friend, user), 'online offline');
+      expectWait(locked, CLOSE_GRACE_MS);
+      expect(await lastSeenIsUntouched(user)).toBe(false);
+      await sql`UPDATE users SET last_seen_at = ${LAST_SEEN} WHERE id = ${user}`;
+      phone.drop();
+      const woken = await world.resume(phone, { active: false });
+      await world.fence(friend, woken);
+      expect(dots(friend, user)).toBe('online offline');
+      expect(await lastSeenIsUntouched(user)).toBe(true);
+    });
+
+    it('J2 two that leave together go like one', async () => {
       const { user, friend } = await withFriend(world);
       const [phone, mac] = [await world.connect(user), await world.connect(user)];
       const left = Date.now();
       phone.close();
       mac.close();
       await expectSoon(() => dots(friend, user), 'online offline');
-      expectWait(left, VOICE_GRACE_MS);
+      expectWait(left, CLOSE_GRACE_MS);
     });
 
     it('J6 coming back in time changes nothing for others', async () => {
@@ -223,7 +256,7 @@ describe.concurrent('presence', () => {
       const phone = await world.connect(cast.C, { device: 'ios' });
       const app = await world.connect(A);
       await expectSoon(() => told('online'), expected);
-      setActive(app, false);
+      setActive(app, 'away');
       await expectSoon(() => told('idle'), expected);
       app.close();
       await expectSoon(() => told('offline'), expected);
@@ -232,7 +265,7 @@ describe.concurrent('presence', () => {
 
     it('an app that says nothing of its device counts as in use', async () => {
       const { user, friend } = await withFriend(world);
-      await world.connect(user, { active: false });
+      await world.connect(user, { active: 'away' });
       const old = await world.connect(user, OLD_IPHONE);
       await expectSoon(() => dots(friend, user), 'idle online');
       old.close();
@@ -243,14 +276,32 @@ describe.concurrent('presence', () => {
       const { user, friend } = await withFriend(world);
       const first = await world.connect(user);
       first.drop();
-      const second = await world.resume(first, { active: false });
-      expect(ownNow(second)).toBe('idle/online');
+      const second = await world.resume(first, { active: 'away' });
+      // So long the first one counts on.
+      await expectSoon(() => own(second), 'online/online idle/online');
       second.drop();
       const third = await world.resume(second, { active: null });
       expect(ownNow(third)).toBe('idle/online');
       await world.fence(friend);
       expect(dots(friend, user)).toBe('online idle');
     });
+
+    it.each(['cuts the line', 'keeps it'])(
+      'RESUME goes by the last word, also one that didn’t count yet: it %s',
+      async (how) => {
+        const { user, friend } = await withFriend(world);
+        const first = await world.connect(user);
+        const said = Date.now();
+        setActive(first, 'away');
+        await world.fence(first);
+        if (how === 'cuts the line') first.drop();
+        const second = await world.resume(first, { active: null });
+        await expectSoon(() => own(second), 'online/online idle/online');
+        expectWait(said, CLOSE_GRACE_MS);
+        await world.fence(friend);
+        expect(dots(friend, user)).toBe('online idle');
+      },
+    );
 
     it('closing a browser tab ends that sign-in and leaves the phone alone', async () => {
       const { user, friend } = await withFriend(world);
@@ -270,8 +321,6 @@ describe.concurrent('presence', () => {
   });
 
   describe('J7 op 3', () => {
-    const SPACING_MS = 2_000;
-
     it('before IDENTIFY counts for nothing', async () => {
       const { user, friend } = await withFriend(world);
       const app = await world.open();
@@ -281,54 +330,90 @@ describe.concurrent('presence', () => {
       expect(devices(world, user)).toEqual({ l: 1, a: 1, r: 1 });
     });
 
-    it('that says nothing new or makes no sense is ignored, and delays nothing', async () => {
+    it('that says nothing new or makes no sense is ignored', async () => {
       const { user, friend } = await withFriend(world);
       const app = await world.connect(user);
       setActive(app, true);
-      for (const active of [undefined, null, 'no', 0, {}]) setActive(app, active);
-      for (const d of [undefined, null, 'idle', []]) app.send({ op: 3, d });
+      for (const active of [undefined, null, 'no', 0, {}]) {
+        app.send({ op: 3, d: { active, away: true } });
+      }
+      for (const d of [undefined, null, 'idle', [], { away: true }]) app.send({ op: 3, d });
       app.heartbeat();
       await app.until('an ack', () => app.frames.some((frame) => frame.text === ACK));
       // Then something that does count, to be sure that all of that has passed.
-      setActive(friend, false);
+      setActive(friend, 'away');
       await expectSoon(() => own(friend), 'online/online idle/online');
       await world.fence(friend);
       expect(dots(friend, user)).toBe('online');
+    });
+
+    it('means away only with `away: true`, and only if not in use', async () => {
+      const said = [
+        [{ active: false, away: true }, { l: 1, a: 0, w: 1 }],
+        [{ active: false, away: false }, { l: 1, a: 0 }],
+        [{ active: false, away: 'yes' }, { l: 1, a: 0 }],
+        [{ active: false, away: null }, { l: 1, a: 0 }],
+        [{ active: true, away: true }, { l: 1, a: 1, r: 1 }],
+      ] as const;
+      for (const [d, counts] of said) {
+        const user = await createUser();
+        // Each of them is something else than before.
+        const before = 'w' in counts ? false : 'away';
+        const app = await world.connect(user, { active: 'a' in d && d.active ? 'away' : true });
+        if (!d.active) setActive(app, before);
+        app.send({ op: 3, d });
+        await expectSoon(() => devices(world, user), { ...counts });
+      }
+    });
+
+    it('counts at once if it is more than before, and after the grace if it is less', async () => {
+      const { user, friend } = await withFriend(world);
+      const app = await world.connect(user, { active: 'away' });
+      setActive(friend, 'away'); // a moment before
+      await world.fence(friend);
+      setActive(app, true);
+      await expectSoon(() => dots(friend, user), 'idle online');
+      expect(own(friend)).toBe('online/online');
+      await expectSoon(() => own(friend), 'online/online idle/online');
 
       const sent = Date.now();
       setActive(app, false);
-      await expectSoon(() => dots(friend, user), 'online idle');
-      expect(Date.now() - sent).toBeLessThan(SPACING_MS);
+      await expectSoon(() => dots(friend, user), 'idle online offline');
+      expectWait(sent, CLOSE_GRACE_MS);
     });
 
-    it('counts every 2 s, and then the last one', async () => {
+    it('counts for nothing if it is taken back in time, however often', async () => {
+      const { user, friend } = await withFriend(world);
+      const app = await world.connect(user);
+      for (let i = 0; i < 10; i++) setActive(app, i % 2 === 1 || (i % 4 === 0 && 'away'));
+      await world.fence(app);
+      // The friend's app says so a little later and leaves it at that: when it
+      // counts, this is over.
+      setActive(friend, 'away');
+      await expectSoon(() => own(friend), 'online/online idle/online');
+      await world.fence(app, friend);
+      expect(dots(friend, user)).toBe('online');
+    });
+
+    it('waits anew only for something else', async () => {
       const { user, friend } = await withFriend(world);
       const app = await world.connect(user);
       const sent = Date.now();
-      setActive(app, false);
+      setActive(app, 'away');
+      await new Promise((resolve) => setTimeout(resolve, 0.55 * CLOSE_GRACE_MS));
+      setActive(friend, 'away');
+      await new Promise((resolve) => setTimeout(resolve, 0.35 * CLOSE_GRACE_MS));
+      setActive(app, 'away');
       await expectSoon(() => dots(friend, user), 'online idle');
-      for (let i = 0; i < 10; i++) setActive(app, i % 2 === 1);
-      await expectSoon(() => dots(friend, user), 'online idle online');
-      expectWait(sent, SPACING_MS);
-
-      // Ends as it began, so nothing changes. The friend's app does the same a
-      // little later, but ends elsewhere: when that counts, this is over.
-      setActive(app, false);
-      setActive(app, true);
-      setActive(friend, false);
-      setActive(friend, true);
-      await expectSoon(() => own(friend), 'online/online idle/online online/online');
-      await world.fence(app, friend);
-      expect(dots(friend, user)).toBe('online idle online');
+      expectWait(sent, CLOSE_GRACE_MS);
+      // Repeating it began no new wait: the friend's own one, begun in between, ends last.
+      await expectSoon(() => own(friend), 'online/online idle/online');
+      const idle = friend.events('PRESENCE_UPDATE', (d) => d.status === 'idle');
+      expect(idle[0]!.d.user_id).toBe(String(user));
     });
   });
 
   describe('a picked status', () => {
-    const LAST_SEEN = '2026-01-02T03:04:05.000Z';
-    const lastSeenIsUntouched = async (user: bigint) =>
-      (await sql`SELECT 1 FROM users WHERE id = ${user} AND last_seen_at = ${LAST_SEEN}`).length >
-      0;
-
     it.each([
       { pick: 'online', auto: false, status: 'online', chosenStatus: 'online', told: 'online' },
       { pick: 'idle', auto: false, status: 'idle', chosenStatus: 'idle', told: 'idle' },
@@ -372,7 +457,7 @@ describe.concurrent('presence', () => {
     });
 
     it('J4 is in the answer of the API, with what everybody sees', async () => {
-      const app = await world.connect(await createUser(), { active: false });
+      const app = await world.connect(await createUser(), { active: 'away' });
       let told = 'idle/online';
       for (const [picked, seen, now] of [
         ['idle', 'idle', 'idle/idle'],
@@ -388,20 +473,25 @@ describe.concurrent('presence', () => {
       expect(await patchStatus(app, { status: 'idle', statusSource: 'robot' })).toBe(400);
     });
 
-    it.each(['dnd', 'idle'])('%s stays, whatever the devices do', async (picked) => {
+    it.each(['dnd', 'idle'])('%s stays as long as a device is there', async (picked) => {
       const { user, friend } = await withFriend(world);
       const app = await world.connect(user);
       await pick(app, picked);
       await expectSoon(() => dots(friend, user), `online ${picked}`);
-      setActive(app, false);
-      await expectSoon(() => devices(world, user), { l: 1, a: 0 });
+      setActive(app, 'away');
+      await expectSoon(() => devices(world, user), { l: 1, a: 0, w: 1 });
       setActive(app, true);
       await expectSoon(() => devices(world, user), { l: 1, a: 1, r: 1 });
-      app.close();
+      await world.fence(friend);
+      expect(dots(friend, user)).toBe(`online ${picked}`);
+      setActive(app, false);
       await expectSoon(() => dots(friend, user), `online ${picked} offline`);
       expect(await row(user)).toEqual({ status: 'offline', pick: picked, auto: false });
-      const again = await world.connect(user);
+      setActive(app, true);
       await expectSoon(() => dots(friend, user), `online ${picked} offline ${picked}`);
+      app.close();
+      await expectSoon(() => dots(friend, user), `online ${picked} offline ${picked} offline`);
+      const again = await world.connect(user);
       await expectSoon(() => ownNow(again), `${picked}/${picked}`);
     });
 
@@ -411,10 +501,10 @@ describe.concurrent('presence', () => {
         UPDATE users SET chosen_status = 'invisible', last_seen_at = ${LAST_SEEN} WHERE id = ${A}`;
       const [b, ...others] = await Promise.all([B, C, O, D, E].map((user) => world.connect(user)));
 
-      const mac = await world.connect(A, { active: false });
+      const mac = await world.connect(A, { active: 'away' });
       const phone = await world.connect(A);
       setActive(phone, false);
-      await expectSoon(() => devices(world, A), { l: 2, a: 0 });
+      await expectSoon(() => devices(world, A), { l: 2, a: 0, w: 1 });
       phone.drop();
       const again = await world.resume(phone);
       for (const app of [mac, phone, again]) expect(own(app)).toBe('offline/invisible');
@@ -423,7 +513,7 @@ describe.concurrent('presence', () => {
       await expectSoon(() => devices(world, A), null);
 
       // Something of B's that they do hear, to be sure that all of A's has passed.
-      setActive(b!, false);
+      setActive(b!, 'away');
       await others[0]!.event('PRESENCE_UPDATE', { user_id: B, status: 'idle' });
       await world.fence(b!, ...others);
       for (const other of [b!, ...others]) {
@@ -469,14 +559,14 @@ describe.concurrent('presence', () => {
     /** Somebody with an old iPhone and another device. The iPhone comes first: a
      *  new session of an old app ends such an Away, and with the second device
      *  up, the gateway is done with that. */
-    async function withOldIphone(options: { active: boolean | null; device?: 'android' }) {
+    async function withOldIphone(options: { active: InUse; device?: 'android' }) {
       const { user, friend } = await withFriend(world);
       const iphone = await world.connect(user, OLD_IPHONE);
       return { user, friend, iphone, mac: await world.connect(user, options) };
     }
 
     it('ends when the last device leaves', async () => {
-      const { user, friend, iphone, mac } = await withOldIphone({ active: false });
+      const { user, friend, iphone, mac } = await withOldIphone({ active: 'away' });
       expect(await setByOldApp(iphone, 'idle')).toEqual({
         status: 'idle', // what it sent, or it would send it again and again
         chosenStatus: 'online',
@@ -494,19 +584,21 @@ describe.concurrent('presence', () => {
     it('ends once the old app is gone for good while another device is in use', async () => {
       const { user, iphone, mac } = await withOldIphone({ active: false });
       await setByOldApp(iphone, 'idle');
+      expect(await row(user)).toEqual(AWAY); // the iPhone is there, if not in use
       iphone.drop();
       // It may be on its way back.
       await expectSoon(() => devices(world, user), { l: 1, a: 0, g: 1 });
+      await expectSoon(() => row(user), { ...AWAY, status: 'offline' });
       setActive(mac, true);
       await expectSoon(() => row(user), AWAY_BUT_ONLINE);
       await expectSoon(() => row(user), ONLINE);
     });
 
     it('stays as long as nothing is in use', async () => {
-      const { user, iphone } = await withOldIphone({ active: false });
+      const { user, iphone } = await withOldIphone({ active: 'away' });
       await setByOldApp(iphone, 'idle');
       iphone.drop();
-      await expectSoon(() => devices(world, user), { l: 1, a: 0 });
+      await expectSoon(() => devices(world, user), { l: 1, a: 0, w: 1 });
       const laptop = await world.connect(user, { active: false });
       expect(await row(user)).toEqual(AWAY);
       setActive(laptop, true);
@@ -532,7 +624,7 @@ describe.concurrent('presence', () => {
         effectiveStatus: 'online',
       });
       expect(await row(user)).toEqual(AWAY_BUT_ONLINE);
-      setActive(mac, false);
+      setActive(mac, 'away');
       await expectSoon(() => own(mac), 'online/online idle/online');
       await setByOldApp(iphone, 'idle');
       expect(await row(user)).toEqual(AWAY);
@@ -554,7 +646,7 @@ describe.concurrent('presence', () => {
     });
 
     it('ends with a new session of the old app, not when it reconnects', async () => {
-      const { user, iphone, mac } = await withOldIphone({ active: false });
+      const { user, iphone, mac } = await withOldIphone({ active: 'away' });
       await setByOldApp(iphone, 'idle');
       iphone.drop();
       const resumed = await world.resume(iphone, { active: null });
@@ -564,17 +656,17 @@ describe.concurrent('presence', () => {
       await expectSoon(() => row(user), ONLINE);
 
       // However long it was gone.
-      await world.resume(mac, { active: false }); // now the gateway is done with that
+      await world.resume(mac, { active: 'away' }); // now the gateway is done with that
       await setByOldApp(restarted, 'idle');
       restarted.drop();
-      await expectSoon(() => devices(world, user), { l: 1, a: 0 });
+      await expectSoon(() => devices(world, user), { l: 1, a: 0, w: 1 });
       expect(await row(user)).toEqual(AWAY);
       await world.connect(user, OLD_IPHONE);
       await expectSoon(() => row(user), ONLINE);
     });
 
     it('stays when the old app has to IDENTIFY because its RESUME was refused', async () => {
-      const { user, iphone } = await withOldIphone({ active: false });
+      const { user, iphone } = await withOldIphone({ active: 'away' });
       await setByOldApp(iphone, 'idle');
       iphone.drop();
       await identifyAfterRefusal(world, user, iphone.token);
@@ -628,7 +720,7 @@ describe.concurrent('presence', () => {
     ])('or a pick, if it comes from %s?', async (_name, options, userAgent, auto) => {
       const user = await createUser();
       const old = await world.connect(user, options);
-      await world.connect(user, { active: false });
+      await world.connect(user, { active: 'away' });
       await setByOldApp(old, 'idle', userAgent);
       expect(await row(user)).toEqual({ ...AWAY, auto });
     });
@@ -699,19 +791,20 @@ describe('presence in Redis', () => {
   });
 
   it.each([
-    ['in use', {}, { l: 1, a: 1, r: 1 }, { h: 1, ha: 1, hr: 1 }],
-    ['not in use', { active: false }, { l: 1, a: 0 }, { h: 1, ha: 0 }],
-    ['an old iPhone', OLD_IPHONE, { l: 1, a: 1, g: 1 }, { h: 1, ha: 1, g: 1 }],
-    ['the old desktop app', OLD_DESKTOP, { l: 1, a: 1, g: 1 }, { h: 1, ha: 1, g: 1 }],
-    ['an old Android phone', OLD_ANDROID, { l: 1, a: 1, r: 1 }, { h: 1, ha: 1, hr: 1 }],
-    ['an old browser tab', OLD_TAB, { l: 1, a: 1, r: 1 }, { h: 1, ha: 1, hr: 1 }],
-  ])('J3 says what a device is, and that it left: %s', async (_name, options, here, gone) => {
+    ['in use', {}, { l: 1, a: 1, r: 1 }, {}],
+    ['away', { active: 'away' }, { l: 1, a: 0, w: 1 }, {}],
+    ['not there', { active: false }, { l: 1, a: 0 }, {}],
+    ['an old iPhone', OLD_IPHONE, { l: 1, a: 1, g: 1 }, { g: 1 }],
+    ['the old desktop app', OLD_DESKTOP, { l: 1, a: 1, g: 1 }, { g: 1 }],
+    ['an old Android phone', OLD_ANDROID, { l: 1, a: 1, r: 1 }, {}],
+    ['an old browser tab', OLD_TAB, { l: 1, a: 1, r: 1 }, {}],
+  ] as const)('J3 says what a device is, and that it left: %s', async (_name, options, here, g) => {
     const user = await createUser();
     const app = await world.connect(user, options);
     expect(devices(world, user)).toEqual(here);
     const left = Date.now();
     app.close();
-    await expectSoon(() => devices(world, user), { l: 1, a: 0, ...gone });
+    await expectSoon(() => devices(world, user), { l: 1, a: 0, h: 1, ...g });
     if (TARGET === 'rust') {
       // And when: the API ends a call by that. Node, which does so itself, doesn't
       // write it.
@@ -724,10 +817,9 @@ describe('presence in Redis', () => {
 
   it('J3 adds up the devices', async () => {
     const user = await createUser();
-    for (const options of [{}, { active: false }, OLD_IPHONE, OLD_ANDROID]) {
-      await world.connect(user, options);
-    }
-    await expectSoon(() => devices(world, user), { l: 4, a: 3, r: 2, g: 1 });
+    const some = [{}, { active: 'away' }, { active: false }, OLD_IPHONE, OLD_ANDROID] as const;
+    for (const options of some) await world.connect(user, options);
+    await expectSoon(() => devices(world, user), { l: 5, a: 3, w: 1, r: 2, g: 1 });
   });
 
   describe('J3 what other gateways say counts as well', () => {
@@ -737,13 +829,15 @@ describe('presence in Redis', () => {
 
     it.each([
       ['a device in use', () => ({ l: 1, a: 1, r: 1, t: now() }), 'online'],
-      ['one that is not', () => ({ l: 1, a: 0, t: now() }), 'idle'],
-      ['one that was in use when it left', () => ({ l: 1, a: 0, h: 1, ha: 1, t: now() }), 'idle'],
-      ['a device in use, 46 s ago', () => ({ l: 1, a: 1, r: 1, t: now() - 46_000 }), 'idle'],
-      ['something without a time', () => ({ l: 1, a: 1, r: 1 }), 'idle'],
+      ['one that is away', () => ({ l: 1, a: 0, w: 1, t: now() }), 'idle'],
+      ['one that is not there', () => ({ l: 1, a: 0, t: now() }), 'offline'],
+      ['one that left', () => ({ l: 1, a: 0, h: 1, t: now() }), 'offline'],
+      ['one that left, in the words of 2026', () => ({ l: 1, a: 0, h: 1, ha: 1, t: now() }), 'offline'],
+      ['a device in use, 46 s ago', () => ({ l: 1, a: 1, r: 1, t: now() - 46_000 }), 'offline'],
+      ['something without a time', () => ({ l: 1, a: 1, r: 1 }), 'offline'],
       ['something new', () => ({ l: 1, a: 1, t: now(), z: 'later' }), 'online'],
-      ['nonsense', () => 'nonsense', 'idle'],
-    ])('%s, next to an idle one here', async (_name, entry, status) => {
+      ['nonsense', () => 'nonsense', 'offline'],
+    ])('%s, next to one here that is not there', async (_name, entry, status) => {
       const user = await createUser();
       elsewhere(user, JSON.stringify(entry()));
       const app = await world.connect(user, { active: false });
@@ -752,7 +846,7 @@ describe('presence in Redis', () => {
 
     it('so a device that left counts for nothing while there is one elsewhere', async () => {
       const { user, friend } = await withFriend(world);
-      elsewhere(user, JSON.stringify({ l: 1, a: 0, t: now() }));
+      elsewhere(user, JSON.stringify({ l: 1, a: 0, w: 1, t: now() }));
       const app = await world.connect(user);
       app.close();
       await expectSoon(() => dots(friend, user), 'online idle');
@@ -789,25 +883,30 @@ describe.runIf(process.env.ZK_CONFORM_SLOW).concurrent('presence, with the real 
   const world = useWorld({ sideBySide: true });
   const secondsSince = (start: number) => (Date.now() - start) / 1_000;
 
-  it('J2 of several devices one counts for 5 s more, the last one for 45 s', async () => {
+  it('J2 a device counts for 10 s more when it leaves, and when it is put away', async () => {
     const { user, friend } = await withFriend(world);
-    const mac = await world.connect(user, { active: false });
+    const mac = await world.connect(user, { active: 'away' });
     const phone = await world.connect(user);
     await expectSoon(() => dots(friend, user), 'idle online');
+    const expectTenSeconds = async (since: number, seen: string) => {
+      await expectSoon(() => dots(friend, user), seen, 15_000);
+      expect(secondsSince(since)).toBeGreaterThanOrEqual(10);
+      expect(secondsSince(since)).toBeLessThan(12);
+    };
     const phoneLeft = Date.now();
     phone.close();
-    await expectSoon(() => dots(friend, user), 'idle online idle');
-    expect(secondsSince(phoneLeft)).toBeGreaterThanOrEqual(5);
-    expect(secondsSince(phoneLeft)).toBeLessThan(7);
-
+    await expectTenSeconds(phoneLeft, 'idle online idle');
+    const macLocked = Date.now();
+    setActive(mac, false);
+    await expectTenSeconds(macLocked, 'idle online idle offline');
+    setActive(mac, true);
+    await expectSoon(() => dots(friend, user), 'idle online idle offline online');
     const macLeft = Date.now();
     mac.close();
-    await expectSoon(() => dots(friend, user), 'idle online idle offline', 60_000);
-    expect(secondsSince(macLeft)).toBeGreaterThanOrEqual(45);
-    expect(secondsSince(macLeft)).toBeLessThan(49);
-  }, 90_000);
+    await expectTenSeconds(macLeft, 'idle online idle offline online offline');
+  }, 60_000);
 
-  it('J1 the entry in Redis is renewed as long as they count as online', async () => {
+  it('J1 the entry in Redis is renewed as long as they are here, or may be in a call', async () => {
     const [online, justLeft] = [await createUser(), await createUser()];
     await world.connect(online);
     (await world.connect(justLeft)).drop();

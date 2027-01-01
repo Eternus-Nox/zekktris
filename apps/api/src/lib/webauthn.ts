@@ -77,7 +77,8 @@ export function registrationOptions(
     })),
     authenticatorSelection: {
       residentKey: 'preferred',
-      userVerification: 'preferred',
+      // As for signing in, where it has to check who holds it.
+      userVerification: 'required',
       requireResidentKey: false,
     },
     // Whether the passkey can be found without a name. Nothing reads the answer yet.

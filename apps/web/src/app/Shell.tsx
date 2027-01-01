@@ -1293,7 +1293,7 @@ function DmCallSplit({
           claim the full flex column without a hidden empty <div>
           consuming gap or border space. */}
       {!chatCollapsed && (
-        <div className="flex-[2] min-h-0 border-t border-line flex flex-col">
+        <div className="flex-[2] min-h-0 border-t border-line flex flex-col relative">
           <MessageView channel={channel} jumpToMessageId={jumpToMessageId} />
         </div>
       )}

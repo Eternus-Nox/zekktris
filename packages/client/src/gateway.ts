@@ -19,9 +19,9 @@
  * token by hours, so on a reconnect the token is often one that has run out:
  * `renewToken()` gets a new one first.
  *
- * Presence: the host reports this device's activity with setPresenceActive()
- * (on every local active↔idle transition). The value rides on each IDENTIFY /
- * RESUME, and — only on a server whose READY advertised
+ * Presence: the host reports this device's activity with setPresence() (each
+ * time it changes: in use, away, not there). The value rides on each
+ * IDENTIFY / RESUME, and — only on a server whose READY advertised
  * `features.presence_activity` — changes are sent as PRESENCE_UPDATE (op 3),
  * at most once per actual change. Hosts that never call it behave exactly as
  * before (the server counts a silent connection as active).
@@ -32,6 +32,7 @@ import {
   GatewayOp,
   type GatewayEventName,
   type GatewayFrame,
+  type PresenceActivity,
   type ReadyFeatures,
 } from './types';
 
@@ -133,13 +134,13 @@ export class GatewayClient {
   /** What the server holds for ours. */
   private sentToken: string | null = null;
   private intentionallyClosed = false;
-  /** This device's activity as the host last reported it (setPresenceActive).
+  /** This device's activity as the host last reported it (setPresence).
    *  Null until the host reports — IDENTIFY then omits `presence`, which the
    *  server reads as active (the pre-feature behaviour). */
-  private presenceActive: boolean | null = null;
+  private presence: PresenceActivity | null = null;
   /** The activity value the server's session currently holds for us (sent in
    *  IDENTIFY/RESUME or op 3), so a change is sent once and never repeated. */
-  private presenceSent: boolean | null = null;
+  private presenceSent: PresenceActivity | null = null;
   /** `features` from the last READY. Kept across a RESUME (same server). */
   private features: ReadyFeatures = {};
 
@@ -189,14 +190,13 @@ export class GatewayClient {
   }
 
   /**
-   * Report this device's activity: true while the person is using it, false
-   * once they stop (idle threshold, app backgrounded, tab hidden, screen
-   * locked). Call it on every transition; repeats are dropped here. Sent as
-   * PRESENCE_UPDATE only when the server supports it (supportsPresenceActivity)
-   * and always included in the next IDENTIFY/RESUME.
+   * Report this device's activity: in use, away or not there
+   * (PresenceActivity). Call it on every transition; repeats are dropped here.
+   * Sent as PRESENCE_UPDATE only when the server supports it
+   * (supportsPresenceActivity) and always included in the next IDENTIFY/RESUME.
    */
-  setPresenceActive(active: boolean): void {
-    this.presenceActive = active;
+  setPresence(presence: PresenceActivity): void {
+    this.presence = presence;
     this.flushPresence();
   }
 
@@ -584,19 +584,20 @@ export class GatewayClient {
   /** `{ presence }` for IDENTIFY/RESUME once the host has reported activity;
    *  records it as what the server now holds. Harmless to an older server,
    *  which ignores unknown fields. */
-  private presenceForHandshake(): { presence?: { active: boolean } } {
-    this.presenceSent = this.presenceActive;
-    return this.presenceActive === null ? {} : { presence: { active: this.presenceActive } };
+  private presenceForHandshake(): { presence?: PresenceActivity } {
+    this.presenceSent = this.presence;
+    return this.presence === null ? {} : { presence: this.presence };
   }
 
   /** Send PRESENCE_UPDATE if the reported activity differs from what the
    *  server holds — only while live, and only to a server that supports it. */
   private flushPresence(): void {
     if (this.status !== 'ready' || !this.supportsPresenceActivity()) return;
-    if (this.presenceActive === null || this.presenceActive === this.presenceSent) return;
+    const { presence, presenceSent: sent } = this;
+    if (!presence || (sent && sent.active === presence.active && sent.away === presence.away)) return;
     if (!this.ws || this.ws.readyState !== this.ws.OPEN) return;
-    this.presenceSent = this.presenceActive;
-    this.send({ op: GatewayOp.PRESENCE_UPDATE, d: { active: this.presenceActive } });
+    this.presenceSent = presence;
+    this.send({ op: GatewayOp.PRESENCE_UPDATE, d: presence });
   }
 
   private startHeartbeat(intervalMs: number): void {

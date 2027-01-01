@@ -1039,7 +1039,7 @@ function InvitesTab({ guild }: { guild: Guild }) {
                       ),
                     }}
                   />
-                  <span className="text-xs text-ink-4">Scan to join</span>
+                  <span className="text-xs text-ink-3">Scan to join</span>
                 </div>
               )}
             </li>

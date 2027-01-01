@@ -4,8 +4,8 @@
  * The pet two people raise in a 1:1 DM by keeping their streak going. This
  * file holds what MessageView mounts in the conversation header:
  *
- *   - DmPetButton: the small pet next to the streak pill (an egg while the
- *     invite is open, the asleep face when asleep). Opens the pet card.
+ *   - DmPetButton: the small pet next to the streak pill, in a DM where the
+ *     pet doesn't float over the messages (PetInChat). Opens the pet card.
  *   - PetAdoptBanner: the slim bar under the header — "Adopt" when the DM
  *     may adopt, "Cancel" on our open invite, "Accept" / "Not now" on theirs.
  *     Dismissible for the session (per DM and per kind of bar, so hiding the
@@ -44,12 +44,16 @@ export function usePetDisplayName(name: string): string {
   return petDisplayName(name, filterProfanity);
 }
 
-/** The header pet. Same 28 px as the DM avatar, on the theme's chip surface. */
-export function DmPetButton({ pet, onOpen }: { pet: PetDTO; onOpen: () => void }) {
-  const mood = petMoodView(pet);
+/** What the button that shows the pet is called. */
+export function usePetLabel(pet: PetDTO): string {
   const name = usePetDisplayName(pet.name);
-  const label =
-    pet.status === 'invited' ? `Zekk Pet: ${name} (invite pending)` : `Zekk Pet: ${name}, ${mood.label}`;
+  return pet.status === 'invited' ? `Zekk Pet: ${name} (invite pending)` : `Zekk Pet: ${name}, ${petMoodView(pet).label}`;
+}
+
+/** The header pet, where the pet isn't shown in the chat itself. Same 28 px as
+    the DM avatar, on the theme's chip surface. */
+export function DmPetButton({ pet, onOpen }: { pet: PetDTO; onOpen: () => void }) {
+  const label = usePetLabel(pet);
   return (
     <button
       type="button"

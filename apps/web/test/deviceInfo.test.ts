@@ -1,0 +1,28 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import { DeviceIcon, deviceLabel } from '../src/lib/deviceInfo';
+
+const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)';
+const WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
+
+describe('what a signed-in device is called', () => {
+  it.each([
+    // The desktop app, in Electron and in Rust.
+    [`${WINDOWS} AppleWebKit/537.36 (KHTML, like Gecko) zekktris-desktop/1.0.6 Chrome/126.0.0.0 Electron/31.7.7 Safari/537.36`, 'Zekktris on Windows'],
+    [`${MAC} AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Safari/605.1.15 zekktris-desktop/2.0.0`, 'Zekktris on macOS'],
+    ['zekktris-desktop/2.0.0', 'Zekktris (desktop app)'],
+    // The phone app, and browsers.
+    ['Zekktris/17 CFNetwork/1568.100.1 Darwin/24.0.0', 'Zekktris (app)'],
+    [`${WINDOWS} AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0`, 'Edge on Windows'],
+    [`${MAC} AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Safari/605.1.15`, 'Safari on macOS'],
+    [null, 'Unknown device'],
+  ])('%s', (agent, name) => expect(deviceLabel(agent)).toBe(name));
+
+  it('shows a computer for the desktop app', () => {
+    const icon = (ua: string) => renderToStaticMarkup(createElement(DeviceIcon, { ua }));
+    const computer = icon(`${WINDOWS} Chrome/130.0.0.0 Safari/537.36`);
+    expect(icon(`${MAC} zekktris-desktop/2.0.0`)).toBe(computer);
+    expect(icon('Zekktris/17 CFNetwork/1568.100.1')).not.toBe(computer);
+  });
+});

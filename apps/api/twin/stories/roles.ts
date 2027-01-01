@@ -168,7 +168,7 @@ const reacting: Story = {
     more(world, town);
     const { meadow, olga } = town;
     const channel = world.channel(meadow, 'guild_text', 'ties');
-    world.add('reaction_roles', { message_id: world.message(channel, olga, 'take one'), emoji: 'theirs', guild_id: meadow, channel_id: channel, role_id: String(world.tables.get('roles')!.find((one) => one.name === 'Theirs')!.id), created_at: world.at(0) });
+    world.add('reaction_roles', { message_id: world.message(channel, olga, 'tap for a role'), emoji: 'theirs', guild_id: meadow, channel_id: channel, role_id: String(world.tables.get('roles')!.find((one) => one.name === 'Theirs')!.id), created_at: world.at(0) });
   },
   async tell({ get, put, delete: remove, town, world }) {
     const { garden, meadow, channels, messages, thread, olga, adam, nick } = town;

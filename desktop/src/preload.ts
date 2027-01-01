@@ -50,6 +50,16 @@ if (IS_SERVER_PAGE || IS_SHELL_PAGE) {
     setCallActive: (active: boolean): void => {
       ipcRenderer.send('zk:call-active', active);
     },
+    /** Whether the window is on the screen: shown, not minimized, and the
+        computer unlocked. The page can't see that itself. Builds before this
+        have no such member; the page checks for it. */
+    getOnScreen: (): Promise<boolean> => ipcRenderer.invoke('zk:get-on-screen'),
+    /** Subscribe to changes of it. Returns an unsubscribe function. */
+    onOnScreenChange: (cb: (onScreen: boolean) => void): (() => void) => {
+      const listener = (_e: unknown, onScreen: boolean) => cb(onScreen);
+      ipcRenderer.on('zk:on-screen', listener);
+      return () => ipcRenderer.removeListener('zk:on-screen', listener);
+    },
     /** Current idle state (true = system idle/locked). */
     getIdleState: (): Promise<boolean> => ipcRenderer.invoke('zk:get-idle-state'),
     /** Subscribe to idle-state changes (true = idle, false = active).

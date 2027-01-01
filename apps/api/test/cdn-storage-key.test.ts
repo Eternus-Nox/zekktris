@@ -56,6 +56,8 @@ describe('storage keys', () => {
     expect(storageKeyOfCdnUrl(null)).toBeNull();
     // Everything that keys on the id (GC, avatar cleanup, retention) still finds it.
     expect(parseCdnAttachmentId(`/cdn/123/${key}/thumb.webp`)).toBe(123n);
+    expect(parseCdnAttachmentId('/cdn/9223372036854775807/a.png')).toBe(9223372036854775807n);
+    expect(parseCdnAttachmentId('/cdn/9223372036854775808/a.png')).toBeNull();
     expect(storedFileDir(7n, `/cdn/7/${key}/x.webp`)).toBe(path.join(env.UPLOAD_DIR, '7', key));
     expect(storedFileDir(7n, '/cdn/7/x.webp')).toBe(path.join(env.UPLOAD_DIR, '7'));
   });
@@ -207,7 +209,6 @@ describe('cdn route guards (no database needed)', () => {
 // its config, so guard them here. (Validated live with `caddy validate`.)
 
 const CADDYFILE = readFileSync(path.join(__dirname, '../../../ops/Caddyfile'), 'utf8');
-const TOKEN_RE = '([?&](?:access_)?token=)[^&]+';
 
 describe('ops/Caddyfile', () => {
   it('serves /cdn files with private caching only', () => {
@@ -216,35 +217,43 @@ describe('ops/Caddyfile', () => {
     expect(cdn).not.toMatch(/Cache-Control "public/);
   });
 
-  it('masks ?token= / ?access_token= in the URI, Referer and Location of both logs', () => {
-    const location = CADDYFILE.split('\n').filter((l) => l.includes('resp_headers>Location regexp'));
-    expect(location).toHaveLength(2);
-    for (const l of location) expect(l).toContain(`${TOKEN_RE} \${1}REDACTED`);
-    /** What each log replaces in one field, rule by rule. */
-    const rulesFor = (field: string) =>
-      CADDYFILE.split(`${field} multi_regexp {`)
-        .slice(1)
-        .map((after) => after.slice(0, after.indexOf('\n\t\t\t\t}')).trim().split(/\n\s*/));
-    const token = `regexp ${TOKEN_RE} \${1}REDACTED`;
-    // An attachment's key and a webhook's token are masked in the address, and
-    // the key in the Referer: a photo in a tab of its own is one.
-    const key = '[A-Za-z0-9_-]{22}/ ${1}REDACTED/';
-    const uri = ['regexp ^(/api/webhooks/[^/?]+/)[^/?]+ ${1}REDACTED', `regexp ^(/cdn/[0-9]+/)${key}`, token];
-    expect(rulesFor('request>uri')).toEqual([uri, uri]);
-    const referer = [`regexp (/cdn/[0-9]+/)${key}`, token];
-    expect(rulesFor('request>headers>Referer')).toEqual([referer, referer]);
-  });
-
-  it('the token pattern masks only token values', () => {
-    // Go's RE2 and JS agree on this pattern; ${1} is $1 in JS.
-    const mask = (s: string) => s.replace(new RegExp(TOKEN_RE, 'g'), '$1REDACTED');
-    expect(mask('/reset-password?token=s3cr3t')).toBe('/reset-password?token=REDACTED');
-    expect(mask('/verify-email?a=1&token=s3cr3t&b=2')).toBe('/verify-email?a=1&token=REDACTED&b=2');
-    expect(mask('https://x.test/confirm-email?token=abc')).toBe('https://x.test/confirm-email?token=REDACTED');
-    expect(mask('/livekit/rtc?access_token=jwt.a.b&auto_subscribe=1')).toBe(
-      '/livekit/rtc?access_token=REDACTED&auto_subscribe=1',
-    );
-    // Other parameters that merely contain "token" are left alone.
-    expect(mask('/x?mytoken=1&token_type=bearer')).toBe('/x?mytoken=1&token_type=bearer');
+  it('leaves what is secret in an address out of both logs', () => {
+    for (const field of ['request>uri', 'request>headers>Referer', 'resp_headers>Location']) {
+      const rules = CADDYFILE.split(`${field} multi_regexp {`).slice(1).map((after) => after.slice(0, after.indexOf('}')).trim());
+      expect(rules, field).toEqual(['import secrets', 'import secrets']);
+    }
+    // The list itself, as Go would read it.
+    const list = CADDYFILE.slice(CADDYFILE.indexOf('(secrets) {')).split('\n}')[0]!.split('\n').slice(1);
+    const rules = list.map((line) => {
+      const [, from, to] = line.trim().split(' ') as [string, string, string];
+      return { from: new RegExp(from.replace('(?i)', ''), from.startsWith('(?i)') ? 'gi' : 'g'), to: to.replace('${1}', '$1') };
+    });
+    const logged = (address: string) => rules.reduce((text, { from, to }) => text.replace(from, to), address);
+    const cases: [string, string][] = [
+      ['/api/webhooks/12/SECRET', '/api/webhooks/12/REDACTED'],
+      ['/api/webhooks/12/SECRET/slack?wait=true', '/api/webhooks/12/REDACTED?wait=true'],
+      // A library made this one in its own way.
+      ['/api/v10/webhooks/12/SECRET-0123456789abcdef?wait=true', '/api/v10/webhooks/12/REDACTED?wait=true'],
+      ['/api/v10/webhooks/12/SECRET-0123456789abcdef/github', '/api/v10/webhooks/12/REDACTED/github'],
+      ['/api/v1/webhooks/12/avatar', '/api/v1/webhooks/12/avatar'],
+      ['/api/webhooks/SECRET', '/api/webhooks/REDACTED'],
+      ['//API//Webhooks//12//SECRET', '//API//Webhooks//12//REDACTED'],
+      ['/cdn/12/SECRETSECRETSECRETSECR/SECRET.png?w=100', '/cdn/12/REDACTED?w=100'],
+      ['/CDN//12/SECRET/cat.webp', '/CDN//12/REDACTED'],
+      ['/invite/SECRET', '/invite/REDACTED'],
+      ['/api/v1/invites/SECRET/accept', '/api/v1/invites/REDACTED/accept'],
+      ['/api/v1/users/@me/device-tokens/SECRET', '/api/v1/users/@me/device-tokens/REDACTED'],
+      ['/api/v1/admin/security/words/SECRET', '/api/v1/admin/security/words/REDACTED'],
+      ['/reset-password?token=SECRET&x=1', '/reset-password?token=REDACTED&x=1'],
+      ['/livekit/rtc?access_token=SECRET.a.b&auto_subscribe=1', '/livekit/rtc?access_token=REDACTED&auto_subscribe=1'],
+      // What only looks like it stays.
+      ['/x?mytoken=1&token_type=bearer', '/x?mytoken=1&token_type=bearer'],
+      ['/api/v1/channels/12/messages?limit=50', '/api/v1/channels/12/messages?limit=50'],
+    ];
+    for (const [address, left] of cases) {
+      expect(logged(address)).toBe(left);
+      // The step from http to https, and the page from which a request comes.
+      expect(logged(`https://chat.example.com${address}`)).toBe(`https://chat.example.com${left}`);
+    }
   });
 });

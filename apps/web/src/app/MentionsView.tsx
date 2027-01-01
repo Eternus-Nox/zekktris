@@ -227,9 +227,9 @@ export function MentionsView() {
         className="flex-1 min-h-0 overflow-y-auto scrollbar-thin"
         onScroll={onScroll}
       >
-        {/* Pokes waiting for an answer lead the inbox — the same rows as the
-            strip atop the DM list (Pokes.tsx). Clear all above is for
-            mentions only: a poke goes when it's answered or dismissed. */}
+        {/* Pokes waiting for an answer lead the inbox (Pokes.tsx). Clear all
+            above is for mentions only: a poke goes when it's answered or
+            dismissed. */}
         <PokeInboxSection />
         {loading && items.length === 0 && (
           <p className="text-sm text-ink-3 text-center py-8">Loading mentions…</p>

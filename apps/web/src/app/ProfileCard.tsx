@@ -29,6 +29,7 @@ import { AchievementsShelf } from './AchievementsShelf';
 import { Banner } from './Banner';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
+import { UnlessGuarded } from './FamilyParts';
 import { useToasts } from '../state/Toasts';
 import { Portal } from '../lib/Portal';
 import { avatarColor, avatarInitials } from '../lib/avatar';
@@ -636,7 +637,7 @@ export function ProfileCard({
       if (restricted) {
         try {
           await rest.familyRequestFriend(user.id);
-          toasts.push('Asked your parent to approve this friend', 'success');
+          toasts.push('Asked your parent to approve this friend. The request runs out after 30 days.', 'success');
         } catch (e2) {
           toasts.push(
             e2 instanceof ApiError ? e2.message : "Couldn't send the request",
@@ -951,14 +952,16 @@ export function ProfileCard({
 
               {/* Block / unblock — destructive treatment. Always visible. */}
               {rel === 'blocked' ? (
-                <button
-                  disabled={pending}
-                  onClick={() => void unblock()}
-                  className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-2 transition-colors disabled:opacity-60"
-                >
-                  <Shield size={14} />
-                  <span>Unblock</span>
-                </button>
+                <UnlessGuarded supervision={state.supervision}>
+                  <button
+                    disabled={pending}
+                    onClick={() => void unblock()}
+                    className="flex items-center gap-2 px-3 py-2 rounded-md bg-bg-3 hover:bg-bg-3/80 text-sm font-medium text-ink-2 transition-colors disabled:opacity-60"
+                  >
+                    <Shield size={14} />
+                    <span>Unblock</span>
+                  </button>
+                </UnlessGuarded>
               ) : (
                 <button
                   disabled={pending}

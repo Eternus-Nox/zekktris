@@ -30,7 +30,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { and, desc, eq, gt, ilike, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { db, isUniqueViolation, schema } from '../db';
 import { env } from '../env';
@@ -41,13 +41,14 @@ import { dateOfBirthSchema } from '../lib/age';
 import { errors } from '../errors';
 import { log } from '../log';
 import { validate } from '../lib/validate';
-import { requireAuth, requireStaff, requireUserId, staffIsAdmin } from '../auth/middleware';
+import { requireAdmin, requireAuth, requireStaff, requireUserId, staffIsAdmin } from '../auth/middleware';
 import { revokeAllUserSessions } from '../auth/sessions';
 import * as voice from '../services/voice';
 import * as dispatch from '../gateway/dispatch';
 import { toAttachment } from '../lib/dto';
 import { decodedAgain, likeLiteral } from '../lib/text';
 import { MAINTENANCE_ACTIONS } from '../services/backupSnapshots';
+import { banExpiryFor, isCurrentlyBanned } from '../services/instanceBans';
 import { announceProfile } from '../services/profileUpdates';
 import { deleteStorageItem, compressStorageItem, runAttachmentGcSweep } from '../services/uploads';
 import { listStorageItems, startMeasuring, storageTotals, storageWeights } from '../services/storageWeights';
@@ -108,10 +109,17 @@ adminRouter.use('*', requireAuth, requireStaff, async (c, next) => {
   await next();
 });
 
+/** For what took long to arrive: meanwhile somebody may have lost their rights. */
+async function mustStillBeAdmin(c: import('hono').Context) {
+  const { id, isAdmin, bannedAt, bannedUntil, deletedAt } = schema.users;
+  const [me] = await db.select({ isAdmin, bannedAt, bannedUntil, deletedAt }).from(schema.users).where(eq(id, requireUserId(c)));
+  if (!me?.isAdmin || me.deletedAt || isCurrentlyBanned(me)) throw errors.forbidden('Instance admin required');
+}
+
 // ── Staff audit log ─────────────────────────────────────────────────────────
 // Every admin/moderator action lands in the security_events log the Security
 // tab displays. Best-effort: a logging failure must never abort the action
-// itself (the ban/gift/etc. already landed), so errors are printed, not
+// itself (the ban/gift/etc. already landed), so errors are logged, not
 // thrown.
 async function auditStaff(
   c: import('hono').Context,
@@ -129,7 +137,7 @@ async function auditStaff(
       detail,
     });
   } catch (err) {
-    console.error('[admin] staff audit log failed:', err);
+    log.error('staff audit log failed', { err });
   }
 }
 
@@ -172,6 +180,46 @@ async function assertModCanTouch(c: import('hono').Context, targetId: bigint) {
   if (t && (t.isAdmin || t.isModerator)) {
     throw errors.forbidden('Moderators cannot act on staff accounts');
   }
+}
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Do what takes somebody's rights, or their account, while nobody can take the
+ * caller's. Of two admins who demote, ban or delete each other at the same
+ * moment, the second has no rights left by then. Both used to get through,
+ * and nobody was left to run the instance.
+ */
+async function whileStaff(
+  c: import('hono').Context,
+  targetId: bigint,
+  act: (tx: Tx) => Promise<unknown>,
+) {
+  const selfId = requireUserId(c);
+  await db.transaction(async (tx) => {
+    // Both rows at once and in the order of their ids, or the two would each
+    // wait for the other. Whatever only names them, such as a message, neither
+    // waits for this nor is waited for.
+    const held = await tx
+      .select({
+        id: schema.users.id,
+        isAdmin: schema.users.isAdmin,
+        isModerator: schema.users.isModerator,
+        bannedAt: schema.users.bannedAt,
+        bannedUntil: schema.users.bannedUntil,
+        deletedAt: schema.users.deletedAt,
+      })
+      .from(schema.users)
+      .where(inArray(schema.users.id, [selfId, targetId]))
+      .orderBy(schema.users.id)
+      .for('no key update');
+    const me = held.find((u) => u.id === selfId);
+    const isStaff = me && (me.isAdmin || (me.isModerator && !staffIsAdmin(c)));
+    if (!isStaff || isCurrentlyBanned(me) || me.deletedAt) {
+      throw errors.forbidden('Instance staff required');
+    }
+    await act(tx);
+  });
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -474,6 +522,8 @@ adminRouter.post('/backup/restore', async (c) => {
   } catch {
     throw errors.badRequest('Request body must be a JSON instance backup');
   }
+  // It can be on its way for minutes, and they may be no admin any more.
+  await requireAdmin(c, async () => {});
   const { importInstance } = await import('../services/instanceBackup');
   const result = await importInstance(userId, body);
   return c.json(result);
@@ -629,13 +679,14 @@ adminRouter.post(
   await assertModCanTouch(c, targetId);
   // Duration: 1/3/6 months or permanent (default). banExpiryFor returns null
   // for 'perm'. Covers text AND voice — sessions revoked + voice evicted below.
-  const { banExpiryFor } = await import('../services/instanceBans');
   const duration = c.req.valid('json').duration ?? 'perm';
   const bannedUntil = banExpiryFor(duration);
-  await db
-    .update(schema.users)
-    .set({ bannedAt: new Date(), bannedUntil, updatedAt: new Date() })
-    .where(and(eq(schema.users.id, targetId), isNull(schema.users.deletedAt)));
+  await whileStaff(c, targetId, (tx) =>
+    tx
+      .update(schema.users)
+      .set({ bannedAt: new Date(), bannedUntil, updatedAt: new Date() })
+      .where(and(eq(schema.users.id, targetId), isNull(schema.users.deletedAt))),
+  );
   await auditStaff(
     c,
     'staff_ban',
@@ -647,8 +698,20 @@ adminRouter.post(
   // Force immediate logout across all devices. Token-level revocation
   // is up to 15 min lagged for currently-issued access tokens; this
   // additionally prevents refresh, so the lag is the worst case for
-  // REST requests.
+  // REST requests. Their push registrations go with the sessions.
   await revokeAllUserSessions(targetId);
+  // Force-close every open gateway connection for this user so they
+  // can't keep reading messages on the still-open WebSocket with a
+  // not-yet-expired access token. This fans out ACROSS NODES: the
+  // gateway only re-checks ban state at IDENTIFY/RESUME, so a socket
+  // held by another replica would otherwise keep receiving live
+  // dispatches until it drops. Each connection's own close handler
+  // fires onUserFullyDisconnected, whose presence recompute sets
+  // users.status='offline' and broadcasts presence — same path as the
+  // disconnect-beacon endpoint uses. We DON'T need to manually
+  // broadcast presence here; the close cascade handles it.
+  // Before their calls end: that waits for the voice server.
+  dispatch.forceDisconnectUser(targetId);
   // Their pending scheduled messages are left queued on purpose: the
   // worker's fire-time gates refuse a banned author (isCurrentlyBanned), so
   // rows due during the ban fail with a visible lastError, and rows due after
@@ -664,35 +727,6 @@ adminRouter.post(
   // the ban from landing.
   // Their bots go along: with the owner banned they can't act any more.
   await voice.silencePersonAndBots(targetId);
-
-  // Delete every push subscription this user has. The FK from
-  // push_subscriptions to users cascades only on hard delete; since
-  // we soft-delete (bannedAt only), the cascade doesn't fire and the
-  // banned user would keep receiving DM notifications on their
-  // device (push fanout in DMs doesn't filter by bannedAt — it goes
-  // to every recipient). The notification can't be acted on (session
-  // is revoked above) but still pops, which is unsettling. Best-
-  // effort: a transient DB error here doesn't abort the ban — the
-  // session revoke + voice eviction already landed.
-  try {
-    await db
-      .delete(schema.pushSubscriptions)
-      .where(eq(schema.pushSubscriptions.userId, targetId));
-  } catch {
-    // Best-effort.
-  }
-
-  // Force-close every open gateway connection for this user so they
-  // can't keep reading messages on the still-open WebSocket with a
-  // not-yet-expired access token. This fans out ACROSS NODES: the
-  // gateway only re-checks ban state at IDENTIFY/RESUME, so a socket
-  // held by another replica would otherwise keep receiving live
-  // dispatches until it drops. Each connection's own close handler
-  // fires onUserFullyDisconnected, whose presence recompute sets
-  // users.status='offline' and broadcasts presence — same path as the
-  // disconnect-beacon endpoint uses. We DON'T need to manually
-  // broadcast presence here; the close cascade handles it.
-  dispatch.forceDisconnectUser(targetId);
 
   return c.json({ ok: true });
   },
@@ -757,6 +791,14 @@ adminRouter.delete('/users/:id', validate('param', userIdParam), async (c) => {
     .where(eq(schema.users.id, targetId))
     .limit(1);
   if (!target) throw errors.notFound('User');
+  // Banned until they are gone, which takes a while. If something goes wrong,
+  // they stay out until somebody deletes them once more.
+  await whileStaff(c, targetId, (tx) =>
+    tx
+      .update(schema.users)
+      .set({ isAdmin: false, isModerator: false, bannedAt: new Date(), bannedUntil: null })
+      .where(eq(schema.users.id, targetId)),
+  );
 
   const { purgeAccount, purgeFlaggedGuilds } = await import('../services/purge');
   await purgeFlaggedGuilds(targetId);
@@ -806,14 +848,16 @@ adminRouter.post(
     if (targetId === selfId && role !== 'administrator') {
       throw errors.badRequest('You cannot demote yourself');
     }
-    await db
-      .update(schema.users)
-      .set({
-        isAdmin: role === 'administrator',
-        isModerator: role === 'moderator',
-        updatedAt: new Date(),
-      })
-      .where(and(eq(schema.users.id, targetId), isNull(schema.users.deletedAt)));
+    await whileStaff(c, targetId, (tx) =>
+      tx
+        .update(schema.users)
+        .set({
+          isAdmin: role === 'administrator',
+          isModerator: role === 'moderator',
+          updatedAt: new Date(),
+        })
+        .where(and(eq(schema.users.id, targetId), isNull(schema.users.deletedAt))),
+    );
     await auditStaff(c, 'staff_role_change', `Set instance role to ${role}`, {
       userId: targetId,
     });
@@ -875,7 +919,6 @@ async function loadTargetUser(targetId: bigint) {
 adminRouter.get('/users/:id', validate('param', userIdParam), async (c) => {
   const targetId = BigInt(c.req.valid('param').id);
   const u = await loadTargetUser(targetId);
-  const { isCurrentlyBanned } = await import('../services/instanceBans');
   const { isCurrentlyMuted } = await import('../services/instanceMutes');
   const { isMinorDob } = await import('../lib/age');
 
@@ -887,7 +930,7 @@ adminRouter.get('/users/:id', validate('param', userIdParam), async (c) => {
     db
       .select({ n: sql<number>`count(*)::int` })
       .from(schema.sessions)
-      .where(and(eq(schema.sessions.userId, targetId), isNull(schema.sessions.revokedAt))),
+      .where(and(eq(schema.sessions.userId, targetId), isNull(schema.sessions.revokedAt), gt(schema.sessions.expiresAt, sql`NOW()`))),
     db
       .select({ n: sql<number>`count(*)::int` })
       .from(schema.guildMembers)
@@ -957,7 +1000,7 @@ adminRouter.get('/users/:id/contacts', validate('param', userIdParam), async (c)
     .from(schema.relationships)
     .innerJoin(schema.users, eq(schema.users.id, schema.relationships.targetId))
     .where(eq(schema.relationships.userId, targetId))
-    .orderBy(desc(schema.relationships.createdAt));
+    .orderBy(desc(schema.relationships.createdAt), desc(schema.relationships.targetId));
 
   // 1:1 DM partners: the OTHER recipient of every 'dm' channel this account is in.
   const peerRecipients = alias(schema.dmRecipients, 'peer_recipients');
@@ -973,7 +1016,8 @@ adminRouter.get('/users/:id/contacts', validate('param', userIdParam), async (c)
       ),
     )
     .innerJoin(schema.users, eq(schema.users.id, peerRecipients.userId))
-    .where(and(eq(schema.dmRecipients.userId, targetId), eq(schema.channels.type, 'dm')));
+    .where(and(eq(schema.dmRecipients.userId, targetId), eq(schema.channels.type, 'dm')))
+    .orderBy(desc(schema.dmRecipients.joinedAt), desc(schema.users.id));
 
   const toPerson = (r: {
     id: bigint;
@@ -996,9 +1040,7 @@ adminRouter.get('/users/:id/contacts', validate('param', userIdParam), async (c)
     incomingRequests: ofType('incoming_request'),
     outgoingRequests: ofType('outgoing_request'),
     blocked: ofType('blocked'),
-    dmPartners: dmPartners
-      .sort((a, b) => b.since.getTime() - a.since.getTime())
-      .map(toPerson),
+    dmPartners: dmPartners.map(toPerson),
   });
 });
 
@@ -1020,7 +1062,7 @@ adminRouter.patch(
       [updated] = await db
         .update(schema.users)
         .set({ username, updatedAt: new Date() })
-        .where(eq(schema.users.id, targetId))
+        .where(and(eq(schema.users.id, targetId), isNull(schema.users.deletedAt)))
         .returning();
     } catch (e) {
       if (isUniqueViolation(e)) throw errors.badRequest('That username is taken.');
@@ -1081,7 +1123,7 @@ adminRouter.patch(
         oldAddressNotified = true;
       } catch (err) {
         // The error's kind only: an SMTP error message can quote the address.
-        console.error('[admin] email-changed notice failed:', mailErrorForLog(err));
+        log.warn('email change notice to the old address failed', mailErrorForLog(err));
       }
     }
     // No addresses in the audit row — moderators can read the log.
@@ -1101,10 +1143,12 @@ adminRouter.patch(
     const targetId = BigInt(c.req.valid('param').id);
     const { dateOfBirth } = c.req.valid('json');
     await loadTargetUser(targetId);
-    await db
+    const set = await db
       .update(schema.users)
       .set({ dateOfBirth, dobLocked: true, updatedAt: new Date() })
-      .where(eq(schema.users.id, targetId));
+      .where(and(eq(schema.users.id, targetId), isNull(schema.users.deletedAt)))
+      .returning({ id: schema.users.id });
+    if (set.length === 0) throw errors.notFound('User');
     const supervision = await import('../services/supervision');
     await supervision.notifySupervisionChanged(targetId);
     // No value in the audit row — moderators can read the log.
@@ -1163,10 +1207,12 @@ adminRouter.post(
     const { muteExpiryFor } = await import('../services/instanceMutes');
     const { duration } = c.req.valid('json');
     const mutedUntil = muteExpiryFor(duration);
-    await db
+    const muted = await db
       .update(schema.users)
       .set({ mutedAt: new Date(), mutedUntil, updatedAt: new Date() })
-      .where(eq(schema.users.id, targetId));
+      .where(and(eq(schema.users.id, targetId), isNull(schema.users.deletedAt)))
+      .returning({ id: schema.users.id });
+    if (muted.length === 0) throw errors.notFound('User');
 
     await voice.silencePersonAndBots(targetId);
     const label = { '1h': '1 hour', '1d': '1 day', '1w': '1 week', perm: 'permanently' }[duration];
@@ -1210,7 +1256,7 @@ adminRouter.get('/users/:id/notes', validate('param', userIdParam), async (c) =>
     .from(schema.staffNotes)
     .leftJoin(authors, eq(authors.id, schema.staffNotes.authorId))
     .where(eq(schema.staffNotes.userId, targetId))
-    .orderBy(desc(schema.staffNotes.createdAt))
+    .orderBy(desc(schema.staffNotes.createdAt), desc(schema.staffNotes.id))
     .limit(200);
   return c.json({
     notes: rows.map((r) => ({
@@ -1358,6 +1404,7 @@ const putMonetizationBody = z.object({
 
 adminRouter.put('/monetization', validate('json', putMonetizationBody), async (c) => {
   const { appearance: _ignored, ...patch } = c.req.valid('json').config;
+  await mustStillBeAdmin(c);
   const monetization = await import('../services/monetization');
   const changedKeys = await monetization.saveConfig(patch);
   await auditStaff(
@@ -1365,7 +1412,7 @@ adminRouter.put('/monetization', validate('json', putMonetizationBody), async (c
     'staff_monetization',
     `Updated perk settings (${changedKeys.length ? changedKeys.join(', ') : 'no changes'})`,
   );
-  const config = await monetization.getConfig();
+  const config = await monetization.readConfig();
   return c.json({ config });
 });
 
@@ -1439,7 +1486,9 @@ adminRouter.get(
           inArray(schema.dmRecipients.channelId, channelIds),
           sql`${schema.dmRecipients.userId} <> ${targetId}`,
         ),
-      );
+      )
+      // The newest first where as much was written.
+      .orderBy(desc(schema.dmRecipients.channelId));
 
     // 3. One grouped count for every channel at once.
     const counts = await db
@@ -1507,7 +1556,8 @@ adminRouter.get('/guilds', validate('query', listGuildsQuery), async (c) => {
     })
     .from(schema.guilds)
     .where(and(...conds))
-    .orderBy(desc(schema.guilds.createdAt))
+    // An id tells when it was made, and no two are the same.
+    .orderBy(desc(schema.guilds.id))
     .limit(q.limit ?? 50);
 
   return c.json({
@@ -1667,12 +1717,7 @@ adminRouter.delete('/storage/items/:id', async (c) => {
 adminRouter.post('/storage/items/:id/compress', async (c) => {
   const raw = c.req.param('id');
   if (!isSnowflake(raw)) throw errors.badRequest('Invalid storage item id');
-  try {
-    const result = await compressStorageItem(BigInt(raw));
-    return c.json(result);
-  } catch (e) {
-    throw errors.badRequest(e instanceof Error ? e.message : 'Compression failed');
-  }
+  return c.json(await compressStorageItem(BigInt(raw)));
 });
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1753,7 +1798,7 @@ adminRouter.delete('/guilds/:id', validate('param', guildIdParam), async (c) => 
 //
 // Powers the "what's been happening" feed on the Overview tab. Two
 // parallel small queries — last 10 user signups + last 10 guild
-// creations, both ordered by creation time. The Overview tab pulls
+// creations, the newest first. The Overview tab pulls
 // stats and activity in parallel so the page loads with one HTTP
 // round-trip per concern.
 
@@ -1769,7 +1814,7 @@ adminRouter.get('/activity', async (c) => {
       })
       .from(schema.users)
       .where(isNull(schema.users.deletedAt))
-      .orderBy(desc(schema.users.createdAt))
+      .orderBy(desc(schema.users.id))
       .limit(10),
     db
       .select({
@@ -1781,7 +1826,7 @@ adminRouter.get('/activity', async (c) => {
       })
       .from(schema.guilds)
       .where(isNull(schema.guilds.deletedAt))
-      .orderBy(desc(schema.guilds.createdAt))
+      .orderBy(desc(schema.guilds.id))
       .limit(10),
   ]);
 
@@ -1883,7 +1928,7 @@ adminRouter.get('/guilds/:id/peek', validate('param', guildIdParam), async (c) =
       })
       .from(schema.channels)
       .where(and(eq(schema.channels.guildId, guildId), isNull(schema.channels.deletedAt)))
-      .orderBy(schema.channels.position),
+      .orderBy(asc(schema.channels.position), asc(schema.channels.id)),
   ]);
   const g = guildRows[0];
   if (!g) throw errors.notFound('Guild');
@@ -1999,7 +2044,9 @@ adminRouter.get(
       db
         .select({ messageId: schema.reactions.messageId, emoji: schema.reactions.emoji })
         .from(schema.reactions)
-        .where(inArray(schema.reactions.messageId, messageIds)),
+        .where(inArray(schema.reactions.messageId, messageIds))
+        // Each emoji where it was first used, as in the chat.
+        .orderBy(asc(schema.reactions.createdAt), asc(schema.reactions.userId), asc(schema.reactions.emoji)),
     ]);
 
     const authorMap = new Map(authors.map((u) => [u.id, u]));
@@ -2091,6 +2138,7 @@ adminRouter.post(
   async (c) => {
     const userId = requireUserId(c);
     const { word, severity } = c.req.valid('json');
+    await mustStillBeAdmin(c);
     const security = await import('../services/security');
     await security.addBannedWord(word, severity ?? 'blocked', userId);
     return c.json({ words: await security.listBannedWords() }, 201);
@@ -2123,7 +2171,7 @@ adminRouter.delete('/security/words/:word', async (c) => {
 
 adminRouter.get('/security/config', async (c) => {
   const security = await import('../services/security');
-  return c.json({ config: await security.getConfig() });
+  return c.json({ config: await security.readConfig() });
 });
 
 const securityConfigPatch = z.object({
@@ -2135,6 +2183,7 @@ const securityConfigPatch = z.object({
 });
 
 adminRouter.patch('/security/config', validate('json', securityConfigPatch), async (c) => {
+  await mustStillBeAdmin(c);
   const security = await import('../services/security');
   return c.json({ config: await security.updateConfig(c.req.valid('json')) });
 });

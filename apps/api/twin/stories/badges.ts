@@ -130,9 +130,9 @@ function career(world: World, town: Town, who: Person, less: number): void {
 
 const YEAR = 365.25 * DAY;
 const LOOKS = { avatar_url: '/cdn/avatars/x.webp', banner_url: '/cdn/banners/x.webp', bio: 'I am here', tag_label: 'ace', avatar_decoration: 'ring', totp_enabled: true };
-const stars = new WeakMap<World, Record<'does' | 'nearly' | 'silent' | 'fresh' | 'older' | 'before', Person>>();
+export const stars = new WeakMap<World, Record<'does' | 'nearly' | 'silent' | 'fresh' | 'older' | 'before', Person>>();
 
-function heaven(world: World, town: Town): void {
+export function heaven(world: World, town: Town): void {
   const seeded = { achievements_seeded: true, achievements_catalog: 1, achievements_public: true };
   const made = {
     does: world.person('does', { created_at: world.at(-3 * YEAR - DAY), ...LOOKS, ...seeded }),

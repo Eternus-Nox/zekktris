@@ -147,6 +147,19 @@ export async function holdMembership(tx: Tx, guildId: bigint, userId: bigint): P
   );
 }
 
+/** The bots of theirs that are in a server: what those hear in it goes to them.
+ *  Each account before its membership, as when a bot is deleted. */
+export async function botsIn(tx: Tx, guildId: bigint, ownerId: bigint): Promise<bigint[]> {
+  const bots = await tx
+    .select({ id: schema.users.id })
+    .from(schema.guildMembers)
+    .innerJoin(schema.users, eq(schema.users.id, schema.guildMembers.userId))
+    .where(and(eq(schema.guildMembers.guildId, guildId), eq(schema.users.botOwnerId, ownerId)))
+    .orderBy(asc(schema.users.id))
+    .for('key share', { of: schema.users });
+  return bots.map((bot) => bot.id);
+}
+
 export async function getMember(guildId: bigint, userId: bigint) {
   const row = await db
     .select()

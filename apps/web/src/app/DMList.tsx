@@ -28,7 +28,6 @@ import { useGoneMessages, withoutGone } from '../lib/useGoneMessages';
 import { isPetNotice, petNoticeLine, petNoticePeer } from '../lib/zekkPet';
 import { ZekkPetArt } from '../lib/ZekkPetArt';
 import { pokeVerb } from '../lib/pendingPokes';
-import { PokesStrip } from './Pokes';
 
 export function DMList({ activeChannelId }: { activeChannelId: string | undefined }) {
   // Granular subscriptions (was `useAppState()`). Only the DM list + loaded
@@ -114,9 +113,6 @@ export function DMList({ activeChannelId }: { activeChannelId: string | undefine
         <DMSearch onClose={() => setSearching(false)} />
       ) : (
         <nav className="flex-1 overflow-y-auto scrollbar-thin pb-2">
-          {/* Pokes waiting for an answer, above the conversations (Pokes.tsx;
-              nothing while none are). */}
-          <PokesStrip />
           {/* 'Direct Messages' title now lives directly above the
               conversation list, with the search toggle beside it. */}
           <div className="px-4 pt-3 pb-1 flex items-center justify-between gap-2">
@@ -510,7 +506,31 @@ function DMRow({ channel, active }: { channel: Channel; active: boolean }) {
             aria-hidden
             className={`absolute bottom-0 right-0 w-[11px] h-[11px] rounded-full border-2 border-bg-2 ${dot}`}
           />
-          {channel.e2eeEnabled && (
+          {/* The poke waiting for an answer here (state.pendingPokes), in the
+              lock's place and larger than it, until it is answered or
+              dismissed. Pops in with the accent (the look of the Home tile's
+              badge, GuildList), and is quiet once seen. In a muted DM too: the
+              one quiet trace a muted DM gets. As on iOS. */}
+          {poke && (
+            <span
+              key={poke.id || poke.createdAt}
+              role="img"
+              aria-label={`${pokeVerb(poke.pokeType)} ${poke.emoji}`}
+              title={pokeVerb(poke.pokeType).replace(/^./, (c) => c.toUpperCase())}
+              className={`absolute -top-[5px] -right-[6px] w-[20px] h-[20px] rounded-full bg-bg-2 ${
+                poke.seen ? '' : 'animate-[zk-poke-pop_220ms_ease-out]'
+              }`}
+            >
+              <span
+                className={`absolute inset-0 rounded-full flex items-center justify-center text-[11px] leading-none border ${
+                  poke.seen || muted ? 'bg-bg-3 border-ink-3/50' : 'bg-accent/25 border-accent/60'
+                }`}
+              >
+                {poke.emoji}
+              </span>
+            </span>
+          )}
+          {channel.e2eeEnabled && !poke && (
             // End-to-end encrypted indicator — moved here (upper-right of
             // the DM's profile picture) from the per-message + header
             // positions, so it's a single quiet badge per conversation.
@@ -567,27 +587,6 @@ function DMRow({ channel, active }: { channel: Channel; active: boolean }) {
             DMRow renders muted conversations identically to unmuted ones
             (mute only changes what notifies, not how the row looks). */}
         <span className="flex-1" />
-        {/* The poke waiting for an answer here (state.pendingPokes). Sits
-            before the unread indicators because it is the more specific
-            signal: an unread dot says "something happened", this says what.
-            It stays until answered or dismissed (on servers that keep
-            pending pokes; older ones clear it on open), popping in while
-            unseen and sitting still once seen. Shown in a muted DM too — the
-            one quiet trace a muted DM gets. Accent-tinted (15% fill, 45%
-            stroke), matching iOS DMRow: it marks an event, not a state with
-            a fixed colour. */}
-        {poke && (
-          <span
-            key={poke.id || poke.createdAt}
-            aria-label={`${pokeVerb(poke.pokeType)} ${poke.emoji}`}
-            title={pokeVerb(poke.pokeType).replace(/^./, (c) => c.toUpperCase())}
-            className={`text-[0.8rem] leading-none rounded-full bg-accent/15 border border-accent/45 px-1.5 py-1 shrink-0 ${
-              poke.seen ? '' : 'animate-[zk-poke-pop_220ms_ease-out]'
-            }`}
-          >
-            {poke.emoji}
-          </span>
-        )}
         {/* Mention pill and unread dot follow the theme like the channel
             rows (ChannelList): accent→accent-2 gradient with a bg-0 count,
             and a solid accent dot. */}

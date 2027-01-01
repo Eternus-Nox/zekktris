@@ -195,13 +195,13 @@ const notAnyMore: Story = {
     const { soon, then, gone, ended, last } = all as Record<'soon' | 'then' | 'gone' | 'ended' | 'last', Device>;
     // Is over between the two.
     await refresh(twin, soon);
-    await change(`UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = ${soon.session}`);
+    await change(`UPDATE sessions SET expires_at = '${world.at(-1000)}' WHERE id = ${soon.session}`);
     await refresh(twin, soon);
     // Was banned between the two.
     await refresh(twin, then);
     await change(`UPDATE users SET banned_at = now() WHERE id = ${then.id}`);
     await refresh(twin, then);
-    await change(`UPDATE users SET banned_until = now() - interval '1 second' WHERE id = ${then.id}`);
+    await change(`UPDATE users SET banned_until = '${world.at(-1000)}' WHERE id = ${then.id}`);
     await refresh(twin, then);
     await refresh(twin, gone);
     await change(`UPDATE users SET deleted_at = now() WHERE id = ${gone.id}`);
@@ -213,7 +213,7 @@ const notAnyMore: Story = {
     // Stolen, though its time is over.
     await refresh(twin, last);
     await renewedAgo(twin, last, 500);
-    await change(`UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = ${last.session}`);
+    await change(`UPDATE sessions SET expires_at = '${world.at(-1000)}' WHERE id = ${last.session}`);
     await refresh(twin, last);
   },
 };

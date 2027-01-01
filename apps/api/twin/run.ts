@@ -14,13 +14,16 @@ const { values: options } = parseArgs({
   options: {
     a: { type: 'string', default: '.' },
     b: { type: 'string', default: '.' },
+    'a-env': { type: 'string', multiple: true, default: [] },
     'b-env': { type: 'string', multiple: true, default: [] },
     only: { type: 'string', default: '' },
     cover: { type: 'string', multiple: true, default: [] },
     show: { type: 'string', default: '20' },
     first: { type: 'boolean', default: false },
     tally: { type: 'boolean', default: false },
+    alone: { type: 'boolean', default: false },
     mixed: { type: 'string' },
+    'as-bots': { type: 'boolean', default: false },
   },
 });
 
@@ -28,7 +31,9 @@ const secret = randomBytes(32).toString('hex');
 const env: Record<string, string> = {
   NODE_ENV: 'production',
   PUBLIC_URL: 'https://twin.test',
-  LOG_LEVEL: 'warn',
+  // See post-office.ts.
+  LIVEKIT_HTTP_URL: 'http://{livekit}',
+  LOG_LEVEL: 'info',
   TRUST_PROXY: 'true',
   // Events leave through Redis, where they can be seen.
   GATEWAY: 'gateway',
@@ -57,13 +62,17 @@ for (const file of (await readdir(join(import.meta.dirname, 'stories'))).sort())
 const now = Date.now();
 const folder = await mkdtemp(join(tmpdir(), 'zk-twin-'));
 const comparison = new Comparison(now);
-const program = (dir: string, more: string[] = []): Program => ({
-  dir: resolve(dir),
-  env: Object.fromEntries(more.map((pair) => pair.split(/=(.*)/s).slice(0, 2) as [string, string])),
-});
+const program = (dir: string, more: string[]): Program => {
+  const env = Object.fromEntries(more.map((pair) => pair.split(/=(.*)/s).slice(0, 2) as [string, string]));
+  // Without Node behind it, all of it is Rust.
+  return { dir: resolve(dir), env: env.NODE_ADDRESS === 'none' ? { RUST_AREAS: 'all', RUST_JOBS: 'all', ...env } : env };
+};
 const place = { admin, template: process.env.TWIN_TEMPLATE ?? 'zk_tpl' };
-const a = await Side.create('A', program(options.a), folder, place);
-const b = await Side.create('B', program(options.b, options['b-env']), folder, place);
+const a = await Side.create('A', program(options.a, options['a-env']), folder, place);
+const b = await Side.create('B', program(options.b, [...(options.alone ? ['NODE_ADDRESS=none'] : []), ...options['b-env']]), folder, place);
+// Some answers say where something lies, or answers.
+comparison.bind(a.host, b.host);
+comparison.bind(a.office.livekitAddress, b.office.livekitAddress);
 let failed = 0;
 try {
   const covered = join(folder, 'coverage');
@@ -80,13 +89,16 @@ try {
       await Promise.all([a.start(its, options.cover.length ? covered : undefined), b.start(its)]);
       settings = wanted;
     }
-    const world = new World(now, i + 1, secret);
+    const world = new World(now, i + 1, secret, options['as-bots']);
     const twin = new Twin({ a, b }, comparison, world, town(world), options);
     story.more?.(world, twin.town);
     await Promise.all([a.insert(world), b.insert(world)]);
     const began = Date.now();
     await story.tell(twin).catch((why: unknown) => {
-      if (!(why instanceof Enough)) throw why;
+      if (why instanceof Enough) return;
+      // A bot may not do all that a story is about, and then it can't go on.
+      if (!options['as-bots']) throw why;
+      console.log(`no bot can go on after request ${twin.requests} of ${story.name}: ${String(why).split('\n')[0]}`);
     });
     const { found, requests } = twin;
     failed += found.length;

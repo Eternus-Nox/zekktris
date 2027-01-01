@@ -31,6 +31,7 @@ import { copyText } from '../lib/clipboard';
 import { Plus, Trash, Copy, Edit } from '../lib/icons';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
+import { GUIDES } from '../lib/sourceCode';
 
 interface Props {
   channel: Channel;
@@ -106,7 +107,10 @@ export function ChannelWebhooksTab({ channel }: Props) {
         <p className="text-xs text-ink-3 leading-relaxed flex-1">
           Webhooks let external services post messages to this channel without a user account.
           Each webhook has a unique URL — keep it secret. Compatible with the standard Discord
-          webhook payload (content / username / avatar_url).
+          webhook payload (content / username / avatar_url).{' '}
+          <a href={GUIDES.webhooks} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">
+            How to use one
+          </a>
         </p>
         <button
           type="button"

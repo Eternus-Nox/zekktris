@@ -316,7 +316,7 @@ export async function hasVoipTokens(userId: bigint): Promise<boolean> {
  */
 export async function sendVoipToUser(
   userId: bigint,
-  data: { channelId: string; callerName: string },
+  data: { channelId: string; callerName: string; declineToken?: string },
 ): Promise<number> {
   if (!(await initApns())) return 0;
   const rows = await db

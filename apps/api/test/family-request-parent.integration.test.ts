@@ -450,16 +450,17 @@ describe.runIf(dbReady)('guardian invites by email (integration)', () => {
     expect(mine.supervisedBy.map((u) => u.id)).toEqual([String(parent.id)]);
   });
 
-  it('the guardian that a child has already hears at once of another one', async () => {
+  it('everybody hears at once of a second guardian to whom the first one says yes', async () => {
     for (const asks of ['child', 'guardian']) {
       const [child, first, second] = [await minor(), await adult(), await adult()];
       await invite(child, first.email);
       if (asks === 'child') await invite(child, second.email);
       else await call(second.id, 'POST', '/family/links', { username: `u_${child}` });
       await accept(first.id, child);
+      await (asks === 'child' ? accept(second.id, child) : call(child, 'POST', `/family/links/${second.id}/accept`));
       const heard: PublishedEvent[] = [];
       const stop = eventBus().subscribe((event) => void heard.push(event));
-      const yes = asks === 'child' ? await accept(second.id, child) : await call(child, 'POST', `/family/links/${second.id}/accept`);
+      const yes = await call(first.id, 'POST', `/family/children/${child}/guardians/${second.id}/accept`);
       stop();
       expect(yes.status).toBe(200);
       // Each of them hears what holds for themselves, and nothing of the others.

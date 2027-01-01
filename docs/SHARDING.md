@@ -58,9 +58,10 @@ A replica only sees its own sockets, so:
 
 - Each replica publishes a per-user summary into the Redis hash
   `zekktris:presence:u:<userId>`: field = the replica's cluster instance id,
-  value = `{l: live connections, a: active connections, t: timestamp}` (plus
-  `h` / `ha` for a held device, below; `r` / `hr`, the same counts leaving
-  out pre-update clients that could have set an automatic away; and `g`,
+  value = `{l: live connections, a: those in use, t: timestamp}` (plus `w`,
+  those away, which means on the screen but untouched; `h` for a held user,
+  below; `r`, those in use without pre-update clients that could have set an
+  automatic away; and `g`,
   connections of those, counting one still in its resume window — such an
   away makes only the other devices count, and ends once none of those old
   clients is about while another device is in use, or when one of them
@@ -73,14 +74,13 @@ A replica only sees its own sockets, so:
   writes it on every recompute
   (connect, `PRESENCE_UPDATE` op, a socket closing, a status change) and
   refreshes all of its entries from a heartbeat every 15 s.
-- When a user's last socket on a replica closes, that replica holds the
-  device as connected through the full-disconnect grace (the 45 s
-  voice-eviction window), so no replica offlines them early. For the first
-  5 s (the close grace) the held device still counts with its last activity;
-  after that it is settled (`h`: settled holds, `ha`: how many were active):
-  it keeps the user from reading offline, but counts as in use only when held
-  devices are all that is left anywhere. So the phone leaving while the Mac
-  sits idle on another replica reads idle after 5 s, as on one replica.
+- A device that closes, or is used less than before, counts as it was for 10 s
+  more (the close grace), in this replica's own entry. So the phone leaving
+  while the Mac sits idle on another replica reads idle after 10 s, as on one
+  replica, and a reload or a change of network is seen by nobody.
+- When a user's last socket on a replica closes, they may still be in a call.
+  Until that is decided (45 s and more) the entry stays, with `h: 1`. It
+  keeps nobody online.
 - A recompute sums every field whose timestamp is under 45 s old (three
   missed heartbeats) and writes the result with a compare-and-set. The
   compare-and-set alone can't order two replicas — one holding an older

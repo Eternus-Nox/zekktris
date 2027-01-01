@@ -79,14 +79,14 @@ export abstract class BaseClient {
 
   /** `active: null` leaves the activity out, like an app from before devices
    *  reported it. */
-  identify(token: string, active: boolean | null = true): void {
+  identify(token: string, active: InUse = true): void {
     this.token = token;
     this.replaying = false;
     const { properties } = DEVICES[this.device];
     this.send({ op: 2, d: { token, properties, ...presence(active) } });
   }
 
-  resume(token: string, sessionId: string, seq: number, active: boolean | null = true): void {
+  resume(token: string, sessionId: string, seq: number, active: InUse = true): void {
     this.token = token;
     this.seq = seq;
     this.replaying = true;
@@ -192,7 +192,15 @@ export abstract class BaseClient {
   }
 }
 
-const presence = (active: boolean | null) => (active === null ? {} : { presence: { active } });
+/** Whether a device is in use. 'away' is on the screen, but untouched for some
+ *  minutes; false is not there at all, in a pocket; null says nothing. */
+export type InUse = boolean | 'away' | null;
+
+/** As an app says it. */
+export const activity = (active: InUse) =>
+  active === 'away' ? { active: false, away: true } : { active };
+
+const presence = (active: InUse) => (active === null ? {} : { presence: activity(active) });
 
 function matches(d: any, match: Match): boolean {
   if (typeof match === 'function') return match(d);

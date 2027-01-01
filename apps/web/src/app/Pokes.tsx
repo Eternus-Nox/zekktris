@@ -6,19 +6,19 @@
  * servers with features.poke_state; older ones keep a poke only until the DM
  * is opened, as before). This file holds the pieces that show it:
  *
- *   - PokesStrip: atop the DM list, above "Direct Messages". One row per DM
- *     with a pending poke, newest first — emoji · name · verb · age ·
- *     [poke back] · [×] — and more than two collapse behind "+N more".
- *   - PokeInboxSection: the same rows at the top of the Mentions inbox (its
- *     Clear all leaves them alone: a poke is answered, not read).
+ *   - PokeInboxSection: at the top of the Mentions inbox, one row per DM with
+ *     a pending poke, newest first — emoji · name · verb · age · [poke back] ·
+ *     [×]. The inbox's Clear all leaves them alone: a poke is answered, not
+ *     read.
  *   - PokePendingBar: the slim bar under a DM's header —
  *     "👉 Alice poked you · 2h  [Poke back] [×]".
  *
- * A muted DM stays out of the strip and the inbox (and the Home tile's
- * badge): the quiet pill on its row is all it gets. The poke-back chip
- * sends the same kind of poke back. Mirrors the iOS app's PokesStrip and
- * PokePendingBar; DMList's row pill, the dot on MessageView's poke button and
- * GuildList's Home badge read the same state.
+ * In the DM list a poke is only its emoji on the person's picture (DMList),
+ * and nothing stands above the list: the owner's wish. A muted DM stays out of
+ * the inbox (and the Home tile's badge): the quiet emoji on its row is all it
+ * gets. The poke-back chip sends the same kind of poke back. Mirrors the iOS
+ * app's PokeRow and PokePendingBar; DMList's emoji, the dot on MessageView's
+ * poke button and GuildList's Home badge read the same state.
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -29,9 +29,6 @@ import { pokeAge, pokeExpired, pokeRows, pokeVerb, type PokeRow } from '../lib/p
 import { isChannelMuted, useAppStateSelector } from '../state/AppState';
 import { useToasts } from '../state/Toasts';
 import { barHoldsFocus } from './ZekkPet';
-
-/** How many rows the strip shows before "+N more" (the iOS strip's two). */
-const STRIP_ROWS = 2;
 
 /** The clock the ages ("4m", "2h") are read against. Ticks every 30 s, and
  *  only while there is something to show. */
@@ -46,7 +43,7 @@ function useNow(active: boolean): number {
   return now;
 }
 
-/** The rows for the strip and the inbox (lib/pendingPokes pokeRows). */
+/** The rows for the inbox (lib/pendingPokes pokeRows). */
 function usePokeRows(): { rows: PokeRow[]; now: number } {
   const pending = useAppStateSelector((v) => v.state.pendingPokes);
   const dmChannels = useAppStateSelector((v) => v.state.dmChannels);
@@ -149,40 +146,8 @@ function PokeRowItem({ row, now }: { row: PokeRow; now: number }) {
   );
 }
 
-/** The pokes strip atop the DM list. Renders nothing while nothing is
- *  pending. */
-export function PokesStrip() {
-  const { rows, now } = usePokeRows();
-  const [expanded, setExpanded] = useState(false);
-  if (rows.length === 0) return null;
-  const shown = expanded ? rows : rows.slice(0, STRIP_ROWS);
-  const more = rows.length - STRIP_ROWS;
-  return (
-    <section
-      aria-label="Pokes waiting for you"
-      className="mx-2 mt-3 rounded-lg border border-accent/30 bg-accent/[0.07] p-1"
-    >
-      <ul className="space-y-0.5">
-        {shown.map((r) => (
-          <PokeRowItem key={r.channelId} row={r} now={now} />
-        ))}
-      </ul>
-      {more > 0 && (
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          className="w-full px-2 pt-1 pb-0.5 text-left text-[11px] font-medium text-accent hover:text-ink-1 transition-colors"
-          aria-expanded={expanded}
-        >
-          {expanded ? 'Show less' : `+${more} more`}
-        </button>
-      )}
-    </section>
-  );
-}
-
 /** The Pokes section at the top of the Mentions inbox: every pending poke,
- *  newest first, in the strip's rows. */
+ *  newest first. */
 export function PokeInboxSection() {
   const { rows, now } = usePokeRows();
   if (rows.length === 0) return null;

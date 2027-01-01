@@ -34,16 +34,22 @@ export interface MigrationResult {
  */
 export async function runMigrations(databaseUrl: string): Promise<MigrationResult> {
   const start = Date.now();
-  // Migrations use a separate, single-connection client so they don't tie
-  // up the application pool. We close it explicitly in `finally`.
+  // Migrations use separate clients so they don't tie up the application
+  // pool. We close them explicitly in `finally`.
   const client = postgres(databaseUrl, { max: 1 });
+  const turn = postgres(databaseUrl, { max: 1 });
   try {
-    const db = drizzle(client);
-    await migrate(db, {
-      migrationsFolder: new URL('../migrations', import.meta.url).pathname,
+    await turn.begin(async (tx) => {
+      // One at a time, zk-server included (rust/crates/zk-core/src/migrations.rs):
+      // the second then finds everything done. Drizzle reads what is done before
+      // its transaction begins, so the lock is held by another one.
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended('migrations', 0))`;
+      await migrate(drizzle(client), {
+        migrationsFolder: new URL('../migrations', import.meta.url).pathname,
+      });
     });
     return { durationMs: Date.now() - start };
   } finally {
-    await client.end({ timeout: 5 });
+    await Promise.all([client.end({ timeout: 5 }), turn.end({ timeout: 5 })]);
   }
 }

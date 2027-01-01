@@ -29,6 +29,7 @@ import { signAccessToken } from '../src/auth/tokens';
 import { createUser, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
 import { env } from '../src/env';
+import { setSetting } from '../src/services/instanceSettings';
 import * as monetization from '../src/services/monetization';
 import { saveUploadedFile } from '../src/services/uploads';
 
@@ -117,6 +118,18 @@ describe.runIf(dbReady)('admin-configurable monetization', () => {
     // Auth required — no token → 401.
     const anon = await app.request('/api/v1/instance/monetization');
     expect(anon.status).toBe(401);
+  });
+
+  it('GET /instance/monetization shows at once what another server has set', async () => {
+    const token = await tokenFor(await createUser());
+    const cap = async () => {
+      const res = await req('GET', '/api/v1/instance/monetization', token);
+      return ((await res.json()) as { config: monetization.MonetizationConfig }).config.uploadCapsMb.free;
+    };
+    const before = await cap();
+    await setSetting('upload.cap_mb.free', '7');
+    expect([before, await cap()]).toEqual([null, 7]);
+    await purgeMonetizationSettings();
   });
 
   it('PUT /admin/monetization (admin) persists a partial patch, audits, and GET reflects it', async () => {

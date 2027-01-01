@@ -42,6 +42,9 @@ const RANDOM: Record<string, RegExp> = {
   /** Of the second factor, and by which a bot sees that an event is from here. */
   secret: /^([A-Z2-7]{32}|zkbsec_[0-9a-f]{48})$/,
   recoveryCodes: /^([A-Z2-7]{4}-){3}[A-Z2-7]{4}$/,
+  /** What a passkey signs, and where it waits until then. */
+  challenge: /^[\w-]{43}$/,
+  challengeId: /^[\w-]{24}$/,
 };
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 /** What the servers keep of such a value, and look for. */
@@ -54,7 +57,9 @@ const KEPT: Record<string, (value: string) => string[]> = {
 /** Numbers that depend on when a request came in, and by how much. */
 const RUNNING: Record<string, number> = {
   iat: 3, nbf: 3, exp: 3, uptimeSeconds: 60, retryAfterMs: 3000, retryAfterSeconds: 3, 'retry-after': 3, timestamp: 3, expiresIn: 1, createdAt: 3000, expiresAt: 3000, remainingMs: 3000,
-  total_seconds: 3, durationMs: 3000, 'apns-expiration': 3,
+  total_seconds: 3, durationMs: 3000, 'apns-expiration': 3, ageSec: 3, tookMs: 500, mtimeMs: 3000,
+  // Which of the programs it was, and how long something took it.
+  workerId: 1023, latencyMs: 1000, elapsedMs: 5000, zekktris_uptime_seconds: 60, zekktris_db_latency_ms: 1000,
 };
 /** The pass that goes with a letter: each program makes one when it needs the
  *  first, and keeps it. */
@@ -69,6 +74,8 @@ const FRAMING = ['content-length', 'transfer-encoding', 'x-request-id'];
 const ID = /^\d{15,20}$/;
 const FILE = /^\/cdn\/(\d+)\/([\w-]{22})\/([^/]+)$/;
 const TIME = /^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d(:?\d\d)?)$/;
+/** The same, somewhere in a text. */
+const MOMENT = /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/;
 const COOKIE = /^zekktris_refresh=([^;]+)(;.*)$/;
 /** In Redis: a refresh token under seal, and when a device may ask again. */
 const SEALED = /^v=[A-Za-z0-9+/]+=*$/;
@@ -80,10 +87,13 @@ export class Comparison {
   private readonly toA = new Map<string, string>();
   private differences: string[] = [];
   private sentAt = { a: 0, b: 0 };
+  /** One of them took so much longer: what it did last it did later. */
+  private longer = 0;
   /** For each place with a time: how often it had no more than milliseconds in
    *  one of them alone, and how often it had more in both. */
   private readonly coarse = new Map<string, { a: number; b: number; neither: number }>();
-  /** The rows of one statement have one time between them, which counts once. */
+  /** The rows of one transaction have one time between them, which counts once,
+   *  also where the other one writes each by itself. */
   private readonly timed = new Set<string>();
 
   /** Ids and times from here on were made by the servers. */
@@ -93,21 +103,23 @@ export class Comparison {
     this.since = since;
   }
 
-  /** A text for A as B has to get it. */
+  /** A text for A as B has to get it. (A checksum can begin with digits alone.) */
   forB(text: string): string {
-    let translated = text.replace(/\d{15,20}/g, (id) => this.toB.get(id) ?? id);
+    let translated = text.replace(/\d{15,20}(?![\da-f])/g, (id) => this.toB.get(id) ?? id);
     for (const [a, b] of this.toB) if (!ID.test(a) && translated.includes(a)) translated = translated.replaceAll(a, b);
     return translated;
   }
 
-  answers(a: Answer, b: Answer, sentAt: { a: number; b: number }): string[] {
+  /** `inPieces`: B may send it before it knows how long it gets. */
+  answers(a: Answer, b: Answer, sentAt: { a: number; b: number }, inPieces = false): string[] {
     this.sentAt = sentAt;
+    this.longer = Math.abs(a.ms - b.ms);
     this.differences = [];
     this.leaf(a.status, b.status, 'status');
     const names = new Set([...Object.keys(a.headers), ...Object.keys(b.headers)]);
     for (const name of names) if (!NOT_COMPARED.has(name)) this.header(name, a.headers[name], b.headers[name]);
     // Nothing can be sent as no bytes, or as no pieces.
-    const framing = a.body.length || b.body.length ? FRAMING : ['x-request-id'];
+    const framing = !inPieces && (a.body.length || b.body.length) ? FRAMING : ['x-request-id'];
     for (const name of framing) this.leaf(name in a.headers, name in b.headers, `has a header ${name}`);
     if (b.ms > a.ms + 500) this.differ('time', `${Math.round(a.ms)} ms`, `${Math.round(b.ms)} ms`);
     if (a.json !== undefined && b.json !== undefined) this.compare(a.json, b.json, 'body');
@@ -126,6 +138,7 @@ export class Comparison {
     if (a.complaints.length !== b.complaints.length) {
       this.differ('errors in the log', a.complaints.join('\n'), b.complaints.join('\n'));
     }
+    if (a.telltales.length + b.telltales.length > 0) this.differ('what no log may say', a.telltales.join('\n'), b.telltales.join('\n'));
     return this.differences;
   }
 
@@ -167,12 +180,14 @@ export class Comparison {
       if (this.sameText(a, b, key, path)) return;
     } else if (a === b) return;
     const slack = PASS.test(path) ? RUNNING[key]! + (Date.now() - this.since) / 1000 : RUNNING[key];
-    if (slack !== undefined && a !== undefined && b !== undefined && Math.abs(Number(a) - Number(b)) <= slack) return;
+    if (slack !== undefined && a != null && b != null && Math.abs(Number(a) - Number(b)) <= slack) return;
     this.differ(path, a, b);
   }
 
   private sameText(a: string, b: string, key: string, path: string): boolean {
     if (ID.test(a) && ID.test(b) && this.isNew(a) && this.isNew(b)) return this.bind(a, b);
+    // How far something is done, which is some time before now.
+    if (ID.test(a) && ID.test(b) && path.endsWith('instance_settings.value')) return Math.abs(madeAt(a) - madeAt(b)) < SLOW_MS;
     if (TIME.test(a) && TIME.test(b)) return this.sameTime(a, b, path);
     if (a === b) return true;
     if (this.toB.get(a) === b || this.forB(a) === b) return true;
@@ -186,9 +201,12 @@ export class Comparison {
       const parts = ['id', 'the key of a file', 'name'];
       return parts.every((part, i) => this.sameText(fileA[i + 1]!, fileB[i + 1]!, part, path));
     }
+    const [momentA, momentB] = [MOMENT.exec(a)?.[0], MOMENT.exec(b)?.[0]];
+    if (momentA && momentB) return a.replace(momentA, '') === b.replace(momentB, '') && this.sameTime(momentA, momentB, path);
     const kind = RANDOM[key];
     if (!kind?.test(a) || !kind.test(b) || a.length !== b.length || kind.exec(a)!.groups?.same !== kind.exec(b)!.groups?.same) return false;
-    if (a.startsWith('eyJ') || key === 'declineToken') {
+    // What is only random can begin like a token, too.
+    if (/^eyJ.*\./.test(a) || key === 'declineToken') {
       // Two of the same second are one text, for which the other may have two.
       this.toB.set(a, b);
       // Nobody here goes into a call, where a wrong one would be noticed.
@@ -216,24 +234,23 @@ export class Comparison {
     const place = path.replace(/\[\d+\]/g, '');
     const times = this.coarse.get(place) ?? { a: 0, b: 0, neither: 0 };
     this.coarse.set(place, times);
-    const both = `${place} ${a} ${b}`;
-    if (this.timed.has(both)) {
-      // Counted already.
-    } else if (!isCoarse(a) && !isCoarse(b)) times.neither++;
-    else if (!isCoarse(b)) times.a++;
-    else if (!isCoarse(a)) times.b++;
-    this.timed.add(both);
-    return Math.abs(ta - this.sentAt.a - (tb - this.sentAt.b)) < SLOW_MS;
+    const [inA, inB] = [`${place} A ${a}`, `${place} B ${b}`];
+    if (!isCoarse(a) && !isCoarse(b)) times.neither += this.timed.has(inA) && this.timed.has(inB) ? 0 : 1;
+    else if (!isCoarse(b)) times.a += this.timed.has(inA) ? 0 : 1;
+    else if (!isCoarse(a)) times.b += this.timed.has(inB) ? 0 : 1;
+    this.timed.add(inA).add(inB);
+    return Math.abs(ta - this.sentAt.a - (tb - this.sentAt.b)) < SLOW_MS + this.longer;
   }
 
   /** Made since the run began. (From later than now is none of theirs: a
    *  number that stands for something else.) */
   private isNew(id: string): boolean {
-    const at = Number(BigInt(id) >> TIMESTAMP_SHIFT) + SNOWFLAKE_EPOCH_MS;
-    return at >= this.since && at < Date.now() + SLOW_MS;
+    return madeAt(id) >= this.since && madeAt(id) < Date.now() + SLOW_MS;
   }
 
-  private bind(a: string, b: string): boolean {
+  /** From now on the one is where the other is. False: one of them had another
+   *  partner already. */
+  bind(a: string, b: string): boolean {
     if (this.toB.has(a) || this.toA.has(b)) return this.toB.get(a) === b;
     this.toB.set(a, b);
     this.toA.set(b, a);
@@ -289,6 +306,8 @@ export class Comparison {
     for (const [key, now] of left) this.differ(`redis ${key}`, undefined, now);
   }
 }
+
+const madeAt = (id: string) => Number(BigInt(id) >> TIMESTAMP_SHIFT) + SNOWFLAKE_EPOCH_MS;
 
 function isForLivekit(pass: string): boolean {
   const end = pass.lastIndexOf('.');

@@ -288,7 +288,7 @@ export function pokeExpired(p: PendingPoke, nowMs: number): boolean {
   return Number.isFinite(then) && nowMs - then >= POKE_PENDING_MS;
 }
 
-/** One line of the pokes strip (and the Mentions inbox's Pokes section). */
+/** One line of the Mentions inbox's Pokes section. */
 export interface PokeRow {
   channelId: string;
   poke: PendingPoke;

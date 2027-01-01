@@ -2,12 +2,11 @@
  * Passkeys: lib/cbor, lib/cose, lib/webauthn and the routes that use them.
  *
  * The known answers come from the standards, and from Chrome with its virtual
- * devices: what it sent, and the row that was stored for it when a package did
- * this work. Everything else is made by the device in software below, which
- * writes its own CBOR.
+ * devices (helpers/passkeyAnswers). Everything else is made by the device in
+ * software (helpers/passkeyDevice), which writes its own CBOR.
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
-import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 
 vi.hoisted(() => {
@@ -34,11 +33,11 @@ import { encryptField } from '../src/lib/fieldCrypto';
 import { generateSecret, totpCode } from '../src/services/twoFactor';
 import { probeDb, closeDb } from './db-available';
 import { meanwhile } from './helpers/meanwhile';
-
-const hex = (text: string): Buffer => Buffer.from(text, 'hex');
-const b64 = (bytes: Buffer | string): string => Buffer.from(bytes).toString('base64url');
-const unb64 = (text: string): Buffer => Buffer.from(text, 'base64url');
-const sha256 = (data: Buffer | string): Buffer => createHash('sha256').update(data).digest();
+import {
+  AT, b64, BE, BS, CHALLENGE, coseMap, Device, ED, hex, map, numbers, oddKey, sha256, toCbor, unb64, UP, USER, UV, withPart, wrongToAdd, wrongToSignIn,
+  type Said,
+} from './helpers/passkeyDevice';
+import { CBOR_EXAMPLES, CBOR_REFUSED, CHROME, SIGNATURES, W3C } from './helpers/passkeyAnswers';
 
 /** What became of it: 'taken', or the error's text. */
 function outcome(attempt: () => unknown): string {
@@ -61,168 +60,8 @@ async function onSite(publicUrl: string): Promise<typeof import('../src/lib/weba
   return lib;
 }
 
-/** Random numbers, the same ones for the same seed. */
-function numbers(seed: number) {
-  let a = seed;
-  const below = (n: number): number => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), a | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return Math.floor((((t ^ (t >>> 14)) >>> 0) / 2 ** 32) * n);
-  };
-  const bytes = (n: number): Buffer => Buffer.from(Array.from({ length: n }, () => below(256)));
-  return { below, bytes };
-}
 
-// ── A device in software ────────────────────────────────────────────────────
-
-type Label = number | string;
-type Labels = Map<Label, Cbor>;
-const map = (...entries: Array<[Label, Cbor]>): Labels => new Map(entries);
-
-function toCbor(item: Cbor): Buffer {
-  const head = (major: number, n: number): Buffer => {
-    const first = major << 5;
-    if (n < 24) return Buffer.from([first | n]);
-    if (n < 2 ** 8) return Buffer.from([first | 24, n]);
-    if (n < 2 ** 16) return Buffer.from([first | 25, n >> 8, n & 255]);
-    const long = Buffer.alloc(9);
-    long.writeBigUInt64BE(BigInt(n), 1);
-    if (n < 2 ** 32) return Buffer.concat([Buffer.from([first | 26]), long.subarray(5)]);
-    long[0] = first | 27;
-    return long;
-  };
-  if (typeof item === 'number') return item < 0 ? head(1, -1 - item) : head(0, item);
-  if (typeof item === 'boolean') return Buffer.from([item ? 0xf5 : 0xf4]);
-  if (Buffer.isBuffer(item)) return Buffer.concat([head(2, item.length), item]);
-  if (typeof item === 'string') {
-    return Buffer.concat([head(3, Buffer.byteLength(item)), Buffer.from(item)]);
-  }
-  if (Array.isArray(item)) return Buffer.concat([head(4, item.length), ...item.map(toCbor)]);
-  const members = [...item].flatMap(([key, value]) => [toCbor(key), toCbor(value)]);
-  return Buffer.concat([head(5, item.size), ...members]);
-}
-
-const [UP, UV, BE, BS, AT, ED] = [0x01, 0x04, 0x08, 0x10, 0x40, 0x80] as const;
-
-type Alg = -7 | -8 | -257;
-function newKeys(alg: Alg): { publicKey: KeyObject; privateKey: KeyObject } {
-  if (alg === -7) return generateKeyPairSync('ec', { namedCurve: 'P-256' });
-  if (alg === -8) return generateKeyPairSync('ed25519');
-  return generateKeyPairSync('rsa', { modulusLength: 2048 });
-}
-
-function coseMap(alg: number, publicKey: KeyObject): Labels {
-  const { x, y, n, e } = publicKey.export({ format: 'jwk' });
-  if (n && e) return map([1, 3], [3, alg], [-1, unb64(n)], [-2, unb64(e)]);
-  if (y) return map([1, 2], [3, alg], [-1, 1], [-2, unb64(x!)], [-3, unb64(y)]);
-  return map([1, 1], [3, alg], [-1, 6], [-2, unb64(x!)]);
-}
-
-const CHALLENGE = b64(Buffer.alloc(32, 0xc5));
-const USER = 1234567890123456789n;
-
-/** What a message says other than the right thing. */
-interface Said {
-  challenge?: string;
-  /** Members of the client data to add, or to put in place of the usual ones. */
-  client?: Record<string, unknown>;
-  /** The client data as a whole. */
-  clientData?: Buffer;
-  rpId?: string;
-  flags?: number;
-  counter?: number;
-  /** What follows the counter for a new passkey. */
-  passkey?: Buffer;
-  extensions?: Buffer;
-  /** The authenticator data as a whole. */
-  authData?: Buffer;
-  fmt?: Cbor;
-  statement?: Cbor;
-  /** Whose key signs it. */
-  by?: Device;
-}
-
-class Device {
-  readonly keys: ReturnType<typeof newKeys>;
-  constructor(
-    readonly alg: Alg,
-    readonly id: Buffer = randomBytes(32),
-  ) {
-    this.keys = newKeys(alg);
-  }
-  get key(): Buffer {
-    return toCbor(coseMap(this.alg, this.keys.publicKey));
-  }
-  sign(data: Buffer): Buffer {
-    return sign(this.alg === -8 ? null : 'sha256', data, this.keys.privateKey);
-  }
-  /** Model of the device, length of the ID, ID and key. */
-  passkey(other: { id?: Buffer; length?: number; key?: Buffer } = {}): Buffer {
-    const { id = this.id, key = this.key } = other;
-    const { length = id.length } = other;
-    const model = Buffer.alloc(16, 0xaa);
-    return Buffer.concat([model, Buffer.from([length >> 8, length & 255]), id, key]);
-  }
-  private say(type: string, said: Said, passkey: Buffer) {
-    const client = {
-      type,
-      challenge: said.challenge ?? CHALLENGE,
-      origin: 'https://chat.example',
-      crossOrigin: false,
-      ...said.client,
-    };
-    const clientData = said.clientData ?? Buffer.from(JSON.stringify(client));
-    const usual = UP | UV | (passkey.length > 0 ? AT : 0) | (said.extensions ? ED : 0);
-    const counter = Buffer.alloc(4);
-    counter.writeUInt32BE(said.counter ?? 0);
-    const authData =
-      said.authData ??
-      Buffer.concat([
-        sha256(said.rpId ?? 'chat.example'),
-        Buffer.from([said.flags ?? usual]),
-        counter,
-        passkey,
-        said.extensions ?? Buffer.alloc(0),
-      ]);
-    const signature = (said.by ?? this).sign(Buffer.concat([authData, sha256(clientData)]));
-    return { clientData, authData, signature };
-  }
-  private message(response: Record<string, unknown>) {
-    const id = b64(this.id);
-    return { id, rawId: id, type: 'public-key', response, clientExtensionResults: {} };
-  }
-  /** RegistrationResponseJSON. With `self` it signs the message with the new key. */
-  create(said: Said = {}, self = false) {
-    const passkey = said.passkey ?? this.passkey();
-    const { clientData, authData, signature } = this.say('webauthn.create', said, passkey);
-    const statement = self ? map(['alg', this.alg], ['sig', signature]) : map();
-    const attestation = map(
-      ['fmt', said.fmt ?? (self ? 'packed' : 'none')],
-      ['attStmt', said.statement ?? statement],
-      ['authData', authData],
-    );
-    return this.message({
-      clientDataJSON: b64(clientData),
-      attestationObject: b64(toCbor(attestation)),
-      transports: ['internal', 'hybrid'],
-    });
-  }
-  /** AuthenticationResponseJSON. */
-  get(said: Said = {}) {
-    const { clientData, authData, signature } = this.say('webauthn.get', said, Buffer.alloc(0));
-    return this.message({
-      clientDataJSON: b64(clientData),
-      authenticatorData: b64(authData),
-      signature: b64(signature),
-      userHandle: b64(USER.toString()),
-    });
-  }
-  /** Its row in the table. */
-  stored(counter = 0) {
-    return { userId: USER, credentialId: b64(this.id), publicKey: b64(this.key), counter };
-  }
-}
+// ── Devices in software ─────────────────────────────────────────────────────
 
 const es256 = new Device(-7);
 const eddsa = new Device(-8);
@@ -232,29 +71,8 @@ const DEVICES = [es256, eddsa, rs256];
 // ── CBOR ────────────────────────────────────────────────────────────────────
 
 describe('CBOR', () => {
-  // RFC 8949, appendix A, as far as passkeys go.
-  // prettier-ignore
-  const examples: Array<[string, Cbor]> = [
-    ['00', 0], ['0a', 10], ['17', 23], ['1818', 24], ['1864', 100], ['1903e8', 1000],
-    ['1a000f4240', 1000000], ['1b000000e8d4a51000', 1000000000000],
-    ['20', -1], ['29', -10], ['3863', -100], ['3903e7', -1000],
-    ['f4', false], ['f5', true],
-    ['40', hex('')], ['4401020304', hex('01020304')],
-    ['60', ''], ['6449455446', 'IETF'], ['62225c', '"\\'], ['63e6b0b4', '水'], ['64f0908591', '\u{10151}'],
-    ['80', []], ['8301820203820405', [1, [2, 3], [4, 5]]],
-    ['98190102030405060708090a0b0c0d0e0f101112131415161718181819', Array.from({ length: 25 }, (_, i) => i + 1)],
-    ['a0', map()], ['a201020304', map([1, 2], [3, 4])], ['a26161016162820203', map(['a', 1], ['b', [2, 3]])],
-    ['826161a161626163', ['a', map(['b', 'c'])]],
-    // The largest number that JavaScript holds exactly.
-    ['1b001fffffffffffff', Number.MAX_SAFE_INTEGER],
-    // 1 and "1" are two keys.
-    ['a20102613103', map([1, 2], ['1', 3])],
-    // A byte order mark is part of the text.
-    ['64efbbbf61', '\ufeffa'],
-  ];
-
   it('reads the examples of RFC 8949', () => {
-    for (const [bytes, value] of examples) {
+    for (const [bytes, value] of CBOR_EXAMPLES) {
       expect(decodeCbor(hex(bytes)), bytes).toEqual(value);
       expect(toCbor(value), bytes).toEqual(hex(bytes));
       // From the middle of something longer, and where that goes on.
@@ -264,30 +82,7 @@ describe('CBOR', () => {
   });
 
   it('refuses the rest, each for its reason', () => {
-    // prettier-ignore
-    const wrong: Record<string, string> = {
-      // Null, undefined, floating point, other simple values and tags.
-      'f6 f7 f90000 f93c00 fa47c35000 fb3ff199999999999a e0 f0 f8ff c11a514b67b0 c249010000000000000000 d818456449455446':
-        'CBOR: kind of item no passkey has',
-      // Above 2^53 - 1, as a number or as a length.
-      '1b0020000000000000 1bffffffffffffffff 3bffffffffffffffff 5b7fffffffffffffff':
-        'CBOR: number too large',
-      // The length to be found out on the way, or one that means nothing.
-      '5f42010243030405ff 7f657374726561646d696e67ff 9fff 9f018202039f0405ffff bf61610161629f0203ffff 1c 1d 1e 3f 5c 7d 9e bc':
-        'CBOR: no length',
-      '1800 1817 190018 1900ff 1a0000ffff 1b00000000ffffffff 3817 5800 580100 780161 980101 b8010203':
-        'CBOR: longer than needed',
-      // Most of these are in RFC 8949, appendix F.
-      '18 19 1a 1b 1901 1a0102 1b01020304050607 38 58 78 98 9a01ff00 b8 41 61 4401 5affffffff00 7affffffff00 81 818181 8200 a1 a20102 a100':
-        'CBOR: cut short',
-      'a201020103 a2616101616102 a3010203040102': 'CBOR: key twice',
-      // Bytes, true, an array and a map as keys.
-      'a1410102 a1f501 a18001 a1a001': 'CBOR: odd key',
-      '818181818100 8181818180 a101a101a101a101a10102 81a101818180': 'CBOR: too deep',
-      // More than a hundred.
-      '9865 b865 9affffffff bb001fffffffffffff': 'CBOR: too many items',
-    };
-    for (const [list, reason] of Object.entries(wrong)) {
+    for (const [list, reason] of Object.entries(CBOR_REFUSED)) {
       for (const bytes of list.split(' ')) {
         expectOf(() => readCbor(hex(bytes)), bytes).toBe(reason);
       }
@@ -330,30 +125,7 @@ describe('CBOR', () => {
 
 describe('public keys', () => {
   it('check the signatures of the standards', () => {
-    const claims =
-      'eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ';
-    // prettier-ignore
-    const known: Array<[Labels, Buffer, Buffer]> = [
-      // RFC 7515, appendix A.2.
-      [
-        map([1, 3], [3, -257], [-1, unb64('ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ')], [-2, unb64('AQAB')]),
-        Buffer.from(`eyJhbGciOiJSUzI1NiJ9.${claims}`),
-        unb64('cC4hiUPoj9Eetdgtv3hF80EGrhuB__dzERat0XF9g2VtQgr9PJbu3XOiZj5RZmh7AAuHIm4Bh-0Qc_lF5YKt_O8W2Fp5jujGbds9uJdbF9CUAr7t1dnZcAcQjbKBYNX4BAynRFdiuB--f_nZLgrnbyTyWzO75vRK5h6xBArLIARNPvkSjtQBMHlb1L07Qe7K0GarZRmB_eSN9383LcOLn6_dO--xi12jzDwusC-eOkHWEsqtFZESc6BfI7noOPqvhJ1phCnvWh6IeYI2w9QOYEUipUTI8np6LbgGY9Fs98rqVt5AXLIhWkWywlVmtVrBp0igcN_IoypGlUPQGe77Rw'),
-      ],
-      // RFC 7515, appendix A.3, its signature put into DER.
-      [
-        map([1, 2], [3, -7], [-1, 1], [-2, unb64('f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU')], [-3, unb64('x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0')]),
-        Buffer.from(`eyJhbGciOiJFUzI1NiJ9.${claims}`),
-        hex('304502200ed1215379636c483c2f7f155807d402a3b228033af97c7e17819ac3169ea665022100c50a07d38c3c70e5d8f12daf084a5480a66590c5f293509a8f3f7f8a83a354d5'),
-      ],
-      // RFC 8032, section 7.1, test 3.
-      [
-        map([1, 1], [3, -8], [-1, 6], [-2, hex('fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025')]),
-        hex('af82'),
-        hex('6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a'),
-      ],
-    ];
-    for (const [cose, data, signature] of known) {
+    for (const [cose, data, signature] of SIGNATURES) {
       const key = readCoseKey(toCbor(cose));
       expect(verifySignature(key, data, signature)).toBe(true);
       expect(verifySignature(key, Buffer.concat([data, hex('00')]), signature)).toBe(false);
@@ -382,14 +154,8 @@ describe('public keys', () => {
   });
 
   /** What becomes of a device's key with some labels set anew, or taken out. */
-  function changed(device: Device, ...changes: Array<[number, Cbor | null]>): string {
-    const key = coseMap(device.alg, device.keys.publicKey);
-    for (const [label, value] of changes) {
-      if (value === null) key.delete(label);
-      else key.set(label, value);
-    }
-    return outcome(() => readCoseKey(toCbor(key)));
-  }
+  const changed = (device: Device, ...changes: Array<[number, Cbor | null]>): string =>
+    outcome(() => readCoseKey(oddKey(device, changes)));
 
   it('are only of the kinds that are offered', () => {
     const NO = 'COSE key: not a kind that is offered';
@@ -486,7 +252,7 @@ describe('public keys', () => {
 // ── Options ─────────────────────────────────────────────────────────────────
 
 describe('options', () => {
-  it('for a new passkey are what every app has been getting', () => {
+  it('for a new passkey are what every app has been getting, and ask for a check of the person', () => {
     const user = { id: USER, username: 'ada', displayName: 'Ada L.' };
     const options = registrationOptions(user, [
       { credentialId: 'AQID', transports: '["internal","hybrid"]' },
@@ -511,7 +277,7 @@ describe('options', () => {
       ],
       authenticatorSelection: {
         residentKey: 'preferred',
-        userVerification: 'preferred',
+        userVerification: 'required',
         requireResidentKey: false,
       },
       extensions: { credProps: true },
@@ -534,100 +300,6 @@ describe('options', () => {
 });
 
 // ── What browsers and devices sent ──────────────────────────────────────────
-
-/** Test vectors of Web Authentication Level 3 (section 16): an ES256 passkey
-    without attestation, signing in with it, and one that signed for itself. */
-// prettier-ignore
-const W3C = {
-  none: {
-    challenge: '00c30fb78531c464d2b6771dab8d7b603c01162f2fa486bea70f283ae556e130',
-    id: 'f91f391db4c9b2fde0ea70189cba3fb63f579ba6122b33ad94ff3ec330084be4',
-    clientDataJSON: '7b2274797065223a22776562617574686e2e637265617465222c226368616c6c656e6765223a22414d4d507434557878475453746e63647134313759447742466938767049612d7077386f4f755657345441222c226f726967696e223a2268747470733a2f2f6578616d706c652e6f7267222c2263726f73734f726967696e223a66616c73652c22657874726144617461223a22636c69656e74446174614a534f4e206d617920626520657874656e6465642077697468206164646974696f6e616c206669656c647320696e20746865206675747572652c207375636820617320746869733a20426b5165446a646354427258426941774a544c4535513d3d227d',
-    attestationObject: 'a363666d74646e6f6e656761747453746d74a068617574684461746158a4bfabc37432958b063360d3ad6461c9c4735ae7f8edd46592a5e0f01452b2e4b559000000008446ccb9ab1db374750b2367ff6f3a1f0020f91f391db4c9b2fde0ea70189cba3fb63f579ba6122b33ad94ff3ec330084be4a5010203262001215820afefa16f97ca9b2d23eb86ccb64098d20db90856062eb249c33a9b672f26df61225820930a56b87a2fca66334b03458abf879717c12cc68ed73290af2e2664796b9220',
-  },
-  used: {
-    challenge: '39c0e7521417ba54d43e8dc95174f423dee9bf3cd804ff6d65c857c9abf4d408',
-    clientDataJSON: '7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a224f63446e55685158756c5455506f334a5558543049393770767a7a59425039745a63685879617630314167222c226f726967696e223a2268747470733a2f2f6578616d706c652e6f7267222c2263726f73734f726967696e223a66616c73657d',
-    authenticatorData: 'bfabc37432958b063360d3ad6461c9c4735ae7f8edd46592a5e0f01452b2e4b51900000000',
-    signature: '3046022100f50a4e2e4409249c4a853ba361282f09841df4dd4547a13a87780218deffcd380221008480ac0f0b93538174f575bf11a1dd5d78c6e486013f937295ea13653e331e87',
-  },
-  self: {
-    challenge: '7869c2b772d4b58eba9378cf8f29e26cf935aa77df0da89fa99c0bdc0a76f7e5',
-    id: '455ef34e2043a87db3d4afeb39bbcb6cc32df9347c789a865ecdca129cbef58c',
-    clientDataJSON: '7b2274797065223a22776562617574686e2e637265617465222c226368616c6c656e6765223a2265476e4374334c55745936366b336a506a796e6962506b31716e666644616966715a774c33417032392d55222c226f726967696e223a2268747470733a2f2f6578616d706c652e6f7267222c2263726f73734f726967696e223a66616c73652c22657874726144617461223a22636c69656e74446174614a534f4e206d617920626520657874656e6465642077697468206164646974696f6e616c206669656c647320696e20746865206675747572652c207375636820617320746869733a205539685458764b453255526b4d6e625f3078594856673d3d227d',
-    attestationObject: 'a363666d74667061636b65646761747453746d74a263616c67266373696758483046022100ae045923ded832b844cae4d5fc864277c0dc114ad713e271af0f0d371bd3ac540221009077a088ed51a673951ad3ba2673d5029bab65b64f4ea67b234321f86fcfac5d68617574684461746158a4bfabc37432958b063360d3ad6461c9c4735ae7f8edd46592a5e0f01452b2e4b55d00000000df850e09db6afbdfab51697791506cfc0020455ef34e2043a87db3d4afeb39bbcb6cc32df9347c789a865ecdca129cbef58ca5010203262001215820eb151c8176b225cc651559fecf07af450fd85802046656b34c18f6cf193843c5225820927b8aa427a2be1b8834d233a2d34f61f13bfd44119c325d5896e183fee484f2',
-  },
-};
-
-interface FromChrome {
-  /** What was stored for it before this module. */
-  row: {
-    credentialId: string;
-    publicKey: string;
-    counter: number;
-    transports: string[] | null;
-    backedUp: boolean;
-  };
-  made?: Record<string, string>;
-  /** Signing in with it. */
-  used?: Record<string, string>;
-}
-/** Chrome 159 with its virtual devices, on http://localhost:41973. */
-// prettier-ignore
-const CHROME: Record<string, FromChrome> = {
-  'one that is synced': {
-    row: { credentialId: 'FdFaBrYyCH_IPVfyMnkm8JZDQcmvhsnwCsyB5HKEoHQ', publicKey: 'pAEBAycgBiFYIHTXtXmdyGv72bMOHD6Lg_GRXlHc6vN8qPkHXT4GasO-', counter: 1, transports: ['internal'], backedUp: true },
-    made: {
-      challenge: 'XqeKdHi-Xm7uz7tUOnBWVMFu8bfZwzUp1ImcEAtO3mQ',
-      clientDataJSON: 'eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiWHFlS2RIaS1YbTd1ejd0VU9uQldWTUZ1OGJmWnd6VXAxSW1jRUF0TzNtUSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NDE5NzMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9',
-      attestationObject: 'o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViBSZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2NdAAAAAQECAwQFBgcIAQIDBAUGBwgAIBXRWga2Mgh_yD1X8jJ5JvCWQ0HJr4bJ8ArMgeRyhKB0pAEBAycgBiFYIHTXtXmdyGv72bMOHD6Lg_GRXlHc6vN8qPkHXT4GasO-',
-    },
-    used: {
-      challenge: 'VJ4audyRpXtcyaKwq3NZPPNvnXplv-xzWx4-ctG_Wso',
-      clientDataJSON: 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVko0YXVkeVJwWHRjeWFLd3EzTlpQUE52blhwbHYteHpXeDQtY3RHX1dzbyIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NDE5NzMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9',
-      authenticatorData: 'SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MdAAAAAg',
-      signature: 'R2oOSdCO0BvaiQUwuGxHIf0tdG6TpLbBlFvKNpzVaz7PLvKThXrm4EFPSU7fye0brlSX_xm04jdbc4Xsit7dAw',
-      userHandle: 'MTIzNDU2Nzg5MDEyMzQ1Njc4OQ',
-    },
-  },
-  // With extension data: credProtect.
-  'a security key': {
-    row: { credentialId: 'mtWDEUNlEYQ1zqdi1xdNtAH_3JfVPFXSsPLzzz0hhmU', publicKey: 'pAEBAycgBiFYICeQmXZF3I2UyiN20ggSgj4oShuE1R0ha9ifKRYAMqmC', counter: 1, transports: ['usb'], backedUp: false },
-    made: {
-      challenge: 'kZX1T_LXKLgjg1qh5URUqUzvNzbU8Ew89u5KtfQ6jLc',
-      clientDataJSON: 'eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoia1pYMVRfTFhLTGdqZzFxaDVVUlVxVXp2TnpiVThFdzg5dTVLdGZRNmpMYyIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NDE5NzMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9',
-      attestationObject: 'o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViPSZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2PFAAAAAQAAAAAAAAAAAAAAAAAAAAAAIJrVgxFDZRGENc6nYtcXTbQB_9yX1TxV0rDy8889IYZlpAEBAycgBiFYICeQmXZF3I2UyiN20ggSgj4oShuE1R0ha9ifKRYAMqmCoWtjcmVkUHJvdGVjdAI',
-    },
-    used: {
-      challenge: 'glKZqBWdgB2XREo9-8agPSa-BvQER5j6Q5hA-_5ZZ4w',
-      clientDataJSON: 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiZ2xLWnFCV2RnQjJYUkVvOS04YWdQU2EtQnZRRVI1ajZRNWhBLV81Wlo0dyIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NDE5NzMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9',
-      authenticatorData: 'SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAg',
-      signature: '5VZNEMsAulWL2qL_xHkySvMU-zPci653rmSxpZjvDhZjRNgfwEJ1v1EbszltuPoQ0GNfqnUNwmEJbTlJh2VmDA',
-      userHandle: 'MTIzNDU2Nzg5MDEyMzQ1Njc4OQ',
-    },
-  },
-  // ES256. It can't check who holds it.
-  'an old security key': {
-    row: { credentialId: 'gN7vQ6-ZTqvTCos2rjxlk8kSRorXohQKsSaKaWeCYws', publicKey: 'pQECAyYgASFYIPm2zZ0dOGP71iTyLoE23I0P2Sn78NepxRRPCCr-XoN3IlgguVx19P_IkjzSrVsChS7YD4-CLRVJTz_2iLoP6xvOSqE', counter: 0, transports: ['usb'], backedUp: false },
-    made: {
-      challenge: 'JIb8YvArnqbPjg1j6U-MkBz3OgaqE7dcvFezCYw_tw4',
-      clientDataJSON: 'eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiSkliOFl2QXJucWJQamcxajZVLU1rQnozT2dhcUU3ZGN2RmV6Q1l3X3R3NCIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NDE5NzMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9',
-      attestationObject: 'o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVikSZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2NBAAAAAAAAAAAAAAAAAAAAAAAAAAAAIIDe70OvmU6r0wqLNq48ZZPJEkaK16IUCrEmimlngmMLpQECAyYgASFYIPm2zZ0dOGP71iTyLoE23I0P2Sn78NepxRRPCCr-XoN3IlgguVx19P_IkjzSrVsChS7YD4-CLRVJTz_2iLoP6xvOSqE',
-    },
-  },
-  // RS256, as Windows Hello has it. Now and then Chrome adds a member to the
-  // client data, so that nobody comes to rely on what is in there.
-  'one with RSA': {
-    row: { credentialId: 'a2V5IC0yNTcgMDEyMzQ1Njc4OQ', publicKey: 'pAEDAzkBACBZAQC6RXqfIcmVlRQ3FzBrnWUMUhKNIZNTgP-s-e_SJLhts8OOQZPipXedMOvlC1x9kCcdx991uIdC0fTmV1-hwvVRm68bCXXSkexh5oYd8K6SXqPvOjhbtH1SVYIfVbGQnFCmNUAPbctRiRyNFnmQYkjB1DE8NJws2KzjJEMmgnUviYobwKd-pqVJvuTVTiqVmBq1oZ__qJvyfBAPQnvv6NjqaaQFz2T21VCSInOgPBxm8nbYEzZRwX83hT3NoxhVvONJMsuVekk5nzuFo1RC3fERsiDhQRbjnkrrhDCI_UW60I3mWY_mCImufcQVQtoW1fMgEw44ltuDOZ83H6PI2PrtIUMBAAE', counter: 3, transports: null, backedUp: false },
-    used: {
-      challenge: 'L49mpTwdR0RR2AFRIcJZPkaXf54ZwumyC7PU9mw5Ad8',
-      clientDataJSON: 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiTDQ5bXBUd2RSMFJSMkFGUkljSlpQa2FYZjU0Wnd1bXlDN1BVOW13NUFkOCIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NDE5NzMiLCJjcm9zc09yaWdpbiI6ZmFsc2UsIm90aGVyX2tleXNfY2FuX2JlX2FkZGVkX2hlcmUiOiJkbyBub3QgY29tcGFyZSBjbGllbnREYXRhSlNPTiBhZ2FpbnN0IGEgdGVtcGxhdGUuIFNlZSBodHRwczovL2dvby5nbC95YWJQZXgifQ',
-      authenticatorData: 'SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAABA',
-      signature: 'GxRN2UiIjgueNG9Ff3UE1eYURhjpfWZSVG3TkR4xJcmMkRFYV1R68agu7mqICnJA8YRgnCT4Cborm2Mu1WNKn4wJ912PJF3iKJ2ob-Ahp5HWmtbztujn0ObUIYT90r5Kl79jx3jZ_ymXU-0boEMdwXbNYPv-rProBJq7-SPK1yF9E02gsFkbROjZ4ehPHXTSFiLUQC1FdrQqPfCeEUeIWlpxjnEsd8w2fPD9g6HTu01_LE-VdZqYSvzQQg64U95zCDqPKFJTkrF2Ngigo-fbiKnhYNPpolBN1WM6wnV7qQnjZGOTH-a9R-PAzCfXvAnvi2e0HCLqIQ2ET3xt5lrR5w',
-      userHandle: 'MTIzNDU2Nzg5MDEyMzQ1Njc4OQ',
-    },
-  },
-};
 
 describe('messages from elsewhere', () => {
   const message = (id: string, response: object) => ({
@@ -737,66 +409,10 @@ describe('a new passkey', () => {
     }
   });
 
-  // One that signed for itself, to take apart.
   const signed = es256.create({}, true);
-  const object = decodeCbor(unb64(signed.response.attestationObject as string)) as Labels;
-  const withPart = (name: string, value: unknown) => ({
-    ...signed,
-    response: { ...signed.response, [name]: value },
-  });
 
   it('is refused if one thing about it is wrong', () => {
-    const d = es256;
-    const other = b64(Buffer.alloc(32, 1));
-    const authData = object.get('authData') as Buffer;
-    const statement = object.get('attStmt') as Labels;
-    const withObject = (...entries: Array<[Label, Cbor]>) =>
-      withPart('attestationObject', b64(toCbor(map(...entries))));
-    const [fmt, attStmt, data] = [...object] as Array<[Label, Cbor]>;
-    const longer = Buffer.concat([toCbor(object), hex('00')]);
-    // prettier-ignore
-    const cases: Array<[string, unknown, string]> = [
-      ['someone else’s challenge', d.create({ challenge: other }), 'client data: another challenge'],
-      ['part of the challenge', d.create({ challenge: CHALLENGE.slice(0, -1) }), 'client data: another challenge'],
-      ['the challenge padded', d.create({ challenge: `${CHALLENGE}=` }), 'client data: another challenge'],
-      ['no challenge', d.create({ client: { challenge: undefined } }), 'client data: another challenge'],
-      ['a sign-in', d.create({ client: { type: 'webauthn.get' } }), 'client data: for something else'],
-      ['in a frame', d.create({ client: { crossOrigin: true } }), 'client data: inside another site'],
-      ['with a page above', d.create({ client: { topOrigin: 'https://evil.example' } }), 'client data: inside another site'],
-      ['no JSON', d.create({ clientData: Buffer.from('{') }), 'client data: not a JSON object'],
-      ['JSON null', d.create({ clientData: Buffer.from('null') }), 'client data: not a JSON object'],
-      ['another rpID', d.create({ rpId: 'evil.example' }), 'authenticator data: another site'],
-      ['nobody there', d.create({ flags: UV | AT }), 'authenticator data: nobody present'],
-      ['backed up but not possible', d.create({ flags: UP | AT | BS }), 'authenticator data: backed up, which it says it can not be'],
-      ['no passkey', d.create({ passkey: hex('') }), 'authenticator data: no passkey'],
-      ['a passkey, but not said', d.create({ flags: UP }), 'authenticator data: bytes after the end'],
-      ['extensions, but not said', d.create({ flags: UP | AT, extensions: hex('a0') }), 'authenticator data: bytes after the end'],
-      ['no extensions, but said', d.create({ flags: UP | AT | ED }), 'CBOR: cut short'],
-      ['extensions that are none', d.create({ extensions: hex('80') }), 'authenticator data: odd extensions'],
-      ['too little', d.create({ authData: authData.subarray(0, 36) }), 'authenticator data: cut short'],
-      ['no room for an ID', d.create({ authData: authData.subarray(0, 54) }), 'authenticator data: cut short'],
-      ['an ID longer than all', d.create({ passkey: d.passkey({ length: 65535 }) }), 'CBOR: cut short'],
-      ['a key cut short', d.create({ passkey: d.passkey({ key: d.key.subarray(0, -1) }) }), 'CBOR: cut short'],
-      ['a byte too many', d.create({ passkey: Buffer.concat([d.passkey(), hex('00')]) }), 'authenticator data: bytes after the end'],
-      ['another ID inside', d.create({ passkey: d.passkey({ id: randomBytes(32) }) }), 'response: ID of another passkey'],
-      ['no ID inside', d.create({ passkey: d.passkey({ id: hex('') }) }), 'response: ID of another passkey'],
-      ['no format', withObject(attStmt!, data!), 'attestation: no format'],
-      ['no authenticator data', withObject(fmt!, attStmt!), 'attestation: no authenticator data'],
-      ['none, with a statement', d.create({ statement }), 'attestation: not empty'],
-      ['none, and a list', d.create({ statement: [] }), 'attestation: not empty'],
-      ['an array', withPart('attestationObject', 'gA'), 'attestation: not a map'],
-      ['a byte after it', withPart('attestationObject', b64(longer)), 'CBOR: bytes after the end'],
-      ['signed by another', d.create({ by: new Device(-7) }, true), 'attestation: wrong signature'],
-      ['not signed', withObject(fmt!, ['attStmt', map(['alg', -7])], data!), 'attestation: wrong signature'],
-      ['signed another way, it says', withObject(fmt!, ['attStmt', new Map(statement).set('alg', -8)], data!), 'attestation: wrong signature'],
-      ['nothing', null, 'response: not an object'],
-      ['no parts', { ...signed, response: undefined }, 'response: not an object'],
-      ['another kind', { ...signed, type: 'password' }, 'response: not a passkey'],
-      ['another raw ID', { ...signed, rawId: other }, 'response: no proper ID'],
-      ['another ID', { ...signed, id: other, rawId: other }, 'response: ID of another passkey'],
-      ['an ID that is a null byte', { ...signed, id: '\0', rawId: '\0' }, 'response: no proper ID'],
-    ];
-    for (const [what, message, reason] of cases) {
+    for (const [what, message, reason] of wrongToAdd(es256)) {
       expectOf(() => verifyRegistration(message, CHALLENGE), what).toBe(reason);
     }
   });
@@ -833,7 +449,7 @@ describe('a new passkey', () => {
       [7, 'response: part missing or too long'],
     ];
     for (const [text, reason] of texts) {
-      const register = () => verifyRegistration(withPart('attestationObject', text), CHALLENGE);
+      const register = () => verifyRegistration(withPart(signed, 'attestationObject', text), CHALLENGE);
       expectOf(register, String(text).slice(-20)).toBe(reason);
     }
   });
@@ -856,7 +472,7 @@ describe('a new passkey', () => {
 
   it('keeps only sensible names of transports', () => {
     const kept = (names: unknown) =>
-      verifyRegistration(withPart('transports', names), CHALLENGE).transports;
+      verifyRegistration(withPart(signed, 'transports', names), CHALLENGE).transports;
     for (const none of [undefined, null, 'internal', { length: 5 }]) expect(kept(none)).toBeNull();
     expect(kept([])).toEqual([]);
     expect(kept(['usb', 'smart-card', 'telepathy'])).toEqual(['usb', 'smart-card', 'telepathy']);
@@ -890,35 +506,14 @@ describe('signing in', () => {
   it('is refused if one thing about it is wrong', () => {
     const d = eddsa;
     const right = d.get();
-    const authData = unb64(right.response.authenticatorData as string);
-    const withPart = (name: string, value: unknown) => ({
-      ...right,
-      response: { ...right.response, [name]: value },
-    });
-    // prettier-ignore
-    const cases: Array<[string, unknown, string]> = [
-      ['someone else’s challenge', d.get({ challenge: b64(Buffer.alloc(32)) }), 'client data: another challenge'],
-      ['a registration', d.get({ client: { type: 'webauthn.create' } }), 'client data: for something else'],
-      ['another origin', d.get({ client: { origin: 'https://evil.example' } }), 'client data: another origin'],
-      ['in a frame', d.get({ client: { crossOrigin: true } }), 'client data: inside another site'],
-      ['another rpID', d.get({ rpId: 'evil.example' }), 'authenticator data: another site'],
-      ['nobody there', d.get({ flags: UV }), 'authenticator data: nobody present'],
-      ['nobody checked', d.get({ flags: UP }), 'authenticator data: person not checked'],
-      ['a byte after it', d.get({ authData: Buffer.concat([authData, hex('00')]) }), 'authenticator data: bytes after the end'],
-      ['another account', withPart('userHandle', b64('1234567890123456788')), 'response: for another account'],
-      ['a number for the account', withPart('userHandle', 1234567890), 'response: part missing or too long'],
-      ['no signature', withPart('signature', undefined), 'response: part missing or too long'],
-      ['no authenticator data', withPart('authenticatorData', ''), 'authenticator data: cut short'],
-      ['another passkey', es256.get(), 'response: ID of another passkey'],
-    ];
-    for (const [what, message, reason] of cases) {
+    for (const [what, message, reason] of wrongToSignIn(d)) {
       expectOf(() => verifyAuthentication(message, CHALLENGE, d.stored()), what).toBe(reason);
     }
     const spoilt = { ...d.stored(), publicKey: b64(d.key.subarray(1)) };
     expectOf(() => verifyAuthentication(right, CHALLENGE, spoilt)).toMatch(/^CBOR/);
     // The account need not be named.
     for (const none of [undefined, null, '']) {
-      const message = withPart('userHandle', none);
+      const message = withPart(right, 'userHandle', none);
       expect(verifyAuthentication(message, CHALLENGE, d.stored())).toBe(0);
     }
   });

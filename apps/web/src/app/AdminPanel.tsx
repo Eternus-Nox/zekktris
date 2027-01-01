@@ -1598,7 +1598,7 @@ function BackupAdminTab() {
       URL.revokeObjectURL(url);
       toasts.push(
         backup.truncated
-          ? `Downloaded ${backup.guildCount} guilds (capped — older guilds omitted)`
+          ? `Downloaded the ${backup.guildCount} oldest guilds. One backup holds no more, so the newest are missing`
           : `Downloaded backup of ${backup.guildCount} guild${backup.guildCount === 1 ? '' : 's'}`,
         backup.truncated ? 'info' : 'success',
       );

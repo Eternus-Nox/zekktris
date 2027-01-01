@@ -201,6 +201,28 @@ describe.runIf(dbReady)('disappearing-messages sweep (integration)', () => {
     expect(acksFor(aSent, gdm).length).toBe(1);
   });
 
+  it('lets a message go last: whoever is cut off in between finds it again the next time', async () => {
+    const a = await createUser();
+    const b = await createUser();
+    const dm = await createDmChannel([a, b]);
+    const stays = await createMessage(dm, { authorId: a, content: 'stays' });
+    const goes = await createMessage(dm, { authorId: a, content: '@B', expireAfterSeconds: 5, expiresAt: ago(1_000) });
+    await setWatermark(dm, goes);
+    await db.insert(schema.readStates).values({ userId: b, channelId: dm, lastMessageId: stays, mentionCount: 1 });
+    // As long as somebody holds it, it stays.
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT 1 FROM messages WHERE id = ${goes} FOR UPDATE`);
+      await sweepExpiredDmMessages();
+    });
+    expect(await deletedAt(goes)).toBeNull();
+    expect(await watermark(dm)).toBe(stays);
+    const [mark] = await db.select({ n: schema.readStates.mentionCount }).from(schema.readStates).where(eq(schema.readStates.channelId, dm));
+    expect(mark!.n).toBe(0);
+
+    await sweepExpiredDmMessages();
+    expect(await deletedAt(goes)).not.toBeNull();
+  });
+
   it('drains more than one batch per call', async () => {
     const a = await createUser();
     const b = await createUser();

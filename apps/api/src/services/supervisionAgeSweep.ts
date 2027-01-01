@@ -1,7 +1,8 @@
 /**
- * Supervision auto-release sweep
- * ------------------------------
- * Revokes active parent/child supervision links once the child turns 18.
+ * What time does to supervision
+ * -----------------------------
+ * Revokes active parent/child supervision links once the child turns 18, and
+ * deletes what nobody has answered for 30 days.
  *
  * This is HYGIENE ONLY: the 18+ release is already computed on the fly inside
  * `getActiveParentIds` + `buildE2eePolicy` (a link whose child's DOB is on or
@@ -14,7 +15,7 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { adultCutoffDob } from '../lib/age';
-import { notifySupervisionChanged } from './supervision';
+import { linkRanOut, notifySupervisionChanged, requestRanOut } from './supervision';
 
 export async function sweepParentLinksByAge(): Promise<{ revoked: number }> {
   const cutoff = adultCutoffDob(); // DOB <= cutoff ⇒ 18+
@@ -40,9 +41,7 @@ export async function sweepParentLinksByAge(): Promise<{ revoked: number }> {
   // Deduped: two guardians on one child produce two revoked rows, one user.
   // Only the replica whose UPDATE actually matched the rows gets here, so
   // there's no duplicate fan-out across nodes.
-  for (const childId of new Set(revoked.map((r) => r.childId))) {
-    await notifySupervisionChanged(childId);
-  }
+  for (const childId of eachOnce(revoked)) await notifySupervisionChanged(childId);
   return { revoked: revoked.length };
 }
 
@@ -63,8 +62,34 @@ export async function endLinksOfBots(): Promise<number> {
       ),
     )
     .returning({ childId: schema.parentChildLinks.childId });
-  for (const childId of new Set(ended.map((r) => r.childId))) {
-    await notifySupervisionChanged(childId);
-  }
+  for (const childId of eachOnce(ended)) await notifySupervisionChanged(childId);
   return ended.length;
+}
+
+const eachOnce = (rows: Array<{ childId: bigint }>): bigint[] => [...new Set(rows.map((r) => r.childId))].sort((a, b) => (a < b ? -1 : 1));
+
+const BATCH = 500;
+/** What is left after so many waits for the next day. */
+const MOST_BATCHES = 100;
+
+/** Requests and links that nobody has answered in time. They have been no
+ *  different from none since then, so nobody has to hear of it. */
+export async function deleteUnanswered(): Promise<number> {
+  const { childRequests, parentChildLinks } = schema;
+  let deleted = 0;
+  for (const [table, key, over] of [
+    [childRequests, sql`id`, requestRanOut],
+    [parentChildLinks, sql`parent_id, child_id`, linkRanOut],
+  ] as const) {
+    for (let batch = 0; batch < MOST_BATCHES; batch++) {
+      // Asked anew at this moment, it isn't over any more. Then its row is
+      // locked, or no longer what it was.
+      const rows = await db.execute(sql`
+        DELETE FROM ${table} WHERE (${key}) IN (SELECT ${key} FROM ${table} WHERE ${over} LIMIT ${BATCH} FOR UPDATE SKIP LOCKED) AND ${over}
+        RETURNING 1`);
+      deleted += rows.length;
+      if (rows.length < BATCH) break;
+    }
+  }
+  return deleted;
 }

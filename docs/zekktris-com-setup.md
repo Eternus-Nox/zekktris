@@ -170,7 +170,6 @@ so replies and bounces have somewhere to land.
 
 ```bash
 docker compose up -d api   # picks up the new .env values
-docker compose logs api | grep -i smtp   # should show transport ready
 ```
 
 ---

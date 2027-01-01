@@ -19,6 +19,15 @@ export interface Person {
   token: string;
 }
 
+/** Something in the folder for uploads. */
+export interface Stored {
+  /** Below it. One that ends with a slash is that of a folder. */
+  path: string;
+  is: string | Buffer;
+  /** How long it has been there, in milliseconds. */
+  ago: number;
+}
+
 const HOUR = 3_600_000;
 /** What stands between the id and the name in the address of a file. */
 export const KEY = 'AbCdEfGhIjKlMnOpQrSt-_';
@@ -29,20 +38,23 @@ export class World {
   readonly tables = new Map<string, Row[]>();
   /** What Redis is told. */
   readonly redis: string[][] = [];
-  /** Uploads that are there already, by their place in the folder. */
-  readonly files: string[] = [];
+  /** Uploads that are there already. */
+  readonly files: Stored[] = [];
   /** When the run began. */
   readonly now: number;
   /** Which world of this run it is. */
   readonly number: number;
   private readonly secret: string;
+  /** Whose bots all the others are, where a story is told with bots. */
+  private readonly keeper: Person | undefined;
   private made = 0;
   private pictures = 0;
 
-  constructor(now: number, number: number, secret: string) {
+  constructor(now: number, number: number, secret: string, asBots = false) {
     this.now = now;
     this.number = number;
     this.secret = secret;
+    if (asBots) this.keeper = this.person('keeper');
   }
 
   /** Milliseconds from now, an hour ago, and each a little later than the last. */
@@ -50,9 +62,9 @@ export class World {
     return this.made++ - HOUR;
   }
 
-  id(): string {
-    const ms = BigInt(this.now + this.tick() - SNOWFLAKE_EPOCH_MS);
-    return String((ms << TIMESTAMP_SHIFT) | (BigInt(this.number) << WORKER_SHIFT));
+  /** One from that time, in milliseconds from now. */
+  id(ms = this.tick()): string {
+    return String((BigInt(this.now + ms - SNOWFLAKE_EPOCH_MS) << TIMESTAMP_SHIFT) | (BigInt(this.number) << WORKER_SHIFT));
   }
 
   /** A moment, in milliseconds from now. */
@@ -70,6 +82,8 @@ export class World {
   person(name: string, more: Row = {}): Person {
     const id = this.id();
     const email = String(more.email ?? `${name}.${this.number}@example.test`);
+    const key = `zkbot_${id}`.padEnd(49, 'k');
+    if (this.keeper && !more.is_bot) more = { is_bot: true, bot_owner_id: this.keeper.id, ...more };
     this.add('users', {
       id,
       email,
@@ -79,11 +93,17 @@ export class World {
       password_hash: 'scrypt-v1$00$00',
       created_at: this.at(-HOUR),
       updated_at: this.at(-HOUR),
+      ...(more.is_bot ? { bot_token_hash: createHash('sha256').update(key).digest('hex') } : {}),
       ...more,
     });
     const session = this.id();
     this.add('sessions', { id: session, user_id: id, refresh_token_hash: `h${session}`, expires_at: this.at(24 * HOUR) });
-    return { id, name, email, session, token: `Bearer ${this.token(id, session)}` };
+    return { id, name, email, session, token: more.is_bot ? `Bot ${key}` : `Bearer ${this.token(id, session)}` };
+  }
+
+  /** The same with what Siri, the widgets and the share sheet show. */
+  siri(person: Person, more: Row = {}): Person {
+    return { ...person, name: `${person.name}'s Siri`, token: `Intent ${this.token(person.id, person.session, { aud: 'zekktris-intents', upl: true, ...more })}` };
   }
 
   token(userId: string, sessionId: string, more: Row = {}): string {
@@ -156,9 +176,13 @@ export class World {
   /** Something uploaded a while ago. Its address, or the one of `id`. Older
    *  ones have no key. */
   picture(id = this.id()): string {
-    const place = `${id}/${this.pictures++ % 3 === 1 ? '' : `${KEY}/`}a.png`;
-    this.files.push(place);
-    return `/cdn/${place}`;
+    return this.stored(`${id}/${this.pictures++ % 3 === 1 ? '' : `${KEY}/`}a.png`);
+  }
+
+  /** The same with a name and a content of its own. */
+  stored(path: string, is: Stored['is'] = path, ago = 0): string {
+    this.files.push({ path, is, ago });
+    return `/cdn/${path}`;
   }
 
   /** A day in UTC, as text. */
@@ -290,9 +314,7 @@ export function town(world: World) {
   };
   const { olga, adam, mona, nick, nora, pete, timo, otto, bea, dan, kid, pam, stan, moda, mute, hush, ban, lena } = people;
   w.redis.push(['SET', `zekktris:revoked:session:${lena.session}`, '1']);
-  const key = `zkbot_${'k'.repeat(40)}${w.number}`;
-  const hash = createHash('sha256').update(key).digest('hex');
-  const bob = { ...person('bob', { is_bot: true, bot_owner_id: olga.id, bot_token_hash: hash }), token: `Bot ${key}` };
+  const bob = person('bob', { is_bot: true, bot_owner_id: olga.id });
   w.add('parent_child_links', { parent_id: pam.id, child_id: kid.id, status: 'active', accepted_at: w.at(-HOUR) });
   w.add('child_restrictions', { child_id: kid.id });
   const friends = (a: Person, b: Person) => {

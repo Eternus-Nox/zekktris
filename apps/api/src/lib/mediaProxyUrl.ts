@@ -68,6 +68,27 @@ function ownOrigin(): string | null {
   return publicOrigin;
 }
 
+/** What stands behind the server's name, if the address leads here. */
+function behindOwnName(u: URL): string | null {
+  return u.origin === ownOrigin() ? u.pathname.replace(/^\/+/, '/') + u.search : null;
+}
+
+/**
+ * A file of ours is stored by its path, also if somebody has written the whole
+ * address. The clean-up looks for paths, and whatever it doesn't find it
+ * deletes (services/uploads.ts).
+ */
+export function storedImageUrl(raw: string): string {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return raw;
+  }
+  const path = behindOwnName(u);
+  return path?.startsWith('/cdn/') ? path : raw;
+}
+
 /** A path on this server. What follows a second slash is a host to a browser,
  *  which takes a backslash for one too, and leaves tabs and line breaks out. */
 const OWN_PATH = /^\/(?![\t\n\r]*[/\\])/;
@@ -90,7 +111,8 @@ export function proxiedImageUrl(raw: string | null | undefined): string | null {
     return null;
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-  if (u.origin === ownOrigin()) return u.pathname.replace(/^\/+/, '/') + u.search;
+  const path = behindOwnName(u);
+  if (path !== null) return path;
   return `${MEDIA_PROXY_PATH}?u=${encodeURIComponent(raw)}&s=${signMediaUrl(raw)}`;
 }
 

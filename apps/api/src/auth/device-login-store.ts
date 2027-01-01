@@ -256,7 +256,8 @@ function hashDeviceCode(deviceCode: string): string {
 export function guessPlatform(userAgent: string | null): DeviceLoginPlatform {
   if (!userAgent) return 'unknown';
   const ua = userAgent.toLowerCase();
-  if (ua.includes('electron')) return 'desktop';
+  // Our desktop app. The one made in Rust names no engine, only itself.
+  if (ua.includes('electron') || ua.includes('zekktris-desktop')) return 'desktop';
   if (ua.includes('android')) return 'android';
   if (
     ua.includes('iphone') ||

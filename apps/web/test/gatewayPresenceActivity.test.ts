@@ -76,7 +76,7 @@ describe('GatewayClient presence activity', () => {
     expect(frames(instances[0]!)[0]!.d).not.toHaveProperty('presence');
 
     const b = newClient();
-    b.setPresenceActive(false);
+    b.setPresence({ active: false });
     b.start();
     instances[1]!.serverSend(HELLO);
     expect(frames(instances[1]!)[0]).toMatchObject({ op: OP.IDENTIFY, d: { presence: { active: false } } });
@@ -84,12 +84,12 @@ describe('GatewayClient presence activity', () => {
 
   it('sends op 3 once per change, only after a READY with features.presence_activity', () => {
     const client = newClient();
-    client.setPresenceActive(true);
+    client.setPresence({ active: true });
     client.start();
     const ws = instances[0]!;
     ws.serverSend(HELLO);
     // Changed while identifying: nothing yet (no READY, flag unknown).
-    client.setPresenceActive(false);
+    client.setPresence({ active: false });
     expect(frames(ws).map((f) => f.op)).toEqual([OP.IDENTIFY]);
 
     ws.serverSend(READY_WITH_FLAG);
@@ -99,13 +99,28 @@ describe('GatewayClient presence activity', () => {
     expect(frames(ws).slice(1)).toEqual([{ op: OP.PRESENCE_UPDATE, d: { active: false } }]);
 
     // Repeats are dropped; a real transition is sent.
-    client.setPresenceActive(false);
-    client.setPresenceActive(true);
-    client.setPresenceActive(true);
+    client.setPresence({ active: false });
+    client.setPresence({ active: true });
+    client.setPresence({ active: true });
     expect(frames(ws).slice(1)).toEqual([
       { op: OP.PRESENCE_UPDATE, d: { active: false } },
       { op: OP.PRESENCE_UPDATE, d: { active: true } },
     ]);
+  });
+
+  it('says away, and tells it from in use and from not there', () => {
+    const client = newClient();
+    client.setPresence({ active: false, away: true });
+    client.start();
+    const ws = instances[0]!;
+    ws.serverSend(HELLO);
+    expect(frames(ws)[0]!.d!.presence).toEqual({ active: false, away: true });
+    ws.serverSend(READY_WITH_FLAG);
+    client.setPresence({ active: false, away: true });
+    client.setPresence({ active: false });
+    client.setPresence({ active: false });
+    client.setPresence({ active: false, away: true });
+    expect(frames(ws).slice(1).map((f) => f.d)).toEqual([{ active: false }, { active: false, away: true }]);
   });
 
   it('never sends op 3 to a server without the flag (legacy path)', () => {
@@ -115,8 +130,8 @@ describe('GatewayClient presence activity', () => {
     ws.serverSend(HELLO);
     ws.serverSend({ op: 0, t: 'READY', d: { session_id: 's1' }, s: 1 });
     expect(client.supportsPresenceActivity()).toBe(false);
-    client.setPresenceActive(false);
-    client.setPresenceActive(true);
+    client.setPresence({ active: false });
+    client.setPresence({ active: true });
     expect(frames(ws).map((f) => f.op)).toEqual([OP.IDENTIFY]);
   });
 
@@ -126,11 +141,11 @@ describe('GatewayClient presence activity', () => {
     const ws0 = instances[0]!;
     ws0.serverSend(HELLO);
     ws0.serverSend(READY_WITH_FLAG);
-    client.setPresenceActive(true);
+    client.setPresence({ active: true });
 
     ws0.close(4000, 'blip');
     // Went idle while disconnected: nothing can be sent now…
-    client.setPresenceActive(false);
+    client.setPresence({ active: false });
     vi.advanceTimersByTime(2000);
     const ws1 = instances[1]!;
     ws1.serverSend(HELLO);
@@ -142,7 +157,7 @@ describe('GatewayClient presence activity', () => {
     ws1.serverSend({ op: 0, t: 'RESUMED', d: { session_id: 's1' }, s: 2 });
     expect(client.supportsPresenceActivity()).toBe(true);
     expect(frames(ws1).map((f) => f.op)).toEqual([OP.RESUME]);
-    client.setPresenceActive(true);
+    client.setPresence({ active: true });
     expect(frames(ws1).slice(1)).toEqual([{ op: OP.PRESENCE_UPDATE, d: { active: true } }]);
   });
 });

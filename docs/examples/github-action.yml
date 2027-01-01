@@ -1,0 +1,23 @@
+# .github/workflows/zekktris.yml: says in Zekktris what was pushed.
+name: Tell Zekktris
+on:
+  push:
+    branches: [main]
+
+jobs:
+  tell:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post to the channel
+        env:
+          ZEKKTRIS_WEBHOOK: ${{ secrets.ZEKKTRIS_WEBHOOK }}
+          WHO: ${{ github.actor }}
+          WHAT: ${{ github.event.head_commit.message }}
+          LINK: ${{ github.event.head_commit.url }}
+        # The texts come in as variables and through jq: a commit message can
+        # hold quotes and line breaks, and even commands.
+        run: |
+          jq --null-input --arg who "$WHO" --arg what "$WHAT" --arg link "$LINK" \
+            '{username: "GitHub", embeds: [{title: ($who + " pushed"), description: $what[:4000], url: $link}]}' |
+            curl --silent --show-error --fail --retry 3 --output /dev/null \
+              --header 'Content-Type: application/json' --data @- "$ZEKKTRIS_WEBHOOK"

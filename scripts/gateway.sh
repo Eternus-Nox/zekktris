@@ -85,9 +85,9 @@ to_node() {
     step "Handing the live connections to the api"
     set_profiles "$(without)"
     # The api first: people stay on the gateway until it is ready for them.
-    $COMPOSE up -d --no-deps api
-    wait_for_api 120 || fail "the api did not come up: $COMPOSE logs api"
-    $COMPOSE up -d --no-deps proxy
+    { $COMPOSE up -d --no-deps api && wait_for_api 120; } \
+        || fail "the api did not come up ($COMPOSE logs api). Once the cause is fixed: $COMPOSE up -d"
+    $COMPOSE up -d --no-deps proxy || fail "the proxy did not start. Once the cause is fixed: $COMPOSE up -d"
     # `up` doesn't stop a service whose profile is off.
     docker rm -f zekktris-gateway >/dev/null 2>&1 || true
     ok "the api holds them now"
@@ -110,10 +110,9 @@ to_rust() {
         fail "the gateway did not become healthy. Everything is as it was."
     fi
     step "Handing the live connections over"
-    $COMPOSE up -d --no-deps proxy
-    # Right away: until it restarts, the api believes that everybody has left.
-    $COMPOSE up -d api
-    if ! wait_for_api 120 || ! in_proxy wget -qO- http://gateway:4000/health/ready >/dev/null; then
+    # The api right after the proxy: until it restarts, it believes that everybody has left.
+    if ! { $COMPOSE up -d --no-deps proxy && $COMPOSE up -d api && wait_for_api 120 \
+        && in_proxy wget -qO- http://gateway:4000/health/ready >/dev/null; }; then
         warn "something didn't come up, going back"
         to_node
         fail "the live connections are with the api again. $COMPOSE logs may say why."
@@ -130,11 +129,10 @@ verify() {
     warn "the Rust gateway did not come up:"
     docker logs --tail 15 zekktris-gateway 2>&1 | sed 's/^/      /' || true
     to_node
-    if [[ "$(env_val RUST_AREAS)" == all ]]; then
-        warn "Node does everything for now. The next update tries again, or: ./scripts/rust.sh on"
-    else
-        warn "the api holds the live connections for now. Once the cause is fixed: $0 rust"
-    fi
+    case "$(env_val RUST_AREAS)" in
+        all | alone) warn "Node does everything for now. The next update tries again, or: ./scripts/rust.sh on" ;;
+        *) warn "the api holds the live connections for now. Once the cause is fixed: $0 rust" ;;
+    esac
     return 1
 }
 
@@ -144,7 +142,7 @@ case "${1:-}" in
     rust) to_rust; status ;;
     node)
         # zk-server needs the gateway: whoever takes back one takes back both.
-        [[ "$(env_val RUST_AREAS)" != all ]] || exec bash "$SCRIPT_DIR/rust.sh" off
+        case "$(env_val RUST_AREAS)" in all | alone) exec bash "$SCRIPT_DIR/rust.sh" off ;; esac
         to_node; status ;;
     *) sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -3,6 +3,7 @@ import type { ISql } from 'postgres';
 import { describe, expect, it } from 'vitest';
 import {
   ACK,
+  activity,
   type Cast,
   type Client,
   createCast,
@@ -18,6 +19,7 @@ import {
   TARGET,
   to,
   useWorld,
+  type World,
 } from './rig';
 
 /** What a gateway asks for at an IDENTIFY, in the order of src/gateway/server.ts. */
@@ -64,6 +66,20 @@ const anyMoment = () => new Promise((resolve) => setTimeout(resolve, Math.random
 async function signingIn(userId: bigint): Promise<(client: Client) => void> {
   const { token } = await signIn(userId);
   return (client) => client.identify(token);
+}
+
+/** Lets what `start` sets off wait for a table, if one is named, and then go on all at
+ *  once. */
+async function atOnce<T>(
+  world: World,
+  table: string | undefined,
+  start: () => T,
+): Promise<Awaited<T>> {
+  const gate = table ? await world.gate(table) : null;
+  const started = start();
+  await gate?.reached();
+  await gate?.open();
+  return await started;
 }
 
 describe('meanwhile', () => {
@@ -171,16 +187,6 @@ describe('meanwhile', () => {
       SELECT 1 FROM pg_stat_activity
        WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ~ ${pattern}`;
     return waiting.length > 0;
-  }
-
-  /** Lets what `start` sets off wait for a table, if one is named, and then go on all
-   *  at once. */
-  async function atOnce<T>(table: string | undefined, start: () => T): Promise<Awaited<T>> {
-    const gate = table ? await world.gate(table) : null;
-    const started = start();
-    await gate?.reached();
-    await gate?.open();
-    return await started;
   }
 
   /** Says something in a channel and to the server it is in, and tells what of it
@@ -375,7 +381,7 @@ describe('meanwhile', () => {
       if (round % 2 === 1) holder.drop(); // or it still looks alive
       const { token, sessionId, seq } = holder;
       const sockets = await Promise.all(Array.from({ length: 20 }, () => world.open()));
-      await atOnce(waitsFor(round), () => {
+      await atOnce(world, waitsFor(round), () => {
         for (const socket of sockets) socket.resume(token, sessionId, seq);
       });
       await eventually('nineteen to be out', () => sockets.filter(isOut).length === 19);
@@ -406,7 +412,7 @@ describe('meanwhile', () => {
         client.drop();
         await client.end();
         note();
-        client = await atOnce(waitsFor(round), () => world.resume(client));
+        client = await atOnce(world, waitsFor(round), () => world.resume(client));
       }
     } finally {
       clearInterval(thousandPerSecond);
@@ -434,6 +440,14 @@ describe('meanwhile', () => {
     },
   );
 
+});
+
+describe('meanwhile, if nothing waits before it counts', () => {
+  const world = useWorld({
+    env: { GATEWAY_IDENTIFIES_PER_MINUTE_PER_USER: '0' },
+    seams: { closeGraceMs: 0 },
+  });
+
   it(
     `H13 a status picked as the device falls asleep or wakes up, ${ROUNDS} times`,
     async () => {
@@ -441,15 +455,15 @@ describe('meanwhile', () => {
       const picks = ['online', 'idle', 'dnd', 'invisible'];
 
       /** Somebody whose device has just changed over to `active`. */
-      const pickStatus = async (client: Client, pick: string, active: boolean) => {
+      const pickStatus = async (client: Client, pick: string, active: true | 'away') => {
         const body = { status: pick, statusSource: 'manual' };
         const answer = api.request('PATCH', '/users/@me', { token: client.token, body });
         await anyMoment();
-        client.send({ op: 3, d: { active } });
+        client.send({ op: 3, d: activity(active) });
         expect(await answer).toMatchObject({ status: 200 });
       };
-      const check = async (client: Client, pick: string, active: boolean) => {
-        const status = pick === 'online' && !active ? 'idle' : pick;
+      const check = async (client: Client, pick: string, active: true | 'away') => {
+        const status = pick === 'online' && active === 'away' ? 'idle' : pick;
         await eventually(`the status ${status}`, async () => {
           const [row] = await sql`SELECT status FROM users WHERE id = ${client.user}`;
           return row!.status === status;
@@ -467,13 +481,16 @@ describe('meanwhile', () => {
 
       for (let round = 0; round < ROUNDS / 20; round++) {
         const connected = Array.from({ length: 20 }, async (_, i) => {
-          const [pick, active] = [picks[i % 4]!, i % 8 < 4];
-          const client = await world.connect(await createUser(), { active: !active });
+          const [pick, active] = [picks[i % 4]!, i % 8 < 4 || ('away' as const)];
+          const before = active === 'away' || 'away';
+          const client = await world.connect(await createUser(), { active: before });
           return [client, pick, active] as const;
         });
         const people = await Promise.all(connected);
         const table = round % 2 === 1 ? 'users' : undefined;
-        await atOnce(table, () => Promise.all(people.map((person) => pickStatus(...person))));
+        await atOnce(world, table, () =>
+          Promise.all(people.map((person) => pickStatus(...person))),
+        );
         await Promise.all(people.map((person) => check(...person)));
       }
     },

@@ -54,13 +54,16 @@ export const SECRET_OF_BOTS = 'only a bot and its server know';
 /** The headers that say something to one of them. */
 const SAYS_SOMETHING = /^(content-type|content-encoding|ttl|urgency|topic|apns-.*)$/;
 
-/** What somebody finds who follows a link. */
+/** What somebody finds who follows a link, or gets from LiveKit. */
 export interface Page {
+  /** 0: it hangs up. */
   status?: number;
   headers?: Record<string, string>;
   body?: string | Buffer;
   /** It breaks off after that. */
   cut?: boolean;
+  /** It takes its time, in milliseconds. */
+  after?: number;
 }
 
 export class PostOffice {
@@ -72,6 +75,9 @@ export class PostOffice {
   /** What LiveKit says to all it is told: it did it, there is no such person,
    *  or not a word. */
   livekitSays: 'yes' | 'not_found' | 'nothing' = 'yes';
+  /** What it says instead to one question: `ListRooms`, or `ListParticipants`
+   *  and the name of the room. */
+  readonly livekitPages = new Map<string, Page>();
   /** By address, without the `https://`. */
   readonly pages = new Map<string, Page>();
   /** Who is in which of its rooms, and what they may send there. */
@@ -138,8 +144,8 @@ export class PostOffice {
   }
 
   /** Where the API finds LiveKit: next door, so without TLS. */
-  get livekitUrl(): string {
-    return `http://${addressOf(this.livekit)}`;
+  get livekitAddress(): string {
+    return addressOf(this.livekit);
   }
 
   /** Where it takes mails: next door as well. */
@@ -221,6 +227,8 @@ export class PostOffice {
     }
     if (what === 'RemoveParticipant') there.delete(identity);
     if (what === 'UpdateParticipant') there.set(identity, permission ?? null);
+    const page = this.livekitPages.get([what, room].filter(Boolean).join(' '));
+    if (page) return show(page, response);
     if (this.livekitSays === 'nothing') return;
     const found = asks || this.livekitSays === 'yes';
     response.writeHead(found ? 200 : 404, { 'content-type': 'application/json' });
@@ -234,10 +242,7 @@ export class PostOffice {
     // Only Node says how long the connection is to stay.
     const { host: _host, connection: _connection, ...said } = headers;
     this.letters.push({ ...letter, secure: 'encrypted' in socket, headers: said as Json });
-    const { status = 200, headers: its = {}, body = '', cut } = this.pages.get(`${letter.to}${letter.path}`) ?? { status: 404 };
-    response.writeHead(status, its);
-    if (cut) response.write(body, () => socket.destroy());
-    else response.end(body);
+    void show(this.pages.get(`${letter.to}${letter.path}`) ?? { status: 404 }, response);
   }
 
   private async take(request: Http2ServerRequest | IncomingMessage, response: Http2ServerResponse | ServerResponse): Promise<void> {
@@ -297,6 +302,14 @@ export class PostOffice {
   }
 }
 
+async function show({ status = 200, headers = {}, body = '', cut, after }: Page, response: ServerResponse): Promise<void> {
+  if (after) await new Promise((done) => setTimeout(done, after));
+  if (!status) return void response.socket?.destroy();
+  response.writeHead(status, headers);
+  if (cut) response.write(body, () => response.socket?.destroy());
+  else response.end(body);
+}
+
 /** LiveKit takes `canPublish`, and answers with `can_publish`. */
 const inItsWords = (permission: Json): Json =>
   Object.fromEntries(Object.entries(permission ?? {}).map(([name, value]) => [name.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`), value as Json]));
@@ -329,7 +342,7 @@ const vapidKey = ((): KeyObject => {
   return createPublicKey({ key: spki, format: 'der', type: 'spki' });
 })();
 
-const json = (body: Buffer): Json => {
+export const json = (body: Buffer): Json => {
   try {
     return parse(body.toString());
   } catch {

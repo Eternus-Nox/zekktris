@@ -22,6 +22,7 @@
  */
 
 import type { Readable } from 'node:stream';
+import { z } from 'zod';
 import { db, schema } from '../db';
 import { eq, and, isNull, inArray, ne } from 'drizzle-orm';
 import { errors } from '../errors';
@@ -35,14 +36,16 @@ import {
   ROLE_NAME_MAX_LENGTH,
   SLOWMODE_MAX_SECONDS,
 } from '@zekktris/shared/constants';
+import { isSnowflake } from '@zekktris/shared/snowflake';
 import {
   saveUploadedFile,
   openAttachmentForRead,
   parseCdnAttachmentId,
 } from './uploads';
 import { readImageHeader } from '../lib/imageHeader';
-import { nameFromFile, textFromFile } from '../lib/validation';
+import { colorSchema, guildNameSchema, int32, nameFromFile, textFromFile } from '../lib/validation';
 import { givesPower } from './permissions';
+import { mustStillBeThere } from './tombstones';
 
 export const BACKUP_FORMAT = 'zekktris.guild-backup' as const;
 export const BACKUP_VERSION = 1 as const;
@@ -119,6 +122,99 @@ export interface GuildBackup {
   };
 }
 
+const backupImageSchema = z.object({
+  // ~20 MB decoded ceiling; icons/banners are far smaller in practice.
+  dataBase64: z.string().max(28_000_000),
+  contentType: z.string().max(100),
+  filename: z.string().max(300),
+});
+const numericBigintString = z.string().refine(isSnowflake, 'expected a numeric string');
+const keyString = z.string().min(1).max(40);
+
+/** What a file has to look like before {@link importGuild} gets it, wherever it
+ *  comes from. */
+export const guildBackupSchema = z.object({
+  format: z.literal('zekktris.guild-backup'),
+  version: z.literal(1),
+  exportedAt: z.string().max(64).optional(),
+  sourceGuildId: keyString.optional(),
+  guild: z.object({
+    name: guildNameSchema,
+    description: z.string().max(4000).nullable(),
+    afkTimeoutSeconds: z.number().int().min(0).max(86_400),
+    welcomeMessageEnabled: z.boolean(),
+    welcomeMessageTemplate: z.string().max(4000).nullable(),
+    rulesContent: z.string().max(20_000).nullable(),
+    systemChannelKey: keyString.nullable(),
+    afkChannelKey: keyString.nullable(),
+    welcomeChannelKey: keyString.nullable(),
+  }),
+  roles: z
+    .array(
+      z.object({
+        key: keyString,
+        isEveryone: z.boolean(),
+        name: z.string().min(1).max(100),
+        color: colorSchema,
+        position: int32(),
+        permissions: numericBigintString,
+        hoist: z.boolean(),
+        mentionable: z.boolean(),
+        selfAssignable: z.boolean(),
+        description: z.string().max(4000).nullable(),
+      }),
+    )
+    .max(1000),
+  channels: z
+    .array(
+      z.object({
+        key: keyString,
+        type: z.enum([
+          'guild_text',
+          'guild_category',
+          'guild_voice',
+          'guild_stage',
+          'guild_forum',
+          'guild_link',
+        ]),
+        name: z.string().max(200).nullable(),
+        topic: z.string().max(4000).nullable(),
+        position: int32(),
+        nsfw: z.boolean(),
+        rateLimitPerUser: z.number().int().min(0).max(86_400),
+        // Mirror the http(s)-scheme validation the normal channel
+        // create/patch routes enforce (channels.ts) so an imported backup
+        // can't persist an arbitrary-scheme linkUrl (e.g. javascript:/data:)
+        // that later reaches the web client's window.open navigation sink.
+        linkUrl: z
+          .string()
+          .trim()
+          .max(2048)
+          .url()
+          .refine((u) => /^https?:\/\//i.test(u), {
+            message: 'Link URL must use http or https',
+          })
+          .nullable(),
+        parentKey: keyString.nullable(),
+      }),
+    )
+    .max(2000),
+  overrides: z
+    .array(
+      z.object({
+        channelKey: keyString,
+        roleKey: keyString,
+        allow: numericBigintString,
+        deny: numericBigintString,
+      }),
+    )
+    .max(20_000),
+  images: z.object({
+    icon: backupImageSchema.nullable(),
+    banner: backupImageSchema.nullable(),
+  }),
+});
+
 // ───────────────────────────────────────────────────────────────────────────
 // Export
 // ───────────────────────────────────────────────────────────────────────────
@@ -171,8 +267,11 @@ async function readImage(url: string | null): Promise<BackupImage | null> {
   }
   const filename = stored.slice(stored.lastIndexOf('/') + 1) || 'image';
   const chunks: Buffer[] = [];
-  for await (const chunk of opened.stream) {
-    chunks.push(Buffer.from(chunk as Buffer));
+  try {
+    for await (const chunk of opened.stream) chunks.push(Buffer.from(chunk as Buffer));
+  } catch {
+    // The disk won't give it.
+    return null;
   }
   const buf = Buffer.concat(chunks);
   return {
@@ -323,9 +422,9 @@ async function restoreImage(img: BackupImage | null, by: bigint): Promise<string
 
 /**
  * Create a new guild from a backup, owned by `userId`. Returns the new
- * guild id. The backup is assumed already shape-validated by the route's
- * zod schema; this layer enforces the relational invariants (key remapping,
- * @everyone, channel-ref types).
+ * guild id. The backup is assumed already shape-validated by
+ * {@link guildBackupSchema}; this layer enforces the relational invariants
+ * (key remapping, @everyone, channel-ref types).
  *
  * `nameOverride`, when provided (checked like any name), replaces the name
  * stored in the backup. The create-server flow uses this so the name the
@@ -413,6 +512,7 @@ export async function importGuild(
       rulesUpdatedAt: rulesContent ? new Date() : null,
       updatedAt: new Date(),
     });
+    await mustStillBeThere(tx, userId);
 
     for (const r of backup.roles) {
       const id = roleIdByKey.get(r.key);

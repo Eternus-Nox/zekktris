@@ -6,6 +6,8 @@ set -eu
 command="${1:-}"
 case "$command" in
     create-admin | check | reencrypt-fields | vapid-keys | voice-health | migrate)
+        # In Rust where the rest of the server is (scripts/rust.sh).
+        case "${RUST_AREAS:-}" in all | alone) exec zk-server "$@" ;; esac
         shift
         exec node "/app/bin/$command.js" "$@"
         ;;

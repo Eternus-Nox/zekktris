@@ -8,11 +8,13 @@ const ABOUT = ['', ' ', ' é\n"x" ', 'a\u202eb\u200b', 'x'.repeat(300), 'x'.repe
 const PICTURES = [null, '', 'x', '/cdn/', '/cdn/x', '/CDN/1/a.png', ' /cdn/1/a.png', '/cdn/1/a b.png', '//cdn/1', 'https://example.test/a.png', `/cdn/${'x'.repeat(2043)}`, `/cdn/${'x'.repeat(2044)}`];
 /** What `of` says about someone else is about them. */
 const row = (world: World, table: string, id: string) => world.tables.get(table)!.find((one) => one.id === id)!;
+/** Right before a server gets its owner. */
+const ownerGoes = (when: string) => [when, 'UPDATE users SET deleted_at = now() WHERE id = NEW.owner_id; RETURN NEW'] as const;
 const idOf = (json: Json | undefined): string | undefined => (json as { guild?: { id: string } } | undefined)?.guild?.id;
 
 const making: Story = {
   name: 'servers: everyone makes one',
-  async tell({ get, post, again, town }) {
+  async tell({ get, post, again, meanwhile, town }) {
     const { olga, nick, mona } = town;
     for (const [n, who] of everyone(town).entries()) {
       const id = idOf((await post(who, '/guilds', { name: `of ${who.name}`, ...(n % 2 ? { description: 'é "x"', iconUrl: '/cdn/1/a.png' } : {}) })).json);
@@ -24,7 +26,9 @@ const making: Story = {
     }
     await post(mona, '/guilds', { name: 'Shaken', description: 'And stirred', iconUrl: null }, { shaken: true });
     for (let n = 0; n < 22; n++) await post(olga, '/guilds', { name: `Nr. ${n}` });
-    for (const who of [olga, nick]) await get(who, '/guilds');
+    again('guild-create');
+    await meanwhile(...ownerGoes('INSERT ON guilds'), () => post(mona, '/guilds', { name: 'Too late' }));
+    for (const who of [olga, nick, mona]) await get(who, '/guilds');
   },
 };
 
@@ -93,7 +97,7 @@ const letIn: Story = {
 };
 
 /** A server with a bit of everything in it, some of it on the disk. */
-function furnish(world: World, town: Town, server: string, owner: Person): void {
+export function furnish(world: World, town: Town, server: string, owner: Person): void {
   const { garden, nick, nora, mona, kid } = town;
   const general = world.channel(server, 'guild_text', 'general');
   const talk = world.channel(server, 'guild_voice', 'Talk');
@@ -157,19 +161,26 @@ const handing: Story = {
   more(world, town) {
     for (const who of everyone(town)) if (who !== town.nora) world.member(world.guild(`Own of ${who.name}`, who), town.nora);
     world.guild('Own of nora', town.nora);
+    // Of a guardian's blocks only those count that are for a child of somebody.
+    for (const who of [town.kid, town.family.kim, town.family.grown, town.nick]) {
+      const own = made(world, 'guilds', 'owner_id', who.id).at(-1)!;
+      world.add('child_blocked_guilds', { child_id: who.id, guild_id: own });
+      world.member(own, world.person(`bot of ${who.name}`, { is_bot: true, bot_owner_id: who.id }));
+    }
     // Both would lose sight of where they sit.
     world.tables.get('voice_states')!.find((one) => one.user_id === town.olga.id)!.channel_id = town.channels.clubVoice;
     const hidden = world.channel(town.garden, 'guild_stage', 'Club stage', { parent_id: town.area });
     world.sits(town.olga, hidden, { is_speaker: true });
     world.sits(town.nora, hidden);
   },
-  async tell({ get, post, town, world }) {
+  async tell({ get, post, meanwhile, town, world }) {
     const { garden, meadow, lost, olga, adam, mona, nick, nora, pete, timo, dan, bob, ban, lena, family } = town;
     for (const who of everyone(town)) {
       if (who !== olga) await post(who, `/guilds/${garden}/transfer`, { newOwnerId: who === nick ? nora.id : nick.id });
       const own = made(world, 'guilds', 'owner_id', who.id).findLast((id) => ![garden, meadow, lost].includes(id))!;
       for (const next of [family.gus, who, nora, nora]) await post(who, `/guilds/${own}/transfer`, { newOwnerId: next.id });
       await get(who, `/guilds/${own}`);
+      await get(nora, `/guilds/${own}/members`);
     }
     for (const server of [lost, '7']) await post(olga, `/guilds/${server}/transfer`, { newOwnerId: nick.id });
     for (const id of ['7', '0', garden]) await post(olga, `/guilds/${garden}/transfer`, { newOwnerId: id });
@@ -182,6 +193,7 @@ const handing: Story = {
       owner = next;
     }
     for (const next of [dan, ban, lena]) await post(mona, `/guilds/${meadow}/transfer`, { newOwnerId: next.id });
+    await meanwhile(...ownerGoes('UPDATE OF owner_id ON guilds'), () => post(mona, `/guilds/${meadow}/transfer`, { newOwnerId: nick.id }));
     await post(mona, `/guilds/${meadow}/transfer`, { newOwnerId: nick.id });
     await get(nick, `/guilds/${meadow}/audit-log`);
   },

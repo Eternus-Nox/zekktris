@@ -13,7 +13,7 @@ const looks: Story = {
       await get(who, '/guilds');
       for (const guild of [town.garden, town.meadow, town.lost, town.nick.id]) for (const list of LISTS) await get(who, `/guilds/${guild}${list}`);
     }
-    for (const code of [...town.invites, 'nothing', 'x'.repeat(64), 'x'.repeat(65)]) {
+    for (const code of [...town.invites, 'nothing', 'x'.repeat(64), 'x'.repeat(65), 'my%20server', '%C3%A9', '%00', 'a%2Fb', 'a+b', '%', '%F0']) {
       await get(null, `/invites/${code}`);
       await get(town.nick, `/invites/${code}`);
     }

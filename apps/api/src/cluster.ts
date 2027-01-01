@@ -239,6 +239,27 @@ export function startLeaderElection(): void {
     leaderTimer.unref?.();
 }
 
+/** RUST_JOBS names it, and some zk-server is there to do it: that holds this
+ *  lease (rust/crates/zk-app/src/jobs.rs). If none is, because it keeps ending or
+ *  is of a time when it couldn't, the job is done here after all. */
+export async function isLeftToRust(job: string): Promise<boolean> {
+    if (!env.RUST_JOBS.some((name) => name === job || name === 'all')) return false;
+    // Without an answer: left, like everything that only one may do.
+    return (await client?.exists(`${KEY_PREFIX}:jobs`).catch(() => 1)) === 1;
+}
+
+const noted = new Map<string, { at: number; ok: boolean }>();
+
+/** Writes down when a job last ran (jobs.ts), for whoever looks after the server:
+ *  twice a minute, and when it stops working or works again. The job is done
+ *  either way. */
+export async function noteJob(name: string, run: { at: number; ms: number; ok: boolean; by: 'node' }): Promise<void> {
+    const last = noted.get(name);
+    if (last && last.ok === run.ok && run.at - last.at < 30_000) return;
+    noted.set(name, run);
+    await client?.hset('zekktris:jobs', name, JSON.stringify(run)).catch(() => undefined);
+}
+
 /** Release leadership and the worker slot on shutdown, so a rolling restart
  *  hands both over immediately instead of leaving them to expire. */
 export async function releaseCluster(): Promise<void> {

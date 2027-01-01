@@ -1010,6 +1010,8 @@ export function VoiceView({
                         deaf={p.selfDeaf}
                         compact
                         isSelf={p.userId === user?.id}
+                        unwatchedStreams={unwatchedByUser.get(p.userId)}
+                        onJoinStream={startViewing}
                       />
                     </div>
                   );
@@ -1358,7 +1360,7 @@ export function VoiceView({
 // every probe tick) re-renders ONLY the tile whose `speaking` actually changed,
 // not all N tiles. Relies on its props being stable when unchanged (primitives;
 // onJoinStream is useCallback'd; unwatchedStreams is a memoized per-user array).
-const ParticipantTile = memo(function ParticipantTile({
+export const ParticipantTile = memo(function ParticipantTile({
   userId,
   label,
   speaking,
@@ -1428,6 +1430,40 @@ const ParticipantTile = memo(function ParticipantTile({
     setPopoverAnchor({ x: rect.left + rect.width / 2, y: rect.top });
   }
 
+  /* Inline "View Webcam" / "Join Stream" affordances. One button per
+     unwatched stream from this participant — labeled with the kind so the
+     viewer knows what they're opting into. Clicking does NOT open the volume
+     popover (stopPropagation in the handler) so the two interactions remain
+     distinct.
+
+     Both sizes of the tile carry them. While any picture is open, and one's
+     own camera always is, the small row is the only place left from which
+     somebody else's can be opened.
+
+     Defensive isSelf guard: offeredStreams already filters out the local
+     user's streams, but if any edge case (auth state transition, userId
+     format mismatch) leaked one through, we shouldn't render a "view
+     yourself" affordance anyway. */
+  const offers = !isSelf && unwatchedStreams && unwatchedStreams.length > 0 && onJoinStream && (
+    <div className="flex flex-col gap-0 -mt-1">
+      {unwatchedStreams.map((s) => (
+        <button
+          key={s.trackSid}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onJoinStream(s.trackSid);
+          }}
+          className="text-[0.6rem] sm:text-[0.65rem] text-accent hover:text-accent/80 hover:underline leading-none px-1 py-0.5 rounded transition-colors flex items-center gap-1 justify-center"
+          title={`View ${label}'s ${s.kind === 'screen' ? 'stream' : 'webcam'}`}
+        >
+          {s.kind === 'screen' ? <ScreenShare size={10} /> : <Video size={10} />}
+          <span>{s.kind === 'screen' ? 'Join Stream' : 'View Webcam'}</span>
+        </button>
+      ))}
+    </div>
+  );
+
   // Speaking visual: a ring overlays the avatar via the SpeakingRing
   // component (absolute-positioned in the JSX below). The avatar div
   // itself stays visually plain (no static ring color, no shadow) so the
@@ -1487,6 +1523,7 @@ const ParticipantTile = memo(function ParticipantTile({
           {label}
         </span>
       )}
+      {offers}
     </div>
   ) : (
     /* Full grid: same circular treatment scaled up. The wrapping
@@ -1550,36 +1587,7 @@ const ParticipantTile = memo(function ParticipantTile({
           {label}
         </span>
       )}
-      {/* Inline "View Webcam" / "Join Stream" affordances. One
-          button per unwatched stream from this participant —
-          labeled with the kind so the viewer knows what they're
-          opting into. Clicking does NOT open the volume popover
-          (stopPropagation in the handler) so the two interactions
-          remain distinct.
-
-          Defensive isSelf guard: offeredStreams already filters out
-          the local user's streams, but if any edge case (auth state
-          transition, userId format mismatch) leaked one through, we
-          shouldn't render a "view yourself" affordance anyway. */}
-      {!isSelf && unwatchedStreams && unwatchedStreams.length > 0 && onJoinStream && (
-        <div className="flex flex-col gap-0 -mt-1">
-          {unwatchedStreams.map((s) => (
-            <button
-              key={s.trackSid}
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onJoinStream(s.trackSid);
-              }}
-              className="text-[0.6rem] sm:text-[0.65rem] text-accent hover:text-accent/80 hover:underline leading-none px-1 py-0.5 rounded transition-colors flex items-center gap-1 justify-center"
-              title={`View ${label}'s ${s.kind === 'screen' ? 'stream' : 'webcam'}`}
-            >
-              {s.kind === 'screen' ? <ScreenShare size={10} /> : <Video size={10} />}
-              <span>{s.kind === 'screen' ? 'Join Stream' : 'View Webcam'}</span>
-            </button>
-          ))}
-        </div>
-      )}
+      {offers}
     </div>
   );
 

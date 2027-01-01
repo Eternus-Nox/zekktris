@@ -198,10 +198,11 @@ export async function joinVoice(userId: bigint, channelId: bigint): Promise<Join
   // Voice participation stats (achievements: first_contact/event_horizon).
   // A fresh join bumps the join counter; a channel SWITCH banks the elapsed
   // seconds of the previous segment instead (it's one continuing session).
-  // Best-effort — stats must never fail the join.
-  void recordVoiceJoinStats(userId, priorRow ?? null).catch(() => undefined);
-  // May unlock first_contact / event_horizon. Throttled + best-effort.
-  void import('./achievements')
+  // Best-effort — stats must never fail the join. Only then the badges: this
+  // may unlock first_contact / event_horizon. Throttled.
+  void recordVoiceJoinStats(userId, priorRow ?? null)
+    .catch(() => undefined)
+    .then(() => import('./achievements'))
     .then((m) => m.syncAndNotifyAchievementsThrottled(userId))
     .catch(() => {});
 
@@ -741,10 +742,11 @@ export async function leaveVoice(
   if (!priorState) {
     return { priorState: null, systemCallMessage: null, systemCallChannelId: null };
   }
-  // Bank the session's seconds for the voice achievements. Best-effort.
-  void bankVoiceSeconds(userId, priorState.joinedAt).catch(() => undefined);
-  // Banked time may cross the event_horizon threshold. Throttled + best-effort.
-  void import('./achievements')
+  // Bank the session's seconds for the voice achievements. Best-effort. Only
+  // then the badges: they may cross the event_horizon threshold. Throttled.
+  void bankVoiceSeconds(userId, priorState.joinedAt)
+    .catch(() => undefined)
+    .then(() => import('./achievements'))
     .then((m) => m.syncAndNotifyAchievementsThrottled(userId))
     .catch(() => {});
   lookAfter([priorState]);
@@ -1368,7 +1370,8 @@ export async function sweepAfkMutedMembers(): Promise<AfkAutoMove[]> {
     .from(schema.guilds)
     // The setting outlives a channel that is deleted.
     .innerJoin(schema.channels, and(eq(schema.channels.id, schema.guilds.afkChannelId), isNull(schema.channels.deletedAt)))
-    .where(isNull(schema.guilds.deletedAt));
+    .where(isNull(schema.guilds.deletedAt))
+    .orderBy(schema.guilds.id);
   if (guildsWithAfk.length === 0) return [];
 
   const now = Date.now();
@@ -1393,7 +1396,8 @@ export async function sweepAfkMutedMembers(): Promise<AfkAutoMove[]> {
           lt(schema.voiceStates.selfMuteAt, cutoff),
           ne(schema.voiceStates.channelId, afkChannelId),
         ),
-      );
+      )
+      .orderBy(schema.voiceStates.userId);
 
     for (const cand of candidates) {
       // Their app joins the AFK room by itself. Someone that refuses would be

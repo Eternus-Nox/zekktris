@@ -115,6 +115,8 @@ export async function findStoredFileDir(
 type Db = typeof import('../db').db;
 /** A transaction from db.transaction (what withStoredFileLock hands over). */
 export type StoredFileTx = Parameters<Parameters<Db['transaction']>[0]>[0];
+/** What only reads can do with either. */
+export type Reader = Pick<Db, 'select' | 'selectDistinct'>;
 
 /**
  * Run `fn` holding the lock of one stored file (everything under
@@ -122,7 +124,9 @@ export type StoredFileTx = Parameters<Parameters<Db['transaction']>[0]>[0];
  *
  * Everything that moves a stored file or rewrites it in place takes this
  * lock: the re-key that moves older attachments under a key (cdnRekey.ts),
- * the compression sweep (imageCompression.ts) and admin compress (below).
+ * the compression sweep (imageCompression.ts) and admin compress (below). So do
+ * the admin's delete and the sweep of unused files, which ask once more whether
+ * a file is in use when they have it.
  * Without it a compress that read the file at its old path could write the
  * result back there after the re-key had moved it, putting a copy at the
  * guessable URL again, or stamp the row compressed for a file it never found.
@@ -135,11 +139,16 @@ export async function withStoredFileLock<T>(
   attachmentId: bigint,
   fn: (tx: StoredFileTx) => Promise<T>,
 ): Promise<T> {
+  return withStoredFileLocks([attachmentId], fn);
+}
+
+/** In the order of their numbers, which is that of the other server as well: or
+ *  of two sweeps each could have what the other waits for. */
+async function withStoredFileLocks<T>(ids: bigint[], fn: (tx: StoredFileTx) => Promise<T>): Promise<T> {
   const { db } = await import('../db');
+  const inOrder = [...ids].sort((a, b) => (a < b ? -1 : 1));
   return db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtextextended(${'cdnfile:' + attachmentId.toString()}, 0))`,
-    );
+    for (const id of inOrder) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`cdnfile:${id}`}, 0))`);
     return fn(tx);
   });
 }
@@ -519,11 +528,10 @@ export function parseCdnAttachmentId(url: string | null | undefined): bigint | n
   // run after /cdn/.
   const m = /^\/cdn\/(\d+)\//.exec(url);
   if (!m) return null;
-  try {
-    return BigInt(m[1]!);
-  } catch {
-    return null;
-  }
+  // Anybody may name any address as their picture, and the database refuses to
+  // look for a number that is larger than an id can be.
+  const id = BigInt(m[1]!);
+  return id <= 9223372036854775807n ? id : null;
 }
 
 /**
@@ -642,8 +650,9 @@ export async function isPictureAt(id: bigint, url: string): Promise<boolean> {
  *
  * Fails if one of its queries does: what isn't in here gets deleted.
  */
-async function buildReferencedAttachmentSet(only?: bigint): Promise<Set<string>> {
-  const { db, schema } = await import('../db');
+async function buildReferencedAttachmentSet(only?: bigint, tx?: Reader): Promise<Set<string>> {
+  const { db: usual, schema } = await import('../db');
+  const db = tx ?? usual;
   const used = new Set<string>();
 
   // attachments table: each row references a chat-message file. A file counts
@@ -764,15 +773,17 @@ async function storedFileRelPath(dirPath: string): Promise<string | null> {
  * called it unused and that is no longer true: then nobody was warned.
  */
 export async function deleteStorageItem(attachmentId: bigint, wasShownUnused = false): Promise<boolean> {
-  if (await isUsedAfterAll(attachmentId, wasShownUnused)) {
-    throw errors.conflict('This file is in use now, so it was not deleted. Load the list again to see it.');
-  }
-  const dirPath = path.join(env.UPLOAD_DIR, attachmentId.toString());
-  const isThere = await fs.stat(dirPath).then(() => true, () => false);
-  if (isThere) await fs.rm(dirPath, { recursive: true, force: true });
-  // Also if it was gone already: then the page still shows it.
-  await storedFileChanged(attachmentId);
-  return isThere;
+  return withStoredFileLock(attachmentId, async (tx) => {
+    if (await isUsedAfterAll(tx, attachmentId, wasShownUnused)) {
+      throw errors.conflict('This file is in use now, so it was not deleted. Load the list again to see it.');
+    }
+    const dirPath = path.join(env.UPLOAD_DIR, attachmentId.toString());
+    const isThere = await fs.stat(dirPath).then(() => true, () => false);
+    if (isThere) await fs.rm(dirPath, { recursive: true, force: true });
+    // Also if it was gone already: then the page still shows it.
+    await storedFileChanged(attachmentId);
+    return isThere;
+  });
 }
 
 /**
@@ -868,7 +879,7 @@ async function rewriteFileReferences(
 
   // Chat attachment row — fix the descriptive columns too, and stamp
   // compressed_at so the periodic same-format sweep skips it.
-  await tx
+  const [inMessage] = await tx
     .update(schema.attachments)
     .set({
       url: newUrl,
@@ -879,7 +890,15 @@ async function rewriteFileReferences(
       height: height ?? undefined,
       compressedAt: new Date(),
     })
-    .where(eq(schema.attachments.id, id));
+    .where(eq(schema.attachments.id, id))
+    .returning({ messageId: schema.attachments.messageId });
+  // And the picture there that this is the thumbnail of.
+  if (inMessage) {
+    await tx
+      .update(schema.attachments)
+      .set({ thumbnailUrl: newUrl })
+      .where(and(eq(schema.attachments.messageId, inMessage.messageId), like(schema.attachments.thumbnailUrl, prefix)));
+  }
 
   for (const { column, shows } of await picturePlaces()) {
     await tx.execute(
@@ -907,20 +926,23 @@ export async function compressStorageItem(
   attachmentId: bigint,
   opts?: { maxDimension?: number; quality?: number },
 ): Promise<{ changed: boolean; beforeBytes: number; afterBytes: number }> {
-  return withStoredFileLock(attachmentId, (tx) => compressStorageItemLocked(tx, attachmentId, opts));
+  const { old, ...result } = await withStoredFileLock(attachmentId, (tx) => compressStorageItemLocked(tx, attachmentId, opts));
+  // Not before everyone knows the new address. If the commit failed, nobody
+  // knows which of the two they look for, and both stay.
+  if (old) await fs.unlink(old).catch(() => undefined);
+  await storedFileChanged(attachmentId);
+  return result;
 }
 
 async function compressStorageItemLocked(
   tx: StoredFileTx,
   attachmentId: bigint,
   opts?: { maxDimension?: number; quality?: number },
-): Promise<{ changed: boolean; beforeBytes: number; afterBytes: number }> {
-  const fs = await import('node:fs/promises');
-  const path = await import('node:path');
+): Promise<{ changed: boolean; beforeBytes: number; afterBytes: number; old?: string }> {
   const idDir = path.join(env.UPLOAD_DIR, attachmentId.toString());
 
   const rel = await storedFileRelPath(idDir);
-  if (!rel) throw new Error('File not found');
+  if (!rel) throw errors.badRequest('File not found');
   // "<key>/<name>" for a keyed file; the converted file stays next to it.
   const slash = rel.indexOf('/');
   const key = slash === -1 ? null : rel.slice(0, slash);
@@ -930,14 +952,14 @@ async function compressStorageItemLocked(
   const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
   const SUPPORTED = ['png', 'jpg', 'jpeg', 'webp'];
   if (!SUPPORTED.includes(ext)) {
-    throw new Error('Only PNG, JPEG and WebP images can be compressed');
+    throw errors.badRequest('Only PNG, JPEG and WebP images can be compressed');
   }
 
   const filePath = path.join(dir, name);
   const before = (await fs.stat(filePath)).size;
 
   if (!canShrinkPictures()) {
-    throw new Error('Image compression is unavailable on this server (zk-media is not installed)');
+    throw errors.badRequest('Image compression is unavailable on this server (zk-media is not installed)');
   }
 
   const webp = await toWebp(await fs.readFile(filePath), {
@@ -953,31 +975,31 @@ async function compressStorageItemLocked(
 
   const newName = `${name.replace(/\.[^.]+$/, '')}.webp`;
   const newPath = path.join(dir, newName);
-  const tmpPath = path.join(dir, `.${newName}.compress.tmp`);
-  await fs.writeFile(tmpPath, webp.data);
+  // Not with the name in it: that can be as long as one may be.
+  const tmpPath = path.join(dir, '.compress.tmp');
+  await fs.writeFile(tmpPath, webp.data, { flush: true });
   await fs.rename(tmpPath, newPath);
-  // Remove the old file if the extension changed (png→webp etc.).
-  if (newName !== name) {
-    await fs.unlink(filePath).catch(() => {});
+  const isAnother = newName !== name;
+  try {
+    await rewriteFileReferences(tx, attachmentId, key, newName, webp.data.length, webp.width, webp.height);
+  } catch (err) {
+    // Everyone still looks for the old one.
+    if (isAnother) await fs.rm(newPath, { force: true });
+    throw err;
   }
-
-  await rewriteFileReferences(tx, attachmentId, key, newName, webp.data.length, webp.width, webp.height);
-  await storedFileChanged(attachmentId);
-
-  return { changed: true, beforeBytes: before, afterBytes: webp.data.length };
+  return { changed: true, beforeBytes: before, afterBytes: webp.data.length, ...(isAnother ? { old: filePath } : {}) };
 }
 
-export async function runAttachmentGcSweep(): Promise<{
+/** 1 hour grace — protects in-flight uploads from being raced by
+ *  the GC during a long form-fill or slow claim path. */
+const SWEEP_GRACE_MS = 60 * 60 * 1000;
+const SWEPT_AT_ONCE = 50;
+
+/** Of those with a higher id than `since`. */
+export async function runAttachmentGcSweep(since = 0n): Promise<{
   scanned: number;
   deleted: number;
 }> {
-  const fs = await import('node:fs/promises');
-  const path = await import('node:path');
-  // 1 hour grace — protects in-flight uploads from being raced by
-  // the GC during a long form-fill or slow claim path.
-  const graceMs = 60 * 60 * 1000;
-  const cutoff = new Date(Date.now() - graceMs);
-
   let entries: string[];
   try {
     entries = await fs.readdir(env.UPLOAD_DIR);
@@ -988,27 +1010,38 @@ export async function runAttachmentGcSweep(): Promise<{
 
   const referenced = await buildReferencedAttachmentSet();
 
-  // Walk the disk entries, delete any that are unreferenced AND old
-  // enough. Skip names that aren't snowflake-shaped (defensive against
-  // stray files in the upload root).
+  // Skip names that aren't snowflake-shaped (defensive against stray files in
+  // the upload root).
+  const unused = entries.filter((entry) => /^\d+$/.test(entry) && BigInt(entry) > since && !referenced.has(entry));
   let deleted = 0;
-  for (const entry of entries) {
-    if (referenced.has(entry)) continue;
-    if (!/^\d+$/.test(entry)) continue;
-    const dirPath = path.join(env.UPLOAD_DIR, entry);
-    try {
-      const stat = await fs.stat(dirPath);
-      if (!stat.isDirectory()) continue;
-      if (stat.mtime.getTime() > cutoff.getTime()) continue;
-      await fs.rm(dirPath, { recursive: true, force: true });
-      deleted++;
-      await storedFileChanged(BigInt(entry));
-    } catch (err) {
-      console.warn(`attachment GC: failed to process ${entry}`, err);
-    }
-  }
-
+  for (let i = 0; i < unused.length; i += SWEPT_AT_ONCE) deleted += await sweepUnused(unused.slice(i, i + SWEPT_AT_ONCE));
   return { scanned: entries.length, deleted };
+}
+
+/** Deletes those of them that are old enough. */
+async function sweepUnused(entries: string[]): Promise<number> {
+  const old: string[] = [];
+  for (const entry of entries) {
+    const about = await fs.stat(path.join(env.UPLOAD_DIR, entry)).catch(() => null);
+    if (about?.isDirectory() && Date.now() - about.mtime.getTime() >= SWEEP_GRACE_MS) old.push(entry);
+  }
+  if (old.length === 0) return 0;
+  return withStoredFileLocks(old.map(BigInt), async (tx) => {
+    // Since the sweep began someone may have made one their picture.
+    const referenced = await buildReferencedAttachmentSet(undefined, tx);
+    let deleted = 0;
+    for (const entry of old) {
+      if (referenced.has(entry)) continue;
+      try {
+        await fs.rm(path.join(env.UPLOAD_DIR, entry), { recursive: true, force: true });
+        deleted++;
+        await storedFileChanged(BigInt(entry));
+      } catch (err) {
+        console.warn(`attachment GC: failed to process ${entry}`, err);
+      }
+    }
+    return deleted;
+  });
 }
 
 export interface AttachmentRetentionResult {

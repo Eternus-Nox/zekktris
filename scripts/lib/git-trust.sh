@@ -42,7 +42,9 @@ zk_git_trust() { # <dir> [--no-write]
         export "GIT_CONFIG_KEY_$n=safe.directory" "GIT_CONFIG_VALUE_$n=$d"
         n=$((n + 1))
     done
-    export GIT_CONFIG_COUNT="$n"
+    # An exec bit that came or went (a push over SMB, doctor.sh --fix) is no edit.
+    export "GIT_CONFIG_KEY_$n=core.fileMode" "GIT_CONFIG_VALUE_$n=false"
+    export GIT_CONFIG_COUNT="$((n + 1))"
 
     [[ "${2:-}" == "--no-write" ]] && return 0
     command -v git >/dev/null 2>&1 || return 0

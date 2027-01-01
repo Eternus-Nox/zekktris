@@ -7,7 +7,7 @@ const people = ({ olga, mona, nick, nora, pete, timo, otto, bea, kid, stan, mute
   [olga, mona, nick, nora, pete, timo, otto, bea, kid, stan, mute, hush, family.kim, ban, lena, null];
 
 /** Asks "What now?", with three things to choose from. */
-function ask(world: World, channel: string, by: Person | null, more = {}, message = {}): string {
+export function ask(world: World, channel: string, by: Person | null, more = {}, message = {}): string {
   const id = world.add('polls', { id: world.id(), message_id: world.message(channel, by, '', message), question: 'What now?', created_at: world.at(-HOUR), ...more }).id;
   for (const [position, text] of ['this', 'that', 'neither'].entries()) {
     world.add('poll_options', { id: world.id(), poll_id: id, text, position, created_at: world.at(-HOUR) });
@@ -60,8 +60,6 @@ const everywhere: Story = {
   },
 };
 
-/** By itself: Node answers a bot on either side, and each program looks once a
- *  minute by its own clock whether somebody has earned a badge. */
 const bot: Story = {
   name: 'votes: a bot in every poll',
   more: manyPolls,
@@ -81,7 +79,7 @@ const elsewhere: Story = {
     ask(world, channels.general, mona);
     ask(world, channels.lobby, mona);
   },
-  async tell({ post, delete: remove, again, world, town }) {
+  async tell({ post, delete: remove, again, world, town, alone }) {
     const { mona, nick, timo, bea, stan, dms, channels, area, garden } = town;
     const [first, second, third] = polls(world) as [Asked, Asked, Asked];
     const places = [first.channel, channels.club, channels.lobby, channels.gone, area, dms.open, dms.shy, dms.group, garden, '0', '12345'].filter(Boolean);
@@ -99,7 +97,8 @@ const elsewhere: Story = {
     await post(nick, vote, undefined, { shaken: true });
     await post(nick, vote, { any: 'thing' });
     await remove(nick, vote, undefined, { shaken: true });
-    for (const path of ['x', '-1', '1.5', '%31', '99999999999999999999', '']) {
+    // Node reads the fourth as a 1, and counts it.
+    for (const path of ['x', '-1', '1.5', ...(alone ? [] : ['%31']), '99999999999999999999', '']) {
       await post(nick, vote.replace(second.id, path));
       await remove(nick, vote.replace(second.options[2]!, path));
     }

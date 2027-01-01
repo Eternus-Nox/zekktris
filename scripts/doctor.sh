@@ -63,11 +63,11 @@ if docker compose version >/dev/null 2>&1; then COMPOSE="docker compose"
 elif command -v docker-compose >/dev/null 2>&1; then COMPOSE="docker-compose"
 else COMPOSE=""; fi
 
-APPDATA="$(grep -E '^APPDATA_PATH=' .env 2>/dev/null | cut -d= -f2- | tr -d '"'"'"'' || true)"
+APPDATA="$(grep -E '^APPDATA_PATH=' .env 2>/dev/null | cut -d= -f2- | tr -d '"'"'"'\r' || true)"
 APPDATA="${APPDATA:-/mnt/user/appdata/zekktris}"
 
-# KEY → its value in .env (last assignment wins, quotes and CR stripped).
-env_val() { grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"'"'"'\r' || true; }
+# shellcheck source=lib/env-file.sh
+. "$SCRIPT_DIR/lib/env-file.sh"
 # The bundled SFU is in use unless LIVEKIT_WS_URL points voice elsewhere.
 BUNDLED_SFU=1
 [[ -n "$(env_val LIVEKIT_WS_URL)" ]] && BUNDLED_SFU=0
@@ -121,9 +121,9 @@ fi
 # one that lost its exec bit — a push over SMB does that — still runs. Only a
 # person typing ./scripts/… notices, and --fix puts the bit back for them.
 NOEXEC=()
-for f in scripts/*.sh ops/*.sh install.sh; do
-    [[ -f "$f" && ! -x "$f" ]] && NOEXEC+=("$f")
-done
+while read -r mode _ _ f; do
+    [[ "$mode" == 100755 && -f "$f" && ! -x "$f" ]] && NOEXEC+=("$f")
+done < <(git ls-files -s 'scripts/*.sh' 'ops/*.sh' install.sh 2>/dev/null)
 if [[ ${#NOEXEC[@]} -gt 0 ]]; then
     if [[ "$FIX" == "1" ]] && chmod +x "${NOEXEC[@]}" 2>/dev/null; then
         fixed "restored the exec bit on ${NOEXEC[*]}"
@@ -355,11 +355,14 @@ if [[ -n "$COMPOSE" ]]; then
         '' | off) ;;
         *)  if ! RUST_SAYS="$($COMPOSE exec -T api wget -qO- http://127.0.0.1:3000/health/rust 2>/dev/null)"; then
                 warn "RUST_AREAS is set, but the Rust server is not in front of the api: it needs the Rust gateway (scripts/gateway.sh status), or it kept failing (docker compose logs api | grep zk-server). Once more: ./scripts/rust.sh on"
-            elif grep -q '^!' <<<"$RUST_SAYS"; then
-                warn "${RUST_SAYS%%$'\n'*}"
-                sed -n 's/^! /      /p' <<<"$RUST_SAYS"
             else
-                ok "${RUST_SAYS%%$'\n'*}"
+                while IFS= read -r line; do
+                    case "$line" in
+                        '! '*) echo "      ${line#! }" ;;
+                        *': nothing is wrong') ok "$line" ;;
+                        *' in Rust'*) warn "$line" ;;
+                    esac
+                done <<<"$RUST_SAYS"
             fi ;;
     esac
 
@@ -371,7 +374,7 @@ if [[ -n "$COMPOSE" ]]; then
     # which is how the FCM gap survived so long in the first place.
     CONFIGURED_KEYS=""
     for k in FCM_PROJECT_ID FCM_CLIENT_EMAIL FCM_PRIVATE_KEY; do
-        grep -qE "^${k}=.+" .env 2>/dev/null && CONFIGURED_KEYS="$CONFIGURED_KEYS $k"
+        [[ -z "$(env_val "$k")" ]] || CONFIGURED_KEYS="$CONFIGURED_KEYS $k"
     done
     if [[ -z "$CONFIGURED_KEYS" ]]; then
         warn "no FCM_* in .env — skipped the container env check"
@@ -403,7 +406,7 @@ fi
 # Only meaningful with EDGE_PROXY=cloudflare. Without it Caddy trusts no proxy
 # and a Cf-Connecting-Ip header in the log is just something a client sent.
 head2 "Client IP"
-EDGE_PROXY="$(grep -E '^EDGE_PROXY=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"'"'"'' || true)"
+EDGE_PROXY="$(env_val EDGE_PROXY)"
 if [[ "${EDGE_PROXY:-none}" != "cloudflare" ]]; then
     # Captured, not piped into grep -q: grep stopping at the first match kills
     # `docker logs` with SIGPIPE, and pipefail then reads the match as a miss.
@@ -432,12 +435,14 @@ fi
 
 # ── Push ────────────────────────────────────────────────────────────────────
 head2 "Push"
-if [[ -f "$SCRIPT_DIR/fcm-test.mjs" ]] && grep -qE '^FCM_PROJECT_ID=.+' .env 2>/dev/null; then
-    if node "$SCRIPT_DIR/fcm-test.mjs" >/dev/null 2>&1; then
-        ok "FCM credentials mint a Google access token"
-    else
-        bad "FCM credentials do NOT load (run: node scripts/fcm-test.mjs)"
-    fi
+if [[ -n "$(env_val FCM_PROJECT_ID)" ]]; then
+    # Asked in the container: the server itself may have no Node.
+    FCM="$($COMPOSE exec -T api zk-server check --settings 2>/dev/null | grep -A1 'FCM / Android' | sed -n '2s/^ *//p' || true)"
+    case "$FCM" in
+        configured) ok "FCM configured — Android push is on" ;;
+        '') warn "FCM: the api could not be asked" ;;
+        *) bad "FCM: $FCM" ;;
+    esac
 else
     warn "FCM not configured — Android push is off"
 fi

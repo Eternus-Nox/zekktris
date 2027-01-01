@@ -70,6 +70,7 @@ import { askedInPeace, withChannel, withOrder } from '../lib/channelLists';
 import { changesManaging, managesAnything } from '../lib/channelRights';
 import { parsePerms } from '../lib/permissions';
 import { Store, useSelected, type Source } from '../lib/store';
+import { followsMove } from '../lib/voiceMoves';
 import { hydrateVoicePrefs, setVoicePrefsSyncer, getVoicePrefs } from '../lib/voicePrefs';
 // Static, unlike the lazy voice imports further down: hangUpCall must reach
 // voice.ts inside the click, before React re-renders. voice.ts imports
@@ -347,9 +348,9 @@ interface State {
 
   /**
    * Each 1:1 DM's PENDING poke: the newest poke you got there that you haven't
-   * answered (lib/pendingPokes). It drives the pokes strip atop the DM list,
-   * the pill on the DM row, the bar under the DM's header, the dot on its
-   * poke button, the Home tile's badge and the Pokes section of Mentions.
+   * answered (lib/pendingPokes). It drives the emoji on the DM row, the bar
+   * under the DM's header, the dot on its poke button, the Home tile's badge
+   * and the Pokes section of Mentions.
    *
    * On servers with features.poke_state (`pokeStateEnabled`) it mirrors the
    * server: hydrated from the DM list (on every READY), kept in step by POKE
@@ -5542,7 +5543,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           });
         }
         // What the poke leaves behind for someone who wasn't looking: the
-        // DM's pending poke (the strip, the row pill, the bar in the DM).
+        // DM's pending poke (the emoji on its row, the bar in the DM).
         dispatch({ type: 'POKE_RECEIVED', payload: d, receivedAt: Date.now() });
         // The toast is for someone looking at the app right now — but not
         // when that DM is open (the bar under its header shows the poke,
@@ -5558,6 +5559,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         toasts.push(d.initiator_name, 'poke', 8_000, {
           emoji: d.emoji,
           caption: 'Tap to open · tap the emoji to poke back',
+          chatId: d.channel_id,
           // Tap the toast → open the DM with the sender (the poke arrived on
           // their DM channel). Soft-nav (no full reload — keeps the gateway up).
           onClick: () => navigate(`/channels/@me/${d.channel_id}`),
@@ -5755,9 +5757,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       gateway.on<ReadState>(GatewayEvent.CHANNEL_ACK, (rs) => {
         dispatch({ type: 'READ_STATE_UPSERT', readState: rs });
       }),
-      gateway.on<{ childName: string; kind: 'friend' | 'guild'; label: string }>(
+      gateway.on<{ childName: string; kind: 'friend' | 'guild' | 'guardian'; label: string }>(
         GatewayEvent.FAMILY_REQUEST_CREATE,
         (p) => {
+          // Who asks to be a guardian stands in the summary, not in the list
+          // of requests.
+          if (p.kind === 'guardian') void loadSupervision().catch(() => undefined);
           if (!familyNotifyOnce(`req:${p.childName}:${p.kind}:${p.label}`)) return;
           dispatch({ type: 'FAMILY_NUDGE' });
           const msg = `${p.childName} wants to ${p.label}`;
@@ -5874,6 +5879,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             const connected = voiceMod.getConnectedChannelId();
             // Not in voice at all: nothing to move.
             if (!connected) return;
+            if (!followsMove(connected, newChannelId, appStore.current.dmChannels)) return;
             // Our own doing — either we're already there, or we claimed it
             // before the REST join. Matching against OUTSTANDING CLAIMS as
             // well as the settled channel is what makes two overlapping

@@ -157,11 +157,21 @@ export interface MaintenanceResult {
  * request is already pending, so an impatient double-click cannot queue two
  * updates.
  */
-export async function requestMaintenance(
+export function requestMaintenance(
   action: MaintenanceAction,
   requestedBy: bigint,
   file?: string,
-): Promise<{ queued: boolean; reason?: string }> {
+): Promise<Queued> {
+  // One at a time: two of the same instant would both find nothing waiting.
+  const mine = lastRequest.then(() => queue(action, requestedBy, file));
+  lastRequest = mine.catch(() => undefined);
+  return mine;
+}
+
+type Queued = { queued: boolean; reason?: string };
+let lastRequest: Promise<unknown> = Promise.resolve();
+
+async function queue(action: MaintenanceAction, requestedBy: bigint, file?: string): Promise<Queued> {
   // RESTORE is the one destructive action, and the only one that takes an
   // argument. Validate the filename here to the same exact shape the agent
   // re-validates it to — a bundle name and nothing else, so it cannot escape

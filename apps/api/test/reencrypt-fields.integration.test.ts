@@ -1,5 +1,5 @@
-import { describe, it, expect, afterAll, afterEach, beforeAll } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { describe, it, expect, afterAll, afterEach, beforeAll, vi } from 'vitest';
+import { eq, sql } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import { createUser, cleanupAll } from './seed';
 import { probeDb, closeDb, holdAlone } from './db-available';
@@ -89,6 +89,27 @@ describe.runIf(dbReady)('reencrypt-fields script (integration)', () => {
     expect(stats2.recovery).toBe(0);
     __setKeysForTests(KB, []);
     expect(await consumeRecoveryCode(id, 'AAAA-BBBB-CCCC-DDDD')).toBe(true);
+  });
+
+  it('keeps a secret that was set up anew while it runs', async () => {
+    const id = await createUser();
+    await db.update(schema.users).set({ totpSecret: encryptUnder(KA, 'JBSWY3DPEHPK3PXP') }).where(eq(schema.users.id, id));
+    const anew = encryptUnder(KB, 'KRSXG5CTMVRXEZLU');
+    __setKeysForTests(KB, [KA]);
+
+    // Saved, but not committed before the script has read the old one.
+    let running: ReturnType<typeof reencryptAllFields>;
+    await db.transaction(async (tx) => {
+      await tx.update(schema.users).set({ totpSecret: anew }).where(eq(schema.users.id, id));
+      running = reencryptAllFields();
+      await vi.waitFor(async () => {
+        const waiting = await db.execute(sql`SELECT 1 FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'update "users" set "totp_secret"%'`);
+        expect(waiting.length).toBe(1);
+      }, 5_000);
+    });
+    expect((await running!).failures).toEqual([]);
+    expect((await readUser(id)).totpSecret).toBe(anew);
   });
 
   it('leaves a row untouched and reports it when no configured key can decrypt', async () => {

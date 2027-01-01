@@ -1273,38 +1273,20 @@ body.is-resizing *::after {
   --zk-pet-accent: rgb(var(--c-accent-2));
 }
 
-/* Motion (lib/ZekkPetArt.tsx). Transforms are in the art's 100-unit box and
- * turn about the ground point (50, 88): under the hatched stages' feet, and
- * 6 units under the centred egg's base (lib/petArt.ts PET_GROUND). */
-.zk-pet-motion {
+/* Motion (lib/petMotion.ts, drawn by lib/ZekkPetArt.tsx): the pet stands on
+ * and turns about the ground point (50, 88) of its 100-unit box: under the
+ * hatched stages' feet, and 6 units under the centred egg's base
+ * (lib/petArt.ts PET_GROUND). Eyes blink about their own middle. */
+.zk-pet {
+  transform-origin: 50% 88%;
+}
+.zk-pet-squash {
   transform-box: view-box;
   transform-origin: 50% 88%;
 }
-/* Idle: a gentle bob of ±2 units. */
-.zk-pet-bob {
-  animation: zk-pet-bob 2.4s ease-in-out infinite;
-}
-@keyframes zk-pet-bob {
-  0%, 100% { transform: translateY(-2px); }
-  50% { transform: translateY(2px); }
-}
-/* Asleep: slow breathing instead of the bob. */
-.zk-pet-breathe {
-  animation: zk-pet-breathe 3.2s ease-in-out infinite;
-}
-@keyframes zk-pet-breathe {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.03); }
-}
-/* Egg: one little wobble (±4°) every 3 s, still the rest of the time. */
-.zk-pet-wobble {
-  animation: zk-pet-wobble 3s ease-in-out infinite;
-}
-@keyframes zk-pet-wobble {
-  0%, 24%, 100% { transform: rotate(0deg); }
-  6% { transform: rotate(-4deg); }
-  12% { transform: rotate(4deg); }
-  18% { transform: rotate(-4deg); }
+.zk-pet [data-pet='eye'] {
+  transform-box: fill-box;
+  transform-origin: center;
 }
 /* Tap: a quick squash, and a heart that rises 20 units as it fades. */
 .zk-pet-squash {
@@ -1330,9 +1312,6 @@ body.is-resizing *::after {
   to { opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .zk-pet-bob,
-  .zk-pet-breathe,
-  .zk-pet-wobble,
   .zk-pet-squash {
     animation: none;
   }

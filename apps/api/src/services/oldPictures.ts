@@ -48,7 +48,8 @@ const ofUsers = (column: 'avatarUrl' | 'bannerUrl', spot: SpotName): Place => ({
     db
       .select({ id: schema.users.id, url: schema.users[column] })
       .from(schema.users)
-      .where(like(schema.users[column], '/cdn/%')),
+      .where(like(schema.users[column], '/cdn/%'))
+      .orderBy(schema.users.id),
   swap: async (id, from, to) => {
     const [user] = await db
       .update(schema.users)
@@ -66,7 +67,8 @@ const ofGuilds = (column: 'iconUrl' | 'bannerUrl', spot: SpotName): Place => ({
     db
       .select({ id: schema.guilds.id, url: schema.guilds[column] })
       .from(schema.guilds)
-      .where(like(schema.guilds[column], '/cdn/%')),
+      .where(like(schema.guilds[column], '/cdn/%'))
+      .orderBy(schema.guilds.id),
   swap: async (id, from, to) => {
     const [guild] = await db
       .update(schema.guilds)
@@ -86,8 +88,10 @@ const PLACES = [
 ];
 
 async function read(url: string, before: bigint): Promise<File | null> {
-  const [, digits, key, name] = /^\/cdn\/(\d+)\/(?:([\w-]{22})\/)?([^/]+)$/.exec(url) ?? [];
-  if (!digits || !name || BigInt(digits) >= before) return null;
+  const [, digits, key, inAddress] = /^\/cdn\/(\d+)\/(?:([\w-]{22})\/)?([^/]+)$/.exec(url) ?? [];
+  if (!digits || !inAddress || BigInt(digits) >= before) return null;
+  const name = decodeURIComponent(inAddress);
+  if (name.includes('/')) return null; // not from us: it leads elsewhere
   const id = BigInt(digits);
   // Anyone may name any address as their picture. What is in a message stays
   // there.
@@ -97,7 +101,7 @@ async function read(url: string, before: bigint): Promise<File | null> {
     .where(eq(schema.attachments.id, id))
     .limit(1);
   if (inMessage.length > 0) return null;
-  const file = await openAttachmentForRead(id, decodeURIComponent(name), key ?? null);
+  const file = await openAttachmentForRead(id, name, key ?? null);
   if (!file) return null;
   const parts: Uint8Array<ArrayBuffer>[] = [];
   for await (const part of file.stream) parts.push(new Uint8Array(part as unknown as Buffer));

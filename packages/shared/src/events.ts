@@ -264,8 +264,9 @@ export const GatewayEvent = {
   // polling.
   //
   // FAMILY_REQUEST_CREATE — a supervised child asked the parent to
-  // approve adding a friend or joining a server. Payload:
-  //   { childId, childName, kind: 'friend' | 'guild', label }
+  // approve adding a friend or joining a server, or somebody else wants to
+  // be a guardian too, and the child and they have said yes. Payload:
+  //   { childId, childName, kind: 'friend' | 'guild' | 'guardian', label }
   // FAMILY_FLAG_CREATE — a watch word matched in a message the child
   // sent or received. Payload:
   //   { childId, childName, matchedWord, direction }
@@ -277,9 +278,10 @@ export const GatewayEvent = {
   // changed: a guardian edited their restrictions, a link was accepted
   // or ended, a server was blocked/unblocked for them, or the age sweep
   // released them at 18. Audience is the subject alone (kind:'user') —
-  // it carries no guardian identity. When somebody new watches over a
-  // child, each of its guardians gets one about THEMSELVES as well, to
-  // ask GET /family/me again.
+  // it carries no guardian identity. When somebody else watches over a
+  // child, stops doing so, or wants to no longer, each of its guardians
+  // gets one about THEMSELVES as well, to ask GET /family/me again. So does
+  // whoever a guardian said no to.
   //
   // Payload (see FamilySupervisionUpdate in @zekktris/client):
   //   { restrictions, supervised, isMinor, restrictedHeavily, blockedGuildIds }
@@ -309,15 +311,19 @@ export interface GatewayFrame<T = unknown> {
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * A device's activity, as its client reports it: `active` while the person is
- * using this device (input within the client's idle threshold, app/tab in the
- * foreground, or the desktop shell's system-wide signal), false once they
- * stop. The server derives the user's effective presence from every live
- * connection's activity: chosen 'online' reads 'online' if ANY device is
- * active, else 'idle'. A connection that never reports counts as active.
+ * What a device says about the person, one of three:
+ *   - in use, `{ active: true }`: Zekktris is on the screen of an unlocked
+ *     device and was touched within five minutes, or the device is in a call;
+ *   - away, `{ active: false, away: true }`: on the screen, untouched for five
+ *     to thirty minutes;
+ *   - not there, `{ active: false }`: everything else.
+ * Somebody is online if ANY device is in use, otherwise away if one is away,
+ * otherwise offline. A server that doesn't know `away` reads only `active`. A
+ * connection that never reports counts as in use.
  */
 export interface PresenceActivity {
   active: boolean;
+  away?: boolean;
 }
 
 export interface IdentifyPayload {
@@ -346,11 +352,11 @@ export interface HeartbeatPayload {
 }
 
 /**
- * Client → server PRESENCE_UPDATE (op 3): `d: { active }`. Send it on each
- * local active↔idle transition and never otherwise — the server ignores a
- * repeat of the connection's current value and applies at most one change per
- * connection every 2 s (a faster flip is coalesced, latest value wins). Only
- * send it to a server whose READY carried `features.presence_activity`.
+ * Client → server PRESENCE_UPDATE (op 3): `d: { active, away? }`. Send it each
+ * time what this device says changes and never otherwise. More than before counts
+ * at once, less only once it has lasted for ten seconds (the server waits, the
+ * client doesn't). Only send it to a server whose READY carried
+ * `features.presence_activity`.
  * The user's CHOSEN status is not set here; that is PATCH /users/@me {status}.
  */
 export type PresenceUpdatePayload = PresenceActivity;

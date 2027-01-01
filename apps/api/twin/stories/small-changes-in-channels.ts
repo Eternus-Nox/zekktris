@@ -117,7 +117,7 @@ const pins: Story = {
 
 const reactions: Story = {
   name: 'small changes: everyone takes reactions of others away',
-  async tell({ get, delete: remove, town, world }) {
+  async tell({ get, delete: remove, town, world, alone }) {
     const { olga, mona, nick, nora, channels, messages, secret } = town;
     const up = encodeURIComponent('👍');
     for (const [n, who] of everyone(town).entries()) {
@@ -134,7 +134,8 @@ const reactions: Story = {
     for (const id of [messages.removed, messages.expired, messages.expiring, secret, nick.id]) for (const what of [`${of(id)}/a/${nick.id}`, `${of(id)}/a`, of(id)]) await remove(olga, what);
     for (const emoji of EMOJI) {
       for (const written of new Set([encodeURIComponent(emoji), encodeURIComponent(encodeURIComponent(emoji)), encodeURI(emoji)])) {
-        await remove(mona, `${of(messages.hello)}/${written}/${mona.id}`);
+        // For Node a dot is a step, which leads to all those with a number for an emoji.
+        if (!alone || written !== '.') await remove(mona, `${of(messages.hello)}/${written}/${mona.id}`);
         await remove(mona, `${of(messages.hello)}/${written}`);
       }
     }

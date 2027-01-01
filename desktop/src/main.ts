@@ -358,6 +358,13 @@ function createMainWindow(serverUrl: string, startHidden = false): void {
   mainWindow.on('move', persistBounds);
   wireMaximizeEvents(mainWindow);
 
+  // Whether anybody can see the window (see tellOnScreen). One call for each:
+  // `on` knows each event by its own signature.
+  mainWindow.on('show', tellOnScreen);
+  mainWindow.on('hide', tellOnScreen);
+  mainWindow.on('minimize', tellOnScreen);
+  mainWindow.on('restore', tellOnScreen);
+
   // Unread badge from the page title.
   mainWindow.on('page-title-updated', (_e, title) => {
     applyBadge(badgeCountFromTitle(title));
@@ -906,12 +913,16 @@ function checkForUpdates(interactive = false): void {
 }
 
 // ── Idle / away detection ───────────────────────────────────────────────────
-// Tells the renderer when the machine has been idle (or locked/suspended)
-// and when it's back. The web app reports that as this device's activity
-// (apps/web/src/lib/usePresenceActivity.ts), so the user's presence follows
-// the device in use; against an older server it auto-sets Away / Online
-// instead. Only the native shell can see system-wide idle; a browser tab
-// can't. Threshold: 10 minutes. A locked or sleeping machine stays idle until
+// Tells the renderer two things only the native shell can see:
+//
+//   - whether the window is on the screen: shown, not minimized, and the
+//     computer unlocked and awake. Somebody is online only while it is, or in
+//     a call (apps/web/src/lib/onScreen.ts, usePresenceActivity.ts). The page
+//     can't tell: with backgroundThrottling off it always counts as visible.
+//   - whether the machine has been idle (or locked / suspended). Against an
+//     older server the web app sets Away / Online by it.
+//
+// Threshold: 10 minutes. A locked or sleeping machine stays idle until
 // it is unlocked / resumed, whatever the input idle time says (see idle.ts).
 const IDLE_THRESHOLD_SEC = 600;
 const IDLE_POLL_MS = 30_000;
@@ -919,7 +930,20 @@ let idleState = false;
 let idleTimer: ReturnType<typeof setInterval> | null = null;
 const idleTracker = new IdleTracker(IDLE_THRESHOLD_SEC);
 
+let onScreen = false;
+
+function tellOnScreen(): void {
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const next = !!win && win.isVisible() && !win.isMinimized() && !idleTracker.screenOff;
+  if (next === onScreen) return;
+  onScreen = next;
+  win?.webContents.send('zk:on-screen', next);
+}
+
+/** Every lock, sleep and poll ends here, so the poll also finds a window whose
+    event never came. */
 function setIdle(next: boolean | null): void {
+  tellOnScreen();
   if (next === null || next === idleState) return;
   idleState = next;
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -956,6 +980,10 @@ function startIdleWatch(): void {
 // The renderer asks for the current idle state on load (so it can sync
 // presence immediately after a reload).
 ipcMain.handle('zk:get-idle-state', () => idleState);
+ipcMain.handle('zk:get-on-screen', () => {
+  tellOnScreen();
+  return onScreen;
+});
 
 // Theme-aware app icons. The web app rasterizes the Zekktris mark in the
 // active theme's colors to PNGs (one window-sized, one tray-sized) and sends

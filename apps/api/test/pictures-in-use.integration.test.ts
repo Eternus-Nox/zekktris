@@ -16,6 +16,7 @@ import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import { env } from '../src/env';
+import { jobs, runJob } from '../src/jobs';
 import { createApp } from '../src/server';
 import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
@@ -31,15 +32,18 @@ const folder = (url: string) => path.join(env.UPLOAD_DIR, url.split('/')[2]!);
 
 const picture = () => saveUploadedFile(asFile(png(8, 8), 'a.png', 'image/png'));
 
-async function patch(route: string, userId: bigint, body: object) {
+async function send(method: string, route: string, userId: bigint, body: object) {
   const { session } = await createSession({ userId, userAgent: 'test', ipAddress: null });
-  const res = await app.request(`/api/v1${route}`, {
-    method: 'PATCH',
+  const res = await app.request(route.startsWith('/api') ? route : `/api/v1${route}`, {
+    method,
     headers: { authorization: `Bearer ${await signAccessToken({ userId, sessionId: session.id })}`, 'content-type': 'application/json' },
     body: JSON.stringify(body),
   });
-  expect(res.status).toBe(200);
+  const answer = await res.text();
+  expect(res.ok, answer).toBe(true);
+  return JSON.parse(answer || '{}') as Record<string, { id: string; token: string }>;
 }
+const patch = (route: string, userId: bigint, body: object) => send('PATCH', route, userId, body);
 
 describe.runIf(ready)('the file of a picture', () => {
   let someone: bigint;
@@ -134,5 +138,45 @@ describe.runIf(ready)('the file of a picture', () => {
     vi.restoreAllMocks();
     await runAttachmentGcSweep();
     expect([theirs, photo, unused].map((url) => existsSync(folder(url)))).toEqual([true, true, false]);
+  });
+
+  it('stays if its address was given with the name of this server in front of it', async () => {
+    const me = await createUser();
+    const guildId = await createGuild(me);
+    await addMember(guildId, me);
+    const channelId = await createChannel(guildId);
+    const files = [await picture(), await picture(), await picture(), await picture(), await picture(), await picture()].map(({ url }) => url);
+    const whole = files.map((url) => `${new URL(env.PUBLIC_URL).origin}${url}`);
+    const party = { name: 'A party', startAt: new Date(Date.now() + 86_400_000).toISOString(), locationKind: 'external', locationText: 'here' };
+
+    await send('POST', `/channels/${channelId}/webhooks`, me, { name: 'One', avatarUrl: whole[0] });
+    const { webhook } = await send('POST', `/channels/${channelId}/webhooks`, me, { name: 'Two' });
+    await patch(`/webhooks/${webhook!.id}`, me, { avatarUrl: whole[1] });
+    await send('POST', `/api/webhooks/${webhook!.id}/${webhook!.token}`, me, { content: 'x', avatar_url: whole[2] });
+    await send('POST', `/guilds/${guildId}/events`, me, { ...party, imageUrl: whole[3] });
+    const { event } = await send('POST', `/guilds/${guildId}/events`, me, party);
+    await patch(`/guilds/${guildId}/events/${event!.id}`, me, { imageUrl: whole[4] });
+
+    const old = new Date(Date.now() - 2 * 3600_000);
+    for (const url of files) await fs.utimes(folder(url), old, old);
+    await runAttachmentGcSweep();
+    expect(files.map((url) => existsSync(folder(url)))).toEqual([true, true, true, true, true, false]);
+  });
+
+  it('stays if it is older than all there is: then it is of another database', async () => {
+    // The accounts from when this channel was made are gone. Its files are not of another one.
+    const [first] = await db.select({ id: schema.users.id }).from(schema.users).orderBy(schema.users.id).limit(1);
+    const channel = first!.id - 2n;
+    await db.insert(schema.channels).values({ id: channel, type: 'group_dm' });
+    const [before, then, since] = [path.join(env.UPLOAD_DIR, '1'), path.join(env.UPLOAD_DIR, String(channel + 1n)), folder((await picture()).url)];
+    const old = new Date(Date.now() - 2 * 3600_000);
+    for (const one of [before, then]) await fs.mkdir(one);
+    for (const one of [before, then, since]) await fs.utimes(one, old, old);
+    try {
+      expect(await runJob(jobs.find(({ name }) => name === 'unused-files')!)).toBe(true);
+    } finally {
+      await db.delete(schema.channels).where(eq(schema.channels.id, channel));
+    }
+    expect([before, then, since].map(existsSync)).toEqual([true, false, false]);
   });
 });

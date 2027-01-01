@@ -73,7 +73,7 @@ export function JoinServerView() {
       if (restricted) {
         try {
           await rest.familyRequestGuild(preview.code);
-          setErr('This server is restricted. We asked your parent to approve it.');
+          setErr('This server is restricted. We asked your parent to approve it; the request runs out after 30 days.');
         } catch {
           setErr('This server is restricted by your parent.');
         }

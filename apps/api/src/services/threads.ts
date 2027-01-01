@@ -411,5 +411,5 @@ export async function runThreadAutoArchiveSweep(): Promise<
       ),
     )
     .returning();
-  return updated;
+  return updated.sort((a, b) => (a.id < b.id ? -1 : 1));
 }

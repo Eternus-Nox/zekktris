@@ -235,7 +235,7 @@ function GalleryPhoto({
   const inner = src ? (
     <img src={src} alt={realName(a)} loading="lazy" className="h-full w-full object-cover" />
   ) : (
-    <span className="flex h-full w-full items-center justify-center text-ink-4">
+    <span className="flex h-full w-full items-center justify-center text-ink-3">
       {expired ? <Clock size={16} /> : <Lock size={16} />}
     </span>
   );

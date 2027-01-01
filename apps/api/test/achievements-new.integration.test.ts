@@ -1,10 +1,14 @@
-import { describe, it, expect, afterAll } from 'vitest';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { describe, it, expect, afterAll, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
+import { Permissions as P } from '@zekktris/shared/permissions';
 import { db, schema } from '../src/db';
 import { achievementsForUser } from '../src/services/achievements';
+import { joinVoice, leaveVoice } from '../src/services/voice';
 import { nextSnowflake } from '../src/snowflake';
-import { createUser, createGuild, createChannel, createMessage, createDmChannel, cleanupAll } from './seed';
+import { createUser, createGuild, addMember, createChannel, createMessage, createDmChannel, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { meanwhile } from './helpers/meanwhile';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -311,5 +315,27 @@ describe.runIf(dbReady)('new achievements (integration)', () => {
       .where(eq(schema.userVoiceStats.userId, u));
     shelf = await achievementsForUser(u);
     expect(byId(shelf, 'event_horizon').earned).toBe(true);
+  });
+
+  it.each([
+    ['hangs up', (who: bigint) => leaveVoice(who)],
+    ['joins another call', joinVoice],
+  ])('voice: of somebody who %s the time is counted before the badges are', async (_, next) => {
+    const u = await createUser();
+    const guildId = await createGuild(u, P.VIEW_CHANNEL | P.CONNECT);
+    await addMember(guildId, u);
+    const here = await createChannel(guildId, { type: 'guild_voice' });
+    const there = await createChannel(guildId, { type: 'guild_voice' });
+    await db.insert(schema.userVoiceStats).values({ userId: u, joins: 1, totalSeconds: 59 * 60 });
+    await db.insert(schema.voiceStates).values({ userId: u, guildId, channelId: here, sessionId: 'vc-1', joinedAt: new Date(Date.now() - 120_000) });
+    await meanwhile(
+      (tx) => tx.select().from(schema.userVoiceStats).where(eq(schema.userVoiceStats.userId, u)).for('update'),
+      () => next(u, there),
+      () => sleep(300),
+    );
+    await vi.waitFor(async () => {
+      const earned = await db.select().from(schema.userAchievements).where(eq(schema.userAchievements.userId, u));
+      expect(earned.map((one) => one.achievementId)).toContain('event_horizon');
+    }, 5000);
   });
 });

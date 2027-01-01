@@ -243,6 +243,15 @@ export async function claimDue(): Promise<schema.ScheduledMessage[]> {
   );
 }
 
+/** Whether its author hasn't taken it back since it was claimed. */
+export async function stillWaits(scheduledId: bigint): Promise<boolean> {
+  const [row] = await db
+    .select({ id: schema.scheduledMessages.id })
+    .from(schema.scheduledMessages)
+    .where(eq(schema.scheduledMessages.id, scheduledId));
+  return row !== undefined;
+}
+
 /**
  * Worker calls this when a row was successfully turned into a
  * real message. Deletes the schedule entry.
@@ -359,8 +368,8 @@ export async function fireScheduled(args: {
       messageDTO: toMessage({
         message: created.message,
         author,
-        attachments: [],
-        reactions: [],
+        mentionedUserIds: created.mentionedUserIds,
+        mentionedRoleIds: created.mentionedRoleIds,
       }),
       guildId: channel.guildId ?? null,
       channelId: row.channelId,

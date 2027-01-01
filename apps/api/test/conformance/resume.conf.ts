@@ -427,9 +427,9 @@ describe('RESUME, with short waits', () => {
     const before = await world.connect(user);
     before.drop();
     // This takes longer than the session waits, and both began with the drop.
-    const isOffline = async () =>
-      (await sql`SELECT 1 FROM users WHERE id = ${user} AND status = 'offline'`).length;
-    await eventually('the status offline', isOffline, ENOUGH_MS);
+    const hasGone = () =>
+      Object.keys(world.redis.hash(`zekktris:presence:u:${user}`)).length === 0;
+    await eventually('the end of it', hasGone, ENOUGH_MS);
     const client = await world.open();
     client.resume(before.token, before.sessionId, before.seq);
     await expectNewStart(client, before);

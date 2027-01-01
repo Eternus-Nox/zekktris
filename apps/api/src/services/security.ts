@@ -42,11 +42,17 @@ let watchCache: RegExp | null = null;
 let wordsCacheAt = 0;
 const CACHE_MS = 15_000;
 
+/** As it is set now. Before anybody has changed it there may be no row. */
+export async function readConfig(): Promise<SecurityConfig> {
+  const [row] = await db.select().from(schema.securityConfig).limit(1);
+  return row ?? { spamEnabled: true, spamMaxMessages: 8, spamWindowSeconds: 10, spamCooldownSeconds: 600, wordFilterEnabled: true };
+}
+
+/** The same for messages: what it was a few seconds ago is good enough. */
 export async function getConfig(): Promise<SecurityConfig> {
   if (configCache && Date.now() - configCacheAt < CACHE_MS) return configCache;
-  let row: SecurityConfig | undefined;
   try {
-    [row] = await db.select().from(schema.securityConfig).limit(1);
+    configCache = await readConfig();
   } catch {
     // Table missing (migration 0073 not applied yet): run with defaults
     // but DISABLE the detectors — a half-deployed security system must
@@ -58,27 +64,17 @@ export async function getConfig(): Promise<SecurityConfig> {
       spamCooldownSeconds: 600,
       wordFilterEnabled: false,
     };
-    configCacheAt = Date.now();
-    return configCache;
   }
-  configCache = row ?? {
-    spamEnabled: true,
-    spamMaxMessages: 8,
-    spamWindowSeconds: 10,
-    spamCooldownSeconds: 600,
-    wordFilterEnabled: true,
-  };
   configCacheAt = Date.now();
   return configCache;
 }
 
 export async function updateConfig(patch: Partial<SecurityConfig>): Promise<SecurityConfig> {
-  await db
-    .insert(schema.securityConfig)
-    .values({ id: 1, ...patch })
-    .onConflictDoUpdate({ target: schema.securityConfig.id, set: patch });
+  // With its id, or there would be nothing to set for an empty patch.
+  const set = { id: 1, ...patch };
+  await db.insert(schema.securityConfig).values(set).onConflictDoUpdate({ target: schema.securityConfig.id, set });
   configCache = null;
-  return getConfig();
+  return readConfig();
 }
 
 export type WordSeverity = 'blocked' | 'watch';

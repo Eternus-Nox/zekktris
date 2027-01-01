@@ -77,6 +77,8 @@ interface ToastOptions {
   /** Replace the toast still up under this key instead of adding one (see
       the header). */
   key?: string;
+  /** The chat it is about: it goes once that one is open (`chatOpened`). */
+  chatId?: string;
 }
 
 /** One toast as the renderer sees it. */
@@ -91,6 +93,8 @@ interface Toast extends ToastView {
 
 interface ToastContextValue {
   push: (message: string, kind?: ToastKind, ttlMs?: number, opts?: ToastOptions) => void;
+  /** Takes away what is about this chat: "Tap to open" is done. */
+  chatOpened: (chatId: string) => void;
 }
 
 const ToastContext = createContext<ToastContextValue | null>(null);
@@ -158,6 +162,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         caption: opts?.caption,
         emoji: opts?.emoji,
         icon: opts?.icon,
+        chatId: opts?.chatId,
       };
       setToasts((arr) =>
         replacing !== undefined && arr.some((t) => t.id === id)
@@ -180,11 +185,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [dismiss],
   );
 
-  // Stable context value — `push` is a stable useCallback, so this object is
-  // permanently identity-stable. Without the memo the `{ push }` literal was
-  // fresh every render, making `useToasts()` an unstable dependency that
-  // re-ran every `[..., toasts]` effect/memo across the app on any re-render.
-  const value = useMemo(() => ({ push }), [push]);
+  const chatOpened = useCallback((chatId: string) => {
+    setToasts((arr) => (arr.some((t) => t.chatId === chatId) ? arr.filter((t) => t.chatId !== chatId) : arr));
+  }, []);
+
+  // Stable context value — both are stable useCallbacks, so this object is
+  // permanently identity-stable. Without the memo the literal was fresh every
+  // render, making `useToasts()` an unstable dependency that re-ran every
+  // `[..., toasts]` effect/memo across the app on any re-render.
+  const value = useMemo(() => ({ push, chatOpened }), [push, chatOpened]);
 
   return (
     <ToastContext.Provider value={value}>

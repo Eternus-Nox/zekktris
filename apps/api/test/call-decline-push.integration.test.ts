@@ -26,6 +26,17 @@ vi.mock('../src/services/push', async (orig) => ({
   }),
 }));
 
+// And the one that rings an iPhone.
+const rung: Array<{ userId: bigint; call: Record<string, unknown> }> = [];
+vi.mock('../src/services/apns', async (orig) => ({
+  ...(await orig<typeof import('../src/services/apns')>()),
+  hasVoipTokens: async () => true,
+  sendVoipToUser: async (userId: bigint, call: Record<string, unknown>) => {
+    rung.push({ userId, call });
+    return 1;
+  },
+}));
+
 const dbReady = await probeDb();
 if (!dbReady) {
   // eslint-disable-next-line no-console
@@ -129,6 +140,7 @@ describe.runIf(dbReady)('POST /call-decline (push notification Decline, no beare
       callerId: caller,
       callStartedAtMs: await callStartedAtMs(dm),
     });
+    expect(rung.find((r) => r.userId === callee)?.call).toEqual(ring.payload.data);
 
     expect(await inVoice(caller, dm)).toBe(true);
     const decline = await declineWith(token as string);
