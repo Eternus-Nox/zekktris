@@ -1,16 +1,37 @@
 package com.zekktris.data
 
+/** Whether the person is there, on this device. */
+enum class DeviceUse {
+    /** On the screen and touched lately, or in a call. */
+    InUse,
+
+    /** On the screen, but nobody has touched it for a while. */
+    Away,
+
+    /** Closed, in the background, locked, or lying there forgotten. */
+    NotThere;
+
+    /** `presence` in IDENTIFY and RESUME, and the body of PRESENCE_UPDATE
+     *  (op 3). A server that doesn't know `away` ignores it. */
+    val wire: Map<String, Boolean>
+        get() = when (this) {
+            InUse -> mapOf("active" to true)
+            Away -> mapOf("active" to false, "away" to true)
+            NotThere -> mapOf("active" to false)
+        }
+}
+
 /**
  * Multi-device presence: the user's status follows the device in use.
  *
  * A server whose READY carries `features.presence_activity` derives the
  * EFFECTIVE status everyone sees from the status the user picked
- * (`SelfUser.chosenStatus`) and the activity each connected device reports:
- * chosen "online" reads "online" while ANY device is in use and "idle" once
- * none is (Zekktris open somewhere, nobody using it). This device reports its
- * activity in IDENTIFY/RESUME and with PRESENCE_UPDATE (op 3) on each change
- * ([Gateway.setPresenceActive]), and never PATCHes /users/@me {status} on its
- * own. Older servers ignore the reports; Android never had an automatic
+ * (`SelfUser.chosenStatus`) and what each connected device says of itself
+ * ([DeviceUse]): with one in use it is as picked, with one on the screen but
+ * untouched Online reads Away, and with none there everybody reads offline.
+ * This device says it in IDENTIFY/RESUME and with PRESENCE_UPDATE (op 3) on
+ * each change ([Gateway.setDeviceUse]), and never PATCHes /users/@me {status}
+ * on its own. Older servers ignore the reports; Android never had an automatic
  * away, so nothing else changes there. Every status it PATCHes is a pick in
  * the status picker, sent with `statusSource: "manual"`
  * ([com.zekktris.data.model.ProfilePatch.statusPick]).
@@ -18,31 +39,32 @@ package com.zekktris.data
  * Pure logic, no Android types. Mirrors ios-native DevicePresence.swift.
  */
 object DevicePresence {
-    /** Time without input before this device counts as not in use. Same
-     *  5 minutes as the web client and iOS. */
-    const val IDLE_THRESHOLD_MS = 5 * 60_000L
+    /** Time without a touch before a device on the screen is away: the same
+     *  5 minutes as on the website and iOS. */
+    const val AWAY_AFTER_MS = 5 * 60_000L
 
-    /** How often a foreground app re-checks the threshold. */
-    const val TICK_MS = 60_000L
-
-    /**
-     * Whether the person is using this device: the app is in the foreground
-     * AND they touched it within the threshold or are talking in voice. A
-     * backgrounded app is idle at once, even with the socket still up (a
-     * background voice call, or the minutes before Android kills it).
-     * [msSinceInteraction] is null when there was no interaction at all.
-     */
-    fun isActive(foreground: Boolean, msSinceInteraction: Long?, talking: Boolean): Boolean =
-        foreground && (talking || (msSinceInteraction != null && msSinceInteraction < IDLE_THRESHOLD_MS))
+    /** Time without a touch before it counts as forgotten. */
+    const val GONE_AFTER_MS = 30 * 60_000L
 
     /**
-     * Whether a change in who is speaking in voice is an interaction for
-     * presence: we started talking ([me] in [next]) or just stopped ([me] in
-     * [prev]) — stopping counts too, so the idle threshold runs from the end
-     * of a long monologue rather than its start.
+     * [inCall]: this device is in a call, a voice channel or a stage. That is
+     * using it, with the phone locked and in a pocket as well. Otherwise an
+     * app that isn't in front isn't there, at once: the server waits a moment
+     * before others see it, so this never does.
      */
-    fun talkingChanged(me: String?, prev: Set<String>, next: Set<String>): Boolean =
-        me != null && (me in prev || me in next)
+    fun use(foreground: Boolean, msSinceTouch: Long, inCall: Boolean): DeviceUse = when {
+        inCall -> DeviceUse.InUse
+        !foreground -> DeviceUse.NotThere
+        msSinceTouch < AWAY_AFTER_MS -> DeviceUse.InUse
+        msSinceTouch < GONE_AFTER_MS -> DeviceUse.Away
+        else -> DeviceUse.NotThere
+    }
+
+    /** Time until [use] changes by the clock alone; null while it doesn't. */
+    fun nextChange(foreground: Boolean, msSinceTouch: Long, inCall: Boolean): Long? {
+        if (!foreground || inCall) return null
+        return listOf(AWAY_AFTER_MS, GONE_AFTER_MS).firstOrNull { it > msSinceTouch }?.minus(msSinceTouch)
+    }
 
     /**
      * The status the picker shows as selected: what the user CHOSE. An older
@@ -102,33 +124,32 @@ object DevicePresence {
 }
 
 /**
- * What this device has told the gateway about its activity, so a change is
- * sent once and never repeated. Owned by [Gateway] (which serializes access);
- * mirrors the web client's presenceActive / presenceSent pair
- * (packages/client/src/gateway.ts) and iOS's PresenceReport.
+ * What this device has told the gateway about its use, so a change is sent
+ * once and never repeated. Owned by [Gateway] (which serializes access);
+ * mirrors iOS's PresenceReport.
  */
 class PresenceReport {
-    /** The activity the app last reported. null until it reports: IDENTIFY
-     *  then omits `presence`, which the server reads as active. */
-    var reported: Boolean? = null
+    /** What the app last reported. null until it reports: IDENTIFY then
+     *  omits `presence`, which the server reads as in use. */
+    var reported: DeviceUse? = null
         private set
 
     /** The value the server's session holds for this connection (sent in
      *  IDENTIFY/RESUME or as op 3). null = nothing sent on this session. */
-    var sent: Boolean? = null
+    var sent: DeviceUse? = null
         private set
 
-    fun report(active: Boolean) { reported = active }
+    fun report(use: DeviceUse) { reported = use }
 
     /** `presence` for an IDENTIFY. Records it as what the server holds. */
-    fun identifyValue(): Boolean? {
+    fun identifyValue(): DeviceUse? {
         sent = reported
         return reported
     }
 
     /** `presence` for a RESUME. Omitted (null) keeps the resumed session's
      *  value, which is the one we last sent. */
-    fun resumeValue(): Boolean? {
+    fun resumeValue(): DeviceUse? {
         reported?.let { sent = it }
         return reported
     }
@@ -138,7 +159,7 @@ class PresenceReport {
      * due: not live yet, an older server, nothing reported, or no change
      * since the server last heard from us. Records a returned value as sent.
      */
-    fun takeUpdate(live: Boolean, supported: Boolean): Boolean? {
+    fun takeUpdate(live: Boolean, supported: Boolean): DeviceUse? {
         val r = reported
         if (!live || !supported || r == null || r == sent) return null
         sent = r

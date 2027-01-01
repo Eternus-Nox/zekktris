@@ -36,10 +36,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,21 +53,17 @@ import androidx.compose.ui.unit.sp
 import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.data.model.AdminGuild
-import com.zekktris.data.model.AdminStorage
 import androidx.activity.compose.BackHandler
 import com.zekktris.data.model.AdminUser
 import com.zekktris.data.model.Channel
 import com.zekktris.data.model.PeekGuildResult
 import com.zekktris.data.model.PeekMessage
-import com.zekktris.data.model.StorageItem
 import com.zekktris.ui.components.BottomSheet
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.PeekMessageRow
-import com.zekktris.ui.components.PrimaryButton
 import com.zekktris.ui.components.ScreenScaffold
 import com.zekktris.ui.components.SectionLabel
 import com.zekktris.ui.theme.ZkInk
-import kotlinx.coroutines.launch
 import com.zekktris.ui.theme.ZkMono
 import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkStatus
@@ -88,7 +83,7 @@ private fun tierColor(tier: String): Color = when (tier.lowercase()) {
 @Composable
 fun AdminScreen(store: AppStore, state: AppState) {
     val isAdmin = state.me?.isAdmin == true
-    var tab by remember { mutableIntStateOf(if (isAdmin) 0 else 1) }
+    var tab by rememberSaveable { mutableIntStateOf(if (isAdmin) 0 else 1) }
     LaunchedEffect(Unit) { store.loadAdminOverview() }
     // The account whose Account Info page is open. It takes the whole screen
     // (its own back chevron returns here, to the same tab).
@@ -120,7 +115,7 @@ fun AdminScreen(store: AppStore, state: AppState) {
                 0 -> OverviewTab(state)
                 1 -> UsersTab(store, state) { openAccountId = it }
                 2 -> ServersTab(store, state, isAdmin)
-                3 -> StorageTab(store, state)
+                3 -> AdminStorageTab(store)
                 4 -> AdminSecurityTab(store, isAdmin)
                 else -> AdminMonetizationTab(store)
             }
@@ -449,160 +444,7 @@ private fun ObservedChannelMessages(store: AppStore, channelId: String) {
     }
 }
 
-// ── Storage ──────────────────────────────────────────────────────────────────
-
-@Composable
-private fun StorageTab(store: AppStore, state: AppState) {
-    val p = ZkTheme.palette
-    LaunchedEffect(Unit) { store.loadAdminStorage() }
-    val st: AdminStorage? = state.adminStorage
-    var showFiles by remember { mutableStateOf(false) }
-    if (st == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = p.accent) }
-        return
-    }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        StatCard("On-disk total", byteStr(st.onDisk.totalBytes), "${st.onDisk.totalCount} files")
-        StatCard("Unused", byteStr(st.onDisk.unusedBytes), "${st.onDisk.unusedCount} files")
-        StatCard("Attachments", byteStr(st.attachments.totalBytes ?: 0), "${st.attachments.count} files")
-        StatCard("Avatars", "${st.avatars.count}")
-        StatCard("Banners", "${st.banners.count}")
-        StatCard("Emojis", "${st.emojis.count}")
-        StatCard("Stickers", "${st.stickers.count}")
-        PrimaryButton("Run garbage collection") { store.runStorageGc() }
-        SecondaryButton("Browse files") { showFiles = true }
-    }
-    if (showFiles) StorageFilesSheet(store) { showFiles = false }
-}
-
-/// Paged on-disk file browser: sort by size/recent, per-item compress +
-/// delete. Mirrors iOS's StorageItemsView. Paging state is local.
-@Composable
-private fun StorageFilesSheet(store: AppStore, onDismiss: () -> Unit) {
-    val p = ZkTheme.palette
-    val scope = rememberCoroutineScope()
-    var sort by remember { mutableStateOf("size") }
-    val items = remember { mutableStateListOf<StorageItem>() }
-    var page by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(false) }
-    var hasMore by remember { mutableStateOf(true) }
-    // Monotonic request token: a reset (sort change) supersedes any in-flight
-    // load so a stale load-more response can't append onto freshly-reset data.
-    // Runs on Main between suspension points, so the ++/compare are serialized.
-    var loadSeq by remember { mutableIntStateOf(0) }
-
-    suspend fun load(reset: Boolean) {
-        // Only guard duplicate load-more; a reset must never be dropped or the
-        // sort segment desyncs from the data.
-        if (!reset && (loading || !hasMore)) return
-        loadSeq += 1
-        val token = loadSeq
-        loading = true
-        // The server storage list is 1-indexed (page 0 clamps to 1); walk 1,2,3…
-        val nextPage = if (reset) 1 else page + 1
-        val listing = store.adminStorageItems(nextPage, sort)
-        if (token != loadSeq) return // superseded by a newer request; drop this response (loading owned by the winner)
-        if (reset) { items.clear(); page = 0 }
-        val have = items.mapTo(HashSet()) { it.id }
-        items.addAll(listing.items.filter { it.id !in have })
-        page = nextPage
-        hasMore = listing.items.size >= 50
-        loading = false
-    }
-    LaunchedEffect(sort) { load(reset = true) }
-
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg1) {
-        Text("Files", color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-        // Sort segmented control.
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SortSeg("Largest", sort == "size") { sort = "size" }
-            SortSeg("Recent", sort == "recent") { sort = "recent" }
-        }
-        LazyColumn(Modifier.fillMaxWidth().fillMaxHeight(0.82f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (items.isEmpty() && loading) {
-                item { Box(Modifier.fillMaxWidth().padding(top = 40.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = p.accent) } }
-            } else if (items.isEmpty()) {
-                item { Text("No files.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 14.sp, modifier = Modifier.padding(top = 40.dp)) }
-            } else {
-                items(items, key = { it.id }) { item ->
-                    StorageFileRow(
-                        item,
-                        onCompress = { scope.launch { if (store.adminCompressStorageItem(item.id)) load(reset = true) } },
-                        onDelete = { scope.launch { if (store.adminDeleteStorageItem(item.id)) { items.remove(item) } } },
-                    )
-                }
-                if (hasMore) {
-                    item {
-                        Text(
-                            if (loading) "Loading…" else "Load more",
-                            color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.Medium, fontSize = 14.sp,
-                            modifier = Modifier.fillMaxWidth().clickable(enabled = !loading) { scope.launch { load(reset = false) } }.padding(vertical = 10.dp),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StorageFileRow(item: StorageItem, onCompress: () -> Unit, onDelete: () -> Unit) {
-    val p = ZkTheme.palette
-    // Newer files arrive as "<key>/<name>": the key is the random part of the
-    // file's link, not its name, so show only what follows the last "/".
-    // Older files have no key and show as before.
-    val name = item.filename?.substringAfterLast('/')?.takeIf { it.isNotEmpty() }
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(p.bg2).padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(name ?: "(unnamed)", color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(item.category, color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 11.sp)
-                Text(byteStr(item.sizeBytes), color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp))
-                if (!item.referenced) {
-                    Text(
-                        "UNUSED", color = ZkStatus.danger, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 9.sp,
-                        modifier = Modifier.padding(start = 6.dp).clip(RoundedCornerShape(4.dp)).background(ZkStatus.danger.copy(alpha = 0.15f)).padding(horizontal = 5.dp, vertical = 1.dp),
-                    )
-                }
-            }
-        }
-        if (item.compressed == false) {
-            Text("Compress", color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 12.sp, modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(p.bg3).clickable(onClick = onCompress).padding(horizontal = 10.dp, vertical = 5.dp))
-        }
-        Icon(Icons.Filled.Delete, "Delete", tint = ZkStatus.danger, modifier = Modifier.padding(start = 8.dp).clip(CircleShape).clickable(onClick = onDelete).padding(4.dp).size(18.dp))
-    }
-}
-
-@Composable
-private fun SortSeg(label: String, selected: Boolean, onClick: () -> Unit) {
-    val p = ZkTheme.palette
-    Text(
-        label,
-        color = if (selected) p.bg0 else ZkInk.ink2, fontFamily = ZkSans, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, fontSize = 13.sp,
-        modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(if (selected) p.accent else p.bg2).clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 6.dp),
-    )
-}
-
 // ── Shared ───────────────────────────────────────────────────────────────────
-
-@Composable
-private fun Placeholder(what: String) {
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Text("$what — coming soon", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 15.sp)
-    }
-}
-
-@Composable
-private fun SecondaryButton(label: String, onClick: () -> Unit) {
-    val p = ZkTheme.palette
-    Text(
-        label,
-        color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
-        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.bg2).clickable(onClick = onClick).padding(vertical = 13.dp),
-    )
-}
 
 @Composable
 private fun Badge(label: String, color: Color) {
@@ -649,17 +491,5 @@ private fun fmtUptime(seconds: Int): String {
         d > 0 -> "${d}d ${h}h"
         h > 0 -> "${h}h ${m}m"
         else -> "${m}m"
-    }
-}
-
-private fun byteStr(bytes: Long): String {
-    val gb = 1024.0 * 1024 * 1024
-    val mb = 1024.0 * 1024
-    val kb = 1024.0
-    return when {
-        bytes >= gb -> String.format("%.1f GB", bytes / gb)
-        bytes >= mb -> String.format("%.1f MB", bytes / mb)
-        bytes >= kb -> String.format("%.0f KB", bytes / kb)
-        else -> "$bytes B"
     }
 }

@@ -35,6 +35,7 @@ class ZekMessagingService : FirebaseMessagingService() {
         // and a second full-screen ring on top would double up.
         if (data["kind"] == "call") {
             val channelId = data["channelId"] ?: return
+            data["declineToken"]?.let { store?.ringCame(channelId, it) }
             if (store?.isForeground == true) return
             if (!prefs.getBoolean("zk.notifyCalls", true)) return
             val callerName = data["callerName"] ?: data["title"] ?: "Incoming call"

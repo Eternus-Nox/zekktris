@@ -2,6 +2,9 @@ package com.zekktris.ui.components
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -17,15 +20,24 @@ import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -37,6 +49,8 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.data.Config
+import com.zekktris.data.MessageLinks
+import com.zekktris.data.MessageStyles
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkTheme
@@ -49,7 +63,7 @@ import com.zekktris.ui.theme.ZkTheme
  * Handles: fenced ``` code blocks (monospace, horizontal-scroll), inline
  * `code`, **bold**, *italic* / _italic_, __underline__, ~~strike~~, ||spoiler||,
  * > quote lines, user/role/channel mentions + @everyone/@here (accent), and
- * bare http(s) links (accent). Emoji-only messages render jumbo.
+ * bare http(s) links (accent, [onLink] when tapped). Emoji-only messages render jumbo.
  */
 @Composable
 fun MessageContent(
@@ -61,6 +75,7 @@ fun MessageContent(
     // Hoisting them to the list scope is what lets a row skip.
     resolve: (Char, String) -> String,
     emojiUrl: (String) -> String?,
+    onLink: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val p = ZkTheme.palette
@@ -87,10 +102,12 @@ fun MessageContent(
                         RenderedText(buildInline(body, p.accent, resolve, emojiUrl, used), used, quoted)
                     }
                     val inline = emojiInlineContent(rendered.emoji)
+                    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+                    val links = Modifier.opensLinks(rendered.annotated, { layout }, onLink)
                     if (rendered.quoted) {
                         Row(Modifier.padding(vertical = 1.dp).height(IntrinsicSize.Min)) {
                             Box(Modifier.width(3.dp).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(p.line))
-                            Text(rendered.annotated, color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 15.sp, inlineContent = inline, modifier = Modifier.padding(start = 8.dp))
+                            Text(rendered.annotated, color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 15.sp, inlineContent = inline, onTextLayout = { layout = it }, modifier = Modifier.padding(start = 8.dp).then(links))
                         }
                     } else {
                         Text(
@@ -99,12 +116,41 @@ fun MessageContent(
                             fontFamily = if (jumbo) FontFamily.Default else ZkSans,
                             fontSize = if (jumbo) 34.sp else 15.sp,
                             inlineContent = inline,
+                            onTextLayout = { layout = it },
+                            modifier = links,
                         )
                     }
                 }
             }
         }
     }
+}
+
+/**
+ * A tap on a link opens it. Everything else is left to the message around the
+ * text, also holding a link: that is why it isn't Compose's own LinkAnnotation,
+ * which keeps every touch that begins on it.
+ */
+private fun Modifier.opensLinks(text: AnnotatedString, layout: () -> TextLayoutResult?, onLink: (String) -> Unit): Modifier {
+    val links = text.getStringAnnotations(LINK, 0, text.length)
+    if (links.isEmpty()) return this
+    return pointerInput(text, onLink) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val link = layout()?.characterAt(down.position)?.let { at -> links.find { at >= it.start && at < it.end } } ?: return@awaitEachGesture
+            val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { waitForUpOrCancellation() } ?: return@awaitEachGesture
+            up.consume()
+            onLink(link.item)
+        }
+    }.semantics {
+        customActions = links.map { link -> CustomAccessibilityAction("Open ${link.item}") { onLink(link.item); true } }
+    }
+}
+
+/** The character drawn at [place]; null beside the text. */
+private fun TextLayoutResult.characterAt(place: Offset): Int? {
+    val near = getOffsetForPosition(place)
+    return listOf(near - 1, near).find { it in 0 until layoutInput.text.length && getBoundingBox(it).contains(place) }
 }
 
 /** One plain block's parse result, computed once and held across recompositions. */
@@ -172,7 +218,7 @@ private fun splitBlocks(text: String): List<Block> {
 }
 
 private val MENTION = Regex("<@!?(\\d+)>|<@&(\\d+)>|<#(\\d+)>|@everyone|@here")
-private val URL = Regex("https?://[^\\s<>]+")
+private const val LINK = "link"
 private val EMOJI_TOKEN = Regex(":([a-zA-Z0-9_]{2,32}):")
 
 /**
@@ -191,24 +237,20 @@ private fun buildInline(
     buildAnnotatedString {
         var i = 0
         val n = text.length
-        // active inline styles (nesting via a simple stack of markers)
-        var bold = false
-        var italic = false
-        var underline = false
-        var strike = false
-        var spoiler = false
+        // The styles the text stands in, by their markers.
+        val open = mutableSetOf<String>()
 
         fun style() = SpanStyle(
-            fontWeight = if (bold) FontWeight.Bold else null,
-            fontStyle = if (italic) FontStyle.Italic else null,
+            fontWeight = if ("**" in open) FontWeight.Bold else null,
+            fontStyle = if ("*" in open || "_" in open) FontStyle.Italic else null,
             textDecoration = when {
-                underline && strike -> TextDecoration.combine(listOf(TextDecoration.Underline, TextDecoration.LineThrough))
-                underline -> TextDecoration.Underline
-                strike -> TextDecoration.LineThrough
+                "__" in open && "~~" in open -> TextDecoration.combine(listOf(TextDecoration.Underline, TextDecoration.LineThrough))
+                "__" in open -> TextDecoration.Underline
+                "~~" in open -> TextDecoration.LineThrough
                 else -> null
             },
-            color = if (spoiler) ZkInk.ink4 else Color.Unspecified,
-            background = if (spoiler) ZkInk.ink4.copy(alpha = 0.25f) else Color.Unspecified,
+            color = if ("||" in open) ZkInk.ink4 else Color.Unspecified,
+            background = if ("||" in open) ZkInk.ink4.copy(alpha = 0.25f) else Color.Unspecified,
         )
         fun emit(s: String) { pushStyle(style()); append(s); pop() }
 
@@ -233,10 +275,10 @@ private fun buildInline(
                 i += token.length; continue
             }
             // Bare links.
-            val um = URL.matchAt(text, i)
-            if (um != null) {
-                pushStyle(SpanStyle(color = accent)); append(um.value); pop()
-                i += um.value.length; continue
+            val link = MessageLinks.at(text, i, open.toList())
+            if (link != null) {
+                pushStringAnnotation(LINK, link); pushStyle(style().copy(color = accent)); append(link); pop(); pop()
+                i += link.length; continue
             }
             // Inline code — literal, no nested formatting.
             if (text[i] == '`' && text.indexOf('`', i + 1) > i) {
@@ -258,23 +300,15 @@ private fun buildInline(
                     }
                 }
             }
-            // Delimiters (toggle the matching style if a closer exists later).
-            val two = if (i + 1 < n) text.substring(i, i + 2) else ""
-            when {
-                two == "**" && hasCloser(text, i + 2, "**") -> { bold = !bold; i += 2; continue }
-                two == "__" && hasCloser(text, i + 2, "__") -> { underline = !underline; i += 2; continue }
-                two == "~~" && hasCloser(text, i + 2, "~~") -> { strike = !strike; i += 2; continue }
-                two == "||" && hasCloser(text, i + 2, "||") -> { spoiler = !spoiler; i += 2; continue }
-                (text[i] == '*' || text[i] == '_') && hasCloser(text, i + 1, text[i].toString()) -> {
-                    italic = !italic; i += 1; continue
-                }
+            // Bold, italic and the like.
+            val marker = MessageStyles.at(text, i, open)
+            if (marker != null) {
+                if (!open.remove(marker)) open += marker
+                i += marker.length; continue
             }
             emit(text[i].toString()); i += 1
         }
     }
-
-private fun hasCloser(text: String, from: Int, marker: String): Boolean =
-    from <= text.length && text.indexOf(marker, from) >= 0
 
 // ---- mention resolution ----------------------------------------------------
 

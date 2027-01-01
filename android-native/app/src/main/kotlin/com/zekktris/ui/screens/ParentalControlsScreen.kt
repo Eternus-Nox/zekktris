@@ -59,6 +59,8 @@ import com.zekktris.ui.theme.ZkTheme
 @Composable
 fun ParentalControlsScreen(store: AppStore, state: AppState) {
     var managingChild by remember { mutableStateOf<FamilyUser?>(null) }
+    // A child, and who wants to be another guardian of it.
+    var allowing by remember { mutableStateOf<Pair<FamilyUser, FamilyUser>?>(null) }
     // Accepting a child's request was refused until this account's email
     // address is confirmed. Kept until an accept goes through, so the way out
     // is still on screen when they come back from confirming it.
@@ -116,6 +118,31 @@ fun ParentalControlsScreen(store: AppStore, state: AppState) {
                 )
             }
 
+            AskingSection(
+                fam?.children.orEmpty().flatMap { child -> child.askingGuardians.map { child to it } },
+                allow = { allowing = it },
+                decline = { (child, adult) -> store.familyAnswerGuardian(child.id, adult.id, allow = false, ::report) },
+            )
+            allowing?.let { (child, adult) ->
+                ConfirmDialog(
+                    title = "Let ${adult.name} supervise ${child.name}?",
+                    body = "They can read ${child.name}'s direct messages, set limits, block servers and answer requests, just like you. You can't remove them afterwards.",
+                    confirm = "Allow",
+                    onDismiss = { allowing = null },
+                    onConfirm = {
+                        allowing = null
+                        store.familyAnswerGuardian(child.id, adult.id, allow = true, ::report)
+                    },
+                )
+            }
+            fam?.incomingChildRequests?.let {
+                FamilySection(
+                    "ASKING YOU TO SUPERVISE THEM", it, accept = ::acceptChild, remove = ::remove, manage = null,
+                    notice = if (confirmEmailFirst) ({ ConfirmEmailToAccept(store) }) else null,
+                )
+            }
+            FamilySection("REQUESTS TO ACCEPT", fam?.incomingRequests.orEmpty(), accept = { u -> store.familyAcceptLink(u.id, ::report) }, remove = ::remove, manage = null)
+
             // Read-only summary of the viewer's own restrictions when they are
             // themselves supervised (iOS restrictionsCard).
             fam?.restrictions?.let { RestrictionsCard(it) }
@@ -153,21 +180,30 @@ fun ParentalControlsScreen(store: AppStore, state: AppState) {
                 )
             }
 
-            fam?.incomingChildRequests?.let {
+            fam?.outgoingParentRequests?.let {
                 FamilySection(
-                    "ASKING YOU TO SUPERVISE THEM", it, accept = ::acceptChild, remove = ::remove, manage = null,
-                    notice = if (confirmEmailFirst) ({ ConfirmEmailToAccept(store) }) else null,
+                    "GUARDIAN INVITES SENT", it, accept = null, remove = ::remove, manage = null,
+                    note = { u -> if (u.waitsForGuardian) "You both agreed. Waiting for your guardian's yes" else null },
                 )
             }
-            FamilySection("REQUESTS TO ACCEPT", fam?.incomingRequests.orEmpty(), accept = { u -> store.familyAcceptLink(u.id, ::report) }, remove = ::remove, manage = null)
-            fam?.outgoingParentRequests?.let {
-                FamilySection("GUARDIAN INVITES SENT", it, accept = null, remove = ::remove, manage = null)
-            }
             FamilySection("SUPERVISED BY", fam?.supervisedBy.orEmpty(), accept = null, remove = ::remove, manage = null)
-            FamilySection("CHILDREN YOU SUPERVISE", fam?.children.orEmpty(), accept = null, remove = ::remove, manage = { managingChild = it })
-            FamilySection("PENDING REQUESTS", fam?.outgoingRequests.orEmpty(), accept = null, remove = ::remove, manage = null)
+            FamilySection(
+                "CHILDREN YOU SUPERVISE", fam?.children.orEmpty(), accept = null, remove = ::remove, manage = { managingChild = it },
+                note = { u -> if (u.guardians.isEmpty()) null else "Also supervised by " + u.guardians.joinToString(" and ") { it.name } },
+            )
+            FamilySection(
+                "PENDING REQUESTS", fam?.outgoingRequests.orEmpty(), accept = null, remove = ::remove, manage = null,
+                note = { u -> if (u.waitsForGuardian) "Waiting for a guardian of ${u.name} to agree" else null },
+            )
         }
     }
+}
+
+/** A button that takes a block back, or why there is none. */
+@Composable
+fun UnlessGuarded(state: AppState, button: @Composable () -> Unit) {
+    if (state.mayUnblock) button()
+    else Text("Only your guardian can unblock", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
 }
 
 @Composable
@@ -306,6 +342,35 @@ private fun LinkField(
     }
 }
 
+/** Who wants to be another guardian of a child: it takes a yes from here. */
+@Composable
+private fun AskingSection(
+    all: List<Pair<FamilyUser, FamilyUser>>,
+    allow: (Pair<FamilyUser, FamilyUser>) -> Unit,
+    decline: (Pair<FamilyUser, FamilyUser>) -> Unit,
+) {
+    if (all.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionLabel("ASKING TO BE ANOTHER GUARDIAN")
+        all.forEach { asking ->
+            val (child, adult) = asking
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Avatar(url = adult.avatarUrl, name = adult.name, size = 36.dp)
+                Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                    Text(adult.name, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp)
+                    Text(
+                        (adult.username?.let { "@$it, " } ?: "") + "for ${child.name}",
+                        color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp,
+                    )
+                }
+                Text("Allow", color = ZkStatus.online, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.clickable { allow(asking) })
+                Spacer(Modifier.width(12.dp))
+                Icon(Icons.Filled.Close, "Decline", tint = ZkInk.ink3, modifier = Modifier.size(18.dp).clickable { decline(asking) })
+            }
+        }
+    }
+}
+
 @Composable
 private fun FamilySection(
     title: String,
@@ -315,6 +380,8 @@ private fun FamilySection(
     manage: ((FamilyUser) -> Unit)?,
     /** Shown under the title, above the rows it concerns. */
     notice: (@Composable () -> Unit)? = null,
+    /** A second line under the name. */
+    note: ((FamilyUser) -> String?)? = null,
 ) {
     if (users.isEmpty()) return
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -328,7 +395,10 @@ private fun FamilySection(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Avatar(url = u.avatarUrl, name = u.name, size = 36.dp)
-                Text(u.name, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp, modifier = Modifier.padding(start = 10.dp).weight(1f))
+                Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                    Text(u.name, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp)
+                    note?.invoke(u)?.let { Text(it, color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp) }
+                }
                 if (accept != null) {
                     Text("Accept", color = ZkStatus.online, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.clickable { accept(u) })
                     Spacer(Modifier.width(12.dp))

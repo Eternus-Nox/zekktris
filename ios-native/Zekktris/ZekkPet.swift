@@ -2,6 +2,7 @@ import SwiftUI
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Zekk Pet — the art, the header pet, the adopt banner and the pet card.
+// (How it moves is PetMotion.swift, the one in the chat is ChatPet.swift.)
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // One original creature, drawn natively from the SAME 100×100 geometry as the
@@ -95,11 +96,9 @@ enum ZekkPetDrawing {
     static let crackAt = 0.8
     /// Body / limb outline and every stroked face line.
     static let outlineWidth: CGFloat = 2.5
-    /// Room drawn past each side of the 100-unit box. The breathe and the
-    /// tap squash scale the whole pet about the ground point, sleeping Zs
-    /// included, which carries the largest Z's top bar up to about −1.6 and
-    /// its right end out to about 102.5; a Canvas clips at its own bounds.
-    static let overscan: CGFloat = 3
+    /// Room drawn past each side of the 100-unit box: a Canvas clips at its
+    /// own bounds, and a hop, or the Zs over a sleeping pet, leave the box.
+    static let overscan: CGFloat = 24
 
     private static func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
 
@@ -249,8 +248,13 @@ enum ZekkPetDrawing {
     /// Draw the pet into `ctx`, whose transform already maps the 100-unit box.
     /// `progress` (0–1 towards the next level) only matters on the egg: from
     /// `crackAt` the shell cracks.
-    static func draw(stage: PetStage, mood: PetMood, progress: Double,
-                     palette p: ZekkPetPalette, in ctx: GraphicsContext) {
+    static func draw(stage: PetStage, mood: PetMood, progress: Double, pose: PetPose,
+                     palette p: ZekkPetPalette, in base: GraphicsContext) {
+        var ctx = base
+        ctx.translateBy(x: ground.x + pose.x, y: ground.y + pose.y)
+        ctx.rotate(by: .degrees(pose.tilt))
+        ctx.scaleBy(x: pose.wide, y: pose.tall)
+        ctx.translateBy(x: -ground.x, y: -ground.y)
         let body = Color(hex: p.body)
         let belly = Color(hex: p.belly)
         let outline = Color(hex: p.outline)
@@ -287,14 +291,28 @@ enum ZekkPetDrawing {
         let torso = ellipse(g.body)
         ctx.fill(torso, with: .color(body))
         ctx.stroke(torso, with: .color(outline), lineWidth: outlineWidth)
-        if let b = g.belly { ctx.fill(ellipse(b), with: .color(belly)) }
+        // Its front: the belly and the face, which wander to the side and out
+        // of sight as it turns.
+        let facing = cos(pose.turn * .pi / 180)
+        if facing > 0 {
+            var front = ctx
+            front.clip(to: torso)
+            front.translateBy(x: g.body.cx + 0.8 * g.body.rx * sin(pose.turn * .pi / 180), y: 0)
+            front.scaleBy(x: facing, y: 1)
+            front.translateBy(x: -g.body.cx, y: 0)
+            if let b = g.belly { front.fill(ellipse(b), with: .color(belly)) }
+            if let e = g.eyes { drawFace(e, mood: mood, lids: pose.lids, in: front) }
+        }
         for a in g.antennae {
             ctx.stroke(polyline([a.from, a.to]), with: .color(outline), style: round)
             let tip = a.star ? polygon(starPoints(a.tip, outer: 5, inner: 2.2)) : circle(a.tip.x, a.tip.y, 4)
             ctx.fill(tip, with: .color(accent))
         }
-        if let e = g.eyes { drawFace(e, mood: mood, in: ctx) }
         // Extras.
+        if mood == .thriving {
+            ctx.fill(polygon(sparklePoints(20, 40, 3)), with: .color(PetInk.sparkle))
+            ctx.fill(polygon(sparklePoints(80, 44, 2.5)), with: .color(PetInk.sparkle))
+        }
         if !g.crown.isEmpty {
             let crown = polygon(g.crown)
             ctx.fill(crown, with: .color(PetInk.gold))
@@ -303,17 +321,21 @@ enum ZekkPetDrawing {
         for s in g.sparkles { ctx.fill(polygon(sparklePoints(s.x, s.y, s.r)), with: .color(PetInk.sparkle)) }
         if mood == .asleep {
             // In the belly colour: readable on the dark card, and clear of
-            // every antenna, star, crown and sparkle at every stage.
-            let zs: [(x: CGFloat, y: CGFloat, size: CGFloat)] = [(74, 26, 6), (80, 14, 8), (88, 2, 10)]
-            for z in zs {
-                ctx.stroke(polyline(zPoints(z.x, z.y, z.size)), with: .color(belly), style: thin)
+            // every antenna, star, crown and sparkle at every stage. They
+            // rise one after the other, growing; three of them always.
+            for i in 0..<3 {
+                let way = ((pose.sleep ?? 0) / 4.5 + Double(i) / 3 + 0.1).truncatingRemainder(dividingBy: 1)
+                var z = ctx
+                z.opacity = min(1, way * 8, (1 - way) * 4)
+                z.stroke(polyline(zPoints(72 + 20 * way, 29 - 36 * way, 5 + 6 * way)), with: .color(belly), style: thin)
             }
         }
     }
 
     /// The face for `mood` (sc = er/5; the mouth centre sits at ey + 12·sc).
-    /// Cheeks go first so the eyes sit on top of them.
-    private static func drawFace(_ e: Eyes, mood: PetMood, in ctx: GraphicsContext) {
+    /// Cheeks go first so the eyes sit on top of them. `lids` (0–1) closes
+    /// round eyes.
+    private static func drawFace(_ e: Eyes, mood: PetMood, lids: Double, in ctx: GraphicsContext) {
         let sc = e.er / 5
         let my = e.ey + 12 * sc
         let stroke = StrokeStyle(lineWidth: outlineWidth, lineCap: .round, lineJoin: .round)
@@ -325,7 +347,8 @@ enum ZekkPetDrawing {
         }
         func roundEyes(_ dy: CGFloat) {
             for ex in [e.ex1, e.ex2] {
-                ctx.fill(circle(ex, e.ey + dy, e.er), with: eye)
+                ctx.fill(ellipse(ex, e.ey + dy, e.er, e.er * (1 - 0.85 * lids)), with: eye)
+                guard lids < 0.5 else { continue }
                 ctx.fill(circle(ex - 0.35 * e.er, e.ey + dy - 0.35 * e.er, 0.35 * e.er),
                          with: .color(PetInk.highlight))
             }
@@ -338,8 +361,6 @@ enum ZekkPetDrawing {
                 ctx.stroke(quad(ex - e.er, e.ey + 1, ex, e.ey - e.er, ex + e.er, e.ey + 1), with: eye, style: stroke)
             }
             ctx.fill(lowerHalfEllipse(50, my, 9 * sc, 7 * sc), with: .color(PetInk.mouth))
-            ctx.fill(polygon(sparklePoints(20, 40, 3)), with: .color(PetInk.sparkle))
-            ctx.fill(polygon(sparklePoints(80, 44, 2.5)), with: .color(PetInk.sparkle))
         case .lonely:
             roundEyes(1)
             ctx.stroke(quad(50 - 6 * sc, my + 3 * sc, 50, my - 3 * sc, 50 + 6 * sc, my + 3 * sc),
@@ -367,7 +388,7 @@ enum ZekkPetDrawing {
     }
 
     /// The tap heart (two circles and a triangle) `elapsed` seconds into its
-    /// 0.8 s: it rises 20 units (unless `rise` is off for Reduce Motion) as
+    /// 0.8 s: it rises 20 units (unless `rise` is off: the pet stands still) as
     /// it fades, eased out. The pieces are drawn at full ink into one layer,
     /// which then fades as a whole: faded one by one, their overlaps would
     /// show as darker seams.
@@ -387,56 +408,10 @@ enum ZekkPetDrawing {
         }
     }
 
-    // MARK: Motion
-
-    enum Motion { case bob, breathe, wobble }
-
-    /// Asleep pets breathe (no bob), eggs wobble, the rest bob.
-    static func motion(stage: PetStage, mood: PetMood) -> Motion {
-        if mood == .asleep { return .breathe }
-        if stage == .egg { return .wobble }
-        return .bob
-    }
-
-    /// The egg's wobble at `t` seconds: once every 3 s, −4° → +4° → −4° → 0
-    /// over the first 0.72 s (eased between each), still the rest of the time.
-    static func wobbleDegrees(_ t: Double) -> Double {
-        let phase = t.truncatingRemainder(dividingBy: 3) / 3
-        guard phase >= 0, phase < 0.24 else { return 0 }
-        let keys: [Double] = [0, -4, 4, -4, 0]
-        let seg = phase / 0.06
-        let i = min(Int(seg), 3)
-        let eased = (1 - cos(.pi * (seg - Double(i)))) / 2
-        return keys[i] + (keys[i + 1] - keys[i]) * eased
-    }
-
-    /// Move `ctx` by the idle motion at `t` seconds: a ±2-unit bob every
-    /// 2.4 s, a 1 → 1.03 breathe every 3.2 s, or the egg's wobble — the last
-    /// two about the ground point.
-    static func applyIdle(_ motion: Motion, t: Double, to ctx: inout GraphicsContext) {
-        switch motion {
-        case .bob:
-            ctx.translateBy(x: 0, y: CGFloat(-2 * cos(2 * .pi * t / 2.4)))
-        case .breathe:
-            let s = CGFloat(1 + 0.015 * (1 - cos(2 * .pi * t / 3.2)))
-            ctx.translateBy(x: ground.x, y: ground.y)
-            ctx.scaleBy(x: s, y: s)
-            ctx.translateBy(x: -ground.x, y: -ground.y)
-        case .wobble:
-            ctx.translateBy(x: ground.x, y: ground.y)
-            ctx.rotate(by: .degrees(wobbleDegrees(t)))
-            ctx.translateBy(x: -ground.x, y: -ground.y)
-        }
-    }
-
-    /// The tap squash `elapsed` seconds into its 0.15 s: out to scaleX 1.04 /
-    /// scaleY 0.94 and back, about the ground point.
-    static func applySquash(elapsed: Double, to ctx: inout GraphicsContext) {
-        guard elapsed >= 0, elapsed < 0.15 else { return }
-        let k = CGFloat(sin(.pi * elapsed / 0.15))
-        ctx.translateBy(x: ground.x, y: ground.y)
-        ctx.scaleBy(x: 1 + 0.04 * k, y: 1 - 0.06 * k)
-        ctx.translateBy(x: -ground.x, y: -ground.y)
+    /// How a pet like this moves (PetMotion).
+    static func motion(stage: PetStage, mood: PetMood) -> PetMotion.Kind {
+        if mood == .asleep { return .asleep }
+        return stage == .egg ? .egg : .awake
     }
 }
 
@@ -449,9 +424,8 @@ struct ZekkPetHeart: Identifiable, Equatable {
 }
 
 /// The pet, drawn natively in the viewer's theme colours and scaled to the
-/// frame it's given. Idle motion (the bob, a slow breathe while asleep, the
-/// egg's wobble) runs unless Reduce Motion is on or `animated` is false (tiny
-/// glyphs). `squashAt` / `hearts` are the pet card's tap reactions.
+/// frame it's given. It moves by itself (PetMotion) unless "Zekk Pet moves"
+/// is off or `animated` is false (tiny glyphs).
 struct ZekkPetArt: View {
     let stage: PetStage
     let mood: PetMood
@@ -462,33 +436,37 @@ struct ZekkPetArt: View {
     /// switch redraws the pet.
     let palette: ZekkPetPalette
     var animated: Bool = true
-    /// Fewest seconds between frames — a small header glyph needn't run at
-    /// the display's full rate. nil = every frame.
-    var frameInterval: Double? = nil
-    /// When the pet was last tapped (replays the squash).
-    var squashAt: Date? = nil
+    /// Nobody can see it just now: it waits as it is.
+    var paused: Bool = false
+    /// What it did last: a hop, a shake, the card's squash.
+    var reaction: PetReaction? = nil
     var hearts: [ZekkPetHeart] = []
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @MotionSetting(.pet) private var moves
 
     var body: some View {
-        let palette = self.palette
-        let still = reduceMotion
-        let idle = animated && !still
-        if idle || squashAt != nil || !hearts.isEmpty {
-            TimelineView(.animation(minimumInterval: frameInterval, paused: false)) { timeline in
-                canvas(palette, at: timeline.date, idle: idle, still: still)
+        let moving = animated && moves
+        if moving || !hearts.isEmpty {
+            // 30 pictures a second are enough for it, and half the work.
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: paused)) { timeline in
+                canvas(at: timeline.date, moving: moving)
             }
         } else {
-            canvas(palette, at: Date(), idle: false, still: still)
+            canvas(at: Date(), moving: false)
         }
     }
 
-    private func canvas(_ palette: ZekkPetPalette, at date: Date, idle: Bool, still: Bool) -> some View {
-        let stage = self.stage
-        let mood = self.mood
-        let progress = self.progress
-        let squashAt = self.squashAt
-        let hearts = self.hearts
+    private func pose(at date: Date) -> PetPose {
+        let kind = ZekkPetDrawing.motion(stage: stage, mood: mood)
+        let pose = PetMotion.pose(kind, at: date.timeIntervalSinceReferenceDate)
+        guard let reaction, PetMotion.reacts(kind, reaction.act) else { return pose }
+        return pose.and(reaction.act.pose(after: date.timeIntervalSince(reaction.start)))
+    }
+
+    private func canvas(at date: Date, moving: Bool) -> some View {
+        // Taken here: the drawing below runs apart from this view.
+        let stage = self.stage, mood = self.mood, progress = self.progress
+        let palette = self.palette, hearts = self.hearts
+        let pose = moving ? pose(at: date) : PetPose()
         let margin = ZekkPetDrawing.overscan
         return GeometryReader { geo in
             // The 100-unit box still fills the frame given; the Canvas
@@ -499,19 +477,12 @@ struct ZekkPetArt: View {
                 let s = min(size.width, size.height) / (100 + 2 * margin)
                 ctx.translateBy(x: (size.width - 100 * s) / 2, y: (size.height - 100 * s) / 2)
                 ctx.scaleBy(x: s, y: s)
-                var pet = ctx
-                if idle {
-                    ZekkPetDrawing.applyIdle(ZekkPetDrawing.motion(stage: stage, mood: mood),
-                                             t: date.timeIntervalSinceReferenceDate, to: &pet)
-                }
-                if !still, let squashAt {
-                    ZekkPetDrawing.applySquash(elapsed: date.timeIntervalSince(squashAt), to: &pet)
-                }
-                ZekkPetDrawing.draw(stage: stage, mood: mood, progress: progress, palette: palette, in: pet)
+                ZekkPetDrawing.draw(stage: stage, mood: mood, progress: progress, pose: pose,
+                                    palette: palette, in: ctx)
                 for heart in hearts {
                     let elapsed = date.timeIntervalSince(heart.start)
                     guard elapsed >= 0, elapsed < 0.8 else { continue }
-                    ZekkPetDrawing.drawHeart(elapsed: elapsed, rise: !still, in: ctx)
+                    ZekkPetDrawing.drawHeart(elapsed: elapsed, rise: moving, in: ctx)
                 }
             }
             .padding(-pad)
@@ -528,6 +499,12 @@ extension ZekkPet {
     /// The rename field and its "changed?" check keep the real name.
     static func displayName(_ name: String, maskProfane: Bool) -> String {
         maskProfane ? ProfanityFilter.mask(name) : name
+    }
+
+    /// What a screen reader says for the pet of a chat.
+    static func spokenName(_ pet: PetDTO, maskProfane: Bool) -> String {
+        let name = displayName(pet.name, maskProfane: maskProfane)
+        return pet.status == .invited ? "Zekk Pet: \(name) (invite pending)" : "Zekk Pet: \(name), \(pet.mood.label)"
     }
 }
 
@@ -546,13 +523,11 @@ struct ZekkPetHeaderButton: View {
     let action: () -> Void
 
     var body: some View {
-        let name = ZekkPet.displayName(pet.name, maskProfane: maskProfane)
         Button(action: action) {
             ZekkPetArt(stage: pet.status == .invited ? .egg : pet.stage,
                        mood: pet.mood,
                        progress: ZekkPet.levelProgress(pet).fraction,
-                       palette: ZekkPetPalette.forTheme(themeId),
-                       frameInterval: 1.0 / 30)
+                       palette: ZekkPetPalette.forTheme(themeId))
                 .frame(width: 28, height: 28)
                 .frame(width: 30, height: 30)
                 .background(
@@ -566,9 +541,7 @@ struct ZekkPetHeaderButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(pet.status == .invited
-            ? "Zekk Pet: \(name) (invite pending)"
-            : "Zekk Pet: \(name), \(pet.mood.label)")
+        .accessibilityLabel(ZekkPet.spokenName(pet, maskProfane: maskProfane))
         .accessibilityHint("Opens the pet card")
     }
 }
@@ -715,6 +688,8 @@ struct ZekkPetCardSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     let channel: Channel
+    /// "Show in chat" is off (ChatPet.hiddenKey).
+    @AppStorage private var hidden: Bool
     @State private var renaming = false
     @State private var nameDraft = ""
     @State private var saving = false
@@ -733,6 +708,11 @@ struct ZekkPetCardSheet: View {
 
     /// A class box, so the Task a change runs in reads it live.
     final class Presence { var onScreen = true }
+
+    init(channel: Channel) {
+        self.channel = channel
+        _hidden = AppStorage(wrappedValue: false, ChatPet.hiddenKey(channel.id))
+    }
 
     /// How long a failure can explain the pet changing (time for the
     /// resync after it to land).
@@ -757,6 +737,7 @@ struct ZekkPetCardSheet: View {
                         } else {
                             card(pet)
                         }
+                        showInChat
                     } else {
                         ProgressView().tint(Theme.accent).padding(.top, 40)
                     }
@@ -853,6 +834,24 @@ struct ZekkPetCardSheet: View {
             .foregroundColor(Theme.dangerSoft)
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var showInChat: some View {
+        Toggle(isOn: Binding(get: { !hidden }, set: { hidden = !$0 })) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Show in chat")
+                    .font(.zkSans(14))
+                    .foregroundColor(Theme.ink1)
+                Text("Off: it waits next to the name instead.")
+                    .font(.zkSans(12))
+                    .foregroundColor(Theme.ink3)
+            }
+        }
+        .tint(Theme.accent)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Theme.bg2)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     // MARK: The pet
@@ -1136,7 +1135,7 @@ struct ZekkPetCardSheet: View {
 private struct ZekkPetStage: View {
     @EnvironmentObject private var store: AppStore
     let pet: PetDTO
-    @State private var squashAt: Date?
+    @State private var stroked: PetReaction?
     @State private var hearts: [ZekkPetHeart] = []
     @State private var nextHeartId = 0
 
@@ -1149,7 +1148,7 @@ private struct ZekkPetStage: View {
                        mood: pet.mood,
                        progress: ZekkPet.levelProgress(pet).fraction,
                        palette: ZekkPetPalette.forTheme(store.themeId),
-                       squashAt: squashAt,
+                       reaction: stroked,
                        hearts: hearts)
                 .frame(width: 140, height: 140)
                 .frame(width: 176, height: 176)
@@ -1164,13 +1163,12 @@ private struct ZekkPetStage: View {
     private func tap() {
         nextHeartId += 1
         let heart = ZekkPetHeart(id: nextHeartId, start: Date())
-        squashAt = heart.start
+        stroked = PetReaction(act: .squash, start: heart.start)
         hearts.append(heart)
         Task { @MainActor in
             // A little past the heart's 0.8 s, so its last frame is drawn.
             try? await Task.sleep(nanoseconds: 850_000_000)
             hearts.removeAll { $0.id == heart.id }
-            if squashAt == heart.start { squashAt = nil }
         }
     }
 }

@@ -65,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material.icons.filled.CheckCircle
 import com.zekktris.ui.components.ScreenScaffold
@@ -84,6 +85,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.Role
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -92,6 +94,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.data.Motion
+import com.zekktris.ui.components.rememberMotion
 import com.zekktris.PictureSpot
 import com.zekktris.data.Config
 import com.zekktris.data.EmailVerification
@@ -265,6 +269,7 @@ fun SettingsScreen(store: AppStore, state: AppState) {
                         }
                         StaffShimmerBlock(store, state)
                         ThemeBlock()
+                        AnimationsBlock()
                         AvatarDecorationBlock(store, state)
                         NameTagBlock(store, state)
                     }
@@ -892,7 +897,7 @@ private fun InAppRow(label: String, leading: ImageVector? = null, onClick: () ->
 // ── Notifications / Appearance / Privacy sections (iOS parity) ───────────────
 
 @Composable
-private fun zkSwitchColors() = SwitchDefaults.colors(
+internal fun zkSwitchColors() = SwitchDefaults.colors(
     checkedThumbColor = Color.White,
     checkedTrackColor = ZkTheme.palette.accent,
     uncheckedThumbColor = ZkInk.ink3,
@@ -1051,25 +1056,50 @@ private fun ThemeBlock() {
     }
 }
 
+/** ANIMATIONS: what moves in the chats, on this device. */
+@Composable
+private fun AnimationsBlock() {
+    val pokes = rememberMotion(Motion.Pokes)
+    val pet = rememberMotion(Motion.Pet)
+    Column(Modifier.fillMaxWidth()) {
+        Spacer(Modifier.height(20.dp))
+        SectionLabel("ANIMATIONS")
+        Spacer(Modifier.height(8.dp))
+        DeviceSwitch("Pokes float up", "When somebody has poked you, the emoji rises through the chat.", pokes.on) { pokes.on = it }
+        Spacer(Modifier.height(8.dp))
+        DeviceSwitch("Zekk Pet moves", "It breathes, blinks and hops in your chats.", pet.on) { pet.on = it }
+    }
+}
+
+/** A switch for something that is kept on this device. */
+@Composable
+private fun DeviceSwitch(title: String, what: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        // All of it is the switch: a screen reader says what it is for.
+        Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Text(what, color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
+        }
+        Switch(checked = checked, onCheckedChange = null, colors = zkSwitchColors())
+    }
+}
+
 /** DISPLAY section — the free, device-local "hide clan tags" declutter toggle. */
 @Composable
 private fun DisplayBlock() {
-    val p = ZkTheme.palette
     Column(Modifier.fillMaxWidth()) {
         Spacer(Modifier.height(20.dp))
         SectionLabel("DISPLAY")
         Spacer(Modifier.height(8.dp))
         val hideTags = com.zekktris.ui.theme.LocalHideTags.current
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Hide clan tags", color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                Text(
-                    "Hide everyone's name-tag pills (yours too) on this device. Your tag is still visible to others.",
-                    color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp,
-                )
-            }
-            Switch(checked = hideTags.enabled, onCheckedChange = { hideTags.setEnabled(it) }, colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = p.accent))
-        }
+        DeviceSwitch(
+            "Hide clan tags",
+            "Hide everyone's name-tag pills (yours too) on this device. Your tag is still visible to others.",
+            hideTags.enabled,
+        ) { hideTags.setEnabled(it) }
     }
 }
 
@@ -1146,13 +1176,13 @@ private fun PrivacySection(store: AppStore, state: AppState) {
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
         } else {
-            blocked.forEach { r -> BlockedRow(r.user) { store.unblockUser(r.user.id) } }
+            blocked.forEach { r -> BlockedRow(r.user, state) { store.unblockUser(r.user.id) } }
         }
     }
 }
 
 @Composable
-private fun BlockedRow(user: PublicUser, onUnblock: () -> Unit) {
+private fun BlockedRow(user: PublicUser, state: AppState, onUnblock: () -> Unit) {
     val p = ZkTheme.palette
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
@@ -1160,15 +1190,17 @@ private fun BlockedRow(user: PublicUser, onUnblock: () -> Unit) {
     ) {
         Avatar(url = user.avatarUrl, name = user.bestName, size = 34.dp)
         Text(user.bestName, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp, modifier = Modifier.padding(start = 10.dp).weight(1f))
-        Text(
-            "Unblock",
-            color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
-            modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(p.accent.copy(alpha = 0.12f))
-                .clickable(onClick = onUnblock)
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-        )
+        UnlessGuarded(state) {
+            Text(
+                "Unblock",
+                color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(p.accent.copy(alpha = 0.12f))
+                    .clickable(onClick = onUnblock)
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            )
+        }
     }
 }
 

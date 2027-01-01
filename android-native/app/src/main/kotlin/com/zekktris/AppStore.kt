@@ -11,6 +11,7 @@ import coil.request.SuccessResult
 import coil.size.Scale
 import androidx.compose.ui.unit.IntSize
 import com.zekktris.crypto.NotSent
+import com.zekktris.crypto.Shown
 import com.zekktris.crypto.TooLong
 import com.zekktris.crypto.seal
 import com.zekktris.data.ApiClient
@@ -25,6 +26,8 @@ import com.zekktris.data.PasswordChange
 import com.zekktris.data.Pokes
 import com.zekktris.data.RefreshOutcome
 import com.zekktris.data.Reloads
+import com.zekktris.data.BotCommands
+import com.zekktris.data.SlashCommands
 import com.zekktris.data.SendLine
 import com.zekktris.data.ServerBarSaver
 import com.zekktris.data.UnsavedServerBar
@@ -34,9 +37,9 @@ import com.zekktris.data.isEmpty
 import com.zekktris.data.without
 import com.zekktris.data.model.AdminGuild
 import com.zekktris.data.model.AdminStats
-import com.zekktris.data.model.AdminStorage
 import com.zekktris.data.model.AdminUser
 import com.zekktris.data.model.Channel
+import com.zekktris.data.model.ChannelsWrap
 import com.zekktris.data.model.ChildRestrictions
 import com.zekktris.data.model.DiscoverableGuild
 import com.zekktris.data.model.FamilySummary
@@ -71,6 +74,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
@@ -179,6 +183,10 @@ data class AppState(
     val unsavedBar: ServerBar = ServerBar(),
     val dms: List<Channel> = emptyList(),
     val channelsByGuild: Map<String, List<Channel>> = emptyMap(),
+    /** What one may do in each server whose channels were loaded, as the server
+     *  says (data/CopyIds.kt). Not worked out from the members here: those are
+     *  only the first page. */
+    val guildRights: Map<String, String> = emptyMap(),
     val membersByGuild: Map<String, List<GuildMember>> = emptyMap(),
     val rolesByGuild: Map<String, List<com.zekktris.data.model.Role>> = emptyMap(),
     // Custom emoji of the selected guild (for the picker + :name: rendering).
@@ -242,7 +250,7 @@ data class AppState(
     val pokeBanner: PokeBanner? = null,
     /**
      * 1:1 DM channelId → the poke waiting there for an answer (poke back,
-     * a message, or the ×), which the DM list's strip, the row pill, the
+     * a message, or the ×), which the DM list's strip, the row's badge, the
      * chat's pending bar, the header dot, the rail badge and the Mentions
      * pane's Pokes section all read.
      *
@@ -254,6 +262,10 @@ data class AppState(
      * and opening the DM clears it, as before ([com.zekktris.data.Pokes]).
      */
     val pendingPokes: Map<String, com.zekktris.data.model.PendingPoke> = emptyMap(),
+    /** The poke whose emoji rises through the open chat (PokeBalloons). */
+    val risingPoke: com.zekktris.data.RisingPoke? = null,
+    /** When somebody last poked in a DM, they or we: its pet shakes. */
+    val petShakes: Map<String, Double> = emptyMap(),
     /** The server keeps pending pokes (READY features.poke_state). */
     val pokeStateEnabled: Boolean = false,
     val achievementBanner: AchievementBanner? = null,
@@ -292,6 +304,8 @@ data class AppState(
     /** The chat that was opened from Mentions: "back" leads there. */
     val openedFromMentions: String? = null,
     val railPage: RailPage? = null,     // full-screen overlay from the rail
+    /** The invite that was tapped in a chat, for [RailPage.JoinInvite]. */
+    val inviteCode: String? = null,
     val discoverable: List<DiscoverableGuild> = emptyList(),
     val loadingDiscoverable: Boolean = false,
     val family: FamilySummary? = null,
@@ -306,7 +320,6 @@ data class AppState(
     val loadingAdmin: Boolean = false,
     val adminUsers: List<AdminUser> = emptyList(),
     val adminGuilds: List<AdminGuild> = emptyList(),
-    val adminStorage: AdminStorage? = null,
     val showSettings: Boolean = false,
     /** Spots whose new picture is on its way ([AppStore.setPicture]). */
     val picturesUploading: Set<PictureSpot> = emptySet(),
@@ -364,6 +377,12 @@ data class AppState(
 ) {
     /** The server bar as it is shown: the account's, with what isn't saved yet. */
     val serverBar: ServerBar get() = ServerBar(me?.guildOrder, me?.guildFolders).changedBy(unsavedBar)
+
+    /** Whoever has a guardian can't take a block back; the server refuses it too. */
+    val mayUnblock: Boolean get() = family?.supervisedBy.isNullOrEmpty()
+
+    /** This device is in a call, a voice channel or a stage (or is joining). */
+    val inCall: Boolean get() = activeVoiceChannelId != null || activeStageChannelId != null
 
     /** The chat whose messages can be seen: the open one, unless another page
      *  lies over it (iOS isShowingMessages). */
@@ -543,14 +562,14 @@ class AppStore(
             }
         }
         scope.launch {
-            var prev = emptySet<String>()
-            voice.speaking.collect { s ->
-                _state.update { it.copy(speakingUserIds = s) }
-                // Talking in voice counts as using the device (presence): when
-                // we start AND when we stop, so the idle window runs from the
-                // last word, not the first (an unchanged set never re-emits).
-                if (com.zekktris.data.DevicePresence.talkingChanged(_state.value.me?.id, prev, s)) noteInteraction()
-                prev = s
+            voice.speaking.collect { s -> _state.update { it.copy(speakingUserIds = s) } }
+        }
+        // A call begins or ends here, possibly with the phone locked: that is
+        // using the device, and its end counts as a touch.
+        scope.launch {
+            combine(_state, voice.connState) { _, _ -> inLiveCall() }.distinctUntilChanged().drop(1).collect {
+                lastTouchAt = android.os.SystemClock.elapsedRealtime()
+                evaluatePresence()
             }
         }
         scope.launch { voice.muted.collect { m -> _state.update { it.copy(selfMuted = m) } } }
@@ -629,14 +648,6 @@ class AppStore(
                 st.selectedGuildId?.takeIf { appForeground && st.channelsByGuild[it] == null }?.let { loadGuild(it) }
             }
         }
-        // Device presence: while foreground, re-check the 5-minute idle
-        // threshold (backgrounding reports idle on its own, at once).
-        scope.launch {
-            while (true) {
-                delay(com.zekktris.data.DevicePresence.TICK_MS)
-                if (appForeground) evaluatePresence()
-            }
-        }
         // Disappearing messages: ONE scheduler for every countdown. It sleeps
         // until the earliest known deadline (or until a new deadline wakes
         // it), then removes whatever is due. The delay is uptime-based and
@@ -680,44 +691,54 @@ class AppStore(
     // ---- device presence ----------------------------------------------------
     //
     // This device is "in use" while MainActivity is started and was touched
-    // within 5 minutes (or we're talking in voice); backgrounded is idle at
-    // once (DevicePresence.isActive). Every evaluation reports that to the
-    // gateway (Gateway.setPresenceActive), which rides in IDENTIFY/RESUME and
-    // sends op 3 only on a change, and only to a server whose READY carries
+    // within 5 minutes, or while it is in a call; then "away" up to 30
+    // minutes; otherwise, and at once in the background, nobody is there
+    // (DevicePresence.use). Every evaluation reports that to the gateway
+    // (Gateway.setDeviceUse), which rides in IDENTIFY/RESUME and sends op 3
+    // only on a change, and only to a server whose READY carries
     // features.presence_activity. Such a server derives the status everyone
-    // sees from the chosen status plus EVERY device's activity, so the phone in
-    // use reads online even while an idle Mac would say away, and a phone put
-    // away no longer keeps the user online. The app never writes the status
-    // itself; only the status picker does. Older servers ignore all of it.
+    // sees from the chosen status plus the use of EVERY device, so the phone
+    // in use reads online even while a Mac would say away, and one put away
+    // keeps nobody online. The app never writes the status itself; only the
+    // status picker does. Older servers ignore all of it.
 
-    /** elapsedRealtime of the last touch, key, typing or talking; null = none yet. */
+    /** elapsedRealtime of the last touch, key or typing. */
     @Volatile
-    private var lastInteractionAt: Long? = null
+    private var lastTouchAt = 0L
 
-    /** The activity last reported (null before the first evaluation). Lets a
-     *  touch after an idle report re-evaluate at once instead of on the tick. */
+    /** What was last reported (null before the first evaluation). Lets a
+     *  touch after "away" re-evaluate at once. */
     @Volatile
-    private var lastReportedActive: Boolean? = null
+    private var reportedUse: com.zekktris.data.DeviceUse? = null
+
+    /** Fires when this device turns "away", and "not there", by the clock. */
+    private var presenceTimer: kotlinx.coroutines.Job? = null
 
     /** The person used this device: MainActivity.onUserInteraction (touch /
-     *  key), typing in the composer (the IME's keys never reach the activity),
-     *  talking in voice, and the app coming to the foreground. Cheap — it runs
-     *  on every touch; only the first one after an idle report evaluates. */
+     *  key), typing in the composer (the IME's keys never reach the activity)
+     *  and the app coming to the foreground. Cheap — it runs on every touch;
+     *  only the first one after anything but "in use" evaluates, and the timer
+     *  finds the others when it fires. */
     fun noteInteraction() {
-        lastInteractionAt = android.os.SystemClock.elapsedRealtime()
-        if (lastReportedActive != true) evaluatePresence()
+        lastTouchAt = android.os.SystemClock.elapsedRealtime()
+        if (reportedUse != com.zekktris.data.DeviceUse.InUse) evaluatePresence()
     }
 
+    /** In a call that hasn't failed: a page that still offers to try again keeps
+     *  nobody online who has put the phone away. */
+    private fun inLiveCall(): Boolean =
+        _state.value.inCall && voice.connState.value != com.zekktris.voice.VoiceManager.ConnState.Failed
+
     private fun evaluatePresence() {
-        val st = _state.value
-        val now = android.os.SystemClock.elapsedRealtime()
-        val talking = st.me?.id?.let { it in st.speakingUserIds } == true
-        // Still talking is still using it (the tick keeps a long monologue fresh).
-        if (talking) lastInteractionAt = now
-        val since = lastInteractionAt?.let { now - it }
-        val active = com.zekktris.data.DevicePresence.isActive(appForeground, since, talking)
-        lastReportedActive = active
-        gateway.setPresenceActive(active)
+        val since = android.os.SystemClock.elapsedRealtime() - lastTouchAt
+        val inCall = inLiveCall()
+        val use = com.zekktris.data.DevicePresence.use(appForeground, since, inCall)
+        reportedUse = use
+        gateway.setDeviceUse(use)
+        presenceTimer?.cancel()
+        presenceTimer = com.zekktris.data.DevicePresence.nextChange(appForeground, since, inCall)?.let { wait ->
+            scope.launch { delay(wait); evaluatePresence() }
+        }
     }
 
     /**
@@ -731,7 +752,7 @@ class AppStore(
      */
     fun onAppForeground() {
         appForeground = true
-        // Opening the app is using it: active before the reconnect's RESUME.
+        // Opening the app is using it: said in the reconnect's RESUME.
         noteInteraction()
         tellEnded()
         if (_state.value.phase != Phase.Ready) return
@@ -770,6 +791,8 @@ class AppStore(
         // Disappearing messages: the scheduler's delay doesn't run in deep
         // sleep, so anything that came due while we were away goes now.
         expiryWake.trySend(Unit)
+        // A poke that came in meanwhile, in the chat that was left open.
+        _state.value.chatInView?.let { lookAtPendingPoke(it, opened = false) }
         // The open DM's Zekk Pet: an event can be lost with a silently dead
         // socket, and its mood may have turned with the clock meanwhile.
         _state.value.selectedChannelId?.let { refreshDmPet(it) }
@@ -792,11 +815,10 @@ class AppStore(
 
     /** [changingConfigurations]: MainActivity is only being recreated
      *  (rotation, dark mode, locale, font scale) and its replacement starts at
-     *  once — not put away, so no idle report (everyone would see the user
-     *  flash Away, then Online again on the replacement's reconnect). */
+     *  once — not put away, so nothing is reported. */
     fun onAppBackground(changingConfigurations: Boolean = false) {
         appForeground = false
-        // Put away: this device is idle at once (the socket may live on).
+        // Put away: nobody is there, at once (the socket may live on).
         if (!changingConfigurations) evaluatePresence()
     }
 
@@ -813,6 +835,7 @@ class AppStore(
     /** The open chat can be seen again. */
     private fun onChatInView() {
         val channelId = _state.value.chatInView ?: return
+        lookAtPendingPoke(channelId, opened = false)
         scope.launch {
             syncNewMessages(channelId)
             ackOpenIfUnread(channelId)
@@ -967,10 +990,13 @@ class AppStore(
     private fun forgetAccount() {
         stopSends()
         gateway.stop()
+        risenPokes.clear()
         scope.launch { voice.disconnect() }
+        rings = com.zekktris.voice.CallRings(android.os.SystemClock::elapsedRealtime)
         forgetDecryptedMedia()
         clearDisappearingState()
         stopServerBar()
+        botCommands.forget()
         forgetOnDevice()
         // (Push-to-talk is this device's, and is only told when it changes.)
         _state.value = AppState(phase = Phase.Auth, pttEnabled = voice.pttEnabled.value)
@@ -1005,9 +1031,8 @@ class AppStore(
         startServerBar(me.id)
         loadInitial()
         if (_state.value.me?.id != me.id) return // Signed out again since.
-        // Decide this device's activity BEFORE the socket opens, so the first
-        // IDENTIFY carries it (a process woken by a push, with no activity
-        // started, connects idle).
+        // Decide whether anybody is here BEFORE the socket opens, so the first
+        // IDENTIFY carries it (in a process woken by a push nobody is).
         evaluatePresence()
         gateway.start()
         // Now that we hold a valid session, (re)register this device for push.
@@ -1726,7 +1751,8 @@ class AppStore(
     }
 
     /** Open a full-screen rail overlay (Discover / Create / Join / Admin / Family). */
-    fun openRailPage(page: RailPage) = _state.update { it.copy(railPage = page) }
+    fun openRailPage(page: RailPage) = _state.update { it.copy(railPage = page, inviteCode = null) }
+    fun openInvite(code: String) = _state.update { it.copy(railPage = RailPage.JoinInvite, inviteCode = code) }
     fun closeRailPage() = _state.update { it.copy(railPage = null) }
 
     // ---- discovery / invites / create server --------------------------------
@@ -1850,6 +1876,10 @@ class AppStore(
 
     fun familyRequestParent(email: String, onDone: (FamilyOutcome) -> Unit = {}) =
         familyWrite(onDone) { api.familyRequestParent(email.trim()) }
+
+    /** A guardian's yes or no to another one. */
+    fun familyAnswerGuardian(childId: String, userId: String, allow: Boolean, onDone: (FamilyOutcome) -> Unit = {}) =
+        familyWrite(onDone) { api.familyAnswerGuardian(childId, userId, allow) }
 
     /**
      * One family write, then a fresh summary whichever way it went (a refusal
@@ -1996,13 +2026,6 @@ class AppStore(
         }
     }
 
-    fun loadAdminStorage() {
-        scope.launch {
-            val s = runCatching { api.adminStorage() }.getOrNull()
-            _state.update { it.copy(adminStorage = s) }
-        }
-    }
-
     fun adminBan(userId: String, duration: String, reload: () -> Unit) {
         scope.launch { runCatching { api.adminBanUser(userId, duration) }; reload() }
     }
@@ -2063,23 +2086,9 @@ class AppStore(
         scope.launch { runCatching { api.adminDeleteGuild(guildId) }; reload() }
     }
 
-    fun runStorageGc() {
-        scope.launch {
-            runCatching { api.adminStorageGc() }
-            val s = runCatching { api.adminStorage() }.getOrNull()
-            _state.update { it.copy(adminStorage = s) }
-        }
-    }
-
     suspend fun adminActivity(): com.zekktris.data.model.AdminActivity? =
         runCatching { api.adminActivity() }.getOrNull()
 
-    suspend fun adminStorageItems(page: Int, sort: String): com.zekktris.data.model.StorageListing =
-        runCatching { api.adminStorageItems(page, sort) }.getOrDefault(com.zekktris.data.model.StorageListing())
-    suspend fun adminDeleteStorageItem(id: String): Boolean =
-        runCatching { api.adminDeleteStorageItem(id) }.isSuccess
-    suspend fun adminCompressStorageItem(id: String): Boolean =
-        runCatching { api.adminCompressStorageItem(id) }.isSuccess
     suspend fun adminPeekGuild(guildId: String): com.zekktris.data.model.PeekGuildResult? =
         runCatching { api.adminPeekGuild(guildId) }.getOrNull()
     suspend fun adminPeekMessages(channelId: String): List<com.zekktris.data.model.PeekMessage> =
@@ -2110,6 +2119,19 @@ class AppStore(
     }
 
     fun dismissPokeBanner() = _state.update { it.copy(pokeBanner = null) }
+
+    /** The list of direct messages is the page on screen. */
+    @Volatile
+    private var dmListShown = false
+
+    /** The list of direct messages comes on screen, or goes. A poke shows there
+     *  by itself, as its emoji on the person's picture, and nothing may lie over
+     *  the list (the owner's wish): no poke banner then. */
+    fun onDmList(shown: Boolean) {
+        dmListShown = shown
+        if (shown) dismissPokeBanner()
+    }
+
     fun dismissAchievementBanner() = _state.update { it.copy(achievementBanner = null) }
 
     /** Tap the banner body: open the sender's DM. */
@@ -2188,15 +2210,36 @@ class AppStore(
         push.clearPokeNotification(channelId)
     }
 
+    /** The pokes whose emoji has risen: once for each. */
+    private val risenPokes = HashSet<String>()
+
+    /** Their poke, unseen until now, in the chat that is on the screen: its
+     *  emoji rises through it, once. */
+    private fun raisePoke(channelId: String) {
+        val poke = _state.value.pendingPokes[channelId] ?: return
+        if (poke.seen || !isLookedAt(channelId) || !risenPokes.add(poke.id)) return
+        val rising = com.zekktris.data.RisingPoke(channelId, poke.id, poke.emoji, poke.count, com.zekktris.data.PetMotion.now())
+        _state.update { it.copy(risingPoke = rising, petShakes = it.petShakes + (channelId to rising.start)) }
+        scope.launch {
+            delay((com.zekktris.data.PokeBalloon.LONGEST * 1_000).toLong())
+            _state.update { if (it.risingPoke == rising) it.copy(risingPoke = null) else it }
+        }
+    }
+
     /**
-     * The DM is being looked at (opened, or a poke landed in it while open).
-     * On a poke_state server that marks its pending poke seen — still pending
-     * until answered — through GET …/pokes, which is also what tells our other
+     * The DM is being looked at (opened, or a poke landed in it while open);
+     * nothing happens while something covers it. Its emoji rises. On a
+     * poke_state server that marks its pending poke seen — still pending until
+     * answered — through GET …/pokes, which is also what tells our other
      * devices (POKE_STATE); only when there is something unseen, so opening a
      * DM costs no request otherwise. On an older server [opened] clears it, as
      * opening a DM always did; one that lands in the open DM is just seen.
      */
     private fun lookAtPendingPoke(channelId: String, opened: Boolean) {
+        if (!isLookedAt(channelId)) return
+        // "Tap to open" is done, and it would cover the bar.
+        if (_state.value.pokeBanner?.channelId == channelId) dismissPokeBanner()
+        raisePoke(channelId)
         val st = _state.value
         val pending = st.pendingPokes[channelId] ?: return
         if (!st.pokeStateEnabled) {
@@ -2233,7 +2276,7 @@ class AppStore(
         }
         // One the list brought into the DM on screen is being looked at — a
         // notification tap on a cold start opens the DM before the list is in.
-        _state.value.selectedChannelId?.takeIf { appForeground }?.let { lookAtPendingPoke(it, opened = false) }
+        _state.value.selectedChannelId?.let { lookAtPendingPoke(it, opened = false) }
     }
 
     /** The DM's settings (null = request failed). Also refreshes the
@@ -2839,7 +2882,7 @@ class AppStore(
 
     fun closeChannel() {
         if (_state.value.run { selectedChannelId != null && selectedChannelId == openedFromMentions }) showMentions()
-        _state.update { it.copy(selectedChannelId = null, openedFromMentions = null) }
+        _state.update { it.copy(selectedChannelId = null, openedFromMentions = null, risingPoke = null) }
     }
 
     /** MainScreen shows the page of a call, or no longer does. */
@@ -2937,6 +2980,7 @@ class AppStore(
                     null
                 }
                 if (found != null) {
+                    if (!found.isDM) threads[found.id] = found
                     if (isStillOpen()) then(found)
                     return@launch
                 }
@@ -2954,12 +2998,6 @@ class AppStore(
     /** [isToAnswer]: in a server, what is written next is a reply to
      *  [jumpToMessageId] (iOS openFromPush). A direct chat just opens. */
     fun selectChannel(channelId: String, jumpToMessageId: String? = null, isToAnswer: Boolean = false) {
-        // Opening a conversation looks at its poke: seen, but still waiting
-        // for an answer (the chat's pending bar offers one). Separate from the
-        // read path: a poke creates no message, so a DM with nothing unread is
-        // never acked. An older server's session-only poke is cleared, as
-        // opening the DM always did.
-        lookAtPendingPoke(channelId, opened = true)
         // Freeze the pre-ack read pointer as the unread boundary for the
         // "New messages" divider (iOS unreadBoundaryId) — ack() below moves it.
         val preAckPointer = _state.value.readStates[channelId]?.lastMessageId
@@ -2979,8 +3017,15 @@ class AppStore(
                 pendingJumpMessageId = jumpToMessageId,
                 pendingReplyPrefillId = null, // Another opening's.
                 unreadBoundaryByChannel = boundaries,
+                risingPoke = st.risingPoke?.takeIf { it.channelId == channelId },
             )
         }
+        // Opening a conversation looks at its poke: seen, but still waiting
+        // for an answer (the chat's pending bar offers one). Separate from the
+        // read path: a poke creates no message, so a DM with nothing unread is
+        // never acked. An older server's session-only poke is cleared, as
+        // opening the DM always did.
+        lookAtPendingPoke(channelId, opened = true)
         // Its server comes along, or the open one goes: the page takes its name,
         // the people, roles and emoji from there, and "back" leads there.
         withOpened(channelId) { channel ->
@@ -4351,6 +4396,31 @@ class AppStore(
         scope.launch { runCatching { api.deleteMessage(channelId, messageId) } }
     }
 
+    // ---- commands of a server's bots ----------------------------------------
+
+    /** Whose bots can be given commands in this chat: a channel, a thread or a
+     *  post of a server. Null in a direct chat. */
+    fun commandGuildOf(channelId: String): String? = channelInMemory(channelId)?.takeIf { !it.isDM }?.guildId
+
+    val botCommands = BotCommands(scope, android.os.SystemClock::elapsedRealtime) { api.guildCommands(it) }
+
+    /**
+     * Gives a text that looks like a bot's command to its bot. [onMessage]: no
+     * bot here has it, so it is a message like any other. [onDone]: the server
+     * has taken it, or why not.
+     */
+    fun sendCommand(guildId: String, channelId: String, call: SlashCommands.Call, onMessage: () -> Unit, onDone: (why: String?) -> Unit) {
+        scope.launch {
+            if (botCommands.ask(guildId).await().none { it.name == call.name }) return@launch onMessage()
+            runCatching { api.invokeCommand(guildId, channelId, call) }
+                .onSuccess {
+                    onDone(null)
+                    tell("Sent /${it.commandName} to ${it.botName}")
+                }
+                .onFailure { onDone(refusal(it) ?: "Couldn't send the command.") }
+        }
+    }
+
     // ---- channel management + notification levels ----------------------------
 
     fun loadNotificationOverrides() {
@@ -4619,9 +4689,12 @@ class AppStore(
                     },
                 )
             }
-            val saved = runCatching { list.save(before, ::inOrder) { api.reorderChannels(guildId, wire) } }
+            val shown = before?.let { ChannelsWrap(it, _state.value.guildRights[guildId]) }
+            val saved = runCatching {
+                list.save(shown, { it.copy(channels = inOrder(it.channels)) }) { api.reorderChannels(guildId, wire) }
+            }
             val error = saved.exceptionOrNull()
-            val now = list.reload()
+            val now = list.reload()?.channels
             if (error != null) {
                 val refusal = (error as? com.zekktris.data.ApiException)?.takeIf { it.status in 400..499 }?.message
                 onError(if (refusal != null) "Couldn't save the new order: $refusal" else "Couldn't save the new order.")
@@ -4636,13 +4709,20 @@ class AppStore(
     }
 
     /** The channels of each server, loaded again on every event about one of them. */
-    private val channelLists = mutableMapOf<String, Reloads<List<Channel>>>()
+    private val channelLists = mutableMapOf<String, Reloads<ChannelsWrap>>()
 
     private fun channelList(guildId: String) = channelLists.getOrPut(guildId) {
         Reloads(
             scope,
             load = { runCatching { api.listChannels(guildId) }.getOrNull() },
-            show = { channels -> _state.update { it.copy(channelsByGuild = it.channelsByGuild + (guildId to channels)) } },
+            show = { all ->
+                _state.update {
+                    it.copy(
+                        channelsByGuild = it.channelsByGuild + (guildId to all.channels),
+                        guildRights = if (all.permissions == null) it.guildRights - guildId else it.guildRights + (guildId to all.permissions),
+                    )
+                }
+            },
         )
     }
 
@@ -4652,7 +4732,12 @@ class AppStore(
      *  fetch. Returns the fetched list, or null on failure so callers never
      *  clobber the cache or pop the user out of a still-valid channel on a
      *  transient error/403. */
-    private suspend fun reloadGuildChannelsSafe(guildId: String): List<Channel>? = channelList(guildId).reload()
+    private suspend fun reloadGuildChannelsSafe(guildId: String): List<Channel>? = channelList(guildId).reload()?.channels
+
+    /** What one may do in a server comes with its channels. */
+    private fun reloadRights(guildId: String) {
+        if (guildId in _state.value.channelsByGuild) scope.launch { reloadGuildChannelsSafe(guildId) }
+    }
 
     fun createChannel(guildId: String, type: String, name: String, parentId: String? = null, linkUrl: String? = null, onDone: (String?) -> Unit = {}) {
         scope.launch {
@@ -5066,7 +5151,12 @@ class AppStore(
     /** User tapped a voice channel / call button — stash it so the UI can
         request the mic permission, then call [confirmPendingVoice]. */
     fun requestVoice(channelId: String) = _state.update { it.copy(pendingVoiceChannelId = channelId) }
-    fun cancelPendingVoice() = _state.update { it.copy(pendingVoiceChannelId = null) }
+    fun cancelPendingVoice() {
+        val cid = _state.value.pendingVoiceChannelId ?: return
+        _state.update { it.copy(pendingVoiceChannelId = null) }
+        tell("To join, allow the microphone for Zekktris.")
+        notAnswered(cid)
+    }
 
     fun confirmPendingVoice() {
         val cid = _state.value.pendingVoiceChannelId ?: return
@@ -5082,8 +5172,11 @@ class AppStore(
      *  so two overlapping connect sequences can never race the WebRTC teardown. */
     @Volatile private var joiningVoice: String? = null
     fun joinVoice(channelId: String) {
-        if (joiningVoice != null) return
+        joiningVoice?.let { if (it != channelId) notAnswered(channelId); return }
         joiningVoice = channelId
+        val isAnswer = rings.answering == channelId
+        // Whoever called has hung up since: joining now would call them back.
+        fun isOver() = isAnswer && rings.answering != channelId
         scope.launch {
             try {
                 // E2EE DM: resolve the media key BEFORE touching the server, so a
@@ -5135,8 +5228,24 @@ class AppStore(
                     return@launch
                 }
                 val me = _state.value.me?.id
-                val res = runCatching { api.joinVoice(channelId) }.getOrNull() ?: return@launch
+                // In it on another device: then that one stays, if this fails.
+                val isThere = _state.value.voiceStates[me]?.channelId == channelId
+                if (isOver()) return@launch
+                val res = try {
+                    api.joinVoice(channelId)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    tell(refusal(e) ?: "Couldn't join. Try again.")
+                    // The server may have let us in all the same.
+                    if (!isThere) runCatching { api.leaveVoice(channelId) }
+                    return@launch
+                }
                 if (_state.value.me?.id != me) return@launch // Nobody's call any more.
+                if (isOver()) {
+                    if (!isThere) runCatching { api.leaveVoice(channelId) }
+                    return@launch
+                }
+                if (isAnswer) rings.answering = null
                 // Seed the roster from the join snapshot.
                 _state.update { st ->
                     val seeded = st.voiceStates.toMutableMap()
@@ -5184,6 +5293,7 @@ class AppStore(
                 }
             } finally {
                 joiningVoice = null
+                notAnswered(channelId)
             }
         }
     }
@@ -5477,39 +5587,57 @@ class AppStore(
         scope.launch { voice.toggleStageMute() }
     }
 
+    @Volatile private var rings = com.zekktris.voice.CallRings(android.os.SystemClock::elapsedRealtime)
+
     /** Accept a ringing call → join it. Decline → REST decline + clear. */
     fun acceptCall() {
-        val call = _state.value.incomingCall ?: return
-        _state.update { it.copy(incomingCall = null) }
-        requestVoice(call.channelId)
+        _state.value.incomingCall?.let { answerCallChannel(it.channelId) }
     }
 
     fun declineCall() {
-        val call = _state.value.incomingCall ?: return
-        _state.update { it.copy(incomingCall = null) }
-        scope.launch { runCatching { api.declineVoice(call.channelId) } }
+        _state.value.incomingCall?.let { declineCallChannel(it.channelId) }
+    }
+
+    /** An answered call that isn't joined after all (locked, no microphone, no
+     *  way through): whoever calls isn't to wait for it. */
+    private fun notAnswered(channelId: String) {
+        if (rings.answering != channelId) return
+        rings.answering = null
+        if (_state.value.activeVoiceChannelId != channelId) declineCallChannel(channelId)
+    }
+
+    private fun stopRinging(channelId: String) {
+        _state.update { if (it.incomingCall?.channelId == channelId) it.copy(incomingCall = null) else it }
+        clearRingFor(channelId)
     }
 
     // ---- notification-driven actions (background / cold start) ---------------
     // These are called from FCM receivers where the app may have JUST been woken
-    // from a killed state, so they key off the push's own channel id / E2EE flag
+    // from a killed state, so they key off the push's own channel id
     // instead of assuming `state` (DMs, incomingCall) is loaded yet.
 
     /** Answer a call from a full-screen ring / push action by channel id. Routes
      *  through the normal pending-voice flow so the UI still requests the mic. */
     fun answerCallChannel(channelId: String) {
         _state.update { if (it.incomingCall?.channelId == channelId) it.copy(incomingCall = null) else it }
+        rings.answering = channelId
         requestVoice(channelId)
     }
+
+    /** A call's push has come, with what declines that very call. */
+    fun ringCame(channelId: String, declineToken: String) = rings.came(channelId, declineToken)
 
     /** Decline a call by channel id — REST-declines even if we never held the
      *  incomingCall in state (killed process woken only by the ring push).
      *  [onDone] fires once the request has settled so a BroadcastReceiver can
      *  keep its process alive until then (see [sendQuickReply]). */
     fun declineCallChannel(channelId: String, onDone: () -> Unit = {}) {
-        _state.update { if (it.incomingCall?.channelId == channelId) it.copy(incomingCall = null) else it }
+        stopRinging(channelId)
+        val declining = rings.declining
+        declining += channelId
         scope.launch {
-            runCatching { api.declineVoice(channelId) }
+            api.declineCall(channelId, rings.tokenFor(channelId))
+            declining -= channelId
             onDone()
         }
     }
@@ -5539,19 +5667,26 @@ class AppStore(
     }
 
     /** Send an inline notification quick-reply. [isE2EE] is what the push said
-     *  of the chat: this process may have been asleep when it was encrypted.
+     *  of the chat: if it was encrypted then, nothing goes out readable. That it
+     *  wasn't counts for nothing. [shown] is what stood on the notification.
      *  [onDone] fires once the POST has landed or failed, so a
      *  BroadcastReceiver can keep its process alive until then. */
-    fun sendQuickReply(channelId: String, text: String, isE2EE: Boolean, onDone: () -> Unit) {
+    fun sendQuickReply(channelId: String, text: String, isE2EE: Boolean, shown: Shown, onDone: () -> Unit) {
         val nonce = UUID.randomUUID().toString()
         scope.launch {
             uploadWork[nonce] = coroutineContext.job // Ends with the sign-out.
             sentHere += nonce
             try {
                 runCatching {
-                    val wire = forTheWire(channelId, text)
-                    check(!isE2EE || wire != text) { "would go readable" }
-                    api.sendMessage(channelId, wire, nonce, null)
+                    val key = sendingKey(channelId)
+                    if (key == null) {
+                        check(!isE2EE) { "would go readable" }
+                        // Without an encrypted chat there is none to take it for.
+                        val isClear = shown.names(channelInMemory(channelId)) ||
+                            dmsAreUpToDate() && _state.value.dms.none { it.isE2EE }
+                        if (!isClear) throw NotSent("This chat isn't encrypted, and the notification didn't name it.")
+                    }
+                    api.sendMessage(channelId, seal(text, key), nonce, null)
                 }.onSuccess {
                     onSent(channelId, it)
                     bumpRecency(channelId)
@@ -5602,6 +5737,7 @@ class AppStore(
         val dm = st.dms.firstOrNull { it.id == vs.channelId } ?: return
         if (dm.type != "dm") return
         val caller = dm.recipients?.firstOrNull { it.id == vs.userId } ?: return
+        if (!rings.isNew(dm.id, mine = st.voiceStates[st.me?.id]?.channelId)) return
         _state.update { it.copy(incomingCall = IncomingCall(dm.id, vs.userId, caller.bestName)) }
     }
 
@@ -5618,8 +5754,11 @@ class AppStore(
                 dm.type == "dm" && dm.recipients?.any { r -> r.id == userId } == true
             }?.id
             ?: return
-        if (call?.channelId == channelId) _state.update { it.copy(incomingCall = null) }
-        clearRingFor(channelId)
+        stopRinging(channelId)
+        if (rings.answering == channelId) {
+            rings.answering = null
+            _state.update { if (it.pendingVoiceChannelId == channelId) it.copy(pendingVoiceChannelId = null) else it }
+        }
     }
 
     /** 1:1 auto-hangup: when the peer leaves our active DM call, hang up too. */
@@ -6172,10 +6311,7 @@ class AppStore(
                 // or elsewhere) — take this device's ring down. Nothing else can:
                 // the ring notification is ongoing.
                 val selfJoined = if (vs.userId == meId) vs.channelId else null
-                if (selfJoined != null && priorChannelId != selfJoined) {
-                    _state.update { if (it.incomingCall?.channelId == selfJoined) it.copy(incomingCall = null) else it }
-                    clearRingFor(selfJoined)
-                }
+                if (selfJoined != null && priorChannelId != selfJoined) stopRinging(selfJoined)
                 // Ambient join/leave blips for the call we're IN. Deliberately
                 // narrow, because this event also fires for mute/deafen changes:
                 //  - never for ourselves (our own arrival/exit is CONNECT/HANGUP;
@@ -6233,10 +6369,13 @@ class AppStore(
                     // Our own poke, from this or another of our devices. Poking
                     // back answers the poke waiting for us there (a poke_state
                     // server also says so in POKE_STATE).
-                    if (cid.isNotEmpty()) answerPendingPoke(cid)
+                    if (cid.isNotEmpty()) {
+                        answerPendingPoke(cid)
+                        _state.update { it.copy(petShakes = it.petShakes + (cid to com.zekktris.data.PetMotion.now())) }
+                    }
                     return
                 }
-                val openOnScreen = appForeground && cid.isNotEmpty() && _state.value.selectedChannelId == cid
+                val openOnScreen = cid.isNotEmpty() && isLookedAt(cid)
                 val muted = cid.isNotEmpty() && isDmMuted(cid)
                 // The pending poke outlives the banner: it is what the poke
                 // leaves behind for someone who wasn't looking at the screen.
@@ -6249,13 +6388,17 @@ class AppStore(
                     // poke just AFTER sending this event, and the listing that
                     // marks it seen must find it there.
                     if (openOnScreen) {
+                        raisePoke(cid)
                         scope.launch {
                             delay(POKE_SEEN_DELAY_MS)
-                            if (appForeground && _state.value.selectedChannelId == cid) lookAtPendingPoke(cid, opened = false)
+                            lookAtPendingPoke(cid, opened = false)
                         }
                     }
                 }
-                if (!Pokes.showsBanner(openOnScreen, muted)) return
+                // (The list can't show a poke that names no chat.)
+                val listOnScreen = cid.isNotEmpty() && dmListShown &&
+                    _state.value.let { !it.callPageOpen && it.incomingCall == null }
+                if (!Pokes.showsBanner(openOnScreen, listOnScreen, muted)) return
                 val banner = PokeBanner(
                     id = UUID.randomUUID().toString(),
                     emoji = e.emoji,
@@ -6485,6 +6628,9 @@ class AppStore(
                 // Only if that guild's members are already loaded (else it loads
                 // on open). membersByGuild is keyed by guildId (a List), not uid.
                 val gid = m.guildId ?: _state.value.selectedGuildId ?: return
+                val before = _state.value.membersByGuild[gid]?.find { it.userId == m.userId }
+                // With other roles one may do something else here (guildRights).
+                if (m.userId == _state.value.me?.id && before?.roleIds != m.roleIds) reloadRights(gid)
                 if (_state.value.membersByGuild.containsKey(gid)) {
                     _state.update { st ->
                         val list = st.membersByGuild[gid] ?: return@update st
@@ -6511,6 +6657,7 @@ class AppStore(
                 // member name colors + hoisted sections. Only if the guild's roles
                 // are already loaded.
                 val gid = r.guildId ?: _state.value.selectedGuildId ?: return
+                if (_state.value.rolesByGuild[gid]?.find { it.id == r.id }?.permissions != r.permissions) reloadRights(gid)
                 if (_state.value.rolesByGuild.containsKey(gid)) {
                     _state.update { st ->
                         val list = st.rolesByGuild[gid] ?: return@update st
@@ -6525,6 +6672,7 @@ class AppStore(
                 val obj = d.data?.jsonObject ?: return
                 val gid = obj["guild_id"]?.jsonPrimitive?.contentOrNull ?: return
                 val rid = obj["role_id"]?.jsonPrimitive?.contentOrNull ?: return
+                reloadRights(gid)
                 if (_state.value.rolesByGuild.containsKey(gid)) {
                     _state.update { st ->
                         val list = st.rolesByGuild[gid] ?: return@update st
@@ -6761,6 +6909,8 @@ class AppStore(
                 }
                 st.copy(voiceStates = merged)
             }
+            // Answered on another device while this one was away.
+            _state.value.let { it.voiceStates[it.me?.id]?.channelId }?.let(::stopRinging)
         }
     }
 

@@ -21,7 +21,7 @@ settings:
     # pushing a watch app whose version and build it already has, which is
     # how months of watch-Siri tests ran against an old build (stuck at 6
     # since Sep 25).
-    CURRENT_PROJECT_VERSION: "17"
+    CURRENT_PROJECT_VERSION: "18"
     # Apple Developer Team — set here (not only in Xcode) so `xcodegen generate`
     # doesn't drop code signing and break the archive. Applies to all targets.
     DEVELOPMENT_TEAM: "4QF34MB8R3"
@@ -286,6 +286,7 @@ targets:
       - path: NotificationService
       - path: Zekktris/E2EE.swift
       - path: Zekktris/AppGroupConfig.swift
+      - path: Zekktris/ShownNotification.swift
     info:
       path: NotificationService/Info.plist
       properties:
@@ -708,6 +709,8 @@ targets:
       # (RingbackPlayer) lives in Voice.swift. In the app target already, by
       # its folder.
       - path: Zekktris/CallRingback.swift
+      # Whether somebody in a private call is to ring here.
+      - path: Zekktris/CallRings.swift
       # Voice notes: a decrypted clip's temp-file extension, WebM sniffing,
       # the 5-minute cap.
       - path: Zekktris/VoiceClipFormat.swift
@@ -738,6 +741,7 @@ targets:
       # Whether, and how, something may be sent to a chat that is or isn't
       # encrypted.
       - path: Zekktris/Sealing.swift
+      - path: Zekktris/ShownNotification.swift
       # The theme palettes (shared with the watch) and the watch context the
       # phone builds.
       - path: Zekktris/ThemePalette.swift
@@ -777,6 +781,19 @@ targets:
       - path: Zekktris/MovingPicture.swift
       - path: Zekktris/MovingPictures.swift
       - path: Zekktris/BannerShape.swift
+      # Which animations play, how the Zekk Pet moves and where it stands in
+      # the chat, and the emojis that rise when somebody has poked.
+      - path: Zekktris/Motion.swift
+      - path: Zekktris/PetMotion.swift
+      - path: Zekktris/PokeBalloons.swift
+      # Admin → Storage: what it says and which answers count.
+      - path: Zekktris/AdminStorage.swift
+      # "/" in a chat's text box.
+      - path: Zekktris/SlashCommands.swift
+      # Who finds "Copy Channel ID" in the menus.
+      - path: Zekktris/CopyIds.swift
+      # What a signed-in device is called. Foundation only.
+      - path: Zekktris/DeviceInfo.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zekktris.native.tests

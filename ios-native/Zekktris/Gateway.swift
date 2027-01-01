@@ -7,10 +7,10 @@ import Foundation
 ///   client → IDENTIFY (op 2, d:{ token, properties, presence? })  + start heartbeats
 ///   server → DISPATCH READY (op 0, t:"READY")  … then DISPATCH events
 ///   client → HEARTBEAT (op 1, d:{ seq }) every interval
-///   client → PRESENCE_UPDATE (op 3, d:{ active }) on an activity change
+///   client → PRESENCE_UPDATE (op 3, d:{ active, away? }) when the use of this device changes
 ///
-/// Presence: AppStore reports this device's activity with
-/// `setPresenceActive(_:)`. It rides in every IDENTIFY/RESUME (harmless to an
+/// Presence: AppStore reports the use of this device with
+/// `setDeviceUse(_:)`. It rides in every IDENTIFY/RESUME (harmless to an
 /// older server) and goes out as op 3 on a change only when the last READY
 /// carried `features.presence_activity` (see DevicePresence.swift).
 ///
@@ -36,7 +36,7 @@ final class Gateway: ObservableObject {
     /// and keeps the last READY's. When true, AppStore must not PATCH
     /// /users/@me {status} automatically.
     private(set) var supportsPresenceActivity = false
-    /// This device's activity as AppStore last reported it, and what the
+    /// The use of this device as AppStore last reported it, and what the
     /// server's session holds — so each change is sent once.
     private var presence = PresenceReport()
 
@@ -135,13 +135,12 @@ final class Gateway: ObservableObject {
         status = .closed
     }
 
-    /// Report this device's activity: true while the person is using it, false
-    /// once they stop (5 min without input, or the app went to the background).
+    /// Report whether the person is there, on this device (DevicePresence.use).
     /// Call it on every evaluation; repeats are dropped here. Sent as
     /// PRESENCE_UPDATE only to a server that supports it, and always included
     /// in the next IDENTIFY/RESUME.
-    func setPresenceActive(_ active: Bool) {
-        presence.report(active)
+    func setDeviceUse(_ use: DeviceUse) {
+        presence.report(use)
         flushPresence()
     }
 
@@ -330,7 +329,7 @@ final class Gateway: ObservableObject {
                     let features = d?["features"] as? [String: Any]
                     supportsPresenceActivity = features?["presence_activity"] as? Bool == true
                 }
-                // An activity change reported while we were (re)connecting.
+                // A change reported while we were (re)connecting.
                 flushPresence()
             }
             // RESUMED signals "you're caught up": the missed events normally
@@ -369,9 +368,9 @@ final class Gateway: ObservableObject {
             "token": token,
             "properties": ["os": "iOS", "browser": "Zekktris-iOS", "device": "ios"],
         ]
-        // This device's activity at connect. Omitted until AppStore reports
-        // (the server then counts us as active); older servers ignore it.
-        if let active = presence.handshakeValue() { d["presence"] = ["active": active] }
+        // Whether anybody is here as we connect. Omitted until AppStore
+        // reports (the server then counts us as in use); older servers ignore it.
+        if let use = presence.handshakeValue() { d["presence"] = use.wire }
         send(["op": 2, "d": d])
     }
 
@@ -390,20 +389,20 @@ final class Gateway: ObservableObject {
         resuming = true
         status = .identifying
         var d: [String: Any] = ["token": token, "session_id": sid, "seq": seq]
-        // Our activity NOW — it may have changed while the socket was down
+        // As it is NOW — it may have changed while the socket was down
         // (backgrounded). Omitted = the server keeps the resumed session's.
-        if let active = presence.handshakeValue() { d["presence"] = ["active": active] }
+        if let use = presence.handshakeValue() { d["presence"] = use.wire }
         send(["op": 4, "d": d])
     }
 
-    /// Send PRESENCE_UPDATE if the reported activity differs from what the
+    /// Send PRESENCE_UPDATE if what was reported differs from what the
     /// server holds — only while live, and only to a server that supports it.
     private func flushPresence() {
-        guard let active = presence.takeUpdate(
+        guard let use = presence.takeUpdate(
             live: status == .ready && task != nil,
             supported: supportsPresenceActivity
         ) else { return }
-        send(["op": 3, "d": ["active": active]])
+        send(["op": 3, "d": use.wire])
     }
 
     private func sendHeartbeat() {

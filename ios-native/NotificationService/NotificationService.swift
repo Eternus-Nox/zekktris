@@ -469,6 +469,9 @@ enum CommunicationNotification {
         if restored.userInfo.isEmpty {
             restored.userInfo = content.userInfo
         }
+        if let group = intent.speakableGroupName?.spokenPhrase {
+            restored.userInfo[ShownNotification.groupKey] = Data(group.utf8)
+        }
         // And the photo (step 3): Apple doesn't say whether `updating(from:)`
         // carries attachments across, and losing one is just as silent — the
         // notification simply shows no picture. Put back only when it's gone.

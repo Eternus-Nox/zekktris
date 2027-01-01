@@ -9,8 +9,8 @@ import PushKit
 extension Notification.Name {
     /// object: [String: Any] with "channelId" (String) and "autojoin" (Bool).
     static let zkOpenChannel = Notification.Name("zk.push.openChannel")
-    /// object: [String: Any] with "channelId" (String) and "action" ("accept"|"decline").
-    static let zkCallAction = Notification.Name("zk.push.callAction")
+    /// object: the chat's id (String).
+    static let zkAnswerCall = Notification.Name("zk.push.answerCall")
 }
 
 /// Coordinates APNs registration. The device token arrives asynchronously via
@@ -291,7 +291,8 @@ final class VoipPushHandler: NSObject, PKPushRegistryDelegate {
                 // the foreground is the lesser evil than a missed call; CallKit's
                 // reportIncoming is idempotent per channel, so a true duplicate
                 // for the same channel no-ops anyway.)
-                CallManager.shared.reportIncoming(channelId: channelId, callerName: callerName)
+                CallManager.shared.reportIncoming(
+                    channelId: channelId, callerName: callerName, declineToken: dict["declineToken"] as? String)
                 // Connect the gateway so the caller's HANGUP arrives as a normal
                 // event while the CallKit ring is active (iOS grants background
                 // runtime for an active call). This dismisses the ring when the
@@ -432,6 +433,8 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
             let text = textResponse.userText
             let isE2EE = (info["isE2EE"] as? Bool)
                 ?? (info["isE2EE"] as? NSNumber)?.boolValue ?? false
+            let content = response.notification.request.content
+            let shown = ShownNotification(title: content.title, body: content.body, userInfo: info)
             // `@MainActor` is REQUIRED, not cosmetic: UNUserNotificationCenter's
             // completionHandler must be invoked on the main thread — UIKit runs
             // snapshot/state-restoration work inside it
@@ -442,7 +445,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
             // called the handler off-main → NSAssertionHandler → abort(). That was
             // the "crashes when I reopen it from suspended" crash (SIGABRT).
             Task { @MainActor in
-                await QuickReply.send(channelId: channelId, text: text, isE2EE: isE2EE)
+                await QuickReply.send(channelId: channelId, text: text, isE2EE: isE2EE, shown: shown)
                 completionHandler()
             }
             return
@@ -465,13 +468,18 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
         switch response.actionIdentifier {
         case "accept-call":
             if let channelId {
-                NotificationCenter.default.post(
-                    name: .zkCallAction, object: ["channelId": channelId, "action": "accept"])
+                NotificationCenter.default.post(name: .zkAnswerCall, object: channelId)
             }
         case "decline-call":
             if let channelId {
-                NotificationCenter.default.post(
-                    name: .zkCallAction, object: ["channelId": channelId, "action": "decline"])
+                let token = info["declineToken"] as? String
+                // Waited for, like a reply: iOS may have started the app for
+                // this alone, and whoever calls would go on waiting.
+                Task { @MainActor in
+                    await QuickReply.decline(channelId: channelId, token: token)
+                    completionHandler()
+                }
+                return
             }
         default:
             // Body tap: open the conversation AND deep-link to the specific

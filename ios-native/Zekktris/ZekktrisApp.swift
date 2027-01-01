@@ -125,7 +125,7 @@ struct RootView: View {
                 if session.phase == .signedIn { store.consumeStagedShare() }
             }
             // Feed foreground/background into the auto-presence state machine:
-            // this device reports idle the moment it goes to the background
+            // nobody is there the moment it goes to the background
             // (multi-device presence); on an older server, foreground+activity
             // → online and background → offline via disconnect.
             store.setAppActive(newPhase == .active, background: newPhase == .background)
@@ -190,6 +190,9 @@ struct RootView: View {
                 break
             }
         }
+        // The store starts with the user of the last time; the server's answer
+        // may be a new one.
+        .onChange(of: session.currentUser?.isAdmin) { _, isAdmin in store.currentUser?.isAdmin = isAdmin }
         .onChange(of: session.locked) { _, locked in
             // Past the lock screen: the chat it covered is on screen again,
             // so send the read held back under it. (Sign-out also clears
@@ -208,6 +211,10 @@ struct RootView: View {
             }
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.pokeBanner?.id)
+        // Back at the list of direct messages, the emoji there says it.
+        .onChange(of: store.isShowingDMList) { _, showing in
+            if showing { store.pokeBanner = nil }
+        }
         // Transient achievement-unlock celebration — same slot/animation as the
         // poke banner (the two are rarely up at once).
         .overlay(alignment: .top) {

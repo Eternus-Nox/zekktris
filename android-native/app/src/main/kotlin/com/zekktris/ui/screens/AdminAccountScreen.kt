@@ -623,7 +623,7 @@ private fun ContactGroup(title: String, people: List<AdminContactPerson>) {
 }
 
 @Composable
-private fun ConfirmDialog(
+internal fun ConfirmDialog(
     title: String,
     body: String,
     confirm: String,

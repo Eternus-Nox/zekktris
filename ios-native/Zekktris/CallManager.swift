@@ -38,6 +38,8 @@ final class CallManager: NSObject, ObservableObject {
     private let controller = CXCallController()
     private var uuidByChannel: [String: UUID] = [:]
     private var channelByUUID: [UUID: String] = [:]
+    /// What came with the ring to decline it with (APIClient.declineCall).
+    private var declineTokens: [String: String] = [:]
     /// UUIDs still in the ringing (unanswered) state.
     private var ringing: Set<UUID> = []
     /// UUIDs whose audio session CallKit actually activated. Used by forget()
@@ -73,6 +75,13 @@ final class CallManager: NSObject, ObservableObject {
     /// The call's own teardown always runs after forget(), so it still gets
     /// the resting state back.
     var hasAnsweredCall: Bool { !audioActivated.isEmpty }
+
+    /// This one was answered on the system's call screen, or went through it.
+    func hasAnswered(_ channelId: String) -> Bool {
+        uuidByChannel[channelId].map(audioActivated.contains) ?? false
+    }
+
+    func declineToken(for channelId: String) -> String? { declineTokens[channelId] }
 
     /// CallKit holds the answered call muted. A mute pressed on the system call
     /// screen before the call's Room exists has nothing to apply to yet, so
@@ -146,6 +155,7 @@ final class CallManager: NSObject, ObservableObject {
 
     private func forget(_ channelId: String) {
         var wasAudioActivated = false
+        declineTokens.removeValue(forKey: channelId)
         if let u = uuidByChannel.removeValue(forKey: channelId) {
             channelByUUID.removeValue(forKey: u)
             ringing.remove(u)
@@ -182,9 +192,12 @@ final class CallManager: NSObject, ObservableObject {
     /// Ring with the native call screen (banner in-app, full screen when
     /// locked). The in-app ringing overlay still renders as well; both
     /// answer paths converge on `onAnswer`.
-    func reportIncoming(channelId: String, callerName: String) {
+    func reportIncoming(channelId: String, callerName: String, declineToken: String? = nil) {
         let u = uuid(for: channelId)
-        guard !ringing.contains(u) else {
+        if let declineToken { declineTokens[channelId] = declineToken }
+        // (Nor is an answered one reported again: CallKit refuses it, and with
+        // that we would forget the call that goes on.)
+        guard !ringing.contains(u), !audioActivated.contains(u) else {
             // Apple REQUIRES every received VoIP push to report a CallKit
             // call. Silently swallowing a duplicate (caller cancel+redial
             // racing the gateway cancel while the first ring is still up)
@@ -296,6 +309,13 @@ final class CallManager: NSObject, ObservableObject {
         forget(channelId)
     }
 
+    /// It was answered, but there is no joining it.
+    func callFailed(channelId: String) {
+        guard let u = uuidByChannel[channelId] else { return }
+        provider.reportCall(with: u, endedAt: nil, reason: .failed)
+        forget(channelId)
+    }
+
     /// The app's own mute changed (in-app mic button, deafen): mirror it into
     /// CallKit. A CallKit call's mute is also a system-level input mute on
     /// iOS 17+, so a CallKit "muted" left behind by an in-app unmute kept the
@@ -338,6 +358,7 @@ extension CallManager: CXProviderDelegate {
             ringTimeouts.removeAll()
             uuidByChannel.removeAll()
             channelByUUID.removeAll()
+            declineTokens.removeAll()
             ringing.removeAll()
             audioActivated.removeAll()
             mutedByUUID.removeAll()

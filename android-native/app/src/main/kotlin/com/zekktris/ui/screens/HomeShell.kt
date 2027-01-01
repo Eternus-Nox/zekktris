@@ -57,6 +57,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -84,6 +85,7 @@ import com.zekktris.RailPage
 import com.zekktris.data.ChannelMoves
 import com.zekktris.data.Config
 import com.zekktris.data.GuildFolders
+import com.zekktris.data.mayCopyIds
 import com.zekktris.data.rows
 import com.zekktris.data.model.Channel
 import com.zekktris.ui.components.BottomSheet
@@ -92,10 +94,9 @@ import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.Banner
 import com.zekktris.ui.components.NameTag
-import com.zekktris.ui.components.PokePill
+import com.zekktris.ui.components.PokeBadge
+import com.zekktris.ui.components.popIn
 import com.zekktris.ui.components.PokeRow
-import com.zekktris.ui.components.PokesStrip
-import com.zekktris.ui.components.RailPokeBadge
 import com.zekktris.ui.components.pokeMuted
 import com.zekktris.ui.components.StaffName
 import com.zekktris.ui.components.StreakPill
@@ -149,6 +150,7 @@ private fun ServerRail(store: AppStore, state: AppState) {
     val me = state.me
     val home = state.selectedGuildId == null && state.railPage == null
     // Long-pressed guild → Mark as Read / Mute sheet (iOS rail context menu).
+    val copyId = rememberCopyId()
     var railMenuGuild by remember { mutableStateOf<com.zekktris.data.model.Guild?>(null) }
     // Long-pressed folder → Rename / Delete, and the one being renamed.
     var railMenuFolder by remember { mutableStateOf<com.zekktris.data.model.GuildFolder?>(null) }
@@ -184,7 +186,7 @@ private fun ServerRail(store: AppStore, state: AppState) {
                 // where the Family tile has its dot. Gone once seen (opened, or
                 // its pokes listed on any device); muted DMs never badge.
                 com.zekktris.data.Pokes.railBadge(state.pendingPokes) { state.pokeMuted(it) }?.let { emoji ->
-                    RailPokeBadge(emoji, Modifier.align(Alignment.TopEnd).padding(end = 6.dp))
+                    PokeBadge(emoji, ground = p.bg0, Modifier.align(Alignment.TopEnd).offset(x = (-3).dp, y = (-7).dp))
                 }
             }
             RailTile(Icons.Filled.AlternateEmail, active = home && state.homeTab == HomeTab.Mentions) { store.showMentions() }
@@ -321,6 +323,9 @@ private fun ServerRail(store: AppStore, state: AppState) {
                 item("New Folder") { changeFolders { GuildFolders.create(it, g.id) } }
             }
             item("Reorder Servers") { reordering = true }
+            // (Administrators find it here once the server was open: only then
+            // does the app know. Its own menu always has it.)
+            if (state.mayCopyIds(g.id)) item("Copy Server ID") { copyId(g.id) }
         }
     }
 
@@ -529,7 +534,8 @@ private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, g
     val canManageChannels = state.canManageChannels(guildId)
     val canManageGuild = state.canManageGuild(guildId)
     val isOwner = state.isGuildOwner(guildId)
-    val drag = rememberChannelDrag(guildId, moves, mayMove = canManageChannels) { changes ->
+    val mayCopyIds = state.mayCopyIds(guildId)
+    val drag = rememberChannelDrag(guildId, moves, mayMove = canManageChannels, hasCategoryMenu = mayCopyIds) { changes ->
         store.applyChannelOrder(guildId, changes) { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show() }
     }
 
@@ -593,6 +599,7 @@ private fun ChannelListPane(store: AppStore, state: AppState, guildId: String, g
                         cat, drag,
                         collapsed = isCollapsed,
                         canManage = canManageChannels,
+                        hasMenu = canManageChannels || mayCopyIds,
                         onToggle = { collapsedCats = if (isCollapsed) collapsedCats - cat.id else collapsedCats + cat.id },
                         onEditCategory = { editChannelFor = cat },
                         onAddChannel = { createInCategory = cat.id; showCreateChannel = true },
@@ -653,6 +660,7 @@ private fun CategoryHeader(
     drag: ChannelDrag,
     collapsed: Boolean,
     canManage: Boolean,
+    hasMenu: Boolean,
     onToggle: () -> Unit,
     onEditCategory: () -> Unit,
     onAddChannel: () -> Unit,
@@ -667,7 +675,7 @@ private fun CategoryHeader(
             .fillMaxWidth()
             .dragPlace(drag, category)
             .dragLight(drag, category, p, from = HEADING_GAP - 4.dp)
-            .tapOrHold(drag, category, hasMenu = canManage, onTap = onToggle)
+            .tapOrHold(drag, category, hasMenu = hasMenu, onTap = onToggle)
             .padding(start = 20.dp, end = 12.dp, top = HEADING_GAP, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -824,18 +832,12 @@ internal fun channelIcon(ch: Channel): ImageVector = when {
 
 @Composable
 private fun DmListPane(store: AppStore, state: AppState, onOverlay: (DmOverlay) -> Unit) {
-    Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        // Pokes waiting for an answer, pinned above the list rather than
-        // scrolled away with it (iOS: the slot its share banner uses).
-        PokesStrip(store, state)
-        DmListBody(store, state, onOverlay, Modifier.weight(1f))
+    DisposableEffect(Unit) {
+        store.onDmList(true)
+        onDispose { store.onDmList(false) }
     }
-}
-
-@Composable
-private fun DmListBody(store: AppStore, state: AppState, onOverlay: (DmOverlay) -> Unit, modifier: Modifier) {
     Column(
-        modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
+        Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
     ) {
         QuickRow(Icons.Filled.People, "Friends") { onOverlay(DmOverlay.Friends) }
         QuickRow(Icons.Filled.CalendarMonth, "Your events") { onOverlay(DmOverlay.Events) }
@@ -894,8 +896,16 @@ private fun DmRow(store: AppStore, state: AppState, dm: Channel) {
             Avatar(url = other?.avatarUrl, name = name, size = 36.dp, decoration = other?.avatarDecoration, toneId = other?.id)
             // 36dp avatar → iOS's max(10, 36*0.3) ≈ 11.
             PresenceDot(presence, Modifier.align(Alignment.BottomEnd), ringColor = p.bg2, size = 11.dp)
-            // E2EE indicator: accent lock on the avatar's top-right (mirrors iOS DMRow).
-            if (dm.isE2EE) {
+            // The poke waiting for an answer here, muted or not: with the accent
+            // while it's new, then quietly until it's answered or dismissed.
+            // Otherwise, in an encrypted conversation, the lock (mirrors iOS DMRow).
+            val poke = state.pendingPokes[dm.id]
+            if (poke != null) {
+                PokeBadge(
+                    poke.emoji, ground = p.bg2, quiet = poke.seen || state.pokeMuted(dm.id),
+                    modifier = Modifier.align(Alignment.TopEnd).offset(x = 8.dp, y = (-8).dp).popIn(poke),
+                )
+            } else if (dm.isE2EE) {
                 Box(
                     Modifier
                         .align(Alignment.TopEnd)
@@ -924,12 +934,6 @@ private fun DmRow(store: AppStore, state: AppState, dm: Channel) {
         )
         (dm.streak ?: 0).takeIf { it > 0 }?.let { Spacer(Modifier.width(6.dp)); StreakPill(it) }
         Spacer(Modifier.weight(1f))
-        // The poke waiting here for an answer. Ahead of the unread indicators
-        // because it is the more specific signal: the dot says something
-        // happened, this says what. It stays after the DM is opened — opening
-        // isn't answering — but sits still once seen. A muted DM keeps this
-        // quiet pill even though its poke stays off the strip and badges.
-        state.pendingPokes[dm.id]?.let { poke -> PokePill(poke, Modifier.padding(end = 6.dp)) }
         val mentions = state.readStates[dm.id]?.mentionCount ?: 0
         when {
             mentions > 0 -> MentionCapsule(mentions)
@@ -967,8 +971,8 @@ private fun MentionsPane(store: AppStore, state: AppState) {
                 )
             }
         }
-        // Pokes waiting for an answer lead the inbox: the same rows as the DM
-        // list's strip, muted DMs left out. Clear above is for mentions only.
+        // Pokes waiting for an answer lead the inbox, muted DMs left out. Clear
+        // above is for mentions only.
         val pokeRows = com.zekktris.data.Pokes.rows(state.pendingPokes) { state.pokeMuted(it) }
         if (state.mentions.isEmpty() && pokeRows.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

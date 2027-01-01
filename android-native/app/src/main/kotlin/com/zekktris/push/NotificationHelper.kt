@@ -75,6 +75,8 @@ object NotificationHelper {
     const val ACTION_POKE_BACK = "com.zekktris.action.POKE_BACK"
     const val EXTRA_CHANNEL_ID = "zk_channel_id"
     const val EXTRA_IS_E2EE = "zk_is_e2ee"
+    const val EXTRA_SHOWN_TITLE = "zk_shown_title"
+    const val EXTRA_SHOWN_PLACE = "zk_shown_place"
     const val EXTRA_ANSWER_CALL_CHANNEL_ID = "answerCallChannelId"
     // A poke notification's Poke back (read back in PokeBackReceiver): what
     // to send, and what to show again if it doesn't go.
@@ -128,8 +130,8 @@ object NotificationHelper {
 
     /**
      * Post a message notification with an inline Reply action. [channelId] routes
-     * a tap (and the reply) back to the right conversation; [isE2EE] tells the
-     * reply handler to encrypt on-device before sending.
+     * a tap (and the reply) back to the right conversation; with [isE2EE] the
+     * reply handler sends nothing readable there.
      *
      * [image]: the message's photo, if the push named one ([NotificationImages]);
      * [imageCount]: how many photos the message has, for its label.
@@ -257,6 +259,8 @@ object NotificationHelper {
                 action = ACTION_REPLY
                 putExtra(EXTRA_CHANNEL_ID, channelId)
                 putExtra(EXTRA_IS_E2EE, isE2EE)
+                putExtra(EXTRA_SHOWN_TITLE, title)
+                putExtra(EXTRA_SHOWN_PLACE, groupName)
             }
             val replyPending = PendingIntent.getBroadcast(
                 context,

@@ -15,8 +15,6 @@ import com.zekktris.data.model.AdminGuild
 import com.zekktris.data.model.AdminGuildsWrap
 import com.zekktris.data.model.AdminStats
 import com.zekktris.data.model.AdminStatsWrap
-import com.zekktris.data.model.AdminStorage
-import com.zekktris.data.model.AdminStorageWrap
 import com.zekktris.data.model.AdminUser
 import com.zekktris.data.model.AdminUsersWrap
 import com.zekktris.data.model.BanBody
@@ -24,7 +22,6 @@ import com.zekktris.data.model.ChannelsWrap
 import com.zekktris.data.model.InstanceMetrics
 import com.zekktris.data.model.MetricsWrap
 import com.zekktris.data.model.RoleBody
-import com.zekktris.data.model.StorageGcResult
 import com.zekktris.data.model.CreateGuildBody
 import com.zekktris.data.model.CreateGuildResult
 import com.zekktris.data.model.DeviceTokenBody
@@ -809,8 +806,8 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
     suspend fun channel(id: String): Channel =
         authorized(HttpMethod.Get, "/channels/$id").decodeOrThrow<ChannelWrap>().channel
 
-    suspend fun listChannels(guildId: String): List<Channel> =
-        authorized(HttpMethod.Get, "/guilds/$guildId/channels").decodeOrThrow<ChannelsWrap>().channels
+    suspend fun listChannels(guildId: String): ChannelsWrap =
+        authorized(HttpMethod.Get, "/guilds/$guildId/channels").decodeOrThrow()
 
     /** Everyone in voice across a whole server that this user can see — the
      *  sidebar's heal for a missed VOICE_STATE_UPDATE. */
@@ -2171,8 +2168,28 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
         authorized(HttpMethod.Delete, "/channels/$channelId/voice") {}
     }
 
-    suspend fun declineVoice(channelId: String) {
-        authorized(HttpMethod.Post, "/channels/$channelId/voice/decline") {}
+    /**
+     * Decline a call in a direct chat: the server takes whoever calls out of it.
+     * [token] came with the ring. It needs no sign-in, and is good for this very
+     * call until somebody answers: on another device it goes on. Without one
+     * whatever call there is ends.
+     */
+    suspend fun declineCall(channelId: String, token: String?) {
+        // The phone may have slept: the first connection is often a dead one.
+        for (pause in longArrayOf(0, 1_000, 3_000)) {
+            delay(pause)
+            val answer = try {
+                if (token == null) authorized(HttpMethod.Post, "/channels/$channelId/voice/decline")
+                else send(HttpMethod.Post, "/call-decline", bearer = null) {
+                    contentType(ContentType.Application.Json)
+                    setBody(buildJsonObject { put("token", JsonPrimitive(token)) }.toString())
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                continue
+            }
+            if (answer.status.value < 500) return // It has heard us.
+        }
     }
 
     // ---- stage channels -------------------------------------------------------
@@ -2295,6 +2312,12 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
     /** 403 EMAIL_NOT_VERIFIED until this account's address is confirmed (see [EmailVerification]). */
     suspend fun familyAcceptChild(childId: String) {
         authorized(HttpMethod.Post, "/family/child-requests/$childId/accept") {}.familyOk()
+    }
+
+    /** A guardian's yes or no to another one for the same child. */
+    suspend fun familyAnswerGuardian(childId: String, userId: String, allow: Boolean) {
+        val path = "/family/children/$childId/guardians/$userId"
+        (if (allow) authorized(HttpMethod.Post, "$path/accept") {} else authorized(HttpMethod.Delete, path) {}).familyOk()
     }
 
     suspend fun childRestrictions(childId: String): ChildRestrictions =
@@ -2510,22 +2533,67 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
         authorized(HttpMethod.Delete, "/admin/guilds/$guildId") {}
     }
 
-    suspend fun adminStorage(): AdminStorage =
-        authorized(HttpMethod.Get, "/admin/storage").decodeOrThrow<AdminStorageWrap>().storage
+    // ---- commands of a server's bots ----------------------------------------
+
+    suspend fun guildCommands(guildId: String): List<GuildCommand> =
+        authorized(HttpMethod.Get, "/guilds/$guildId/commands").decodeOrThrow<GuildCommandsWrap>().commands
+
+    suspend fun invokeCommand(guildId: String, channelId: String, call: SlashCommands.Call): CommandReceipt =
+        authorized(HttpMethod.Post, "/guilds/$guildId/commands/invoke") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                buildJsonObject {
+                    put("channelId", JsonPrimitive(channelId))
+                    put("name", JsonPrimitive(call.name))
+                    put("argText", JsonPrimitive(call.argText))
+                },
+            )
+        }.decodeOrThrow()
+
+    // ---- admin: storage -----------------------------------------------------
+
+    /** From the last measurement of the disk; waits only for the very first one. */
+    suspend fun adminStorage(): StorageOverview =
+        authorized(HttpMethod.Get, "/admin/storage").decodeOrThrow()
+
+    /** What each server or person has on the disk, and when they were last
+     *  active. Answers at once, even while it is being measured. 404: an older
+     *  server. */
+    suspend fun adminStorageWeights(query: StorageWeightQuery, page: Int): StorageWeights {
+        val asked = queryOf("of" to query.of.key, "sort" to query.sort.key, "q" to query.search, "page" to "$page")
+        return authorized(HttpMethod.Get, "/admin/storage/weights$asked").decodeOrThrow()
+    }
+
+    /** Measures the disk anew, unless that is under way. */
+    suspend fun adminMeasureStorage() {
+        authorized(HttpMethod.Post, "/admin/storage/measure") {}.requireOk()
+    }
+
+    suspend fun adminStorageItems(query: StorageFileQuery, page: Int): StorageListing {
+        val owner = query.owner
+        val asked = queryOf(
+            "category" to query.kind?.key, "sort" to query.sort.key, "q" to query.search, "page" to "$page",
+            "guildId" to owner?.id.takeIf { owner?.of == StorageSide.Servers },
+            "userId" to owner?.id.takeIf { owner?.of == StorageSide.Users },
+        )
+        return authorized(HttpMethod.Get, "/admin/storage/items$asked").decodeOrThrow()
+    }
+
+    /** [shownUnused]: the page said that nothing uses it. 409 if something does by now. */
+    suspend fun adminDeleteStorageItem(id: String, shownUnused: Boolean) {
+        authorized(HttpMethod.Delete, "/admin/storage/items/$id" + if (shownUnused) "?unused=1" else "") {}.requireOk()
+    }
+
+    suspend fun adminCompressStorageItem(id: String): StorageCompression =
+        authorized(HttpMethod.Post, "/admin/storage/items/$id/compress") {}.decodeOrThrow()
 
     suspend fun adminStorageGc(): StorageGcResult =
         authorized(HttpMethod.Post, "/admin/storage/gc") {}.decodeOrThrow()
 
-    suspend fun adminStorageItems(page: Int, sort: String): com.zekktris.data.model.StorageListing =
-        authorized(HttpMethod.Get, "/admin/storage/items?page=$page&sort=$sort").decodeOrThrow()
-
-    suspend fun adminDeleteStorageItem(id: String) {
-        authorized(HttpMethod.Delete, "/admin/storage/items/$id") {}
-    }
-
-    suspend fun adminCompressStorageItem(id: String) {
-        authorized(HttpMethod.Post, "/admin/storage/items/$id/compress") {}
-    }
+    /** "?a=1&b=2" of those that have a value. */
+    private fun queryOf(vararg items: Pair<String, String?>): String =
+        items.filterNot { it.second.isNullOrEmpty() }
+            .joinToString("&", prefix = "?") { (name, value) -> "$name=" + java.net.URLEncoder.encode(value, "UTF-8") }
 
     // Ghost-mode observe: read a guild without joining.
     suspend fun adminPeekGuild(guildId: String): com.zekktris.data.model.PeekGuildResult =

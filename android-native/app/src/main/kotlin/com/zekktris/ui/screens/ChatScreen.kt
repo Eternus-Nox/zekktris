@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
@@ -144,6 +145,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -177,10 +181,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.unit.Dp
 import com.zekktris.data.TransferProgress
+import com.zekktris.data.SlashCommands
+import com.zekktris.data.MessageLinks
 import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.data.Config
 import com.zekktris.data.Disappearing
+import com.zekktris.data.Motion
 import com.zekktris.data.Pokes
 import com.zekktris.data.ZekkPet
 import com.zekktris.data.model.Attachment
@@ -203,7 +210,11 @@ import com.zekktris.ui.components.NameTag
 import com.zekktris.ui.components.StaffName
 import com.zekktris.ui.components.StreakPill
 import com.zekktris.ui.components.TextBox
+import com.zekktris.ui.components.ChatPet
 import com.zekktris.ui.components.DmPetButton
+import com.zekktris.ui.components.PokeBalloons
+import com.zekktris.ui.components.petHiddenKey
+import com.zekktris.ui.components.rememberMotion
 import com.zekktris.ui.components.ZekkPetArt
 import com.zekktris.ui.components.VideoPlayerDialog
 import com.zekktris.ui.components.VoiceMessageView
@@ -330,7 +341,7 @@ fun ChatScreen(store: AppStore, state: AppState) {
     // The Disappearing Messages screen, opened from the header's timer pill
     // (the settings sheet opens its own copy over itself).
     var showDisappearing by remember(channelId) { mutableStateOf(false) }
-    // The Zekk Pet card, opened from the header pet.
+    // The Zekk Pet card, opened from the pet.
     var showPet by remember(channelId) { mutableStateOf(false) }
     var showPins by remember(channelId) { mutableStateOf(false) }
     var showMembers by remember(channelId) { mutableStateOf(false) }
@@ -359,6 +370,10 @@ fun ChatScreen(store: AppStore, state: AppState) {
     val petState = if (petsHere) channelId?.let { state.dmPets[it] } else null
     val pet = petState?.pet
     val petPeerName = petPeerNameFor(store, state, channel)
+    val petPrefs = remember { com.zekktris.ui.theme.ZkThemePrefs.prefs(ctx) }
+    // It waits in the header, not over the messages ("Show in chat").
+    var petHidden by remember(channelId) { mutableStateOf(channelId != null && petPrefs.getBoolean(petHiddenKey(channelId), false)) }
+    val isLocked = channel?.isE2EE == true && !state.e2eeUnlocked.contains(channel.id)
     val petClock = pet?.takeIf { it.status != "invited" }
     LaunchedEffect(channelId, petClock?.today, petClock?.dayEndsAt) {
         val cid = channelId ?: return@LaunchedEffect
@@ -464,6 +479,7 @@ fun ChatScreen(store: AppStore, state: AppState) {
     ) {
         ChatHeader(
             state, channel,
+            pet = pet?.takeIf { petHidden || isLocked },
             onBack = { store.closeChannel() },
             onPoke = { showPokeSheet = true },
             onSettings = { showDmSettings = true },
@@ -499,15 +515,28 @@ fun ChatScreen(store: AppStore, state: AppState) {
             // A forum channel shows its posts (each a thread), not a message list.
             ForumPane(store, state, channelId, modifier = Modifier.weight(1f).fillMaxWidth())
         } else {
-            MessageList(
-                store, state, channelId, messages,
-                onLongPress = { actionFor = it },
-                onImageTap = { m, list, i -> viewerOf = m; lightbox = list to i },
-                onVideoTap = { m, url -> viewerOf = m; videoUrl = url },
-                onEncImageTap = { m, atts, i -> viewerOf = m; encLightbox = atts to i },
-                onTypingRoom = { typingRoom = it },
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-            )
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                MessageList(
+                    store, state, channelId, messages,
+                    onLongPress = { actionFor = it },
+                    onImageTap = { m, list, i -> viewerOf = m; lightbox = list to i },
+                    onVideoTap = { m, url -> viewerOf = m; videoUrl = url },
+                    onEncImageTap = { m, atts, i -> viewerOf = m; encLightbox = atts to i },
+                    onTypingRoom = { typingRoom = it },
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (pet != null && !petHidden && !isLocked) {
+                    androidx.compose.runtime.key(channelId) {
+                        ChatPet(
+                            pet, petDisplayName(pet.name, petNamesMasked(state)), messages,
+                            shakenAt = state.petShakes[channelId],
+                            covered = state.chatInView != channelId || showPet || showDmSettings || viewerOf != null,
+                            onOpen = { showPet = true },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            }
             if (channelId != null) {
                 // "X is typing…" is drawn over the top edge of what follows the
                 // list (TypingPill), after it, so it is above both: it takes no
@@ -517,8 +546,7 @@ fun ChatScreen(store: AppStore, state: AppState) {
                         // Locked E2EE DM: explicit unlock affordance in the conversation
                         // (iOS replaces the list with an UnlockPanel; web shows a banner
                         // with an "Enter password" button).
-                        val lockedHere = channel?.isE2EE == true && !state.e2eeUnlocked.contains(channelId)
-                        if (lockedHere) {
+                        if (isLocked) {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
@@ -556,6 +584,12 @@ fun ChatScreen(store: AppStore, state: AppState) {
                 }
             }
         }
+    }
+
+    // A poke's emoji, rising over all of the above.
+    val rising = state.risingPoke?.takeIf { it.channelId == channelId }
+    if (rising != null && rememberMotion(Motion.Pokes).on) {
+        PokeBalloons(rising, Modifier.fillMaxSize().imePadding())
     }
 
     // Long-press action sheet: quick reactions + contextual actions.
@@ -683,7 +717,15 @@ fun ChatScreen(store: AppStore, state: AppState) {
         DisappearingMessagesDialog(store, state, channelId, onDismiss = { showDisappearing = false })
     }
     if (showPet && petsHere && channelId != null) {
-        PetSheet(store, state, channelId, petPeerName, onDismiss = { showPet = false })
+        PetSheet(
+            store, state, channelId, petPeerName,
+            inChat = !petHidden,
+            onInChat = { on ->
+                petHidden = !on
+                petPrefs.edit().putBoolean(petHiddenKey(channelId), !on).apply()
+            },
+            onDismiss = { showPet = false },
+        )
     }
     if (showPins && channelId != null) {
         PinsSheet(store, channelId, onDismiss = { showPins = false })
@@ -1201,6 +1243,8 @@ private fun SheetAction(
 private fun ChatHeader(
     state: AppState,
     channel: Channel?,
+    // The Zekk Pet, where it isn't shown in the chat.
+    pet: com.zekktris.data.model.PetDTO?,
     onBack: () -> Unit,
     onPoke: () -> Unit,
     onSettings: () -> Unit,
@@ -1236,12 +1280,10 @@ private fun ChatHeader(
             Icon(Icons.Filled.ChevronLeft, "Back", tint = ZkInk.ink2, modifier = Modifier.size(24.dp))
         }
         if (isDm && channel != null) {
-            // The Zekk Pet beside the streak: 1:1 DMs only, an egg while the
-            // invite is open. Next to it the disappearing timer is the
-            // avatar's badge rather than the title line's pill.
-            val headerPet = state.dmPets[channel.id]?.pet?.takeIf { state.zekkPetEnabled && channel.type == "dm" }
+            // Next to a pet the disappearing timer is the avatar's badge
+            // rather than the title line's pill.
             val timerSecs = state.dmTimerByChannel[channel.id]
-            val timerCue = ZekkPet.headerTimerCue(timerSecs, petShown = headerPet != null)
+            val timerCue = ZekkPet.headerTimerCue(timerSecs, petShown = pet != null)
             // DM: avatar + presence + name + streak, iOS-style rich header.
             Row(
                 Modifier.align(Alignment.CenterStart).padding(start = 74.dp).fillMaxWidth(),
@@ -1345,7 +1387,7 @@ private fun ChatHeader(
                     // Zekk Pet next to the streak (an egg while the invite is
                     // open); tapping it opens the pet card. 1:1 DMs only.
                     pet = {
-                        headerPet?.let { pet ->
+                        pet?.let {
                             DmPetButton(pet, onPet, name = petDisplayName(pet.name, petNamesMasked(state)))
                         }
                     },
@@ -1708,6 +1750,15 @@ private fun MessageList(
     // end is a row below the fold for the very reader the follow is for.
     var atBottom by remember(channelId) { mutableStateOf(true) }
     val endSlopPx = with(LocalDensity.current) { END_SLOP.roundToPx() }
+    // A conversation is at its place the first time it is drawn. A list begins
+    // at its oldest row, and the landing below only runs once that has been
+    // drawn: on a slow phone old messages flashed by at every opening.
+    val opensAt = when {
+        positionedFor == channelId || messages.isEmpty() -> -1
+        !isDmChannel && unreadIdx >= 0 -> itemIndexOf(unreadIdx)
+        else -> itemIndexOf(messages.lastIndex)
+    }
+    SideEffect { if (opensAt >= 0) listState.requestScrollToItem(opensAt) }
     LaunchedEffect(channelId, messages.size) {
         // A follow the last run owes this one (followOwed): taken here, before
         // anything can return, so it is never owed twice.
@@ -2846,8 +2897,9 @@ private fun MessageRow(
                         if (maskProfane) ProfanityFilter.mask(rendered) else rendered
                     }
                     Row(verticalAlignment = Alignment.Bottom) {
+                        val links = LocalUriHandler.current
                         MessageContent(
-                            display, mentionResolve, emojiUrl,
+                            display, mentionResolve, emojiUrl, onLink = { openLink(links, it) },
                             modifier = Modifier.weight(1f, fill = false).padding(top = 1.dp),
                         )
                         if (msg.editedAt != null) {
@@ -2976,6 +3028,20 @@ private fun ReactionChips(msg: Message, guildEmojis: List<com.zekktris.data.mode
                     fontSize = 11.sp,
                     modifier = Modifier.padding(start = 4.dp),
                 )
+            }
+        }
+    }
+}
+
+/** Links in a chat open in the browser; an invite to this server on the app's own page for it. */
+@Composable
+internal fun rememberChatLinks(store: AppStore): UriHandler {
+    val browser = LocalUriHandler.current
+    return remember(store, browser) {
+        object : UriHandler {
+            override fun openUri(uri: String) {
+                val invite = MessageLinks.inviteCode(uri, Config.serverOrigin)
+                if (invite != null) store.openInvite(invite) else browser.openUri(uri)
             }
         }
     }
@@ -3930,14 +3996,10 @@ private fun Composer(
         text = if (c.special) "$prefix@${c.name} " else "$prefix<@${c.id}> "
     }
 
-    // Slash-command autocomplete: only while typing the command word itself
-    // (a leading '/' with no space yet), and never when editing.
-    val slashSuggestions: List<SlashCmd> = run {
-        if (editing != null || !text.startsWith("/")) return@run emptyList()
-        val body = text.drop(1)
-        if (body.any { it == ' ' || it == '\n' }) return@run emptyList()
-        SLASH_COMMANDS.filter { body.isEmpty() || it.name.startsWith(body.lowercase()) }
-    }
+    val commandGuildId = store.commandGuildOf(channelId)
+    var isCommandOnItsWay by remember(channelId) { mutableStateOf(false) }
+    // Why the server didn't take a command, as long as its words stand there.
+    var refusedCommand by remember(channelId) { mutableStateOf<Pair<String, String>?>(null) }
 
     val focusRequester = remember { FocusRequester() }
     val channel = state.currentChannel
@@ -4097,8 +4159,38 @@ private fun Composer(
         !state.e2eeUnlocked.contains(channelId)
     val e2eeOn = state.dms.firstOrNull { it.id == channelId }?.isE2EE == true
 
+    fun sendText(words: String, replyToId: String?, nonce: String?) =
+        store.sendMessage(channelId, SlashCommands.transform(words, state.me?.bestName ?: "someone").trim(), replyToId, nonce)
+
+    /** What was sent leaves the text box, unless something else is in it by now.
+     *  (The chat can have been left, and its box with it.) */
+    fun forget(words: String): Boolean {
+        val isThere = text == words
+        if (isThere) text = ""
+        if (Drafts.load(ctx, channelId) == words) Drafts.save(ctx, channelId, "")
+        return isThere && store.state.value.selectedChannelId == channelId
+    }
+
+    /** The words stay in the text box until the server has taken them. */
+    fun submitCommand(guildId: String, call: SlashCommands.Call, words: String, replyToId: String?, nonce: String?) {
+        isCommandOnItsWay = true
+        refusedCommand = null
+        store.sendCommand(
+            guildId, channelId, call,
+            onMessage = {
+                isCommandOnItsWay = false
+                sendText(words, replyToId, nonce)
+                if (forget(words)) onSent()
+            },
+            onDone = { why ->
+                isCommandOnItsWay = false
+                if (why == null) forget(words) else refusedCommand = words to why
+            },
+        )
+    }
+
     fun submit() {
-        if (e2eeLocked) return
+        if (e2eeLocked || isCommandOnItsWay) return
         val t = text.trim()
         val e = editing
         if (e != null) {
@@ -4126,18 +4218,18 @@ private fun Composer(
         }
         if (t.isEmpty() && pendingFiles.isEmpty()) return
         val nonce = again?.takeIf { it.isIn(text, pendingFiles, replyTo?.id) }?.nonce
+        // With files a command is their caption, sent as it is (iPhone and website too).
+        val call = if (pendingFiles.isEmpty()) SlashCommands.call(text) else null
+        if (commandGuildId != null && call != null) {
+            submitCommand(commandGuildId, call, text, replyTo?.id, nonce)
+            return
+        }
         again = null
         if (pendingFiles.isNotEmpty()) {
-            // Attachment captions are sent verbatim — iOS applies no slash
-            // transform to the caption path.
             store.sendMessageWithFiles(channelId, t, replyTo?.id, pendingFiles, nonce)
             pendingFiles = emptyList()
         } else {
-            // Rewrite /me, /shrug, /tableflip, /unflip, /spoiler on send. Transform
-            // the RAW draft THEN trim, matching iOS applySlashTransform(draft).trim()
-            // so a leading-space slash stays literal.
-            val out = applySlashTransform(text, state.me?.bestName ?: "someone").trim()
-            store.sendMessage(channelId, out, replyTo?.id, nonce)
+            sendText(text, replyTo?.id, nonce)
         }
         text = ""
         onSent()
@@ -4152,25 +4244,12 @@ private fun Composer(
         // Hairline separating the composer from the stream (iOS
         // MessageViews.swift:1329 — a lineSoft rule along the composer's top).
         Box(Modifier.fillMaxWidth().height(1.dp).background(p.lineSoft))
-        // Slash-command suggestions (float above the input row). 8dp clear
-        // of the hairline, like the input row: the typing pill hangs 4dp
-        // below it (TYPING_PILL_DIP).
-        if (slashSuggestions.isNotEmpty()) {
-            Column(
-                Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp)
-                    .clip(RoundedCornerShape(10.dp)).background(p.bg2),
-            ) {
-                slashSuggestions.forEach { cmd ->
-                    Row(
-                        Modifier.fillMaxWidth().clickable { text = "/${cmd.name} " }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("/${cmd.name}", color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                        Text(cmd.desc, color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 10.dp))
-                    }
-                }
-            }
+        if (editing == null) SlashSuggestions(text, commandGuildId, store.botCommands) { text = it }
+        refusedCommand?.takeIf { it.first == text && editing == null }?.let { (_, why) ->
+            Text(
+                why, color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 12.sp,
+                modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            )
         }
         // @-mention suggestions (float above the input row; 8dp clear of the
         // hairline, as above).
@@ -4325,7 +4404,7 @@ private fun Composer(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = { submit() }),
             )
-            val canSend = (text.isNotBlank() || pendingFiles.isNotEmpty()) && !e2eeLocked
+            val canSend = (text.isNotBlank() || pendingFiles.isNotEmpty()) && !e2eeLocked && !isCommandOnItsWay
             // iOS (MessageViews.swift:1297-1303) is a 26pt `arrow.up.circle.fill`
             // with no container — and that SF symbol is itself a FILLED disc with
             // the arrow knocked out of it. So "no container" means no button
@@ -4445,41 +4524,6 @@ private fun Composer(
         )
     }
 }
-
-/**
- * Rewrite the classic slash commands on send, byte-for-byte with iOS
- * applySlashTransform: /me → *speaker action*, /shrug|/tableflip|/unflip →
- * emoticon (optionally after arg text), /spoiler → ||text||. Unknown or
- * arg-less /me and /spoiler pass through unchanged.
- */
-private fun applySlashTransform(input: String, speaker: String): String {
-    if (!input.startsWith("/")) return input
-    val body = input.drop(1)
-    val sp = body.indexOfFirst { it == ' ' || it == '\n' || it == '\t' }
-    val name = (if (sp >= 0) body.substring(0, sp) else body).lowercase()
-    val arg = (if (sp >= 0) body.substring(sp + 1) else "").trim()
-    val shrug = "¯\\_(ツ)_/¯"
-    val tableflip = "(╯°□°)╯︵ ┻━┻"
-    val unflip = "┬─┬ ノ( ゜-゜ノ)"
-    return when (name) {
-        "me" -> if (arg.isEmpty()) input else "*$speaker $arg*"
-        "shrug" -> if (arg.isEmpty()) shrug else "$arg $shrug"
-        "tableflip" -> if (arg.isEmpty()) tableflip else "$arg $tableflip"
-        "unflip" -> if (arg.isEmpty()) unflip else "$arg $unflip"
-        "spoiler" -> if (arg.isEmpty()) input else "||$arg||"
-        else -> input
-    }
-}
-
-/** The slash commands surfaced in the composer autocomplete. */
-private data class SlashCmd(val name: String, val usage: String, val desc: String)
-private val SLASH_COMMANDS = listOf(
-    SlashCmd("me", "/me <action>", "Send an action — *you wave*"),
-    SlashCmd("shrug", "/shrug [text]", "Append ¯\\_(ツ)_/¯"),
-    SlashCmd("tableflip", "/tableflip [text]", "Append (╯°□°)╯︵ ┻━┻"),
-    SlashCmd("unflip", "/unflip [text]", "Append ┬─┬ ノ( ゜-゜ノ)"),
-    SlashCmd("spoiler", "/spoiler <text>", "Hide text behind a spoiler"),
-)
 
 /** One of the tiles above the text box (iOS PendingAttachmentTile): a photo as
  *  the device has it from the first moment, a video or document as its icon,

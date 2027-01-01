@@ -1,15 +1,16 @@
 import SwiftUI
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Pending pokes on screen — the pokes strip atop the DM list, its rows (also
-// Mentions' Pokes section), the bar under a DM's header, the Poke back chip
-// and the rail badge. All read AppStore.pendingPokes (PendingPokes.swift):
+// Pending pokes on screen — the rows of Mentions' Pokes section, the bar
+// under a DM's header, the Poke back chip and the badges. In the DM list a
+// poke is only its emoji on the person's picture, and nothing stands above
+// the list (the owner's wish). All read AppStore.pendingPokes (PendingPokes.swift):
 // a poke stays until it's answered (poked back, or a message sent in that
 // DM) or dismissed (×), on any device, or 72 hours pass.
 //
 // Web and Android mirror these (iOS is the design reference): one row per DM,
-// newest first; more than two collapse behind "+N more"; muted DMs stay off
-// the strip, Mentions and the rail badge; the bar shows inside the DM.
+// newest first; muted DMs stay off Mentions and the rail badge; the bar shows
+// inside the DM.
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// "Alice poked you ×3 · 2h" — the sender (their DM nickname when set) in
@@ -63,11 +64,11 @@ struct PokeBackChip: View {
     }
 }
 
-/// One waiting poke as a row of the pokes strip and of Mentions' Pokes
-/// section: the emoji, "Alice poked you · 2h" (with an accent dot while it
-/// hasn't been looked at), then Poke back and ×. Tapping the row opens the
-/// DM (which marks it seen; on an older server, clears it).
-struct PokeStripRow: View {
+/// One waiting poke as a row of Mentions' Pokes section: the emoji, "Alice
+/// poked you · 2h" (with an accent dot while it hasn't been looked at), then
+/// Poke back and ×. Tapping the row opens the DM (which marks it seen; on an
+/// older server, clears it).
+struct PokeRow: View {
     @EnvironmentObject private var store: AppStore
     let dm: Channel
     let poke: PendingPoke
@@ -106,47 +107,6 @@ struct PokeStripRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss poke")
-        }
-    }
-}
-
-/// Pinned atop the DM list (the shared-item banner's slot) while any poke
-/// waits for an answer: one row per DM, newest first. More than two collapse
-/// behind "+N more", so a busy day can't push the conversations off screen.
-/// Muted DMs are left out (their row keeps a quiet pill).
-struct PokesStrip: View {
-    @EnvironmentObject private var store: AppStore
-    @State private var expanded = false
-
-    /// Rows shown before "+N more".
-    private static let collapsedRows = 2
-
-    var body: some View {
-        let pokes = store.visiblePendingPokes
-        if !pokes.isEmpty {
-            let shown = expanded ? pokes : Array(pokes.prefix(Self.collapsedRows))
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(shown, id: \.dm.id) { item in
-                    PokeStripRow(dm: item.dm, poke: item.poke)
-                }
-                if pokes.count > Self.collapsedRows {
-                    Button { expanded.toggle() } label: {
-                        Text(expanded ? "Show fewer" : "+\(pokes.count - Self.collapsedRows) more")
-                            .font(.zkSans(12, weight: .medium))
-                            .foregroundColor(Theme.ink3)
-                            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-                            .padding(.leading, 34)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .padding(.vertical, 2)
-            .background(Theme.accent.opacity(0.10))
-            .overlay(Rectangle().fill(Theme.lineSoft).frame(height: 1), alignment: .bottom)
-            .animation(.easeOut(duration: 0.2), value: pokes.map(\.dm.id))
         }
     }
 }
@@ -204,11 +164,14 @@ struct PokePendingBar: View {
     }
 }
 
-/// The rail DM tile's badge while a poke waits unseen: its emoji on a disc
-/// with an accent ring, ringed again in the rail's background so it reads as
-/// a badge on the tile's corner (like the app icon's).
-struct RailPokeBadge: View {
+/// A waiting poke on a corner, of the rail's DM tile and of the picture in the
+/// DM list: its emoji on a disc with an accent ring, ringed again in the
+/// colour it stands on so it reads as a badge (like the app icon's). `quiet`
+/// (looked at already, or a muted DM): without the accent.
+struct PokeBadge: View {
     let emoji: String
+    var quiet = false
+    var ground: Color = Theme.bg0
     /// The Appearance theme (store.themeId), so a theme switch redraws it (see
     /// PokeBackChip).
     let themeId: String
@@ -216,14 +179,13 @@ struct RailPokeBadge: View {
     var body: some View {
         ZStack {
             Circle().fill(Theme.bg2)
-            Circle().fill(Theme.accent.opacity(0.22))
-            Circle().strokeBorder(Theme.accent, lineWidth: 1.5)
+            Circle().fill(quiet ? Theme.bg3 : Theme.accent.opacity(0.22))
+            Circle().strokeBorder(quiet ? Theme.ink4 : Theme.accent, lineWidth: 1.5)
             Text(emoji)
                 .font(.system(size: 10))
                 .multilineTextAlignment(.center)
         }
         .frame(width: 20, height: 20)
-        .overlay(Circle().stroke(Theme.bg0, lineWidth: 2))
-        .accessibilityHidden(true)
+        .overlay(Circle().inset(by: -1).stroke(ground, lineWidth: 2))
     }
 }

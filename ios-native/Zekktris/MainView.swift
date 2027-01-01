@@ -85,7 +85,7 @@ struct MainView: View {
                 ImageLightboxView(item: img, store: store).noStatusBarOnMac()
             }
             .fullScreenCover(item: compactRailPageBinding) { page in
-                railPageHost(page).noStatusBarOnMac()
+                railPageHost(page).errorToast().environmentObject(store).noStatusBarOnMac()
             }
             // Guild member list — a POP-UP SHEET (compact + wide) driven by
             // store.showMembers; opened from the channel-list / channel-header
@@ -443,8 +443,9 @@ struct MainView: View {
                 // open (the modal already blocks touches here; the guard is
                 // belt-and-suspenders). Not while the keyboard is up — a swipe
                 // to dismiss/type must not pop the conversation.
+                // And not while the chat's pet is being dragged.
                 guard !keyboardVisible,
-                      !store.showMembers,
+                      !store.showMembers, !store.petIsTouched,
                       isMessageRoute(store.stack.last),
                       value.translation.width > 0,
                       abs(value.translation.width) > abs(value.translation.height)
@@ -453,7 +454,7 @@ struct MainView: View {
             }
             .onEnded { value in
                 guard !keyboardVisible,
-                      !store.showMembers,
+                      !store.showMembers, !store.petIsTouched,
                       isMessageRoute(store.stack.last),
                       value.translation.width > 0,
                       abs(value.translation.width) > abs(value.translation.height)
@@ -651,7 +652,8 @@ struct ServerRailView: View {
                         // centred in the rail), until it's been looked at.
                         .overlay(alignment: .top) {
                             if let poke = store.newestUnseenPoke {
-                                RailPokeBadge(emoji: poke.emoji, themeId: store.themeId)
+                                PokeBadge(emoji: poke.emoji, themeId: store.themeId)
+                                    .accessibilityHidden(true)
                                     .offset(x: 21, y: -5)
                             }
                         }
@@ -871,6 +873,14 @@ struct ServerRailView: View {
             }
             Button { railSheet = .reorderServers } label: {
                 Label("Reorder Servers", systemImage: "arrow.up.arrow.down")
+            }
+            // (Administrators find it here once the server was open: only then
+            // does the app know. Its card always has it.)
+            if store.mayCopyIds(of: guild) {
+                Divider()
+                Button { store.copyId(guild.id, of: "Server") } label: {
+                    Label("Copy Server ID", systemImage: "doc.on.doc")
+                }
             }
         }
     }
@@ -1117,7 +1127,7 @@ struct ChannelListView: View {
                     ForEach(items.indices, id: \.self) { Button(items[$0].title, action: items[$0].action) }
                 }
         } else if channel.isCategory {
-            row
+            if mayCopyIds { row.contextMenu { copyIdButton(channel) } } else { row }
         } else {
             row.contextMenu {
                 Picker("Notifications", selection: Binding(
@@ -1126,8 +1136,21 @@ struct ChannelListView: View {
                 )) {
                     ForEach(Self.levels, id: \.level) { Label($0.title, systemImage: $0.symbol).tag($0.level) }
                 }
+                if mayCopyIds { copyIdButton(channel) }
             }
         }
+    }
+
+    private var mayCopyIds: Bool { store.selectedGuild.map(store.mayCopyIds) ?? false }
+
+    private func copyIdItem(_ channel: Channel) -> HoldMenuItem {
+        let what = channel.isCategory ? "Category" : "Channel"
+        return HoldMenuItem(title: "Copy \(what) ID", symbol: "doc.on.doc") { store.copyId(channel.id, of: what) }
+    }
+
+    private func copyIdButton(_ channel: Channel) -> some View {
+        let item = copyIdItem(channel)
+        return Button(action: item.action) { Label(item.title, systemImage: item.symbol) }
     }
 
     // Per-channel notifications — a personal setting for EVERY member (not
@@ -1143,6 +1166,10 @@ struct ChannelListView: View {
 
     /// For those who manage channels.
     private func menu(_ channel: Channel) -> [[HoldMenuItem]] {
+        managing(channel) + (mayCopyIds ? [[copyIdItem(channel)]] : [])
+    }
+
+    private func managing(_ channel: Channel) -> [[HoldMenuItem]] {
         if channel.isCategory {
             return [[HoldMenuItem(title: "Edit Category", symbol: "pencil") { editingChannel = channel },
                      HoldMenuItem(title: "Create Channel", symbol: "plus") { newChannel = NewChannel(category: channel) },
@@ -1458,10 +1485,6 @@ struct DMListView: View {
             if let share = store.pendingShare, share.channelId == nil, !share.isExpired {
                 pendingShareBanner
             }
-            // Pokes waiting for an answer, newest first (PokeViews.swift).
-            // Pinned above the list like the share banner, so they're the
-            // first thing on Home and don't scroll away.
-            PokesStrip()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     quickRow("person.2.fill", "Friends") { showFriends = true }
@@ -1664,10 +1687,18 @@ private struct DMRow: View {
                 ringColor: Theme.bg2,
                 toneId: dm.dmAvatarUser?.id
             )
-            // Encrypted conversation: themed lock pinned to the avatar's
-            // top-right, matching the message-view header.
+            // The poke waiting for an answer here (pendingPokes), muted or
+            // not: with the accent while it's new, then quietly until it's
+            // answered or dismissed. Otherwise, in an encrypted conversation,
+            // the themed lock, matching the message-view header.
             .overlay(alignment: .topTrailing) {
-                if dm.isE2EE {
+                if let poke = pendingPoke {
+                    let quiet = poke.seen || store.isPokeMuted(dm.id)
+                    PokeBadge(emoji: poke.emoji, quiet: quiet, ground: Theme.bg2, themeId: store.themeId)
+                        .accessibilityLabel(quiet ? "Poked you" : "New poke")
+                        .offset(x: 6, y: -6)
+                        .transition(.scale.combined(with: .opacity))
+                } else if dm.isE2EE {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 7, weight: .bold))
                         .foregroundColor(Theme.accent)
@@ -1693,24 +1724,6 @@ private struct DMRow: View {
                 StreakChip(days: streak)
             }
             Spacer(minLength: 0)
-            // The poke waiting for an answer here (pendingPokes). Ahead of the
-            // unread indicators because it is the more specific signal: the dot
-            // says something happened, this says what. It pops in accent-tinted
-            // like the E2EE lock above (15% fill, 45% border) while it's new,
-            // then sits still and quiet (bg3, line border) once seen — and in a
-            // muted DM — until it's answered or dismissed.
-            if let poke = pendingPoke {
-                let loud = !poke.seen && !store.isPokeMuted(dm.id)
-                Text(poke.emoji)
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(loud ? Theme.accent.opacity(0.15) : Theme.bg3)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().strokeBorder(loud ? Theme.accent.opacity(0.45) : Theme.line, lineWidth: 1))
-                    .transition(.scale.combined(with: .opacity))
-                    .accessibilityLabel(loud ? "New poke" : "Poked you")
-            }
             if mentions > 0 {
                 Text("\(min(mentions, 99))")
                     .font(.zkSans(11, weight: .bold))
@@ -1724,7 +1737,7 @@ private struct DMRow: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .contentShape(Rectangle())
-        // A new poke's pill pops in (its transition runs in this animation).
+        // A new poke's badge pops in (its transition runs in this animation).
         .animation(.spring(response: 0.35, dampingFraction: 0.6), value: pendingPoke?.id)
     }
 }
@@ -1991,10 +2004,16 @@ struct FriendsView: View {
                         .font(.zkSans(15))
                         .foregroundColor(Theme.ink2)
                     Spacer()
-                    Button { Task { await store.unblockUser(rel.user) } } label: {
-                        Text("Unblock")
-                            .font(.zkSans(13, weight: .medium))
-                            .foregroundColor(Theme.accent)
+                    if store.mayUnblock {
+                        Button { Task { await store.unblockUser(rel.user) } } label: {
+                            Text("Unblock")
+                                .font(.zkSans(13, weight: .medium))
+                                .foregroundColor(Theme.accent)
+                        }
+                    } else {
+                        Text("Only your guardian can unblock")
+                            .font(.zkSans(12))
+                            .foregroundColor(Theme.ink3)
                     }
                 }
             }
@@ -2133,6 +2152,8 @@ struct SettingsView: View {
     @State private var imageUploading = false
     @AppStorage("zk.showFamily") private var showFamilyButton = false
     @AppStorage("zk.hideClanTags") private var hideClanTags = false
+    @MotionSetting(.pokes) private var pokesFloat
+    @MotionSetting(.pet) private var petMoves
     // Same key as AppStore.e2eeLinkPreviewsKey. Off unless the user opts in.
     @AppStorage("zk.e2eeLinkPreviews") private var e2eeLinkPreviews = false
     @AppStorage("zk.notifyMessages") private var notifyMessages = true
@@ -2205,6 +2226,7 @@ struct SettingsView: View {
                         }
                         // Appearance is free for everyone.
                         appearanceSection
+                        animationsSection
                         perkTiersSection
                         // Hide clan tags is a per-device VIEWER preference.
                         hideClanTagsSection
@@ -2891,18 +2913,35 @@ struct SettingsView: View {
     private var hideClanTagsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             sectionTitle("DISPLAY")
-            Toggle(isOn: $hideClanTags) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Hide clan tags")
-                        .font(.zkSans(15)).foregroundColor(Theme.ink1)
-                    Text("Hide everyone's name-tag pills (yours too) on this device. Your tag is still visible to others.")
-                        .font(.zkSans(11)).foregroundColor(Theme.ink4)
-                }
-            }
-            .tint(Theme.accent)
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .background(Theme.bg2).clipShape(RoundedRectangle(cornerRadius: 10))
+            deviceSwitch("Hide clan tags",
+                         "Hide everyone's name-tag pills (yours too) on this device. Your tag is still visible to others.",
+                         isOn: $hideClanTags)
         }
+    }
+
+    private var animationsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("ANIMATIONS")
+            deviceSwitch("Pokes float up",
+                         "When somebody has poked you, the emoji rises through the chat.", isOn: $pokesFloat)
+            deviceSwitch("Zekk Pet moves",
+                         "It breathes, blinks and hops in your chats.", isOn: $petMoves)
+        }
+    }
+
+    /// A switch for something that is kept on this device.
+    private func deviceSwitch(_ title: String, _ what: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.zkSans(15)).foregroundColor(Theme.ink1)
+                Text(what)
+                    .font(.zkSans(11)).foregroundColor(Theme.ink4)
+            }
+        }
+        .tint(Theme.accent)
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Theme.bg2).clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     /// What each perk tier adds — highlights the user's current tier. Lines
@@ -3782,11 +3821,11 @@ struct SessionsSheet: View {
 
     private func sessionRow(_ s: UserSession) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: deviceIcon(s.userAgent))
+            Image(systemName: DeviceInfo.icon(s.userAgent))
                 .font(.system(size: 16)).foregroundColor(Theme.accent).frame(width: 22)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(deviceLabel(s.userAgent))
+                    Text(DeviceInfo.label(s.userAgent))
                         .font(.zkSans(14, weight: .semibold)).foregroundColor(Theme.ink1)
                         .lineLimit(1)
                     if s.current {
@@ -3839,38 +3878,6 @@ struct SessionsSheet: View {
         f.unitsStyle = .full
         return f
     }()
-
-    private func deviceLabel(_ ua: String?) -> String {
-        guard let ua = ua, !ua.isEmpty else { return "Unknown device" }
-        if ua.contains("Zekktris") { return "Zekktris (iOS app)" }
-        // Ordered most-specific-first: Chrome UAs also contain "Safari", Edge
-        // contains "Chrome", etc., so a dictionary's arbitrary order would
-        // mislabel. Check the distinctive token first.
-        let browser = [("Edg", "Edge"), ("OPR", "Opera"), ("Firefox", "Firefox"),
-                       ("Chrome", "Chrome"), ("Safari", "Safari")]
-            .first { ua.contains($0.0) }?.1
-        let os = [("iPhone", "iPhone"), ("iPad", "iPad"), ("Mac OS X", "macOS"),
-                  ("Macintosh", "macOS"), ("Windows", "Windows"),
-                  ("Android", "Android"), ("Linux", "Linux")]
-            .first { ua.contains($0.0) }?.1
-        switch (browser, os) {
-        case let (b?, o?): return "\(b) on \(o)"
-        case let (b?, nil): return b
-        case let (nil, o?): return o
-        default: return String(ua.prefix(40))
-        }
-    }
-
-    private func deviceIcon(_ ua: String?) -> String {
-        guard let ua = ua else { return "globe" }
-        if ua.contains("Zekktris") || ua.contains("iPhone") { return "iphone" }
-        if ua.contains("iPad") { return "ipad" }
-        if ua.contains("Macintosh") || ua.contains("Mac OS X") || ua.contains("Windows") || ua.contains("Linux") {
-            return "laptopcomputer"
-        }
-        if ua.contains("Android") { return "candybarphone" }
-        return "globe"
-    }
 }
 
 /// TOTP two-factor enrollment + management. Mirrors web's TwoFactorSection
@@ -4267,8 +4274,8 @@ struct MentionsView: View {
     @Environment(\.zkDismissPage) private var dismissPage
 
     var body: some View {
-        // Pokes waiting for an answer sit above the mentions, as the same rows
-        // the DM list's strip shows (PokeStripRow). Clear only clears mentions.
+        // Pokes waiting for an answer sit above the mentions (PokeRow). Clear
+        // only clears mentions.
         let pokes = store.visiblePendingPokes
         NavigationStack {
             Group {
@@ -4291,7 +4298,7 @@ struct MentionsView: View {
                             if !pokes.isEmpty {
                                 sectionHeader("POKES")
                                 ForEach(pokes, id: \.dm.id) { item in
-                                    PokeStripRow(dm: item.dm, poke: item.poke)
+                                    PokeRow(dm: item.dm, poke: item.poke)
                                     Divider().overlay(Theme.line)
                                 }
                                 sectionHeader("MENTIONS")
@@ -5007,7 +5014,6 @@ struct AdminView: View {
     @State private var search = ""
     @State private var bannedOnly = false
     @State private var guildSearch = ""
-    @State private var showStorageItems = false
     @State private var deletingGuild: AdminGuild?
     @State private var observingGuild: AdminGuild?
     /// The account whose Account Info page is open (AdminAccountView). Every
@@ -5071,7 +5077,7 @@ struct AdminView: View {
                 else if tab == 0 { users }
                 else if tab == 1 { users }
                 else if tab == 2 { guilds }
-                else if tab == 3 && selfIsAdmin { storage }
+                else if tab == 3 && selfIsAdmin { AdminStorageTab(api: store.api) }
                 else if tab == 3 { users }
                 else if tab == 4 { AdminSecurityTab() }
                 else if tab == 5 && selfIsAdmin { monetization }
@@ -5088,7 +5094,6 @@ struct AdminView: View {
             }
             .navigationTitle("Admin Instance").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { PageBackButton() } }
-            .sheet(isPresented: $showStorageItems) { StorageItemsView() }
             .sheet(item: $observingGuild) { g in AdminObserveView(guild: g) }
             .sheet(item: $accountFor) { u in AdminAccountView(userId: u.id) }
             .task { await store.loadAdminStats() }
@@ -5504,56 +5509,6 @@ struct AdminView: View {
         .padding(.horizontal, 16).padding(.vertical, 9)
     }
 
-    private var storage: some View {
-        ScrollView {
-            if store.loadingAdminStorage && store.adminStorage == nil {
-                ProgressView().tint(Theme.accent).padding(.top, 40)
-            } else if let s = store.adminStorage {
-                VStack(spacing: 12) {
-                    statRow("On-disk total", byteStr(s.onDisk.totalBytes), detail: "\(s.onDisk.totalCount) files")
-                    statRow("Unused", byteStr(s.onDisk.unusedBytes), detail: "\(s.onDisk.unusedCount) files")
-                    statRow("Attachments", byteStr(s.attachments.totalBytes ?? 0), detail: "\(s.attachments.count) files")
-                    statRow("Avatars", "\(s.avatars.count)", detail: nil)
-                    statRow("Banners", "\(s.banners.count)", detail: nil)
-                    statRow("Emojis", "\(s.emojis.count)", detail: nil)
-                    statRow("Stickers", "\(s.stickers.count)", detail: nil)
-                    if let r = store.storageGcResult {
-                        Text(r).font(.zkSans(12)).foregroundColor(Theme.online)
-                    }
-                    Button { Task { await store.runStorageGc() } } label: {
-                        Text("Run garbage collection")
-                            .font(.zkSans(15, weight: .semibold)).foregroundColor(.white)
-                            .frame(maxWidth: .infinity).padding(.vertical, 11)
-                            .background(Theme.accent).clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                    .padding(.top, 4)
-                    Button { showStorageItems = true } label: {
-                        Text("Browse files")
-                            .font(.zkSans(15, weight: .semibold)).foregroundColor(Theme.ink1)
-                            .frame(maxWidth: .infinity).padding(.vertical, 11)
-                            .background(Theme.bg2).clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-                .padding(16)
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "internaldrive").font(.system(size: 30)).foregroundColor(Theme.ink3)
-                    Text("Storage stats unavailable").font(.system(size: 14)).foregroundColor(Theme.ink3)
-                }
-                .padding(.top, 40)
-            }
-        }
-        .task { if store.adminStorage == nil { await store.loadAdminStorage() } }
-    }
-
-    private func byteStr(_ bytes: Int) -> String {
-        let b = Double(bytes)
-        if b >= 1_073_741_824 { return String(format: "%.1f GB", b / 1_073_741_824) }
-        if b >= 1_048_576 { return String(format: "%.1f MB", b / 1_048_576) }
-        if b >= 1024 { return String(format: "%.0f KB", b / 1024) }
-        return "\(bytes) B"
-    }
-
     private func statRow(_ label: String, _ value: String, detail: String?) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
@@ -5582,6 +5537,14 @@ struct FamilyView: View {
     @State private var needsEmailConfirmation = false
     /// Why the server refused accepting a child's request otherwise.
     @State private var acceptChildError: String?
+    /// Somebody who wants to be another guardian of a child: it takes a yes from here.
+    private struct Asking: Identifiable {
+        let child: FamilyUser, adult: FamilyUser
+        var id: String { "\(child.id)/\(adult.id)" }
+    }
+    @State private var allowing: Asking?
+    @State private var answering = false
+    @State private var answerError: String?
 
     private enum RowAction { case accept, acceptChild, remove }
 
@@ -5613,14 +5576,11 @@ struct FamilyView: View {
                                 "Link a parent or guardian within \(days) \(days == 1 ? "day" : "days") to keep full access.",
                                 color: Color.orange)
                         }
-                        if let r = store.family?.restrictions { restrictionsCard(r) }
-                        if showGuardianInvite { linkParentSection }
-                        // A minor (13–17) can't supervise anyone — hide every
-                        // parent-side control; they only get the child side.
-                        if store.family?.isMinor != true { linkChildSection }
                         if let f = store.family {
-                            let isMinor = (f.isMinor ?? false)
-                            if !isMinor, let childReqs = f.incomingChildRequests, !childReqs.isEmpty {
+                            askingSection(f.children.flatMap { child in
+                                (child.askingGuardians ?? []).map { Asking(child: child, adult: $0) }
+                            })
+                            if f.isMinor != true, let childReqs = f.incomingChildRequests, !childReqs.isEmpty {
                                 VStack(alignment: .leading, spacing: 10) {
                                     section("ASKING YOU TO SUPERVISE THEM", users: childReqs, action: .acceptChild)
                                     if needsEmailConfirmation {
@@ -5636,18 +5596,32 @@ struct FamilyView: View {
                             if !f.incomingRequests.isEmpty {
                                 section("REQUESTS TO ACCEPT", users: f.incomingRequests, action: .accept)
                             }
+                        }
+                        if let r = store.family?.restrictions { restrictionsCard(r) }
+                        if showGuardianInvite { linkParentSection }
+                        // A minor (13–17) can't supervise anyone — hide every
+                        // parent-side control; they only get the child side.
+                        if store.family?.isMinor != true { linkChildSection }
+                        if let f = store.family {
+                            let isMinor = (f.isMinor ?? false)
                             if let pending = f.outgoingParentRequests, !pending.isEmpty {
-                                section("GUARDIAN INVITES SENT", users: pending, action: .remove)
+                                section("GUARDIAN INVITES SENT", users: pending, action: .remove,
+                                        note: { $0.waitsForGuardian == true ? "You both agreed. Waiting for your guardian's yes" : nil })
                             }
                             if !f.supervisedBy.isEmpty {
                                 section("SUPERVISED BY", users: f.supervisedBy, action: .remove)
                             }
                             if !isMinor, !f.children.isEmpty {
                                 section("CHILDREN YOU SUPERVISE", users: f.children, action: .remove,
+                                        note: { child in
+                                            let others = (child.guardians ?? []).map(\.name)
+                                            return others.isEmpty ? nil : "Also supervised by " + others.joined(separator: " and ")
+                                        },
                                         manage: { managingChild = $0 })
                             }
                             if !isMinor, !f.outgoingRequests.isEmpty {
-                                section("PENDING REQUESTS", users: f.outgoingRequests, action: .remove)
+                                section("PENDING REQUESTS", users: f.outgoingRequests, action: .remove,
+                                        note: { $0.waitsForGuardian == true ? "Waiting for a guardian of \($0.name) to agree" : nil })
                             }
                         }
                     }
@@ -5726,14 +5700,74 @@ struct FamilyView: View {
         }
     }
 
+    @ViewBuilder
+    private func askingSection(_ all: [Asking]) -> some View {
+        if !all.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("ASKING TO BE ANOTHER GUARDIAN")
+                    .font(.zkSans(11, weight: .bold)).foregroundColor(Theme.ink3)
+                ForEach(all) { asking in
+                    HStack(spacing: 10) {
+                        Avatar(url: asking.adult.avatarUrl, name: asking.adult.name, size: 36)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(asking.adult.name).font(.zkSans(15)).foregroundColor(Theme.ink1)
+                            Text("\(asking.adult.username.map { "@\($0), " } ?? "")for \(asking.child.name)")
+                                .font(.zkSans(12)).foregroundColor(Theme.ink3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Button { allowing = asking } label: {
+                            Text("Allow").font(.zkSans(13, weight: .semibold)).foregroundColor(Theme.online)
+                        }
+                        Button { answer(asking, allow: false) } label: {
+                            Image(systemName: "xmark").font(.system(size: 13)).foregroundColor(Theme.ink3)
+                        }
+                        .accessibilityLabel("Decline")
+                    }
+                    .disabled(answering)
+                }
+                if let answerError {
+                    Text(answerError)
+                        .font(.zkSans(12)).foregroundColor(Theme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .confirmationDialog(
+                "Let \(allowing?.adult.name ?? "them") supervise \(allowing?.child.name ?? "this account")?",
+                isPresented: Binding(get: { allowing != nil }, set: { if !$0 { allowing = nil } }),
+                titleVisibility: .visible, presenting: allowing
+            ) { asking in
+                Button("Allow") { answer(asking, allow: true) }
+            } message: { asking in
+                Text("They can read \(asking.child.name)'s direct messages, set limits, block servers and answer requests, just like you. You can't remove them afterwards.")
+            }
+        }
+    }
+
+    private func answer(_ asking: Asking, allow: Bool) {
+        guard !answering else { return }
+        answering = true
+        Task {
+            answerError = await store.familyAnswerGuardian(asking.adult, for: asking.child, allow: allow)
+            answering = false
+        }
+    }
+
     private func section(_ title: String, users: [FamilyUser], action: RowAction,
+                         note: ((FamilyUser) -> String?)? = nil,
                          manage: ((FamilyUser) -> Void)? = nil) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.zkSans(11, weight: .bold)).foregroundColor(Theme.ink3)
             ForEach(users) { u in
                 HStack(spacing: 10) {
                     Avatar(url: u.avatarUrl, name: u.name, size: 36)
-                    Text(u.name).font(.zkSans(15)).foregroundColor(Theme.ink1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(u.name).font(.zkSans(15)).foregroundColor(Theme.ink1)
+                        if let line = note?(u) {
+                            Text(line).font(.zkSans(12)).foregroundColor(Theme.ink3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     Spacer()
                     if action == .accept || action == .acceptChild {
                         Button {
@@ -8668,107 +8702,6 @@ struct OnboardingView: View {
     }
 }
 
-// MARK: - Admin per-file storage browser
-
-/// Paginated file-by-file storage listing for instance admins. Sort by
-/// size or recency, see which files are unused, and delete or re-compress
-/// individual files to reclaim disk.
-struct StorageItemsView: View {
-    @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var previewing: StorageItem?
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker("Sort", selection: Binding(
-                    get: { store.storageSort },
-                    set: { v in Task { await store.setStorageSort(v) } }
-                )) {
-                    Text("Largest").tag("size")
-                    Text("Recent").tag("recent")
-                }
-                .pickerStyle(.segmented)
-                .padding(12)
-
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        if store.loadingStorageItems && store.storageItems.isEmpty {
-                            ProgressView().tint(Theme.accent).padding(.top, 40)
-                        } else if store.storageItems.isEmpty {
-                            Text("No files.").font(.zkSans(14)).foregroundColor(Theme.ink3).padding(.top, 40)
-                        } else {
-                            ForEach(store.storageItems) { item in
-                                Button { previewing = item } label: { storageRow(item) }
-                                    .buttonStyle(.plain)
-                            }
-                            if store.storageHasMore {
-                                Button { Task { await store.loadStorageItems(reset: false) } } label: {
-                                    Text(store.loadingStorageItems ? "Loading…" : "Load more")
-                                        .font(.zkSans(14, weight: .medium)).foregroundColor(Theme.accent)
-                                        .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                }
-                                .disabled(store.loadingStorageItems)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 12).padding(.bottom, 12)
-                }
-            }
-            .background(Theme.bg1.ignoresSafeArea())
-            .navigationTitle("Files").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button { dismiss() } label: { Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(Theme.ink2).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Close") } }
-            .task { if store.storageItems.isEmpty { await store.loadStorageItems(reset: true) } }
-            .sheet(item: $previewing) { StorageItemPreview(item: $0) }
-        }
-    }
-
-    @ViewBuilder
-    private func storageRow(_ item: StorageItem) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon(item))
-                .font(.system(size: 16)).foregroundColor(Theme.ink3).frame(width: 24)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(storageDisplayName(item))
-                    .font(.zkSans(14)).foregroundColor(Theme.ink1).lineLimit(1)
-                HStack(spacing: 6) {
-                    Text(item.category).font(.zkSans(11)).foregroundColor(Theme.ink4)
-                    Text(bytes(item.sizeBytes)).font(.zkSans(11)).foregroundColor(Theme.ink3)
-                    if !item.referenced {
-                        Text("UNUSED").font(.zkSans(9, weight: .bold)).foregroundColor(Theme.danger)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Theme.danger.opacity(0.15)).clipShape(Capsule())
-                    }
-                }
-            }
-            Spacer()
-            if item.compressed == false {
-                Button { Task { await store.compressStorageItem(item) } } label: {
-                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                        .font(.system(size: 14)).foregroundColor(Theme.ink3)
-                }
-            }
-            Button(role: .destructive) { Task { await store.deleteStorageItem(item) } } label: {
-                Image(systemName: "trash").font(.system(size: 14)).foregroundColor(Theme.danger)
-            }
-        }
-        .padding(10).background(Theme.bg2).clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func icon(_ item: StorageItem) -> String {
-        switch item.category {
-        case "avatars", "banners": return "person.crop.square.fill"
-        case "emojis", "stickers": return SmileySymbol.filled
-        default: return "doc.fill"
-        }
-    }
-    private func bytes(_ b: Int) -> String {
-        if b >= 1_048_576 { return String(format: "%.1f MB", Double(b) / 1_048_576) }
-        if b >= 1024 { return String(format: "%.0f KB", Double(b) / 1024) }
-        return "\(b) B"
-    }
-}
-
 // MARK: - Guild info card
 
 /// Lightweight server-info popover shown when tapping the guild header.
@@ -8828,6 +8761,13 @@ struct GuildInfoCard: View {
                             }
                             Divider().overlay(Theme.line)
                             infoButton("Server Settings", icon: "gearshape") { onOpenSettings() }
+                            if store.mayCopyIds(of: g) {
+                                Divider().overlay(Theme.line)
+                                infoButton("Copy Server ID", icon: "doc.on.doc") {
+                                    store.copyId(g.id, of: "Server")
+                                    dismiss()
+                                }
+                            }
                             if !store.isGuildOwner {
                                 Divider().overlay(Theme.line)
                                 infoButton("Leave Server", icon: "rectangle.portrait.and.arrow.right", destructive: true) {
@@ -8909,6 +8849,30 @@ struct ErrorToast: View {
     }
 }
 
+/// Says in passing that something went well (store.notice).
+private struct NoticeToast: View {
+    let text: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundColor(Theme.online)
+            Text(text).font(.zkSans(13, weight: .medium)).foregroundColor(Theme.ink1).lineLimit(2)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Theme.bg3).clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 1))
+        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+        .padding(.horizontal, 16).padding(.top, 6)
+        .allowsHitTesting(false)
+        .task(id: text) {
+            UIAccessibility.post(notification: .announcement, argument: text)
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            dismiss()
+        }
+    }
+}
+
 extension View {
     /// The toast, for whatever covers the whole screen: the shell's own lies
     /// under a sheet.
@@ -8929,7 +8893,14 @@ private struct ErrorToastHost: ViewModifier {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
+            .overlay(alignment: .top) {
+                if message == nil, let notice = store.notice {
+                    NoticeToast(text: notice) { if store.notice == notice { store.notice = nil } }
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
             .animation(.easeInOut(duration: 0.2), value: message)
+            .animation(.easeInOut(duration: 0.2), value: store.notice)
     }
 
     private var message: String? { store.pictureProblem ?? store.errorText }
@@ -9562,6 +9533,7 @@ struct ChildGuildsSection: View {
     @State private var guilds: [ChildGuild] = []
     @State private var loading = true
     @State private var busyGuildId: String?
+    @State private var blocking: ChildGuild?
     @State private var error: String?
 
     var body: some View {
@@ -9582,7 +9554,16 @@ struct ChildGuildsSection: View {
                 }
                 .background(Theme.bg2)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                Text("Blocking hides the server and prevents rejoining until unblocked.")
+                .confirmationDialog(
+                    "Block \(blocking?.name ?? "this server")?",
+                    isPresented: Binding(get: { blocking != nil }, set: { if !$0 { blocking = nil } }),
+                    titleVisibility: .visible, presenting: blocking
+                ) { g in
+                    Button("Block", role: .destructive) { toggle(g) }
+                } message: { _ in
+                    Text("\(child.name) leaves this server and can't come back until a guardian unblocks it.")
+                }
+                Text("Blocking takes \(child.name) out of a server, unless they own it, and keeps them out until a guardian unblocks it.")
                     .font(.zkSans(12)).foregroundColor(Theme.ink4)
             }
             if let error {
@@ -9609,7 +9590,7 @@ struct ChildGuildsSection: View {
             }
             Spacer()
             Button {
-                toggle(g)
+                if g.blocked { toggle(g) } else { blocking = g }
             } label: {
                 if busyGuildId == g.id {
                     ProgressView().scaleEffect(0.7).frame(width: 64)
@@ -10111,123 +10092,6 @@ struct ChildFriendProfileSheet: View {
     }
 }
 
-/// Preview for one stored file (admin Files browser): images render
-/// inline (served from /cdn/<id>/<filename>); other formats show a
-/// metadata card.
-struct StorageItemPreview: View {
-    let item: StorageItem
-    @Environment(\.dismiss) private var dismiss
-
-    private var fileURL: URL? {
-        // The full filename, "<key>/<name>" for newer uploads: .urlPathAllowed
-        // keeps its slash, so this is /cdn/<id>/<key>/<name>.
-        guard let name = item.filename,
-              let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
-        else { return nil }
-        return assetURL("/cdn/\(item.id)/\(encoded)")
-    }
-    private var isImage: Bool {
-        let f = (item.format ?? (item.filename as NSString?)?.pathExtension ?? "").lowercased()
-        return ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp"].contains(f)
-    }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    if isImage, let url = fileURL {
-                        AsyncImage(url: url) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image.resizable().scaledToFit()
-                            case .failure:
-                                VStack(spacing: 6) {
-                                    Image(systemName: "eye.slash")
-                                        .font(.system(size: 26)).foregroundColor(Theme.ink4)
-                                    Text("Couldn't load preview")
-                                        .font(.zkSans(13)).foregroundColor(Theme.ink3)
-                                }
-                                .frame(height: 180)
-                            default:
-                                ProgressView().tint(Theme.accent).frame(height: 180)
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .background(Theme.bg0)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    } else {
-                        VStack(spacing: 8) {
-                            Image(systemName: "doc")
-                                .font(.system(size: 40, weight: .light)).foregroundColor(Theme.ink3)
-                            Text("No inline preview for this format")
-                                .font(.zkSans(13)).foregroundColor(Theme.ink3)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 36)
-                        .background(Theme.bg2)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-
-                    VStack(spacing: 0) {
-                        metaRow("Filename", storageDisplayName(item))
-                        Divider().overlay(Theme.line)
-                        metaRow("Category", item.category.capitalized)
-                        Divider().overlay(Theme.line)
-                        metaRow("Size", storageByteString(item.sizeBytes))
-                        if let f = item.format {
-                            Divider().overlay(Theme.line)
-                            metaRow("Format", f.uppercased())
-                        }
-                        Divider().overlay(Theme.line)
-                        metaRow("Referenced", item.referenced ? "Yes" : "No (orphaned)")
-                        if item.compressed == true {
-                            Divider().overlay(Theme.line)
-                            metaRow("Compressed", "Yes")
-                        }
-                    }
-                    .background(Theme.bg2)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-                .padding(14)
-            }
-            .background(Theme.bg1.ignoresSafeArea())
-            .navigationTitle("Preview").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button { dismiss() } label: { Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(Theme.ink2).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Close") } }
-        }
-    }
-
-    private func metaRow(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(label).font(.zkSans(13)).foregroundColor(Theme.ink4)
-            Spacer()
-            Text(value).font(.zkSans(13, weight: .medium)).foregroundColor(Theme.ink1)
-                .lineLimit(1).truncationMode(.middle)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-    }
-}
-
-
-/// A stored file's name as the storage browser shows it. Newer uploads sit
-/// under a random key, so the server sends "<key>/<name>": only the name means
-/// anything to a reader. The preview URL needs the whole value (fileURL).
-func storageDisplayName(_ item: StorageItem) -> String {
-    guard let full = item.filename, !full.isEmpty else { return "(unnamed)" }
-    guard let slash = full.lastIndex(of: "/") else { return full }
-    let name = full[full.index(after: slash)...]
-    return name.isEmpty ? full : String(name)
-}
-
-/// Shared byte formatter for the storage browser.
-func storageByteString(_ bytes: Int) -> String {
-    let kb = 1024.0, mb = kb * 1024, gb = mb * 1024
-    let b = Double(bytes)
-    if b >= gb { return String(format: "%.2f GB", b / gb) }
-    if b >= mb { return String(format: "%.1f MB", b / mb) }
-    if b >= kb { return String(format: "%.0f KB", b / kb) }
-    return "\(bytes) B"
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 // Messaging streaks — flame chip (DM rows + DM headers).
 // ═══════════════════════════════════════════════════════════════════════════
@@ -10254,6 +10118,7 @@ struct StreakChip: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .strokeBorder(Theme.plasmaAmber.opacity(0.4), lineWidth: 1)
         )
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(days) day messaging streak")
     }
 }

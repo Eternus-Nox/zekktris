@@ -122,9 +122,6 @@ final class VoiceManager: ObservableObject {
     /// LiveKit identities (== user snowflakes) currently speaking. Drives the
     /// green ring in the voice/stage UI.
     @Published private(set) var speakingUserIds: Set<String> = []
-    /// Called with the new speaker set whenever it changes (AppStore counts
-    /// our own talking as using the device, for presence).
-    var onSpeakingChanged: ((Set<String>) -> Void)?
     /// LiveKit ended a connected session on its own: reconnect attempts
     /// exhausted, or the signalling ping timed out. The store hangs the call
     /// up properly. Never fires for our own disconnect(), because
@@ -383,7 +380,7 @@ final class VoiceManager: ObservableObject {
         // over a mute would put a live mic behind a muted icon.
         if publishMic && !pushToTalkEnabled && !isMuted {
             do {
-                try await r.localParticipant.setMicrophone(enabled: true)
+                try await switchMicrophone(r, on: true)
             } catch {
                 isMuted = true
                 micPublishFailed = true
@@ -438,7 +435,7 @@ final class VoiceManager: ObservableObject {
         // when it decides whether to publish.
         if state == .connecting { return true }
         do {
-            try await room.localParticipant.setMicrophone(enabled: !muted)
+            try await switchMicrophone(room, on: !muted)
         } catch {
             // A teardown resets all of this itself; don't write over it.
             guard !isTearingDown, room === self.room else { return false }
@@ -455,6 +452,25 @@ final class VoiceManager: ObservableObject {
             lastError = nil
         }
         return true
+    }
+
+    /// What we last told LiveKit about our microphone and our camera, and how
+    /// many such switches are under way. LiveKit obeys a media server that
+    /// switches them on, too, which nobody but us may do: see didUpdateIsMuted.
+    private var microphoneWanted = false
+    private var cameraWanted = false
+    private var switching = 0
+
+    private func switchMicrophone(_ room: Room, on: Bool) async throws {
+        microphoneWanted = on
+        switching += 1
+        defer { switching -= 1 }
+        do {
+            try await room.localParticipant.setMicrophone(enabled: on)
+        } catch {
+            microphoneWanted = false
+            throw error
+        }
     }
 
     /// The in-app mic button: an explicit tap, so unlike CallKit's set it
@@ -515,7 +531,7 @@ final class VoiceManager: ObservableObject {
             return
         }
         do {
-            try await room.localParticipant.setMicrophone(enabled: true)
+            try await switchMicrophone(room, on: true)
         } catch {
             return // still unavailable: the forced mute and its message stand
         }
@@ -531,7 +547,7 @@ final class VoiceManager: ObservableObject {
         if CallManager.shared.isAnsweredCallMuted {
             // A CallKit mute landed during the retry and found us already muted,
             // so nothing queued a mute behind it: close the mic here.
-            _ = try? await room.localParticipant.setMicrophone(enabled: false)
+            try? await switchMicrophone(room, on: false)
             return
         }
         isMuted = false
@@ -554,10 +570,10 @@ final class VoiceManager: ObservableObject {
         Task {
             guard isConnected, !isTearingDown, let room = self.room else { return }
             if on {
-                _ = try? await room.localParticipant.setMicrophone(enabled: false)
+                try? await switchMicrophone(room, on: false)
                 if !isTearingDown { isMuted = true }
             } else if !isDeafened {
-                _ = try? await room.localParticipant.setMicrophone(enabled: true)
+                try? await switchMicrophone(room, on: true)
                 if !isTearingDown { isMuted = false }
             }
         }
@@ -583,7 +599,7 @@ final class VoiceManager: ObservableObject {
             let desired = pushToTalkEnabled && pttHeld && !isDeafened && isConnected && !isTearingDown
             if lastApplied == desired { break }
             guard let room = self.room, !isTearingDown else { break }
-            _ = try? await room.localParticipant.setMicrophone(enabled: desired)
+            try? await switchMicrophone(room, on: desired)
             if isTearingDown { break }
             isMuted = !desired
             lastApplied = desired
@@ -602,12 +618,12 @@ final class VoiceManager: ObservableObject {
             // Snapshot before the awaits: a concurrent disconnect() clears
             // audioPubs (mid-iteration mutation is undefined / can skip entries).
             for pub in Array(audioPubs.values) { try? await pub.set(enabled: false) }
-            _ = try? await room.localParticipant.setMicrophone(enabled: false)
+            try? await switchMicrophone(room, on: false)
             isMuted = true
         } else {
             for (uid, pub) in Array(audioPubs) { try? await pub.set(enabled: !mutedForMe.contains(uid)) }
             if !wasMutedBeforeDeafen {
-                _ = try? await room.localParticipant.setMicrophone(enabled: true)
+                try? await switchMicrophone(room, on: true)
                 isMuted = false
             }
         }
@@ -869,6 +885,9 @@ final class VoiceManager: ObservableObject {
             // load-bearing here: a fresh publish re-runs codec negotiation, and
             // that is exactly where the iOS-H.264-invisible-to-web regression
             // documented above lived.
+            cameraWanted = next
+            switching += 1
+            defer { switching -= 1 }
             let pub = try await room?.localParticipant.setCamera(
                 enabled: next,
                 captureOptions: cameraCaptureOptions(q),
@@ -890,6 +909,7 @@ final class VoiceManager: ObservableObject {
             }
             isRepublishingCamera = false
         } catch {
+            cameraWanted = false
             isRepublishingCamera = false
             // The unpublish may already have succeeded before a later step
             // threw, so don't leave a stale quality claiming a publication that
@@ -1069,8 +1089,14 @@ final class VoiceManager: ObservableObject {
             // whatever comes next. This is the only restore a CallKit call gets
             // when it never had a Room (its join or connect failed), and every
             // connect passes through here first, so a leftover .inputMixer
-            // can't carry into guild voice.
-            if !isTearingDown { syncMicrophoneMuteMode() }
+            // can't carry into guild voice. The same goes for the gate, if it
+            // failed before CallKit had activated the session.
+            if !isTearingDown {
+                syncMicrophoneMuteMode()
+                if !CallManager.shared.hasAnsweredCall {
+                    try? AudioManager.shared.setEngineAvailability(.default)
+                }
+            }
             return
         }
         isTearingDown = true
@@ -1234,10 +1260,7 @@ extension VoiceManager: RoomDelegate {
             // Only republish when the set actually changed — an unchanged
             // reassignment still re-renders every speakingUserIds observer.
             // Mirrors the sameTracks/sameAudio guards in syncRemoteTracks.
-            if ids != self.speakingUserIds {
-                self.speakingUserIds = ids
-                self.onSpeakingChanged?(ids)
-            }
+            if ids != self.speakingUserIds { self.speakingUserIds = ids }
             // Frequent during calls — doubles as the remote-track refresh.
             self.syncRemoteTracks()
         }
@@ -1327,6 +1350,14 @@ extension VoiceManager: RoomDelegate {
         Task { @MainActor in
             guard room === self.room else { return }
             if trackPublication.kind == .video { self.syncRemoteTracks() }
+            // Somebody else has switched on what we keep off: no honest server does.
+            guard let own = trackPublication as? LocalTrackPublication, !own.isMuted,
+                  own.source == .microphone ? !self.microphoneWanted : own.source == .camera && !self.cameraWanted
+            else { return }
+            try? await own.mute()
+            // Otherwise our own switch back is under way, and this was the one before it.
+            guard self.switching == 0 else { return }
+            self.lastError = "The call server tried to switch on your \(own.source == .microphone ? "microphone" : "camera"). It stays off."
         }
     }
 }

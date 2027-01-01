@@ -301,8 +301,10 @@ fun ProfileSheet(store: AppStore, state: AppState, user: PublicUser, onDismiss: 
                             val cur = state.dmNicknames[user.id]?.takeIf { it.isNotBlank() }
                             ProfileButton(if (cur != null) "Edit Nickname" else "Set Nickname", Modifier.fillMaxWidth(), icon = Icons.Filled.Edit) { showNickname = true }
                         }
-                        ProfileButton(if (relType == "blocked") "Unblock" else "Block", Modifier.fillMaxWidth(), danger = true, icon = Icons.Filled.Block) {
-                            if (relType == "blocked") store.unblockUser(user.id) else store.blockUser(user.id)
+                        if (relType == "blocked") UnlessGuarded(state) {
+                            ProfileButton("Unblock", Modifier.fillMaxWidth(), danger = true, icon = Icons.Filled.Block) { store.unblockUser(user.id) }
+                        } else {
+                            ProfileButton("Block", Modifier.fillMaxWidth(), danger = true, icon = Icons.Filled.Block) { store.blockUser(user.id) }
                         }
                         // Report only when the target is a member of the CURRENT
                         // guild (selectedGuildId lingers when opened from a DM;

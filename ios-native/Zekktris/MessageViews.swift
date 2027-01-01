@@ -91,6 +91,7 @@ struct MessageListView: View {
 
     init(channel: Channel) {
         self.routeChannel = channel
+        _petHidden = AppStorage(wrappedValue: false, ChatPet.hiddenKey(channel.id))
     }
 
     /// The route's channel with the conversation's CURRENT encryption state
@@ -119,10 +120,13 @@ struct MessageListView: View {
     @State private var composerFocused = false
     @State private var showEnableSheet = false
     @State private var showDmSettings = false
-    /// The Zekk Pet card (1:1 DMs; the header pet opens it).
+    /// The Zekk Pet card (1:1 DMs; the pet opens it).
     @State private var showPetCard = false
+    /// The pet waits in the header, not over the messages ("Show in chat").
+    @AppStorage private var petHidden: Bool
     /// The header is narrower than `narrowHeaderWidth` (see headerShowsSearch).
     @State private var narrowHeader = false
+    @MotionSetting(.pokes) private var pokesFloat
     @State private var showPokePopover = false
     @State private var pokeHistory: [PokeHistoryEntry] = []
     @State private var pokeHistoryLoading = false
@@ -137,6 +141,8 @@ struct MessageListView: View {
     /// nonce while the composer holds it unchanged: a share the share sheet
     /// couldn't finish, or the picks a failed attachment send put back.
     @State private var resend: ComposerResend?
+    @State private var botCommands = BotCommands()
+    @State private var isCommandOnItsWay = false
     @State private var showPollSheet = false
     @State private var showStickers = false
     @State private var showSchedule = false
@@ -434,6 +440,7 @@ struct MessageListView: View {
                 UnlockPanel(channel: store.liveCopy(of: channel))
             } else if !oldMessageList {
                 messageList
+                    .overlay { chatPet }
                     .background(Theme.bg1.opacity(0.9))
             } else {
                 ScrollViewReader { proxy in
@@ -910,6 +917,7 @@ struct MessageListView: View {
                     }
                     .id(listNonce)
                 }
+                .overlay { chatPet }
                 .background(Theme.bg1.opacity(0.9))
             }
         }
@@ -957,6 +965,15 @@ struct MessageListView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !isLocked { composer }
         }
+        // A poke's emoji, rising over everything here. A plain `if`, as with
+        // the jump button: when it is over, nothing stays behind.
+        .overlay {
+            if pokesFloat, let poke = store.risingPoke, poke.channelId == channel.id {
+                PokeBalloonsView(poke: poke)
+                    .id(poke.pokeId)
+                    .ignoresSafeArea(.container)
+            }
+        }
         .sheet(isPresented: $showEnableSheet) {
             EnableE2EESheet(channel: channel)
         }
@@ -965,6 +982,17 @@ struct MessageListView: View {
         }
         .sheet(isPresented: $showPetCard) {
             ZekkPetCardSheet(channel: channel)
+        }
+    }
+
+    /// The pet over the messages.
+    @ViewBuilder private var chatPet: some View {
+        if !petHidden, let pet {
+            ChatPet(channelId: channel.id, pet: pet,
+                    covered: showPetCard || showDmSettings || store.lightbox != nil
+                        || !store.isShowingMessages(of: channel)) {
+                showPetCard = true
+            }
         }
     }
 
@@ -2872,10 +2900,14 @@ struct MessageListView: View {
     /// DM's pet chip takes the search icon's place.
     private static let narrowHeaderWidth: CGFloat = 400
 
-    /// The 1:1 DM's Zekk Pet, for the chip beside the streak.
-    private var headerPet: PetDTO? {
+    /// The 1:1 DM's Zekk Pet.
+    private var pet: PetDTO? {
         channel.isDM ? store.petState(for: channel)?.pet : nil
     }
+
+    /// The pet as a chip beside the streak: where it isn't shown in the chat,
+    /// and while there are no messages for it to hover over.
+    private var headerPet: PetDTO? { petHidden || isLocked ? pet : nil }
 
     /// Search (none in an E2EE channel) leaves a narrow header that shows the
     /// pet chip, so the DM's name keeps the room it had before the chip.
@@ -3081,6 +3113,7 @@ struct MessageListView: View {
                         .foregroundColor(Theme.ink3)
                 }
                 .padding(.trailing, 2)
+                .accessibilityLabel("Chat settings")
             }
 
         }
@@ -3190,9 +3223,10 @@ struct MessageListView: View {
                     }
                 )
             } else {
+            // Above the text box and as wide, not beside it: with a bot's name
+            // and what its command does, half the width is too little.
+            autocompleteBar
             HStack(alignment: .bottom, spacing: 8) {
-                autocompleteBar
-
                 // Web composer row: bg-2/60, rounded-lg, 1px line border,
                 // accent glow ring while focused. Attach menu leads (the
                 // web's paperclip), emoji opens the unified picker, send
@@ -3336,6 +3370,7 @@ struct MessageListView: View {
             // Here, after the Return key's send: a newline on the end isn't
             // an edit, and that send is what repeats the nonce.
             dropStaleResend()
+            if let guildId = channel.guildId, SlashCommands.typedName(newValue) != nil { askForBotCommands(guildId) }
             guard !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             if Date().timeIntervalSince(lastTypingSent) > 3 {
                 lastTypingSent = Date()
@@ -3392,7 +3427,8 @@ struct MessageListView: View {
     }
 
     private var canSend: Bool {
-        !attachments.all.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isCommandOnItsWay
+            && (!attachments.all.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     private var composerPlaceholder: String {
@@ -3558,17 +3594,24 @@ struct MessageListView: View {
                     isResend: repeatNonce != nil
                 )
             }
+        } else if let guildId = channel.guildId, let call = SlashCommands.call(draft) {
+            sendCommand(call, in: guildId)
         } else {
-            let content = applySlashTransform(draft).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !content.isEmpty else { return }
-            // A share the sheet couldn't finish, unchanged: its nonce. (A
-            // failed text send keeps its own on the bubble's Retry.)
-            let nonce = resend?.nonce(
-                channelId: channel.id, text: draft, attachmentIds: [], replyToId: store.replyingTo?.id)
-            hold(nil)
-            draft = ""
-            Task { await store.send(content, in: channel, nonce: nonce) }
+            sendText(draft)
         }
+    }
+
+    private func sendText(_ text: String) {
+        let content = SlashCommands.transform(text, speaker: session.currentUser?.name ?? "someone")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return }
+        // A share the sheet couldn't finish, unchanged: its nonce. (A
+        // failed text send keeps its own on the bubble's Retry.)
+        let nonce = resend?.nonce(
+            channelId: channel.id, text: text, attachmentIds: [], replyToId: store.replyingTo?.id)
+        hold(nil)
+        forget(text)
+        Task { await store.send(content, in: channel, nonce: nonce) }
     }
 
     // MARK: Composer autocomplete (@mentions + :emoji:)
@@ -3626,24 +3669,41 @@ struct MessageListView: View {
     @ViewBuilder
     private var autocompleteBar: some View {
         if !mentionMatches.isEmpty || !mentionLiterals.isEmpty {
-            VStack(spacing: 0) {
+            suggestions(mentionLiterals.count + mentionMatches.count, rowHeight: 40) {
                 ForEach(mentionLiterals, id: \.self) { lit in literalMentionRow(lit) }
                 ForEach(mentionMatches) { m in mentionRow(m) }
             }
-            .background(Theme.bg3).clipShape(RoundedRectangle(cornerRadius: 12))
-            .padding(.bottom, 6)
         } else if !emojiMatches.isEmpty {
-            VStack(spacing: 0) {
+            suggestions(emojiMatches.count, rowHeight: 38) {
                 ForEach(emojiMatches) { e in emojiRow(e) }
             }
-            .background(Theme.bg3).clipShape(RoundedRectangle(cornerRadius: 12))
-            .padding(.bottom, 6)
-        } else if !slashMatches.isEmpty {
-            VStack(spacing: 0) {
-                ForEach(slashMatches) { c in slashRow(c) }
+        } else if let typed = SlashCommands.typedName(draft) {
+            let own = SlashCommands.own(beginningWith: typed)
+            let bots = channel.guildId == nil ? [] : SlashCommands.matching(botCommands.known, typed)
+            suggestions(own.count + bots.count, rowHeight: 32) {
+                ForEach(own) { one in slashRow(one.name, one.usage, one.description) }
+                ForEach(bots) { one in slashRow(one.name, "/\(one.name)", one.description ?? "", of: one.botName) }
+            }
+        }
+    }
+
+    /// The list above the text box. A long one scrolls, or on a small phone it
+    /// would push the chat and the text box off the screen: half a row at its
+    /// end says that there are more.
+    @ViewBuilder
+    private func suggestions(_ count: Int, rowHeight: CGFloat, @ViewBuilder rows: () -> some View) -> some View {
+        let list = VStack(spacing: 0, content: rows).padding(.vertical, 4)
+        let fitting = (220 / rowHeight - 0.5).rounded(.down)
+        if count > 0 {
+            Group {
+                if CGFloat(count) > fitting {
+                    ScrollView { list }.frame(height: (fitting + 0.5) * rowHeight + 4)
+                        .scrollIndicatorsFlash(onAppear: true)
+                } else {
+                    list
+                }
             }
             .background(Theme.bg3).clipShape(RoundedRectangle(cornerRadius: 12))
-            .padding(.bottom, 6)
         }
     }
 
@@ -3705,70 +3765,57 @@ struct MessageListView: View {
         draft = String(draft.dropLast(trailingWord.count)) + ":\(e.name): "
     }
 
-    // MARK: Slash commands (client-side text transforms)
+    // MARK: "/": the app's own commands and those of the server's bots
 
-    struct SlashCommand: Identifiable {
-        let name: String, usage: String, description: String
-        var id: String { name }
-    }
-    static let slashCommands: [SlashCommand] = [
-        .init(name: "me", usage: "/me <action>", description: "Send an action — *you wave*"),
-        .init(name: "shrug", usage: "/shrug [text]", description: "Append ¯\\_(ツ)_/¯"),
-        .init(name: "tableflip", usage: "/tableflip [text]", description: "Append (╯°□°)╯︵ ┻━┻"),
-        .init(name: "unflip", usage: "/unflip [text]", description: "Append ┬─┬ ノ( ゜-゜ノ)"),
-        .init(name: "spoiler", usage: "/spoiler <text>", description: "Hide text behind a spoiler"),
-    ]
-    /// Active slash query: draft begins with "/" and the command name is still
-    /// being typed (no whitespace yet).
-    private var slashQuery: String? {
-        guard draft.hasPrefix("/") else { return nil }
-        let rest = String(draft.dropFirst())
-        guard !rest.contains(where: { $0 == " " || $0 == "\n" || $0 == "\t" }) else { return nil }
-        return rest
-    }
-    private var slashMatches: [SlashCommand] {
-        guard let q = slashQuery else { return [] }
-        let ql = q.lowercased()
-        return MessageListView.slashCommands.filter { ql.isEmpty || $0.name.hasPrefix(ql) }
-    }
-    private func slashRow(_ c: SlashCommand) -> some View {
-        Button { draft = "/\(c.name) " } label: {
+    private func slashRow(_ name: String, _ usage: String, _ about: String, of bot: String = "") -> some View {
+        Button { draft = "/\(name) " } label: {
             HStack(spacing: 8) {
-                Text(c.usage).font(.zkMono(13, weight: .semibold)).foregroundColor(Theme.ink1)
-                Text(c.description).font(.zkSans(12)).foregroundColor(Theme.ink4).lineLimit(1)
+                Text(usage).font(.zkMono(13, weight: .semibold)).foregroundColor(Theme.ink1)
+                    .lineLimit(1).layoutPriority(1)
+                Text(about).font(.zkSans(12)).foregroundColor(Theme.ink3).lineLimit(1)
                 Spacer(minLength: 0)
+                if !bot.isEmpty {
+                    Text(bot).font(.zkSans(12)).foregroundColor(Theme.ink3).lineLimit(1).frame(maxWidth: 110, alignment: .trailing)
+                }
             }
             .contentShape(Rectangle()).padding(.horizontal, 12).padding(.vertical, 8)
         }
         .buttonStyle(.plain)
     }
 
-    /// Apply a built-in slash command to the outgoing text. Mirrors the web's
-    /// transformSlashCommand: unknown commands pass through unchanged.
-    private func applySlashTransform(_ input: String) -> String {
-        guard input.hasPrefix("/") else { return input }
-        let body = String(input.dropFirst())
-        let name: String
-        let arg: String
-        if let sp = body.firstIndex(where: { $0 == " " || $0 == "\n" || $0 == "\t" }) {
-            name = String(body[..<sp]).lowercased()
-            arg = String(body[body.index(after: sp)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            name = body.lowercased()
-            arg = ""
+    @discardableResult
+    private func askForBotCommands(_ guildId: String) -> Task<[GuildCommand], Never> {
+        botCommands.list(guildId) { [api = store.api] in try await api.guildCommands(guildId) }
+    }
+
+    /// A text that looks like a bot's command. It stays in the box until the
+    /// server has taken it. If no bot here has it, it is a message like any
+    /// other.
+    private func sendCommand(_ call: SlashCommands.Call, in guildId: String) {
+        let text = draft
+        isCommandOnItsWay = true
+        Task {
+            defer { isCommandOnItsWay = false }
+            guard await askForBotCommands(guildId).value.contains(where: { $0.name == call.name }) else {
+                sendText(text)
+                return
+            }
+            do {
+                let receipt = try await store.api.invokeCommand(call, in: channel.id, of: guildId)
+                hold(nil)
+                forget(text)
+                store.notice = "Sent /\(receipt.commandName) to \(receipt.botName)"
+            } catch {
+                store.errorText = error.localizedDescription
+            }
         }
-        let shrug = "¯\\_(ツ)_/¯"
-        let tableflip = "(╯°□°)╯︵ ┻━┻"
-        let unflip = "┬─┬ ノ( ゜-゜ノ)"
-        let speaker = session.currentUser?.name ?? "someone"
-        switch name {
-        case "me": return arg.isEmpty ? input : "*\(speaker) \(arg)*"
-        case "shrug": return arg.isEmpty ? shrug : "\(arg) \(shrug)"
-        case "tableflip": return arg.isEmpty ? tableflip : "\(arg) \(tableflip)"
-        case "unflip": return arg.isEmpty ? unflip : "\(arg) \(unflip)"
-        case "spoiler": return arg.isEmpty ? input : "||\(arg)||"
-        default: return input
-        }
+    }
+
+    /// What was sent leaves the text box, unless something else is in it now.
+    /// (The chat can be gone too, with its box.)
+    private func forget(_ text: String) {
+        if draft == text { draft = "" }
+        if ChatDrafts.of(channel.id) == text { ChatDrafts.save("", for: channel.id) }
     }
 
     /// Put what the Share Extension staged (AppStore.consumeStagedShare) into
@@ -7378,11 +7425,18 @@ struct ProfileCardView: View {
 
             Divider()
 
-            Button(role: .destructive) { toggleBlock() } label: {
-                Label(
-                    relType == "blocked" ? "Unblock" : "Block",
-                    systemImage: relType == "blocked" ? "hand.raised.slash" : "nosign",
-                )
+            if relType == "blocked" && !store.mayUnblock {
+                Button {} label: {
+                    Label("Only your guardian can unblock", systemImage: "lock")
+                }
+                .disabled(true)
+            } else {
+                Button(role: .destructive) { toggleBlock() } label: {
+                    Label(
+                        relType == "blocked" ? "Unblock" : "Block",
+                        systemImage: relType == "blocked" ? "hand.raised.slash" : "nosign",
+                    )
+                }
             }
         } label: {
             Image(systemName: "gearshape.fill")

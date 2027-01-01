@@ -1380,21 +1380,6 @@ enum ZekkPet {
     }
 }
 
-struct StorageItem: Codable, Identifiable {
-    let id: String
-    var filename: String?
-    var format: String?
-    var compressed: Bool?
-    var category: String
-    var sizeBytes: Int
-    var referenced: Bool
-    var guildId: String?
-}
-struct StorageListing: Codable {
-    let items: [StorageItem]
-    var total: Int?
-}
-
 struct StageParticipant: Codable, Identifiable {
     var channelId: String?
     var userId: String
@@ -1841,22 +1826,12 @@ struct AdminGuild: Codable, Identifiable {
 }
 struct AdminGuildsWrap: Codable { let guilds: [AdminGuild] }
 
-struct AdminStorageCategory: Codable { let count: Int; var totalBytes: Int? }
-struct AdminStorageOnDisk: Codable {
-    let totalBytes: Int; let totalCount: Int
-    let unusedBytes: Int; let unusedCount: Int
+struct ChannelsWrap: Codable {
+    var channels: [Channel]
+    /// What the one who asked may do in this server as a whole. Not from an
+    /// older server.
+    var permissions: String?
 }
-struct AdminStorage: Codable {
-    let attachments: AdminStorageCategory
-    let avatars: AdminStorageCategory
-    let banners: AdminStorageCategory
-    let emojis: AdminStorageCategory
-    let stickers: AdminStorageCategory
-    let onDisk: AdminStorageOnDisk
-}
-struct AdminStorageWrap: Codable { let storage: AdminStorage }
-struct StorageGcResult: Codable { let scanned: Int; let deleted: Int }
-struct ChannelsWrap: Codable { let channels: [Channel] }
 struct VoiceStatesWrap: Codable { let voiceStates: [VoiceState] }
 struct ChannelWrap: Codable { let channel: Channel }
 struct MessagesWrap: Codable { let messages: [Message] }
@@ -2081,6 +2056,11 @@ struct FamilyUser: Codable, Identifiable {
     var username: String?
     var displayName: String?
     var avatarUrl: String?
+    /// Of a child I watch over: the other guardians, and who asks to be one.
+    var guardians: [FamilyUser]?
+    var askingGuardians: [FamilyUser]?
+    /// The two agree, and a guardian the child has already still has to.
+    var waitsForGuardian: Bool?
     var name: String { displayName ?? username ?? "Unknown" }
 }
 struct ChildRestrictions: Codable {

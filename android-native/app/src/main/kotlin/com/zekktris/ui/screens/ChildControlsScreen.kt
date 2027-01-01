@@ -78,6 +78,7 @@ fun ChildControlsScreen(store: AppStore, state: AppState, child: FamilyUser, onB
     var newWord by remember(child.id) { mutableStateOf("") }
     var flags by remember(child.id) { mutableStateOf<List<FamilyFlag>?>(null) }
     var childGuilds by remember(child.id) { mutableStateOf<List<com.zekktris.data.model.ChildGuild>?>(null) }
+    var blocking by remember(child.id) { mutableStateOf<com.zekktris.data.model.ChildGuild?>(null) }
     var childFriends by remember(child.id) { mutableStateOf<List<ChildRelationship>?>(null) }
     var childDMs by remember(child.id) { mutableStateOf<List<ChildDM>?>(null) }
     var peekDM by remember(child.id) { mutableStateOf<ChildDM?>(null) }
@@ -108,6 +109,22 @@ fun ChildControlsScreen(store: AppStore, state: AppState, child: FamilyUser, onB
             return@ScreenScaffold
         }
         fun save(next: ChildRestrictions) = store.setChildRestrictions(child.id, next)
+        fun setBlocked(guild: com.zekktris.data.model.ChildGuild, blocked: Boolean) {
+            scope.launch { if (store.familySetGuildBlocked(child.id, guild.id, blocked)) childGuilds = store.familyChildGuilds(child.id) }
+        }
+        blocking?.let { guild ->
+            ConfirmDialog(
+                title = "Block ${guild.name}?",
+                body = "${child.name} leaves this server and can't come back until a guardian unblocks it.",
+                confirm = "Block",
+                danger = true,
+                onDismiss = { blocking = null },
+                onConfirm = {
+                    blocking = null
+                    setBlocked(guild, true)
+                },
+            )
+        }
 
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -165,15 +182,13 @@ fun ChildControlsScreen(store: AppStore, state: AppState, child: FamilyUser, onB
                                 Text(guild.name, color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (guild.blocked) Text("Blocked", color = ZkStatus.dangerSoft, fontFamily = ZkSans, fontSize = 11.sp)
                             }
-                            BlockCapsule(guild.blocked) {
-                                scope.launch { if (store.familySetGuildBlocked(child.id, guild.id, !guild.blocked)) childGuilds = store.familyChildGuilds(child.id) }
-                            }
+                            BlockCapsule(guild.blocked) { if (guild.blocked) setBlocked(guild, false) else blocking = guild }
                         }
                         if (i < g.lastIndex) Divider()
                     }
                 }
                 Text(
-                    "Blocking hides the server and prevents rejoining until unblocked.",
+                    "Blocking takes ${child.name} out of a server, unless they own it, and keeps them out until a guardian unblocks it.",
                     color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 12.sp,
                 )
             } else if (g != null) {

@@ -1,5 +1,6 @@
 package com.zekktris.ui.components
 
+import android.app.Activity
 import android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
@@ -20,6 +21,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
@@ -82,7 +86,23 @@ fun BottomSheet(
             // On its own: what it does ends the state that called for it.
             .collect { (_, isDown) -> if (isDown) launch { sheet.show() } }
     }
-    ModalBottomSheet(onDismissRequest, sheetState = sheet, containerColor = containerColor, content = content)
+    val activity = LocalContext.current as? Activity
+    ModalBottomSheet(
+        onDismissRequest,
+        // A window of its own, whose touches the activity isn't told about:
+        // whoever uses it is using this device (AppStore.noteInteraction).
+        modifier = Modifier.pointerInput(activity) {
+            awaitPointerEventScope {
+                while (true) {
+                    awaitPointerEvent(PointerEventPass.Initial)
+                    activity?.onUserInteraction()
+                }
+            }
+        },
+        sheetState = sheet,
+        containerColor = containerColor,
+        content = content,
+    )
 }
 
 /**
