@@ -21,10 +21,11 @@ use crate::people::is_false;
 use crate::pets::{Care, care};
 use crate::pokes;
 use crate::receipts::{ReadState, start_timers, waits};
-use crate::refusal::{Refusal, bad_request, conflict, not_found, too_often};
+use crate::refusal::{Refusal, bad_request, conflict, forbidden, not_found, too_often};
 use crate::request::{Answer, Cx, Reply, With, created};
 use crate::rights::{EMBED_LINKS, Place, must_hold_messages, readable, seen};
 use crate::rules::{Fields, Given, Notes, flag, id, list, number_within, object, or_null, some, text, whole};
+use crate::signin::{Caller, Known};
 use crate::streaks;
 use crate::watch_words::{Written, look_for};
 use crate::{stored_messages, there};
@@ -47,6 +48,7 @@ const TO_A_DM: Limit = Limit { name: "dm-send", most: 20, within: Duration::from
 // ── What somebody wants to send ─────────────────────────────────────────────
 
 struct Draft {
+    by: Known,
     text: String,
     reply_to: Option<Id>,
     poll: Option<Question>,
@@ -89,7 +91,7 @@ fn attempt(value: Given, _: &mut Notes) -> Option<String> {
 }
 
 impl Draft {
-    fn of(mut body: Fields) -> Result<Draft, Refusal> {
+    fn of(mut body: Fields, by: Known) -> Result<Draft, Refusal> {
         let question = object(|poll| Question {
             text: poll.text("question", 1..=300),
             answers: poll.must("options", some(2..=10, text(1..=80))),
@@ -103,6 +105,7 @@ impl Draft {
             Size { width, height }
         });
         let draft = Draft {
+            by,
             text: body.maybe("content", content).unwrap_or_default(),
             reply_to: body.unless_null("replyToId", id),
             poll: body.maybe("poll", question),
@@ -111,15 +114,18 @@ impl Draft {
             voice: body.maybe("voiceMessage", voice),
             nonce: body.maybe_text("nonce", 0..=64).filter(|nonce| !nonce.is_empty()),
             attempt: body.maybe("attemptId", attempt).flatten(),
-            is_a_read: !body.maybe("notARead", flag).unwrap_or(false),
+            // Siri can't show them anything, whatever is said here.
+            is_a_read: !body.maybe("notARead", flag).unwrap_or(false) && !matches!(by, Known::Siri { .. }),
             sizes: body.maybe("attachments", list(50, or_null(size))).unwrap_or_default(),
         };
         body.done().map(|()| draft)
     }
 
-    /// The token, if it is one that Postgres can keep. Every app's is.
+    /// The token, if it is one that Postgres can keep. Every app's is. A bot may
+    /// say the same each time, and only hears it again.
     fn token(&self) -> Option<&str> {
-        self.nonce.as_deref().filter(|nonce| nonce.bytes().all(|b| (b' '..=b'~').contains(&b)))
+        let can_be_kept = |nonce: &&str| nonce.bytes().all(|b| (b' '..=b'~').contains(&b));
+        self.nonce.as_deref().filter(can_be_kept).filter(|_| !matches!(self.by, Known::Bot(_)))
     }
 
     /// Of the poll, for everybody to read.
@@ -165,14 +171,30 @@ struct Echo<'a> {
     repeated: bool,
 }
 
-pub async fn send(cx: &Cx, me: Id) -> Answer {
+/// What is said to Siri goes to people they write with. What they can read
+/// elsewhere it doesn't bring there.
+fn must_not_be_siri(by: Known, does: &str) -> Result<(), Refusal> {
+    if let Known::Siri { .. } = by { Err(forbidden(&format!("An intent token {does}"))) } else { Ok(()) }
+}
+
+pub async fn send(cx: &Cx, Caller { who: me, by }: Caller) -> Answer {
     let channel = cx.path_id("channelId")?;
     let db = cx.db.connection().await?;
     must_not_be_muted(&db, me).await?;
-    let place = seen(&db, channel, me).await?;
+    let mut place = seen(&db, channel, me).await?;
+    if !place.is_dm() {
+        must_not_be_siri(by, "can only send direct messages")?;
+    }
     let (body, form) = files::read(cx).await?;
-    let draft = Draft::of(body)?;
+    let draft = Draft::of(body, by)?;
     let files = Came::all(form, &draft.sizes, cx.uploads.most_in_a_message)?;
+    if cx.took_its_time() {
+        must_not_be_muted(&db, me).await?;
+        place = seen(&db, channel, me).await?;
+    }
+    if draft.forward.is_some() {
+        must_not_be_siri(by, "cannot forward messages")?;
+    }
 
     // The first copy of a send may still be under way, and be the one that this
     // is refused for.

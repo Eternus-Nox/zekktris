@@ -70,10 +70,31 @@ impl Keys {
     /// `None`: the key is lost.
     pub fn open(&self, kept: &str) -> Option<String> {
         let Some(sealed) = kept.strip_prefix(SEALED) else { return Some(kept.to_owned()) };
-        let parts: Vec<Vec<u8>> = sealed.split(':').map(|part| URL_SAFE_NO_PAD.decode(part).ok()).collect::<Option<_>>()?;
-        let [nonce, tag, text] = parts.try_into().ok()?;
-        let sealed = Sealed { nonce: nonce.try_into().ok()?, tag: tag.try_into().ok()?, text };
+        let sealed = Sealed::read(sealed)?;
         self.now.iter().chain(&self.before).find_map(|key| key.open(&sealed, &[]))
+    }
+
+    /// What is kept, sealed with the key of now. `None`: it is that already, or
+    /// there is no key. An error is for whoever runs the server.
+    pub fn again(&self, kept: &str) -> Result<Option<String>, &'static str> {
+        let Some(now) = &self.now else { return Ok(None) };
+        if kept.strip_prefix(SEALED).and_then(Sealed::read).is_some_and(|sealed| now.open(&sealed, &[]).is_some()) {
+            return Ok(None);
+        }
+        self.open(kept).map(|text| Some(self.seal(&text))).ok_or("it was sealed with a key that this server no longer has")
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.now.is_some()
+    }
+}
+
+impl Sealed {
+    /// `None`: it isn't whole.
+    fn read(text: &str) -> Option<Sealed> {
+        let parts: Vec<Vec<u8>> = text.split(':').map(|part| URL_SAFE_NO_PAD.decode(part).ok()).collect::<Option<_>>()?;
+        let [nonce, tag, text] = parts.try_into().ok()?;
+        Some(Sealed { nonce: nonce.try_into().ok()?, tag: tag.try_into().ok()?, text })
     }
 }
 
@@ -133,6 +154,20 @@ mod tests {
         // And without any a value is as it was before there were keys.
         let none = keys("", "");
         assert_eq!((none.seal("x"), none.open("x"), none.open(kept)), ("x".into(), Some("x".into()), None));
+    }
+
+    #[test]
+    fn seals_again_with_the_key_of_now() {
+        let (of_now, other) = (keys(HEX, &"ff".repeat(32)), keys(&"ff".repeat(32), ""));
+        assert!(of_now.is_on());
+        assert_eq!(of_now.again(&of_now.seal("x")), Ok(None));
+        for kept in ["x", &other.seal("x")] {
+            let again = of_now.again(kept).unwrap().unwrap();
+            assert_eq!(keys(HEX, "").open(&again).as_deref(), Some("x"), "{kept}");
+        }
+        assert!(other.again(&of_now.seal("x")).is_err());
+        let none = keys("", HEX);
+        assert_eq!((none.is_on(), none.again("x")), (false, Ok(None)));
     }
 
     #[test]

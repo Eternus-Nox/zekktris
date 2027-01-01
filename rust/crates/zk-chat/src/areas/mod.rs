@@ -12,7 +12,7 @@ pub mod voice;
 
 use crate::routes::Route;
 
-pub const ALL: &[(&str, &[Route])] = &[
+pub static ALL: &[(&str, &[Route])] = &[
     ("channels", channels::ROUTES),
     ("dms", dms::ROUTES),
     ("events", events::ROUTES),

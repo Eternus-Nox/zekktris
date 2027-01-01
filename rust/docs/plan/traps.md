@@ -188,8 +188,9 @@ What Hono does before a route sees anything (`hono/validator`, measured):
    string, received undefined" for each required field, and **succeeds** where all
    fields are optional. Never 415.
 2. Bytes that are not UTF-8 become U+FFFD, a byte order mark at the start is
-   dropped. `serde_json::from_slice` refuses both. Rust: `String::from_utf8_lossy`
-   (the same replacement rule), drop one leading U+FEFF, then parse.
+   dropped, and a second one behind it (undici takes the first away, its decoder the
+   other). `serde_json::from_slice` refuses both. Rust: `String::from_utf8_lossy`
+   (the same replacement rule), drop up to two leading U+FEFF, then parse.
 3. **Broken JSON, also an empty body with that content type, is answered with 500
    `INTERNAL`** and an error in the log: `errorHandler` (`middleware/index.ts:93`)
    doesn't know Hono's `HTTPException`. So does a content type with a comma in it.
@@ -208,7 +209,7 @@ Other ways a body is read:
 - `c.req.json().catch(() => ({}))` (`routes/messages.ts:707` and others; look for it
   in your area): broken JSON counts as "nothing sent" there. Without a validator the
   content type is not looked at.
-- Limits: 8 MB for JSON, more for the upload addresses in `server.ts:50`, decided by path, method *and*
+- Limits: 8 MB for JSON, 100 MB for `/admin/backup/restore`, more for the upload addresses in `server.ts:50`, decided by path, method *and*
   `content-type` starting with `multipart/form-data` in lower case.
 
 ### 1.6 Refusals (zod)
@@ -276,13 +277,14 @@ Suggestion: keep everything, it is one table.
 ### 1.7 Addresses, queries, headers
 
 **Path** (measured with the real app)
-- The route is found in the decoded path, but `%2F` and `%25` stay as they are for that; a
-  parameter is then decoded once. `/reactions/a%2Fb/@me` gives `a/b`, `%252F` gives `%2F`.
+- The route is found in the decoded path, but `%2F`, `%40`, `%25` and whatever else `decodeURI`
+  leaves alone stay as they are for that; a parameter is then decoded once. `/reactions/a%2Fb/@me` gives `a/b`, `%252F` gives `%2F`.
 - Broken escapes are kept, not refused: `%zz` gives `%zz`, `%E2%9D%A4%zz` gives `❤%zz`,
   `%ff` stays `%ff`. `percent_decode().decode_utf8()` fails or puts U+FFFD there.
 - `+` in a path stays `+`.
 - `.` and `..`, also as `%2e%2e`, are resolved before routing.
-- `/users/%40me` is `/users/@me`. A slash at the end, a doubled slash or other case is 404.
+- So `/users/%40me` is not `/users/@me` but a bad id, 400, and so is `/users/@ME`. A slash at the
+  end, a doubled slash or other case in the rest is 404.
 - `HEAD` is answered by the `GET` route without a body (also with a 401). `OPTIONS` is 404.
 - **Below `/users`, `/guilds`, `/channels`, `/admin` an unknown address is 401 without a
   token, not 404** (`use('*', requireAuth)`); below `/invites`, `/auth`, `/api/webhooks` it
@@ -648,7 +650,7 @@ Three different cleanings; every field uses one of them:
   servers than Node; see 11.8. Only `services/uploads.ts:1002` escapes them.
 - `offset` through `z.coerce.number()` as in 1.3.
 
-### 3.5 Backup of a server (`routes/guilds.ts:283`, `services/guildBackup.ts`)
+### 3.5 Backup of a server (`services/guildBackup.ts`; in Rust `zk-app/src/backup.rs`)
 - `permissions`, `allow`, `deny` are `/^\d+$/` without an upper bound, then `BigInt`: 1.4.
 - Pictures are read with `Buffer.from(x, 'base64')`: never an error; it skips what isn't base64, takes `-_` too, stops at the
   first `=`. Use `base64_lenient`.
@@ -732,10 +734,20 @@ embed's `color` is safe (`jsonb`). In Rust `i32::try_from` fails earlier. One an
   *text*, `alg`, `crit`, then issuer and audience, and only then the time. Expired with a wrong audience is INVALID. `exp <= now` is expired, no leeway. A crate with a leeway of 60 seconds
   (`jsonwebtoken`'s default) or one that checks the time first is wrong. A signature with `=` at the end is INVALID.
 - Passkeys (`lib/webauthn.ts`): `fromBase64url` is the one strict decoder (value or value with padding, no other spelling). The checks throw plain errors, which become one 400; the texts are only for the log.
-  A counter that is not higher is refused only if one of both is above 0.
+  A counter that is not higher is refused only if one of both is above 0. `aws-lc-rs`, like OpenSSL, takes any 32 bytes for a key of Ed25519. Whether they are a point, and not one for which anybody can
+  make signatures, both servers look themselves; whether a signature fits is never our own arithmetic. What Node says to 2,000 messages, keys and signatures is recorded (`rust/tools/passkey-vectors.mjs`).
 - **Words parents watch for** (`services/supervision.ts:1364,1478`): split at `,`, `trim()`, `toLowerCase()`, 1 to 64 *units* each (longer ones are dropped without a word). Found *anywhere* in the text
   (`includes`, no word boundary), both in lower case; an edit only counts for words that weren't there before. All that were found, joined with `, `, 200 units.
   At most 500 for each child; of a request for which there isn't room none is added.
+- **A second guardian** needs the yes of the first: until then the link stays `pending`, with `agreed_at`. That counts only while somebody holds; nobody becomes a guardian because
+  another one leaves. Whoever says yes has to be one until the commit (`STAY` in `family/links.rs`). Not my child, nobody waits, holds already, ran out: one and the same 400.
+  One who is banned for good is waited for by nobody (`has_a_say!`), but is still one of at most two. Both count whatever the child's age says: it may not be its real one.
+- **After 30 days without an answer** what a child has asked for, and what waits for a guardian, is no different from none (`ran_out!`): every query that reads what is `pending` has to say so. What an adult
+  has asked for stays.
+- **A server that a guardian blocks** wins over every way in: each takes the lock `member:` first and only then looks (`is_kept_out`), as blocking does, which takes the child out in the same transaction.
+  So whoever comes last finds the other. A new way in needs both. A child stays in a server of its own, until it hands that over: then it goes, in the same transaction.
+  Its bots go with it, and what its webhooks send is refused like after a ban. A yes that lifts a block does so after the join: the other way round clashes with the deletion of the account.
+  A server that neither of the two can know of is a 404, the same as none at all: else its id would tell its name.
 - **What a guardian reads of a chat** (`routes/family.ts`): deleted and disappeared messages too, as they were. No other list shows them. A flag of another family is not found, like one that doesn't exist.
 - Mails (`lib/mime.ts`, `services/email.ts`): subject in encoded words of at most 39 bytes, cut between characters; quoted-printable with 76 per line, spaces at the end of a line as `=20`; `Date` from
   `toUTCString()` with `+0000` in place of `GMT`; host names through `domainToASCII` (the `url`/`idna` crates). `maskEmail` keeps the first *code point*.
@@ -779,15 +791,18 @@ embed's `color` is safe (`jsonb`). In Rust `i32::try_from` fails earlier. One an
 ## 7. Admin, storage, backups, jobs (step 9), settings (B)
 
 1. Search in `ILIKE '%…%'` without escaping (`routes/admin.ts:510,1500`): as in 3.4.
-2. `DELETE /security/words/:word` decodes twice like reactions: a word with `%` can be added and never removed (500) (`routes/admin.ts:2152`).
-3. Storage list: sorted by size, equals in the order of `readdir`, which is the file system's; sizes are plain numbers; `lastIndexOf('.')`, so `.zke` has the format `zke` and a file without a dot has `null`. `mtimeMs` whole milliseconds.
+2. `DELETE /security/words/:word` decodes twice like reactions (`decodedAgain`, `js::decoded_again`): what can't be decoded again is the word itself, so that one with a `%` can be removed, too.
+3. Storage list: equals in the order of their ids, as numbers; sizes are plain numbers; `lastIndexOf('.')`, so `.zke` has the format `zke` and a file without a dot has `null`. `mtimeMs` whole milliseconds.
 4. Backups: `takenAt.localeCompare` on ISO times equals the order of bytes (`services/backupSnapshots.ts:91`). File names `zekktris-YYYYMMDD-HHMMSS.tar.gz`.
+   All servers in one file (`services/instanceBackup.ts`): 3.5 for each, but a server's name is put right, too, for nobody can be asked for a better one. 1,000 of them at most, the oldest, and
+   `truncated` says that there are more. Whatever its content type is, the file is read as JSON. One that can't come back is an entry with `ok: false`, and the others come back.
 5. `MAX(last_used_at)` in raw SQL comes as Postgres's text and goes through `new Date()` (`routes/admin.ts:554`).
 6. Real fractions in answers are rare (the measurements on the admin's pages; a voice message's `durationSeconds` is whole). They are printed by `js::print`: `0.1 + 0.2` is `0.30000000000000004` in both, `5` never `5.0`.
 7. `/metrics`: numbers as `String(n)`, lines ending in `\n`, `text/plain; version=0.0.4; charset=utf-8`.
 8. Settings (`env.ts`): `Number('')` is 0, so `PORT=` (empty) is refused, not 3000, while the ones in `emptyAsUndefined` take the default; `TRUST_PROXY` is only true for `true` and `1`; `STREAK_WARN_ENABLED` is only false for `false` and `0`, so `no` means yes;
    `APNS_PRODUCTION` knows `no` and `off`. `zk-core` reads the same file; a setting that means something else in the other program is the worst kind of difference. One table, tested against `envSchema`.
-9. The log: one JSON object per line, `ts` first. An `Error` in Node's log has the message of the database with values in it; the plan forbids that for Rust, good.
+9. A ban ends as JavaScript counts months in UTC (`setUTCMonth`): one month after 31 January is 3 March. A month of a tier is 30 days.
+10. The log: one JSON object per line, `ts` first. An `Error` in Node's log has the message of the database with values in it; the plan forbids that for Rust, good.
 
 ---
 
@@ -940,6 +955,50 @@ And when the sign-ins were looked over once more:
 | 11.28 | Whoever is let in by a code, or by a yes on another device, stays only if that device is still signed in once their own session has begun (11.21 can't tell: the password is read after the code). And whoever ends all sessions looks twice: the second time also finds one that began during the first |
 | 11.29 | Signing in with a passkey reads it together with the account, and a new passkey is stored only while the password is still the one that was asked for. A reset by mail can take all passkeys away. Before, one that was used or added in that moment got past it |
 
+And while the staff's pages about people were written:
+
+| | What Node does now |
+|---|---|
+| 11.30 | Of two admins who demote, ban or delete each other at the same moment, one stays: both accounts are held for that long, and the second has no rights any more. Before, nobody was left |
+| 11.31 | A username, a birthday, a mute or a tier isn't written to an account that is deleted at the same moment |
+| 11.32 | Whom somebody knows, whom they write with and the notes about them come in the same order each time |
+| 11.33 | Whoever is banned is cut off right after their sessions have ended. Before, it came last, after the voice server had answered for them and each of their bots |
+
+And while passkeys were moved:
+
+| | What Node does now |
+|---|---|
+| 11.34 | How often a passkey has been used is compared and written in one step, and whoever finds it used or taken away in the meantime isn't let in |
+| 11.35 | Somebody's passkeys come in the same order each time |
+| 11.36 | A bot that wants to take a passkey away hears that this is for people, as with every other request about them. Before, it was asked for a password, which no bot has |
+| 11.37 | A device has to ask for a fingerprint, a face or a PIN already when a passkey is made on it. Before, it only had to when somebody signed in |
+
+And while its pages about the storage and the machine were written:
+
+| | What Node does now |
+|---|---|
+| 11.38 | Of two that ask for the same work of the machine at the same moment, one has queued it. Before, it was done twice |
+| 11.39 | A stored file is deleted under the lock of that file, and only if nothing shows it by then. Before, what came into use after the list had been read was lost |
+| 11.40 | A picture that is made smaller takes the place of the old one only once the rows name it. If nobody knows how that ended, both files stay. Before, the old one went first, and with the database in trouble the picture was lost |
+| 11.41 | A server in a file of all servers is looked at like one that comes alone: same limits, same kinds of channels, same addresses. Before, it was less closely, and what the database then refused ended as an error of ours |
+| 11.42 | A file of all servers has all of them in it, or there is none. Before, a server that couldn't be read was left out without a word. A picture that can't be read is left out, as one that is gone |
+| 11.43 | Such a file may have 100 MB when it comes back, not 8. And once it is there, which can take minutes, whoever sent it must still be an admin |
+| 11.44 | If its version is another one, the answer repeats that only if it is a number |
+
+And while its pages about servers, words and perks were written:
+
+| | What Node does now |
+|---|---|
+| 11.45 | The servers in the list, and the people and servers that are new, come in the same order each time: the newest first, by their ids |
+| 11.46 | How fast people may write, and what the perks are good for, is shown as it is now, whichever program has changed it. What each message needs of it may be 15 or 30 seconds old |
+| 11.47 | A change of the settings with nothing in it changes nothing. Before, it ended as an error of ours |
+| 11.48 | Words that nobody may write, the settings and the perks are changed only if whoever sent that is still an admin once all of it is there |
+| 11.49 | No answer may be kept on the way unless it says so, also `/health` and `/metrics` |
+| 11.50 | The log has no names of files and no words that nobody may write: `/cdn/<id>/[redacted]` |
+| 11.51 | Everybody's last session stays, without its address and device, however long ago it ended. Before, all went five weeks after their last use, and an account older than a year then looked as if nobody had used it since it was made: it was deleted after five weeks away. Now a year without any sign of life counts: a session, a connection, a message |
+| 11.52 | The staff's page counts as signed in only what hasn't run out |
+| 11.53 | A category that was deleted is in nobody's list, also if something still hangs on it. To put a channel there says that it doesn't exist (404), and no longer that a right is missing |
+
 ---
 
 ## 12. For the twin run
@@ -962,6 +1021,13 @@ in an address (1.7). Parts 1.4, 1.5, 1.10, 3.2, 3.7, 4 and 11 have the first doz
 
 - Another password and the end of what was signed in with the old one are one transaction in Rust: both or neither. In Node
   the sessions are ended after it. If the database fails in between, the password is new, and whoever was there stays.
+- What the staff does to somebody is one transaction in Rust, with the end of their sessions and the line in the staff's log.
+  In Node these come one after the other. If only the line can't be written, all the rest still counts in both.
 - Of several who sign up at the same moment with a code for one more, Node may tell one that the code is used up, although
   their name is taken: it counts the use first and gives it back afterwards. Rust counts it in the transaction of the account.
 - A date of birth in the years 1 to 99: Node reads the year 1 as 2001. Rust says what is stored.
+- If what is stored about how a passkey can be reached isn't JSON, Rust leaves it out. Node answers with a 500.
+- A server that the staff delete goes in one transaction in Rust, with the line in their log. Of two who do it at the same
+  moment the second finds nothing. Node may take both for the first, and then there are two lines.
+- What the perks are good for is written at once in Rust, in Node one value after the other. If the database fails in between,
+  some of them are changed there.

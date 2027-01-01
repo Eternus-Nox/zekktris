@@ -26,7 +26,8 @@ async fn sends(before: &[&'static str], meanwhile: &[&'static str], body: serde_
     let scene = Scene::with(&GONE, &THERE).await?;
     scene.run(before).await;
     let cx = scene.asked(&[("channelId", CHANNEL)], &body);
-    let (status, answer) = match scene.meanwhile(meanwhile, send(&cx, ME)).await {
+    let me = Caller { who: ME, by: Known::SignIn(ME) };
+    let (status, answer) = match scene.meanwhile(meanwhile, send(&cx, me)).await {
         Ok(reply) => (reply.status, reply.body),
         Err(why) => (why.status, why.body()),
     };

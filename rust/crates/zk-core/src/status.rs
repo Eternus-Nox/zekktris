@@ -1,8 +1,10 @@
 //! The rules behind the status dot.
 //!
-//! No device sets a person's status. It follows from what they picked and from
-//! how many of their devices are connected and in use, over every process that
-//! holds connections. Each process keeps an entry with its own counts in
+//! Somebody is online while they have Zekktris in front of them. So no device
+//! sets a person's status: it follows from what they picked and from what each
+//! of their devices says ([`Activity`]), over every process that holds
+//! connections. One that is only connected counts for nothing: a phone in a
+//! pocket is, for hours. Each process keeps an entry with its own counts in
 //! Redis; adding those up gives the whole. The API reads the same entries, so
 //! their format is shared with it (apps/api/src/gateway/presence.ts).
 //!
@@ -44,117 +46,61 @@ impl Status {
     }
 }
 
+/// What somebody does with one of their devices, from least to most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Activity {
+    /// Nothing: the app is in the background, or the phone is locked.
+    Absent,
+    /// It is on the screen, but nobody has touched it for some minutes.
+    Away,
+    InUse,
+}
+
 /// From the pick and the devices, to what everyone sees.
-fn effective(picked: Status, live: i64, active: i64) -> Status {
+fn effective(picked: Status, in_use: i64, away: i64) -> Status {
     match picked {
         Status::Invisible => Status::Invisible,
-        _ if live == 0 => Status::Offline,
-        Status::Online if active == 0 => Status::Idle,
+        _ if in_use == 0 && away == 0 => Status::Offline,
+        Status::Online if in_use == 0 => Status::Idle,
         other => other,
     }
 }
 
 /// One process's counts of a person's devices, as they are in its entry, or
-/// the sum of several.
+/// the sum of several. A device that has just closed is among them for some
+/// seconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tally {
-    /// Connected, held ones included.
+    /// Connected, or not yet given up (`held`).
     pub live: i64,
-    /// Of those, in use.
-    pub active: i64,
-    /// Settled holds: gone for a few seconds, still counted as connected.
+    pub in_use: i64,
+    pub away: i64,
+    /// Of `live`, those that have closed, while it is open whether their person
+    /// is still in a call (zk-gateway/src/leavers.rs).
     pub held: i64,
-    /// Of the holds, in use when they left.
-    pub held_active: i64,
-    /// Of `active`, those that count while an automatic Away stands.
+    /// Of `in_use`, those that count while an automatic Away stands.
     pub reported: i64,
-    /// The same of `held_active`.
-    pub held_reported: i64,
     /// Old apps that may have set Away by themselves.
     pub legacy: i64,
 }
 
-/// What a status is worked out from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Counts {
-    pub live: i64,
-    pub active: i64,
-    pub reported: i64,
-    pub legacy: i64,
-}
-
-/// The device a person closed last, while it still counts as connected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Hold {
-    pub active: bool,
-    pub reported: bool,
-    /// Over five seconds ago: it no longer counts as in use next to others.
-    pub settled: bool,
-}
-
 impl Tally {
-    /// From the open connections here, or the hold once there are none.
-    pub fn own(open: Counts, hold: Option<Hold>) -> Tally {
-        let one = i64::from;
-        match hold {
-            _ if open.live > 0 => Tally {
-                live: open.live,
-                active: open.active,
-                reported: open.reported,
-                legacy: open.legacy,
-                ..Tally::default()
-            },
-            None => Tally::default(),
-            Some(h) if h.settled => Tally {
-                live: 1,
-                held: 1,
-                held_active: one(h.active),
-                held_reported: one(h.active && h.reported),
-                legacy: open.legacy,
-                ..Tally::default()
-            },
-            Some(h) => Tally {
-                live: 1,
-                active: one(h.active),
-                reported: one(h.active && h.reported),
-                legacy: open.legacy,
-                ..Tally::default()
-            },
-        }
-    }
-
     /// Add another process's entry.
     pub fn add(&mut self, other: &Tally) {
         self.live += other.live;
-        self.active += other.active;
+        self.in_use += other.in_use;
+        self.away += other.away;
         self.held += other.held;
-        self.held_active += other.held_active;
         self.reported += other.reported;
-        self.held_reported += other.held_reported;
         self.legacy += other.legacy;
     }
 
-    /// A settled hold keeps someone from reading offline, but whether it was
-    /// in use counts only when nothing else is connected anywhere.
-    pub fn counts(&self) -> Counts {
-        let holds_only = self.live == self.held;
-        Counts {
-            live: self.live,
-            active: if holds_only { self.held_active } else { self.active },
-            reported: if holds_only { self.held_reported } else { self.reported },
-            legacy: self.legacy,
-        }
-    }
-
     /// The entry in Redis. What is 0 is left out, but for `l` and `a`.
-    /// `closed_at`, for a settled hold, is when that device closed: the API
-    /// goes by it when it takes people out of voice (leavers.rs).
+    /// `closed_at`, for one that is held, is when it closed: the API goes by it
+    /// when it takes people out of voice.
     pub fn write(&self, now_ms: u64, closed_at: Option<i64>) -> String {
-        let mut out = format!(r#"{{"l":{},"a":{}"#, self.live, self.active);
-        if self.held > 0 {
-            out += &format!(r#","h":{},"ha":{}"#, self.held, self.held_active);
-        }
-        for (key, n) in [("r", self.reported), ("hr", self.held_reported), ("g", self.legacy)] {
+        let mut out = format!(r#"{{"l":{},"a":{}"#, self.live, self.in_use);
+        for (key, n) in [("w", self.away), ("h", self.held), ("r", self.reported), ("g", self.legacy)] {
             if n > 0 {
                 out += &format!(r#","{key}":{n}"#);
             }
@@ -167,16 +113,15 @@ impl Tally {
 
     /// An entry and when it was written. `None` when it can't be used.
     pub fn read(text: &str) -> Option<(Tally, i64)> {
-        let [l, a, h, ha, r, hr, g, t] = json::fields(text, ["l", "a", "h", "ha", "r", "hr", "g", "t"])?;
+        let [l, a, w, h, r, g, t] = json::fields(text, ["l", "a", "w", "h", "r", "g", "t"])?;
         let number = |v: Option<&_>| v.and_then(json::number).map(|n| n as i64);
         let or_none = |v: Option<&_>| number(v).unwrap_or(0);
         let tally = Tally {
             live: number(l)?,
-            active: number(a)?,
+            in_use: number(a)?,
+            away: or_none(w),
             held: or_none(h),
-            held_active: or_none(ha),
             reported: or_none(r),
-            held_reported: or_none(hr),
             legacy: or_none(g),
         };
         Some((tally, number(t)?))
@@ -188,7 +133,7 @@ pub const STALE_MS: i64 = 45_000;
 
 /// What the entries of a person add up to: our own as it is in memory, and
 /// every other process's that is fresh.
-pub fn sum<'a>(own: Tally, me: &str, entries: impl IntoIterator<Item = (&'a str, &'a str)>, now_ms: i64) -> Counts {
+pub fn sum<'a>(own: Tally, me: &str, entries: impl IntoIterator<Item = (&'a str, &'a str)>, now_ms: i64) -> Tally {
     let mut all = own;
     for (process, entry) in entries {
         if process != me
@@ -198,7 +143,7 @@ pub fn sum<'a>(own: Tally, me: &str, entries: impl IntoIterator<Item = (&'a str,
             all.add(&tally);
         }
     }
-    all.counts()
+    all
 }
 
 /// The three columns of `users`.
@@ -246,18 +191,18 @@ pub struct Decision {
     pub remember_session: bool,
 }
 
-pub fn decide(row: Row, counts: Counts, o: Occasion) -> Decision {
+pub fn decide(row: Row, all: Tally, o: Occasion) -> Decision {
     let away = row.picked == Status::Idle && row.automatic;
-    let nobody_left = counts.live == 0 && !o.after_server_loss;
-    let only_new_apps =
-        counts.legacy == 0 && (counts.reported > 0 || o.recheck) && !o.after_server_loss && o.settled_in;
+    // An old app that has closed is among `legacy` while it may come back.
+    let nobody_left = all.live == all.held && all.legacy == 0 && !o.after_server_loss;
+    let only_new_apps = all.legacy == 0 && (all.reported > 0 || o.recheck) && !o.after_server_loss && o.settled_in;
     let over = away && !o.partial && (nobody_left || only_new_apps || o.new_legacy_session);
     let picked = if over { Status::Online } else { row.picked };
     let status = if away && !over {
-        // As if they had picked Online, by the devices that say so themselves.
-        effective(Status::Online, counts.live, counts.reported)
+        // As if they had picked Online, and the old apps were all away.
+        effective(Status::Online, all.reported, all.away + all.in_use - all.reported)
     } else {
-        effective(picked, counts.live, counts.active)
+        effective(picked, all.in_use, all.away)
     };
     let there = |status: Status| status.to_others() != Status::Offline;
     Decision {
@@ -281,51 +226,58 @@ pub fn may_set_away(user_agent: Option<&str>) -> bool {
     !(starts("ktor-client") || starts("okhttp/") || ua.starts_with("Mozilla/") && !electron)
 }
 
-/// A device may change between "in use" and "idle" once in this time; what it
-/// says in between waits, and the last word counts.
-pub const WINDOW_MS: u64 = 2000;
-
-#[derive(Debug, Default)]
-pub struct Window {
-    applied: Option<u64>,
-    /// What the device said last, and when that is due.
-    waiting: Option<(bool, u64)>,
+/// What a device says of itself, and since when it counts. More counts at once.
+/// Less has to last for a while first: whoever looks at another app for a
+/// moment, or has no network for some seconds, hasn't gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Said {
+    counts: Activity,
+    /// It says less than what counts, and from then on that will.
+    less: Option<(Activity, u64)>,
 }
 
-impl Window {
-    /// The device says it is in use, or not. Whether that counts at once.
-    pub fn say(&mut self, value: bool, current: bool, now: u64) -> bool {
-        if let Some((waiting, _)) = &mut self.waiting {
-            *waiting = value;
-            return false;
-        }
-        if value == current {
-            return false;
-        }
-        match self.applied.map(|at| at + WINDOW_MS) {
-            Some(due) if due > now => {
-                self.waiting = Some((value, due));
-                false
-            }
-            _ => {
-                self.applied = Some(now);
-                true
-            }
-        }
+impl Said {
+    pub const fn new(activity: Activity) -> Said {
+        Said { counts: activity, less: None }
     }
 
-    /// What has waited long enough and is news.
-    pub fn due(&mut self, current: bool, now: u64) -> Option<bool> {
-        let (value, _) = self.waiting.take_if(|(_, due)| *due <= now)?;
-        if value == current {
-            return None;
+    pub fn counts(&self) -> Activity {
+        self.counts
+    }
+
+    /// The device says something. Whether that changes what counts.
+    pub fn say(&mut self, activity: Activity, now: u64, wait_ms: u64) -> bool {
+        if activity >= self.counts {
+            self.less = None;
+            return std::mem::replace(&mut self.counts, activity) != activity;
         }
-        self.applied = Some(now);
-        Some(value)
+        // What it says again doesn't begin to wait again.
+        if self.less.is_none_or(|(less, _)| less != activity) {
+            self.less = Some((activity, now + wait_ms));
+        }
+        false
+    }
+
+    /// Whether what it said last counts from now on.
+    pub fn is_due(&mut self, now: u64) -> bool {
+        let Some((less, _)) = self.less.take_if(|(_, from)| *from <= now) else { return false };
+        self.counts = less;
+        true
     }
 
     pub fn is_waiting(&self) -> bool {
-        self.waiting.is_some()
+        self.less.is_some()
+    }
+
+    /// Until when a device that closes counts as it does now, if that was
+    /// `until` for one that hadn't said before that it is used less.
+    pub fn counts_until(&self, until: u64) -> u64 {
+        self.less.map_or(until, |(_, from)| from.min(until))
+    }
+
+    /// What it said last, whether or not it counts by now.
+    pub fn last(&self) -> Activity {
+        self.less.map_or(self.counts, |(less, _)| less)
     }
 }
 
@@ -334,164 +286,119 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    fn cases(group: &str, count: usize) -> Vec<Value> {
+    /// What Node made of them: `rust/tools/presence-vectors.mjs`.
+    fn cases(group: &str) -> Vec<Value> {
         let all: Value = serde_json::from_str(include_str!("../tests/vectors/presence.json")).unwrap();
         let cases = all[group].as_array().unwrap().clone();
-        assert_eq!(cases.len(), count, "{group}");
+        assert!(!cases.is_empty());
         cases
     }
     fn int(v: &Value) -> i64 {
         v.as_i64().unwrap()
     }
+    fn ms(v: &Value) -> u64 {
+        v.as_u64().unwrap()
+    }
     fn status(v: &Value) -> Status {
         Status::parse(v.as_str().unwrap()).unwrap()
     }
     fn tally(v: &Value) -> Tally {
-        Tally {
-            live: int(&v["l"]),
-            active: int(&v["a"]),
-            held: int(&v["h"]),
-            held_active: int(&v["ha"]),
-            reported: int(&v["r"]),
-            held_reported: int(&v["hr"]),
-            legacy: int(&v["g"]),
-        }
+        let [live, in_use, away, held, reported, legacy] = [0, 1, 2, 3, 4, 5].map(|i| int(&v[i]));
+        Tally { live, in_use, away, held, reported, legacy }
     }
-    fn counts(v: &Value) -> Counts {
-        Counts {
-            live: int(&v["live"]),
-            active: int(&v["active"]),
-            reported: int(&v["reported"]),
-            legacy: int(&v["legacy"]),
+    fn row(v: &Value) -> Row {
+        Row { status: status(&v[0]), picked: status(&v[1]), automatic: v[2] == true }
+    }
+    fn activity(v: &Value) -> Activity {
+        match v.as_str().unwrap() {
+            "active" => Activity::InUse,
+            "away" => Activity::Away,
+            _ => Activity::Absent,
         }
     }
 
     #[test]
-    fn status_and_counts_are_the_apis() {
-        for c in cases("effectiveStatus", 24) {
-            assert_eq!(effective(status(&c["chosen"]), int(&c["live"]), int(&c["active"])), status(&c["expect"]), "{c}");
+    fn a_status_is_the_apis() {
+        for c in cases("effective") {
+            assert_eq!(effective(status(&c[0]), int(&c[1]), int(&c[2])), status(&c[3]), "{c}");
         }
-        for c in cases("reduceTally", 15) {
-            assert_eq!(tally(&c["tally"]).counts(), counts(&c["expect"]), "{c}");
+        for c in cases("shown") {
+            let row = Row { status: Status::Online, picked: status(&c[0]), automatic: c[1] == true };
+            assert_eq!(row.shown_pick(), status(&c[2]), "{c}");
         }
-        for c in cases("shownChosenStatus", 8) {
-            let auto = c["auto"] == true;
-            let row = Row { status: Status::Online, picked: status(&c["chosen"]), automatic: auto };
-            assert_eq!(status(&c["expect"]), row.shown_pick(), "{c}");
-        }
-        for c in cases("userAgent", 18) {
-            assert_eq!(c["legacyAutoAway"], may_set_away(c["userAgent"].as_str()), "{c}");
+        for c in cases("agents") {
+            assert_eq!(c[1], may_set_away(c[0].as_str()), "{c}");
         }
     }
 
     #[test]
     fn entries_are_the_apis() {
-        for c in cases("serializeEntry", 9) {
-            assert_eq!(c["expect"], tally(&c["tally"]).write(c["now"].as_u64().unwrap(), None), "{c}");
+        for c in cases("written") {
+            let (counts, text) = (tally(&c[0]), c[1].as_str().unwrap());
+            let (read, at) = Tally::read(text).unwrap();
+            assert_eq!(read, counts, "{c}");
+            assert_eq!(counts.write(at as u64, None), text);
         }
-        for c in cases("parseEntry", 24) {
-            if c["note"] == "fractions are accepted as numbers" {
-                continue; // nobody writes any
-            }
-            let want = c["expect"].as_object().map(|_| (tally(&c["expect"]), int(&c["expect"]["t"])));
-            assert_eq!(Tally::read(c["raw"].as_str().unwrap()), want, "{c}");
+        for c in cases("read") {
+            let want = c[1].as_array().map(|_| (tally(&c[1]), int(&c[2])));
+            assert_eq!(Tally::read(c[0].as_str().unwrap()), want, "{c}");
         }
-        for c in cases("entryRoundTrip", 16) {
-            let wire = tally(&c["tally"]).write(c["now"].as_u64().unwrap(), None);
-            assert_eq!(c["wire"], wire);
-            let (read, at) = Tally::read(&wire).unwrap();
-            assert_eq!((read, at), (tally(&c["parsed"]), int(&c["parsed"]["t"])));
-            assert_eq!(read.counts(), counts(&c["summary"]), "{c}");
+        for c in cases("sums") {
+            let entries = c[1].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), v.as_str().unwrap()));
+            assert_eq!(sum(tally(&c[0]), "me", entries, 1_800_000_000_000), tally(&c[2]), "{c}");
         }
     }
 
     #[test]
-    fn a_settled_hold_says_when_the_device_closed() {
-        let hold = |settled| Some(Hold { active: true, reported: true, settled });
-        let entry = |hold| Tally::own(Counts::default(), hold).write(9, Some(4));
-        assert_eq!(entry(hold(true)), r#"{"l":1,"a":0,"h":1,"ha":1,"hr":1,"c":4,"t":9}"#);
-        assert_eq!(entry(hold(false)), r#"{"l":1,"a":1,"r":1,"t":9}"#);
-        assert_eq!(Tally::read(&entry(hold(true))), Some((Tally::own(Counts::default(), hold(true)), 9)));
-    }
-
-    #[test]
-    fn devices_add_up_as_in_the_api() {
-        for c in cases("ownEntry", 12) {
-            let hold = c["hold"].as_object().map(|h| Hold {
-                active: h["active"] == true,
-                reported: h["reported"] == true,
-                settled: h["settled"] == true,
-            });
-            let own = Tally::own(counts(&c["sockets"]), hold);
-            let field = (own.live > 0).then(|| own.write(c["now"].as_u64().unwrap(), None));
-            assert_eq!(field.as_deref(), c["expectField"].as_str(), "{c}");
-            assert_eq!(own.counts(), counts(&c["expectSummary"]), "{c}");
-        }
-        for c in cases("clusterSum", 9) {
-            let others = c["otherFields"].as_object().unwrap();
-            let others = others.iter().map(|(k, v)| (k.as_str(), v.as_str().unwrap()));
-            let own = Tally::own(counts(&c["sockets"]), None);
-            assert_eq!(int(&c["staleMs"]), STALE_MS);
-            assert_eq!(sum(own, "me", others, int(&c["now"])), counts(&c["expectSummary"]), "{c}");
-        }
+    fn an_entry_says_when_their_last_device_closed() {
+        let left = Tally { live: 1, held: 1, ..Tally::default() };
+        assert_eq!(left.write(9, Some(4)), r#"{"l":1,"a":0,"h":1,"c":4,"t":9}"#);
+        assert_eq!(Tally::read(&left.write(9, Some(4))), Some((left, 9)));
+        let here = Tally { live: 1, ..Tally::default() };
+        assert_eq!(here.write(9, Some(4)), r#"{"l":1,"a":0,"t":9}"#);
     }
 
     #[test]
     fn decides_as_the_api_does() {
-        for c in cases("recompute", 41) {
-            let flag = |of: &str, name: &str| c[of][name] == true;
-            let row = Row { status: status(&c["row"]["status"]), picked: status(&c["row"]["chosen"]), automatic: flag("row", "auto") };
+        for c in cases("decided") {
+            let flag = |name: &str| c[2].as_array().unwrap().iter().any(|f| f == name);
             let occasion = Occasion {
-                after_server_loss: flag("opts", "afterServerLoss"),
-                recheck: flag("opts", "recheck"),
-                new_legacy_session: flag("opts", "legacyIdentified") || flag("ctx", "pendingLegacy"),
-                partial: flag("view", "partial"),
-                settled_in: flag("ctx", "bootGraceOver"),
+                after_server_loss: flag("afterServerLoss"),
+                recheck: flag("recheck"),
+                new_legacy_session: flag("newLegacySession"),
+                partial: flag("partial"),
+                settled_in: flag("settledIn"),
             };
-            let d = decide(row, counts(&c["view"]), occasion);
-            let want = &c["expect"];
-            let new = Row { status: status(&want["status"]), picked: status(&want["chosen"]), automatic: want["auto"] == true };
-            assert_eq!(d.row, new, "{c}");
-            assert_eq!(d.write, new != row, "{c}");
-            assert_eq!((d.stamp, d.recheck), (want["stamped"] == true, want["armedRecheck"] == true), "{c}");
-            assert_eq!(d.remember_session, want["pendingLegacy"] == true, "{c}");
-            assert_eq!(status(&want["returned"]), d.row.status);
-            // What Node announces is what others and the person are shown.
-            for f in want["frames"].as_array().unwrap() {
-                assert_eq!((status(&f["status"]), status(&f["chosen"])), (d.row.status.to_others(), d.row.shown_pick()), "{c}");
-            }
+            let before = row(&c[0]);
+            let d = decide(before, tally(&c[1]), occasion);
+            let what = [(d.stamp, "cameOrWent"), (d.recheck, "lookAgain"), (d.remember_session, "remember")];
+            let what: Vec<_> = what.iter().filter(|(is, _)| *is).map(|(_, name)| *name).collect();
+            assert_eq!((d.row, serde_json::json!(what)), (row(&c[3]), c[4].clone()), "{c}");
+            assert_eq!(d.write, d.row != before, "{c}");
         }
     }
 
     #[test]
-    fn a_devices_changes_are_spaced_out() {
-        for c in cases("op3", 12) {
-            let events = c["events"].as_array().unwrap();
-            let at = |e: &Value| e["ms"].as_u64().unwrap();
-            let closed = events.iter().find(|e| e["value"] == "close").map_or(10_000, at);
-            let mut current = c["startActive"] == true;
-            let mut window = Window::default();
-            let mut applied = Vec::new();
-            for now in 0..closed {
-                if let Some(v) = window.due(current, now) {
-                    current = v;
-                    applied.push((now, v));
+    fn what_a_device_says_counts_when_it_does_in_the_api() {
+        const WAIT: u64 = 100;
+        for c in cases("says") {
+            let mut said = Said::new(activity(&c["first"]));
+            let mut words = c["said"].as_array().unwrap().iter().peekable();
+            let mut counted = Vec::new();
+            let closes = ms(&c["closes"]);
+            for now in 0..=closes {
+                if said.is_due(now) {
+                    counted.push((now, said.counts()));
                 }
-                for e in events.iter().filter(|e| at(e) == now) {
-                    let v = e["value"] == true;
-                    if window.say(v, current, now) {
-                        current = v;
-                        applied.push((now, v));
+                while let Some(word) = words.next_if(|word| ms(&word[0]) == now) {
+                    if said.say(activity(&word[1]), now, WAIT) {
+                        counted.push((now, said.counts()));
                     }
                 }
             }
-            let want: Vec<(u64, bool)> = c["expectApplied"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|a| (a["ms"].as_u64().unwrap(), a["active"] == true))
-                .collect();
-            assert_eq!((applied, current), (want, c["endActive"] == true), "{c}");
+            let want: Vec<_> = c["counted"].as_array().unwrap().iter().map(|w| (ms(&w[0]), activity(&w[1]))).collect();
+            assert_eq!(counted, want, "{c}");
+            assert_eq!((said.counts_until(closes + WAIT), said.last()), (ms(&c["until"]), activity(&c["last"])), "{c}");
         }
     }
 }

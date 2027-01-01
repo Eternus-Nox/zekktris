@@ -5,11 +5,12 @@
 //! made as small as the spot needs: nobody has to prepare a picture first, and
 //! everyone who sees it loads little. A GIF keeps moving, as WebP.
 
+use crate::app::App;
 use crate::image::{Format, Header};
 use crate::media::Made;
 use crate::refusal::{Refusal, bad_request, larger, too_often};
 use crate::request::Cx;
-use crate::store::{DAMAGED, MB, MOST_PIXELS, Stored};
+use crate::store::{DAMAGED, MB, MOST_PIXELS, Sent, Stored};
 use std::time::Duration;
 use zk_core::id::Id;
 use zk_core::limits::Limit;
@@ -39,11 +40,19 @@ const LONGEST_AS_IT_IS: u32 = 4096;
 const LIMIT: Limit = Limit { name: "spot-picture", most: 20, within: Duration::from_secs(600) };
 
 impl Cx {
-    /// Fits the picture that was sent to its spot, and stores it. `what` is how
-    /// people know it ("Avatar"): they get to read why it was refused.
+    /// For the picture that was sent.
     pub async fn spot_picture(&self, me: Id, spot: &Spot, what: &str) -> Result<Stored, Refusal> {
+        let file = self.form(self.uploads.most.min(MOST) * MB).await?.file()?;
+        self.fit(file, spot, what, Some(me)).await
+    }
+}
+
+impl App {
+    /// Fits a picture to its spot, and stores it. `what` is how people know it
+    /// ("Avatar"): they get to read why it was refused. `by`: whose it is. What
+    /// the server does by itself has no limit.
+    pub async fn fit(&self, mut file: Sent, spot: &Spot, what: &str, by: Option<Id>) -> Result<Stored, Refusal> {
         let most = self.uploads.most.min(MOST);
-        let mut file = self.form(most * MB).await?.file()?;
         if file.size > most * MB {
             return Err(larger(&format!("{what} is too large (max {most} MB)")));
         }
@@ -64,9 +73,12 @@ impl Cx {
         if u64::from(width) * u64::from(height) > MOST_PIXELS {
             return Err(bad_request(&format!("{what} has too many pixels ({width}×{height}). Try a smaller one.")));
         }
-        LIMIT.count(&self.redis, &me.to_string()).await.map_err(too_often)?;
+        if let Some(me) = by {
+            LIMIT.count(&self.redis, &me.to_string()).await.map_err(too_often)?;
+        }
 
-        match self.media.fit(file.open().await?, spot, frames > 1, me).await {
+        let by = by.unwrap_or(Id(0));
+        match self.media.fit(file.open().await?, spot, frames > 1, by).await {
             Some(Made::Picture(picture)) => {
                 file.replace(&picture.data).await?;
                 kind = "webp";
@@ -92,6 +104,6 @@ impl Cx {
         // person's own device is nobody's business.
         file.name = format!("{}.{kind}", spot.name);
         file.kind = format!("image/{kind}");
-        self.store(file, me).await
+        self.store(file, by).await
     }
 }

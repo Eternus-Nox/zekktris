@@ -583,9 +583,9 @@ impl Shard {
                     }
                 }
             }
-            Ok(Request::Activity(active)) => {
-                if let Some((id, active)) = conn.session.get().zip(active) {
-                    self.activity(id, active);
+            Ok(Request::Activity(activity)) => {
+                if let Some((id, activity)) = conn.session.get().zip(activity) {
+                    self.activity(id, activity);
                 }
             }
             Ok(Request::Identify(ask)) => return self.sign_in(conn, SignIn::New(ask)),
@@ -818,6 +818,7 @@ async fn write_and_close(stream: TcpStream, answer: Vec<u8>) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use zk_core::status::{Activity, Said};
     use crate::config::Config;
     use crate::guilds::Guilds;
     use crate::health::Step;
@@ -894,7 +895,8 @@ pub mod tests {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let conn = Conn::new(stream, Ipv4Addr::LOCALHOST.into(), false, Rc::default(), 0, u64::MAX);
-            let device = Device { active: true, reports: true, may_set_away: false, phone: false, ios: false };
+            let said = Said::new(Activity::InUse);
+            let device = Device { said, reports: true, may_set_away: false, phone: false, ios: false };
             let session = Session::new(5, 1, "one".into(), conn, device, Snapshot::default());
             shard.hub.borrow_mut().add(session);
             shard.all.guilds.left(1, 5, 7);

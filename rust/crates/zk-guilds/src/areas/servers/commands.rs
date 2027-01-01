@@ -2,7 +2,7 @@
 //! (apps/api/src/services/bots.ts).
 
 use super::for_members;
-use crate::active;
+use crate::works;
 use crate::bots::Door;
 use crate::gates::{Sending, must_be_let_send};
 use crate::mutes::must_not_be_muted;
@@ -21,8 +21,7 @@ row! {
     struct Command { id: Id, bot_id: Id, bot_name: String, name: String, description: String }
 }
 
-/// Of the bots in it that may act: neither they nor whoever they belong to is
-/// banned or gone (apps/api/src/services/botOwner.ts).
+/// Of the bots in it that work.
 macro_rules! commands {
     ($what:literal, $rest:literal) => {
         concat!(
@@ -33,10 +32,8 @@ FROM bot_commands command
 JOIN guild_members member ON member.user_id = command.bot_id AND member.guild_id = $1
 JOIN users bot ON bot.id = command.bot_id
 JOIN users owner ON owner.id = bot.bot_owner_id
-WHERE (command.guild_id = $1 OR command.guild_id IS NULL) AND NOT owner.is_bot AND ",
-            active!("bot"),
-            " AND ",
-            active!("owner"),
+WHERE (command.guild_id = $1 OR command.guild_id IS NULL) AND ",
+            works!(),
             $rest
         )
     };

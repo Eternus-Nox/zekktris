@@ -4,12 +4,13 @@
 use crate::areas::bots::belongs_to;
 use crate::audit::Deed;
 use crate::family::limits;
-use crate::joining::{JOINS, add, arrived, let_in, must_not_be_banned, use_invite};
-use crate::locks::lock;
+use crate::guardians::is_kept_out;
+use crate::joining::{self, JOINS, add, arrived, let_in, must_not_be_banned, use_invite};
+use crate::locks::lock_membership;
 use crate::refusal::{Refusal, bad_request, forbidden, missing_permission, not_found, too_often};
 use crate::request::{Answer, Cx, just_ok, ok};
 use crate::rights::{MANAGE_GUILD, in_server, view};
-use crate::servers::{came, left, remove, server, settle_in};
+use crate::servers::{came, left, server, settle_in};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use zk_app::is_over;
@@ -120,19 +121,20 @@ async fn landing(db: &Connection, me: Id, door: &Door) -> Result<Option<Id>, Fai
 /// `false`: they were in it already.
 async fn join(cx: &Cx, db: &Connection, me: Id, door: &Door, invite: Option<&str>) -> Result<bool, Refusal> {
     let guild = door.guild_id;
+    let refused = |message, what| {
+        let mut about = json!({ "supervisionRestricted": what, "guildId": guild });
+        if let Some(code) = invite {
+            about["inviteCode"] = code.into();
+        }
+        Err(forbidden(message).with(about))
+    };
+    let kept_out = || refused("This server is restricted by your parent", "guild");
     if let Some(limits) = limits(db, &[me]).await?.get(&me) {
-        let refused = |message, what| {
-            let mut about = json!({ "supervisionRestricted": what, "guildId": guild });
-            if let Some(code) = invite {
-                about["inviteCode"] = code.into();
-            }
-            Err(forbidden(message).with(about))
-        };
         if !limits.allow_join_guilds {
             return refused("Joining servers is restricted — connect a guardian to continue", "join_guild");
         }
         if door.kept_out {
-            return refused("This server is restricted by your parent", "guild");
+            return kept_out();
         }
     }
     if door.is_in {
@@ -142,6 +144,10 @@ async fn join(cx: &Cx, db: &Connection, me: Id, door: &Door, invite: Option<&str
     let turn = AT_ONCE.acquire().await;
     let tx = cx.db.begin().await?;
     must_not_be_banned(&tx, guild, me, "You are banned from this guild").await?;
+    // Since a moment ago. If only now, they are in first, and then taken out.
+    if is_kept_out(&tx, me, guild).await? {
+        return kept_out();
+    }
     // Nobody comes in with it, so nobody counts as one of too many.
     if door.over {
         return Err(not_found("Invite"));
@@ -249,7 +255,7 @@ pub async fn bring_a_bot(cx: &Cx, me: Id) -> Answer {
     }
     let tx = cx.db.begin().await?;
     // Banning its owner takes the bot along: it can't come in behind that.
-    lock(&tx, &format!("member:{guild}"), me).await?;
+    lock_membership(&tx, guild, me).await?;
     in_server(&tx, guild, me).await?.ok_or_else(|| missing_permission(&["MANAGE_GUILD"]))?;
     // Whoever may manage the server may not undo what those did who may ban.
     must_not_be_banned(&tx, guild, bot, "This bot is banned from this server").await?;
@@ -280,11 +286,44 @@ pub async fn leave(cx: &Cx, me: Id) -> Answer {
         return Err(bad_request("Owners cannot leave; transfer ownership or delete the guild first"));
     }
     let tx = cx.db.begin().await?;
-    if !remove(&tx, guild, me).await? {
+    if !joining::leave(cx, &tx, guild, me).await? {
         return Err(not_found("Membership"));
     }
-    Deed { guild, by: Some(me), what: "member.leave", to: ("member", Some(me)), changes: Value::Null }.note(cx, &tx).await?;
     tx.commit().await?;
     left(&cx.app(), &db, guild, me).await?;
     just_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zk_app::scene::Scene;
+
+    /// 8901 is the child of 8902. Anybody can come into 8903, also with an
+    /// invite, whose code is a number.
+    #[tokio::test]
+    async fn no_child_comes_in_behind_a_block() {
+        const GONE: [&str; 2] = ["DELETE FROM guilds WHERE id = 8903", "DELETE FROM users WHERE id IN (8901, 8902)"];
+        const THERE: [&str; 5] = [
+            "INSERT INTO users (id, email, username, display_name, password_hash) SELECT n, n || '@x', 'u' || n, 'u', 'x' FROM generate_series(8901, 8902) n",
+            "INSERT INTO parent_child_links (parent_id, child_id, status) VALUES (8902, 8901, 'active')",
+            "INSERT INTO child_restrictions (child_id, allow_join_guilds) VALUES (8901, true)",
+            "INSERT INTO guilds (id, name, owner_id, discoverable) VALUES (8903, 'g', 8902, true)",
+            "INSERT INTO invites (code, guild_id, channel_id) VALUES ('8904', 8903, 1)",
+        ];
+        const BLOCK: [&str; 2] = ["SELECT pg_advisory_xact_lock(hashtextextended('member:8903:8901', 0))", "INSERT INTO child_blocked_guilds (guild_id, child_id) VALUES (8903, 8901)"];
+        for with_invite in [true, false] {
+            let Some(scene) = Scene::with(&GONE, &THERE).await else { return };
+            JOINS.forget(&scene.app.redis, "8901").await;
+            let cx = scene.asked(&[("code", Id(8904)), ("guildId", Id(8903))], &Value::Null);
+            let told = if with_invite { scene.meanwhile(&BLOCK, by_invite(&cx, Id(8901))).await } else { scene.meanwhile(&BLOCK, without_invite(&cx, Id(8901))).await };
+            let mut about = json!({ "supervisionRestricted": "guild", "guildId": "8903" });
+            if with_invite {
+                about["inviteCode"] = "8904".into();
+            }
+            assert_eq!(told.err(), Some(forbidden("This server is restricted by your parent").with(about)));
+            assert!(!scene.other.any(&Query { name: "test", sql: "SELECT 1 FROM guild_members WHERE guild_id = 8903" }, []).await.unwrap());
+            scene.ends().await;
+        }
+    }
 }

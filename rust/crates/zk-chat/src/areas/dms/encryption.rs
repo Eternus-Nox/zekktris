@@ -11,6 +11,7 @@ use crate::request::{Answer, Cx, just_ok, ok};
 use crate::rules::{Given, Notes, pattern};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
+use zk_app::secrets::same;
 use zk_core::bus::Audience;
 use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
@@ -48,12 +49,6 @@ impl Encryption {
     fn is_verified_by(&self, verifier: &str) -> bool {
         self.verifier.as_deref().is_some_and(|ours| same(ours, verifier))
     }
-}
-
-/// Takes as long for two that differ in the first character as for two that
-/// differ in the last one.
-fn same(a: &str, b: &str) -> bool {
-    aws_lc_rs::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
 }
 
 fn hash_of(proof: &str) -> String {

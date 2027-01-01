@@ -2,10 +2,11 @@
 //! there is one thing after the other.
 
 use crate::app::App;
-use crate::request::Cx;
+use crate::request::{Answer, Cx};
+use crate::routes::Route;
 use crate::upload::Upload;
-use hyper::header::CONTENT_TYPE;
-use serde_json::Value;
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::join;
@@ -57,6 +58,26 @@ impl Scene {
         let head = hyper::Request::post("/").header(CONTENT_TYPE, "application/json").body(()).unwrap().into_parts().0;
         let names = names.iter().map(|(name, id)| (*name, id.to_string())).collect();
         Cx::new(self.app.clone(), head, names, Upload::read(body.to_string().into()))
+    }
+
+    /// What the apps of somebody who is signed in send along.
+    pub fn token_of(&self, who: Id) -> String {
+        let access = json!(self.app.tokens.access(who, who));
+        format!("Bearer {}", access["accessToken"].as_str().expect("a token"))
+    }
+
+    /// Somebody asks a route, or nobody does, with `named` for each name in its
+    /// path.
+    pub async fn ask(&self, route: &Route, who: Option<Id>, named: &str) -> Answer {
+        let parts = || route.path.split('/').map(|part| part.strip_prefix(':').ok_or(part));
+        let path: Vec<&str> = parts().map(|part| part.map_or_else(|word| word, |_| named)).collect();
+        let mut request = hyper::Request::builder().method(route.method.clone()).uri(path.join("/"));
+        if let Some(who) = who {
+            request = request.header(AUTHORIZATION, self.token_of(who));
+        }
+        let head = request.body(()).expect("nothing odd in it").into_parts().0;
+        let cx = Cx::new(self.app.clone(), head, parts().flatten().map(|name| (name, named.to_owned())).collect(), Upload::none());
+        route.run.expect("not left to node")(&cx).await
     }
 
     /// `them`, while somebody else has already done `first`, and saves it only

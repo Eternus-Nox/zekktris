@@ -19,7 +19,7 @@ use zk_core::db::{Connection, Failed, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::{hex, js, random, row};
 
-pub const ROUTES: &[Route] = routes![
+pub static ROUTES: &[Route] = routes![
     GET "/api/v1/users/@me/bots" => person(mine),
     POST "/api/v1/users/@me/bots" => person(make),
     PATCH "/api/v1/users/@me/bots/:id" => person(change),

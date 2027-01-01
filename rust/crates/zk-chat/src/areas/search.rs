@@ -6,16 +6,16 @@ use crate::refusal::{Refusal, not_found};
 use crate::request::{Answer, Cx, ok_with};
 use crate::rights::{READ_MESSAGE_HISTORY, readable, view};
 use crate::routes::{Route, routes};
-use crate::signin::person;
+use crate::signin::account;
 use crate::{stored_messages, there};
 use zk_core::db::{Connection, Param, Query, Type};
 use zk_core::id::Id;
 use zk_core::js;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/channels/:channelId/messages/search" => person(in_a_channel),
-    GET "/api/v1/guilds/:guildId/messages/search" => person(in_a_server),
-    GET "/api/v1/users/@me/dms/search" => person(in_dms),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/channels/:channelId/messages/search" => account(in_a_channel),
+    GET "/api/v1/guilds/:guildId/messages/search" => account(in_a_server),
+    GET "/api/v1/users/@me/dms/search" => account(in_dms),
 ];
 
 /// Where (`$1`), between which ids (`$2` and `$3`), by whom (`$4`), and with

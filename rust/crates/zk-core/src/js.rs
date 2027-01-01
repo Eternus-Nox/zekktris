@@ -80,6 +80,11 @@ pub fn decode_component(text: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Of something in an address, which an app may have escaped twice.
+pub fn decoded_again(text: String) -> String {
+    decode_component(&text).unwrap_or(text)
+}
+
 /// The names and values of a query (what stands behind the `?`), as Hono reads
 /// them: what isn't an escape stays as it is.
 pub fn query(text: &str) -> Vec<(String, String)> {

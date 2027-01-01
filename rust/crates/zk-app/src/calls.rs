@@ -75,14 +75,23 @@ const WITH_THEIR_BOTS: Query = Query { name: "somebody and their bots", sql: "SE
 const OUT_OF_ALL_CALLS: Query = Query { name: "out of all calls", sql: out_of_calls!("WHERE v.user_id = $1") };
 const OFF_ALL_STAGES: Query = Query { name: "off all stages", sql: off_stages!("WHERE c.id = s.channel_id AND s.user_id = $1") };
 
+/// Somebody, and whoever sees the stages is told. `and_out`: LiveKit may still
+/// have them.
+pub async fn off_all_stages(app: &Arc<App>, db: &Connection, who: Id, and_out: bool) -> Result<(), Failed> {
+    let off: Vec<Seat> = db.all(&OFF_ALL_STAGES, [(&who, Type::INT8)]).await?;
+    look_after(app, &off);
+    if and_out {
+        hang_up(app, off.clone());
+    }
+    leave_stages(app, db, off).await
+}
+
 /// Somebody who may not speak any more anywhere, and their bots.
 pub async fn silence(app: &Arc<App>, who: Id) -> Result<(), Failed> {
     let db = app.db.connection().await?;
     let them: Vec<Id> = db.all(&WITH_THEIR_BOTS, [(&who, Type::INT8)]).await?;
     for one in them {
-        let off: Vec<Seat> = db.all(&OFF_ALL_STAGES, [(&one, Type::INT8)]).await?;
-        shut_out(app, off.clone());
-        leave_stages(app, &db, off).await?;
+        off_all_stages(app, &db, one, true).await?;
         let seat: Option<Seat> = db.one(&OUT_OF_ALL_CALLS, [(&one, Type::INT8)]).await?;
         if let Some(seat) = seat {
             shut_out(app, vec![seat]);
@@ -200,11 +209,11 @@ pub fn shut_out(app: &Arc<App>, seats: Vec<Seat>) {
     hang_up(app, seats);
 }
 
-/// The same for one person. Returns when LiveKit has done it: before their app
-/// gets to know that they have left, or are somewhere else now.
-pub async fn put_out(app: &Arc<App>, seat: Seat) {
-    look_after(app, &[seat]);
-    drop_each(app, &[seat]).await;
+/// Returns when LiveKit has done it: before their apps get to know that they
+/// have left, or are somewhere else now.
+pub async fn put_out(app: &Arc<App>, seats: &[Seat]) {
+    look_after(app, seats);
+    drop_each(app, seats).await;
 }
 
 async fn drop_each(app: &Arc<App>, seats: &[Seat]) {
@@ -213,7 +222,7 @@ async fn drop_each(app: &Arc<App>, seats: &[Seat]) {
         async move {
             let Some(livekit) = &app.livekit else { return };
             if let Err(why) = livekit.remove(&room(seat.guild_id, seat.channel_id), seat.user_id).await {
-                log!(Warn, "livekit removeParticipant failed (best-effort)", userId = seat.user_id, channelId = seat.channel_id, err = why);
+                log!(Warn, "livekit removeParticipant failed (best-effort)", userId = seat.user_id, channelId = seat.channel_id, err = why.to_string());
             }
         }
     })

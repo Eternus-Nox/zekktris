@@ -6,7 +6,7 @@ use crate::refusal::{Refusal, bad_request, invalid_credentials, too_often, unaut
 use crate::{passwords, second_factor};
 use serde_json::json;
 use std::time::Duration;
-use zk_core::db::{Query, Type};
+use zk_core::db::{Failed, Query, Type};
 use zk_core::id::Id;
 use zk_core::limits::Limit;
 use zk_core::row;
@@ -34,13 +34,18 @@ pub async fn password_of(app: &App, who: Id, password: &str) -> Result<String, R
 
 const HAS_FACTOR: Query = Query { name: "has somebody a second factor", sql: "SELECT 1 FROM users WHERE id = $1 AND totp_enabled" };
 
-/// Their password, and a code of the second factor if they have one. Whoever has
-/// the password wrong doesn't hear whether they do.
-pub async fn password_and_code(app: &App, who: Id, password: &str, code: Option<&str>) -> Result<(), Refusal> {
-    password_of(app, who, password).await?;
-    if !app.db.any(&HAS_FACTOR, [(&who, Type::INT8)]).await? {
-        return Ok(());
+pub async fn has_factor(app: &App, who: Id) -> Result<bool, Failed> {
+    app.db.any(&HAS_FACTOR, [(&who, Type::INT8)]).await
+}
+
+/// What is kept of their password, if it is the one, and so is a code of the
+/// second factor if they have one. Whoever has the password wrong doesn't hear
+/// whether they do.
+pub async fn password_and_code(app: &App, who: Id, password: &str, code: Option<&str>) -> Result<String, Refusal> {
+    let kept = password_of(app, who, password).await?;
+    if !has_factor(app, who).await? {
+        return Ok(kept);
     }
     let code = code.ok_or_else(|| bad_request("A two-factor code is required").with(json!({ "requires2FA": true })))?;
-    if second_factor::fits(app, who, code).await? { Ok(()) } else { Err(invalid_credentials()) }
+    if second_factor::fits(app, who, code).await? { Ok(kept) } else { Err(invalid_credentials()) }
 }

@@ -6,6 +6,7 @@ use crate::people::{PublicUser, people};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use zk_core::bus::Audience;
 use zk_core::db::{Connection, Failed, Millis};
 use zk_core::id::Id;
 use zk_core::row;
@@ -14,11 +15,11 @@ row! {
     #[derive(Debug, Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct StoredEvent {
-        id: Id,
+        pub id: Id,
         pub guild_id: Id,
         #[serde(skip)]
         creator_id: Option<Id>,
-        name: String,
+        pub name: String,
         description: Option<String>,
         pub start_at: Millis,
         pub end_at: Option<Millis>,
@@ -77,10 +78,31 @@ impl Event {
     /// Without what whoever asked has answered: each app would take that for
     /// the answer of its own person.
     pub fn for_all(&self) -> Value {
+        self.without(&["myRsvp"])
+    }
+
+    /// For those who have it already: what has changed is the event, not who
+    /// comes.
+    pub fn without_answers(&self) -> Value {
+        self.without(&["myRsvp", "rsvpCounts"])
+    }
+
+    fn without(&self, names: &[&str]) -> Value {
         let mut event = json!(self);
-        event.as_object_mut().and_then(|fields| fields.remove("myRsvp"));
+        if let Some(fields) = event.as_object_mut() {
+            fields.retain(|name, _| !names.contains(&name.as_str()));
+        }
         event
     }
+
+    pub fn audience(&self) -> Audience {
+        audience(self.stored.guild_id, self.stored.location_channel_id)
+    }
+}
+
+/// Whoever sees the channel it is in, or all of the server.
+pub fn audience(guild: Id, channel: Option<Id>) -> Audience {
+    channel.map_or(Audience::Guild { guild_id: guild }, |channel| Audience::Channel { channel_id: channel, guild_id: Some(guild), but_not: None })
 }
 
 #[derive(Debug, Serialize)]

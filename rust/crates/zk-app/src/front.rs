@@ -6,13 +6,14 @@ use crate::here;
 use crate::pass_on::{Missing, Node, for_this_connection_only};
 use crate::proof;
 use crate::request::Cx;
-use crate::routes::Place;
+use crate::routes::{Names, Place};
 use crate::stuck::Unstuck;
 use crate::upload::Upload;
 use bytes::Bytes;
 use http_body_util::{Either, Full};
 use hyper::body::Incoming;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
+use hyper::http::request::Parts;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -42,7 +43,8 @@ const STUCK: Duration = Duration::from_secs(300);
 type Answer = Response<Either<Incoming, Either<Full<Bytes>, Pieces>>>;
 
 pub struct Door {
-    pub node: Node,
+    /// `None`: there is none, and everything is answered here.
+    pub node: Option<Node>,
     /// A proxy is in front of us and says whose request it is.
     pub behind_proxy: bool,
     /// `None`: Node answers everything.
@@ -128,7 +130,14 @@ async fn answer(door: Arc<Door>, peer: IpAddr, mut request: Request<Incoming>) -
     // (apps/api/src/zkServer.ts), and so does scripts/rust.sh.
     if request.uri().path() == "/health/rust" {
         let report = door.app.as_ref().map_or("Everything is passed on to Node\n".into(), |app| app.report());
-        return Response::new(Either::Right(Either::Left(Full::from(report))));
+        let mut answer = Response::new(Either::Right(Either::Left(Full::from(report))));
+        // The comparison with Node (apps/api/twin) waits for what goes on behind an answer.
+        if cfg!(feature = "stand-in")
+            && let Some(app) = &door.app
+        {
+            answer.headers_mut().insert("x-under-way", app.tasks.under_way().into());
+        }
+        return answer;
     }
     let address = address(request.headers(), peer, door.behind_proxy);
     // Before ours go in: `Connection` could name those too, and Node would
@@ -138,6 +147,11 @@ async fn answer(door: Arc<Door>, peer: IpAddr, mut request: Request<Incoming>) -
     give_id(request.headers_mut());
     let (head, body) = request.into_parts();
     let mut body = Upload::new(body);
+    let node = match (&door.node, &door.app) {
+        (Some(node), _) => node,
+        (None, Some(app)) => return only_here(app, head, body).await,
+        (None, None) => return nobody_there(),
+    };
     let mut failed = None;
     let counted = Counted::default();
     if let Some(app) = &door.app
@@ -148,7 +162,7 @@ async fn answer(door: Arc<Door>, peer: IpAddr, mut request: Request<Incoming>) -
             let ours = || here::read(place, cx(Upload::none()), &counted);
             let nodes = || async {
                 counted.take_back(&app.redis).await;
-                door.node.ask(head.clone(), Upload::none()).await.ok()
+                node.ask(head.clone(), Upload::none()).await.ok()
             };
             let answer = match ours().await {
                 Ok(answer) => proof::proven(place, &head, answer, ours, nodes).await,
@@ -168,7 +182,7 @@ async fn answer(door: Arc<Door>, peer: IpAddr, mut request: Request<Incoming>) -
     if let Some(app) = &door.app {
         counted.take_back(&app.redis).await;
     }
-    match door.node.ask(head, body).await {
+    match node.ask(head, body).await {
         Ok(answer) => {
             if let Some((place, why)) = failed
                 && !answer.status().is_server_error()
@@ -182,12 +196,24 @@ async fn answer(door: Arc<Door>, peer: IpAddr, mut request: Request<Incoming>) -
             if let Missing::Node(why) = why {
                 log!(Error, "node did not answer", err = why);
             }
-            // What Caddy says when nobody is there. The apps know it.
-            let mut answer = Response::new(Either::Right(Either::Left(Full::default())));
-            *answer.status_mut() = StatusCode::BAD_GATEWAY;
-            answer
+            nobody_there()
         }
     }
+}
+
+async fn only_here(app: &Arc<App>, head: Parts, body: Upload) -> Answer {
+    let cx = |names, body| Cx::new(app.clone(), head.clone(), names, body);
+    match app.only_route(&head, &body) {
+        Ok((place, names)) => from_here(place, here::at_last(place, cx(names, body)).await),
+        Err(why) => here::refused(&cx(Names::new(), body), why).map(Either::Right),
+    }
+}
+
+/// What Caddy says when nobody is there. The apps know it.
+fn nobody_there() -> Answer {
+    let mut answer = Response::new(Either::Right(Either::Left(Full::default())));
+    *answer.status_mut() = StatusCode::BAD_GATEWAY;
+    answer
 }
 
 /// In the comparison with Node (apps/api/twin) it says so, too: a trial shows
@@ -231,6 +257,9 @@ fn address(headers: &HeaderMap, peer: IpAddr, behind_proxy: bool) -> HeaderValue
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::{self, MOST_FROM_ONE_ADDRESS, MOST_FROM_STRANGERS, ok_with};
+    use crate::routes::{Route, routes};
+    use crate::signin::anyone;
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::sync::{mpsc, oneshot};
@@ -262,7 +291,7 @@ mod tests {
             }
         });
         let (stop, stopping) = oneshot::channel();
-        let inside = Door { node: Node::new(to), behind_proxy, app: None };
+        let inside = Door { node: Some(Node::new(to)), behind_proxy, app: None };
         let stopped = tokio::spawn(serve(door, inside, async { stopping.await.unwrap_or(()) }, Duration::from_secs(2)));
         Stage { door: address, at_node, stop, stopped }
     }
@@ -488,6 +517,29 @@ mod tests {
         all
     }
 
+    /// Who says nothing, who never comes to the end of what they ask, and who takes
+    /// nothing of the answer.
+    #[tokio::test]
+    async fn nobody_is_waited_for_without_end() {
+        let mut s = stage().await;
+        let (silent, mut slow, mut deaf) = (s.client().await, s.client().await, s.client().await);
+        say(&mut slow, "GET / HTTP/1.1\nHost: a\n").await;
+        say(&mut deaf, "GET / HTTP/1.1\nHost: a\n\n").await;
+        let mut node = s.at_node.recv().await.unwrap();
+        say(&mut node, "HTTP/1.1 200 OK\nContent-Length: 1000000000\n\n").await;
+        // Until nothing more fits in between: with the clock stopped that would count as no time.
+        while timeout(Duration::from_millis(500), node.write_all(&[7; 100_000])).await.is_ok() {}
+        tokio::time::pause();
+        let since = Instant::now();
+        for mut client in [silent, slow] {
+            assert!(timeout(QUIET * 2, client.read_to_end(&mut Vec::new())).await.is_ok());
+            // No sooner than Caddy would.
+            assert!(since.elapsed() > Duration::from_secs(120));
+        }
+        let answers = async { while node.write_all(&[7; 100_000]).await.is_ok() {} };
+        assert!(timeout(STUCK * 2, answers).await.is_ok());
+    }
+
     #[tokio::test]
     async fn node_hears_when_a_client_gives_up() {
         let mut s = stage().await;
@@ -552,6 +604,137 @@ mod tests {
         say(&mut client, "GET / HTTP/1.1\nHost: a\n\n").await;
         let answer = hear(&mut client, "\r\n\r\n").await;
         assert!(answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n") && answer.contains("content-length: 0"), "{answer}");
+    }
+
+    async fn fine(_: &Cx, (): ()) -> request::Answer {
+        ok_with("is", &"fine")
+    }
+    async fn reads(cx: &Cx, (): ()) -> request::Answer {
+        ok_with("is", &cx.body_or_none().await?.maybe_text("is", 1..=10))
+    }
+    async fn sends(cx: &Cx, (): ()) -> request::Answer {
+        ok_with("is", &cx.form(0).await?.text("is"))
+    }
+    async fn panics(_: &Cx, (): ()) -> request::Answer {
+        panic!("as it happens")
+    }
+    const ROUTES: &[Route] = routes![
+        GET "/fine" => anyone(fine),
+        POST "/fine" => anyone(fine),
+        POST "/reads" => anyone(reads),
+        POST "/sends" => anyone(sends),
+        GET "/panics" => anyone(panics),
+        DELETE "/panics" => anyone(panics),
+    ];
+
+    /// Without Node.
+    async fn client_of(app: &Arc<App>) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let door = Door { node: None, behind_proxy: false, app: Some(app.clone()) };
+        tokio::spawn(serve(listener, door, std::future::pending(), Duration::ZERO));
+        client
+    }
+
+    #[tokio::test]
+    async fn without_node_there_is_an_answer_to_everything() {
+        const NOWHERE: (&str, &str) = ("404 Not Found", r#"{"error":{"code":"NOT_FOUND","message":"Not found"}}"#);
+        const BROKEN: (&str, &str) = ("500 Internal Server Error", r#"{"error":{"code":"INTERNAL","message":"Internal server error"}}"#);
+        let Some(app) = App::with_routes(ROUTES) else { return };
+        // All of it on one connection, so each answer has to end where it ends.
+        let mut client = client_of(&app).await;
+        let mut ask = async |asked: &str, (status, body): (&str, &str)| {
+            say(&mut client, &format!("{asked}\n\n").replacen('\n', " HTTP/1.1\nHost: a\n", 1)).await;
+            let answer = hear(&mut client, if body.is_empty() { "\r\n\r\n" } else { body }).await;
+            assert!(answer.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{asked}: {answer}");
+            answer
+        };
+        let fine = ("200 OK", r#"{"is":"fine"}"#);
+        let answer = ask("GET /fine", fine).await;
+        assert!(answer.contains("\r\nx-content-type-options: nosniff\r\n"));
+        // The apps see by it how wrong their own clock is.
+        assert!(answer.contains(" GMT\r\n") && answer.contains("\r\ndate: "), "{answer}");
+        // Node takes as much before the body.
+        ask(&format!("GET /fine\nCookie: {}", "x".repeat(16_000)), fine).await;
+        assert!(ask("HEAD /fine", ("200 OK", "")).await.contains("\r\ncontent-length: 13\r\n"));
+        for asked in ["GET /", "GET /fine/", "GET /f%69ne", "PATCH /fine", "OPTIONS /fine", "POST /nowhere", "GET /health"] {
+            ask(asked, NOWHERE).await;
+        }
+        ask("GET /panics", BROKEN).await;
+        // Without a number of its own it can make no ids.
+        let later = r#"{"error":{"code":"SERVICE_UNAVAILABLE","message":"Nothing can be saved right now. Please try again in a moment."}}"#;
+        ask("POST /fine", ("503 Service Unavailable", later)).await;
+        app.ids.take(600);
+        ask("POST /fine", fine).await;
+        // Some programs for Windows begin with a mark that says which bytes come first.
+        ask("POST /reads\nContent-Length: 16\n\n\u{FEFF}{\"is\":\"fine\"}", fine).await;
+        // Redis is away: nobody else can take the number, and there is no Node to do it.
+        app.ids.run_out();
+        ask("POST /fine", fine).await;
+        ask("DELETE /panics", BROKEN).await;
+        let large = r#"{"error":{"code":"PAYLOAD_TOO_LARGE","message":"Request body too large"}}"#;
+        ask("POST /fine\nContent-Length: 8388609", ("413 Payload Too Large", large)).await;
+    }
+
+    /// Many programs don't say how long it is, and mean no more by it.
+    #[tokio::test]
+    async fn a_body_is_long_once_more_than_a_little_has_come() {
+        let Some(app) = App::with_routes(ROUTES) else { return };
+        app.ids.take(600);
+        let _all = app.from_strangers.try_acquire_many(MOST_FROM_STRANGERS as u32).unwrap();
+        for (length, status) in [(65_536, "200 OK"), (65_537, "429 Too Many Requests")] {
+            let mut client = client_of(&app).await;
+            let body = " ".repeat(length);
+            say(&mut client, &format!("POST /reads HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n{length:x}\n{body}\n0\n\n")).await;
+            let answer = hear(&mut client, "}").await;
+            assert!(answer.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{length}: {answer}");
+        }
+    }
+
+    /// For one that doesn't come to an end, or breaks off, as well.
+    #[tokio::test]
+    async fn a_long_body_has_its_place_for_as_long_as_it_comes() {
+        let Some(app) = App::with_routes(ROUTES) else { return };
+        app.ids.take(600);
+        let begun = async || {
+            let mut client = client_of(&app).await;
+            say(&mut client, &format!("POST /reads HTTP/1.1\nHost: a\nContent-Length: 65538\n\n{}", " ".repeat(65_537))).await;
+            client
+        };
+        let taken = async |places: usize| {
+            let soon = async { while app.from_strangers.available_permits() != MOST_FROM_STRANGERS - places { sleep(Duration::from_millis(1)).await } };
+            assert!(timeout(Duration::from_secs(5), soon).await.is_ok(), "{places}");
+        };
+        let mut slow = Vec::new();
+        for so_many in 1..=MOST_FROM_ONE_ADDRESS {
+            slow.push(begun().await);
+            taken(so_many).await;
+        }
+        assert!(hear(&mut begun().await, "}").await.starts_with("HTTP/1.1 429 "));
+        say(&mut slow[0], " ").await;
+        assert!(hear(&mut slow[0], "}").await.starts_with("HTTP/1.1 200 "));
+        taken(MOST_FROM_ONE_ADDRESS - 1).await;
+        drop(slow);
+        taken(0).await;
+    }
+
+    /// From a train, say.
+    #[tokio::test]
+    async fn a_body_may_take_its_time() {
+        let Some(app) = App::with_routes(ROUTES) else { return };
+        app.ids.take(600);
+        for (minutes, begins, ends) in [
+            (4, "POST /reads HTTP/1.1\nHost: a\nContent-Length: 13\n\n{\"is\":", "\"fine\"}"),
+            (14, "POST /sends HTTP/1.1\nHost: a\nContent-Type: multipart/form-data; boundary=b\nContent-Length: 61\n\n--b\nContent-Disposition: form-data; name=\"is\"\n\nfi", "ne\n--b--"),
+        ] {
+            let mut client = client_of(&app).await;
+            say(&mut client, begins).await;
+            tokio::time::pause();
+            sleep(Duration::from_secs(minutes * 60)).await;
+            tokio::time::resume();
+            say(&mut client, ends).await;
+            assert!(hear(&mut client, "}").await.ends_with(r#"{"is":"fine"}"#));
+        }
     }
 
     #[tokio::test]

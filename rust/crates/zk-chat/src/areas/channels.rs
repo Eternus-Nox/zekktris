@@ -12,7 +12,7 @@ use crate::refusal::{not_found, too_often};
 use crate::request::{Answer, Cx, just_ok, ok, ok_with};
 use crate::rights::{Rights, SEND_MESSAGES, VIEW_CHANNEL, must_be_free_to_talk, place, view};
 use crate::routes::{Route, routes};
-use crate::signin::person;
+use crate::signin::account;
 use crate::channels;
 use serde::Serialize;
 use std::time::Duration;
@@ -22,23 +22,23 @@ use zk_core::id::Id;
 use zk_core::limits::Limit;
 use zk_core::time;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/guilds/:guildId/channels" => person(list),
-    POST "/api/v1/guilds/:guildId/channels" => person(changes::create),
-    PATCH "/api/v1/guilds/:guildId/channels/positions" => person(order::reorder),
-    GET "/api/v1/channels/:channelId" => person(show),
-    PATCH "/api/v1/channels/:channelId" => person(changes::change),
-    DELETE "/api/v1/channels/:channelId" => person(changes::remove),
-    GET "/api/v1/channels/:channelId/permissions" => person(exceptions::all),
-    DELETE "/api/v1/channels/:channelId/permissions" => person(exceptions::remove_all),
-    PUT "/api/v1/channels/:channelId/permissions/:targetId" => person(exceptions::set),
-    DELETE "/api/v1/channels/:channelId/permissions/:targetId" => person(exceptions::remove),
-    GET "/api/v1/channels/:channelId/threads" => person(threads::all),
-    POST "/api/v1/channels/:channelId/archive" => person(threads::archive),
-    POST "/api/v1/channels/:channelId/unarchive" => person(threads::unarchive),
-    POST "/api/v1/channels/:channelId/resolve" => person(threads::resolve),
-    POST "/api/v1/channels/:channelId/unresolve" => person(threads::unresolve),
-    POST "/api/v1/channels/:channelId/typing" => person(typing),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/guilds/:guildId/channels" => account(list),
+    POST "/api/v1/guilds/:guildId/channels" => account(changes::create),
+    PATCH "/api/v1/guilds/:guildId/channels/positions" => account(order::reorder),
+    GET "/api/v1/channels/:channelId" => account(show),
+    PATCH "/api/v1/channels/:channelId" => account(changes::change),
+    DELETE "/api/v1/channels/:channelId" => account(changes::remove),
+    GET "/api/v1/channels/:channelId/permissions" => account(exceptions::all),
+    DELETE "/api/v1/channels/:channelId/permissions" => account(exceptions::remove_all),
+    PUT "/api/v1/channels/:channelId/permissions/:targetId" => account(exceptions::set),
+    DELETE "/api/v1/channels/:channelId/permissions/:targetId" => account(exceptions::remove),
+    GET "/api/v1/channels/:channelId/threads" => account(threads::all),
+    POST "/api/v1/channels/:channelId/archive" => account(threads::archive),
+    POST "/api/v1/channels/:channelId/unarchive" => account(threads::unarchive),
+    POST "/api/v1/channels/:channelId/resolve" => account(threads::resolve),
+    POST "/api/v1/channels/:channelId/unresolve" => account(threads::unresolve),
+    POST "/api/v1/channels/:channelId/typing" => account(typing),
 ];
 
 /// What is set on a category counts for the channels in it.

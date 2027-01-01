@@ -13,7 +13,7 @@ use crate::refusal::{Refusal, not_found};
 use crate::request::{Answer, Cx, ok_with};
 use crate::rights::{ADMINISTRATOR, Rights, VIEW_CHANNEL, in_server, place, view, views};
 use crate::routes::{Route, routes};
-use crate::signin::person;
+use crate::signin::account;
 use crate::stored_events;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -21,18 +21,18 @@ use zk_core::db::{Connection, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/guilds/:guildId/events" => person(list),
-    POST "/api/v1/guilds/:guildId/events" => person(changes::plan),
-    GET "/api/v1/guilds/:guildId/events/:eventId" => person(show),
-    PATCH "/api/v1/guilds/:guildId/events/:eventId" => person(changes::change),
-    POST "/api/v1/guilds/:guildId/events/:eventId/image" => person(changes::show),
-    POST "/api/v1/guilds/:guildId/event-image-uploads" => person(changes::upload),
-    DELETE "/api/v1/guilds/:guildId/events/:eventId" => person(changes::remove),
-    GET "/api/v1/guilds/:guildId/events/:eventId/attendees" => person(answers::all),
-    PUT "/api/v1/guilds/:guildId/events/:eventId/rsvp" => person(answers::give),
-    DELETE "/api/v1/guilds/:guildId/events/:eventId/rsvp" => person(answers::take_back),
-    GET "/api/v1/users/@me/events" => person(mine),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/guilds/:guildId/events" => account(list),
+    POST "/api/v1/guilds/:guildId/events" => account(changes::plan),
+    GET "/api/v1/guilds/:guildId/events/:eventId" => account(show),
+    PATCH "/api/v1/guilds/:guildId/events/:eventId" => account(changes::change),
+    POST "/api/v1/guilds/:guildId/events/:eventId/image" => account(changes::show),
+    POST "/api/v1/guilds/:guildId/event-image-uploads" => account(changes::upload),
+    DELETE "/api/v1/guilds/:guildId/events/:eventId" => account(changes::remove),
+    GET "/api/v1/guilds/:guildId/events/:eventId/attendees" => account(answers::all),
+    PUT "/api/v1/guilds/:guildId/events/:eventId/rsvp" => account(answers::give),
+    DELETE "/api/v1/guilds/:guildId/events/:eventId/rsvp" => account(answers::take_back),
+    GET "/api/v1/users/@me/events" => account(mine),
 ];
 
 const EVENTS: Query = Query {

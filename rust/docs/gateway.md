@@ -97,7 +97,7 @@ does the counting and ticking.
 |---|---|
 | Postgres, writes | `users.status`, `users.last_seen_at`, `messages.delivered_at`, and the "away" that old apps set by themselves (`chosen_status`, `chosen_status_auto`). Never a row with a new id |
 | Postgres, reads | what `READY` needs, who sees what, sign-ins and bans |
-| `zekktris:presence:u:<person>` | how many devices are connected and in use, from every gateway, refreshed every 15 s, stale after 45 s |
+| `zekktris:presence:u:<person>` | how many devices are connected, in use and away, from every gateway, refreshed every 15 s, stale after 45 s |
 | `zekktris:gateway:gone` | people whose last device has been away for 45 s. The API takes them out of calls and stages, and deletes the entry |
 | `zekktris:gateway:achievements` | people who connected. The API looks over their badges |
 | `zekktris:gateway:stats` | numbers for the admin page |
@@ -116,12 +116,25 @@ it two releases.
 ## Who is online
 
 Nobody's app decides that. The status is worked out from what the person picked
-and how many of their devices are connected and in use, on all gateways together,
-and written to `users.status`. Others are told of changes only.
+and what their devices say of themselves, on all gateways together, and written to
+`users.status`. Others are told of changes only.
+
+| A device says | It means |
+|---|---|
+| `{"active":true}`, or nothing at all (very old apps) | it is used, or it is in a call |
+| `{"active":false,"away":true}` | it is on the screen, and nobody has touched it for some minutes |
+| `{"active":false}` | nobody is there: the app is in the background, or the phone is locked |
+
+Offline if none is used or away, whatever was picked. Online was picked: online if
+one is used, else idle. Any other pick is shown as it is. To be connected alone
+counts for nothing: a phone in a pocket is, for hours.
 
 - A gateway writes its own counts **before** it reads those of the others.
-- A closed device counts as in use for 5 s more and as connected for 45 s, so that
-  a change from wifi to mobile isn't seen by anyone.
+- A device that closes, or says less than before, counts as it was for 10 s more, so
+  that nobody sees a change from wifi to mobile or a look at another app. More
+  counts at once.
+- Whether somebody who has lost the connection is still in a call is decided after
+  45 s. Until then their entry says so (`h`). Their status doesn't wait for it.
 - A status that another process announces is never passed on. The person is worked
   out anew from the database.
 - After a crash, people who stay away read as offline after a minute.

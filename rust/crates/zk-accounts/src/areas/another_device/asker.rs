@@ -43,9 +43,10 @@ fn plain(name: &str) -> Option<String> {
 
 fn platform(agent: &str) -> &'static str {
     let agent = agent.to_ascii_lowercase();
-    // The first that fits: our desktop app calls itself Chrome as well.
+    // The first that fits: our desktop app calls itself Chrome as well, and the
+    // one made in Rust names no engine, only itself.
     [
-        ("desktop", &["electron"][..]),
+        ("desktop", &["electron", "zekktris-desktop"][..]),
         ("android", &["android"]),
         ("ios", &["iphone", "ipad", "ipod", "cfnetwork"]),
         ("web", &["mozilla", "chrome", "safari", "firefox"]),
@@ -109,6 +110,7 @@ mod tests {
             ("Zekktris/17 CFNetwork/1568.100.1 Darwin/24.0.0", "ios"),
             ("Mozilla/5.0 (Linux; Android 15) Chrome/130", "android"),
             ("Mozilla/5.0 (X11; Linux) Chrome/130 Electron/33", "desktop"),
+            ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 zekktris-desktop/2.0.0", "desktop"),
             ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", "ios"),
             ("IPAD", "ios"),
             ("iPod", "ios"),

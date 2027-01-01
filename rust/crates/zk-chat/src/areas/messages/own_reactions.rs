@@ -1,7 +1,7 @@
 //! One's own reactions to a message: what comes of them for whoever wrote it,
 //! and a role that may come with them (apps/api/src/services/reactionRoles.ts).
 
-use super::reactions::{Change, decoded_again, must_fit};
+use super::reactions::{Change, must_fit};
 use crate::app::App;
 use crate::badges::look_over_once_a_minute;
 use crate::dms::{mine, must_be_let_write};
@@ -18,7 +18,7 @@ use std::time::Duration;
 use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
 use zk_core::limits::Limit;
-use zk_core::row;
+use zk_core::{js, row};
 
 struct Reaction {
     channel: Id,
@@ -32,7 +32,7 @@ impl Reaction {
         let mut path = cx.path();
         let (channel, message, emoji) = (path.id("channelId"), path.id("messageId"), path.text("emoji", 1..=64));
         path.done()?;
-        Ok(Reaction { channel, message, by, emoji: decoded_again(emoji) })
+        Ok(Reaction { channel, message, by, emoji: js::decoded_again(emoji) })
     }
 
     fn change(&self, place: &Place) -> Change {

@@ -1,7 +1,6 @@
 //! What bots are told, each at the address that its owner gave
 //! (apps/api/src/services/bots.ts).
 
-use crate::active;
 use crate::app::App;
 use crate::rights::who_sees;
 use bytes::Bytes;
@@ -49,17 +48,24 @@ row! {
     struct Listener { id: Id, address: String, secret: String }
 }
 
+/// Whether `bot` works: only as long as its `owner` is a person, and neither of
+/// them is banned or gone (apps/api/src/services/botOwner.ts).
+#[macro_export]
+macro_rules! works {
+    () => {
+        concat!("bot.is_bot AND NOT owner.is_bot AND ", $crate::active!("bot"), " AND ", $crate::active!("owner"))
+    };
+}
+
 const LISTENERS: Query = Query {
     name: "bots that listen",
     sql: concat!(
         "
 SELECT bot.id, bot.bot_event_url AS address, bot.bot_event_secret AS secret
 FROM guild_members member JOIN users bot ON bot.id = member.user_id JOIN users owner ON owner.id = bot.bot_owner_id
-WHERE member.guild_id = $1 AND bot.id <> $2 AND bot.is_bot AND bot.bot_event_url IS NOT NULL AND bot.bot_event_secret IS NOT NULL
-  AND NOT owner.is_bot AND ",
-        active!("bot"),
-        " AND ",
-        active!("owner")
+WHERE member.guild_id = $1 AND NOT EXISTS (SELECT 1 FROM users author WHERE author.id = $2 AND author.is_bot)
+  AND bot.bot_event_url IS NOT NULL AND bot.bot_event_secret IS NOT NULL AND ",
+        works!()
     ),
 };
 

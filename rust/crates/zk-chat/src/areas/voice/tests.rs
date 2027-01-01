@@ -7,7 +7,7 @@ use super::moving::move_somebody;
 use crate::areas::stage;
 use crate::livekit::{self, LiveKit, Passes};
 use crate::request::Answer;
-use crate::signin::SignIn;
+use crate::signin::{Caller, Known};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,7 +54,7 @@ async fn scene(more: &[&'static str]) -> Option<Scene> {
 
 async fn joins(scene: &Scene, who: Id, channel: Id) -> Answer {
     let asked = scene.asked(&[("channelId", channel)], &json!({}));
-    let me = SignIn { who, id: who };
+    let me = Caller { who, by: Known::SignIn(who) };
     if channel == STAGE { stage::join(&asked, me).await } else { join(&asked, me).await }
 }
 

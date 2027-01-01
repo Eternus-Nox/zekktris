@@ -15,7 +15,7 @@ use crate::refusal::{Refusal, forbidden, not_found};
 use crate::request::{Answer, Cx, ok};
 use crate::rights::{CONNECT, Place, VIEW_CHANNEL, must_be_free_to_join, place};
 use crate::servers::end_calls;
-use crate::signin::{SignIn, must_still_be};
+use crate::signin::Caller;
 use crate::speaking::{left_to_one, may_send};
 use serde::Serialize;
 use std::sync::Arc;
@@ -34,8 +34,8 @@ struct Joined<'a> {
     pass: Pass<'a>,
 }
 
-pub async fn join(cx: &Cx, sign_in: SignIn) -> Answer {
-    let (channel, me) = (cx.path_id("channelId")?, sign_in.who);
+pub async fn join(cx: &Cx, caller: Caller) -> Answer {
+    let (channel, me) = (cx.path_id("channelId")?, caller.who);
     let (app, db) = (cx.app(), cx.db.connection().await?);
     let nowhere = || not_found("Voice channel");
     let place = place(&db, channel, me).await?.ok_or_else(nowhere)?;
@@ -60,7 +60,7 @@ pub async fn join(cx: &Cx, sign_in: SignIn) -> Answer {
     }
     cx.publish("VOICE_STATE_UPDATE", &state.audience(), &state);
 
-    let sources = stays_only_if(&app, &db, (channel, place.guild_id), me, may_be_there(&db, channel, &sign_in).await).await?;
+    let sources = stays_only_if(&app, &db, (channel, place.guild_id), me, may_be_there(&db, channel, &caller).await).await?;
     let sources = left_to_one(&db, me, sources).await?;
     let everyone = all_in(&db, channel).await?;
     if let Some(other) = other {
@@ -128,8 +128,8 @@ const IS_QUIET: Query = Query {
 };
 
 /// Whether they still may be in a call, and what they may send there.
-async fn may_be_there(db: &Connection, channel: Id, me: &SignIn) -> Result<Sources, Refusal> {
-    must_still_be(db, me).await?;
+async fn may_be_there(db: &Connection, channel: Id, me: &Caller) -> Result<Sources, Refusal> {
+    me.must_still_be(db).await?;
     let place = place(db, channel, me.who).await?.ok_or_else(|| not_found("Voice channel"))?;
     if place.is_dm() {
         must_be_let_call(db, channel, me.who).await?;

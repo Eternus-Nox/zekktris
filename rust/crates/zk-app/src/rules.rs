@@ -62,6 +62,14 @@ impl Notes {
 /// `None` is a value that isn't there.
 pub type Given = Option<Value>;
 
+/// What nobody has sent keeps to a rule as well, or this is what is wrong with
+/// it.
+pub fn fitting<T>(rule: impl Fn(Given, &mut Notes) -> T, text: &str) -> Result<T, String> {
+    let mut notes = Notes::default();
+    let fits = rule(Some(Value::Text(text.to_owned())), &mut notes);
+    notes.issues.into_iter().next().map_or(Ok(fits), |issue| Err(issue.message))
+}
+
 // ── The kinds ───────────────────────────────────────────────────────────────
 
 /// `None` and a note if it isn't one.
@@ -222,6 +230,30 @@ pub fn whole(within: RangeInclusive<i64>) -> impl Fn(Given, &mut Notes) -> i64 {
     move |value, notes| number(value, notes, &[Least(*within.start()), Most(*within.end())])
 }
 
+/// The same in any way that JavaScript takes for a number: `"7"`, as it stands in
+/// an address, and `true` and `[7]`, too.
+pub fn as_whole(within: RangeInclusive<i64>) -> impl Fn(Given, &mut Notes) -> i64 {
+    let whole = whole(within);
+    move |value, notes| whole(Some(Value::Number(value.as_ref().map_or(f64::NAN, as_number))), notes)
+}
+
+/// `Number(value)`
+fn as_number(value: &Value) -> f64 {
+    match value {
+        Value::Null => 0.0,
+        Value::Flag(flag) => f64::from(u8::from(*flag)),
+        Value::Number(n) => *n,
+        Value::Text(text) => js::number(text),
+        // It is written out first, and then `[true]` is a word.
+        Value::List(items) => match &items[..] {
+            [] => 0.0,
+            [one] if !matches!(one, Value::Flag(_)) => as_number(one),
+            _ => f64::NAN,
+        },
+        Value::Object(_) => f64::NAN,
+    }
+}
+
 pub fn above_0(most: i64) -> impl Fn(Given, &mut Notes) -> i64 {
     move |value, notes| number(value, notes, &[Above(0), Most(most)])
 }
@@ -368,7 +400,7 @@ pub fn new_mail(value: Given, notes: &mut Notes) -> String {
 }
 
 /// As zod knows one.
-fn is_mail(text: &str) -> bool {
+pub fn is_mail(text: &str) -> bool {
     let sign = |b: u8| b.is_ascii_alphanumeric() || b"_'+-".contains(&b);
     let label = |label: &str| label.starts_with(|c: char| c.is_ascii_alphanumeric()) && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     let Some((name, (places, last))) = text.split_once('@').and_then(|(name, place)| Some((name, place.rsplit_once('.')?))) else { return false };
@@ -527,15 +559,6 @@ fn written_flag(value: Given, notes: &mut Notes) -> bool {
     }
 }
 
-/// In any way that JavaScript takes for a number.
-fn written_whole(within: RangeInclusive<i64>) -> impl Fn(Given, &mut Notes) -> i64 {
-    let whole = whole(within);
-    move |value, notes| {
-        let n = if let Some(Value::Text(text)) = value { js::number(&text) } else { f64::NAN };
-        whole(Some(Value::Number(n)), notes)
-    }
-}
-
 // ── Fields ──────────────────────────────────────────────────────────────────
 
 /// The values of an object by their names. Asked for in the order of Node's
@@ -579,7 +602,7 @@ impl Fields {
     fn take(&mut self, name: &str) -> Given {
         let at = self.values.iter().position(|(n, _)| n == name)?;
         self.given += 1;
-        Some(self.values.swap_remove(at).1)
+        Some(self.values.remove(at).1)
     }
 
     pub fn must<T>(&mut self, name: &'static str, rule: impl Fn(Given, &mut Notes) -> T) -> T {
@@ -619,12 +642,21 @@ impl Fields {
     }
     /// A whole number in an address.
     pub fn maybe_number(&mut self, name: &'static str, within: RangeInclusive<i64>) -> Option<i64> {
-        self.maybe(name, written_whole(within))
+        self.maybe(name, as_whole(within))
     }
 
     /// None of those asked for was there.
     pub fn nothing_given(&self) -> bool {
         self.given == 0
+    }
+
+    /// Whatever wasn't asked for isn't to be there. Before `refuse`.
+    pub fn nothing_else(&mut self) {
+        let unknown: Vec<String> = self.values.iter().map(|(name, _)| format!("\"{name}\"")).collect();
+        if !unknown.is_empty() {
+            let keys = if unknown.len() == 1 { "key" } else { "keys" };
+            self.notes.wrong("unrecognized_keys", format!("Unrecognized {keys}: {}", unknown.join(", ")));
+        }
     }
 
     /// The values are fine one by one, but not together.
@@ -687,6 +719,7 @@ mod tests {
             "choice" => given(Some(fields.must("v", choice()))),
             "null_choice" => given(Some(fields.must("v", or_null(choice())))),
             "whole" => given(Some(fields.must("v", whole(1..=100)))),
+            "as_whole" => given(Some(fields.must("v", as_whole(2..=100)))),
             // JS writes it without the zero behind the point.
             "hours" => given(Some(fields.must("v", number_within(1..=168))).map(|hours| if hours.fract() == 0.0 { json!(hours as i64) } else { json!(hours) })),
             "positive" => given(Some(fields.must("v", above_0(100)))),
@@ -710,6 +743,22 @@ mod tests {
                 let (a, b) = fields.must("v", outer);
                 let b = b.map(|b| b.iter().map(|c| json!({ "c": c })).collect::<Vec<_>>());
                 json!({ "v": if let Some(b) = b { json!({ "a": a, "b": b }) } else { json!({ "a": a }) } })
+            }
+            "only" => {
+                let inner = object(|f| {
+                    let c = f.maybe("c", choice());
+                    f.nothing_else();
+                    c.map_or(json!({}), |c| json!({ "c": c }))
+                });
+                let outer = object(|f| {
+                    let (a, b) = (f.must("a", choice()), f.maybe("b", &inner));
+                    f.nothing_else();
+                    if a == "y" {
+                        f.refuse("not y");
+                    }
+                    b.map_or(json!({ "a": a }), |b| json!({ "a": a, "b": b }))
+                });
+                given(Some(fields.must("v", outer)))
             }
             "record" => {
                 let small = |value: Given, notes: &mut Notes| {

@@ -12,9 +12,8 @@ use std::time::Duration;
 use zk_core::bus::{Audience, OwnStatus};
 use zk_core::db::{Connection, Failed, Millis, Query, Type};
 use zk_core::id::Id;
-use zk_core::redis::Reply;
 use zk_core::row;
-use zk_core::status::{Counts, Decision, Occasion, Row, Status, Tally, decide, sum};
+use zk_core::status::{Decision, Occasion, Row, Status, Tally, decide, sum};
 use zk_core::time::ticks_ms;
 
 /// After a start old apps are still on their way back for so long.
@@ -56,10 +55,10 @@ async fn settle(app: &App, who: Id) -> Result<Option<Status>, Failed> {
     for _ in 0..4 {
         let connected = connected(app, who).await;
         let Some(before) = kept(&db, who).await? else { return Ok(None) };
-        let Some(counts) = connected.or((before.picked == Status::Invisible).then_some(Tally::default().counts())) else {
+        let Some(devices) = connected.or((before.picked == Status::Invisible).then(Tally::default)) else {
             return Ok(Some(before.status));
         };
-        let decision = decide(before, counts, Occasion { partial: connected.is_none(), settled_in: ticks_ms() >= ALL_ARE_BACK, ..Occasion::default() });
+        let decision = decide(before, devices, Occasion { partial: connected.is_none(), settled_in: ticks_ms() >= ALL_ARE_BACK, ..Occasion::default() });
         let now = decision.row.status;
         if decision.write && !write(&db, who, before, &decision).await? {
             continue;
@@ -83,11 +82,16 @@ async fn kept(db: &Connection, who: Id) -> Result<Option<Row>, Failed> {
 
 /// By what every program that holds connections says of theirs. `None` if we
 /// couldn't ask.
-async fn connected(app: &App, who: Id) -> Option<Counts> {
-    let entries = app.redis.ask(&["HGETALL", &format!("zekktris:presence:u:{who}")], Duration::from_secs(2)).await.ok()?.array()?;
-    let texts: Vec<String> = entries.into_iter().filter_map(Reply::text).collect();
-    let entries = texts.as_chunks::<2>().0.iter().map(|[program, entry]| (program.as_str(), entry.as_str()));
+async fn connected(app: &App, who: Id) -> Option<Tally> {
+    let entries = entries(app, who).await?;
+    let entries = entries.iter().map(|(program, entry)| (program.as_str(), entry.as_str()));
     Some(sum(Tally::default(), "", entries, Millis::now().0))
+}
+
+/// What each program that holds connections says of somebody's, as it is
+/// written. `None` if we couldn't ask.
+pub async fn entries(app: &App, who: Id) -> Option<Vec<(String, String)>> {
+    app.redis.hash(&format!("zekktris:presence:u:{who}"), Duration::from_secs(2)).await.ok()
 }
 
 async fn write(db: &Connection, who: Id, before: Row, decision: &Decision) -> Result<bool, Failed> {

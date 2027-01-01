@@ -268,7 +268,11 @@ impl Conn {
     /// End it for the client too. A sign-in under way may hold on to it for a
     /// while yet.
     pub fn hang_up(&self) {
-        let _ = socket2::SockRef::from(&self.stream).shutdown(Shutdown::Both);
+        let socket = socket2::SockRef::from(&self.stream);
+        // Not both at once: if the client has ended its side already, a Mac
+        // calls that an error and leaves ours open.
+        let _ = socket.shutdown(Shutdown::Write);
+        let _ = socket.shutdown(Shutdown::Read);
     }
 
     fn list(self: &Rc<Self>, s: &mut Socket) {

@@ -9,14 +9,14 @@ use crate::refusal::too_often;
 use crate::request::{Answer, Cx, Reply, ok_with};
 use crate::routes::{Route, routes};
 use crate::rules;
-use crate::signin::{anyone, person};
+use crate::signin::{account, anyone};
 use hyper::StatusCode;
 use std::time::Duration;
 use zk_core::id::Id;
 use zk_core::limits::Limit;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/unfurl" => person(preview),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/unfurl" => account(preview),
     GET "/api/v1/media-proxy" => anyone(picture),
 ];
 
@@ -34,6 +34,8 @@ async fn preview(cx: &Cx, me: Id) -> Answer {
     let link = query.must("url", rules::url);
     query.done()?;
     PREVIEWS.count(&cx.redis, &me.to_string()).await.map_err(too_often)?;
+    // Somebody else's server may take its time.
+    cx.give_up_turn();
     let preview = match links(&link).first() {
         Some(link) => cx.previews.of(link, false).await,
         None => None,
@@ -53,9 +55,9 @@ async fn picture(cx: &Cx, (): ()) -> Answer {
     let got = match cx.elsewhere.kept(&address) {
         Some(got) => got,
         None => {
-            let whom = Device::of(&cx.head.headers).counted_as();
-            PICTURES.count(&cx.redis, whom.as_deref().unwrap_or("unknown")).await.map_err(too_often)?;
-            cx.elsewhere.fetch(&address).await
+            let whom = Device::of(&cx.head.headers).counted_as().unwrap_or_else(|| "unknown".into());
+            PICTURES.count(&cx.redis, &whom).await.map_err(too_often)?;
+            cx.elsewhere.fetch(&address, &whom).await
         }
     };
     let without = |status| Reply { status, kept: Some(A_WHILE), ..Reply::default() };
@@ -66,4 +68,26 @@ async fn picture(cx: &Cx, (): ()) -> Answer {
         Err(Missing::TooLarge) => without(StatusCode::PAYLOAD_TOO_LARGE),
         Err(Missing::Busy) => Reply { status: StatusCode::SERVICE_UNAVAILABLE, wait: Some(2), ..Reply::default() },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::request::MOST_READS;
+    use crate::signin::{Caller, Known};
+    use crate::upload::Upload;
+
+    /// Many links in one chat, and behind them servers that are slow: the chat
+    /// itself doesn't wait for them.
+    #[tokio::test]
+    async fn whoever_waits_for_a_preview_can_still_read() {
+        let (me, Some(app)) = (Id(1), App::for_tests()) else { return };
+        let head = hyper::Request::get("/?url=http://localhost/").body(()).unwrap().into_parts().0;
+        let cx = Cx::new(app.clone(), head, Vec::new(), Upload::none());
+        cx.caller.set(Caller { who: me, by: Known::SignIn(me) }).ok();
+        cx.wait_for_turn().await.ok().unwrap();
+        assert_eq!(preview(&cx, me).await.ok().unwrap().body, r#"{"embed":null}"#);
+        assert!(app.reads.many_now(me, MOST_READS).is_some());
+    }
 }

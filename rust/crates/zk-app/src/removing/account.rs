@@ -6,6 +6,8 @@ use super::server::{Closed, close, empty_soon};
 use super::{AT_ONCE, take_some};
 use crate::app::App;
 use crate::calls::silence;
+use crate::refusal::{Refusal, bad_request};
+use crate::sessions::Ended;
 use crate::{files, pets, sessions};
 use std::sync::Arc;
 use zk_core::db::{Failed, Millis, Query, Type, despite_deadlocks};
@@ -14,23 +16,32 @@ use zk_core::{hex, random, row};
 
 const OWNS_A_SERVER: Query = Query { name: "owns a server", sql: "SELECT 1 FROM guilds WHERE owner_id = $1 AND deleted_at IS NULL LIMIT 1" };
 
-/// Then they can't go yet: nobody could look after it.
+/// Then they can't go yet: nobody could look after it. `remove` asks once more
+/// at the end.
 pub async fn owns_a_server(app: &App, who: Id) -> Result<bool, Failed> {
     app.db.any(&OWNS_A_SERVER, [(&who, Type::INT8)]).await
 }
 
 /// For good. Whoever asks for it has looked whether it may be.
-pub async fn remove(app: &Arc<App>, who: Id) -> Result<(), Failed> {
+pub async fn remove(app: &Arc<App>, who: Id) -> Result<(), Refusal> {
     empty_old_servers(app, who).await?;
     sessions::end_all(app, who, None).await?;
     silence(app, who).await?;
     let pictures = app.db.all(&PICTURES, [(&who, Type::INT8)]).await?;
     take_out_messages(app, who).await?;
-    despite_deadlocks(|| scrub(app, who)).await?;
+    let since = despite_deadlocks(|| scrub(app, who)).await?.ok_or_else(|| bad_request("This account owns a server by now. Transfer or delete it first."))?;
+    if !since.is_none() {
+        since.tell(app).await;
+    }
     drop_pets(app, who).await;
     files::remove(app, Vec::new(), pictures.into_iter().map(|Picture { url }| url).collect());
     // Until now, the token of a bot that wanted back in still worked.
-    silence(app, who).await
+    silence(app, who).await?;
+    // What was on its way when it began has come in behind us.
+    if let Err(why) = take_out_messages(app, who).await {
+        log!(Warn, "purge: the last messages of an account were not looked for", userId = who, err = why.to_string());
+    }
+    Ok(())
 }
 
 row! {
@@ -190,13 +201,16 @@ const SCRUB: Query = Query {
 UPDATE users SET deleted_at = $2, updated_at = $2, email = $3, email_verified = false, email_proven_at = NULL, password_hash = '', date_of_birth = NULL,
   avatar_url = NULL, banner_url = NULL, bio = NULL, avatar_decoration = NULL, custom_status = NULL, custom_status_emoji = NULL, custom_status_expires_at = NULL,
   last_seen_at = NULL, locale = 'en-US', is_admin = false, is_moderator = false, staff_color = NULL, staff_glow = false, tag_label = NULL, tag_color = NULL,
+  banned_at = NULL, banned_until = NULL,
   totp_secret = NULL, totp_enabled = false, totp_verified_at = NULL, totp_last_step = NULL, bot_token_hash = NULL, bot_event_url = NULL, bot_event_secret = NULL,
   guild_order = NULL, guild_folders = '[]', voice_prefs = '{}', mentions_cleared_message_id = NULL, public_key = NULL
 WHERE id = $1"
     ),
 };
 
-async fn scrub(app: &App, who: Id) -> Result<(), Failed> {
+/// Returns the sessions from after all had been ended. `None` if they have got a
+/// server meanwhile: then nothing is done.
+async fn scrub(app: &App, who: Id) -> Result<Option<Ended>, Failed> {
     let tx = app.db.begin().await?;
     for query in &TIES {
         tx.run(query, [(&who, Type::INT8)]).await?;
@@ -208,11 +222,16 @@ async fn scrub(app: &App, who: Id) -> Result<(), Failed> {
     for query in &TIES {
         tx.run(query, [(&who, Type::INT8)]).await?;
     }
+    if tx.any(&OWNS_A_SERVER, [(&who, Type::INT8)]).await? {
+        return Ok(None);
+    }
+    let since = sessions::end_all_in(&tx, who, None).await?;
     // Nobody can have two accounts with one address. If this one could be
     // foreseen, somebody could take it, and the account couldn't be deleted.
     let address = format!("deleted-{who}-{}@deleted.invalid", hex::of(&random::bytes::<12>()));
     tx.run_long(&SCRUB, [(&who as _, Type::INT8), (&Millis::now(), Type::TIMESTAMPTZ), (&address, Type::TEXT)]).await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(Some(since))
 }
 
 // ── The pets of their chats ─────────────────────────────────────────────────
@@ -324,10 +343,60 @@ FROM users WHERE id = 7801",
         let asks = "INSERT INTO relationships (user_id, target_id, type) VALUES (7802, 7801, 'outgoing_request'), (7801, 7802, 'incoming_request')";
         let both = async { join!(scrub(&scene.app, Id(7801)), scrub(&scene.app, Id(7801))) };
         let (one, other) = scene.meanwhile(&[asks], both).await;
-        one.unwrap();
-        other.unwrap();
+        assert!([one, other].into_iter().all(|since| since.unwrap().unwrap().is_none()));
         let left: Option<Reference> = scene.app.db.one(&LEFT, []).await.unwrap();
         assert_eq!(left.unwrap().place, "zk_goes true true 0");
+        scene.ends().await;
+    }
+
+    const SERVER_GONE: [&str; 2] = ["DELETE FROM guilds WHERE id = 7811", "DELETE FROM users WHERE id IN (7803, 7804)"];
+    const SERVER: [&str; 4] = [
+        "INSERT INTO users (id, username, display_name, email, password_hash) SELECT n, 'zk' || n, 'P', n || '@zk.invalid', 'x' FROM (VALUES (7803), (7804)) people (n)",
+        "INSERT INTO guilds (id, name, owner_id) VALUES (7811, 'g', 7804)",
+        "INSERT INTO channels (id, guild_id, type, name) VALUES (7812, 7811, 'guild_text', 'c')",
+        "INSERT INTO guild_members (guild_id, user_id) VALUES (7811, 7803)",
+    ];
+    const SAYS: &str = "INSERT INTO messages (id, channel_id, author_id, content) VALUES (7831, 7812, 7803, 'late')";
+    const SAID: Query = Query { name: "test", sql: "SELECT 1 FROM messages WHERE id = 7831" };
+
+    /// Their messages are gone by then, and the account is still there.
+    #[tokio::test]
+    async fn what_they_say_before_the_end_goes_too() {
+        let Some(scene) = Scene::with(&SERVER_GONE, &SERVER).await else { return };
+        scene.run(&["BEGIN", "SELECT 1 FROM guild_members WHERE user_id = 7803 FOR UPDATE"]).await;
+        let speaks = async {
+            scene.waited_for().await;
+            scene.run(&[SAYS, "COMMIT"]).await;
+        };
+        join!(remove(&scene.app, Id(7803)), speaks).0.unwrap();
+        assert!(!scene.app.db.any(&SAID, []).await.unwrap());
+        scene.ends().await;
+    }
+
+    const SIGNED_IN: [&str; 2] = [
+        "INSERT INTO users (id, username, display_name, email, password_hash) VALUES (7805, 'zk7805', 'P', '7805@zk.invalid', 'x')",
+        "INSERT INTO sessions (id, user_id, refresh_token_hash, expires_at) VALUES (7821, 7805, 'zk7821', now() + interval '1 day')",
+    ];
+
+    #[tokio::test]
+    async fn a_new_session_is_ended_too() {
+        let Some(scene) = Scene::with(&["DELETE FROM users WHERE id = 7805"], &SIGNED_IN).await else { return };
+        assert!(!scrub(&scene.app, Id(7805)).await.unwrap().unwrap().is_none());
+        assert!(scrub(&scene.app, Id(7805)).await.unwrap().unwrap().is_none());
+        scene.ends().await;
+    }
+
+    const OWNER_GONE: [&str; 2] = ["DELETE FROM guilds WHERE id = 7813", "DELETE FROM users WHERE id = 7806"];
+    const OWNER: &str = "INSERT INTO users (id, username, display_name, email, password_hash) VALUES (7806, 'zk7806', 'P', '7806@zk.invalid', 'x')";
+    const THEIR_SERVER: &str = "INSERT INTO guilds (id, name, owner_id) VALUES (7813, 'g', 7806)";
+    const STAYED: Query = Query { name: "test", sql: "SELECT 1 FROM users WHERE id = 7806 AND deleted_at IS NULL" };
+
+    #[tokio::test]
+    async fn whoever_got_a_server_meanwhile_stays() {
+        let Some(scene) = Scene::with(&OWNER_GONE, &[OWNER]).await else { return };
+        let refused = scene.meanwhile(&[THEIR_SERVER], remove(&scene.app, Id(7806))).await.unwrap_err();
+        assert_eq!(refused.status.as_u16(), 400);
+        assert!(scene.app.db.any(&STAYED, []).await.unwrap());
         scene.ends().await;
     }
 }

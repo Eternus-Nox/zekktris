@@ -8,5 +8,6 @@
 extern crate zk_core;
 
 pub mod areas;
+pub mod jobs;
 
 use zk_app::{addresses, app, badges, changes, family, files, guardians, locks, mail, myself, names, of_me, of_perks, open_to, people, perks, pokes, presence, push, refusal, request, rights, routes, rules, signin, spots, words};

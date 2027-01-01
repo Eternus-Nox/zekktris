@@ -4,8 +4,10 @@
 //! `outgoing_request` and the other `incoming_request`. A block is only in the
 //! row of whoever blocked; the other one has none.
 
+use crate::areas::family::requests::{Yes, blocked_for_them};
 use crate::badges::look_over_once_a_minute;
 use crate::family::limits;
+use crate::guardians::guardians_of;
 use crate::locks::lock;
 use crate::people::{must_exist, must_still_be_there, name_of};
 use crate::pokes;
@@ -102,16 +104,25 @@ pub async fn ask(cx: &Cx, me: Id) -> Answer {
         return Err(bad_request("You can't add yourself"));
     }
     must_be_let_add_friends(&db, me, other).await?;
-    ok_with("type", &ask_or_accept(cx, me, other).await?)
+    ok_with("type", &ask_or_accept(cx, me, other, None).await?)
 }
 
 /// What is between the two afterwards. It doesn't ask whether `me` may: that is
-/// their own affair, or a guardian has said yes to it.
-pub async fn ask_or_accept(cx: &Cx, me: Id, other: Id) -> Result<String, Refusal> {
+/// their own affair, or a guardian says yes to it with this.
+pub async fn ask_or_accept(cx: &Cx, me: Id, other: Id, yes: Option<&Yes>) -> Result<String, Refusal> {
     if !cx.db.any(&CAN_ANSWER, [(&other, Type::INT8)]).await? {
         return Err(not_found("User"));
     }
-    let (tx, now) = between(cx, me, other).await?;
+    let (tx, mut now) = between(cx, me, other).await?;
+    if let Some(yes) = yes
+        && now.mine.as_deref() == Some("blocked")
+    {
+        if !yes.unblock {
+            return Err(blocked_for_them());
+        }
+        tx.run(&UNBLOCK, [(&me, Type::INT8), (&other, Type::INT8)]).await?;
+        now.mine = None;
+    }
     let becomes = match (now.mine.as_deref(), now.theirs.as_deref()) {
         (Some("blocked"), _) => return Err(forbidden("Unblock this user before sending a friend request")),
         // Not that they are blocked.
@@ -129,6 +140,9 @@ pub async fn ask_or_accept(cx: &Cx, me: Id, other: Id) -> Result<String, Refusal
         }
     };
     let name = name_of(&tx, me).await?;
+    if let Some(yes) = yes {
+        yes.counts(&tx).await?;
+    }
     tx.commit().await?;
     match now.mine.as_deref() {
         None => tell_of_a_request(cx, me, name, other),
@@ -213,8 +227,13 @@ pub async fn block_for(cx: &Cx, me: Id, other: Id) -> Answer {
 
 const UNBLOCK: Query = Query { name: "unblock", sql: "DELETE FROM relationships WHERE user_id = $1 AND target_id = $2 AND type = 'blocked'" };
 
+/// Whoever a child has blocked stays blocked until a guardian lifts it.
 pub async fn unblock(cx: &Cx, me: Id) -> Answer {
-    unblock_for(cx, me, cx.path_id("targetId")?).await
+    let other = cx.path_id("targetId")?;
+    if !guardians_of(&cx.db.connection().await?, me).await?.is_empty() {
+        return Err(by_guardian("Only your guardian can unblock someone", "unblock"));
+    }
+    unblock_for(cx, me, other).await
 }
 
 pub async fn unblock_for(cx: &Cx, me: Id, other: Id) -> Answer {

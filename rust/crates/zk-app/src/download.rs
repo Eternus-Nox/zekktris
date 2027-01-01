@@ -1,5 +1,5 @@
-//! A file on its way to somebody, in pieces: few of them wait in memory for a
-//! slow connection.
+//! What is large on its way to somebody, in pieces: few of them wait in memory
+//! for a slow connection.
 
 use bytes::Bytes;
 use hyper::body::{Body, Frame, SizeHint};
@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::fs::File;
 use tokio::io::{AsyncRead as _, ReadBuf};
+use tokio::sync::mpsc::Receiver;
 use zk_core::js;
 
 const PIECE: usize = 64 * 1024;
@@ -21,9 +22,11 @@ pub struct Download {
     pub disposition: HeaderValue,
 }
 
-pub struct Pieces {
-    file: File,
-    left: u64,
+pub enum Pieces {
+    Of { file: File, left: u64 },
+    /// Made on the way. An empty one says that this was all: if none comes, who
+    /// made them has given up, and nobody is to take that for the whole.
+    Made { first: Option<Vec<u8>>, others: Receiver<Vec<u8>> },
 }
 
 impl Download {
@@ -34,7 +37,7 @@ impl Download {
         let shown = HeaderValue::from_str(kind).ok().filter(|_| may_be_shown(kind));
         let how = if shown.is_some() { "inline" } else { "attachment" };
         Some(Download {
-            pieces: Pieces { file, left: about.len() },
+            pieces: Pieces::Of { file, left: about.len() },
             kind: shown.unwrap_or(HeaderValue::from_static("application/octet-stream")),
             disposition: HeaderValue::from_str(&format!("{how}; {}", named(name))).ok()?,
         })
@@ -75,27 +78,38 @@ impl Body for Pieces {
     type Error = io::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
-        if self.left == 0 {
+        let (file, left) = match &mut *self {
+            Pieces::Of { file, left } => (file, left),
+            Pieces::Made { first, others } => {
+                let next = if first.is_some() { first.take() } else { ready!(others.poll_recv(cx)) };
+                return Poll::Ready(match next {
+                    Some(end) if end.is_empty() => None,
+                    Some(piece) => Some(Ok(Frame::data(piece.into()))),
+                    None => Some(Err(ErrorKind::UnexpectedEof.into())),
+                });
+            }
+        };
+        if *left == 0 {
             return Poll::Ready(None);
         }
-        let mut piece = vec![0; PIECE.min(usize::try_from(self.left).unwrap_or(PIECE))];
+        let mut piece = vec![0; PIECE.min(usize::try_from(*left).unwrap_or(PIECE))];
         let mut read = ReadBuf::new(&mut piece);
-        ready!(Pin::new(&mut self.file).poll_read(cx, &mut read))?;
+        ready!(Pin::new(file).poll_read(cx, &mut read))?;
         let size = read.filled().len();
         if size == 0 {
             return Poll::Ready(Some(Err(ErrorKind::UnexpectedEof.into())));
         }
         piece.truncate(size);
-        self.left -= size as u64;
+        *left -= size as u64;
         Poll::Ready(Some(Ok(Frame::data(piece.into()))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.left == 0
+        matches!(self, Pieces::Of { left: 0, .. })
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.left)
+        if let Pieces::Of { left, .. } = self { SizeHint::with_exact(*left) } else { SizeHint::default() }
     }
 }
 
@@ -103,6 +117,7 @@ impl Body for Pieces {
 mod tests {
     use super::*;
     use http_body_util::BodyExt as _;
+    use tokio::sync::mpsc;
 
     #[test]
     fn says_what_it_is_called() {
@@ -141,5 +156,20 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(Download::open(&path, "a", "").await.is_none());
         assert!(Download::open(path.parent().unwrap(), "a", "").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn what_is_made_on_the_way_says_when_it_was_all() {
+        for (pieces, whole) in [(&["b", "c", ""][..], Some("abc")), (&[""], Some("a")), (&["b"], None), (&[], None)] {
+            let (out, others) = mpsc::channel(3);
+            for piece in pieces {
+                out.send(Vec::from(*piece)).await.unwrap();
+            }
+            drop(out);
+            let made = Pieces::Made { first: Some(b"a".into()), others };
+            assert!(!made.is_end_stream());
+            assert_eq!(made.size_hint().exact(), None);
+            assert_eq!(made.collect().await.ok().map(|all| all.to_bytes()), whole.map(Bytes::from));
+        }
     }
 }

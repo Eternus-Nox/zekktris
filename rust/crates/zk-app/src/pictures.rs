@@ -8,6 +8,8 @@
 mod check;
 mod elsewhere;
 
+use std::borrow::Cow;
+
 pub use elsewhere::{Elsewhere, Missing, Picture};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
@@ -44,12 +46,20 @@ impl Pictures {
             return None;
         }
         let url = Url::parse(raw).ok().filter(|url| ["http", "https"].contains(&url.scheme()))?;
-        if self.ours.as_ref() == Some(&url.origin()) {
-            let query = url.query().filter(|q| !q.is_empty()).map_or(String::new(), |q| format!("?{q}"));
-            return Some(format!("/{}{query}", url.path().trim_start_matches('/')));
-        }
-        let signature = self.signature(raw);
-        Some(format!("/api/v1/media-proxy?u={}&s={signature}", js::encode_component(raw)))
+        self.behind_our_name(&url).or_else(|| Some(format!("/api/v1/media-proxy?u={}&s={}", js::encode_component(raw), self.signature(raw))))
+    }
+
+    /// What stands behind the server's name, if the address leads here.
+    fn behind_our_name(&self, url: &Url) -> Option<String> {
+        let query = url.query().filter(|q| !q.is_empty()).map_or(String::new(), |q| format!("?{q}"));
+        (self.ours.as_ref() == Some(&url.origin())).then(|| format!("/{}{query}", url.path().trim_start_matches('/')))
+    }
+
+    /// A file of ours is stored by its path, also if somebody has written the whole address. The
+    /// clean-up looks for paths, and whatever it doesn't find it deletes.
+    pub fn stored<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+        let path = Url::parse(raw).ok().and_then(|url| self.behind_our_name(&url)).filter(|path| path.starts_with("/cdn/"));
+        path.map_or(Cow::Borrowed(raw), Cow::Owned)
     }
 
     /// Whether we have given out this address.
@@ -74,11 +84,13 @@ mod tests {
         let all = vectors["addresses"].as_array().unwrap();
         let wrong: Vec<String> = all
             .iter()
-            .map(|pair| (pair[0].as_str().unwrap(), pair[1].as_str().map(str::to_owned)))
-            .filter(|(raw, expected)| pictures.address(raw) != *expected)
-            .map(|(raw, expected)| format!("{raw:?}\n  node {expected:?}\n  here {:?}", pictures.address(raw)))
+            .map(|one| (one[0].as_str().unwrap(), (one[1].as_str().map(str::to_owned), one[2].as_str().unwrap().into())))
+            .map(|(raw, expected)| (raw, expected, (pictures.address(raw), pictures.stored(raw))))
+            .filter(|(_, expected, here)| expected != here)
+            .map(|(raw, expected, here)| format!("{raw:?}\n  node {expected:?}\n  here {here:?}"))
             .collect();
-        assert!(all.len() > 100 && wrong.is_empty(), "{}", wrong.join("\n"));
+        let paths = all.iter().filter(|one| one[0] != one[2]).count();
+        assert!(all.len() > 100 && paths > 5 && wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

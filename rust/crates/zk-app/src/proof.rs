@@ -7,14 +7,14 @@
 
 use crate::download::Pieces;
 use crate::routes::Place;
-use crate::upload::all_of;
 use bytes::Bytes;
-use http_body_util::{Either, Full};
+use http_body_util::{BodyExt as _, Either, Full, Limited};
 use hyper::body::Body;
 use hyper::http::request;
 use hyper::{Response, StatusCode};
 use serde_json::Value;
-use std::sync::Mutex;
+use std::error::Error;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
 use zk_core::time;
@@ -33,7 +33,12 @@ const LARGEST: usize = 8 * 1024 * 1024;
 pub type Answer = Response<Either<Full<Bytes>, Pieces>>;
 
 /// How a route has fared since the start.
-pub struct Standing(Option<Mutex<State>>);
+pub struct Standing {
+    /// Node is asked as well, and has it for a while if it goes wrong too often.
+    /// Without that it is always ours.
+    watched: bool,
+    state: Mutex<State>,
+}
 
 #[derive(Default)]
 struct State {
@@ -51,80 +56,79 @@ struct State {
 }
 
 impl Standing {
-    /// `watched`: or it is always ours, whatever happens.
     pub fn new(watched: bool) -> Standing {
-        Standing(watched.then(Mutex::default))
+        Standing { watched, state: Mutex::default() }
     }
 
-    fn with<T>(&self, look: impl FnOnce(&mut State) -> T) -> Option<T> {
-        self.0.as_ref().map(|state| look(&mut state.lock().expect("never poisoned")))
+    fn now(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("never poisoned")
     }
 
     pub fn is_left_to_node(&self) -> bool {
-        let now = Instant::now();
-        self.with(|s| s.node_until.is_some_and(|until| now < until)).unwrap_or_default()
+        self.watched && self.now().node_until.is_some_and(|until| Instant::now() < until)
     }
 
     /// Whether this answer is one to be compared.
     fn is_due(&self) -> bool {
-        self.with(|s| {
-            s.asked = s.asked.wrapping_add(1);
-            (s.right < SURE && s.unanswered < TOO_OFTEN) || s.asked.is_multiple_of(NOW_AND_THEN)
-        })
-        .unwrap_or_default()
+        if !self.watched {
+            return false;
+        }
+        let mut s = self.now();
+        s.asked = s.asked.wrapping_add(1);
+        (s.right < SURE && s.unanswered < TOO_OFTEN) || s.asked.is_multiple_of(NOW_AND_THEN)
     }
 
     pub fn right(&self) {
-        self.with(|s| {
-            s.right += 1;
-            if s.right >= SURE {
-                (s.right, s.wrong) = (SURE, 0);
-            }
-        });
+        let mut s = self.now();
+        s.right += 1;
+        if s.right >= SURE {
+            (s.right, s.wrong) = (SURE, 0);
+        }
     }
 
     /// `what` is for whoever runs this: nothing in it may be anybody's.
     pub fn wrong(&self, what: &str) {
-        self.with(|s| {
-            s.right = 0;
-            s.wrong += 1;
-            s.trouble = Some((s.trouble.as_ref().map_or(1, |(times, _)| times + 1), what.to_owned()));
-            if s.wrong >= TOO_OFTEN {
-                (s.wrong, s.node_until) = (0, Some(Instant::now() + A_WHILE));
-            }
-        });
+        let mut s = self.now();
+        s.right = 0;
+        s.wrong += 1;
+        s.trouble = Some((s.trouble.as_ref().map_or(1, |(times, _)| times + 1), what.to_owned()));
+        if self.watched && s.wrong >= TOO_OFTEN {
+            (s.wrong, s.node_until) = (0, Some(Instant::now() + A_WHILE));
+        }
     }
 
     fn compared_and(&self, is_right: bool, what: &str) {
-        self.with(|s| (s.compared, s.unanswered) = (s.compared.wrapping_add(1), 0));
+        {
+            let mut s = self.now();
+            (s.compared, s.unanswered) = (s.compared.wrapping_add(1), 0);
+        }
         if is_right { self.right() } else { self.wrong(what) }
     }
 
     /// Someone has waited `PATIENCE` for nothing.
     fn unanswered(&self) {
-        self.with(|s| s.unanswered = s.unanswered.saturating_add(1));
+        let mut s = self.now();
+        s.unanswered = s.unanswered.saturating_add(1);
     }
 
     /// Whether Node takes too long for this to be compared.
     pub fn is_unproven(&self) -> bool {
-        self.with(|s| s.unanswered >= TOO_OFTEN).unwrap_or_default()
+        self.now().unanswered >= TOO_OFTEN
     }
 
     /// How many of its answers were compared.
     pub fn compared(&self) -> u32 {
-        self.with(|s| s.compared).unwrap_or_default()
+        self.now().compared
     }
 
     /// What went wrong, if anything did.
     pub fn trouble(&self) -> Option<String> {
-        self.with(|s| {
-            let (times, what) = s.trouble.as_ref()?;
-            let left = s.node_until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()));
-            let minutes = left.as_secs().div_ceil(60);
-            let now = if minutes > 0 { format!(", with Node for another {minutes} min") } else { String::new() };
-            Some(format!("{times}x {what}{now}"))
-        })
-        .flatten()
+        let s = self.now();
+        let (times, what) = s.trouble.as_ref()?;
+        let left = s.node_until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()));
+        let minutes = left.as_secs().div_ceil(60);
+        let now = if minutes > 0 { format!(", with Node for another {minutes} min") } else { String::new() };
+        Some(format!("{times}x {what}{now}"))
     }
 }
 
@@ -134,9 +138,10 @@ pub async fn proven<F, G, B>(place: &Place, head: &request::Parts, ours: Answer,
 where
     F: Future<Output = Result<Answer, String>>,
     G: Future<Output = Option<Response<B>>>,
-    B: Body<Data = Bytes>,
+    B: Body<Data = Bytes, Error: Into<Box<dyn Error + Send + Sync>>>,
 {
-    // Files are on the disk or not.
+    // Files are on the disk or not. And what is so large that it comes in pieces
+    // Node would have to hold.
     let is_large = matches!(ours.body(), Either::Right(_)) || ours.body().size_hint().lower() > LARGEST as u64;
     if is_large || !place.standing.is_due() {
         return Ok(ours);
@@ -155,6 +160,11 @@ where
             place.standing.unanswered();
             return Ok(ours.given());
         };
+        // Node itself takes less than we do: shorter heads, no letters in an
+        // address. What it refuses never gets as far as our code there.
+        if !nodes.0.headers().contains_key("x-request-id") {
+            return Ok(ours.given());
+        }
         let mut differs = String::new();
         for once_more in [false, true] {
             if once_more {
@@ -184,9 +194,10 @@ where
 struct Held(Response<Bytes>);
 
 impl Held {
-    async fn of(answer: Response<impl Body<Data = Bytes>>) -> Option<Held> {
+    async fn of(answer: Response<impl Body<Data = Bytes, Error: Into<Box<dyn Error + Send + Sync>>>>) -> Option<Held> {
         let (head, body) = answer.into_parts();
-        let body = all_of(body, LARGEST).await.ok()?;
+        // What came as one piece isn't copied.
+        let body = Limited::new(body, LARGEST).collect().await.ok()?.to_bytes();
         Some(Held(Response::from_parts(head, body)))
     }
 
@@ -280,7 +291,6 @@ mod tests {
     use crate::request::{Cx, nothing};
     use crate::routes::{Route, routes};
     use crate::upload::Upload;
-    use http_body_util::BodyExt as _;
     use serde_json::json;
     use std::cell::Cell;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -311,6 +321,14 @@ mod tests {
         }
     }
 
+    /// It has its place until it was read (here.rs), and not only until then.
+    #[tokio::test]
+    async fn what_is_compared_stays_the_same_piece() {
+        let ours = Bytes::from(vec![b'1'; 100]);
+        let held = Held::of(Response::new(Full::new(ours.clone()))).await.unwrap();
+        assert_eq!(held.0.body().as_ptr(), ours.as_ptr());
+    }
+
     #[test]
     fn is_compared_until_it_is_sure_and_left_alone_when_it_is_often_wrong() {
         let route = Standing::new(true);
@@ -333,7 +351,7 @@ mod tests {
         route.wrong("z");
         assert!(route.is_left_to_node());
         assert_eq!(route.trouble().unwrap(), "5x z, with Node for another 60 min");
-        route.with(|s| s.node_until = Some(Instant::now()));
+        route.now().node_until = Some(Instant::now());
         assert!(!route.is_left_to_node() && route.is_due());
         assert_eq!(route.trouble().unwrap(), "5x z");
 
@@ -348,12 +366,13 @@ mod tests {
         slow.compared_and(true, "");
         assert!(slow.is_due() && !slow.is_unproven());
 
+        // What goes wrong is counted without Node, too, and that is all.
         let unwatched = Standing::new(false);
         for _ in 0..9 {
             unwatched.wrong("x");
-            unwatched.unanswered();
         }
-        assert!(!unwatched.is_due() && !unwatched.is_left_to_node() && unwatched.trouble().is_none());
+        assert!(!unwatched.is_due() && !unwatched.is_left_to_node());
+        assert_eq!(unwatched.trouble().unwrap(), "9x x");
     }
 
     /// A Node that gives these answers, one after the other, the last one for ever.
@@ -367,7 +386,9 @@ mod tests {
                 while stream.read(&mut asked).await.is_ok_and(|n| n > 0) {
                     let (status, body) = answers[at.min(answers.len() - 1)];
                     at += 1;
-                    let answer = format!("HTTP/1.1 {status} x\r\nContent-Length: {}\r\nX-From: node\r\n\r\n{body}", body.len());
+                    // What doesn't get as far as our code there has neither.
+                    let id = if body.is_empty() { "" } else { "X-Request-Id: 1\r\n" };
+                    let answer = format!("HTTP/1.1 {status} x\r\nContent-Length: {}\r\nX-From: node\r\n{id}\r\n{body}", body.len());
                     stream.write_all(answer.as_bytes()).await.unwrap();
                 }
             }
@@ -413,8 +434,11 @@ mod tests {
         assert_eq!(asked(&place, &node(&[(503, "busy")]).await, &["1"]).await, ours("1"));
         assert_eq!(asked(&place, &node(&[(429, "later")]).await, &["1"]).await, ours("1"));
         assert_eq!(asked(&place, &Node::new(([127, 0, 0, 1], 1).into()), &["1"]).await, ours("1"));
+        // The head is longer than Node takes, or there is a letter in it that it doesn't.
+        assert_eq!(asked(&place, &node(&[(431, "")]).await, &["1"]).await, ours("1"));
+        assert_eq!(asked(&place, &node(&[(400, "")]).await, &["1"]).await, ours("1"));
         assert!(place.standing.trouble().is_none() && place.standing.compared() == 3);
-        assert_eq!(place.standing.with(|s| s.unanswered), Some(2));
+        assert_eq!(place.standing.now().unanswered, 2);
 
         assert_eq!(asked(&place, &node(&[(200, r#"{"a":2}"#)]).await, &[r#"{"a":1}"#]).await, nodes(r#"{"a":2}"#));
         assert_eq!(asked(&place, &node(&[(404, "{}")]).await, &["{}"]).await, nodes("{}"));

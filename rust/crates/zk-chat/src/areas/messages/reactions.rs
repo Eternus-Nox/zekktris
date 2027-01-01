@@ -10,11 +10,6 @@ use zk_core::db::{Query, Type};
 use zk_core::id::Id;
 use zk_core::{js, row};
 
-/// An app may have encoded it twice.
-pub fn decoded_again(emoji: String) -> String {
-    js::decode_component(&emoji).unwrap_or(emoji)
-}
-
 /// In bytes.
 pub fn must_fit(emoji: &str) -> Result<(), Refusal> {
     if emoji.len() > 64 { Err(bad_request("emoji must be 1..64 bytes")) } else { Ok(()) }
@@ -40,7 +35,7 @@ pub async fn who(cx: &Cx, me: Id) -> Answer {
     let mut path = cx.path();
     let (channel, message, emoji) = (path.id("channelId"), path.id("messageId"), path.text("emoji", 1..=64));
     path.done()?;
-    let emoji = decoded_again(emoji);
+    let emoji = js::decoded_again(emoji);
     let mut query = cx.query();
     let limit = query.maybe_number("limit", 1..=100).unwrap_or(25);
     let after = query.maybe_id("after").unwrap_or(Id(0));
@@ -104,7 +99,7 @@ const TAKE_AWAY: Query = Query {
 };
 
 async fn take_away(cx: &Cx, me: Id, channel: Id, message: Id, emoji: Option<String>, whose: Option<Id>) -> Answer {
-    let emoji = emoji.map(decoded_again);
+    let emoji = emoji.map(js::decoded_again);
     let db = cx.db.connection().await?;
     let place = seen(&db, channel, me).await?;
     if place.is_dm() {

@@ -19,7 +19,7 @@ use std::time::Duration;
 use zk_core::db::{Query, Type};
 use zk_core::limits::Limit;
 
-pub const ROUTES: &[Route] = routes![
+pub static ROUTES: &[Route] = routes![
     POST "/api/v1/auth/register" => anyone(sign_up),
 ];
 

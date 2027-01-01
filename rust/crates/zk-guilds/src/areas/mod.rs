@@ -10,7 +10,7 @@ pub mod webhooks;
 
 use crate::routes::Route;
 
-pub const ALL: &[(&str, &[Route])] = &[
+pub static ALL: &[(&str, &[Route])] = &[
     ("bots", bots::ROUTES),
     ("files", files::ROUTES),
     ("instance", instance::ROUTES),

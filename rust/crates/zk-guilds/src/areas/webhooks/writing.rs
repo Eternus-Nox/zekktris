@@ -6,6 +6,7 @@ use super::{fitting_avatar, must_fit};
 use crate::active;
 use crate::family::{Limits, limits};
 use crate::gates::{self, Said, must_be_allowed};
+use crate::guarded;
 use crate::mentions::Mentions;
 use crate::messages::create::{New, create};
 use crate::messages::message;
@@ -44,7 +45,7 @@ row! {
 }
 
 /// It writes in the name of whoever made it. So it stops with them, and with the
-/// person behind a bot.
+/// person behind a bot, also where a guardian has taken them out.
 const WEBHOOK: Query = Query {
     name: "webhook that writes",
     sql: concat!(
@@ -54,7 +55,13 @@ SELECT w.channel_id, w.guild_id, w.name, w.avatar_url, w.created_by, coalesce(ma
         active!("maker"),
         " AND (NOT maker.is_bot OR NOT owner.is_bot AND ",
         active!("owner"),
-        "), false) AND NOT EXISTS (SELECT 1 FROM bans WHERE guild_id = w.guild_id AND user_id IN (maker.id, maker.bot_owner_id)) AS is_trusted
+        "), false) AND NOT EXISTS (SELECT 1 FROM bans WHERE guild_id = w.guild_id AND user_id IN (maker.id, maker.bot_owner_id)) AND NOT EXISTS (
+    SELECT 1 FROM child_blocked_guilds b JOIN parent_child_links l ON l.child_id = b.child_id JOIN users child ON child.id = b.child_id
+    WHERE b.guild_id = w.guild_id AND b.child_id = coalesce(maker.bot_owner_id, maker.id) AND ",
+        guarded!("l", "child"),
+        "
+      AND NOT EXISTS (SELECT 1 FROM guild_members WHERE guild_id = b.guild_id AND user_id = b.child_id)
+  ) AS is_trusted
 FROM webhooks w JOIN channels c ON c.id = w.channel_id AND c.deleted_at IS NULL
 LEFT JOIN users maker ON maker.id = w.created_by LEFT JOIN users owner ON owner.id = maker.bot_owner_id
 WHERE w.id = $1 AND w.token = $2"
@@ -97,7 +104,7 @@ pub async fn write(cx: &Cx, (): ()) -> Answer {
         None => webhook.name,
     };
     let avatar = match avatar.or(or_else) {
-        Some(avatar) => avatar.as_deref().map(fitting_avatar).transpose()?.flatten().map(str::to_owned),
+        Some(avatar) => avatar.as_deref().map(|url| fitting_avatar(cx, url)).transpose()?.flatten(),
         None => webhook.avatar_url,
     };
     let (guild, channel) = (webhook.guild_id, webhook.channel_id);

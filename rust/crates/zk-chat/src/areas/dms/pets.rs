@@ -72,7 +72,7 @@ pub async fn show(cx: &Cx, me: Id) -> Answer {
 /// answers with the message that says so.
 async fn finish(cx: &Cx, tx: Transaction, pet: &Pet, now: Millis, me: Id, news: News<'_>) -> Result<(Shown, Id), Refusal> {
     let dm = pet.channel_id;
-    let notice = news.write(cx, &tx, pet, me).await?;
+    let notice = news.write(cx, &tx, pet, Some(me)).await?;
     let id = notice.id;
     let everyone = everyone_in(&tx, dm).await?;
     tx.commit().await?;

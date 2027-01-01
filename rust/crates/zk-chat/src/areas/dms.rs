@@ -13,31 +13,31 @@ use crate::refusal::{Refusal, bad_request, internal, not_found, too_often};
 use crate::request::{Answer, Cx, With, created, just_ok, ok_with};
 use crate::rights::place;
 use crate::routes::{Route, routes};
-use crate::signin::person;
+use crate::signin::{account, siri_too};
 use std::time::Duration;
 use zk_core::bus::Audience;
 use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
 use zk_core::limits::Limit;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/users/@me/channels" => person(list),
-    POST "/api/v1/users/@me/channels" => person(open),
-    DELETE "/api/v1/users/@me/channels/:channelId" => person(close),
-    GET "/api/v1/users/@me/channels/:channelId/settings" => person(settings::settings),
-    PATCH "/api/v1/users/@me/channels/:channelId/settings" => person(settings::set_timer),
-    PATCH "/api/v1/users/@me/channels/:channelId/notification-preview" => person(settings::set_preview),
-    PUT "/api/v1/users/@me/channels/:channelId/e2ee-enable" => person(encryption::turn_on),
-    PUT "/api/v1/users/@me/channels/:channelId/e2ee-purge-proof" => person(encryption::add_proof),
-    DELETE "/api/v1/users/@me/channels/:channelId/e2ee-disable" => person(encryption::turn_off),
-    GET "/api/v1/users/@me/channels/:channelId/pet" => person(pets::show),
-    PATCH "/api/v1/users/@me/channels/:channelId/pet" => person(pets::rename),
-    POST "/api/v1/users/@me/channels/:channelId/pet/invite" => person(pets::invite),
-    POST "/api/v1/users/@me/channels/:channelId/pet/accept" => person(pets::accept),
-    POST "/api/v1/users/@me/channels/:channelId/pet/decline" => person(pets::decline),
-    POST "/api/v1/channels/:channelId/poke" => person(pokes::poke),
-    GET "/api/v1/channels/:channelId/pokes" => person(pokes::received),
-    POST "/api/v1/channels/:channelId/pokes/dismiss" => person(pokes::dismiss),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/users/@me/channels" => siri_too(list),
+    POST "/api/v1/users/@me/channels" => account(open),
+    DELETE "/api/v1/users/@me/channels/:channelId" => account(close),
+    GET "/api/v1/users/@me/channels/:channelId/settings" => account(settings::settings),
+    PATCH "/api/v1/users/@me/channels/:channelId/settings" => account(settings::set_timer),
+    PATCH "/api/v1/users/@me/channels/:channelId/notification-preview" => account(settings::set_preview),
+    PUT "/api/v1/users/@me/channels/:channelId/e2ee-enable" => account(encryption::turn_on),
+    PUT "/api/v1/users/@me/channels/:channelId/e2ee-purge-proof" => account(encryption::add_proof),
+    DELETE "/api/v1/users/@me/channels/:channelId/e2ee-disable" => account(encryption::turn_off),
+    GET "/api/v1/users/@me/channels/:channelId/pet" => account(pets::show),
+    PATCH "/api/v1/users/@me/channels/:channelId/pet" => account(pets::rename),
+    POST "/api/v1/users/@me/channels/:channelId/pet/invite" => account(pets::invite),
+    POST "/api/v1/users/@me/channels/:channelId/pet/accept" => account(pets::accept),
+    POST "/api/v1/users/@me/channels/:channelId/pet/decline" => account(pets::decline),
+    POST "/api/v1/channels/:channelId/poke" => siri_too(pokes::poke),
+    GET "/api/v1/channels/:channelId/pokes" => account(pokes::received),
+    POST "/api/v1/channels/:channelId/pokes/dismiss" => account(pokes::dismiss),
 ];
 
 async fn list(cx: &Cx, me: Id) -> Answer {

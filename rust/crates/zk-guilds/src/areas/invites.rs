@@ -7,7 +7,7 @@ use crate::request::{Answer, Cx, With, created, just_ok, ok_with};
 use crate::rights::{CREATE_INVITE, MANAGE_INVITES, in_server, place};
 use crate::routes::{Route, routes};
 use crate::rules::{or_null, whole};
-use crate::signin::{anyone, person};
+use crate::signin::{account, anyone, person};
 use serde::Serialize;
 use serde_json::json;
 use std::time::Duration;
@@ -16,12 +16,12 @@ use zk_core::id::Id;
 use zk_core::limits::Limit;
 use zk_core::{random, row};
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/guilds/:guildId/invites" => person(list),
-    GET "/api/v1/invites/:code" => anyone(preview),
-    POST "/api/v1/invites/:code" => person(by_invite),
-    POST "/api/v1/channels/:channelId/invites" => person(make),
-    DELETE "/api/v1/invites/*code" => person(remove),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/guilds/:guildId/invites" => account(list),
+    GET "/api/v1/invites/*code" => anyone(preview),
+    POST "/api/v1/invites/*code" => person(by_invite),
+    POST "/api/v1/channels/:channelId/invites" => account(make),
+    DELETE "/api/v1/invites/*code" => account(remove),
 ];
 
 row! {

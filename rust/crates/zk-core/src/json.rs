@@ -122,7 +122,7 @@ pub fn write_list<T>(out: &mut String, items: impl IntoIterator<Item = T>, mut w
     out.push(']');
 }
 
-/// JSON text from Postgres (which puts spaces in it) as `JSON.stringify`
+/// JSON text from elsewhere (Postgres puts spaces in it) as `JSON.stringify`
 /// would write the same value.
 pub fn compact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -144,7 +144,10 @@ pub fn compact(text: &str) -> String {
         let (token, after) = rest.split_at(len);
         match first {
             ' ' | '\n' | '\t' | '\r' => {}
-            '-' | '0'..='9' => out.push_str(&token.parse().map_or_else(|_| token.to_owned(), print_number)),
+            '-' | '0'..='9' => match token.parse::<f64>() {
+                Ok(n) => Value::Number(n).write(&mut out),
+                Err(_) => out.push_str(token),
+            },
             _ => out.push_str(token),
         }
         rest = after;
@@ -491,6 +494,7 @@ mod tests {
             ("[1.0, -0.0, 12345678901, 1E+2, 0.000001]", "[1,0,12345678901,100,0.000001]"),
             (r#""🐾 é""#, r#""🐾 é""#),
             ("{}", "{}"),
+            (r#"[1e400, -1e400]"#, "[null,null]"),
         ] {
             assert_eq!(compact(from), to);
         }

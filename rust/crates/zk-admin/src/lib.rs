@@ -4,6 +4,15 @@
 
 #![forbid(unsafe_code)]
 
-pub mod areas;
+#[macro_use(log)]
+extern crate zk_core;
 
-use zk_app::routes;
+pub mod areas;
+mod disk;
+pub mod jobs;
+#[cfg(test)]
+mod somebody;
+pub mod voice_health;
+
+use zk_app::{addresses, age, backup, calls, download, files, guardians, ids, locks, mail, minor, names, people, refusal, removing, request, routes, rules, sessions, staff, storage};
+use zk_core::js;

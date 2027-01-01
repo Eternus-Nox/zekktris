@@ -125,6 +125,7 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zk_core::status::{Activity, Said};
     use crate::conn::Conn;
     use crate::hub::{Device, Session, Snapshot};
     use crate::presence::tests::shard;
@@ -178,7 +179,7 @@ mod tests {
         let stream = listener.accept().await.unwrap().0;
         let conn = Conn::new(stream, Ipv4Addr::LOCALHOST.into(), false, shard.flushing.clone(), 0, u64::MAX);
         conn.signing();
-        let ask = SignIn::New(Identify { token: None, active: None, device: Some("ios".into()) });
+        let ask = SignIn::New(Identify { token: None, activity: None, device: Some("ios".into()) });
         let sign_in = async {
             shard.finish_sign_in(conn, Claims { user: 301, sign_in: 303 }, ask).await;
             let mut told = Vec::new();
@@ -205,7 +206,8 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let conn = Conn::new(stream, Ipv4Addr::LOCALHOST.into(), false, Rc::default(), 0, u64::MAX);
-        let (who, device) = (Claims { user: 401, sign_in: 403 }, Device { active: true, reports: true, may_set_away: false, phone: false, ios: false });
+        let (who, said) = (Claims { user: 401, sign_in: 403 }, Said::new(Activity::InUse));
+        let device = Device { said, reports: true, may_set_away: false, phone: false, ios: false };
         let id = shard.hub.borrow_mut().add(Session::new(who.user, who.sign_in, "s".into(), conn.clone(), device, Snapshot::default()));
         conn.live(id, 0);
         let load = async {

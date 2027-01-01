@@ -33,7 +33,7 @@ use crate::leavers::{LIST, Leavers, Verdict};
 use crate::person;
 use zk_core::redis::{Commands, Reply};
 use crate::shard::Shard;
-use zk_core::status::{Counts, Decision, Hold, Occasion, Row, STALE_MS, Status, Tally, decide, sum};
+use zk_core::status::{Activity, Decision, Occasion, Row, STALE_MS, Status, Tally, decide, sum};
 use zk_core::time::{iso, ticks_ms, unix_ms};
 use ahash::{AHashMap, AHashSet};
 use std::cell::{Cell, RefCell};
@@ -129,9 +129,9 @@ struct Someone {
     /// change its status the moment it has READY, and the API would otherwise
     /// find nobody connected.
     arriving: RefCell<Vec<(u64, Device)>>,
-    hold: Cell<Option<Hold>>,
-    /// The short grace after a device closed ends.
-    settle_at: Cell<Option<u64>>,
+    /// Devices that have closed. Each counts as it was until then: its app may
+    /// be back in a moment.
+    closed: RefCell<Vec<(u64, Device)>>,
     recheck_at: Cell<Option<u64>>,
     /// Redis or Postgres failed when we looked last.
     unsure: Cell<bool>,
@@ -150,8 +150,7 @@ struct Someone {
 impl Someone {
     fn is_idle(&self) -> bool {
         self.arriving.borrow().is_empty()
-            && self.hold.get().is_none()
-            && self.settle_at.get().is_none()
+            && self.closed.borrow().is_empty()
             && self.recheck_at.get().is_none()
             && !self.new_legacy_session.get()
             && !self.unsure.get()
@@ -226,7 +225,7 @@ pub async fn check(db: &Db) -> Result<(), Failed> {
     }
     db.rows(&SEEN, &[(&now, Type::TEXT), (&none, Type::INT8_ARRAY)]).await?;
     let row = Row { status: Status::Offline, picked: Status::Online, automatic: false };
-    let same = decide(row, Counts::default(), Occasion::default());
+    let same = decide(row, Tally::default(), Occasion::default());
     write_row(db, nobody, row, &same).await.map(drop)
 }
 
@@ -257,11 +256,13 @@ impl Shard {
 
     /// A session has a client: new, or back.
     pub fn device_arrived(self: &Rc<Self>, id: SessionId, user: i64, new_legacy_session: bool) {
-        let someone = self.people.of(user);
-        someone.hold.set(None);
         self.people.leavers.borrow_mut().back(user);
         drop(self.all.redis.send(Commands::one(&["HDEL", LIST, &user.to_string()]), Duration::ZERO));
-        self.people.seen.borrow_mut().push(user);
+        // A phone that a push has woken hasn't seen anybody.
+        let is_used = self.hub.borrow().get(id).is_some_and(|s| s.device.said.counts() != Activity::Absent);
+        if is_used {
+            self.people.seen.borrow_mut().push(user);
+        }
         self.ask(user, Ask { why: Why::Connected(id), new_legacy_session, ..Ask::default() });
     }
 
@@ -270,48 +271,48 @@ impl Shard {
         if self.all.is_stopping() {
             return;
         }
-        let someone = self.people.of(user);
-        someone.settle_at.set(Some(ticks_ms() + self.all.timing.close_grace_ms));
+        self.count_on(user, device);
         if !others {
-            someone.hold.set(Some(Hold { active: device.active, reported: !device.is_legacy(), settled: false }));
             self.people.leavers.borrow_mut().left(user, unix_ms() as i64);
         }
     }
 
-    /// A device says whether it is in use.
-    pub fn activity(self: &Rc<Self>, id: SessionId, active: bool) {
+    /// A device has closed, and counts for a while as it was.
+    pub fn count_on(&self, user: i64, device: Device) {
+        let until = device.said.counts_until(ticks_ms() + self.all.timing.close_grace_ms);
+        self.people.of(user).closed.borrow_mut().push((until, device));
+    }
+
+    /// A device says what is done with it.
+    pub fn activity(self: &Rc<Self>, id: SessionId, activity: Activity) {
         let mut hub = self.hub.borrow_mut();
         let Some(s) = hub.get_mut(id) else { return };
         s.device.reports = true;
-        let was_waiting = s.window.is_waiting();
-        if s.window.say(active, s.device.active, ticks_ms()) {
-            s.device.active = active;
+        let was_waiting = s.device.said.is_waiting();
+        if s.device.said.say(activity, ticks_ms(), self.all.timing.close_grace_ms) {
             let user = s.user;
             drop(hub);
             self.recompute(user);
-        } else if s.window.is_waiting() && !was_waiting {
+        } else if s.device.said.is_waiting() && !was_waiting {
             self.waiting_activity.borrow_mut().push(id);
         }
     }
 
-    /// Changes that had to wait for the one before them to be two seconds old.
+    /// Devices that said some time ago that they are no longer used.
     pub fn apply_waiting_activity(self: &Rc<Self>) {
         let now = ticks_ms();
         let mut waiting = self.waiting_activity.take();
         waiting.retain(|id| {
             let mut hub = self.hub.borrow_mut();
-            let Some(s) = hub.get_mut(*id).filter(|s| s.link.is_some()) else {
-                return false; // what a closed device said last doesn't count
-            };
-            let due = s.window.due(s.device.active, now);
-            let still_waiting = s.window.is_waiting();
-            if let Some(active) = due {
-                s.device.active = active;
+            // For one that has closed since, see `count_on`.
+            let Some(s) = hub.get_mut(*id).filter(|s| s.link.is_some()) else { return false };
+            if s.device.said.is_due(now) {
                 let user = s.user;
                 drop(hub);
                 self.recompute(user);
+                return false;
             }
-            still_waiting
+            s.device.said.is_waiting()
         });
         self.waiting_activity.borrow_mut().append(&mut waiting);
     }
@@ -356,7 +357,8 @@ impl Shard {
     }
 
     fn forget_if_idle(&self, user: i64, someone: &Someone) {
-        if someone.is_idle() && self.hub.borrow().of_user(user).is_empty() {
+        let has_left = self.people.leavers.borrow().since(user).is_some();
+        if someone.is_idle() && !has_left && self.hub.borrow().of_user(user).is_empty() {
             self.people.all.borrow_mut().remove(&user);
         }
     }
@@ -414,11 +416,14 @@ impl Shard {
     }
 
     fn own_tally(&self, user: i64, someone: &Someone) -> Tally {
-        let mut devices = self.hub.borrow().devices(user);
-        for (_, device) in someone.arriving.borrow().iter() {
-            device.count(&mut devices);
+        let mut all = self.hub.borrow().devices(user);
+        for (_, device) in someone.arriving.borrow().iter().chain(someone.closed.borrow().iter()) {
+            device.count(&mut all);
         }
-        Tally::own(devices, someone.hold.get())
+        if all.live == 0 && self.people.leavers.borrow().since(user).is_some() {
+            (all.live, all.held) = (1, 1);
+        }
+        all
     }
 
     /// The same, and as it is written to Redis.
@@ -429,7 +434,7 @@ impl Shard {
     }
 
     /// Everyone's counts, and whether some are missing because Redis failed.
-    async fn count_everywhere(&self, user: i64, someone: &Someone) -> (Counts, bool) {
+    async fn count_everywhere(&self, user: i64, someone: &Someone) -> (Tally, bool) {
         let now = unix_ms();
         let (own, entry) = self.own_entry(user, someone);
         let (key, me) = (key(user), &self.all.me);
@@ -447,7 +452,7 @@ impl Shard {
         let Some(entries) = entries else {
             someone.unsure.set(true);
             warn_rarely(&self.people.redis_failed, "presence: redis unavailable, using this process only", "no answer");
-            return (own.counts(), true);
+            return (own, true);
         };
         let texts: Vec<String> = entries.into_iter().filter_map(Reply::text).collect();
         let entries = texts.as_chunks::<2>().0.iter().map(|[process, entry]| (process.as_str(), entry.as_str()));
@@ -561,9 +566,13 @@ impl Shard {
         }
         let all: Vec<(i64, Rc<Someone>)> = self.people.all.borrow().iter().map(|(u, p)| (*u, p.clone())).collect();
         for (user, p) in all {
-            if p.settle_at.get().is_some_and(|at| at <= now) {
-                p.settle_at.set(None);
-                p.hold.set(p.hold.get().map(|h| Hold { settled: true, ..h }));
+            let has_gone = {
+                let mut closed = p.closed.borrow_mut();
+                let before = closed.len();
+                closed.retain(|(until, _)| *until > now);
+                closed.len() < before
+            };
+            if has_gone {
                 self.recompute(user);
             }
             if p.recheck_at.get().is_some_and(|at| at <= now) {
@@ -633,7 +642,6 @@ impl Shard {
                         if take_off {
                             self.on_the_list(*user, None);
                         }
-                        self.people.of(*user).hold.set(None);
                         self.recompute(*user);
                     }
                 }
@@ -780,7 +788,7 @@ impl Shard {
                 let (mut present, mut found_stale) = (false, false);
                 for [process, entry] in texts.as_chunks::<2>().0 {
                     match Tally::read(entry).filter(|(_, at)| now - at <= STALE_MS) {
-                        Some((tally, _)) => present |= tally.live > 0,
+                        Some((tally, _)) => present |= tally.in_use > 0 || tally.away > 0,
                         None => {
                             found_stale = true;
                             stale.push(&["HDEL", &key(*user), process]);
@@ -831,9 +839,8 @@ impl Shard {
                 let own = self.own_tally(*user, &self.people.of(*user));
                 let closed_at = self.people.leavers.borrow().since(*user).unwrap_or(unix_ms() as i64);
                 if own.live > 0 {
-                    let counts = own.counts();
-                    let hold = Hold { active: counts.active > 0, reported: counts.reported > 0, settled: true };
-                    let left = Tally::own(Counts { legacy: counts.legacy, ..Counts::default() }, Some(hold));
+                    // All of them have closed by now, and count on until this is stale.
+                    let left = Tally { held: own.live, ..own };
                     commands.push(&["HSET", &key(*user), &self.all.me, &left.write(unix_ms(), Some(closed_at))]);
                     commands.push(&["PEXPIRE", &key(*user), "90000"]);
                 }

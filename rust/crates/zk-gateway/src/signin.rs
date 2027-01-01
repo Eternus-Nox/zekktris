@@ -18,6 +18,7 @@ use crate::hub::{Device, Keep, Seat, Session, SessionId, Snapshot};
 use crate::person::{self, Person, Refusal};
 use zk_core::random;
 use zk_core::redis::Commands;
+use zk_core::status::{Activity, Said};
 use crate::request::{Identify, Resume};
 use crate::shard::{INVALID_SESSION, Shard, SignIn, StatusChange};
 use zk_core::time::{ticks_ms, unix_ms};
@@ -221,8 +222,8 @@ impl Shard {
         // Not once we are stopping: this would undo what was left behind.
         still_there()?;
         let device = Device {
-            active: ask.active.unwrap_or(true),
-            reports: ask.active.is_some(),
+            said: Said::new(ask.activity.unwrap_or(Activity::InUse)),
+            reports: ask.activity.is_some(),
             may_set_away: conn.may_set_away,
             phone: matches!(ask.device.as_deref(), Some("ios" | "android")),
             ios: ask.device.as_deref() == Some("ios"),
@@ -505,20 +506,21 @@ impl Shard {
             }
             return Err(End::NoSession);
         };
+        let (status_seen, was) = {
+            let mut hub = self.hub.borrow_mut();
+            let s = hub.get_mut(id).expect("just taken over");
+            let was = s.device;
+            s.sign_in = who.sign_in;
+            s.device.may_set_away = conn.may_set_away;
+            s.device.reports |= ask.activity.is_some();
+            s.device.said = Said::new(ask.activity.unwrap_or(was.said.last()));
+            (s.status_seen, was)
+        };
         if let Some(before) = before {
             before.session.set(None);
             before.close(4000, "resumed on a new connection");
+            self.count_on(who.user, was);
         }
-        let status_seen = {
-            let mut hub = self.hub.borrow_mut();
-            let s = hub.get_mut(id).expect("just taken over");
-            s.sign_in = who.sign_in;
-            s.device.may_set_away = conn.may_set_away;
-            if let Some(active) = ask.active {
-                (s.device.active, s.device.reports) = (active, true);
-            }
-            s.status_seen
-        };
         self.end_lost();
         self.tell_missed_statuses(id, |c| c.number > status_seen);
         self.tell(id, "RESUMED", &format!(r#"{{"session_id":"{}"}}"#, ask.session), Keep::No);
@@ -566,7 +568,7 @@ mod tests {
             for user in [1, 1, 1, 2] {
                 let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
                 let conn = Conn::new(stream, Ipv4Addr::LOCALHOST.into(), false, Rc::default(), 0, u64::MAX);
-                let ask = SignIn::New(Identify { token: None, active: None, device: None });
+                let ask = SignIn::New(Identify { token: None, activity: None, device: None });
                 conn.signing();
                 spawn_local(shard.clone().finish_sign_in(conn, Claims { user, sign_in: 1 }, ask));
             }

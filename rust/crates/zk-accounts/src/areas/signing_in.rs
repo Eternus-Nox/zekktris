@@ -11,7 +11,7 @@ use crate::request::{Answer, Cx, Reply, just_ok, nothing, ok};
 use crate::routes::{Route, routes};
 use crate::rules::mail;
 use crate::sign_ins::{SignedIn, by_token, count_address, end_that_of_cookie, only_if_live};
-use crate::signin::{SignIn, anyone, person, sign_in};
+use crate::signin::{SignIn, account, anyone, sign_in};
 use crate::{cookies, of_me, passwords, second_factor, sign_ins};
 use hyper::StatusCode;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use zk_core::db::{Query, Type};
 use zk_core::limits::Limit;
 use zk_core::row;
 
-pub const ROUTES: &[Route] = routes![
+pub static ROUTES: &[Route] = routes![
     POST "/api/v1/auth/login" => anyone(by_password),
     POST "/api/v1/auth/refresh" => anyone(renewing::renew),
     POST "/api/v1/auth/logout" => anyone(sign_out),
@@ -27,7 +27,7 @@ pub const ROUTES: &[Route] = routes![
     POST "/api/v1/auth/intent-token" => sign_in(for_widgets),
     GET "/api/v1/users/@me/sessions" => sign_in(sessions::all),
     DELETE "/api/v1/users/@me/sessions" => sign_in(sessions::end_others),
-    DELETE "/api/v1/users/@me/sessions/:id" => person(sessions::end_one),
+    DELETE "/api/v1/users/@me/sessions/:id" => account(sessions::end_one),
 ];
 
 const QUARTER: Duration = Duration::from_secs(15 * 60);

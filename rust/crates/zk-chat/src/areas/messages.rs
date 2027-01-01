@@ -15,7 +15,7 @@ use crate::refusal::not_found;
 use crate::request::{Answer, Cx, ok_with};
 use crate::rights::readable;
 use crate::routes::{Route, routes};
-use crate::signin::person;
+use crate::signin::{account, siri_with_files};
 use crate::{attachments, stored_messages, there};
 use serde::Serialize;
 use tokio::try_join;
@@ -23,28 +23,28 @@ use zk_core::db::{Connection, Failed, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/channels/:channelId/messages" => person(list),
-    POST "/api/v1/channels/:channelId/messages" => person(send::send),
-    GET "/api/v1/channels/:channelId/messages/:messageId" => person(show),
-    PATCH "/api/v1/channels/:channelId/messages/:messageId" => person(edit::edit),
-    DELETE "/api/v1/channels/:channelId/messages/:messageId" => person(delete::delete),
-    POST "/api/v1/channels/:channelId/messages/purge" => person(delete::empty),
-    GET "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji" => person(reactions::who),
-    DELETE "/api/v1/channels/:channelId/messages/:messageId/reactions" => person(reactions::clear),
-    DELETE "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji" => person(reactions::clear_emoji),
-    DELETE "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji/:userId" => person(reactions::remove),
-    PUT "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji/@me" => person(own_reactions::react),
-    DELETE "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji/@me" => person(own_reactions::take_back),
-    GET "/api/v1/channels/:channelId/pins" => person(pins::pins),
-    PUT "/api/v1/channels/:channelId/pins/:messageId" => person(pins::pin),
-    DELETE "/api/v1/channels/:channelId/pins/:messageId" => person(pins::unpin),
-    POST "/api/v1/channels/:channelId/polls/:pollId/options/:optionId/vote" => person(polls::vote),
-    DELETE "/api/v1/channels/:channelId/polls/:pollId/options/:optionId/vote" => person(polls::take_back),
-    POST "/api/v1/channels/:channelId/polls/:pollId/end" => person(polls::end),
-    GET "/api/v1/channels/:channelId/attachments" => person(gallery),
-    POST "/api/v1/channels/:channelId/messages/:messageId/threads" => person(threads::start),
-    POST "/api/v1/channels/:channelId/posts" => person(threads::post),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/channels/:channelId/messages" => account(list),
+    POST "/api/v1/channels/:channelId/messages" => siri_with_files(send::send),
+    GET "/api/v1/channels/:channelId/messages/:messageId" => account(show),
+    PATCH "/api/v1/channels/:channelId/messages/:messageId" => account(edit::edit),
+    DELETE "/api/v1/channels/:channelId/messages/:messageId" => account(delete::delete),
+    POST "/api/v1/channels/:channelId/messages/purge" => account(delete::empty),
+    GET "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji" => account(reactions::who),
+    DELETE "/api/v1/channels/:channelId/messages/:messageId/reactions" => account(reactions::clear),
+    DELETE "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji" => account(reactions::clear_emoji),
+    DELETE "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji/:userId" => account(reactions::remove),
+    PUT "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji/@me" => account(own_reactions::react),
+    DELETE "/api/v1/channels/:channelId/messages/:messageId/reactions/*emoji/@me" => account(own_reactions::take_back),
+    GET "/api/v1/channels/:channelId/pins" => account(pins::pins),
+    PUT "/api/v1/channels/:channelId/pins/:messageId" => account(pins::pin),
+    DELETE "/api/v1/channels/:channelId/pins/:messageId" => account(pins::unpin),
+    POST "/api/v1/channels/:channelId/polls/:pollId/options/:optionId/vote" => account(polls::vote),
+    DELETE "/api/v1/channels/:channelId/polls/:pollId/options/:optionId/vote" => account(polls::take_back),
+    POST "/api/v1/channels/:channelId/polls/:pollId/end" => account(polls::end),
+    GET "/api/v1/channels/:channelId/attachments" => account(gallery),
+    POST "/api/v1/channels/:channelId/messages/:messageId/threads" => account(threads::start),
+    POST "/api/v1/channels/:channelId/posts" => account(threads::post),
 ];
 
 async fn list(cx: &Cx, me: Id) -> Answer {

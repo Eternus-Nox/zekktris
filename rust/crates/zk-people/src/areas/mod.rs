@@ -5,7 +5,7 @@ pub mod people;
 
 use crate::routes::Route;
 
-pub const ALL: &[(&str, &[Route])] = &[
+pub static ALL: &[(&str, &[Route])] = &[
     ("family", family::ROUTES),
     ("people", people::ROUTES),
 ];

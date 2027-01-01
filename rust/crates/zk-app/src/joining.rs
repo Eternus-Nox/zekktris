@@ -1,12 +1,13 @@
-//! Somebody becomes a member of a server, by whatever way they come
-//! (apps/api/src/services/{invites,joins,members}.ts).
+//! Somebody becomes a member of a server, by whatever way they come, or leaves
+//! it (apps/api/src/services/{invites,joins,members,guilds}.ts).
 
 use crate::app::App;
 use crate::audit::Deed;
 use crate::greeting::greet;
-use crate::locks::lock;
+use crate::locks::lock_membership;
 use crate::refusal::{Refusal, forbidden, not_found};
-use crate::servers::{came, settle_in};
+use crate::rights::rank;
+use crate::servers::{came, remove, settle_in};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +24,7 @@ const BAN: Query = Query { name: "is there a ban", sql: "SELECT 1 FROM bans WHER
 /// Whoever bans them at this moment waits until they are in, and then removes
 /// them.
 pub async fn must_not_be_banned(tx: &Connection, guild: Id, who: Id, otherwise: &str) -> Result<(), Refusal> {
-    lock(tx, &format!("member:{guild}"), who).await?;
+    lock_membership(tx, guild, who).await?;
     if tx.any(&BAN, [(&guild, Type::INT8), (&who, Type::INT8)]).await? { Err(forbidden(otherwise)) } else { Ok(()) }
 }
 
@@ -79,6 +80,50 @@ WHERE code = $1 AND (max_uses IS NULL OR uses < max_uses) AND (expires_at IS NUL
 /// here for it.
 pub async fn use_invite(tx: &Connection, code: &str) -> Result<(), Refusal> {
     if tx.any(&USE, [(&code, Type::TEXT)]).await? { Ok(()) } else { Err(not_found("Invite")) }
+}
+
+/// They go by themselves, or for everybody there it looks like that. `left`
+/// comes after it. `false`: they weren't in.
+pub async fn leave(app: &App, tx: &Connection, guild: Id, who: Id) -> Result<bool, Refusal> {
+    if !remove(tx, guild, who).await? {
+        return Ok(false);
+    }
+    Deed { guild, by: Some(who), what: "member.leave", to: ("member", Some(who)), changes: Value::Null }.note(app, tx).await?;
+    Ok(true)
+}
+
+/// The account of each before its membership, as when a bot is deleted.
+const BOTS_IN: Query = Query {
+    name: "their bots in a server",
+    sql: "
+SELECT u.id FROM guild_members m JOIN users u ON u.id = m.user_id
+WHERE m.guild_id = $1 AND u.bot_owner_id = $2 ORDER BY u.id FOR KEY SHARE OF u",
+};
+
+/// The bots of theirs that are in a server: what those hear in it goes to them.
+pub async fn bots_in(tx: &Connection, guild: Id, who: Id) -> Result<Vec<Id>, Failed> {
+    tx.all(&BOTS_IN, [(&guild, Type::INT8), (&who, Type::INT8)]).await
+}
+
+/// Out of a server that a guardian keeps them out of, with their bots. Nobody
+/// goes out of a server of their own, nor does a bot. Returns who went, for
+/// `all_left`.
+pub async fn leave_with_bots(app: &App, tx: &Connection, guild: Id, owner: Id, who: Id) -> Result<Vec<Id>, Refusal> {
+    let mut gone = Vec::new();
+    if owner == who {
+        return Ok(gone);
+    }
+    // What they have asked for stays where they aren't in: whoever lifts the
+    // block can still say yes to it.
+    if rank(tx, guild, who).await?.is_some() && leave(app, tx, guild, who).await? {
+        gone.push(who);
+    }
+    for bot in bots_in(tx, guild, who).await? {
+        if bot != owner && leave(app, tx, guild, bot).await? {
+            gone.push(bot);
+        }
+    }
+    Ok(gone)
 }
 
 /// They are in: everybody hears of it.

@@ -49,7 +49,7 @@ pub struct Apple {
     service: Service,
 }
 
-struct Signer {
+pub struct Signer {
     key: Key,
     key_id: String,
     team: String,
@@ -107,7 +107,7 @@ impl Apple {
         headers.extend(also);
         let (status, reason) = match self.service.post(outside, &format!("/3/device/{device}"), &headers, body).await {
             Ok(answer) if answer.status == StatusCode::OK => return Outcome::Arrived,
-            Ok(answer) => (answer.status.as_u16(), serde_json::from_slice(&answer.body).map_or(String::new(), |r: Refused| r.reason)),
+            Ok(answer) => (answer.status.as_u16(), serde_json::from_slice(&answer.body.unwrap_or_default()).map_or(String::new(), |r: Refused| r.reason)),
             Err(why) => (0, why.as_str().to_owned()),
         };
         // A wrong APNS_PRODUCTION or APNS_BUNDLE_ID shows nowhere else.
@@ -119,7 +119,7 @@ impl Apple {
 
 impl Signer {
     /// `None`: Apple isn't set up.
-    fn find(settings: &Settings) -> Result<Option<Signer>, String> {
+    pub fn find(settings: &Settings) -> Result<Option<Signer>, String> {
         let mut in_the_name = None;
         let key = match (&settings.key, &settings.file) {
             (Some(key), _) => key.clone(),

@@ -52,10 +52,22 @@ impl Media {
         Media { program, still: Semaphore::new(1), moving: Semaphore::new(1), turns: Turns::new(1) }
     }
 
+    pub fn is_there(&self) -> bool {
+        self.program.is_some()
+    }
+
     /// Upright, without anything the camera wrote into it, and with no side
     /// longer than `side`. `None`: it is better kept as it is. `by`: whose it is.
     pub async fn webp(&self, file: File, side: u32, quality: u32, by: Id) -> Option<Picture> {
         match self.run(&self.still, &["webp", &side.to_string(), &quality.to_string()], file, by).await? {
+            Made::Picture(picture) => Some(picture),
+            Made::LeftAlone(_) => None,
+        }
+    }
+
+    /// The same kind and size again, with less in it. For nobody in particular.
+    pub async fn same(&self, file: File, quality: u32) -> Option<Picture> {
+        match self.run(&self.still, &["same", &quality.to_string()], file, Id(0)).await? {
             Made::Picture(picture) => Some(picture),
             Made::LeftAlone(_) => None,
         }

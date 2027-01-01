@@ -31,12 +31,23 @@ RETURNING user_id, channel_id, guild_id, joined_at",
 
 /// Out of the call in this channel, if they are in it. Nobody knows yet.
 pub async fn leave(app: &Arc<App>, db: &Connection, who: Id, channel: Id, or_moved: bool) -> Result<Option<Seat>, Failed> {
-    let left: Option<(Seat, Since)> = db.one(&LEAVE, [(&who as _, Type::INT8), (&channel as _, Type::INT8), (&or_moved as _, Type::BOOL)]).await?;
-    Ok(left.map(|(seat, since)| {
-        count_time(app, who, since.joined_at);
-        look_after(app, &[seat]);
-        seat
-    }))
+    let left = db.one(&LEAVE, [(&who as _, Type::INT8), (&channel as _, Type::INT8), (&or_moved as _, Type::BOOL)]).await?;
+    Ok(left.map(|left| has_left_it(app, left)))
+}
+
+const LEAVE_ANY: Query =
+    Query { name: "leave whichever call", sql: "DELETE FROM voice_states WHERE user_id = $1 RETURNING user_id, channel_id, guild_id, joined_at" };
+
+/// The same, whichever call they are in.
+pub async fn leave_any(app: &Arc<App>, db: &Connection, who: Id) -> Result<Option<Seat>, Failed> {
+    let left = db.one(&LEAVE_ANY, [(&who, Type::INT8)]).await?;
+    Ok(left.map(|left| has_left_it(app, left)))
+}
+
+fn has_left_it(app: &Arc<App>, (seat, Since { joined_at }): (Seat, Since)) -> Seat {
+    count_time(app, seat.user_id, joined_at);
+    look_after(app, &[seat]);
+    seat
 }
 
 /// Tells everyone who sees the call, and `other` straight away: their phone may

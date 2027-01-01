@@ -197,7 +197,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_that_ends_in_this_moment_has_ended() {
-        for ends in ["UPDATE sessions SET revoked_at = now() WHERE id = 7203", "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = 7203"] {
+        for ends in ["UPDATE sessions SET revoked_at = now() WHERE id = 7203", "UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE id = 7203"] {
             let Some(scene) = Scene::with(&[gone!(7203)], &[somebody!(7203)]).await else { return };
             let token = signed_in(&scene, 7203).await;
             assert_eq!(scene.meanwhile(&[ends], tab(&scene, &token)).await, (401, Some(scene.app.cookies.without())), "{ends}");

@@ -4,8 +4,10 @@
 use super::check::{Wrong, check};
 use crate::outside::{Outside, Wanted, Why};
 use crate::shared::Shared;
+use crate::turns::{Turns, in_place};
 use bytes::Bytes;
 use std::collections::HashMap;
+use std::mem::take;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -24,6 +26,9 @@ const PICTURE: Wanted = Wanted {
 const PATIENCE: Duration = Duration::from_millis(4500);
 /// Each may take as much memory as the longest.
 const AT_ONCE: usize = 16;
+/// A picture stays in memory until it was read, and one address gets so many KB of
+/// them. Many may look at the same one: it counts once, for whoever was first.
+const MOST_UNREAD: usize = 128 * 1024;
 
 /// What is kept in memory, for many who see it at the same moment. After that
 /// each app has it for a week.
@@ -44,7 +49,7 @@ pub enum Missing {
     Unreachable,
     NoPicture,
     TooLarge,
-    /// Too many are being fetched. That is over in a moment.
+    /// Too many are being fetched, or wait to be read. That is over in a moment.
     Busy,
 }
 
@@ -54,12 +59,13 @@ pub struct Elsewhere {
     outside: Arc<Outside>,
     kept: Arc<Mutex<Kept>>,
     places: Arc<Semaphore>,
+    unread: Arc<Turns<String>>,
     under_way: Shared<Got>,
 }
 
 impl Elsewhere {
     pub fn new(outside: Arc<Outside>) -> Elsewhere {
-        Elsewhere { outside, kept: Arc::default(), places: Arc::new(Semaphore::new(AT_ONCE)), under_way: Shared::default() }
+        Elsewhere { outside, kept: Arc::default(), places: Arc::new(Semaphore::new(AT_ONCE)), unread: Arc::new(Turns::new(MOST_UNREAD)), under_way: Shared::default() }
     }
 
     /// If it was fetched not long ago.
@@ -67,11 +73,17 @@ impl Elsewhere {
         self.kept.lock().expect("never poisoned").get(address)
     }
 
-    pub async fn fetch(&self, address: &str) -> Got {
-        let (outside, places, kept, wanted) = (self.outside.clone(), self.places.clone(), self.kept.clone(), address.to_owned());
+    /// What comes counts for `whom`, until it was read.
+    pub async fn fetch(&self, address: &str, whom: &str) -> Got {
+        let (outside, places, unread, kept) = (self.outside.clone(), self.places.clone(), self.unread.clone(), self.kept.clone());
+        let (wanted, whom) = (address.to_owned(), whom.to_owned());
         let work = || async move {
             let Ok(_place) = places.try_acquire() else { return Err(Missing::Busy) };
-            let got = fetch(&outside, &wanted).await;
+            let mut got = fetch(&outside, &wanted).await;
+            if let Ok(picture) = &mut got {
+                let Some(place) = unread.many_now(whom, picture.file.len() / 1024) else { return Err(Missing::Busy) };
+                picture.file = in_place(take(&mut picture.file), place);
+            }
             kept.lock().expect("never poisoned").put(wanted, got.clone());
             got
         };
@@ -145,6 +157,7 @@ fn size(address: &str, got: &Got) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
@@ -158,11 +171,38 @@ mod tests {
         let elsewhere = Elsewhere::new(Arc::new(Outside::leading_to(silent.local_addr().unwrap())));
         let address = |n: usize| format!("http://1-1-1-1.test/{n}");
         for n in 0..AT_ONCE {
-            assert!(timeout(Duration::from_millis(1), elsewhere.fetch(&address(n))).await.is_err());
+            assert!(timeout(Duration::from_millis(1), elsewhere.fetch(&address(n), "ann")).await.is_err());
         }
-        assert_eq!((elsewhere.fetch(&address(AT_ONCE)).await, elsewhere.kept(&address(AT_ONCE))), (Err(Missing::Busy), None));
-        assert_eq!((elsewhere.fetch(&address(0)).await, elsewhere.kept(&address(0))), (Err(Missing::Unreachable), Some(Err(Missing::Unreachable))));
-        assert_eq!(elsewhere.fetch(&address(AT_ONCE)).await, Err(Missing::Unreachable));
+        assert_eq!((elsewhere.fetch(&address(AT_ONCE), "ann").await, elsewhere.kept(&address(AT_ONCE))), (Err(Missing::Busy), None));
+        assert_eq!((elsewhere.fetch(&address(0), "ann").await, elsewhere.kept(&address(0))), (Err(Missing::Unreachable), Some(Err(Missing::Unreachable))));
+        assert_eq!(elsewhere.fetch(&address(AT_ONCE), "ann").await, Err(Missing::Unreachable));
+    }
+
+    /// Ann has as much on its way as she may, but for one KB. What she gets no
+    /// place for isn't there for her, and is for Ben, and then for her, too.
+    #[tokio::test]
+    async fn so_much_waits_to_be_read_for_one_address() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = Elsewhere::new(Arc::new(Outside::leading_to(server.local_addr().unwrap())));
+        tokio::spawn(async move {
+            let file = [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01".as_slice(), &[0; 1000]].concat();
+            loop {
+                let (mut stream, _) = server.accept().await.unwrap();
+                stream.read(&mut [0; 4096]).await.unwrap();
+                stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: 1024\r\n\r\n").await.unwrap();
+                stream.write_all(&file).await.unwrap();
+            }
+        });
+        let fetch = async |name: &str, whom: &str| elsewhere.fetch(&format!("http://1-1-1-1.test/{name}"), whom).await.map(|picture| picture.file);
+        let _most = elsewhere.unread.many_now("ann".into(), MOST_UNREAD - 1).unwrap();
+        let cat = fetch("cat", "ann").await.unwrap();
+        assert_eq!((cat.len(), fetch("dog", "ann").await), (1024, Err(Missing::Busy)));
+        let dog = fetch("dog", "ben").await.unwrap();
+        assert_eq!(elsewhere.kept("http://1-1-1-1.test/dog"), Some(Ok(Picture { kind: "image/png", file: dog })));
+        elsewhere.kept.lock().unwrap().take("http://1-1-1-1.test/cat");
+        assert_eq!(fetch("bird", "ann").await, Err(Missing::Busy), "somebody still reads the cat");
+        drop(cat);
+        assert!(fetch("bird", "ann").await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]

@@ -222,11 +222,11 @@ fallback: a value written by Rust is read by Node a second later.
 |---|---|---|---|---|---|
 | The upload folder: `<id>/<key>/<name>`, key of 22 characters | `services/uploads.ts:43,76,335-373` | same | 12 routes that store, 17 that delete | Rust writes as the same user as Node. That is 1000, but **root** if handing the folder over failed (`ops/api-entrypoint.sh:64-70`): then a container that always runs as 1000 can neither write nor delete there. On the first start after an old version the handover can take up to an hour | Same entrypoint script for both containers. `zk-server` starts after the api is healthy |
 | File first, row later. The job that removes unused files leaves alone what is younger than an hour, by the time stamp of `<id>/`, and looks only at names made of digits | `services/uploads.ts:1141-1183` | order | same | A temporary file directly in the folder would stay for ever | Temporary files go into `<id>/` |
-| Moving or rewriting a stored file: lock `cdnfile:<id>` | `services/uploads.ts:131-142` | same | `POST /admin/storage/items/:id/compress`, compression job, re-key at start | Same lock (I) | All three stay in Node to wave 7 |
+| Moving or rewriting a stored file: lock `cdnfile:<id>` | `services/uploads.ts:131-142` | same | `POST /admin/storage/items/:id/compress`, compression job, re-key at start | Same lock (I) | The route is in Rust (`zk-admin/src/areas/storage/smaller.rs`), the two jobs are in Node |
 | At most 2 pictures and 1 animation at a time (`zk-media`) | `lib/media.ts:82-101` | split | 13 routes, 2 jobs | "A 100-megapixel photo takes most of a gigabyte" (`:98`). With two programs up to 6 at once | Done: while both store pictures, one of each kind per program |
 | Whether `zk-media` is there: looked up once | `lib/media.ts:42-47` | harmless | same | `zk-server`'s image needs the program too | – |
-| Time for an upload to arrive: 15 min | `index.ts:37,124` | – | the 10 upload routes in `server.ts:50-56` | A passed-on upload gets the same 15 min, and is not collected in memory on the way. Node may answer 413 while the app is still sending: that answer has to get through | – |
-| List of all stored files, 20 s | `services/uploads.ts:787-868` | harmless | 5 storage pages of the admin, emptied by purge | The page shows a deleted file for up to 20 s | – |
+| Time for an upload to arrive: 15 min | `index.ts:37,124` | – | the 10 upload routes in `server.ts:50-56`, `POST /admin/backup/restore` | A passed-on upload gets the same 15 min, and is not collected in memory on the way. Node may answer 413 while the app is still sending: that answer has to get through | – |
+| What the stored files weigh, good for 15 min | `services/storageWeights.ts` | harmless | the storage pages of the admin; told by whatever stores or deletes a file | Each program measures for itself. What the other one changes is seen with the next measurement | – |
 | Backup requests and results: files in `control/requests`, `control/status`, `backups` | `services/backupSnapshots.ts:52,174-238`, `services/livekitHealth.ts:228`, `routes/admin.ts:404` | same | admin | Same mounts, `backups` read-only | Wave 7 |
 
 ---
@@ -327,6 +327,7 @@ at the same time.
 | Old sessions, dropped push endpoints | 24 h | `:171` | fine |
 | Inactive accounts are deleted | 24 h | `:187`, `services/inactivitySweep.ts:61` | fine |
 | Guardian links at 18 | 24 h | `:337` | fine |
+| What a child has asked for, or what waits for a guardian, 30 days without an answer | 24 h | `services/supervisionAgeSweep.ts` | fine (`SKIP LOCKED`) |
 | Links in which a bot is the guardian, from before there could be none | once, 5 min after the start | `:368`, `services/supervisionAgeSweep.ts` | fine; can go after a release |
 | Compression of old pictures | 24 h | `:289` | fine (lock per file) |
 | Old files expire | 24 h | `:723`, `services/uploads.ts:1245` | twice the work |
@@ -344,7 +345,7 @@ no others, without a leader key (there is one
 `zk-server`). One lease for both programs, as order.md 8 E has it, would be wrong: whoever holds it runs only
 the jobs it has, and the other one's jobs stand still. Both write the time of the last run to a Redis
 hash `zekktris:jobs`; the admin page and `doctor.sh` complain about a job nobody has run for three times its
-interval. A job moves only when everything it calls is in Rust: events need push, AFK needs LiveKit,
+interval (that part is not built: nothing reads the hash yet). A job moves only when everything it calls is in Rust: events need push, AFK needs LiveKit,
 scheduled messages need the whole of wave 2.
 
 ---

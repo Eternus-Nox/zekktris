@@ -1,10 +1,10 @@
 //! Servers, who is in them and what they have (apps/api/src/routes/guilds.ts,
 //! emojis.ts, stickers.ts, discovery.ts).
 
-mod backup;
 mod changes;
 mod commands;
-mod discovery;
+mod copies;
+pub mod discovery;
 mod emojis;
 pub mod joining;
 pub mod members;
@@ -18,49 +18,49 @@ use crate::request::{Answer, Cx, ok_with};
 use crate::rights::must_belong;
 use crate::routes::{Route, routes};
 use crate::servers::{self, Server, members_of, of_server, with_people};
-use crate::signin::person;
+use crate::signin::{account, person};
 use zk_core::db::{Query, Type};
 use zk_core::id::Id;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/guilds" => person(mine),
-    POST "/api/v1/guilds" => person(changes::create),
-    POST "/api/v1/guilds/import" => person(backup::restore),
-    GET "/api/v1/guilds/:guildId/export" => person(backup::export),
-    GET "/api/v1/guilds/:guildId" => person(show),
-    PATCH "/api/v1/guilds/:guildId" => person(changes::change),
-    DELETE "/api/v1/guilds/:guildId" => person(removing::remove),
-    POST "/api/v1/guilds/:guildId/icon" => person(changes::icon),
-    POST "/api/v1/guilds/:guildId/banner" => person(changes::banner),
-    POST "/api/v1/guilds/:guildId/transfer" => person(changes::hand_over),
-    POST "/api/v1/guilds/:guildId/leave" => person(joining::leave),
-    POST "/api/v1/guilds/:guildId/bots" => person(joining::bring_a_bot),
-    GET "/api/v1/guilds/:guildId/members" => person(list),
-    GET "/api/v1/guilds/:guildId/members/:userId" => person(member),
-    PATCH "/api/v1/guilds/:guildId/members/:userId" => person(members::change),
-    DELETE "/api/v1/guilds/:guildId/members/:userId" => person(members::kick),
-    PUT "/api/v1/guilds/:guildId/members/@me/roles/:roleId" => person(members::take_for_oneself),
-    DELETE "/api/v1/guilds/:guildId/members/@me/roles/:roleId" => person(members::give_back),
-    GET "/api/v1/guilds/:guildId/roles" => person(roles::all),
-    POST "/api/v1/guilds/:guildId/roles" => person(roles::create),
-    PATCH "/api/v1/guilds/:guildId/roles" => person(roles::reorder),
-    PATCH "/api/v1/guilds/:guildId/roles/:roleId" => person(roles::change),
-    DELETE "/api/v1/guilds/:guildId/roles/:roleId" => person(roles::remove),
-    GET "/api/v1/guilds/:guildId/self-assignable-roles" => person(roles::self_assignable),
-    GET "/api/v1/guilds/:guildId/commands" => person(commands::all),
-    POST "/api/v1/guilds/:guildId/commands/invoke" => person(commands::give),
-    GET "/api/v1/guilds/:guildId/emojis" => person(emojis::all),
-    POST "/api/v1/guilds/:guildId/emojis" => person(emojis::add),
-    PATCH "/api/v1/guilds/:guildId/emojis/:emojiId" => person(emojis::rename),
-    DELETE "/api/v1/guilds/:guildId/emojis/:emojiId" => person(emojis::remove),
-    GET "/api/v1/guilds/:guildId/stickers" => person(stickers::all),
-    POST "/api/v1/guilds/:guildId/stickers" => person(stickers::add),
-    PATCH "/api/v1/guilds/:guildId/stickers/:stickerId" => person(stickers::change),
-    DELETE "/api/v1/guilds/:guildId/stickers/:stickerId" => person(stickers::remove),
-    GET "/api/v1/guilds/:guildId/onboarding/stats" => person(newcomers::how_many),
-    POST "/api/v1/guilds/:guildId/onboarding/acknowledge" => person(newcomers::agree),
-    GET "/api/v1/discovery" => person(discovery::find),
-    PATCH "/api/v1/guilds/:guildId/discovery" => person(discovery::open),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/guilds" => account(mine),
+    POST "/api/v1/guilds" => account(changes::create),
+    POST "/api/v1/guilds/import" => account(copies::restore),
+    GET "/api/v1/guilds/:guildId/export" => account(copies::export),
+    GET "/api/v1/guilds/:guildId" => account(show),
+    PATCH "/api/v1/guilds/:guildId" => account(changes::change),
+    DELETE "/api/v1/guilds/:guildId" => account(removing::remove),
+    POST "/api/v1/guilds/:guildId/icon" => account(changes::icon),
+    POST "/api/v1/guilds/:guildId/banner" => account(changes::banner),
+    POST "/api/v1/guilds/:guildId/transfer" => account(changes::hand_over),
+    POST "/api/v1/guilds/:guildId/leave" => account(joining::leave),
+    POST "/api/v1/guilds/:guildId/bots" => account(joining::bring_a_bot),
+    GET "/api/v1/guilds/:guildId/members" => account(list),
+    GET "/api/v1/guilds/:guildId/members/:userId" => account(member),
+    PATCH "/api/v1/guilds/:guildId/members/:userId" => account(members::change),
+    DELETE "/api/v1/guilds/:guildId/members/:userId" => account(members::kick),
+    PUT "/api/v1/guilds/:guildId/members/@me/roles/:roleId" => account(members::take_for_oneself),
+    DELETE "/api/v1/guilds/:guildId/members/@me/roles/:roleId" => account(members::give_back),
+    GET "/api/v1/guilds/:guildId/roles" => account(roles::all),
+    POST "/api/v1/guilds/:guildId/roles" => account(roles::create),
+    PATCH "/api/v1/guilds/:guildId/roles" => account(roles::reorder),
+    PATCH "/api/v1/guilds/:guildId/roles/:roleId" => account(roles::change),
+    DELETE "/api/v1/guilds/:guildId/roles/:roleId" => account(roles::remove),
+    GET "/api/v1/guilds/:guildId/self-assignable-roles" => account(roles::self_assignable),
+    GET "/api/v1/guilds/:guildId/commands" => account(commands::all),
+    POST "/api/v1/guilds/:guildId/commands/invoke" => account(commands::give),
+    GET "/api/v1/guilds/:guildId/emojis" => account(emojis::all),
+    POST "/api/v1/guilds/:guildId/emojis" => account(emojis::add),
+    PATCH "/api/v1/guilds/:guildId/emojis/:emojiId" => account(emojis::rename),
+    DELETE "/api/v1/guilds/:guildId/emojis/:emojiId" => account(emojis::remove),
+    GET "/api/v1/guilds/:guildId/stickers" => account(stickers::all),
+    POST "/api/v1/guilds/:guildId/stickers" => account(stickers::add),
+    PATCH "/api/v1/guilds/:guildId/stickers/:stickerId" => account(stickers::change),
+    DELETE "/api/v1/guilds/:guildId/stickers/:stickerId" => account(stickers::remove),
+    GET "/api/v1/guilds/:guildId/onboarding/stats" => account(newcomers::how_many),
+    POST "/api/v1/guilds/:guildId/onboarding/acknowledge" => account(newcomers::agree),
+    GET "/api/v1/discovery" => account(discovery::find),
+    PATCH "/api/v1/guilds/:guildId/discovery" => account(discovery::open),
     POST "/api/v1/guilds/:guildId/discovery/join" => person(joining::without_invite),
 ];
 

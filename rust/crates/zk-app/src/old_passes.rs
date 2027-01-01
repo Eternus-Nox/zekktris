@@ -8,7 +8,7 @@
 
 use crate::app::App;
 use crate::calls::Seat;
-use crate::livekit::{LiveKit, Sources, room};
+use crate::livekit::{LiveKit, PATIENCE, Sources, room};
 use crate::rights::place;
 use crate::speaking::{left_to_one, may_send};
 use std::collections::HashMap;
@@ -102,10 +102,10 @@ async fn look(app: &App, all: &HashMap<Whose, Old>) -> Seen {
     let Some(livekit) = &app.livekit else { return Vec::new() };
     let watched: HashMap<String, Id> = all.iter().map(|((_, channel), old)| (room(old.guild, *channel), *channel)).collect();
     let mut seen = Vec::new();
-    for room in livekit.rooms().await.unwrap_or_default() {
-        if let Some(&channel) = watched.get(&room) {
+    for room in livekit.rooms(PATIENCE).await.unwrap_or_default() {
+        if let Some(&channel) = watched.get(&room.name) {
             // LiveKit or the database is away: next time.
-            seen.extend(look_into(app, livekit, &room, channel, all).await.unwrap_or_default());
+            seen.extend(look_into(app, livekit, &room.name, channel, all).await.unwrap_or_default());
         }
     }
     seen

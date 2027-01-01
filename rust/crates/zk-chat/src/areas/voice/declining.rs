@@ -55,7 +55,7 @@ async fn end(app: &Arc<App>, me: Id, dm: Id, only: Option<Ringing>) -> Result<bo
     let seat = leave(app, &db, other, dm, false).await?;
     drop(db);
     if let Some(seat) = seat {
-        put_out(app, seat).await;
+        put_out(app, &[seat]).await;
         has_hung_up(app, seat, None).await;
     }
     Ok(true)

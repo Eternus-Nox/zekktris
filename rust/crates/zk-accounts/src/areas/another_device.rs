@@ -32,7 +32,7 @@ use zk_core::id::Id;
 use zk_core::js;
 use zk_core::limits::Limit;
 
-pub const ROUTES: &[Route] = routes![
+pub static ROUTES: &[Route] = routes![
     POST "/api/v1/auth/quick-login/create" => sign_in(show_code),
     POST "/api/v1/auth/quick-login/cancel" => person(forget_code),
     POST "/api/v1/auth/quick-login/redeem" => anyone(by_code),

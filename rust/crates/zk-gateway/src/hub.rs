@@ -17,7 +17,7 @@
 use crate::bus::{Audience, Event, OwnStatus};
 use crate::frame::{Shared, SharedFrame};
 use crate::replay::Replay;
-use zk_core::status::{Counts, Window};
+use zk_core::status::{Activity, Said, Tally};
 use crate::views::View;
 use ahash::{AHashMap, AHashSet};
 
@@ -63,8 +63,8 @@ pub struct Snapshot {
 /// What a client told about itself.
 #[derive(Debug, Clone, Copy)]
 pub struct Device {
-    /// In use, as far as it says. One that says nothing always is.
-    pub active: bool,
+    /// What is done with it. One that says nothing counts as in use.
+    pub said: Said,
     /// It has said so at least once.
     pub reports: bool,
     /// May be an old app that sets Away by itself.
@@ -82,10 +82,16 @@ impl Device {
     }
 
     /// Counts this device, connected.
-    pub fn count(&self, all: &mut Counts) {
+    pub fn count(&self, all: &mut Tally) {
         all.live += 1;
-        all.active += i64::from(self.active);
-        all.reported += i64::from(self.active && !self.is_legacy());
+        match self.said.counts() {
+            Activity::InUse => {
+                all.in_use += 1;
+                all.reported += i64::from(!self.is_legacy());
+            }
+            Activity::Away => all.away += 1,
+            Activity::Absent => {}
+        }
         all.legacy += i64::from(self.is_legacy());
     }
 }
@@ -101,7 +107,6 @@ pub struct Session<L> {
     /// Since when it is one.
     pub left_ms: u64,
     pub device: Device,
-    pub window: Window,
     snapshot: Snapshot,
     /// Messages were missed since the snapshot was read. Nobody may come back
     /// to it.
@@ -128,7 +133,6 @@ impl<L> Session<L> {
             link: Some(link),
             left_ms: 0,
             device,
-            window: Window::default(),
             snapshot,
             stale: false,
             replay: Replay::default(),
@@ -300,8 +304,8 @@ impl<L: Link> Hub<L> {
 
     /// A person's devices: those connected, and old apps that may be about to
     /// come back.
-    pub fn devices(&self, user: i64) -> Counts {
-        let mut all = Counts::default();
+    pub fn devices(&self, user: i64) -> Tally {
+        let mut all = Tally::default();
         for (_, s) in self.sessions_of(user) {
             if s.link.is_some() {
                 s.device.count(&mut all);
@@ -326,7 +330,6 @@ impl<L: Link> Hub<L> {
         let missed: Vec<(u64, SharedFrame)> =
             session.replay.since(seen, session.seq)?.map(|(seq, f)| (seq, f.clone())).collect();
         let before = session.link.replace(link);
-        session.window = Window::default();
         for (seq, frame) in &missed {
             if session.link.as_mut().is_some_and(|l| l.event(frame, *seq, false).is_err()) {
                 self.lose(id);
@@ -751,7 +754,8 @@ mod tests {
     fn seat(channels: Vec<i64>) -> Seat {
         Seat { view: View::new(channels), read_at: 0, needs: 0 }
     }
-    const DEVICE: Device = Device { active: true, reports: true, may_set_away: false, phone: false, ios: false };
+    const DEVICE: Device =
+        Device { said: Said::new(Activity::InUse), reports: true, may_set_away: false, phone: false, ios: false };
 
     /// Every index says what the sessions say, and nothing more.
     fn check(hub: &Hub<Wire>) {
@@ -1045,14 +1049,16 @@ mod tests {
         let mut one = |device| hub.add(Session::new(1, 0, "s".into(), Wire::default(), device, Snapshot::default()));
         let new = one(DEVICE);
         let old = one(Device { reports: false, may_set_away: true, ..DEVICE });
-        one(Device { active: false, ..DEVICE });
-        assert_eq!(hub.devices(1), Counts { live: 3, active: 2, reported: 1, legacy: 1 });
+        one(Device { said: Said::new(Activity::Away), ..DEVICE });
+        one(Device { said: Said::new(Activity::Absent), ..DEVICE });
+        let all = Tally { live: 4, in_use: 2, away: 1, reported: 1, legacy: 1, held: 0 };
+        assert_eq!(hub.devices(1), all);
         for id in [new, old] {
             hub.get_mut(id).unwrap().link = None;
         }
         // An old app may be back in a moment; a new one is just gone.
-        assert_eq!(hub.devices(1), Counts { live: 1, active: 0, reported: 0, legacy: 1 });
-        assert_eq!(hub.devices(2), Counts::default());
+        assert_eq!(hub.devices(1), Tally { live: 2, in_use: 0, reported: 0, ..all });
+        assert_eq!(hub.devices(2), Tally::default());
     }
 
     #[test]

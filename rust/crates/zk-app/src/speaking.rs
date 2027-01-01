@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::calls;
 use crate::family::{Limits, limits};
 use crate::lists::grouped;
-use crate::livekit::{Sources, room, some_at_once};
+use crate::livekit::{self, Sources, room, some_at_once};
 use crate::mutes::muted_among;
 use crate::old_passes::look_after;
 use crate::rights::{Rights, SPEAK, STREAM, place};
@@ -181,8 +181,8 @@ async fn tell_who_may_speak(app: &Arc<App>, guild: Id) -> Result<(), Failed> {
     Ok(())
 }
 
-fn not_told(guild: Id, why: String) {
-    log!(Warn, "telling LiveKit who may speak failed", guildId = guild, err = why);
+fn not_told(guild: Id, why: livekit::Failed) {
+    log!(Warn, "telling LiveKit who may speak failed", guildId = guild, err = why.to_string());
 }
 
 #[cfg(test)]
