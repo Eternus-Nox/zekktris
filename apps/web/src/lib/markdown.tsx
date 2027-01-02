@@ -181,6 +181,17 @@ export function renderMessageContent(content: string, ctx: RenderContext): React
   return <>{nodes}</>;
 }
 
+/** A link without the full stop or bracket of the sentence around it, as on the
+ *  phones. A bracket that was opened inside the link is part of it. */
+function linkOf(found: string): string {
+  let link = found;
+  while (/[.,;!?)]$/.test(link)) {
+    if (link.endsWith(')') && link.split(')').length <= link.split('(').length) break;
+    link = link.slice(0, -1);
+  }
+  return link;
+}
+
 function RenderInline({
   content,
   ctx,
@@ -323,16 +334,18 @@ function RenderInline({
         out.push(m[10]);
       }
     } else if (m[11]) {
+      const link = linkOf(m[11]);
       out.push(
         <a
           key={key++}
-          href={m[11]}
+          href={link}
           target="_blank"
           rel="noopener noreferrer"
           className="text-accent hover:underline break-all"
         >
-          {m[11]}
+          {link}
         </a>,
+        m[11].slice(link.length),
       );
     } else {
       out.push(m[0]);

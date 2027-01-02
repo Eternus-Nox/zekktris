@@ -23,6 +23,13 @@ describe('a message', () => {
   it('has its marks elsewhere as before', () => {
     expect(html('_(ツ)_ and a_b_c')).toBe('<em>(ツ)</em> and a<em>b</em>c');
   });
+
+  it('has links that end where the sentence goes on', () => {
+    const links = (text: string) => [...html(text).matchAll(/href="([^"]*)"/g)].map((m) => m[1]);
+    expect(links('See https://example.com/a, https://example.com/b. (https://example.com/c)')).toEqual(['https://example.com/a', 'https://example.com/b', 'https://example.com/c']);
+    expect(links('https://example.com/Zekk_(pet)! https://example.com/?a=1;b')).toEqual(['https://example.com/Zekk_(pet)', 'https://example.com/?a=1;b']);
+    expect(html('at https://example.com/a...')).toMatch(/>https:\/\/example\.com\/a<\/a>\.\.\.$/);
+  });
 });
 
 describe('a forwarded message', () => {
