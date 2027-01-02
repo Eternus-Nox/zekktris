@@ -1,7 +1,8 @@
 #!/bin/bash
 # A made-up desktop for as long as a command runs, on a Linux computer that has neither a screen nor a sound card.
 #   desk.sh x11 <command>        the older kind of screen (Xvfb), with a small window manager
-#   desk.sh gnome <command>      GNOME on the newer kind (Wayland), with two screens: 1600 x 900, and a square one of 800 x 800
+#   desk.sh gnome <command>      GNOME on the newer kind (Wayland), with two screens: 1600 x 900, and a square one of 800 x 800.
+#                                If Xwayland is installed, older programs find the other kind there as well, as with people
 # What is played is heard by nobody, but can be recorded from "ears.monitor". What is played to "mouth" comes out of the
 # microphone.
 set -euo pipefail
@@ -49,9 +50,15 @@ else
   # As on every Ubuntu: a place for icons beside the clock, and windows that snap to the edges.
   gsettings set org.gnome.shell enabled-extensions "['$(basename /usr/share/gnome-shell/extensions/*appindicator*)']"
   gsettings set org.gnome.mutter edge-tiling true
+  command -v Xwayland > /dev/null && OLDER= || OLDER=--no-x11
   # "Unsafe" lets a script move the mouse and take pictures, which GNOME lets nobody do otherwise.
-  gnome-shell --headless --no-x11 --unsafe-mode --virtual-monitor 1600x900 --virtual-monitor 800x800 --wayland-display wayland-zk >> "$LOG" 2>&1 &
+  gnome-shell --headless $OLDER --unsafe-mode --virtual-monitor 1600x900 --virtual-monitor 800x800 --wayland-display wayland-zk > >(tee "$ROOM/said" >> "$LOG") 2>&1 &
   export WAYLAND_DISPLAY=wayland-zk
+  if [ -z "$OLDER" ]; then
+    until_it_works grep 'public X11 display' "$ROOM/said"
+    DISPLAY=$(sed -n 's/.*public X11 display \(:[0-9]*\).*/\1/p' "$ROOM/said")
+    export DISPLAY
+  fi
   dbus-update-activation-environment --all
   # It begins with the view of all windows. A person would leave it with a click.
   until_it_works sh -c "gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.gnome.Shell.Eval 'Main.layoutManager._startingUp ? early : Main.overview.hide()' | grep '^(true'"

@@ -102,7 +102,7 @@ export function startAt(path, given, { env = {}, free = !MAC } = {}) {
     else asked?.yes(said.is);
   });
   program.stderr.on('data', (data) => (app.complaints += `${data}`.replace(LATE, '')));
-  const ended = () => new Error(`the app has ended: ${JSON.stringify(app.ended)}`);
+  const ended = () => new Error(`the app has ended: ${JSON.stringify(app.ended)}. Its last words: ${app.complaints.slice(-2_000)}`);
   const gone = new Promise((done) =>
     program.on('exit', async (code, signal) => {
       // What it said last is still on its way.

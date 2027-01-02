@@ -349,6 +349,7 @@ pub mod window {
     use cef::*;
     use std::cell::{Cell, RefCell};
     use std::convert::Infallible;
+    use std::mem;
     use std::os::raw::c_int;
     use std::rc::Rc;
 
@@ -481,6 +482,15 @@ pub mod window {
             window_create_top_level(Some(&mut Around::new(is.clone())));
             Window { is }
         }
+    }
+
+    /// A text that belongs to Chromium from now on. In what goes back to it, the crate passes on only a text that isn't ours:
+    /// of our own one nothing would arrive. Its copy is such a one, in the same memory.
+    fn given_away(text: &str) -> CefString {
+        let ours = CefString::from(text);
+        let its = ours.clone();
+        mem::forget(ours);
+        its
     }
 
     fn whole(size: LogicalSize<f64>) -> Size {
@@ -674,10 +684,9 @@ pub mod window {
             /// By these the desktop knows which program it is, and finds its icon.
             fn linux_window_properties(&self, _window: Option<&mut cef::Window>, properties: Option<&mut LinuxWindowProperties>) -> c_int {
                 let Some(properties) = properties else { return 0 };
-                let id = CefString::from(system::id().as_str());
-                properties.wayland_app_id = id.clone();
-                properties.wm_class_name = id;
-                properties.wm_class_class = crate::NAME.into();
+                properties.wayland_app_id = given_away(&system::id());
+                properties.wm_class_name = given_away(&system::id());
+                properties.wm_class_class = given_away(crate::NAME);
                 1
             }
         }

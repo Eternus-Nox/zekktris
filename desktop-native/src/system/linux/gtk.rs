@@ -259,6 +259,8 @@ fn css(theme: &Theme) -> String {
     let accent = accents[0].write();
     format!(
         "window, decoration {{ background: #0a0f1c; }}
+         /* Where nothing can be seen through, GTK draws a white frame around it, and no shadow. */
+         .solid-csd decoration {{ padding: 1px; border-color: #1e2a44; box-shadow: none; }}
          #bar {{ background: rgb({red}, {green}, {blue}); min-height: 32px; padding: 0 0 0 12px; border: none; box-shadow: none;
            border-bottom: 1px solid rgba(120, 140, 190, 0.22); border-radius: 0; }}
          #title {{ color: {accent}; font-weight: bold; font-size: 14px; }}

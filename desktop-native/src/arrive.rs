@@ -1,5 +1,6 @@
-//! Windows only: the first start after the app of Electron, which people had before this one. It takes along which server
-//! somebody uses, that they are signed in there, and what the website has stored. Goes when nobody comes from there any more.
+//! The first start after the app of Electron, which people had before this one on Windows and Linux. It takes along which
+//! server somebody uses, that they are signed in there, and what the website has stored. Goes when nobody comes from there
+//! any more.
 //!
 //! Both browsers are Chromium, and ours reads the files of the other one. So they are copied before ours starts for the
 //! first time. The old folder stays as it was, for whoever goes back.
@@ -8,11 +9,11 @@ use std::{fs, io, path::Path};
 
 const SETTINGS: &str = "zekktris-desktop.json";
 /// Where the browser of this app keeps everything, below its own folder.
-const BROWSER: &str = "EBWebView";
+const BROWSER: &str = if cfg!(windows) { "EBWebView" } else { "Chromium" };
 /// A copy that isn't finished yet. An earlier start may have ended in the middle of it.
 const UNFINISHED: &str = "arriving";
-/// Who is signed in, and what the website remembers.
-const COOKIES: [&str; 2] = ["Network/Cookies", "Network/Cookies-journal"];
+/// Who is signed in, and what the website remembers. On Windows Chromium keeps the first a folder deeper.
+const COOKIES: [&str; 2] = if cfg!(windows) { ["Network/Cookies", "Network/Cookies-journal"] } else { ["Cookies", "Cookies-journal"] };
 const STORED: &str = "Local Storage/leveldb";
 
 /// `from` is the folder of the other app, `to` that of this one. Gives what is to be written down, if anything was done.
@@ -39,10 +40,11 @@ fn stored(from: &Path, to: &Path) -> io::Result<()> {
 fn copy(from: &Path, unfinished: &Path) -> io::Result<()> {
     let _ = fs::remove_dir_all(unfinished);
     let profile = unfinished.join("Default");
-    fs::create_dir_all(profile.join("Network"))?;
     fs::create_dir_all(profile.join(STORED))?;
     for file in COOKIES.iter().filter(|file| from.join(file).exists()) {
-        fs::copy(from.join(file), profile.join(file))?;
+        let to = profile.join(file);
+        fs::create_dir_all(to.parent().unwrap_or(&profile))?;
+        fs::copy(from.join(file), to)?;
     }
     for file in fs::read_dir(from.join(STORED))?.collect::<io::Result<Vec<_>>>()? {
         // The other browser holds this one to say that the folder is its own.
@@ -68,7 +70,7 @@ mod tests {
         }
         for (file, text) in [
             (SETTINGS, r#"{"serverUrl":"https://chat.example.com"}"#),
-            ("Network/Cookies", "who is signed in"),
+            (COOKIES[0], "who is signed in"),
             ("Local Storage/leveldb/000003.log", "what is stored"),
             ("Local Storage/leveldb/LOCK", ""),
         ] {
@@ -87,13 +89,13 @@ mod tests {
     fn everything_comes_along_and_the_old_folder_stays() {
         let (from, to) = folders("all");
         assert_eq!(arrive(&from, &to).unwrap(), "from the app before this one: sign-in yes, settings yes");
-        let profile = to.join("EBWebView/Default");
-        assert_eq!(read(profile.join("Network/Cookies")), "who is signed in");
+        let profile = to.join(BROWSER).join("Default");
+        assert_eq!(read(profile.join(COOKIES[0])), "who is signed in");
         assert_eq!(read(profile.join("Local Storage/leveldb/000003.log")), "what is stored");
         assert!(!profile.join("Local Storage/leveldb/LOCK").exists());
         assert!(read(to.join(SETTINGS)).contains("chat.example.com"));
         assert!(!to.join(UNFINISHED).exists());
-        assert_eq!(read(from.join("Network/Cookies")), "who is signed in");
+        assert_eq!(read(from.join(COOKIES[0])), "who is signed in");
         forget(&from);
     }
 
@@ -115,7 +117,7 @@ mod tests {
         let (from, to) = folders("plain");
         fs::remove_file(from.join(SETTINGS)).unwrap();
         assert!(arrive(&from, &to).unwrap().contains("sign-in yes, settings no ("));
-        assert_eq!(read(to.join("EBWebView/Default/Network/Cookies")), "who is signed in");
+        assert_eq!(read(to.join(BROWSER).join("Default").join(COOKIES[0])), "who is signed in");
         assert_eq!(arrive(&from, &to), None);
         forget(&from);
     }

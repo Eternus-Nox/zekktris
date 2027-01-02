@@ -111,19 +111,19 @@ export const colourAt = (x, y) => {
 
 // ── Reading what stands on the screen ──
 
-/** Every text on the first screen, and where its middle is. Words that stand close to each other are one text. Dark letters
- *  on something bright are read best, so for the others the picture is turned round. */
+/** Every text on the first screen, and where its middle is. Words of one line are one text if no more than a space is between
+ *  them. Dark letters on something bright are read best, so for the others the picture is turned round. */
 function read(turned) {
   const [now, large] = ['/tmp/zk-now.png', '/tmp/zk-large.png'];
   if (!turned) HANDS.picture(now);
   // Small letters are read better when they are larger.
   run('convert', now, '-crop', `${SCREEN.join('x')}+0+0`, '+repage', '-colorspace', 'Gray', ...(turned ? ['-negate'] : []), '-resize', '200%', large);
-  const rows = run('tesseract', large, '-', '--psm', '11', 'tsv').split('\n').slice(1).map((row) => row.split('\t'));
+  const rows = run('tesseract', large, '-', '--dpi', 192, '--psm', 11, 'tsv').split('\n').slice(1).map((row) => row.split('\t'));
   const texts = [];
   for (const [, page, block, part, row, , left, top, wide, tall, sure, word] of rows) {
     if (!word?.trim() || sure < 20) continue;
     const line = [page, block, part, row].join(), last = texts.at(-1), right = +left + +wide;
-    if (last?.line === line && left - last.right < tall) Object.assign(last, { right, text: `${last.text} ${word}` });
+    if (last?.line === line && left - last.right < 24) Object.assign(last, { right, text: `${last.text} ${word}` });
     else texts.push({ line, left: +left, right, text: word, y: (+top + tall / 2) / 2 });
   }
   return texts.map(({ text, left, right, y }) => ({ text, x: Math.round((left + right) / 4), y: Math.round(y) }));
@@ -141,7 +141,7 @@ export async function shown(like, { ms = 15_000, last = false } = {}) {
   for (const end = Date.now() + ms; ; await rest(300)) {
     const it = find(like).at(last ? -1 : 0);
     if (it) return it;
-    if (Date.now() > end) throw new Error(`${like} never stood on the screen`);
+    if (Date.now() > end) throw new Error(`${like} never stood on the screen, only: ${[...read(), ...read(true)].map(({ text }) => text).join(' | ')}`);
   }
 }
 export async function touch(like, how) {
@@ -180,4 +180,20 @@ export function family(pid) {
     for (const [child, parent] of parents) if (all.has(parent)) all.add(child);
   }
   return [...all];
+}
+
+/** Processor time of these processes so far, in seconds. The clock of Linux has a hundred ticks a second. */
+export const busy = (pids) => pids.reduce((sum, pid) => {
+  try {
+    const [user, system] = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1).split(' ').slice(11, 13);
+    return sum + (+user + +system) / 100;
+  } catch {
+    return sum;
+  }
+}, 0);
+
+/** Their memory in MB. What several of them share counts once. Those that are locked in show it only to the administrator. */
+export function memory(pids) {
+  const about = run('sudo', 'sh', '-c', `cat ${pids.map((pid) => `/proc/${pid}/smaps_rollup`).join(' ')} 2>/dev/null || true`);
+  return [...about.matchAll(/^Pss:\s+(\d+) kB/gm)].reduce((sum, [, kb]) => sum + +kb, 0) / 1024;
 }

@@ -1,5 +1,5 @@
 // A Chrome without a window, driven by a script, for tests/call.mjs. `ZK_CHROME_PROGRAM` is where it is, if it isn't where it
-// usually lies on Windows.
+// usually lies on Windows. And one page of another program with Chromium inside.
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -58,6 +58,31 @@ export async function chrome(given = []) {
       await tell('Browser.close').catch(() => program.kill());
       await gone;
       rmSync(folder, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    },
+  };
+}
+
+/** A page of a program that was started with `--remote-debugging-port`. `like`: whether it is the one. */
+export async function page(port, like) {
+  const all = async () => (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const { webSocketDebuggerUrl } = await until('the page', async () => (await all()).find((it) => it.type === 'page' && like(it)));
+  const line = new WebSocket(webSocketDebuggerUrl);
+  await new Promise((yes, no) => Object.assign(line, { onopen: yes, onerror: no }));
+  const waiting = new Map();
+  line.onmessage = ({ data }) => {
+    const { id, result } = JSON.parse(data);
+    waiting.get(id)?.(result);
+    waiting.delete(id);
+  };
+  let last = 0;
+  return {
+    eval: async (expression) => {
+      const said = await new Promise((done) => {
+        waiting.set(++last, done);
+        line.send(JSON.stringify({ id: last, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true, userGesture: true } }));
+      });
+      if (said.exceptionDetails) throw new Error(said.exceptionDetails.exception?.description ?? said.exceptionDetails.text);
+      return said.result.value;
     },
   };
 }

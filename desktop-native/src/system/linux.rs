@@ -67,7 +67,22 @@ pub fn data_folder() -> PathBuf {
 
 /// The folder of the app that people had before this one. Tests have nothing to do with it.
 pub fn before_this_one() -> Option<PathBuf> {
-    (id() == "com.zekktris.desktop").then(|| desktop::folder("XDG_CONFIG_HOME", ".config").join("zekktris-desktop"))
+    let folder = (id() == "com.zekktris.desktop").then(|| desktop::folder("XDG_CONFIG_HOME", ".config").join("zekktris-desktop"))?;
+    // As an update it starts this one first, and only then puts away what the website has stored, and ends.
+    let end = Instant::now() + Duration::from_secs(20);
+    while still_runs(&folder) && Instant::now() < end {
+        thread::sleep(Duration::from_millis(100));
+    }
+    Some(folder)
+}
+
+/// Its browser notes here which process has the folder: "<name of the computer>-<number>".
+fn still_runs(folder: &Path) -> bool {
+    let note = fs::read_link(folder.join("SingletonLock")).unwrap_or_default();
+    let number = note.to_string_lossy().rsplit('-').next().and_then(|number| number.parse::<u32>().ok());
+    // After a crash the note stays, and somebody else may have got the number. The system cuts names after 15 letters.
+    let name = number.map(|number| fs::read_to_string(format!("/proc/{number}/comm")).unwrap_or_default());
+    name.is_some_and(|name| name.trim_end() == "zekktris-deskto")
 }
 
 /// Wayland, if this desktop has it. Chromium is told the same (engine/cef/start.rs).

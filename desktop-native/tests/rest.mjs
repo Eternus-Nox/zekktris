@@ -7,33 +7,18 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { forget, linux, screen, settings, startAt, PROGRAM, until, wait } from './app.mjs';
+import { PROGRAM, forget, linux, screen, settings, startAt, until, wait } from './app.mjs';
+import { page } from './chrome.mjs';
 
 const { ZK_SERVER: SERVER, ZK_APP: MAIL, ZK_CHROME_PROGRAM: CHROME } = process.env;
 const password = readFileSync(process.env.ZK_PASSWORD, 'utf8').trim();
 const REST = 60;
 
-/** Processor time of these processes so far, in seconds. The clock of Linux has a hundred ticks a second. */
-const busy = (pids) => pids.reduce((sum, pid) => {
-  try {
-    const [user, system] = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1).split(' ').slice(11, 13);
-    return sum + (+user + +system) / 100;
-  } catch {
-    return sum;
-  }
-}, 0);
-
-/** Their memory in MB. What several of them share counts once. Those that are locked in show it only to the administrator. */
-function memory(pids) {
-  const about = linux.run('sudo', 'sh', '-c', `cat ${pids.map((pid) => `/proc/${pid}/smaps_rollup`).join(' ')} 2>/dev/null || true`);
-  return [...about.matchAll(/^Pss:\s+(\d+) kB/gm)].reduce((sum, [, kb]) => sum + +kb, 0) / 1024;
-}
-
 async function measure(t, what, pid) {
-  const pids = linux.family(pid), before = busy(pids);
+  const pids = linux.family(pid), before = linux.busy(pids);
   await wait(REST * 1000);
   const now = linux.family(pid);
-  t.diagnostic(`${what}: ${memory(now).toFixed(0)} MB in ${now.length} processes, ${(((busy(now) - before) / REST) * 100).toFixed(1)} % of one processor`);
+  t.diagnostic(`${what}: ${linux.memory(now).toFixed(0)} MB in ${now.length} processes, ${(((linux.busy(now) - before) / REST) * 100).toFixed(1)} % of one processor`);
 }
 
 const SIGN_IN = `(async () => {
@@ -79,15 +64,8 @@ test('the app at rest talks to nobody but its own server', { timeout: 300_000 },
 test('Chrome at rest with the same page', { timeout: 300_000 }, async (t) => {
   const given = [`--user-data-dir=${join(folder, 'chrome')}`, '--remote-debugging-port=9444', '--no-first-run', '--no-default-browser-check', '--password-store=basic', `--app=${SERVER}`, '--window-size=1280,800'];
   other = spawn(CHROME, given, { stdio: 'ignore' });
-  const page = await until('the page in Chrome', async () => (await (await fetch('http://127.0.0.1:9444/json/list')).json()).find(({ type }) => type === 'page'));
-  const line = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise((yes, no) => Object.assign(line, { onopen: yes, onerror: no }));
-  let last = 0;
-  await signIn((expression) => new Promise((done) => {
-    const id = ++last;
-    line.addEventListener('message', ({ data }) => { const said = JSON.parse(data); if (said.id === id) done(said.result?.result?.value); });
-    line.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true, userGesture: true } }));
-  }));
+  const { eval: js } = await page(9444, () => true);
+  await signIn(js);
   await wait(30_000);
   await measure(t, 'Chrome, shown', other.pid);
 });
