@@ -67,8 +67,9 @@ impl Website {
             .build(window)?;
         let guard = Guard::new(server, Box::new(tell), mtm);
         let web = view.webview();
+        open_behind_others(&web);
         #[cfg(feature = "stand-in")]
-        stand_in::quiet_and_awake(&web);
+        stand_in::quiet(&web);
         // SAFETY: the guard has every method these delegates must have. The view only points to it, so it lives in
         // `Website`, beside the view.
         unsafe {
@@ -140,9 +141,35 @@ fn configuration(mtm: MainThreadMarker) -> Retained<WKWebViewConfiguration> {
         config.setApplicationNameForUserAgent(Some(&NSString::from_str(&program_name(system::version()))));
         // Only a click opens the browser.
         config.preferences().setJavaScriptCanOpenWindowsAutomatically(false);
+        go_on_while_hidden(&config.preferences());
         #[cfg(feature = "stand-in")]
         stand_in::made_up_devices(&config.preferences());
         config
+    }
+}
+
+/// Messages arrive and a call stays while nobody sees the window. WebKit would stop a hidden page after some seconds.
+fn go_on_while_hidden(preferences: &WKPreferences) {
+    // SAFETY: a plain setting.
+    unsafe { preferences.setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None) };
+    // WebKit offers these two but hasn't made them public. Without the first a hidden page does something once a second
+    // at most. Without the second it gets slower after half a minute.
+    if preferences.respondsToSelector(sel!(_setHiddenPageDOMTimerThrottlingEnabled:)) {
+        // SAFETY: WebKit has the method. It takes a yes or no.
+        let _: () = unsafe { msg_send![preferences, _setHiddenPageDOMTimerThrottlingEnabled: false] };
+    }
+    if preferences.respondsToSelector(sel!(_setPageVisibilityBasedProcessSuppressionEnabled:)) {
+        // SAFETY: the same.
+        let _: () = unsafe { msg_send![preferences, _setPageVisibilityBasedProcessSuppressionEnabled: false] };
+    }
+}
+
+/// A window that lies behind others is open all the same. WebKit would call its page hidden, and then the website says
+/// that its person is gone.
+fn open_behind_others(web: &WKWebView) {
+    if web.respondsToSelector(sel!(_setWindowOcclusionDetectionEnabled:)) {
+        // SAFETY: WebKit has the method. It takes a yes or no.
+        let _: () = unsafe { msg_send![web, _setWindowOcclusionDetectionEnabled: false] };
     }
 }
 
@@ -640,13 +667,10 @@ mod stand_in {
         let _: () = unsafe { msg_send![preferences, _setMockCaptureDevicesEnabled: true] };
     }
 
-    /// Nothing is heard in the room. And WebKit takes the window for one that can be seen, whatever lies above it.
-    pub fn quiet_and_awake(web: &WKWebView) {
-        // SAFETY: WebKit has both methods. They take a number (1: no sound) and a yes or no.
-        unsafe {
-            let _: () = msg_send![web, _setPageMuted: 1usize];
-            let _: () = msg_send![web, _setWindowOcclusionDetectionEnabled: false];
-        }
+    /// Nothing is heard in the room.
+    pub fn quiet(web: &WKWebView) {
+        // SAFETY: WebKit has the method. It takes a number, and 1 means no sound.
+        let _: () = unsafe { msg_send![web, _setPageMuted: 1usize] };
     }
 
     impl Website {

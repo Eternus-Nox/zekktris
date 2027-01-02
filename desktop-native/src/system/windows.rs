@@ -1,7 +1,7 @@
 //! Windows. Everything here belongs to the main thread, except `get` and `Door`.
 
 use super::split;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, c_void};
 use std::fs::{self, File};
@@ -434,11 +434,7 @@ pub fn get(address: &str) -> Result<Reply, NoReply> {
     let (send, answer) = mpsc::channel();
     // WinHTTP has a limit for each step, and none for all of them together.
     thread::spawn(move || drop(send.send(request(&address))));
-    match answer.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(reply)) => Ok(reply),
-        Ok(Err(error)) => Err(no_reply(&error)),
-        Err(_) => Err(NoReply::Unreachable),
-    }
+    answer.recv_timeout(Duration::from_secs(10)).unwrap_or(Err(NoReply::Unreachable))
 }
 
 /// One of WinHTTP's three kinds of handles.
@@ -457,18 +453,40 @@ impl Drop for Web {
     }
 }
 
+/// WinHTTP has one error for everything that can be wrong with https. What exactly it is, it tells this during the call.
+unsafe extern "system" fn note_flaw(_: *mut c_void, flaw: usize, what: u32, about: *mut c_void, _: u32) {
+    if what == WINHTTP_CALLBACK_STATUS_SECURE_FAILURE {
+        // SAFETY: the cell in `request`, which waits for this, and a number that is there during the call.
+        unsafe { (*(flaw as *const Cell<u32>)).set(*about.cast()) };
+    }
+}
+
+fn request(address: &str) -> Result<Reply, NoReply> {
+    let flaw = Cell::new(0);
+    ask_web(address, &flaw).map_err(|_error| {
+        #[cfg(test)]
+        eprintln!("{address}: {_error} {:x}", flaw.get());
+        match flaw.get() {
+            0 => NoReply::Unreachable,
+            // It doesn't get as far as a certificate.
+            flaw if flaw & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR != 0 => NoReply::NotHttps,
+            _ => NoReply::Certificate,
+        }
+    })
+}
+
 /// More than this no server says about itself.
 const LONGEST_REPLY: usize = 100_000;
 
-fn request(address: &str) -> windows::core::Result<Reply> {
+fn ask_web(address: &str, flaw: &Cell<u32>) -> windows::core::Result<Reply> {
     let url = Url::parse(address).map_err(|_| E_INVALIDARG)?;
     let host = HSTRING::from(url.host_str().unwrap_or_default());
     let path = HSTRING::from(&url[url::Position::BeforePath..url::Position::AfterQuery]);
     let port = url.port_or_known_default().unwrap_or_default();
     let secure = if url.scheme() == "https" { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
     let program = HSTRING::from(concat!("zekktris-desktop/", env!("CARGO_PKG_VERSION")));
-    // SAFETY: each handle is closed after everything that came out of it, all texts outlive the calls that take them, and
-    // every length is that of its buffer.
+    // SAFETY: each handle is closed after everything that came out of it, all texts and `flaw` outlive the calls that take
+    // them, and every length is that of its buffer.
     unsafe {
         // As the person has set it up for the whole computer. Nothing is stored, and nothing stored is sent along.
         let web = Web::new(WinHttpOpen(&program, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
@@ -477,7 +495,8 @@ fn request(address: &str) -> windows::core::Result<Reply> {
         let request = Web::new(WinHttpOpenRequest(server.0, None, &path, None, None, ptr::null(), secure))?;
         // Also not the name and the password of the person at this computer.
         WinHttpSetOption(Some(request.0), WINHTTP_OPTION_AUTOLOGON_POLICY, Some(&WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH.to_ne_bytes()))?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+        WinHttpSetStatusCallback(request.0, Some(note_flaw), WINHTTP_CALLBACK_FLAG_SECURE_FAILURE, 0);
+        WinHttpSendRequest(request.0, None, None, 0, 0, ptr::from_ref(flaw) as usize)?;
         WinHttpReceiveResponse(request.0, ptr::null_mut())?;
         Ok(Reply { address: last_address(&request)?, status: status(&request)?, body: body(&request)? })
     }
@@ -513,20 +532,6 @@ fn body(request: &Web) -> windows::core::Result<String> {
         all.extend_from_slice(&part[..got as usize]);
     }
     Ok(String::from_utf8_lossy(&all).into_owned())
-}
-
-fn no_reply(error: &windows::core::Error) -> NoReply {
-    match WIN32_ERROR::from_error(error).map_or(0, |error| error.0) {
-        ERROR_WINHTTP_SECURE_CHANNEL_ERROR => NoReply::NotHttps,
-        ERROR_WINHTTP_SECURE_FAILURE
-        | ERROR_WINHTTP_SECURE_CERT_CN_INVALID
-        | ERROR_WINHTTP_SECURE_CERT_DATE_INVALID
-        | ERROR_WINHTTP_SECURE_CERT_REVOKED
-        | ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE
-        | ERROR_WINHTTP_SECURE_INVALID_CA
-        | ERROR_WINHTTP_SECURE_INVALID_CERT => NoReply::Certificate,
-        _ => NoReply::Unreachable,
-    }
 }
 
 // ── For tests only ──

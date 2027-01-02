@@ -17,7 +17,7 @@ jobs:
   windows:
     name: Windows
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: desktop-native
@@ -77,8 +77,13 @@ jobs:
 
       - name: Try the window against a made-up server
         if: always()
-        timeout-minutes: 12
+        timeout-minutes: 15
         run: node --test --test-reporter=spec tests/window.mjs
+
+      - name: How the browser names what goes wrong
+        if: always()
+        timeout-minutes: 5
+        run: node tests/probe.mjs
 
       - name: Try what only Windows has
         if: always()

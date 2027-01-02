@@ -6,10 +6,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { createServer as createSecure } from 'node:https';
 import { join } from 'node:path';
 import { WINDOWS, settings, start, until, wait, written } from './app.mjs';
-import { app, at, elsewhere, home, html, question, scratch } from './made-up.mjs';
+import { app, at, crash, elsewhere, home, html, question, scratch, servers, unproven } from './made-up.mjs';
 
 /** How a page speaks to the app, if it may. */
 const SPEAKS = WINDOWS ? 'chrome.webview' : 'webkit.messageHandlers.zekktris';
@@ -61,11 +60,13 @@ app('only the server\'s own page gets the microphone and the camera', async (app
   const made_up = WINDOWS ? /^audio Fake [^,]+,video fake_device_0$/ : /^audio Mock audio device 1,video Mock video device 1$/;
   assert.match(await app.js(ask), made_up);
   const page = `<script>${ask}.then((got) => parent.postMessage(got, '*'))</script>`;
+  // On Windows a page can lend its rights to a frame, as in every browser. The website never does.
+  const lent = WINDOWS ? '' : 'microphone *; camera *';
   for (const server of strangers()) {
     server.pages['/listens'] = (_, answer) => html(answer, page);
     const got = await app.js(`new Promise((done) => {
       onmessage = (e) => done(e.data);
-      document.body.append(Object.assign(document.createElement('iframe'), { allow: 'microphone *; camera *', src: '${server.origin}/listens' }));
+      document.body.append(Object.assign(document.createElement('iframe'), { allow: '${lent}', src: '${server.origin}/listens' }));
     })`);
     assert.equal(got, 'NotAllowedError');
   }
@@ -165,7 +166,7 @@ app('a frame can\'t ask anything in the name of the server', async (app) => {
 app('a page that dies while it asks leaves no question behind', async (app) => {
   const answer = app.js(`confirm('Still there?')`).catch(() => 'gone');
   await question(app);
-  process.kill((await app.look()).process, 'SIGKILL');
+  await crash(app);
   assert.equal(await answer, 'gone');
   await at(app, '/');
   await until('no question any more', async () => !(await app.look()).question);
@@ -410,21 +411,12 @@ app('a server without https says so when it should have it', async (app) => {
   await says(app, /No secure connection to 127\.0\.0\.1:/);
 }, { first: () => settings({ serverUrl: home.origin.replace('http:', 'https:') }) });
 
-let unproven;
+let stranger;
 app('a server whose certificate nobody vouches for stays shut', async (app) => {
   await says(app, /can't prove who it is/);
-  unproven.close();
-  assert.equal(unproven.asked, 0, 'it was told nothing');
-}, {
-  first: async () => {
-    const [key, cert] = ['key.pem', 'cert.pem'].map((name) => join(scratch, name));
-    execFileSync(WINDOWS ? 'openssl' : '/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-keyout', key, '-out', cert], { stdio: 'ignore' });
-    unproven = createSecure({ key: readFileSync(key), cert: readFileSync(cert) }, (_, answer) => (unproven.asked++, html(answer, 'let in')));
-    unproven.asked = 0;
-    await new Promise((done) => unproven.listen(0, '127.0.0.1', done));
-    settings({ serverUrl: `https://127.0.0.1:${unproven.address().port}` });
-  },
-});
+  stranger.close();
+  assert.equal(stranger.asked, 0, 'it was told nothing');
+}, { first: async () => settings({ serverUrl: (stranger = await unproven()).origin }) });
 
 app('"Try now" tries now', async (app) => {
   home.pages['/'] = (_, answer) => answer.writeHead(503).end();
@@ -433,7 +425,7 @@ app('"Try now" tries now', async (app) => {
   if (!WINDOWS) {
     await wait(500);
     assert.equal(await app.js('location.href'), `${home.origin}/`);
-    process.kill((await app.look()).process, 'SIGKILL');
+    await crash(app);
   }
   await until('the notice', () => app.js(`location.href === 'about:blank' && /busy|503|answer/i.test(document.body.innerText)`));
   home.pages = {};
@@ -443,9 +435,9 @@ app('"Try now" tries now', async (app) => {
 
 app('a page whose process is gone comes back where it was, but not forever', async (app) => {
   await app.js(`history.pushState(null, '', '/channel/5')`);
-  process.kill((await app.look()).process, 'SIGKILL');
+  await crash(app);
   await at(app, '/channel/5');
-  process.kill((await app.look()).process, 'SIGKILL');
+  await crash(app);
   await until('the notice', () => app.js(`location.href === 'about:blank' && document.body.innerText`));
   assert.equal(await app.js(`document.querySelector('a').href`), `${home.origin}/`);
 });
@@ -463,13 +455,13 @@ app('a page that hangs is loaded again after a while', async (app) => {
   await stop(6_000);
   await wait(6_000);
   if (!WINDOWS) process.kill(page, 'SIGCONT');
-  await app.js('1');
+  await app.js('window.stays = 1');
   const since = Date.now();
   await stop(600_000);
   await until('the end of it', () => app.saw('EndPage'), 60_000);
   assert.ok(Date.now() - since >= 45_000, `${Date.now() - since} ms`);
   await at(app, '/');
-  assert.notEqual((await app.look()).process, page);
+  assert.equal(await app.js('window.stays'), null);
 });
 
 app('settings that were only half written are the built-in ones', async (app) => {
@@ -507,9 +499,7 @@ app('a server that sends the app to another one asks first', async (app) => {
 }, { first: moves(() => named(elsewhere)) });
 
 app('another server can be chosen', async (app) => {
-  await app.js('window.zekktris.openServerPicker()');
-  await until('the server window', () => app.servers('!!document.querySelector("input")'));
-  const connect = (to) => app.servers(`(() => { const i = document.querySelector('input'); i.value = ${JSON.stringify(to)}; i.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('#connect').click(); })()`);
+  const connect = await servers(app);
   elsewhere.pages['*'] = (_, answer) => answer.writeHead(404).end();
   await connect(elsewhere.origin);
   await until('the reason', () => app.servers(`/isn't a Zekktris server/.test(document.body.innerText)`));
@@ -529,6 +519,37 @@ app('closing hides it, and a click on its icon brings it back', async (app) => {
   await app.do('reopen');
   await until('the window', async () => (await app.look()).visible);
   assert.deepEqual(await until('both', () => app.js('window.heard.length === 2 && window.heard')), [false, true]);
+});
+
+const heard = [];
+app('hidden, the page works on and hears what arrives', async () => {
+  // Nobody talks to the app in the meantime: that alone would wake the page. WebKit stops one that is hidden after six
+  // seconds, if nobody tells it not to.
+  await wait(14_000);
+  const [first, ...later] = heard.slice(-6);
+  assert.ok(heard.length >= 12, `it answered ${heard.length} of 14 messages`);
+  assert.ok(later.every((message) => message.late < 1_000), JSON.stringify(later));
+  // Ten a second, if the computer has nothing else to do.
+  assert.ok(later.at(-1).ticks - first.ticks >= 35, JSON.stringify([first, ...later]));
+}, {
+  given: ['--hidden'],
+  first() {
+    home.pages['/'] = (_, answer) => html(answer, `<script>
+      let ticks = 0;
+      setInterval(() => ticks++, 100);
+      new EventSource('/news').onmessage = (e) => fetch('/heard?' + e.data + '&' + ticks);
+    </script>`);
+    home.pages['/news'] = (request, answer) => {
+      answer.writeHead(200, { 'content-type': 'text/event-stream' });
+      const news = setInterval(() => answer.write(`data: ${Date.now()}\n\n`), 1_000);
+      request.socket.on('close', () => clearInterval(news));
+    };
+    home.pages['/heard'] = (request, answer) => {
+      const [sent, ticks] = request.url.split('?')[1].split('&').map(Number);
+      heard.push({ late: Date.now() - sent, ticks });
+      answer.end();
+    };
+  },
 });
 
 app('it opens at its old place, and stays hidden when it starts at login', async (app) => {

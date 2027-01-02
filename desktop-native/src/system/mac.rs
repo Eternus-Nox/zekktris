@@ -9,11 +9,11 @@ use objc2_app_kit::{
     NSWindow, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSBundle, NSData, NSError, NSFileManager, NSHTTPURLResponse, NSPoint, NSProcessInfo, NSRect,
+    NSActivityOptions, NSArray, NSBundle, NSData, NSError, NSFileManager, NSHTTPURLResponse, NSPoint, NSProcessInfo, NSRect,
     NSSearchPathDirectory, NSSearchPathDomainMask, NSSize, NSString, NSURL, NSURLErrorDomain, NSURLResponse,
     NSURLSession, NSURLSessionConfiguration,
 };
-use std::{cell::Cell, env, fs, io, path::Path, path::PathBuf, process::Command, sync::mpsc};
+use std::{cell::Cell, env, fs, io, mem, path::Path, path::PathBuf, process::Command, sync::mpsc};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoop;
 use tao::monitor::MonitorHandle;
@@ -80,9 +80,20 @@ pub fn no_web_view<T>(error: wry::Error) -> T {
 
 /// Before the event loop runs. A start at login doesn't take the keyboard away from anybody.
 pub fn prepare<T>(events: &mut EventLoop<T>, start: &Start) {
+    stay_quick();
     events.set_activate_ignoring_other_apps(!start.hidden);
     #[cfg(feature = "stand-in")]
     stand_in::stay_aside(events);
+}
+
+/// macOS slows down a program whose window nobody sees, and this one passes on what arrives. The computer may still go to
+/// sleep.
+fn stay_quick() {
+    let why = NSString::from_str("Messages and calls arrive while the window is hidden");
+    let options = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep;
+    let activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &why);
+    // It ends with the program.
+    mem::forget(activity);
 }
 
 /// The icon stands in the Dock, and not on a window.
@@ -344,7 +355,7 @@ pub mod stand_in {
         unsafe {
             let class: *const AnyClass = msg_send![&*ns(window), class];
             for which in [sel!(isKeyWindow), sel!(isMainWindow), sel!(hasKeyAppearance)] {
-                let yes = std::mem::transmute::<extern "C" fn(&AnyObject, Sel) -> Bool, objc2::runtime::Imp>(yes);
+                let yes = mem::transmute::<extern "C" fn(&AnyObject, Sel) -> Bool, objc2::runtime::Imp>(yes);
                 ffi::class_replaceMethod(class.cast_mut(), which, yes, c"B@:".as_ptr());
             }
         }

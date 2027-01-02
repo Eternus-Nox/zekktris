@@ -4,10 +4,10 @@
 // It stores things where everybody's own Zekktris does. So it stops at once on a computer where somebody uses one.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { screen, until, wait } from './app.mjs';
+import { forget, screen, until, wait } from './app.mjs';
 import { html, server } from './made-up.mjs';
 
 const PROGRAM = fileURLToPath(new URL('../target/release/zekktris-desktop.exe', import.meta.url));
@@ -38,6 +38,8 @@ test('the app opens its window and takes a link', { timeout: 60_000 }, async () 
   } finally {
     first.kill();
     await home.stop();
-    rmSync(FOLDER, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    const since = Date.now();
+    await forget(FOLDER);
+    console.log(`the browser was gone ${Date.now() - since} ms after the app`);
   }
 });

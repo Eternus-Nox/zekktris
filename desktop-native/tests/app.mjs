@@ -31,8 +31,8 @@ export function settings(of) {
   writeFileSync(SETTINGS, typeof of === 'string' ? of : JSON.stringify(of));
 }
 export const written = () => JSON.parse(readFileSync(SETTINGS, 'utf8'));
-/** On Windows the browser lets go of its files a moment after the app has ended. */
-export const forget = () => rmSync(FOLDER, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+/** On Windows the browser goes a moment after the app, and until then it still writes. */
+export const forget = (folder = FOLDER) => until(`${folder} is gone`, () => (rmSync(folder, { recursive: true, force: true }), true));
 
 /** What is on the screen of a computer that runs tests only. `ZK_SEEN` is the folder for it. */
 export function screen(name) {
@@ -57,17 +57,20 @@ export function start(...given) {
     else asked?.yes(said.is);
   });
   program.stderr.on('data', (data) => (app.complaints += data));
+  const ended = () => new Error(`the app has ended: ${JSON.stringify(app.ended)}`);
   const gone = new Promise((done) =>
-    program.on('exit', (code, signal) => {
+    program.on('exit', async (code, signal) => {
+      // What it said last is still on its way.
+      await wait(100);
       app.ended = { code, signal };
-      for (const { no } of waiting.values()) no(new Error('the app has ended'));
+      for (const { no } of waiting.values()) no(ended());
       done(app.ended);
     }),
   );
 
   const tell = (what) =>
     new Promise((yes, no) => {
-      if (app.ended) return no(new Error('the app has ended'));
+      if (app.ended) return no(ended());
       const id = ++last;
       waiting.set(id, { yes, no });
       const late = () => waiting.delete(id) && no(new Error(`no answer to ${JSON.stringify(what).slice(0, 120)}`));

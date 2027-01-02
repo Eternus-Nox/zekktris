@@ -44,6 +44,14 @@ const server = {
   ...call,
 };
 
+/** The server has never run on Windows: it looks for its tables at "/D:/…". This takes the first "/" away. */
+const PATHS = `data:text/javascript,${encodeURIComponent(`
+  import fs from 'node:fs';
+  for (const name of ['existsSync', 'readFileSync']) {
+    const real = fs[name];
+    fs[name] = (path, ...more) => real(typeof path === 'string' ? path.replace(/^\\/(?=[A-Z]:\\/)/, '') : path, ...more);
+  }`)}`;
+
 const programs = [];
 function run(command, given, { at = folder, env = {} } = {}) {
   const program = spawn(command, given, { cwd: at, env: { ...process.env, ...env }, stdio: 'inherit' });
@@ -68,9 +76,12 @@ async function person(name, password) {
 let code = 1;
 try {
   run(process.env.ZK_LIVEKIT, ['--config', config]);
-  run(process.execPath, ['--import', '@zekktris/tsconfig/run', 'src/index.ts'], { at: here('../../apps/api'), env: server });
+  await until('the call server', async () => (await fetch(call.LIVEKIT_HTTP_URL)).ok);
+  run(process.execPath, ['--import', PATHS, '--import', '@zekktris/tsconfig/run', 'src/index.ts'], { at: here('../../apps/api'), env: server });
+  const answers = async (at) => (await fetch(`${at}/api/v1/instance/info`)).ok;
+  await until('the server', () => answers('http://127.0.0.1:3000'), 60_000);
   run(process.execPath, ['node_modules/vite/bin/vite.js', 'preview', '--port', '5173', '--strictPort'], { at: here('../../apps/web') });
-  await until('the whole of it', async () => (await fetch(`${WEBSITE}/api/v1/instance/info`)).ok && (await fetch(call.LIVEKIT_HTTP_URL)).ok, 60_000);
+  await until('the website', () => answers(WEBSITE));
 
   const password = secret();
   writeFileSync(join(folder, 'password'), password);

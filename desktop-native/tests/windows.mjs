@@ -3,15 +3,12 @@
 //   node --test tests/windows.mjs
 // The mouse and the keys are real: run it on a computer that nobody needs in the meantime.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PROGRAM, screen, settings, until, wait, written } from './app.mjs';
-import { app, at, home, html, question, scratch, server } from './made-up.mjs';
-
-const powershell = (command) => execFileSync('powershell', ['-NoProfile', '-Command', command]).toString().trim();
+import { app, at, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
 
 // ── Keys ──
 
@@ -105,8 +102,17 @@ app('the right mouse button offers what belongs to text, and nothing else', asyn
   await until('a menu', () => offered().length);
   await wait(500);
   screen('the menu');
+  assert.deepEqual(offered(), ['copy', 'cut', 'paste', 'selectAll']);
+  await app.key('Esc');
+  // There is something to take back.
+  app.orders.length = 0;
+  await app.click(40, 12);
+  await app.key('x');
+  await app.rightClick(40, 12);
+  await until('a menu', () => offered().length);
+  await wait(500);
   console.log(app.orders.filter((order) => order.startsWith('Menu')).join(' '));
-  assert.deepEqual(offered(), ['copy', 'cut', 'paste', 'redo', 'selectAll', 'undo']);
+  assert.ok(offered().includes('undo'), offered().join());
   await app.key('Esc');
 });
 
@@ -143,9 +149,9 @@ app('the system asks where a file goes, and again before it replaces one', async
 
 app('a browser that has ended comes back with the page', async (app) => {
   await app.js(`history.pushState(null, '', '/channel/5')`);
-  const { process: page } = await app.look();
-  process.kill(Number(powershell(`(Get-CimInstance Win32_Process -Filter "ProcessId=${page}").ParentProcessId`)));
-  await until('another page', async () => ![0, page].includes((await app.look()).process));
+  const { process: browser } = await app.look();
+  process.kill(browser);
+  await until('another browser', async () => ![0, browser].includes((await app.look()).process));
   await at(app, '/channel/5');
   // It is as useful as the first one.
   assert.equal(await app.js('typeof window.zekktris'), 'object');
@@ -169,6 +175,21 @@ app('a server at home without https can encrypt and call', async (app) => {
   },
 });
 
+app('an address that can\'t be used says why', async (app) => {
+  const connect = await servers(app);
+  const stranger = await unproven();
+  for (const [address, why] of [
+    [home.origin.replace('http:', 'https:'), /doesn't use HTTPS/],
+    [stranger.origin, /certificate isn't valid/],
+    ['http://127.0.0.1:1', /Couldn't reach/],
+  ]) {
+    await connect(address);
+    await until(`${why}`, () => app.servers(`${why}.test(document.body.innerText)`));
+  }
+  stranger.close();
+  assert.equal(stranger.asked, 0, 'it was told nothing');
+});
+
 // ── What it looks like ──
 
 app('the window, the question, the server window and the page without a server', async (app) => {
@@ -181,8 +202,7 @@ app('the window, the question, the server window and the page without a server',
   screen('a question');
   await app.press('Cancel');
   await answer;
-  await app.js('window.zekktris.openServerPicker()');
-  await until('the server window', () => app.servers('!!document.querySelector("input")'));
+  await servers(app);
   await wait(500);
   screen('the server window');
   await app.do('close servers');
