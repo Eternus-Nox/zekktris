@@ -2534,6 +2534,28 @@ usersRouter.patch(
   },
 );
 
+// The bot's picture, as somebody's own: one file, cut and shrunk to the spot.
+usersRouter.post(
+  '/@me/bots/:id/avatar',
+  requireAuth,
+  requireHumanSession,
+  validate('param', z.object({ id: snowflakeSchema })),
+  async (c) => {
+    const ownerId = requireUserId(c);
+    const botId = BigInt(c.req.valid('param').id);
+    const bots = await import('../services/bots');
+    // Before any work goes into the picture.
+    await bots.loadOwnedBot(botId, ownerId);
+    const { file } = await parseFormBody(c);
+    if (!(file instanceof File)) {
+      throw errors.badRequest('Missing file (expected multipart field "file")');
+    }
+    const { saveSpotPicture } = await import('../services/spotPictures');
+    const saved = await saveSpotPicture(file, { spot: 'avatar', what: 'Avatar', userId: ownerId });
+    return c.json({ bot: toBotDTO(await bots.updateBotProfile(botId, ownerId, { avatarUrl: saved.url })) });
+  },
+);
+
 usersRouter.delete(
   '/@me/bots/:id',
   requireAuth,

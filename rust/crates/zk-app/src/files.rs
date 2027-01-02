@@ -260,6 +260,7 @@ mod tests {
             ("/guilds/5/icon", 64),
             ("/guilds/5/banner", 64),
             ("/webhooks/5/avatar", 64),
+            ("/users/@me/bots/5/avatar", 64),
             ("/guilds/5/emojis", 1004),
             ("/guilds/5/stickers", 1004),
             ("/guilds/5/event-image-uploads", 1004),

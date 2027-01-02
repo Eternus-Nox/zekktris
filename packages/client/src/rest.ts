@@ -1066,6 +1066,14 @@ export class RestClient {
     return this.request('PATCH', `/users/@me/bots/${botId}`, patch);
   }
 
+  /** Another picture for one of your bots: PNG, JPEG, GIF or WebP, cut and
+      shrunk like a person's. `updateBot` with `avatarUrl: null` takes it away. */
+  uploadBotAvatar(botId: string, file: File): Promise<{ bot: Bot }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    return this.request('POST', `/users/@me/bots/${botId}/avatar`, fd);
+  }
+
   /** Delete a bot permanently. */
   deleteBot(botId: string): Promise<{ ok: boolean }> {
     return this.request('DELETE', `/users/@me/bots/${botId}`);

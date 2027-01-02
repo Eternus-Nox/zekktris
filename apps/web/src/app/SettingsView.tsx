@@ -121,6 +121,7 @@ import { MicLevelMeter } from '../lib/MicLevelMeter';
 import { useStepUpPassword } from '../lib/StepUpPassword';
 import { recordSelfUser, useSelfStatus } from '../lib/selfStatus';
 import { effectiveStatusOf } from '../lib/presenceActivity';
+import { BotPicture } from './BotPicture';
 import { TransferRing } from './UploadProgressViews';
 
 type Status = 'online' | 'idle' | 'dnd' | 'invisible';
@@ -4501,6 +4502,18 @@ function BotsSection() {
     }
   }
 
+  const showBot = (now: import('@zekktris/client').Bot) =>
+    setBots((prev) => (prev ?? []).map((b) => (b.id === now.id ? now : b)));
+
+  async function handleRemovePicture(botId: string) {
+    try {
+      showBot((await rest.updateBot(botId, { avatarUrl: null })).bot);
+      toasts.push('Picture removed', 'success');
+    } catch (e) {
+      toasts.push(e instanceof ApiError ? e.message : 'Could not remove the picture', 'error');
+    }
+  }
+
   async function handleAddToGuild(botId: string, guildId: string) {
     try {
       await rest.addBotToGuild(guildId, botId);
@@ -4649,12 +4662,7 @@ function BotsSection() {
               className="rounded-lg border border-line bg-bg-2 p-3 space-y-2"
             >
               <div className="flex items-center gap-2">
-                <span
-                  className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-semibold overflow-hidden ${avatarColor(bot.id)}`}
-                >
-                  <span className="zk-avatar-initials">{avatarInitials(bot.displayName)}</span>
-                  <AvatarImage src={bot.avatarUrl} />
-                </span>
+                <BotPicture bot={bot} onChange={showBot} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
                     <span className="text-sm text-ink-1 truncate">{bot.displayName}</span>
@@ -4745,6 +4753,15 @@ function BotsSection() {
                   >
                     {bot.botEventUrl ? 'Events: on' : 'Events'}
                   </button>
+                  {bot.avatarUrl && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRemovePicture(bot.id)}
+                      className="px-2.5 py-1 rounded-md bg-bg-1 border border-line text-xs text-ink-1 hover:bg-bg-3"
+                    >
+                      Remove picture
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleRegen(bot.id)}

@@ -3,14 +3,17 @@
 
 use crate::app::App;
 use crate::changes::Changes;
+use crate::files;
 use crate::locks::lock;
 use crate::names::{about, display_name, username};
-use crate::people::{PublicUser, people};
+use crate::people::{PublicUser, people, profile_changed};
 use crate::refusal::{Refusal, bad_request, forbidden, internal, not_found};
 use crate::request::{Answer, Cx, With, created, just_ok, ok, ok_with};
 use crate::routes::{Route, routes};
 use crate::rules::{is_https, or_null, trimmed, uploaded, url};
 use crate::signin::person;
+use crate::spots::AVATAR;
+use crate::store::Stored;
 use crate::words::must_be_decent;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -24,6 +27,7 @@ pub static ROUTES: &[Route] = routes![
     POST "/api/v1/users/@me/bots" => person(make),
     PATCH "/api/v1/users/@me/bots/:id" => person(change),
     DELETE "/api/v1/users/@me/bots/:id" => person(remove),
+    POST "/api/v1/users/@me/bots/:id/avatar" => person(show),
     POST "/api/v1/users/@me/bots/:id/token" => person(renew_token),
     PUT "/api/v1/users/@me/bots/:id/event-config" => person(say_where_events_go),
     GET "/api/v1/users/@me/bots/:id/commands" => person(commands),
@@ -133,8 +137,10 @@ pub async fn belongs_to(db: &Connection, bot: Id, who: Id) -> Result<Option<bool
 }
 
 async fn must_be_mine(db: &Connection, bot: Id, me: Id) -> Result<(), Refusal> {
-    if belongs_to(db, bot, me).await?.ok_or_else(|| not_found("Bot"))? { Ok(()) } else { Err(forbidden("You do not own this bot.")) }
+    if belongs_to(db, bot, me).await?.ok_or_else(|| not_found("Bot"))? { Ok(()) } else { Err(forbidden(NOT_YOURS)) }
 }
+
+const NOT_YOURS: &str = "You do not own this bot.";
 
 const CHANGE: Query = Query {
     name: "change a bot",
@@ -152,11 +158,47 @@ async fn change(cx: &Cx, me: Id) -> Answer {
     changes.set("bio", body.maybe("bio", or_null(about(200))));
     body.done()?;
 
-    let db = cx.db.connection().await?;
-    must_be_decent(&db, name.as_deref().unwrap_or_default(), NOT_THAT_NAME).await?;
-    must_be_mine(&db, bot, me).await?;
+    must_be_decent(&cx.db.connection().await?, name.as_deref().unwrap_or_default(), NOT_THAT_NAME).await?;
     changes.set("displayName", name);
-    let changed = db.all(&CHANGE, [(&bot, Type::INT8), (&changes.columns(), Type::JSONB), (&Millis::now(), Type::TIMESTAMPTZ)]).await?;
+    save(cx, me, bot, &changes, None).await
+}
+
+/// Its picture, as somebody's own.
+async fn show(cx: &Cx, me: Id) -> Answer {
+    let bot = cx.path_id("id")?;
+    // Before any work goes into the picture.
+    must_be_mine(&cx.db.connection().await?, bot, me).await?;
+    let picture = cx.spot_picture(me, &AVATAR, "Avatar").await?;
+    let mut changes = Changes::default();
+    changes.set("avatarUrl", Some(&picture.address));
+    save(cx, me, bot, &changes, Some(picture)).await
+}
+
+row! {
+    struct Before { mine: bool, avatar_url: Option<String> }
+}
+
+const HOLD: Query = Query {
+    name: "hold a bot",
+    sql: "SELECT coalesce(bot_owner_id = $2, false) AS mine, avatar_url FROM users WHERE id = $1 AND is_bot FOR NO KEY UPDATE",
+};
+
+/// Everyone who may have it on their screen is told. `picture`: the new one.
+async fn save(cx: &Cx, me: Id, bot: Id, changes: &Changes, picture: Option<Stored>) -> Answer {
+    let tx = cx.db.begin().await?;
+    let before: Before = tx.one(&HOLD, [(&bot, Type::INT8), (&me, Type::INT8)]).await?.ok_or_else(|| not_found("Bot"))?;
+    if !before.mine {
+        return Err(forbidden(NOT_YOURS));
+    }
+    let changed = tx.all(&CHANGE, [(&bot, Type::INT8), (&changes.columns(), Type::JSONB), (&Millis::now(), Type::TIMESTAMPTZ)]).await?;
+    if let Some(picture) = picture {
+        picture.stays();
+    }
+    tx.commit().await?;
+    files::replaced(&cx.app(), changes, [("avatarUrl", before.avatar_url)]);
+
+    let db = cx.db.connection().await?;
+    profile_changed(cx, &db, bot).await?;
     ok_with("bot", as_people(&db, changed).await?.first().ok_or_else(|| not_found("Bot"))?)
 }
 
