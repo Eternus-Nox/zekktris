@@ -212,15 +212,22 @@ app('a word that somebody puts into the dictionary is right from then on', async
   await app.key('Enter');
   try {
     await until('Windows knows it', () => powershell(`Get-Content ${dictionary}`).includes('wrongg'));
-    // The browser still knows what it has found in the same text.
-    await write(app, 'i wrongg you ');
-    await wait(3_000);
-    screen('a word that is right from now on');
-    assert.doesNotMatch(await offered(app, 120, 62), /spellcheck/);
-    await app.key('Esc');
+    // The browser hears of it a little later than Windows, and looks a text up again only when something changes in it.
+    for (let time = 1; ; time++) {
+      await write(app, 'i wrongg you ');
+      await wait(3_000);
+      screen('a word that is right from now on');
+      const offers = await offered(app, 120, 62);
+      await app.key('Esc');
+      if (!/spellcheck/.test(offers)) break;
+      assert.ok(time < 4, `it is still wrong: ${offers}`);
+    }
   } finally {
-    // It belongs to whoever uses this computer.
-    powershell(`foreach ($one in Get-Item ${dictionary}) { (Get-Content $one) -ne 'wrongg' | Set-Content $one -Encoding Unicode }`);
+    // It belongs to whoever uses this computer. Now and then something else is reading it just then.
+    await until('the word is out again', () => {
+      powershell(`foreach ($one in Get-Item ${dictionary}) { (Get-Content $one) -ne 'wrongg' | Set-Content $one -Encoding Unicode }`);
+      return !powershell(`Get-Content ${dictionary}`).includes('wrongg');
+    });
   }
 });
 
@@ -242,6 +249,21 @@ app('the window for the server stays when the page behind it is loaded again', a
   await wait(500);
   assert.ok((await app.look()).servers);
 });
+
+app('the page that says what is wrong stays there while the app tries again', async (app) => {
+  // A page that is going doesn't always answer.
+  const says = () => Promise.race([app.js(`/^Can't reach/.test(document.querySelector('h1')?.textContent)`).catch(() => false), wait(300)]);
+  await until('the notice', says, 30_000);
+  const before = app.orders.length;
+  let since, longest = 0;
+  for (const end = Date.now() + 12_000; Date.now() < end; await wait(30)) {
+    if (await says()) since = undefined;
+    else longest = Math.max(longest, Date.now() - (since ??= Date.now()));
+  }
+  assert.ok(app.orders.slice(before).some((order) => order.startsWith('Open(')), 'it has tried again');
+  // To look what is wrong takes two seconds there.
+  assert.ok(longest < 1_500, `it was away for ${longest} ms`);
+}, { first: () => settings({ serverUrl: 'https://127.0.0.1:1111' }) });
 
 // ── The system's own dialogs ──
 

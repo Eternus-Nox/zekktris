@@ -72,6 +72,20 @@ bar('its buttons put the window away, make it large and small, and close it', as
   await until('a hidden one', async () => !(await app.look()).visible);
 });
 
+bar('a button that somebody has used is as before when the window comes back', async (app) => {
+  const empty = colourAt(x + MIDDLE[0], y + MIDDLE[1]);
+  for (const [name, edge] of [['minimize', 132], ['close', 40]]) {
+    await clicks(app, name);
+    await until('it is away', async () => (({ visible, minimized }) => !visible || minimized)(await app.look()));
+    // The mouse leaves while there is no window.
+    await hand('press', x + 20, y + height + 20);
+    await app.do('reopen');
+    await isAt(app, PLACE, 'back again');
+    await wait(500);
+    assert.equal(colourAt(x + width - edge, y + 8), empty, name);
+  }
+});
+
 bar('the window goes with the bar, and its place is remembered', async (app) => {
   await pull(MIDDLE, [120, 60]);
   await isAt(app, [x + 120, y + 60, width, height], 'moved');

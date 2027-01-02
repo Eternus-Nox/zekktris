@@ -139,6 +139,14 @@ function signedIn(is, browser) {
   assert.deepEqual([is.cookie, is.kept], ['session=made-up', KEPT], 'they are signed in as before');
 }
 const TODAYS = /Electron/, OURS = /Edg\//;
+/** Somebody writes, and they click on the notification. Ends when the page has heard it. */
+async function clickOnNews() {
+  const before = went.length;
+  write();
+  await hand('click', 'notification', '^Sam$');
+  await until('the page hears it', () => went.slice(before).includes('/clicked'));
+  console.log(`WHAT WINDOWS KNOWS OF ITS NOTIFICATIONS:\n${powershell("Get-ItemProperty 'HKCU:\\Software\\Classes\\AppUserModelId\\com.zekktris.desktop' -ErrorAction SilentlyContinue | Format-List DisplayName, IconUri, CustomActivator | Out-String; Get-ChildItem 'HKCU:\\Software\\Classes\\CLSID' -ErrorAction SilentlyContinue | ForEach-Object Name; exit 0")}\nthe end of it`);
+}
 
 const step = (name, run) => test(name, { timeout: 400_000 }, async () => {
   const began = logged().length;
@@ -208,6 +216,8 @@ step('somebody has the app of today, and is signed in', async () => {
   await wait(40_000);
   screen('the app of today');
   assert.deepEqual(is.size, [1000, 600, 1]);
+  await beDisturbed();
+  await clickOnNews();
 });
 
 step('they open the new installer while the old app runs', async () => {
@@ -227,9 +237,10 @@ step('they open the new installer while the old app runs', async () => {
 });
 
 step('a link and a second start lead to the one that runs', async () => {
+  const before = went.length;
   powershell(`Start-Process 'zekktris://invite/made-up'`);
-  await until('the page has gone there', () => went.length, 20_000);
-  assert.deepEqual(went, ['/invite/made-up']);
+  await until('the page has gone there', () => went.length > before, 20_000);
+  assert.deepEqual(went.slice(before), ['/invite/made-up']);
   start();
   await wait(3_000);
   assert.equal(known().runs.length, 1, 'still one');
@@ -238,14 +249,11 @@ step('a link and a second start lead to the one that runs', async () => {
 step('it was closed, somebody writes, and a click on the notification leads back', async () => {
   const program = powershell('(Get-Process Zekktris).Id');
   const inFront = async () => (await hand('front')) === program;
-  await beDisturbed();
   // Its button to close. Only the icon beside the clock is left then.
   await hand('press', 40 + 1000 - 23, 40 + 16);
   await until('it is closed', async () => !(await inFront()));
-  write();
-  await hand('click', 'notification', '^Sam$');
+  await clickOnNews();
   await until('it is back', inFront);
-  await until('the page hears it', () => went.includes('/clicked'));
   await wait(1_000);
   screen('after a click on a notification');
 });
@@ -321,6 +329,7 @@ step('the app of today takes its place again', async () => {
   signedIn(await next, TODAYS);
   await wait(1_500);
   screen('the app of today is back');
+  await clickOnNews();
 });
 
 step('the updater of today brings the new one', async () => {
