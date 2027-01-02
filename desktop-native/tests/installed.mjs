@@ -89,7 +89,11 @@ export const stop = () => until('none runs', async () => {
 /** As Windows does it from its list of installed apps. The uninstaller copies itself away, and that copy does the work. */
 export async function takeOff(place = PLACE, ...given) {
   await install(`${place}\\Uninstall Zekktris.exe`, ...given, '/S');
-  await until('it is gone', () => !existsSync(place), 60_000);
+  await until('nothing is left of it', () => {
+    if (existsSync(place)) return false;
+    const { entries, links } = known();
+    return !entries.length && !links.length;
+  }, 60_000);
 }
 
 // The part of Windows that shows our pages.

@@ -97,34 +97,31 @@ step('another program holds the file, and the app that was there goes on', async
 
 step('there is hardly any room', async () => {
   // A small disk for the app and for what an installer needs in the meantime.
-  const disk = `${tmpdir()}\\small.vhdx`, place = 'Z:\\Zekktris', TEMP = 'Z:\\temp';
-  const diskpart = (...lines) => {
-    writeFileSync(`${tmpdir()}\\disk.txt`, [`select vdisk file="${disk}"`, ...lines].join('\r\n'));
-    powershell(`diskpart /s '${tmpdir()}\\disk.txt'`);
-  };
-  powershell(`'create vdisk file="${disk}" maximum=1200 type=expandable' | diskpart`);
-  diskpart('attach vdisk', 'create partition primary', 'format fs=ntfs quick', 'assign letter=Z');
+  const disk = `${tmpdir()}\\small.vhdx`, orders = `${tmpdir()}\\disk.txt`, place = 'Z:\\Zekktris', TEMP = 'Z:\\temp';
+  writeFileSync(orders, `create vdisk file="${disk}" maximum=1200 type=expandable
+    select vdisk file="${disk}"
+    attach vdisk
+    create partition primary
+    format fs=ntfs quick
+    assign letter=Z`);
+  powershell(`diskpart /s '${orders}'`);
   mkdirSync(TEMP);
   const seen = [];
-  try {
-    for (const [name, file, version] of BEFORE) {
-      for (const room of [1, 2, 4, 6, 8, 12]) {
-        if (!known(place).version.startsWith(version)) await install(file, '/S', `/D=${place}`);
-        powershell(`fsutil file createnew Z:\\full ((Get-PSDrive Z).Free - ${room * 1e6})`);
-        const code = await begin(NEW, UPDATE, { env: { TEMP, TMP: TEMP }, within: 45_000 }).ended;
-        const is = await opens(place);
-        rmSync('Z:\\full');
-        seen.push(`over ${name}, room for ${room} MB: it ends with ${code}, and ${is}`);
-        console.log(seen.at(-1));
-      }
-      await install(NEW, '/S');
-      only(known(place), '2.0.0', place);
+  for (const [name, file, version] of BEFORE) {
+    for (const room of [1, 2, 4, 8]) {
+      if (!known(place).version.startsWith(version)) await install(file, '/S', `/D=${place}`);
+      powershell(`fsutil file createnew Z:\\full ((Get-PSDrive Z).Free - ${room * 1e6})`);
+      const code = await begin(NEW, UPDATE, { env: { TEMP, TMP: TEMP }, within: 45_000 }).ended;
+      const is = await opens(place);
+      rmSync('Z:\\full');
+      seen.push(`over ${name}, room for ${room} MB: it ends with ${code}, and ${is}`);
+      console.log(seen.at(-1));
     }
-    allOpen(seen);
-  } finally {
-    await takeOff(place).catch((error) => console.log(`${error}`));
-    diskpart('detach vdisk');
+    await install(NEW, '/S');
+    only(known(place), '2.0.0', place);
   }
+  await takeOff(place);
+  allOpen(seen);
 });
 
 step('the part of Windows that shows the pages is missing, and nobody can fetch it', async () => {

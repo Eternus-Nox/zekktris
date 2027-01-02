@@ -129,7 +129,15 @@
 ; happens, a whole program is there.
 
 !macro customHeader
-  !ifndef BUILD_UNINSTALLER
+  !ifdef BUILD_UNINSTALLER
+    ; The app was taken off.
+    Function un.onUninstSuccess
+      ${ifNot} ${isUpdated}
+        !insertmacro deleteLink "$oldDesktopLink"
+        !insertmacro deleteLink "$oldStartMenuLink"
+      ${endIf}
+    FunctionEnd
+  !else
     Var olderUninstaller
 
     ; This comes before the packer's own section.
@@ -224,6 +232,17 @@
   WriteRegStr SHELL_CONTEXT "${LINKS}" "" "URL:zekktris"
   WriteRegStr SHELL_CONTEXT "${LINKS}" "URL Protocol" ""
   WriteRegStr SHELL_CONTEXT "${LINKS}\shell\open\command" "" '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" "%1"'
+!macroend
+
+; The packer has deleted it, but Explorer may have looked at it in that moment. Then it is still there, and leads nowhere.
+!macro deleteLink IT
+  ${for} $2 1 20
+    ${ifNot} ${FileExists} "${IT}"
+      ${exitFor}
+    ${endIf}
+    Delete "${IT}"
+    Sleep 100
+  ${next}
 !macroend
 
 ; What the app itself has written goes with it. Links and its start at login stay when another version takes its place in the
