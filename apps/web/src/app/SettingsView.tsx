@@ -4666,7 +4666,7 @@ function BotsSection() {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
                     <span className="text-sm text-ink-1 truncate">{bot.displayName}</span>
-                    <span className="shrink-0 inline-flex items-center px-1.5 rounded bg-violet-500/20 text-violet-300 text-[0.5rem] font-bold uppercase tracking-wider leading-4">
+                    <span className="shrink-0 inline-flex items-center px-1.5 rounded bg-accent/20 text-accent text-[0.5rem] font-bold uppercase tracking-wider leading-4">
                       Bot
                     </span>
                   </div>
