@@ -213,6 +213,8 @@ app('a file goes on when the line breaks, and nobody is asked a second time', as
   console.log(`it was asked for ${ranges.length} times: ${ranges.join(', ')}`);
   assert.ok(ranges.length > 1);
   assert.deepEqual(files(app), ['1']);
+  // Because of this mark Windows warns before it starts a program from the internet.
+  assert.match(powershell(`Get-Content -LiteralPath '${place}' -Stream Zone.Identifier`), /ZoneId=3/);
 });
 
 // ── The browser behind the page ──
