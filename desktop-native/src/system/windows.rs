@@ -350,8 +350,7 @@ pub fn pass_on(window: HWND, command: APPCOMMAND_ID) {
 /// it to whoever was used last, and to those it names (`Door::say`).
 pub fn come_forward(window: &Window) {
     // SAFETY: asks for a window of this program.
-    let is = unsafe { SetForegroundWindow(GetLastActivePopup(handle(window))) };
-    zekktris_desktop::log::add(&format!("TRIAL to the front: {}", is.as_bool()));
+    let _ = unsafe { SetForegroundWindow(GetLastActivePopup(handle(window))) };
 }
 
 /// Gives the keyboard to the window, and by that to its page: wry passes it on. Windows has done so already, but a page that

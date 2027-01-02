@@ -100,9 +100,10 @@ fn introduce() {
 
 // ── Clicks ──
 
-// Windows tells of each click twice; the website closes the notification with the first one, so the second finds nothing. The
-// notification itself tells of it always. But on Windows 10 the window stays behind then, and only its button in the taskbar
-// blinks: it may come forward only if Windows has called a class of its program.
+// Windows tells of each click twice: through a class of the program, and through the notification itself. Without the class
+// the window would stay behind on Windows 10, where it may come forward only after such a call, and just its button in the
+// taskbar would blink. Without the other one nobody would hear of a click while the app runs with an administrator's rights:
+// then Windows can't call the class. The website closes a notification when it is clicked, so the second word finds nothing.
 
 /// The name under which Windows finds who hears the clicks. Each was made once, for this.
 fn class() -> GUID {
@@ -128,7 +129,6 @@ struct Ear(Clicked);
 
 impl INotificationActivationCallback_Impl for Ear_Impl {
     fn Activate(&self, _: &PCWSTR, what: &PCWSTR, _: *const NOTIFICATION_USER_INPUT_DATA, _: u32) -> Result<()> {
-        log::add("TRIAL the class is called");
         // SAFETY: Windows gives a text that ends.
         if let Some(key) = unsafe { what.to_string() }.ok().and_then(|what| clicked_key(&what)) {
             (self.0)(key);
@@ -187,7 +187,6 @@ fn show(note: &Note, id: &HSTRING, clicked: &Clicked) -> Result<ToastNotificatio
     toast.SetGroup(&GROUP.into())?;
     let (key, clicked) = (note.key.clone(), clicked.clone());
     toast.Activated(&TypedEventHandler::new(move |_, _| {
-        log::add("TRIAL the notification tells");
         clicked(key.clone());
         Ok(())
     }))?;

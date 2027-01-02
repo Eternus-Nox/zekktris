@@ -219,8 +219,11 @@ app('a word that somebody puts into the dictionary is right from then on', async
     assert.doesNotMatch(await offered(app, 120, 62), /spellcheck/);
     await app.key('Esc');
   } finally {
-    // It belongs to whoever uses this computer.
-    powershell(`foreach ($one in Get-Item ${dictionary}) { (Get-Content $one) -ne 'wrongg' | Set-Content $one -Encoding Unicode }`);
+    // It belongs to whoever uses this computer. Now and then something else is reading it just then.
+    await until('the word is out again', () => {
+      powershell(`foreach ($one in Get-Item ${dictionary}) { (Get-Content $one) -ne 'wrongg' | Set-Content $one -Encoding Unicode }`);
+      return !powershell(`Get-Content ${dictionary}`).includes('wrongg');
+    });
   }
 });
 

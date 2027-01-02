@@ -82,6 +82,7 @@ jobs:
         if: always()
         run: cargo build --locked --features stand-in
 
+      # "force-exit": what a failed test has left open would keep its step waiting until the time is over, and its words unread.
       - name: Try the window against a made-up server
         if: always()
         timeout-minutes: 15
@@ -219,15 +220,16 @@ jobs:
           path: seen
           retention-days: 7
 
-  # For now: which way brings the window to the front after a click on a notification.
-  front:
-    name: After a click on a notification (${{ matrix.system }})
+  # For now: what the buttons of the bar look like when the window comes back, and how long the page without a connection is
+  # away while the app tries again.
+  beside:
+    name: Both apps (${{ matrix.system }})
     strategy:
       fail-fast: false
       matrix:
-        system: [windows-2022, windows-2025]
+        system: [windows-2025, windows-2022]
     runs-on: ${{ matrix.system }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       RUST: 1.100.1
       ZK_SEEN: ${{ github.workspace }}\seen
@@ -253,19 +255,69 @@ jobs:
             desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
             desktop-windows-${{ env.RUST }}-
 
-      - name: Try each way
+      - name: Build the app, for the tests and for people
         working-directory: desktop-native
         run: |
+          cargo build --locked --features stand-in
           cargo build --release --locked
+
+      - name: Get the app of today
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: master
+          path: old
+          sparse-checkout: desktop
+
+      - name: Build the app of today
+        working-directory: old/desktop
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          Copy-Item "$env:GITHUB_WORKSPACE\desktop-native\pack\icon.png" build\icon.png
+          Copy-Item "$env:GITHUB_WORKSPACE\desktop-native\pack\windows\icon.ico" build\icon.ico
+          Add-Type -AssemblyName System.Drawing
+          $large = [Drawing.Image]::FromFile("$PWD\build\icon.png")
+          foreach ($name in 'trayTemplate', 'trayUnread', 'overlay-dot') { (New-Object Drawing.Bitmap $large, 32, 32).Save("$PWD\build\$name.png") }
+          $large.Dispose()
+          npm ci
+          npm run build
+          npx electron-builder --win --dir --publish never
+          Remove-Item release\win-unpacked\resources\app-update.yml -ErrorAction SilentlyContinue
+
+      - name: Use the buttons of both
+        timeout-minutes: 8
+        working-directory: desktop-native
+        env:
+          ZK_OLD: ${{ github.workspace }}\old\desktop\release\win-unpacked\Zekktris.exe
+        run: |
           New-Item -ItemType Directory -Force $env:ZK_SEEN | Out-Null
           (New-Object -ComObject Shell.Application).MinimizeAll()
-          node --test --test-force-exit --test-reporter=spec tests/front.mjs
+          node --test --test-force-exit --test-reporter=spec tests/stays.mjs
+
+      - name: Watch the page without a connection
+        if: always()
+        timeout-minutes: 6
+        working-directory: desktop-native
+        run: |
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          node --test --test-force-exit --test-reporter=spec tests/blink.mjs
+
+      - name: Does the test of the buttons fail without the change?
+        if: always()
+        timeout-minutes: 6
+        working-directory: desktop-native
+        run: |
+          (Get-Content src\bar.js) -notmatch 'bar.onclick = ' | Set-Content src\bar.js
+          cargo build --locked --features stand-in
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          node --test --test-force-exit --test-reporter=spec --test-name-pattern "somebody has used" tests/bar.mjs
+          "WITHOUT THE CHANGE IT ENDS WITH $LASTEXITCODE"
+          exit 0
 
       - name: Keep what was seen
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: front-${{ matrix.system }}
+          name: beside-${{ matrix.system }}
           path: seen
           retention-days: 7
-

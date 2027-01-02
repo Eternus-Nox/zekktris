@@ -204,8 +204,7 @@ test('a file is chosen, sent and saved, and a question comes before its end', { 
   assert.deepEqual((await until('the question', async () => (await app.look()).question))[0], ['Delete this message?']);
   await app.press('OK');
   await clicked;
-  // So the page has got the answer. In the app itself the website may put the message back: it reads the chat anew when the
-  // question closes, and that page can be older than the deletion.
+  // Seen from the other side: the app's own page reads the chat anew when a question closes, and may be in the middle of it.
   await until('the file to go', async () => !(await inChat(other)));
 });
 
