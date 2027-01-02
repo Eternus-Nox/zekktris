@@ -2424,9 +2424,11 @@ final class AppStore: ObservableObject {
         selectedGuild = guild
         channels = []
         members = [:]
+        guildEmojis = []
         Task { await loadChannels(guild) }
         Task { await loadMembers(guild) }
         Task { await loadRoles(guild) }
+        Task { await loadEmojis() }
     }
 
     /// Switch the rail to DM mode.
@@ -6112,8 +6114,8 @@ final class AppStore: ObservableObject {
     /// Load the current guild's custom emoji (for the picker + inline render).
     func loadEmojis() async {
         guard let g = selectedGuild else { guildEmojis = []; return }
-        do { guildEmojis = try await api.listGuildEmojis(guildId: g.id) }
-        catch { guildEmojis = [] }
+        // (Not if another server was opened in the meantime.)
+        if let emojis = try? await api.listGuildEmojis(guildId: g.id), selectedGuild?.id == g.id { guildEmojis = emojis }
     }
 
     func uploadEmoji(name: String, filename: String, contentType: String, data: Data) async -> String? {
