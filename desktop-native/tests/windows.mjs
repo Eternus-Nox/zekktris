@@ -116,21 +116,36 @@ app('the right mouse button offers what belongs to text, and nothing else', asyn
   await app.key('Esc');
 });
 
-app('a wrong word gets a red line, and the right mouse button knows a better one', async (app) => {
+async function write(app, text) {
   await app.size(760, 420);
   await put(app, '<textarea style="position:fixed;inset:0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>');
   await app.js(`document.querySelector('textarea').focus()`);
-  for (const key of 'a wrongg word ') await app.key(key);
-  // The browser looks the word up behind everything else.
+  for (const key of text) await app.key(key);
+  // The browser looks the words up behind everything else.
   await wait(3_000);
+}
+
+app('a wrong word gets a red line, and the right mouse button knows a better one', async (app) => {
+  await write(app, 'a wrongg word ');
   screen('a wrong word');
-  const all = await offered(app, 120, 30);
-  console.log(app.orders.filter((order) => /^(Menu|Offers)/.test(order)).join('\n'));
+  assert.match(await offered(app, 120, 30), /^spellcheck/);
   screen('the menu for a wrong word');
-  assert.match(all, /^spellcheck/);
-  await app.key('Down');
+  // The first one is chosen already.
   await app.key('Enter');
   await until('the right word', () => app.js(`document.querySelector('textarea').value === 'a wrong word '`));
+});
+
+app('a name is right from now on', async (app) => {
+  await write(app, 'a wrongg word ');
+  assert.match(await offered(app, 120, 30), /^spellcheck/);
+  await app.key('Down');
+  screen('the menu for a name');
+  await app.key('Enter');
+  await wait(1_000);
+  console.log(powershell('Get-ChildItem "$env:APPDATA\\Microsoft\\Spelling" -Recurse -File | ForEach-Object { $_.FullName; Get-Content $_.FullName }'));
+  await write(app, 'a wrongg word ');
+  screen('a name that is right');
+  assert.doesNotMatch(await offered(app, 120, 30), /spellcheck/);
 });
 
 app('in the window for the server it offers no browser either', async (app) => {
@@ -247,6 +262,30 @@ app('the same file twice goes on twice when both lines break at once', async (ap
   for (const n of [1, 2]) await until(`all of ${n}`, () => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*Completed`)));
   for (const place of places) assert.ok(readFileSync(place).equals(WHOLE));
 });
+
+for (const [n, paths] of [['/file', '/file'], ['/file', '/other'], ['/file', '/file'], ['/file', '/other'], ['/file', '/file'], ['/file', '/other']].entries()) {
+  app(`two lines break at once ${n} ${paths.join(' ')}`, async (app) => {
+    const ranges = [];
+    let both;
+    const ready = new Promise((done) => (both = done));
+    for (const path of paths) home.pages[path] = breaks({ push: (range) => ranges.push([path, range, Date.now() % 100_000]) }, () => ready);
+    const places = ['this one.bin', 'that one.bin'].map((name) => join(scratch, name));
+    try {
+      for (const [n, place] of places.entries()) {
+        await app.place(place);
+        await app.js(SAVE.replace('/file', paths[n]));
+        await until('the next', () => files(app).length === n + 1);
+      }
+      await wait(1_500);
+      both();
+      for (const n of [1, 2]) await until(`all of ${n}`, () => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*Completed`)));
+    } finally {
+      console.log(n, JSON.stringify(ranges));
+      console.log(app.orders.filter((order) => /^(Again|Tell.Download)/.test(order)).filter((order, at, all) => order !== all[at - 2]).map((order) => order.slice(0, 200)).join('\n'));
+      app.orders.length = 0;
+    }
+  });
+}
 
 app('a question that waits for its turn goes with its page', async (app) => {
   home.pages['/file'] = small;

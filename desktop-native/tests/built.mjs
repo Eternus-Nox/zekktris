@@ -158,12 +158,16 @@ async function beDisturbed() {
   if (!/disturb on/i.test(bell)) return;
   await hand('click', TASKBAR, '^Notifications');
   await wait(1_500);
-  screen('what came while nobody was to be disturbed');
-  console.log(await hand('list', 'Notification Cent'));
-  await hand('click', 'Notification Cent', 'disturb');
-  await wait(500);
+  console.log(await hand('windows'));
+  console.log(await hand('list', 'otification'));
+  await hand('click', 'otification', 'disturb', '-Seconds', '3').catch(async (error) => {
+    console.log(String(error));
+    await hand('press', 983, 389);
+  });
+  await wait(700);
   screen('whoever wants may disturb');
   keys('{ESC}');
+  await wait(700);
   console.log(await hand('find', TASKBAR, '^Notifications'));
 }
 
@@ -197,7 +201,7 @@ app('a notification comes up, and a click on it brings the window', async (app) 
 
 /** A page with one large button. `through`: what is asked for the screen. `answers`: what came of it. */
 const SHARES = `void (() => {
-  document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Share</button><iframe style="position:fixed;width:1px;height:1px"></iframe>';
+  document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Show my screen</button><iframe style="position:fixed;width:1px;height:1px"></iframe>';
   Object.assign(window, { answers: [], through: navigator.mediaDevices });
   document.querySelector('button').onclick = () => through.getDisplayMedia({ video: true, audio: true }).then(
     (stream) => answers.push(stream.getTracks().map((track) => [track.kind, track.label, track.getSettings()])),
@@ -227,6 +231,36 @@ app('the browser asks what to share, and a change of mind is no fault', async (a
   console.log(await answer(app, 2));
   await wait(500);
   screen('after a change of mind');
+});
+
+for (const what of ['creen', 'indow']) {
+  app(`a ${what} is shared by the browser's own list`, async (app) => {
+    await app.js(SHARES);
+    await until('it is in front', () => inFront(app));
+    await app.js(`void (through = document.querySelector('iframe').contentWindow.navigator.mediaDevices)`);
+    await hand('press', ...BUTTON);
+    await wait(2_500);
+    const step = async (...how) => {
+      console.log(how.join(' '), '->', await hand(...how).catch(String));
+      await wait(1_200);
+      screen(`${what} ${how.join(' ')}`);
+    };
+    const first = await hand('list', '.');
+    await step('click', '.', `^(Entire |Your )?${what.replace('creen', '(Entire )?[Ss]creen').replace('indow', '(A )?[Ww]indow')}s?$`, '-Seconds', '3');
+    const second = await hand('list', '.');
+    console.log(second.split(/\r?\n/).filter((line) => !first.includes(line)).join('\n'));
+    await step('press', BOUNDS.x + 300, BOUNDS.y + 320);
+    await step('click', '.', '^Share$', '-Seconds', '3');
+    console.log(JSON.stringify(await app.js('answers')));
+    keys('{ESC}');
+  });
+}
+
+app('what this browser can play and send', async (app) => {
+  console.log(JSON.stringify(await app.js(`({
+    plays: Object.fromEntries(['video/mp4; codecs="avc1.64001f,mp4a.40.2"', 'video/mp4; codecs="hvc1.1.6.L93.B0"', 'video/webm; codecs="vp9,opus"', 'audio/mp4; codecs="mp4a.40.2"', 'audio/mpeg'].map((kind) => [kind, [document.createElement('video').canPlayType(kind), MediaSource.isTypeSupported(kind)]])),
+    sends: [...new Set(RTCRtpSender.getCapabilities('video').codecs.map((codec) => codec.mimeType))],
+  })`)));
 });
 
 // The browser takes a picture of every window for its list, about once a second. Both wait for each other for ever when it

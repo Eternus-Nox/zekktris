@@ -18,7 +18,13 @@ Add-Type -Namespace Hand -Name User -MemberDefinition @'
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint program);
   [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint what, int number, IntPtr nothing, uint how);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern IntPtr FindWindowExW(IntPtr inside, IntPtr after, IntPtr kind, IntPtr name);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, int what, out int value, int size);
 '@
+# Places are dots on the screen, also where everything is larger.
+[Hand.User]::SetProcessDPIAware() | Out-Null
 $all = [Windows.Automation.Condition]::TrueCondition
 
 function See($part) {
@@ -26,9 +32,21 @@ function See($part) {
   '{0} "{1}" ({2}) at {3}' -f $is.ControlType.ProgrammaticName.Replace('ControlType.', ''), $is.Name, $is.ClassName, $is.BoundingRectangle
 }
 
+# All windows that can be seen. UI Automation has a list of its own, but that leaves out those of Windows itself.
+function Seen {
+  $window = [IntPtr]::Zero
+  while (($window = [Hand.User]::FindWindowExW(0, $window, 0, 0)) -ne 0) {
+    $put_away = 0
+    [Hand.User]::DwmGetWindowAttribute($window, 14, [ref]$put_away, 4) | Out-Null
+    if ([Hand.User]::IsWindowVisible($window) -and -not $put_away) {
+      try { [Windows.Automation.AutomationElement]::FromHandle($window) } catch { }
+    }
+  }
+}
+
 # The window itself comes first. What goes while somebody looks isn't there.
 function Parts {
-  foreach ($one in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $all)) {
+  foreach ($one in Seen) {
     try {
       if ("$($one.Current.ClassName) $($one.Current.Name)" -match $Window) { $one; $one.FindAll('Descendants', $all) }
     } catch { }
@@ -58,7 +76,7 @@ function Press([int[]]$Steps) {
 
 switch ($What) {
   'windows' {
-    foreach ($one in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $all)) {
+    foreach ($one in Seen) {
       try { '{0} {1}' -f $one.Current.ProcessId, (See $one) } catch { }
     }
   }

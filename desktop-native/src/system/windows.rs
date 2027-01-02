@@ -33,6 +33,7 @@ use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
 use webview2_com::take_pwstr;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{ISpellCheckerFactory, SpellCheckerFactory};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::Networking::WinHttp::*;
@@ -403,6 +404,20 @@ fn chosen_place(window: HWND, suggested: &Path) -> windows::core::Result<PathBuf
         dialog.Show(Some(window))?;
         Ok(take_pwstr(dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?).into())
     }
+}
+
+/// From now on this word is right, in every program that asks Windows.
+pub fn learn(word: &str, language: &str) {
+    let (word, language) = (HSTRING::from(word), HSTRING::from(language));
+    thread::spawn(move || {
+        with_com(|| -> windows::core::Result<()> {
+            // SAFETY: both texts live until the calls are over.
+            unsafe {
+                let all: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)?;
+                all.CreateSpellChecker(&language)?.Add(&word)
+            }
+        })
+    });
 }
 
 /// The dialogs and the shell need COM on the thread they run on.

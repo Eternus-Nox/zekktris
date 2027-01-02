@@ -687,8 +687,8 @@ impl Guard {
         }
     }
 
-    fn opens_a_menu(self: &Rc<Guard>, _: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
-        if self.devtools { Ok(()) } else { leave_the_text_its_menu(menu) }
+    fn opens_a_menu(self: &Rc<Guard>, view: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
+        if self.devtools { Ok(()) } else { leave_the_text_its_menu(view, menu) }
     }
 
     fn pressed(&self, what: &ICoreWebView2AcceleratorKeyPressedEventArgs) -> Result<()> {
@@ -760,6 +760,12 @@ impl Guard {
         if value(|it| unsafe { download.InterruptReason(it) }).ok()? == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
             return None;
         }
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!(
+            "Again(at {}, of {:?})",
+            received(download),
+            self.files.borrow().iter().map(|file| (file.id, file.downloads.len(), received(file.newest()))).collect::<Vec<_>>()
+        ));
         let mut files = self.files.borrow_mut();
         let same = files.iter_mut().filter(|file| file.address == address && received(file.newest()) == received(download));
         // The same file twice, and both lines broke at once: the one that has gone on already isn't meant again.
@@ -879,9 +885,9 @@ fn why(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Why> {
 
 /// What the right mouse button offers, by the browser's own names: what somebody needs who writes or has selected
 /// something. The rest belongs to a browser: reload, open in a new window, save the picture.
-const FOR_TEXT: [&str; 8] = ["spellcheck", "addToDictionary", "undo", "redo", "cut", "copy", "paste", "selectAll"];
+const FOR_TEXT: [&str; 7] = ["spellcheck", "undo", "redo", "cut", "copy", "paste", "selectAll"];
 
-fn leave_the_text_its_menu(menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
+fn leave_the_text_its_menu(view: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
     // SAFETY: reads the menu and takes entries out before it is shown.
     unsafe {
         let all = menu.MenuItems()?;
@@ -897,9 +903,30 @@ fn leave_the_text_its_menu(menu: &ICoreWebView2ContextMenuRequestedEventArgs) ->
         for at in (0..names.len()).rev().filter(|at| !stays.contains(at)) {
             all.RemoveValueAtIndex(at as u32)?;
         }
+        let better_words = stays.iter().take_while(|at| names[**at].as_deref() == Some(FOR_TEXT[0])).count();
+        if better_words > 0 {
+            all.InsertValueAtIndex(better_words as u32, &word_is_right(view, menu)?)?;
+        }
         #[cfg(feature = "stand-in")]
         crate::stand_in::note(format!("Offers({})", stays.iter().map(|at| names[*at].as_deref().unwrap_or("-")).collect::<Vec<_>>().join(" ")));
         menu.SetHandled(stays.is_empty())
+    }
+}
+
+/// The browser offers other words, but nothing for somebody's name, which is right as it is.
+fn word_is_right(view: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<ICoreWebView2ContextMenuItem> {
+    // SAFETY: reads which word it is, and makes an entry for the menu. Its handler goes with it.
+    unsafe {
+        let target = menu.ContextMenuTarget()?;
+        let word = text(|it| target.SelectionText(it))?;
+        let maker = view.cast::<ICoreWebView2_2>()?.Environment()?.cast::<ICoreWebView2Environment9>()?;
+        let entry = maker.CreateContextMenuItem(w!("Add to dictionary"), None, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?;
+        let chosen = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+            system::learn(&word, &language());
+            Ok(())
+        }));
+        entry.add_CustomItemSelected(&chosen, &mut 0)?;
+        Ok(entry)
     }
 }
 
@@ -966,7 +993,10 @@ impl ServerPage {
             }
             Ok(())
         }));
-        let menu = ContextMenuRequestedEventHandler::create(Box::new(|_, menu| menu.map_or(Ok(()), |menu| leave_the_text_its_menu(&menu))));
+        let menu = ContextMenuRequestedEventHandler::create(Box::new(|view, menu| match (view, menu) {
+            (Some(view), Some(menu)) => leave_the_text_its_menu(&view, &menu),
+            _ => Ok(()),
+        }));
         // SAFETY: each handler takes what its event gives, and goes with the view.
         unsafe {
             view.webview().add_WebMessageReceived(&hears, &mut 0)?;
