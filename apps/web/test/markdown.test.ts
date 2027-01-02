@@ -51,6 +51,13 @@ describe('hidden words', () => {
     expect(html('||**he** https://example.com/a||')).toContain('<strong>he</strong> <a href="https://example.com/a"');
   });
 
+  it('keeps every word of code on one line', () => {
+    expect(html('```let a = 1```')).toContain('>let a = 1</code>');
+    expect(html('```code```')).toContain('>code</code>');
+    expect(html('```c#\nvar a;\n```')).toContain('>var a;');
+    expect(html('```c#\nvar a;\n```')).not.toContain('c#');
+  });
+
   it('end no link and no code: bars in code are bars', () => {
     expect(html('https://example.com/||a||')).toContain('href="https://example.com/"');
     expect(html('`a||b||c`')).not.toContain('zk-hidden');

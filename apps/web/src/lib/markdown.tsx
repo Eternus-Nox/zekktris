@@ -91,10 +91,10 @@ const INLINE_PATTERN = new RegExp(
   'g',
 );
 
-// Fenced code block — pass 1. The optional language hint after the opening
-// fence is captured for future syntax-highlighter wiring; for v1 we just
-// ignore it. The DOTALL via [\s\S] means the body can span lines.
-const FENCED_PATTERN = /```([a-zA-Z0-9+\-_]*)\n?([\s\S]*?)```/g;
+// Fenced code block — pass 1. A first line of its own may name the language
+// (captured for a syntax highlighter later on). In ```code like this``` the
+// first word is code. The DOTALL via [\s\S] means the body can span lines.
+const FENCED_PATTERN = /```(?:([a-zA-Z0-9+#._-]*)\n)?([\s\S]*?)```/g;
 
 interface Segment {
   kind: 'text' | 'code';

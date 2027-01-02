@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { hiddenPlaces, withoutHidden } from '@zekktris/client';
 import { clearForMs, wipedShare } from '../src/lib/hiddenText';
+import { transformSlashCommand } from '../src/lib/slashCommands';
 
 /** What a message says, and what of it is shown where the hidden words are left out. */
 const CASES: [text: string, shown: string][] = JSON.parse(readFileSync(new URL('../../../packages/shared/test/hidden-text.json', import.meta.url), 'utf8'));
@@ -24,6 +25,12 @@ describe('hidden words', () => {
       const began = performance.now();
       hiddenPlaces(text);
       expect(performance.now() - began).toBeLessThan(200);
+    }
+  });
+
+  it('are all of what /spoiler is given, bars or not', () => {
+    for (const words of ['the cook', 'a||b', 'a|||b||||c', '|a|', 'a|', '`a`||b', 'a ||b|| c']) {
+      expect(withoutHidden(transformSlashCommand(`/spoiler ${words}`).content), words).toBe('[hidden]');
     }
   });
 
