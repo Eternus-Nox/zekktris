@@ -5,6 +5,7 @@
 // LiveKit's program (`ZK_LIVEKIT`).
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -115,7 +116,10 @@ try {
   });
   code = await new Promise((done) => test.on('exit', done));
 } finally {
+  // Until they are gone they don't let go of the folder.
+  const ends = programs.filter((program) => program.exitCode === null).map((program) => once(program, 'exit'));
   for (const program of programs) program.kill();
+  await Promise.all(ends);
   rmSync(folder, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 }
 process.exit(code ?? 1);

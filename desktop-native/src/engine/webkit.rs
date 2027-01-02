@@ -684,6 +684,7 @@ impl ServerPage {
 mod stand_in {
     use super::*;
     use objc2_app_kit::NSImage;
+    use objc2_foundation::{NSPoint, NSSize};
     use serde_json::{Value, json};
 
     /// WebKit's own microphone, camera and screen for tests. The real ones are out of reach from here on.
@@ -713,6 +714,17 @@ mod stand_in {
 
         pub fn picture(&self, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
             picture(&self.view.webview(), done);
+        }
+
+        /// Somebody drags files over the middle of the page.
+        pub fn drag(&self, files: &[PathBuf]) {
+            let web = self.view.webview();
+            let NSSize { width, height } = web.frame().size;
+            system::stand_in::drag(&web, &system::stand_in::urls(files), NSPoint::new(width / 2.0, height / 2.0));
+        }
+
+        pub fn let_go(&self) -> bool {
+            system::stand_in::let_go(&self.view.webview())
         }
     }
 

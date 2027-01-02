@@ -31,8 +31,9 @@ export function settings(of) {
   writeFileSync(SETTINGS, typeof of === 'string' ? of : JSON.stringify(of));
 }
 export const written = () => JSON.parse(readFileSync(SETTINGS, 'utf8'));
-/** On Windows the browser goes a moment after the app, and until then it still writes. */
-export const forget = (folder = FOLDER) => until(`${folder} is gone`, () => (rmSync(folder, { recursive: true, force: true }), true));
+export const logged = () => readFileSync(`${FOLDER}/log.txt`, 'utf8');
+/** On Windows the browser lets go of its files a moment after the app has ended. */
+export const forget = (folder = FOLDER) => rmSync(folder, { recursive: true, force: true, maxRetries: 60, retryDelay: 100 });
 
 /** What is on the screen of a computer that runs tests only. `ZK_SEEN` is the folder for it. */
 export function screen(name) {
@@ -100,6 +101,10 @@ export function start(...given) {
   app.rightClick = (x = 60, y = 30) => tell({ click: [x, y], right: true });
   /** The page gets the room of a real window. Only a corner of it is on the screen. */
   app.size = (width, height, where) => tell({ size: [width, height], in: where });
+  /** A picture is on the clipboard. That one belongs to the test app alone. */
+  app.copied = (png) => tell({ copied: png });
+  /** Drags files over the middle of the page. Called again they move on. `app.do('let go')` drops them. */
+  app.drag = (files) => tell({ drag: files });
   /** What somebody will choose when they are asked next. `null`: they change their mind. */
   app.files = (files) => tell({ files });
   app.place = (place) => tell({ place });
@@ -112,9 +117,11 @@ export function start(...given) {
   app.pictureOf = (what, to, where) => tell({ picture: to, of: what, in: where });
   app.saw = (what) => app.orders.some((order) => (what instanceof RegExp ? what.test(order) : order === what));
   app.gone = gone;
+  /** One that hangs is stopped, so that none is left behind on this computer. */
   app.end = () => {
     program.stdin.end();
-    return gone;
+    const late = setTimeout(() => program.kill('SIGKILL'), 10_000);
+    return gone.finally(() => clearTimeout(late));
   };
   return app;
 }

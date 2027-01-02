@@ -4,9 +4,9 @@
 // `ZK_SEEN` is a folder for the pictures, for whoever wants to look at them.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { until, written } from './app.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { logged, until, written } from './app.mjs';
 import { app, at, home, html, scratch } from './made-up.mjs';
 
 const pictures = process.env.ZK_SEEN ?? scratch;
@@ -79,21 +79,63 @@ app('text can be selected, copied and written with the keys of every Mac program
   home.pages['/text'] = (_, answer) => html(answer, '<title>Text</title><input value="some words">');
   await app.js(`void (location.href = '/text')`);
   await at(app, '/text');
+  const reads = (what, text) => until(what, () => app.js(`document.querySelector('input').value === '${text}'`));
+  const selected = (count) => until(`${count} letters are selected`, () =>
+    app.js(`(({ selectionStart: a, selectionEnd: b }) => b - a === ${count})(document.querySelector('input'))`));
   await app.js(`void (() => { const it = document.querySelector('input'); it.focus(); it.setSelectionRange(3, 3); })()`);
   await app.key('Cmd+a');
-  await until('all of it is selected', () => app.js(`(({ selectionStart: a, selectionEnd: b }) => b - a === 10)(document.querySelector('input'))`));
-  // Not done: this Mac has one clipboard, and it isn't ours.
+  await selected(10);
   for (const entry of ['Cut', 'Copy', 'Paste', 'Paste and Match Style']) {
     await until(`"${entry}" can be chosen`, () => app.canChoose(entry));
   }
+  await app.key('Cmd+c');
   await app.key('x');
-  await until('the key has written', () => app.js(`document.querySelector('input').value === 'x'`));
+  await reads('the key has written', 'x');
   // macOS names in the menu what would be undone.
   await until('there is something to undo', () => app.canChoose('Undo Typing'));
   await app.key('Cmd+z');
-  await until('it is undone', () => app.js(`document.querySelector('input').value === 'some words'`));
+  await reads('it is undone', 'some words');
   await app.key('Cmd+Shift+Z');
-  await until('and done again', () => app.js(`document.querySelector('input').value === 'x'`));
+  await reads('and done again', 'x');
+
+  await app.key('Cmd+v');
+  await reads('what was copied is written', 'xsome words');
+  await app.key('Cmd+a');
+  await selected(11);
+  await app.key('Cmd+x');
+  await reads('it is cut out', '');
+  await app.choose('Paste');
+  await reads('and back by the menu', 'xsome words');
+});
+
+app('what was copied elsewhere reaches the page when somebody pastes it, and not before', async (app) => {
+  const picture = join(scratch, 'copied.png');
+  await app.pictureOf('dock', picture);
+  assert.equal(await app.copied(picture), true);
+  await app.size(600, 400);
+  await app.js(`void (() => {
+    window.heard = [];
+    document.body.innerHTML = '<textarea></textarea><button style="position: fixed; inset: 50%">Copy</button>';
+    document.querySelector('textarea').focus();
+    document.querySelector('button').onclick = () => navigator.clipboard.writeText('a link').then(() => (document.title = 'copied'));
+    addEventListener('paste', (e) => heard.push(...[...e.clipboardData.files].map((file) => file.type)));
+    // What a test says counts as a click. A second later it doesn't any more.
+    setTimeout(() => navigator.clipboard.read().then(() => heard.push('read'), (e) => heard.push(e.name)), 1500);
+  })()`);
+  await until('the page has tried', () => app.js('heard.length'));
+  assert.deepEqual(await app.js('heard.splice(0)'), ['NotAllowedError']);
+
+  await app.key('Cmd+v');
+  await until('the picture', () => app.js('heard.length'));
+  assert.deepEqual(await app.js('heard.splice(0)'), ['image/png']);
+
+  // A button of the page copies, and that is what is pasted next. The page isn't asked meanwhile: a script of a test
+  // would take the click away from it.
+  await app.click(305, 205);
+  await until('it is copied', () => app.saw('Title("copied")'));
+  await app.js(`void document.querySelector('textarea').focus()`);
+  await app.key('Cmd+v');
+  await until('it is written', () => app.js(`document.querySelector('textarea').value === 'a link'`));
 });
 
 app('the window has the title of the page, and the number of what is unread', async (app) => {
@@ -128,6 +170,53 @@ app('a notification comes while the window is hidden, and a click on it leads ba
   assert.equal((await app.look()).visible, true);
   await until('it is gone', () => app.saw('TakeBack("tag 7")'));
 }, { given: ['--hidden'] });
+
+app('files that somebody drops on the page reach it, and open nothing else', async (app) => {
+  const files = ['a.txt', 'b.txt'].map((name) => join(scratch, name));
+  for (const file of files) writeFileSync(file, `this is ${basename(file)}`);
+  await app.size(600, 400);
+  await app.js(`void (() => {
+    window.heard = [];
+    document.body.style.height = '100vh';
+    addEventListener('dragover', (e) => (heard.push('over'), window.takes && e.preventDefault()));
+    addEventListener('drop', async (e) => {
+      e.preventDefault();
+      for (const file of [...e.dataTransfer.files]) heard.push(await file.text());
+    });
+  })()`);
+  const drop = async () => {
+    await app.drag(files);
+    await until('the page to notice', async () => (await app.drag(files), app.js('heard.length > 1')));
+    await app.do('let go');
+  };
+  await drop();
+  await app.js(`void (window.takes = true, heard.length = 0)`);
+  await drop();
+  await until('both files', () => app.js('heard.length >= 3 && heard.at(-1) !== "over"'));
+  assert.deepEqual(await app.js(`heard.filter((it) => it !== 'over')`), ['this is a.txt', 'this is b.txt']);
+  assert.equal(await app.js('location.pathname'), '/');
+});
+
+app('the log says what happened, and names nobody', async (app) => {
+  await app.js(`void (document.title = 'Sam wrote to you')`);
+  await app.js(`void new Notification('Sam', { body: 'Hello there' })`);
+  await app.js(`void zekktris.setCallActive(true)`);
+  app.link('zekktris://channel/77');
+  home.pages['/'] = (_, answer) => answer.writeHead(503).end();
+  await app.computer('locked');
+  await app.js('location.reload()');
+  await app.js('zekktris.openServerPicker()');
+  await until('the server window', () => app.servers(`!!document.getElementById('log')`));
+  if (process.env.ZK_SEEN) await app.picture(join(pictures, 'servers.tiff'), 'servers');
+  await app.servers(`document.getElementById('log').click()`);
+  await until('it opens', () => app.saw('OpenLog'));
+  const log = logged();
+  const lines = log.trim().split('\n');
+  for (const line of lines) assert.match(line, /^20\d\d-\d\d-\d\d \d\d:\d\d:\d\d \S/);
+  assert.match(lines[0], /Zekktris \d+\.\d+\.\d+ starts: macOS .*, WebKit \d/);
+  for (const step of ['the website is open', 'a call begins', 'opened with a link', 'the computer is locked']) assert.ok(log.includes(step), log);
+  assert.doesNotMatch(log, /Sam|Hello|127\.0\.0\.1|channel|77/);
+});
 
 app('a wrong word gets a red line and stays as it is', async (app) => {
   await app.size(700, 500);

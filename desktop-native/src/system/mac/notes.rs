@@ -5,7 +5,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, DefinedClass, class, define_class, msg_send};
 use objc2_foundation::{NSArray, NSBundle, NSError, NSString};
+use std::sync::Once;
 use zekktris_desktop::bridge::Note;
+use zekktris_desktop::log;
 
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}
@@ -96,7 +98,13 @@ impl Notes {
     fn once_asked(&self, then: impl Fn(&AnyObject) + 'static) {
         let Some(center) = self.center.clone() else { return };
         let this = center.clone();
-        let answer = RcBlock::new(move |_: Bool, _: *mut NSError| then(&this));
+        let answer = RcBlock::new(move |allowed: Bool, _: *mut NSError| {
+            static REFUSED: Once = Once::new();
+            if !allowed.as_bool() {
+                REFUSED.call_once(|| log::add("macOS shows no notifications of this app"));
+            }
+            then(&this);
+        });
         // SAFETY: the centre calls `answer` with these two, once.
         let _: () = unsafe { msg_send![&*center, requestAuthorizationWithOptions: NUMBER_AND_BANNER, completionHandler: &*answer] };
     }

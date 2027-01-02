@@ -62,6 +62,22 @@
   };
   on('clicked')((key) => notes.get(key)?.onclick?.(new Event('click')));
 
+  // Who closes the picker for the screen has changed their mind, and the website says nothing then. It says nothing
+  // either where the computer doesn't let the app share at all: that refusal comes before anybody has seen a picker.
+  const media = navigator.mediaDevices;
+  const share = media?.getDisplayMedia?.bind(media);
+  if (share) {
+    media.getDisplayMedia = (wishes) => {
+      const asked = performance.now();
+      return share(wishes).catch((error) => {
+        if (error.name === 'NotAllowedError' && performance.now() - asked < 500) {
+          alert("This computer doesn't let Zekktris share the screen. Its privacy settings have a place for that, under screen recording.");
+        }
+        throw error;
+      });
+    };
+  }
+
   Object.defineProperty(window, 'zekktris', {
     value: Object.freeze({
       isDesktop: true,

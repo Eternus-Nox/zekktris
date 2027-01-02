@@ -11,7 +11,7 @@ use zekktris_desktop::app::{Computer, Do, Event, State, Window as Seen};
 use zekktris_desktop::bridge::{Moved, ServerAsk};
 use zekktris_desktop::config::{self, BUILT_IN_BAR, Bounds, SMALLEST};
 use zekktris_desktop::downloads::Bar;
-use zekktris_desktop::{Ms, server};
+use zekktris_desktop::{Ms, log, server};
 
 /// What a window shows before its page does: the website's own background.
 const BACKGROUND: tao::window::RGBA = (0x0e, 0x14, 0x22, 0xff);
@@ -83,7 +83,13 @@ impl Program {
     }
 
     pub fn step(&mut self, event: Event, target: &Target) {
+        if let Some(words) = log::event(&event) {
+            log::add(&words);
+        }
         for order in self.state.step(event, self.now()) {
+            if let Some(words) = log::order(&order) {
+                log::add(words);
+            }
             #[cfg(feature = "stand-in")]
             crate::stand_in::saw(&order);
             self.carry_out(order, target);
@@ -149,6 +155,7 @@ impl Program {
                     servers.page.failed(&why);
                 }
             }
+            Do::OpenLog => system::open_file(&log::file(&self.folder)),
             Do::Find(typed) => self.ask_the_web(move || Event::Found(server::find(&typed, &system::get))),
             Do::Check(origin) => self.ask_the_web(move || {
                 Event::Checked(server::ask(&origin, &system::get).is_ok_and(|answered| answered == origin))
@@ -173,12 +180,12 @@ impl Program {
             Do::StayAwake(stays) => system::stay_awake(stays),
             Do::Save => {
                 if let Err(error) = self.state.settings.save(&self.folder) {
-                    eprintln!("the settings couldn't be written: {error}");
+                    log::add(&format!("the settings couldn't be written: {error}"));
                 }
             }
             Do::StartAgain => {
                 if let Err(error) = system::start_again() {
-                    eprintln!("Zekktris couldn't start again: {error}");
+                    log::add(&format!("it couldn't start again: {error}"));
                 }
                 self.ends = true;
             }
@@ -264,12 +271,12 @@ impl Program {
 
     fn show_servers(&mut self, moved: Option<&Moved>, target: &Target) {
         if self.servers.is_none() {
-            let height = if moved.is_some() { 440.0 } else { 400.0 };
             let window = WindowBuilder::new()
                 .with_title("Choose a server")
-                .with_inner_size(LogicalSize::new(460.0, height))
+                .with_inner_size(LogicalSize::new(460.0, 440.0))
                 .with_resizable(false)
                 .with_minimizable(false)
+                .with_maximizable(false)
                 .with_background_color(BACKGROUND)
                 .with_visible(false)
                 .with_focused(false)

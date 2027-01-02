@@ -1,6 +1,10 @@
 //! macOS. Everything here belongs to the main thread, except `get`.
 
+#[cfg(feature = "stand-in")]
+mod clipboard;
 mod computer;
+#[cfg(feature = "stand-in")]
+mod dropped;
 mod menus;
 mod notes;
 mod pictures;
@@ -18,7 +22,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSActivityOptions, NSAppleEventManager, NSArray, NSBundle, NSData, NSError, NSFileManager, NSHTTPURLResponse, NSPoint,
     NSProcessInfo, NSRect, NSSearchPathDirectory, NSSearchPathDomainMask, NSSize, NSString, NSURL, NSURLErrorDomain,
-    NSURLResponse, NSURLSession, NSURLSessionConfiguration,
+    NSURLResponse, NSURLSession, NSURLSessionConfiguration, ns_string,
 };
 use std::{cell::Cell, env, fs, io, mem, path::Path, path::PathBuf, process::Command, sync::mpsc};
 use tao::dpi::{LogicalPosition, LogicalSize};
@@ -28,6 +32,7 @@ use tao::platform::macos::{EventLoopExtMacOS, WindowExtMacOS};
 use tao::window::Window;
 use zekktris_desktop::app::Start;
 use zekktris_desktop::config::{Colour, Point, Screen, Size};
+use zekktris_desktop::log;
 pub use computer::{read as read_computer, stay_awake, watch as watch_computer};
 pub use menus::{Tray, menu_bar};
 pub use notes::Notes;
@@ -53,6 +58,15 @@ pub fn version() -> isize {
     NSProcessInfo::processInfo().operatingSystemVersion().majorVersion
 }
 
+/// Which system and which engine this is, for the log.
+pub fn about() -> String {
+    let system = NSProcessInfo::processInfo().operatingSystemVersionString();
+    let webkit = NSBundle::bundleWithIdentifier(ns_string!("com.apple.WebKit"))
+        .and_then(|it| it.objectForInfoDictionaryKey(ns_string!("CFBundleVersion")))
+        .and_then(|version| version.downcast::<NSString>().ok());
+    format!("macOS {system}, WebKit {}", webkit.map_or_else(|| "?".to_owned(), |version| version.to_string()))
+}
+
 /// Hands an address to the browser or the mail program. `trust::outside` has looked at it.
 pub fn open_outside(address: &str) {
     if cfg!(feature = "stand-in") {
@@ -60,6 +74,13 @@ pub fn open_outside(address: &str) {
     }
     if let Some(url) = NSURL::URLWithString(&NSString::from_str(address)) {
         NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
+
+/// Shows a file in the program somebody reads such files with.
+pub fn open_file(file: &Path) {
+    if !cfg!(feature = "stand-in") {
+        NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy())));
     }
 }
 
@@ -224,6 +245,7 @@ pub fn start_at_login(on: bool) -> bool {
         if on { msg_send![&*this, registerAndReturnError: nowhere] } else { msg_send![&*this, unregisterAndReturnError: nowhere] }
     };
     let status = login_status();
+    log::add(&format!("start at login, wanted: {on}, macOS says: {status}"));
     if on && status == LOGIN_FORBIDDEN {
         // SAFETY: takes nothing and gives nothing.
         let _: () = unsafe { msg_send![class!(SMAppService), openSystemSettingsLoginItems] };
@@ -433,8 +455,12 @@ pub mod stand_in {
     use std::cell::RefCell;
     use tao::platform::macos::ActivationPolicy;
 
-    /// No icon in the Dock, and no keyboard.
+    pub use super::clipboard::copied;
+    pub use super::dropped::{drag, let_go};
+
+    /// No icon in the Dock, no keyboard, and not the clipboard that is in use.
     pub fn stay_aside<T>(events: &mut EventLoop<T>) {
+        super::clipboard::keep_apart();
         events.set_activation_policy(ActivationPolicy::Accessory);
         events.set_activate_ignoring_other_apps(false);
     }
@@ -558,7 +584,9 @@ pub mod stand_in {
 
     /// Where the keys are on an American keyboard. macOS goes by that, and not by the letter.
     fn place_of_key(letter: &str) -> u16 {
-        let keys = [("a", 0), ("z", 6), ("r", 15), ("=", 24), ("-", 27), ("0", 29), ("\u{1b}", 53), ("+", 69)];
+        let keys = [
+            ("a", 0), ("z", 6), ("x", 7), ("c", 8), ("v", 9), ("r", 15), ("=", 24), ("-", 27), ("0", 29), ("\u{1b}", 53), ("+", 69),
+        ];
         keys.iter().find(|(key, _)| *key == letter.to_lowercase()).map_or(u16::MAX, |(_, place)| *place)
     }
 

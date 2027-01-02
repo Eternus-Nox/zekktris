@@ -1,7 +1,7 @@
 // A Chrome without a window, driven by a script, for tests/call.mjs. `ZK_CHROME_PROGRAM` is where it is, if it isn't where it
 // usually lies on Windows.
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { until } from './app.mjs';
@@ -46,6 +46,10 @@ export async function chrome(given = []) {
           const said = await tell('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }, sessionId);
           if (said.exceptionDetails) throw new Error(said.exceptionDetails.exception?.description ?? said.exceptionDetails.text);
           return said.result.value;
+        },
+        async picture(file) {
+          const { data } = await tell('Page.captureScreenshot', {}, sessionId);
+          writeFileSync(file, Buffer.from(data, 'base64'));
         },
       };
     },

@@ -77,6 +77,7 @@ export function app(name, run, { given = [], of = {}, first } = {}) {
       if (!first) await at(app, '/');
       await run(app);
       assert.equal(app.complaints, '');
+      assert.equal((await app.end()).signal, null, 'it hangs at the end');
       good++;
     } catch (error) {
       bad++;

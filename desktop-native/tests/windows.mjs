@@ -111,7 +111,6 @@ app('the right mouse button offers what belongs to text, and nothing else', asyn
   await app.rightClick(40, 12);
   await until('a menu', () => offered().length);
   await wait(500);
-  console.log(app.orders.filter((order) => order.startsWith('Menu')).join(' '));
   assert.ok(offered().includes('undo'), offered().join());
   await app.key('Esc');
 });
@@ -256,6 +255,7 @@ app('without the web view it says what is missing', async (app) => {
   delete process.env[INSTEAD];
   await wait(4_000);
   screen('no web view');
+  console.log(powershell(`Get-Process | Where-Object MainWindowTitle | ForEach-Object { $_.ProcessName + ': ' + $_.MainWindowTitle }`));
   assert.equal(app.ended, false, 'somebody has to read it first');
   app.program.kill();
 }, {

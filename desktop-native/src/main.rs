@@ -16,7 +16,7 @@ use tao::event::{Event as FromTao, StartCause, WindowEvent};
 use tao::event_loop::EventLoopBuilder;
 use zekktris_desktop::app::{Event, Start, State};
 use zekktris_desktop::config::Settings;
-use zekktris_desktop::once;
+use zekktris_desktop::{log, once};
 
 const NAME: &str = "Zekktris";
 /// Given to a program that takes the place of another one: it waits until that one has ended.
@@ -36,6 +36,8 @@ fn main() {
         let _ = once::hand_over::<system::Door>(&folder, start.link.as_deref());
         return;
     };
+    log::begin(&folder);
+    log::add(&format!("Zekktris {} starts: {}, {}", env!("CARGO_PKG_VERSION"), system::about(), env::consts::ARCH));
     let mut events = EventLoopBuilder::<Told>::with_user_event().build();
     system::prepare(&mut events, &start);
     let tell = events.create_proxy();

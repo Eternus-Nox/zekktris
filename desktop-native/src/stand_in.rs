@@ -146,7 +146,9 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
             _ => main.page.picture(done),
         };
     }
-    let paths = |it: &Value| it.as_array().map(|all| all.iter().filter_map(Value::as_str).map(PathBuf::from).collect());
+    let paths = |it: &Value| -> Option<Vec<PathBuf>> {
+        it.as_array().map(|all| all.iter().filter_map(Value::as_str).map(PathBuf::from).collect())
+    };
     #[cfg(not(windows))]
     if let Some(tray) = program.the_tray() {
         let is = match (text("choose"), text("can choose")) {
@@ -154,6 +156,9 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
             (_, Some(title)) => Some(json!(tray.can_choose(title))),
             _ if said["do"] == "tray" => Some(json!(tray.lines())),
             _ if said["do"] == "menu bar" => Some(json!(tray.bar())),
+            _ if said["copied"].is_string() => Some(json!(fs::read(text("copied").unwrap_or("")).map(system::stand_in::copied).is_ok())),
+            _ if said["do"] == "let go" => Some(json!(main.page.let_go())),
+            _ if said["drag"].is_array() => Some(json!(main.page.drag(&paths(&said["drag"]).unwrap_or_default()))),
             _ => None,
         };
         if let Some(is) = is {
@@ -237,6 +242,7 @@ fn look(program: &Program) -> Value {
         "visible": window.is_visible(),
         "minimized": window.is_minimized(),
         "maximized": window.is_maximized(),
+        "fills the screen": window.fullscreen().is_some(),
         "title": window.title(),
         "at": at.map(|at| [at.x, at.y]),
         "size": [size.width, size.height],

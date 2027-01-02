@@ -211,6 +211,8 @@ pub enum ServerAsk {
     Connect(String),
     Reset,
     Close,
+    /// Somebody wants to read the log.
+    Log,
 }
 
 pub fn server_asked(text: &str) -> Option<ServerAsk> {
@@ -219,6 +221,7 @@ pub fn server_asked(text: &str) -> Option<ServerAsk> {
         "connect" => ServerAsk::Connect(message["address"].as_str()?.to_owned()),
         "reset" => ServerAsk::Reset,
         "close" => ServerAsk::Close,
+        "log" => ServerAsk::Log,
         _ => return None,
     })
 }
@@ -388,11 +391,12 @@ mod tests {
     }
 
     #[test]
-    fn the_server_window_can_ask_for_three_things() {
+    fn the_server_window_can_ask_for_four_things() {
         let connect = server_asked(r#"{"ask":"connect","address":"chat.example.com"}"#);
         assert_eq!(connect, Some(ServerAsk::Connect("chat.example.com".into())));
         assert_eq!(server_asked(r#"{"ask":"reset"}"#), Some(ServerAsk::Reset));
         assert_eq!(server_asked(r#"{"ask":"close"}"#), Some(ServerAsk::Close));
+        assert_eq!(server_asked(r#"{"ask":"log"}"#), Some(ServerAsk::Log));
         for text in [r#"{"ask":"connect"}"#, r#"{"ask":"servers"}"#, "x"] {
             assert_eq!(server_asked(text), None, "{text}");
         }

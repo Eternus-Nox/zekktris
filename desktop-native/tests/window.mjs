@@ -317,8 +317,9 @@ app('what the app tells a page is no click', async (app) => {
   await app.js(`void (location.href = '/waits')`);
   await until('the page', () => home.wanted('/ready'));
   await app.do('close');
+  await until('the news that nobody sees it', () => home.wanted('/told') === 1);
   await app.do('reopen');
-  await until('the news', () => home.wanted('/told') === 2);
+  await until('the news that somebody does', () => home.wanted('/told') === 2);
   await wait(300);
   assert.deepEqual(outside(app), []);
 });

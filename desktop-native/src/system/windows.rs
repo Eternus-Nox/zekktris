@@ -466,15 +466,11 @@ unsafe extern "system" fn note_flaw(_: *mut c_void, flaw: usize, what: u32, abou
 
 fn request(address: &str) -> Result<Reply, NoReply> {
     let flaw = Cell::new(0);
-    ask_web(address, &flaw).map_err(|_error| {
-        #[cfg(test)]
-        eprintln!("{address}: {_error} {:x}", flaw.get());
-        match flaw.get() {
-            0 => NoReply::Unreachable,
-            // It doesn't get as far as a certificate.
-            flaw if flaw & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR != 0 => NoReply::NotHttps,
-            _ => NoReply::Certificate,
-        }
+    ask_web(address, &flaw).map_err(|_| match flaw.get() {
+        0 => NoReply::Unreachable,
+        // It doesn't get as far as a certificate.
+        flaw if flaw & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR != 0 => NoReply::NotHttps,
+        _ => NoReply::Certificate,
     })
 }
 

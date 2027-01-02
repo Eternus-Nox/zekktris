@@ -7,7 +7,7 @@
 use super::Page;
 use crate::system;
 use std::cell::{Cell, Ref, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -170,8 +170,7 @@ impl Page for Website {
         let _ = unsafe { self.view().webview().NavigateToString(&HSTRING::from(html)) };
     }
 
-    /// As a message (`own_script` passes it on): what an app runs in a page counts there as a click of the person. The
-    /// words of the developer tools wouldn't count, but after the first one the browser never again says that a page hangs.
+    /// As a message (`own_script` passes it on): what an app runs in a page counts there as a click of the person.
     fn tell(&self, word: &Word) {
         // SAFETY: a text. A page that isn't ready yet misses it.
         let _ = unsafe { self.view().webview().PostWebMessageAsJson(&HSTRING::from(word.news().to_string())) };
@@ -278,7 +277,14 @@ struct Saving {
     id: u64,
     address: String,
     target: PathBuf,
-    download: ICoreWebView2DownloadOperation,
+    /// The newest is the last one (`goes_on`). The browser falls silent about all of them when one is let go.
+    downloads: Vec<ICoreWebView2DownloadOperation>,
+}
+
+impl Saving {
+    fn newest(&self) -> &ICoreWebView2DownloadOperation {
+        self.downloads.last().expect("it begins with one")
+    }
 }
 
 /// Calls a method of the guard with what the browser says.
@@ -390,9 +396,8 @@ impl Guard {
             return Ok(());
         }
         let way = trust::way(&address, Place::Window, false, &self.server, self.at_home.get());
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("Wants({address}: {way:?})"));
         if way == Way::Open {
+            self.refused.take();
             self.address.replace(address);
             return Ok(());
         }
@@ -407,16 +412,14 @@ impl Guard {
         unsafe { wish.SetCancel(true) }
     }
 
-    /// The browser has begun to ask the other server all the same. A link that is good for one time would be used up when
-    /// it opens in the person's own browser.
+    /// The browser may ask for an address while it still waits for the answer of `wants_to_go`. A link that is good for one
+    /// time would be used up by that, before it opens in the person's own browser.
     fn asks_a_server(self: &Rc<Guard>, view: &ICoreWebView2, what: &ICoreWebView2WebResourceRequestedEventArgs) -> Result<()> {
         // SAFETY: reads where the request goes, and answers in the place of that server.
         unsafe {
             let request = what.Request()?;
             let address = text(|it| request.Uri(it))?;
-            #[cfg(feature = "stand-in")]
-            crate::stand_in::note(format!("Asks({address}: {})", address == *self.refused.borrow()));
-            if address == *self.refused.borrow() {
+            if same_request(&address, &self.refused.borrow()) {
                 let environment = view.cast::<ICoreWebView2_2>()?.Environment()?;
                 what.SetResponse(&environment.CreateWebResourceResponse(None, 204, w!("Not here"), w!(""))?)?;
             }
@@ -509,8 +512,6 @@ impl Guard {
                 value(|it| status.HttpStatusCode(it))?,
             )
         };
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("Complete({} {} {status})", good.as_bool(), error.0));
         // Otherwise something else was asked for, or a file came: the page from before is still there.
         if number != self.came_with.get() {
             return Ok(());
@@ -584,8 +585,6 @@ impl Guard {
             return;
         }
         self.tell(FromPage::Silent(true));
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note("Hangs".to_owned());
         let guard = self.clone();
         let answered = ExecuteScriptCompletedHandler::create(Box::new(move |result, _| {
             if result.is_ok() && guard.silent.take() {
@@ -728,14 +727,8 @@ impl Guard {
             // SAFETY: the answer, given once.
             return unsafe { file.SetCancel(true) };
         }
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!(
-            "File({address} {suggested:?} {} of {total}, before: {:?})",
-            received(&download),
-            self.files.borrow().iter().map(|file| (file.id, received(&file.download))).collect::<Vec<_>>()
-        ));
-        if let Some(before) = self.broke_off(&address, &download) {
-            return self.take_care_of(Saving { download, ..before }, file);
+        if let Some((id, target)) = self.goes_on(&address, &download) {
+            return self.take_care_of(id, &target, &download, file);
         }
         let id = self.files_so_far.get() + 1;
         self.files_so_far.set(id);
@@ -746,8 +739,9 @@ impl Guard {
         let (guard, file) = (self.clone(), file.clone());
         let chosen = self.waiting(move |target: Option<PathBuf>| {
             guard.tell(FromPage::Download { id, step: begins });
-            let goes_on = target.is_some_and(|target| guard.take_care_of(Saving { id, address, target, download }, &file).is_ok());
-            if !goes_on {
+            if let Some(target) = target.filter(|target| guard.take_care_of(id, target, &download, &file).is_ok()) {
+                guard.files.borrow_mut().push(Saving { id, address, target, downloads: vec![download] });
+            } else {
                 // SAFETY: the answer, given once.
                 let _ = unsafe { file.SetCancel(true) };
                 guard.tell(FromPage::Download { id, step: Step::Ends(downloads::State::Cancelled) });
@@ -761,44 +755,41 @@ impl Guard {
 
     /// When the line breaks the browser asks for the file again by itself, a few times, and each time that comes as a new
     /// one. Both tell of the same bytes then, so nobody is asked again where it goes.
-    fn broke_off(&self, address: &str, download: &ICoreWebView2DownloadOperation) -> Option<Saving> {
+    fn goes_on(&self, address: &str, download: &ICoreWebView2DownloadOperation) -> Option<(u64, PathBuf)> {
         let mut files = self.files.borrow_mut();
-        let at = files.iter().position(|file| file.address == address && received(&file.download) == received(download))?;
-        Some(files.remove(at))
+        let file = files.iter_mut().find(|file| file.address == address && received(file.newest()) == received(download))?;
+        file.downloads.push(download.clone());
+        Some((file.id, file.target.clone()))
     }
 
     /// The browser lets it grow under another name. A file with the same name isn't touched until it is whole.
-    fn take_care_of(self: &Rc<Guard>, saving: Saving, file: &ICoreWebView2DownloadStartingEventArgs) -> Result<()> {
-        let (guard, id) = (self.clone(), saving.id);
+    fn take_care_of(
+        self: &Rc<Guard>,
+        id: u64,
+        target: &Path,
+        download: &ICoreWebView2DownloadOperation,
+        file: &ICoreWebView2DownloadStartingEventArgs,
+    ) -> Result<()> {
+        let guard = self.clone();
         let changed = StateChangedEventHandler::create(Box::new(move |download, _| download.map_or(Ok(()), |download| guard.file_changed(id, &download))));
         // SAFETY: the handler takes what the event gives, and goes with the download.
         unsafe {
-            file.SetResultFilePath(&HSTRING::from(saving.target.as_path()))?;
-            saving.download.add_StateChanged(&changed, &mut 0)?;
+            file.SetResultFilePath(&HSTRING::from(target))?;
+            download.add_StateChanged(&changed, &mut 0)
         }
-        self.files.borrow_mut().push(saving);
-        Ok(())
     }
 
     fn look_at_files(&self) {
         for file in self.files.borrow().iter() {
+            let download = file.newest();
             // SAFETY: reads a number. A size that nobody knows is below zero.
-            let total = value(|it| unsafe { file.download.TotalBytesToReceive(it) }).unwrap_or(0);
-            let step = Step::Grew { received: received(&file.download), total: total.try_into().unwrap_or(0) };
+            let total = value(|it| unsafe { download.TotalBytesToReceive(it) }).unwrap_or(0);
+            let step = Step::Grew { received: received(download), total: total.try_into().unwrap_or(0) };
             self.tell(FromPage::Download { id: file.id, step });
         }
     }
 
     fn file_changed(&self, id: u64, download: &ICoreWebView2DownloadOperation) -> Result<()> {
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!(
-            "State({id} {:?} {:?} {:?} {:?})",
-            // SAFETY: reads four values.
-            unsafe { value(|it| download.State(it)) },
-            unsafe { value(|it| download.InterruptReason(it)) },
-            unsafe { value(|it| download.BytesReceived(it)) },
-            unsafe { value(|it| download.CanResume(it)) },
-        ));
         // SAFETY: reads how it goes.
         let how = match value(|it| unsafe { download.State(it) })? {
             COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => downloads::State::Completed,
@@ -820,6 +811,11 @@ impl Guard {
     }
 }
 
+/// What stands behind the `#` is never sent.
+fn same_request(a: &str, b: &str) -> bool {
+    a.split('#').next() == b.split('#').next()
+}
+
 fn received(download: &ICoreWebView2DownloadOperation) -> u64 {
     // SAFETY: reads a number.
     value(|it| unsafe { download.BytesReceived(it) }).ok().and_then(|n: i64| n.try_into().ok()).unwrap_or(0)
@@ -832,23 +828,29 @@ fn user_agent(browser: &str) -> String {
     format!("{browser} zekktris-desktop/{}", env!("CARGO_PKG_VERSION"))
 }
 
+/// Newer than the list in `webview2-com`.
+const LOCAL_NETWORK: COREWEBVIEW2_PERMISSION_KIND = COREWEBVIEW2_PERMISSION_KIND(14);
+
 fn right(kind: COREWEBVIEW2_PERMISSION_KIND) -> Right {
     match kind {
         COREWEBVIEW2_PERMISSION_KIND_MICROPHONE | COREWEBVIEW2_PERMISSION_KIND_CAMERA => Right::MicrophoneOrCamera,
         COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => Right::Notifications,
         COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => Right::ReadClipboard,
         COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => Right::Location,
+        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS => Right::SaveFiles,
+        LOCAL_NETWORK => Right::LocalNetwork,
         _ => Right::Other,
     }
 }
 
-/// Ports that belong to something else than web pages, so no browser opens one there: the Fetch standard lists them.
+/// Ports that belong to something else than web pages: the browser opens none there. The list is Chromium's
+/// (`net/base/port_util.cc`).
 #[rustfmt::skip]
-const NO_BROWSER_USES: [u16; 82] = [
-    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111,
-    113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548,
-    554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
-    6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+const NO_BROWSER_USES: [u16; 81] = [
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109,
+    110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531,
+    532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061,
+    6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
 ];
 
 /// Why a page didn't come. `None`: nothing is wrong, something else was opened instead, or the guard said no.
@@ -955,14 +957,6 @@ mod stand_in {
 
     impl Website {
         pub fn ask(&self, script: &str, answer: impl FnOnce(Answer) + 'static) {
-            if script == "the developer tools" {
-                let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, said| {
-                    answer(Ok(Value::String(said)));
-                    Ok(())
-                }));
-                let _ = unsafe { self.view().webview().CallDevToolsProtocolMethod(w!("Runtime.evaluate"), w!("{\"expression\":\"0\"}"), &done) };
-                return;
-            }
             ask(&self.view(), script, answer);
         }
 
@@ -988,7 +982,7 @@ mod stand_in {
     }
 
     /// It counts as a click. The answer comes as a message of the page, because the browser itself doesn't wait for a
-    /// promise. Not with the words of the developer tools: see `Website::tell`.
+    /// promise.
     fn ask(view: &WebView, script: &str, answer: impl FnOnce(Answer) + 'static) {
         static SO_FAR: AtomicU64 = AtomicU64::new(0);
         let name = format!("answer {} ", SO_FAR.fetch_add(1, Ordering::Relaxed));
@@ -1072,8 +1066,15 @@ mod tests {
     fn a_page_gets_only_what_the_website_needs() {
         let server = "https://chat.example.com";
         let gets = |kind| trust::allowed(right(COREWEBVIEW2_PERMISSION_KIND(kind)), server, server);
-        // 1 and 2: the microphone and the camera. 4: notifications.
-        assert_eq!((0..20).filter(|&kind| gets(kind)).collect::<Vec<_>>(), [1, 2, 4]);
+        // The microphone, the camera, notifications, several files, and the computers in the house.
+        assert_eq!((0..20).filter(|&kind| gets(kind)).collect::<Vec<_>>(), [1, 2, 4, 7, 14]);
+    }
+
+    #[test]
+    fn a_refused_address_is_known_again_without_what_is_never_sent() {
+        assert!(same_request("https://example.org/a?b=1", "https://example.org/a?b=1#c"));
+        assert!(!same_request("https://example.org/a?b=1", "https://example.org/a?b=2#c"));
+        assert!(!same_request("https://example.org/", ""));
     }
 
     #[test]

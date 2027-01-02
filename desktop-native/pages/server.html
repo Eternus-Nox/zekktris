@@ -28,7 +28,9 @@
       button.primary { background: var(--cyan); border-color: var(--cyan); color: #04111a; }
       button:disabled { opacity: 0.5; }
       button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
-      .link { background: none; border: none; padding: 0; color: var(--cyan); font-weight: 500; margin-right: auto; }
+      .link { background: none; border: none; padding: 0; color: var(--cyan); font-weight: 500; }
+      .row .link { margin-right: auto; }
+      .small .link { font-size: 12px; }
     </style>
   </head>
   <body>
@@ -52,6 +54,9 @@
       <p class="small">
         Zekktris restarts to switch servers. You'll sign in on the new server.
         <span id="plain" hidden>On a server without https:// only text works here: no calls, no encrypted chats.</span>
+      </p>
+      <p class="small">
+        Trouble? <button id="log" class="link">Open the log</button>. It holds no names and no messages.
       </p>
     </div>
     <script>
@@ -93,6 +98,7 @@
       connectBtn.addEventListener('click', connect);
       $('cancel').addEventListener('click', () => tell('close'));
       $('reset').addEventListener('click', () => tell('reset'));
+      $('log').addEventListener('click', () => tell('log'));
 
       function connect() {
         connectBtn.disabled = true;

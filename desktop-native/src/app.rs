@@ -138,6 +138,7 @@ pub enum Do {
     CloseServerWindow,
     /// Tells that window why it can't connect.
     ServerFailed(String),
+    OpenLog,
     /// Looks for the server somebody means by this. `Event::Found` follows.
     Find(String),
     /// Asks whether exactly this origin is a Zekktris server. `Event::Checked` follows.
@@ -715,6 +716,7 @@ impl State {
                 vec![Do::Find(typed)]
             }
             ServerAsk::Reset => self.switch_to(server::DEFAULT),
+            ServerAsk::Log => vec![Do::OpenLog],
             ServerAsk::Close => {
                 let alone = moved.is_some();
                 self.server_window = ServerWindow::Closed;
@@ -1337,6 +1339,7 @@ mod tests {
     fn back_to_the_built_in_server() {
         let mut app = running();
         app.step(says(FromPage::Asks(Ask::Servers)), 0);
+        assert_eq!(app.step(Event::ServerWindow(ServerAsk::Log), 0), [Do::OpenLog]);
         assert_eq!(app.step(Event::ServerWindow(ServerAsk::Reset), 0), [Do::Save, Do::StartAgain]);
         assert_eq!(app.settings.server(), server::DEFAULT);
     }

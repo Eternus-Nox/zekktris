@@ -28,6 +28,10 @@ pub enum Right {
     FullScreen,
     KeepScreenOn,
     WriteClipboard,
+    /// One after another. Where each of them goes is asked all the same.
+    SaveFiles,
+    /// The other computers in the house. A call goes straight to the call server, and that may be one of them.
+    LocalNetwork,
     ReadClipboard,
     Location,
     Other,
@@ -38,7 +42,8 @@ pub enum Right {
 pub fn allowed(right: Right, asking: &str, server: &str) -> bool {
     use Right::*;
     let needed = match right {
-        Notifications | MicrophoneOrCamera | ShareScreen | FullScreen | KeepScreenOn | WriteClipboard => true,
+        Notifications | MicrophoneOrCamera | ShareScreen | FullScreen | KeepScreenOn => true,
+        WriteClipboard | SaveFiles | LocalNetwork => true,
         ReadClipboard | Location | Other => false,
     };
     needed && same_origin(asking, server)
@@ -163,7 +168,16 @@ mod tests {
     #[test]
     fn the_server_gets_what_the_website_needs_and_nobody_else_does() {
         use Right::*;
-        for right in [Notifications, MicrophoneOrCamera, ShareScreen, FullScreen, KeepScreenOn, WriteClipboard] {
+        for right in [
+            Notifications,
+            MicrophoneOrCamera,
+            ShareScreen,
+            FullScreen,
+            KeepScreenOn,
+            WriteClipboard,
+            SaveFiles,
+            LocalNetwork,
+        ] {
             assert!(allowed(right, &format!("{SERVER}/channels/1"), SERVER), "{right:?}");
             for stranger in ["https://evil.test/", "file:///app/static/picker.html", ""] {
                 assert!(!allowed(right, stranger, SERVER), "{right:?} {stranger}");

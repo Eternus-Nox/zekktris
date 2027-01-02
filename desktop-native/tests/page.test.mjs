@@ -19,20 +19,24 @@ class Element {
 }
 
 /** A page with the start script in it, and everything it sends to the program. */
-function open({ origin = SERVER.url, frame = false, selected = '', app = APP, colour } = {}) {
+function open({ origin = SERVER.url, frame = false, selected = '', app = APP, colour, share } = {}) {
   const window = Object.assign(new EventTarget(), { PublicKeyCredential: class {}, PushManager: class {} });
   window.top = frame ? {} : window;
   const visited = [];
   const history = { pushState: (_state, _title, to) => visited.push(to) };
   const sent = [];
   const document = { querySelector: (what) => (colour && what === 'meta[name="theme-color"]' ? { content: colour } : null) };
-  const names = ['window', 'document', 'location', 'history', 'getSelection', 'Element', 'PopStateEvent'];
-  const script = Function(...names, `return (${SCRIPT})`)(window, document, { origin }, history, () => selected, Element, PopStateEvent);
+  const said = [];
+  const navigator = { mediaDevices: share && { getDisplayMedia: share } };
+  const names = ['window', 'document', 'location', 'history', 'getSelection', 'Element', 'PopStateEvent', 'navigator', 'alert'];
+  const script = Function(...names, `return (${SCRIPT})`)(
+    window, document, { origin }, history, () => selected, Element, PopStateEvent, navigator, (text) => said.push(text),
+  );
   script(app, (text) => sent.push(JSON.parse(text)));
   // As bridge.rs writes it.
   const hear = (word, value) =>
     window.dispatchEvent(new CustomEvent('zekktris-desktop', { detail: { word, value } }));
-  return { window, sent, visited, hear, zekktris: window.zekktris };
+  return { window, sent, visited, said, hear, zekktris: window.zekktris, media: navigator.mediaDevices };
 }
 
 test('a frame and a page of another address get nothing', () => {
@@ -172,6 +176,24 @@ test('a link changes the place in the website and loads nothing', () => {
   hear('go', '/channel/123');
   assert.deepEqual(visited, ['/channel/123']);
   assert.deepEqual(heard, [['/channel/123']]);
+});
+
+test('a computer that lets nobody share says so, and a change of mind says nothing', async () => {
+  const refuses = (name, after) => () =>
+    new Promise((_, no) => setTimeout(() => no(Object.assign(new Error(), { name })), after));
+  const told = async (share) => {
+    const { media, said } = open({ share });
+    await assert.rejects(media.getDisplayMedia({ video: true }));
+    return said.length;
+  };
+  assert.equal(await told(refuses('NotAllowedError', 5)), 1);
+  assert.equal(await told(refuses('NotAllowedError', 600)), 0);
+  // The website has words of its own for everything else.
+  assert.equal(await told(refuses('NotReadableError', 5)), 0);
+
+  const { media, said } = open({ share: async (wishes) => ({ stream: wishes }) });
+  assert.deepEqual([await media.getDisplayMedia({ video: true }), said], [{ stream: { video: true } }, []]);
+  assert.equal(open().media, undefined);
 });
 
 test('what the engine cannot do is gone', () => {

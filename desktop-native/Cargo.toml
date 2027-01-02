@@ -14,7 +14,7 @@ publish = false
 # For tests only, never for people: made-up microphone, camera and screen, a
 # window as small as a stamp, and a door through which a script drives the app
 # (src/stand_in.rs).
-stand-in = ["objc2-web-kit/WKContentWorld", "objc2-web-kit/WKSnapshotConfiguration"]
+stand-in = ["objc2-app-kit/NSPasteboard", "objc2-web-kit/WKContentWorld", "objc2-web-kit/WKSnapshotConfiguration"]
 
 # All versions are exact: an app that people install changes only on purpose.
 [dependencies]

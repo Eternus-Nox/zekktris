@@ -1,5 +1,6 @@
 //! What the program already asks for and Windows doesn't have yet. Each of these does nothing so far.
 
+use std::path::Path;
 use tao::window::{UserAttentionType, Window};
 use zekktris_desktop::app::Computer;
 use zekktris_desktop::bridge::{Icons, Note};
@@ -36,6 +37,14 @@ impl Notes {
 
     pub fn take_back(&self, _: &str) {}
 }
+
+/// Which system and which engine this is, for the log.
+pub fn about() -> String {
+    "Windows".to_owned()
+}
+
+/// Shows the log in the program somebody reads such files with.
+pub fn open_file(_: &Path) {}
 
 /// Tells of the lock screen and of sleep.
 pub fn watch_computer(_: impl Fn(Computer) + 'static) {}

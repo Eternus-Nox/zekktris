@@ -9,7 +9,8 @@
 //   ZK_CODE='a command'                  prints the code, if the second one has a second factor
 //   ZK_TRACKS='a command'                prints each track of the calls on the server and how it is encrypted
 //   ZK_HIDDEN=150                        for how many seconds the window is closed during the call, otherwise 60
-//   ZK_ONE_BY_ONE=1                      if the website offers the other one's picture only while one shows none oneself
+//   ZK_ONE_BY_ONE=1                      if the website offers somebody's picture only while one shows and watches none
+//   ZK_SEEN=/path/of/a/folder            for pictures of what each of them sees
 //
 //   node --test tests/call.mjs
 import assert from 'node:assert/strict';
@@ -21,7 +22,7 @@ import { join } from 'node:path';
 import { after, afterEach, before, test } from 'node:test';
 import { screen, settings, start, until, wait } from './app.mjs';
 
-const { ZK_SERVER: SERVER, ZK_APP: IN_APP, ZK_CHROME: IN_CHROME, ZK_CODE, ZK_TRACKS, ZK_HIDDEN = '60', ZK_ONE_BY_ONE: ONE_BY_ONE } = process.env;
+const { ZK_SERVER: SERVER, ZK_APP: IN_APP, ZK_CHROME: IN_CHROME, ZK_CODE, ZK_TRACKS, ZK_HIDDEN = '60', ZK_ONE_BY_ONE: ONE_BY_ONE, ZK_SEEN } = process.env;
 const password = readFileSync(process.env.ZK_PASSWORD, 'utf8').trim();
 const { chrome } = await import(process.env.ZK_CHROME_MODULE);
 
@@ -97,6 +98,8 @@ const films = (page) => js(page, `Promise.all([...document.querySelectorAll('vid
   for (let n = 0; n < data.length; n += 4) colours.add([data[n] >> 5, data[n + 1] >> 5, data[n + 2] >> 5].join());
   return { size: video.videoWidth + 'x' + video.videoHeight, pictures, colours: colours.size };
 })).then((all) => all.flat())`);
+
+const picture = (page, name) => ZK_SEEN && page.picture?.(join(ZK_SEEN, `${name}-in-${page === app ? 'the-app' : 'chrome'}.png`));
 
 /** Waits until so many films of the other one run on the page. */
 const seen = (page, count) =>
@@ -208,12 +211,19 @@ test('the call is taken, and both hear each other', { timeout: 90_000 }, async (
   for (const page of [other, app]) assert.ok(await until('a sound', async () => (await loudness(page)) > 0.01, 25_000));
 });
 
+/** Nobody shows or watches anything any more. */
+async function over(from, to, words) {
+  await click(to, 'looking away', '/^stop viewing$/i');
+  await click(from, 'the end of it', words);
+}
+
 test('both see each other', { timeout: 120_000 }, async (t) => {
   for (const [from, to] of [[app, other], [other, app]]) {
     await click(from, 'the camera', '/^turn on camera/i');
     await click(to, 'the other one\'s camera', '/^view .*webcam/i');
     t.diagnostic(JSON.stringify(await seen(to, 1)));
-    if (ONE_BY_ONE) await click(from, 'the end of it', '/^turn off camera/i');
+    await picture(to, 'camera');
+    if (ONE_BY_ONE) await over(from, to, '/^turn off camera/i');
   }
 });
 
@@ -222,7 +232,8 @@ test('both share their screen', { timeout: 120_000 }, async (t) => {
     await click(from, 'sharing', '/^share screen/i');
     await click(to, 'the shared screen', '/^view .*stream/i');
     t.diagnostic(JSON.stringify(await seen(to, ONE_BY_ONE ? 1 : 2)));
-    if (ONE_BY_ONE) await click(from, 'the end of it', '/^stop sharing/i');
+    await picture(to, 'screen');
+    if (ONE_BY_ONE) await over(from, to, '/^stop sharing/i');
   }
 });
 
@@ -244,6 +255,7 @@ test('a link and a closed window leave the call alone', { timeout: 90_000 + ZK_H
   await wait(1_000);
   app.do('close');
   await until('the window to go', async () => !(await app.look()).visible);
+  await picture(other, 'both-while-the-window-is-closed');
   // Nobody talks to the app in the meantime: that alone would keep it going. What it sends arrives in Chrome.
   for (const end = Date.now() + ZK_HIDDEN * 1000; Date.now() < end; await wait(10_000)) {
     const [sound, [camera, screen]] = [await loudness(other), await seen(other, 2)];
