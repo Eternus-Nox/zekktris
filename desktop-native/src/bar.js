@@ -90,13 +90,20 @@
 
   // The website has the first of its themes until its script has run, and the bar the last one. From then on the page's own
   // colours count, if it has any: the app's own pages have none.
-  bar.style.cssText = look.theme;
-  window.addEventListener('zekktris-desktop', (e) => {
-    if (e.detail.word === 'theme') bar.style.cssText = e.detail.value;
-  });
-  document.addEventListener('DOMContentLoaded', () => {
+  let theme = look.theme;
+  const paint = () => {
+    bar.style.cssText = theme;
+    if (document.readyState === 'loading') return;
     const page = getComputedStyle(document.documentElement);
     for (const name of [...bar.style]) if (page.getPropertyValue(name)) bar.style.removeProperty(name);
+  };
+  paint();
+  // A page without a script is ready before its colours are there.
+  for (const when of ['DOMContentLoaded', 'load']) window.addEventListener(when, paint);
+  window.addEventListener('zekktris-desktop', (e) => {
+    if (e.detail.word !== 'theme') return;
+    theme = e.detail.value;
+    paint();
   });
 
   // As soon as there is anything of the page. Beside its body: whatever the page does in there, the bar stays.

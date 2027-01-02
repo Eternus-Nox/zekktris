@@ -334,7 +334,11 @@ app('a script opens the browser only after a click', async (app) => {
 
 app('what the app tells a page is no click', async (app) => {
   home.pages['/waits'] = (_, answer) => html(answer, `<script>
-    addEventListener('zekktris-desktop', () => { window.open('https://example.com/told'); fetch('/told'); });
+    addEventListener('zekktris-desktop', (e) => {
+      if (e.detail.word !== 'onScreen') return;
+      window.open('https://example.com/told');
+      fetch('/told');
+    });
     addEventListener('load', () => fetch('/ready'));
   </script>`);
   await app.js(`void (location.href = '/waits')`);

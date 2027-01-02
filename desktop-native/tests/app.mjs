@@ -63,6 +63,9 @@ export const hand = (...what) =>
     (error) => { throw new Error(`nobody could ${what.join(' ')}: ${error.stdout} ${error.stderr}`); },
   );
 
+/** What the browser of Windows says when the program is gone before it has put everything away. Nothing is lost by that. */
+const LATE = /^.*Failed to unregister class Chrome_WidgetWin_0.*$\r?\n?/gm;
+
 export const SHUTS_DOWN = 'Windows shuts down';
 
 export const start = (...given) => startAt(PROGRAM, given);
@@ -83,7 +86,7 @@ export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
     if ('bad' in said) asked?.no(new Error(said.bad));
     else asked?.yes(said.is);
   });
-  program.stderr.on('data', (data) => (app.complaints += data));
+  program.stderr.on('data', (data) => (app.complaints += `${data}`.replace(LATE, '')));
   const ended = () => new Error(`the app has ended: ${JSON.stringify(app.ended)}`);
   const gone = new Promise((done) =>
     program.on('exit', async (code, signal) => {

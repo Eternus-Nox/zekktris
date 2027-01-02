@@ -203,6 +203,46 @@ jobs:
           (New-Object -ComObject Shell.Application).MinimizeAll()
           node tests/whole.mjs node --test --test-reporter=spec tests/call.mjs
 
+      # For now: the app of today and this one in the same moments.
+      - name: Get the app of today
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: master
+          path: old
+          sparse-checkout: desktop
+
+      - name: Build the app of today
+        if: always()
+        working-directory: old/desktop
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          Copy-Item "$env:GITHUB_WORKSPACE\desktop-native\pack\icon.png" build\icon.png
+          Copy-Item "$env:GITHUB_WORKSPACE\desktop-native\pack\windows\icon.ico" build\icon.ico
+          Add-Type -AssemblyName System.Drawing
+          $large = [Drawing.Image]::FromFile("$PWD\build\icon.png")
+          foreach ($name in 'trayTemplate', 'trayUnread', 'overlay-dot') { (New-Object Drawing.Bitmap $large, 32, 32).Save("$PWD\build\$name.png") }
+          $large.Dispose()
+          npm ci
+          npm run build
+          npx electron-builder --win --dir --publish never
+          Remove-Item release\win-unpacked\resources\app-update.yml -ErrorAction SilentlyContinue
+          Get-ChildItem release\win-unpacked\*.exe
+
+      - name: Look at both beside each other
+        if: always()
+        timeout-minutes: 14
+        working-directory: desktop-native
+        env:
+          DATABASE_URL: postgres://postgres:root@127.0.0.1:5432/zekktris_beside
+          ZK_LIVEKIT: ${{ runner.temp }}\livekit\livekit-server.exe
+          ZK_OLD: ${{ github.workspace }}\old\desktop\release\win-unpacked\Zekktris.exe
+        run: |
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          & "$env:PGBIN\createdb" zekktris_beside
+          node tests/whole.mjs node tests/beside.mjs
+
       - name: Keep what was seen
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

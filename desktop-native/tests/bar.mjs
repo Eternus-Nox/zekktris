@@ -20,13 +20,14 @@ const [x, y, width, height] = PLACE;
 const bar = (name, run, more = {}) => app(name, run, { ...more, of: { windowBounds: { x, y, width, height }, ...more.of } });
 
 const where = async (app) => (({ at, size }) => [...at, ...size])(await app.look());
-/** The window gets to this place, and stays there. */
-async function isAt(app, place, what) {
-  await until(`${what}: ${place}`, async () => String(await where(app)) === String(place)).catch(async (error) => {
+/** The window gets to this place, and stays there. `line`: so many dots may be missing at each edge. */
+async function isAt(app, place, what, line = 0) {
+  const isThere = async () => (await where(app)).every((at, n) => Math.abs(at - place[n]) <= 2 * line);
+  await until(`${what}: ${place}`, isThere).catch(async (error) => {
     throw new Error(`${error.message}, but to ${await where(app)}`);
   });
   await wait(300);
-  assert.deepEqual(await where(app), place, what);
+  assert.ok(await isThere(), `${what}: ${await where(app)}`);
 }
 
 /** Of a window at `PLACE`, `right` and `down` from its corner. */
@@ -34,6 +35,8 @@ const press = (right, down, how) => hand('press', x + right, y + down, ...(how ?
 const pull = ([right, down], [byRight, byDown]) => hand('pull', x + right, y + down, x + right + byRight, y + down + byDown);
 /** In the bar, away from everything else in it. */
 const MIDDLE = [450, 16];
+/** Where Windows puts a window at an edge, it draws the line around it inside of that place. */
+const LINE = 1;
 const button = (app, name, where = 'js') =>
   app[where](`(({ x, y, width, height }) => [x + width / 2, y + height / 2])(document.querySelector('#zk-frame-bar .${name}').getBoundingClientRect())`);
 const clicks = async (app, name) => app.click(...(await button(app, name)));
@@ -79,23 +82,28 @@ bar('a double click on the bar makes the window large, and small again', async (
 });
 
 bar('the right mouse button opens the menu of every window', async (app) => {
-  for (const open of [() => press(...MIDDLE, 'right'), () => app.key('Alt+Space')]) {
-    await open();
-    await hand('find', '^#32768', 'Close');
-    screen('the menu of the window');
-    const entries = [...(await hand('list', '^#32768')).matchAll(/^MenuItem "([A-Z][a-z]+)/gm)].map(([, name]) => name);
-    assert.deepEqual(entries, ['Restore', 'Move', 'Size', 'Minimize', 'Maximize', 'Close']);
-    await app.key('Esc');
-  }
   await press(...MIDDLE, 'right');
+  await hand('find', '^#32768', 'Close');
+  screen('the menu of the window');
+  const entries = [...(await hand('list', '^#32768')).matchAll(/^MenuItem "([A-Z][a-z]+)/gm)].map(([, name]) => name);
+  assert.deepEqual(entries, ['Restore', 'Move', 'Size', 'Minimize', 'Maximize', 'Close']);
   await hand('click', '^#32768', 'Maximize');
   await isAt(app, [0, 0, 1920, 1032], 'large');
+});
+
+bar('the keys open the menu of the window too', async (app) => {
+  for (const [letter, place] of [['x', [0, 0, 1920, 1032]], ['r', PLACE]]) {
+    await app.key('Alt+Space');
+    await wait(500);
+    await app.key(letter);
+    await isAt(app, place, letter);
+  }
 });
 
 bar('the window snaps to the edges of the screen', async (app) => {
   const to = (toX, toY) => hand('pull', x + MIDDLE[0], y + MIDDLE[1], toX, toY);
   await to(0, 500);
-  await isAt(app, [0, 0, 960, 1032], 'the left half');
+  await isAt(app, [0, 0, 960, 1032], 'the left half', LINE);
   screen('the left half');
   await app.key('Esc');
   // From there it comes back as it was.
@@ -109,7 +117,7 @@ bar('the window snaps to the edges of the screen', async (app) => {
   const [left, top] = await where(app);
   assert.ok(left < 960 && left + width > 960 && Math.abs(top - 384) < 16, `${left} ${top}`);
   await app.key('Win+Left');
-  await isAt(app, [0, 0, 960, 1032], 'the left half by its key');
+  await isAt(app, [0, 0, 960, 1032], 'the left half by its key', LINE);
 });
 
 // Left, right and below the edges lie outside of what can be seen. Above, the page has to help.
@@ -238,7 +246,9 @@ bar('whoever needs strong contrasts gets the colours of Windows', async (app) =>
     await until('the page knows', () => app.js(`matchMedia('(forced-colors: active)').matches`));
     await wait(1_500);
     screen('strong contrasts');
-    assert.equal(colourAt(x + MIDDLE[0], y + 12), '#000000');
+    // All of it has one colour then, the one somebody has chosen in the settings of Windows.
+    assert.equal(colourAt(x + MIDDLE[0], y + 12), colourAt(x + MIDDLE[0], y + 300));
+    assert.notEqual(colourAt(x + MIDDLE[0], y + 12), '#0a0f1c');
   } finally {
     await hand('contrast', 'off');
     await wait(1_000);

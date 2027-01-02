@@ -226,14 +226,23 @@ impl Page for Website {
         let _ = unsafe { self.view().webview().AddScriptToExecuteOnDocumentCreated(&HSTRING::from(bridge::theme_script(theme)), None) };
     }
 
-    /// The browser ends a moment after the app. Until then it clears up what is left of a file, and the page hears that it
-    /// goes, as in any browser: then the website leaves a call. Only who waits for an answer would hear nothing.
+    /// An empty page takes the website's place, which hears that it goes, as in any browser: then it leaves a call. It would
+    /// hear that without an empty page, too, but what it says then wouldn't get out of the computer any more.
     fn leave(&self) {
+        // Half a file is no use to anybody.
         self.guard.files.take().iter().for_each(Saving::clear);
+        if !self.guard.at_home.get() {
+            return;
+        }
+        // Nobody has to look at that.
+        system::hide(self.guard.window);
+        // Who waits for an answer hears nothing else.
         if self.guard.waits.get() {
             system::end_question(self.guard.window);
             system::go_on_until(|| !self.guard.waits.get());
         }
+        self.notice("");
+        system::go_on_until(|| !self.guard.at_home.get());
     }
 }
 

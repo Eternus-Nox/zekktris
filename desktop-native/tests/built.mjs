@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { forget, hand, screen, until, wait } from './app.mjs';
+import { colourAt, forget, hand, screen, until, wait } from './app.mjs';
 import { html, powershell, server } from './made-up.mjs';
 
 const PROGRAM = fileURLToPath(new URL('../target/release/zekktris-desktop.exe', import.meta.url));
@@ -106,6 +106,8 @@ const ICON = '^Zekktris(?! -)';
 const MENU = '^#32768';
 /** Windows keeps a new icon behind this small arrow. Its name has changed with Windows 11. */
 const ARROW = 'Hidden Icons|Chevron';
+/** What the right mouse button opens above the taskbar. */
+const LIST = 'Jump List|CoreWindow|Popup|Xaml';
 const there = (window, name) => hand('find', window, name, '-Seconds', '1').catch(() => null);
 /** Gives the window that the icon is in. */
 async function icon() {
@@ -145,6 +147,18 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   keys('{ESC}');
 });
 
+app('the button in the taskbar opens the window too', async (app) => {
+  await until('it is in front', () => inFront(app));
+  await hand('press', BOUNDS.x + BOUNDS.width - 115, BOUNDS.y + 16);
+  await until('it is put away', async () => !(await inFront(app)));
+  await hand('click', TASKBAR, '^(Zekktris|At home).* - ', 'right');
+  await hand('find', LIST, '^Open Zekktris$');
+  await wait(500);
+  screen('the menu in the taskbar');
+  await hand('click', LIST, '^Open Zekktris$');
+  await until('it is back', () => inFront(app));
+});
+
 // ── Notifications ──
 
 const NOTE = 'notification';
@@ -165,10 +179,18 @@ app('a notification comes up, and a click on it brings the window', async (app) 
     const note = (window.notes ??= {})[${JSON.stringify(title)}] = new Notification(${JSON.stringify(title)}, ${JSON.stringify(more)});
     note.onclick = () => fetch('/clicked/' + encodeURIComponent(note.title ?? ${JSON.stringify(title)}));
   })()`);
-  await notify('Sam', { body: 'hello <b>there</b> & "you"', tag: '7' });
-  await hand('find', NOTE, '^Sam$');
+  await app.js(`void (() => {
+    const red = Object.assign(document.createElement('canvas'), { width: 256, height: 256 });
+    Object.assign(red.getContext('2d'), { fillStyle: '#ff0000' }).fillRect(0, 0, 256, 256);
+    zekktris.setAppIcon({ window: red.toDataURL(), tray: red.toDataURL() });
+  })()`);
   await wait(500);
+  await notify('Sam', { body: 'hello <b>there</b> & "you"', tag: '7' });
+  const [x, y] = (await hand('find', NOTE, '^Sam$')).match(/ at (\d+),(\d+)/).slice(1).map(Number);
+  await wait(1_000);
   screen('a notification');
+  // The picture of the website's theme stands before the name.
+  assert.equal(colourAt(x - 30, y + 20), '#ff0000');
   await hand('find', NOTE, '^hello <b>there</b> & "you"$');
   await hand('click', NOTE, '^Sam$');
   await until('the page hears it', () => app.home.wanted('/clicked/Sam'));
@@ -307,11 +329,19 @@ app('where everything is larger, the icons are drawn anew', async (app) => {
   powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force');
   try {
     await hand('scale', 2);
-    await until('the window has grown', async () => / at \d+,\d+,1[34]\d\d,/.test(await windows(app)));
+    const where = async () => String(await windows(app)).match(/ at (-?\d+),(-?\d+),(\d+),(\d+)/).slice(1).map(Number);
+    await until('the window has grown', async () => /^1[34]\d\d$/.test((await where())[2]));
     await wait(2_000);
     await icon();
     screen('at 150 percent');
     keys('{ESC}');
+    // So has its bar.
+    const [x, y, width, height] = await where();
+    await hand('pull', x + 600, y + 36, x + 700, y + 66);
+    await wait(500);
+    assert.deepEqual(await where(), [x + 100, y + 30, width, height]);
+    await hand('press', x + 100 + width - 110, y + 30 + 24);
+    await until('it is large', async () => (await where())[2] >= 1920);
   } finally {
     await hand('scale', 0);
   }

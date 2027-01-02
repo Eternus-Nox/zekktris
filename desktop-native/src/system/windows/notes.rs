@@ -3,8 +3,10 @@
 use super::pictures::BUILT_IN;
 use super::{data_folder, id, registry};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::{fs, thread};
+use url::Url;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager};
@@ -84,9 +86,21 @@ fn introduce() {
     registry::write(&key, "IconUri", &picture.to_string_lossy());
 }
 
+/// Beside the words of each one stands the website's icon, in the colours of its theme. Windows reads it from there.
+fn picture() -> PathBuf {
+    data_folder().join("note.png")
+}
+
+pub fn wear(icon: &[u8]) {
+    if fs::read(picture()).is_ok_and(|is| is == icon) {
+        return;
+    }
+    let _ = fs::write(picture(), icon);
+}
+
 fn show(note: &Note, id: &HSTRING, clicked: &Clicked) -> Result<ToastNotification> {
     let content = XmlDocument::new()?;
-    content.LoadXml(&HSTRING::from(described(note)))?;
+    content.LoadXml(&HSTRING::from(described(note, &picture())))?;
     let toast = ToastNotification::CreateToastNotification(&content)?;
     toast.SetTag(&tag(&note.key))?;
     toast.SetGroup(&GROUP.into())?;
@@ -112,8 +126,9 @@ fn tag(key: &str) -> HSTRING {
 }
 
 /// Without a sound: the website makes its own.
-fn described(note: &Note) -> String {
+fn described(note: &Note, picture: &Path) -> String {
     let [title, body] = [&note.title, &note.body].map(|text| in_xml(text));
+    let picture = Url::from_file_path(picture).map(|address| in_xml(address.as_str())).unwrap_or_default();
     // One that stays has to have a button. Windows writes its own word for "close" on it.
     let (kind, button) = if note.stays {
         (" scenario=\"reminder\"", "<actions><action activationType=\"system\" arguments=\"dismiss\" content=\"\"/></actions>")
@@ -121,8 +136,8 @@ fn described(note: &Note) -> String {
         ("", "")
     };
     format!(
-        "<toast{kind}><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text></binding></visual>\
-         {button}<audio silent=\"true\"/></toast>"
+        "<toast{kind}><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text>\
+         <image placement=\"appLogoOverride\" src=\"{picture}\"/></binding></visual>{button}<audio silent=\"true\"/></toast>"
     )
 }
 
@@ -153,7 +168,13 @@ mod tests {
 
     fn read(note: &Note) -> Result<XmlDocument> {
         let content = XmlDocument::new()?;
-        content.LoadXml(&HSTRING::from(described(note))).map(|()| content)
+        content.LoadXml(&HSTRING::from(described(note, Path::new(r"D:\Zoë & Co\note.png")))).map(|()| content)
+    }
+
+    #[test]
+    fn its_picture_is_found_in_every_folder() {
+        let content = read(&note("Sam", false)).unwrap().GetXml().unwrap().to_string();
+        assert!(content.contains("src=\"file:///D:/Zo%C3%AB%20&amp;%20Co/note.png\""), "{content}");
     }
 
     #[test]

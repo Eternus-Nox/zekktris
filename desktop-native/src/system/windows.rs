@@ -158,6 +158,7 @@ pub fn no_web_view<T>(error: wry::Error) -> T {
 pub fn prepare<T>(_: &mut EventLoop<T>, _: &Start) {
     // SAFETY: hands over a text. Without it Windows makes up an id from the place of the program.
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(id())) };
+    taskbar::offer_the_window();
 }
 
 pub fn handle(window: &Window) -> HWND {
@@ -318,6 +319,11 @@ pub fn put_in_the_middle(window: &Window, big: Option<&Window>) {
     let x = ((of.left + of.right - width) / 2).min(room.right - width).max(room.left);
     let y = ((of.top + of.bottom - height) / 2).min(room.bottom - height).max(room.top);
     put_at(window, Point { x: x.into(), y: y.into() });
+}
+
+pub fn hide(window: HWND) {
+    // SAFETY: for a window of this program.
+    let _ = unsafe { ShowWindow(window, SW_HIDE) };
 }
 
 /// Goes on with what comes in until something is done, for a second at most. Only for the end of the program: nothing else
