@@ -20,10 +20,17 @@ function Shown($id) { $w = [IntPtr]::Zero; while (($w = [Hand.User]::FindWindowE
 foreach ($start in 1..5) {
   '{"serverUrl":"http://127.0.0.1:9","windowBounds":{"x":40,"y":40,"width":900,"height":500}}' | Set-Content "$folder\zekktris-desktop.json" -Encoding ascii
   $app = Start-Process $exe -PassThru
-  Start-Sleep 4
+  foreach ($time in 1..80) { if (Shown $app.Id) { break }; Start-Sleep -Milliseconds 500 }
+  Start-Sleep 3
+  "START ${start}: shown $(Shown $app.Id), front $(Front)"
   foreach ($round in 1..4) {
     foreach ($button in 'left', 'right') {
-      if ($button -eq 'left') { [Windows.Forms.SendKeys]::SendWait('%{F4}'); Start-Sleep -Milliseconds 800 }
+      if ($button -eq 'left') {
+        [Hand.User]::SetCursorPos(40 + 900 - 23, 40 + 16) | Out-Null
+        Press 2, 4
+        Start-Sleep -Milliseconds 800
+        if (Shown $app.Id) { "START $start ROUND ${round}: IT DID NOT CLOSE"; continue }
+      }
       Traced | Out-Null
       $where = 'taskbar'
       $part = Look '^Shell_TrayWnd' $ICON
