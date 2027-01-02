@@ -502,6 +502,14 @@ final class AppStore: ObservableObject {
         api.onEncryptionNews = { [weak self] in
             Task { @MainActor in self?.encryptionIsNews() }
         }
+        api.onUpdateNeeded = { [weak self] update in
+            Task { @MainActor in
+                // Said once: everything that is refused for it says it again.
+                guard let self, !self.updateSaid else { return }
+                self.updateSaid = true
+                self.updateNeeded = update
+            }
+        }
         Self.shared = self
     }
 
@@ -1286,6 +1294,9 @@ final class AppStore: ObservableObject {
     @Published var sessions: [UserSession] = []
     @Published var sessionsLoading = false
     @Published var errorText: String?
+    /// The server is too new for this app. Asked once in a run of the app.
+    @Published var updateNeeded: UpdateNeeded?
+    private var updateSaid = false
     /// Why a picture that somebody picked wasn't saved, or a message with
     /// attachments not sent. Uploading takes a while, and people leave the app
     /// meanwhile: errorText is wiped when they come back (loadGuilds), this

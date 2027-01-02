@@ -738,6 +738,7 @@ targets:
       # (MediaPrep.swift, below, is what it uses).
       - path: Zekktris/PendingAttachment.swift
       - path: Zekktris/ChatDrafts.swift
+      - path: Zekktris/AppVersion.swift
       # Whether, and how, something may be sent to a chat that is or isn't
       # encrypted.
       - path: Zekktris/Sealing.swift

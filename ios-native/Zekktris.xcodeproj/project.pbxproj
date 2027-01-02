@@ -103,6 +103,7 @@
 		5FE183FB628BA08A7120CA63 /* Sealing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DC1A822069E0C19CC919755 /* Sealing.swift */; };
 		61FF74D009D65D2054199944 /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42797CA878D26DB332BEF804 /* Config.swift */; };
 		636F00109761F4C0BE2327D2 /* PendingPokes.swift in Sources */ = {isa = PBXBuildFile; fileRef = C379BEBBDB0E73908E3C491D /* PendingPokes.swift */; };
+		641D47A58D9A06B82229B5D5 /* AppVersion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200F2EF98B1E794D5F59B1BD /* AppVersion.swift */; };
 		650905EF9B5D575D430A53A0 /* MovingPicturesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7652A61BFB96EDD204C26421 /* MovingPicturesTests.swift */; };
 		6547CF042424ACC69275C28B /* ShareRulesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 677156C08E97184D6004987A /* ShareRulesTests.swift */; };
 		657D03D2FD5808CD49E8247A /* WatchSiriNames.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90CDDFE35A9928D977F26FB /* WatchSiriNames.swift */; };
@@ -133,6 +134,7 @@
 		814562B6441E20F5F99F640F /* PokeBalloons.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7378743D6E85118F2F11998D /* PokeBalloons.swift */; };
 		818250DC65F1E2EB6AF0315B /* MovingPictures.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58E7D32AA68F9A5159A2FC00 /* MovingPictures.swift */; };
 		8441C5402E701E7FD9C315A9 /* JetBrainsMono-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 06D6D8F74FFD0D41F2A07C57 /* JetBrainsMono-Regular.ttf */; };
+		84CC3A7D295814FB3A586563 /* AppVersion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200F2EF98B1E794D5F59B1BD /* AppVersion.swift */; };
 		858ABCCC32EE73463A04909D /* NotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 9F04BA5F3CFE3113F86B1600 /* NotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		878730A5D8D77A0D80DF6C56 /* VoiceClipFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = E034546E2FFF84E12AC301B0 /* VoiceClipFormat.swift */; };
 		88EBE39F8C5E5B26B3EB4112 /* Reloads.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FA152B54339A520A2B8C0BE /* Reloads.swift */; };
@@ -203,6 +205,7 @@
 		C6A4BE6E0A33510E3630CCE0 /* SiriMatching.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95659B3908C06735E72CF67 /* SiriMatching.swift */; };
 		C969A04E38D4FF82E006D79F /* ChannelMoves.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0EF6BC0DE3B787F03F5AB66 /* ChannelMoves.swift */; };
 		C9F41649EFCAE1DBD974A159 /* PushRegistrationLatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEBE6B16DAB3F47F95AB55C2 /* PushRegistrationLatch.swift */; };
+		CAD77C4BF4ABD82BB71DEB5A /* AppVersionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BFFDFD402C569F896469441 /* AppVersionTests.swift */; };
 		CC942197498968307D596A2A /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0503A3312574F4248568EACD /* Keychain.swift */; };
 		CDC33E27975018B6E2FA38D1 /* PendingPokesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0CB057A2150BFFCEAFA1146 /* PendingPokesTests.swift */; };
 		CE6B4C0B07998F12F099E9A8 /* ChatColumnTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10F0F5610E8762DD3D4A9B4A /* ChatColumnTests.swift */; };
@@ -386,7 +389,9 @@
 		17409CC125FA64E8BD4AB3AA /* AuthViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthViews.swift; sourceTree = "<group>"; };
 		1A12414A630751CA12F8944B /* PendingAttachmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingAttachmentTests.swift; sourceTree = "<group>"; };
 		1B91C6A351E7D36AA6D65F4A /* NotificationService.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NotificationService.entitlements; sourceTree = "<group>"; };
+		1BFFDFD402C569F896469441 /* AppVersionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppVersionTests.swift; sourceTree = "<group>"; };
 		1E9D6FF0387EF512329B39D5 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		200F2EF98B1E794D5F59B1BD /* AppVersion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppVersion.swift; sourceTree = "<group>"; };
 		2232CBA6A56F9DFE142335BF /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		233EF9A75E0571B25B186F9F /* WatchPokeAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPokeAPI.swift; sourceTree = "<group>"; };
 		2498A5F187B41DC00B33A365 /* HoldMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HoldMenu.swift; sourceTree = "<group>"; };
@@ -613,6 +618,7 @@
 			isa = PBXGroup;
 			children = (
 				75471E9C0FE67A4E8509AA05 /* AdminStorageTests.swift */,
+				1BFFDFD402C569F896469441 /* AppVersionTests.swift */,
 				8DA82FE2D542D34116FF2FA7 /* BannerShapeTests.swift */,
 				4794C4E6DB9F8F93F409CCC5 /* CallRingbackTests.swift */,
 				4221963812C485F1652E6BD9 /* CallRingsTests.swift */,
@@ -679,6 +685,7 @@
 				D9F3789F4ADB83F7BDF66983 /* APIClient.swift */,
 				434FBD6DE9C340459E70525C /* AppGroupConfig.swift */,
 				B4B0548FCFD7075D00943D03 /* AppStore.swift */,
+				200F2EF98B1E794D5F59B1BD /* AppVersion.swift */,
 				B00D99F1C7CCFC6FE3B52D73 /* Assets.xcassets */,
 				17409CC125FA64E8BD4AB3AA /* AuthViews.swift */,
 				2661B32B731662B46F81E69E /* BannerShape.swift */,
@@ -1234,6 +1241,8 @@
 				2933CDB4CD08E71D38A27C66 /* AdminStorage.swift in Sources */,
 				4331D2BBB5051A109B5DD639 /* AdminStorageTests.swift in Sources */,
 				2F6F138EE71E68A44DC859A1 /* AppGroupConfig.swift in Sources */,
+				84CC3A7D295814FB3A586563 /* AppVersion.swift in Sources */,
+				CAD77C4BF4ABD82BB71DEB5A /* AppVersionTests.swift in Sources */,
 				54472E7B6C574B7A7BF0E4E7 /* BannerShape.swift in Sources */,
 				F963C3647F9A24402563F75F /* BannerShapeTests.swift in Sources */,
 				DF42EFF9BEBE8F4155BF235E /* CallRingback.swift in Sources */,
@@ -1346,6 +1355,7 @@
 				96C9EE1F11103C0EDE08CDDE /* AdminStorageViews.swift in Sources */,
 				DFCE95102F87E5BA0DFF397C /* AppGroupConfig.swift in Sources */,
 				C11C9FD38A8F9B33DF12D3B2 /* AppStore.swift in Sources */,
+				641D47A58D9A06B82229B5D5 /* AppVersion.swift in Sources */,
 				8FB40EE668DAB651B1A36DC6 /* AuthViews.swift in Sources */,
 				0589A32040DCCDEF09C6B674 /* BannerShape.swift in Sources */,
 				DD054BF8254B1305BD198DFD /* BannerView.swift in Sources */,

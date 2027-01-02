@@ -31,6 +31,7 @@ import com.zekktris.data.SlashCommands
 import com.zekktris.data.SendLine
 import com.zekktris.data.ServerBarSaver
 import com.zekktris.data.UnsavedServerBar
+import com.zekktris.data.UpdateNeeded
 import com.zekktris.data.ZekkPet
 import com.zekktris.data.changedBy
 import com.zekktris.data.isEmpty
@@ -905,6 +906,10 @@ class AppStore(
         // The ONLY path that may end a session: /auth/refresh answered 401.
         api.onRefreshFatal = { forceSignOut() }
         api.onEncryptionNews = ::encryptionIsNews
+        api.onUpdateNeeded = { update ->
+            // Said once: everything that is refused for it says it again.
+            if (updateSaid.compareAndSet(false, true)) updateNeeded.value = update
+        }
         tellEnded()
         starting = scope.launch {
             _state.update { it.copy(phase = Phase.Loading, reconnecting = false) }
@@ -1077,6 +1082,10 @@ class AppStore(
         // defaults until it lands, so nothing waits on it.
         scope.launch { getMonetization() }
     }
+
+    /** The server is too new for this app. Whoever is signed in, or nobody. */
+    val updateNeeded = MutableStateFlow<UpdateNeeded?>(null)
+    private val updateSaid = java.util.concurrent.atomic.AtomicBoolean()
 
     /** Which chats are encrypted isn't what we have. */
     private fun encryptionIsNews() {

@@ -22,6 +22,7 @@ import { AppStateProvider } from './state/AppState';
 import { TypingProvider } from './state/Typing';
 import { ToastProvider } from './state/Toasts';
 import { ErrorBoundary } from './lib/ErrorBoundary';
+import { UpdateNeeded } from './app/UpdateNeeded';
 import { PwaBanners } from './app/PwaBanners';
 import { DobBanner } from './app/DobBanner';
 import { TopStrips } from './app/TopStrips';
@@ -129,6 +130,7 @@ export function App() {
                 <PwaBanners />
                 <DobBanner />
               </TopStrips>
+              <UpdateNeeded />
               <Routes table={SCREENS} />
             </TypingProvider>
           </AppStateProvider>

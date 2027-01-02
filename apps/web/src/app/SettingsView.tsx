@@ -3070,10 +3070,10 @@ function SessionsSection() {
               key={s.id}
               className="flex items-start gap-2 rounded-md border border-line bg-bg-1/60 px-3 py-2"
             >
-              <DeviceIcon ua={s.userAgent} className="text-accent shrink-0 mt-0.5" />
+              <DeviceIcon ua={s.userAgent} app={s.app} className="text-accent shrink-0 mt-0.5" />
               <div className="flex-1 min-w-0 space-y-0.5">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-sm text-ink-1 truncate">{deviceLabel(s.userAgent)}</span>
+                  <span className="text-sm text-ink-1 truncate">{deviceLabel(s.userAgent, s.app)}</span>
                   {s.current && (
                     <span className="shrink-0 rounded-full bg-accent/15 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-accent">
                       THIS DEVICE

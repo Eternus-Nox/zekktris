@@ -15,13 +15,29 @@
 import { Smartphone, Monitor, Globe } from './icons';
 import type { DeviceLoginPlatform } from '@zekktris/client';
 
+/** What the phone apps call themselves, "iphone/6.0.18". Everything else is told
+    by its User-Agent: the website doesn't say what it runs in. */
+const PHONES = new Map([
+  ['iphone', 'iPhone app'],
+  ['ipad', 'iPad app'],
+  ['android', 'Android app'],
+]);
+
+function phoneApp(app: string | null | undefined): string | null {
+  const [, name = '', version] = /^([a-z]+)\/(\d+(?:\.\d+)?)?/.exec(app ?? '') ?? [];
+  const label = PHONES.get(name);
+  return label && version ? `${label} ${version}` : (label ?? null);
+}
+
 /**
  * Best-effort device label from a User-Agent. Mirrors iOS's deviceLabel
  * (MainView.swift). Ordered most-specific-first: Chrome UAs also contain
  * "Safari" and Edge contains "Chrome", so a lookup in arbitrary order would
  * mislabel — the distinctive token has to be checked first.
  */
-export function deviceLabel(ua: string | null): string {
+export function deviceLabel(ua: string | null, app?: string | null): string {
+  const phone = phoneApp(app);
+  if (phone) return phone;
   if (!ua) return 'Unknown device';
   const desktop = ua.includes('zekktris-desktop');
   if (ua.includes('Zekktris') && !desktop) return 'Zekktris (app)';
@@ -52,8 +68,9 @@ export function deviceLabel(ua: string | null): string {
 }
 
 /** Device glyph for a User-Agent. Mirrors iOS's deviceIcon. */
-export function DeviceIcon({ ua, className }: { ua: string | null; className?: string }) {
+export function DeviceIcon({ ua, app, className }: { ua: string | null; app?: string | null; className?: string }) {
   const desktop = ua?.includes('zekktris-desktop');
+  if (phoneApp(app)) return <Smartphone size={16} className={className} />;
   if (ua && !desktop && (ua.includes('Zekktris') || ua.includes('iPhone') || ua.includes('Android'))) {
     return <Smartphone size={16} className={className} />;
   }

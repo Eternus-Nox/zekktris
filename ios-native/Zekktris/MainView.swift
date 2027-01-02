@@ -3821,11 +3821,11 @@ struct SessionsSheet: View {
 
     private func sessionRow(_ s: UserSession) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: DeviceInfo.icon(s.userAgent))
+            Image(systemName: DeviceInfo.icon(s.userAgent, app: s.app))
                 .font(.system(size: 16)).foregroundColor(Theme.accent).frame(width: 22)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(DeviceInfo.label(s.userAgent))
+                    Text(DeviceInfo.label(s.userAgent, app: s.app))
                         .font(.zkSans(14, weight: .semibold)).foregroundColor(Theme.ink1)
                         .lineLimit(1)
                     if s.current {

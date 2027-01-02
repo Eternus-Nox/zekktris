@@ -420,7 +420,7 @@ fun SessionsScreen(store: AppStore, onBack: () -> Unit) {
                     Column(Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                sessionLabel(s.userAgent),
+                                sessionLabel(s.userAgent, s.app),
                                 color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.Medium, fontSize = 14.sp,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
@@ -455,7 +455,7 @@ fun SessionsScreen(store: AppStore, onBack: () -> Unit) {
     }
 }
 
-internal fun sessionLabel(ua: String?): String = when {
+internal fun sessionLabel(ua: String?, app: String? = null): String = phoneApp(app) ?: when {
     ua == null -> "Unknown device"
     // Our own desktop app calls itself Chrome or Safari, after its engine.
     ua.contains("zekktris-desktop") -> listOf("Mac" to "macOS", "Windows" to "Windows", "Linux" to "Linux")
@@ -469,6 +469,19 @@ internal fun sessionLabel(ua: String?): String = when {
     ua.contains("Chrome") -> "Chrome"
     ua.contains("Safari") -> "Safari"
     else -> ua.take(32)
+}
+
+/** The phone apps say themselves what they are. Everything else is told by its
+ *  User-Agent: the website doesn't say what it runs in. */
+private fun phoneApp(app: String?): String? {
+    val name = when (app?.substringBefore('/', "")) {
+        "iphone" -> "iPhone app"
+        "ipad" -> "iPad app"
+        "android" -> "Android app"
+        else -> return null
+    }
+    val version = Regex("""^\d+(\.\d+)?""").find(app.substringAfter('/'))?.value
+    return listOfNotNull(name, version).joinToString(" ")
 }
 
 private class StepUp(val wantsCode: Boolean, val go: (password: String, code: String?) -> Unit)

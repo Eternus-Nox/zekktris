@@ -83,6 +83,8 @@ final class APIClient {
     /// what this app takes it for: it has been switched on, or a guardian reads
     /// along now.
     var onEncryptionNews: (() -> Void)?
+    /// Invoked when the server says that this app is too old for it.
+    var onUpdateNeeded: ((UpdateNeeded) -> Void)?
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -103,6 +105,7 @@ final class APIClient {
         // lists, webhook tokens) in Library/Caches past sign-out. Nothing
         // here is meant to be served from a cache anyway.
         cfg.urlCache = nil
+        cfg.httpAdditionalHeaders = [AppVersion.header: AppVersion.said]
         return URLSession(configuration: cfg)
     }()
     /// Multipart uploads (attachments, voice messages, avatars, emoji) get
@@ -125,6 +128,7 @@ final class APIClient {
         cfg.waitsForConnectivity = false
         // Off the disk cache too, like the session above.
         cfg.urlCache = nil
+        cfg.httpAdditionalHeaders = [AppVersion.header: AppVersion.said]
         return URLSession(configuration: cfg)
     }()
     private let decoder = JSONDecoder()
@@ -244,7 +248,11 @@ final class APIClient {
         // refresh whose response was lost and the server couldn't replay it);
         // 5xx = the api is restarting or a proxy answered for it. Both are
         // worth retrying; neither is a logout.
-        guard (200..<300).contains(http.statusCode) else { return .transient }
+        guard (200..<300).contains(http.statusCode) else {
+            // An app that is too old for the server hears of it here first.
+            if let update = UpdateNeeded(refusal: data) { onUpdateNeeded?(update) }
+            return .transient
+        }
         // A 200 with an unreadable body means something interposed (proxy,
         // captive portal), not that the session died.
         guard let decoded = try? decoder.decode(RefreshResponse.self, from: data) else { return .transient }
@@ -495,10 +503,12 @@ final class APIClient {
         return raw
     }
 
-    /// The refusal's reason. News of an encryption goes to whoever needs it.
+    /// The refusal's reason. What it says about more than this request goes to
+    /// whoever needs it.
     private func reason(_ data: Data) -> String? {
         let reason = Self.extractReason(data)
         if reason == "encrypted" || reason == "supervised" { onEncryptionNews?() }
+        if let update = UpdateNeeded(refusal: data) { onUpdateNeeded?(update) }
         return reason
     }
 
