@@ -11,7 +11,8 @@ mod stand_in;
 mod system;
 
 use program::{Program, Told};
-use std::env;
+use std::time::SystemTime;
+use std::{env, thread};
 use tao::event::{Event as FromTao, StartCause, WindowEvent};
 use tao::event_loop::EventLoopBuilder;
 use zekktris_desktop::app::{Event, Start, State};
@@ -48,8 +49,13 @@ fn main() {
     log::begin(&folder);
     log::add(&format!("Zekktris {} starts: {}, {}", env!("CARGO_PKG_VERSION"), system::about(), env::consts::ARCH));
     system::tidy();
-    if let Some(said) = system::before_this_one().and_then(|other| arrive::arrive(&other, &folder)) {
-        log::add(&said);
+    if let Some(other) = system::before_this_one() {
+        if let Some(said) = arrive::arrive(&other, &folder) {
+            log::add(&said);
+        }
+        let folder = folder.clone();
+        // That one can be large, and nobody has to wait for it.
+        thread::spawn(move || arrive::clear_away(&other, &folder, SystemTime::now()).map(|said| log::add(&said)));
     }
     let settings = Settings::load(&folder);
     let start = if is_given(UPDATED) { settings.after_update.clone() } else { Start { hidden: is_given(HIDDEN), link } };

@@ -68,7 +68,8 @@ Windows and locks the computer in the end, so it is for GitHub's computers only.
 it. Its first lines say what it wants to know. `tests/whole.mjs` sets up such a server for as long as the test runs.
 
 `tests/installer.mjs` puts the app where people have the Electron app today, with a click on every button, and takes it off
-again. It needs both installers, and a computer that nobody uses afterwards.
+again. `tests/interrupted.mjs` cuts the installer off in the middle, fills the disk and holds on to files: each time a whole
+app has to be there afterwards. Both need both installers, and a computer that nobody uses afterwards.
 
 On GitHub all of this runs on Windows after each push to `desktop-in-rust` (`.github/workflows/desktop-windows.yml`), and
 the installer after one to `desktop-in-rust-installer` (`desktop-windows-installer.yml`). Pictures of the screen are kept
@@ -93,6 +94,10 @@ it. Don't set `RUSTFLAGS` there. It would take the place of `.cargo/config.toml`
 Studio that many computers don't have. `pack/windows/pack.sh` makes the installer out of it, with the packer of the Electron
 app, so that the one takes the other's place. Never change the id and the `guid` in `pack/windows/installer.yml`: a computer
 would have two apps called Zekktris then. Nothing is signed, and Windows says so when somebody opens the installer.
+
+The packer would take the older version away before it unpacks the new one. `pack/windows/installer.nsh` turns that round: the
+new program is unpacked beside the older one, is started once with `--works`, and takes its place in one step. So whatever
+ends an installation, one of the two is there.
 
 ## A newer version
 

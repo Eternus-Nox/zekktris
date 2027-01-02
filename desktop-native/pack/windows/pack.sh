@@ -11,7 +11,8 @@ work=$app/target/installer
 
 rm -rf "$work"
 mkdir -p "$work/app" "$work/build"
-cp "$1" "$work/app/Zekktris.exe"
+# It gets its real name from installer.nsh, in place of the one that somebody has there.
+cp "$1" "$work/app/Zekktris.new.exe"
 cp "$2" "$work/build/web-view.exe"
 cp "$here/icon.ico" "$here/installer.nsh" "$work/build/"
 cp "$here/installer.yml" "$work/electron-builder.yml"
