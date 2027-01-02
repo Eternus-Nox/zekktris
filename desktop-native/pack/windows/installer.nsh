@@ -4,6 +4,8 @@
 ; says where its version stands: https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution
 !define WEB_VIEW "Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 !define LINKS "Software\Classes\zekktris"
+; Who hears a click on a notification (src/system/windows/notes.rs).
+!define CLICKS "Software\Classes\CLSID\{3369E107-DF65-5012-8B34-87CBA3254D9A}"
 !define AT_LOGIN "Software\Microsoft\Windows\CurrentVersion\Run"
 !define NOT_AT_LOGIN "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
@@ -118,6 +120,7 @@
 ; this one doesn't know of it.
 !macro customUnInstall
   DeleteRegKey HKCU "Software\Classes\AppUserModelId\${APP_ID}"
+  DeleteRegKey HKCU "${CLICKS}"
   ${ifNot} ${isUpdated}
     DeleteRegKey SHELL_CONTEXT "${LINKS}"
     DeleteRegValue HKCU "${AT_LOGIN}" "${APP_ID}"

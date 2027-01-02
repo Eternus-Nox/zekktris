@@ -660,12 +660,27 @@ fn chosen_place(window: HWND, suggested: &Path) -> windows::core::Result<PathBuf
 /// From now on this word is right, in every program that asks Windows.
 pub fn learn(word: &str, language: &str) {
     let (word, language) = (HSTRING::from(word), HSTRING::from(language));
+    let way = std::env::var("ZK_LEARN").unwrap_or_default();
     thread::spawn(move || {
         with_com(|| -> windows::core::Result<()> {
             // SAFETY: both texts live until the calls are over.
             unsafe {
                 let all: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)?;
-                all.CreateSpellChecker(&language)?.Add(&word)
+                let one = all.CreateSpellChecker(&language)?;
+                one.Add(&word)?;
+                if way != "plain" {
+                    thread::sleep(std::time::Duration::from_secs(1));
+                }
+                if way == "twice" {
+                    one.Add(&word)?;
+                    thread::sleep(std::time::Duration::from_secs(1));
+                }
+                if way == "twice new" {
+                    drop(one);
+                    all.CreateSpellChecker(&language)?.Add(&word)?;
+                    thread::sleep(std::time::Duration::from_secs(1));
+                }
+                Ok(())
             }
         })
     });

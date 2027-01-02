@@ -38,7 +38,8 @@ const known = () => JSON.parse(powershell(`
   $version = if (Test-Path '${PROGRAM}') { (Get-Item '${PROGRAM}').VersionInfo.ProductVersion } else { '' }
   $runs = @(Get-Process Zekktris -ErrorAction SilentlyContinue | Where-Object Path | ForEach-Object Path)
   $files = @(Get-ChildItem '${PLACE}' -ErrorAction SilentlyContinue | ForEach-Object Name)
-  @{ entries = $entries; links = $links; scheme = "$scheme"; login = "$login"; version = "$version"; runs = $runs; files = $files } | ConvertTo-Json -Compress`));
+  $notes = @('AppUserModelId\\com.zekktris.desktop', 'CLSID\\{3369E107-DF65-5012-8B34-87CBA3254D9A}' | Where-Object { Test-Path "HKCU:\\Software\\Classes\\$_" })
+  @{ entries = $entries; links = $links; scheme = "$scheme"; login = "$login"; version = "$version"; runs = $runs; files = $files; notes = $notes } | ConvertTo-Json -Compress`));
 
 /** One app called Zekktris, and it is this one. */
 function only(is, version) {
@@ -105,7 +106,12 @@ before(async () => {
         fetch('/found', { method: 'POST', body: JSON.stringify({ kept, agent: navigator.userAgent, size }) });
         addEventListener('popstate', () => fetch('/went' + location.pathname));
         addEventListener('pagehide', () => navigator.sendBeacon('/left'));
-        fetch('/news').then(() => (new Notification('Sam', { body: 'Hello' }).onclick = () => fetch('/went/clicked')));
+        (async () => {
+          for (;;) {
+            await fetch('/news');
+            new Notification('Sam', { body: 'Hello' }).onclick = () => fetch('/went/clicked');
+          }
+        })();
       </script>`);
   });
   await new Promise((done) => site.listen(443, '127.0.0.1', done));
@@ -245,9 +251,9 @@ step('a link and a second start lead to the one that runs', async () => {
   assert.equal(known().runs.length, 1, 'still one');
 });
 
+const inFront = async () => (await hand('front')) === powershell('(Get-Process Zekktris).Id');
+
 step('it was closed, somebody writes, and a click on the notification leads back', async () => {
-  const program = powershell('(Get-Process Zekktris).Id');
-  const inFront = async () => (await hand('front')) === program;
   // Its button to close. Only the icon beside the clock is left then.
   await hand('press', 40 + 1000 - 23, 40 + 16);
   await until('it is closed', async () => !(await inFront()));
@@ -255,6 +261,23 @@ step('it was closed, somebody writes, and a click on the notification leads back
   await until('it is back', inFront);
   await wait(1_000);
   screen('after a click on a notification');
+});
+
+step('somebody has written, the app was quit, and a click in the list of notifications starts it', async () => {
+  write();
+  await hand('find', 'notification', '^Sam$');
+  // It goes into the list after it was on the screen for a while.
+  await until('it is in the list', async () => !(await there('notification', '^Sam$')), 30_000);
+  await hand('leave');
+  await until('it has ended', () => !known().runs.length);
+  const next = opened();
+  next.catch(() => {});
+  await hand('news');
+  await hand('click', '(ction|ification) [Cc]enter', '^Sam');
+  signedIn(await next, OURS);
+  await until('it is in front', inFront);
+  await wait(1_000);
+  screen('started by a click on a notification');
 });
 
 step('the menu beside the clock', async () => {
@@ -328,6 +351,7 @@ step('the app of today takes its place again', async () => {
   signedIn(await next, TODAYS);
   await wait(1_500);
   screen('the app of today is back');
+  assert.deepEqual(known().notes, [], 'nothing of the new one is in its way');
   await clickOnNews();
 });
 
@@ -349,7 +373,7 @@ step('taken off, nothing is left but what somebody has stored', async () => {
   await install(`${PLACE}\\Uninstall Zekktris.exe`, '/S');
   await until('it is gone', () => !existsSync(PLACE), 60_000);
   const is = known();
-  assert.deepEqual([is.entries, is.links, is.scheme, is.login, is.runs], [[], [], '', '', []]);
+  assert.deepEqual([is.entries, is.links, is.scheme, is.login, is.runs, is.notes], [[], [], '', '', [], []]);
   assert.ok(existsSync(DATA) && existsSync(OLD_DATA));
 });
 
