@@ -146,7 +146,37 @@ async function beDisturbed() {
 }
 
 
-// For now: which way brings the window to the front after a click on a notification, while somebody works elsewhere.
+// For now: does Windows still call the class when the start menu has a shortcut of the app?
+const LINK = '$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Zekktris.lnk';
+const link = (withClass) => powershell(`
+  $link = (New-Object -ComObject WScript.Shell).CreateShortcut("${LINK}"); $link.TargetPath = '${PROGRAM}'; $link.Save()
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Link {
+  [StructLayout(LayoutKind.Sequential, Pack = 4)] public struct Key { public Guid Kind; public uint Id; }
+  [StructLayout(LayoutKind.Sequential)] public struct Value { public ushort Kind; public ushort A, B, C; public IntPtr Is; public IntPtr More; }
+  [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  public interface Store { void GetCount(out uint n); void GetAt(uint i, out Key key); void GetValue(ref Key key, out Value value); void SetValue(ref Key key, ref Value value); void Commit(); }
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)] static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr context, int how, ref Guid kind, out Store store);
+  public static void Set(string path, string id, string of) {
+    var kind = typeof(Store).GUID; Store store;
+    SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref kind, out store);
+    var all = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+    var key = new Key { Kind = all, Id = 5 }; var value = new Value { Kind = 31, Is = Marshal.StringToCoTaskMemUni(id) };
+    store.SetValue(ref key, ref value);
+    if (of != "") {
+      var bytes = Marshal.AllocCoTaskMem(16); Marshal.Copy(new Guid(of).ToByteArray(), 0, bytes, 16);
+      key = new Key { Kind = all, Id = 26 }; value = new Value { Kind = 72, Is = bytes };
+      store.SetValue(ref key, ref value);
+    }
+    store.Commit();
+  }
+}
+'@
+  [Link]::Set("${LINK}", 'com.zekktris.desktop', '${withClass ? '3369e107-df65-5012-8b34-87cba3254d9a' : ''}')
+  Start-Sleep 6
+  Get-StartApps | Where-Object Name -eq Zekktris | Format-List | Out-String`);
 const other = spawn('charmap.exe');
 const works = async () => {
   const [x, y, width] = at(await hand('find', 'Character Map$', '^Character Map$'));
@@ -158,30 +188,26 @@ const works = async () => {
 before(async () => {
   powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force; Start-Sleep 2');
   const [x, y, width] = at(await hand('find', 'Character Map$', '^Character Map$'));
-  await hand('pull', x + width / 2, y + 12, 760, 200);
-  const scheme = 'HKCU:\\\\Software\\\\Classes\\\\zekktris';
-  powershell(`New-Item -Force '${scheme}\\\\shell\\\\open\\\\command' -Value '"${PROGRAM}" "%1"' | Out-Null; Set-ItemProperty '${scheme}' 'URL Protocol' ''`);
+  await hand('pull', x + width / 2, y + 12, 1300, 300);
 });
 after(() => (other.kill(), powershell('Set-DisplayResolution -Width 1024 -Height 768 -Force')));
-for (const way of ['plain', 'later', 'above', 'activator', 'protocol']) {
-  process.env.ZK_WAY = way;
-  const made = way;
-  test(`the way is ${way}`, () => { process.env.ZK_WAY = made; });
-  app(`front ${way || 'all'}`, async (app) => {
+for (const way of ['no shortcut', 'a shortcut', 'a shortcut with the class']) {
+  test(`now with ${way}`, () => { if (way !== 'no shortcut') console.log(link(way.endsWith('class'))); });
+  app(way, async (app) => {
     await beDisturbed();
     const said = [];
     for (const how of ['hidden', 'behind']) {
       const before = await works();
-      await app.js(`void new Notification('Sam ${how}', { body: 'hello' })`);
+      await app.js(`void (() => { const note = new Notification('Sam ${how}', { body: 'hello' }); note.onclick = () => note.close(); })()`);
       await hand('find', NOTE, '^Sam ' + how + '$');
       await wait(900);
+      if (how === 'hidden') screen(`note ${way}`);
       await hand('click', NOTE, '^Sam ' + how + '$');
       await wait(2_000);
       const now = await hand('front');
       said.push(`${how}: ${now === before ? 'the other one stays' : Number(now) === app.program.pid ? 'IN FRONT' : `somebody else, ${now}`}`);
-      screen(`front ${way || 'all'} ${how}`);
       await wait(4_000);
     }
-    console.log(`WAY ${way || 'all'}: ${said.join(', ')}\n${logged().split('\n').filter((line) => /FRONT|clicked/.test(line)).join('\n')}`);
+    console.log(`WAY ${way}: ${said.join(', ')}\n${logged().split('\n').filter((line) => /TRIAL|clicked/.test(line)).join('\n')}`);
   }, '--hidden');
 }

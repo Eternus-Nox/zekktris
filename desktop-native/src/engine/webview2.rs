@@ -1086,10 +1086,10 @@ fn meant(key: VIRTUAL_KEY, held: [bool; 3], at_home: bool) -> Option<Key> {
         (VK_F11, [false, false, false]) => Key::FullScreen,
         (VK_W, [true, false, false]) => Key::Close,
         (VK_M, [true, false, false]) => Key::Minimize,
-        // Many keyboards have the plus above another sign.
+        // The plus is above another sign on many keyboards, and the zero on some.
         (VK_OEM_PLUS | VK_ADD, [true, false, _]) => Key::Larger,
         (VK_OEM_MINUS | VK_SUBTRACT, [true, false, false]) => Key::Smaller,
-        (VK_0 | VK_NUMPAD0, [true, false, false]) => Key::Normal,
+        (VK_0 | VK_NUMPAD0, [true, false, _]) => Key::Normal,
         _ => return None,
     })
 }

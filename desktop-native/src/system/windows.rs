@@ -53,7 +53,7 @@ use windows::Win32::System::SystemServices::APPCOMMAND_ID;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_MOUSE, IsWindowEnabled, SendInput, SetFocus, VK_LBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, IsWindowEnabled, SetFocus, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -349,115 +349,9 @@ pub fn pass_on(window: HWND, command: APPCOMMAND_ID) {
 /// Brings a window that is shown to the front, and the keyboard to it or to the question that hangs on it. Windows allows
 /// it to whoever was used last, and to those it names (`Door::say`).
 pub fn come_forward(window: &Window) {
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::Input::KeyboardAndMouse::*;
-    let way = env::var("ZK_WAY").unwrap_or_default();
-    // SAFETY: a trial.
-    unsafe {
-        let wanted = GetLastActivePopup(handle(window));
-        let who = || {
-            let mut name = [0; 80];
-            let long = GetClassNameW(GetForegroundWindow(), &mut name);
-            String::from_utf16_lossy(&name[..long as usize])
-        };
-        let before = who();
-        let first = SetForegroundWindow(wanted).as_bool();
-        let clicked = notes::was_clicked();
-        zekktris_desktop::log::add(&format!("FRONT {way}: before {before}, plain {first}, clicked {clicked}, now {}", who()));
-        if way == "later" {
-            let wanted = wanted.0 as usize;
-            thread::spawn(move || {
-                let wanted = HWND(wanted as *mut _);
-                let mut last = String::new();
-                for n in 0..40 {
-                    thread::sleep(Duration::from_millis(100));
-                    let mut name = [0; 80];
-                    let long = GetClassNameW(GetForegroundWindow(), &mut name);
-                    let is = String::from_utf16_lossy(&name[..long as usize]);
-                    if is != last {
-                        zekktris_desktop::log::add(&format!("FRONT later {n}: {is}"));
-                    }
-                    last = is;
-                    let done = SetForegroundWindow(wanted).as_bool();
-                    if GetForegroundWindow() == wanted {
-                        zekktris_desktop::log::add(&format!("FRONT later {n}: done {done}"));
-                        return;
-                    }
-                }
-            });
-            return;
-        }
-        if way == "above" {
-            let flags = SWP_NOMOVE | SWP_NOSIZE;
-            let is = [HWND_TOPMOST, HWND_NOTOPMOST].map(|place| SetWindowPos(wanted, Some(place), 0, 0, 0, 0, flags).is_ok());
-            let again = SetForegroundWindow(wanted).as_bool();
-            zekktris_desktop::log::add(&format!("FRONT above {is:?}, {again}, now {}", who()));
-            return;
-        }
-        if !clicked || matches!(way.as_str(), "activator" | "protocol") {
-            return;
-        }
-        let mouse = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
-        let key = |key: u16, up: bool| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(key), dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, ..Default::default() } },
-        };
-        let send = |what: &[INPUT]| SendInput(what, size_of::<INPUT>() as i32);
-        let all = if way.is_empty() { vec!["again", "mouse", "mouse-later", "key", "key-later", "attach", "switch", "alt"] } else { vec![way.as_str()] };
-        for way in all {
-            if GetForegroundWindow() == wanted {
-                return;
-            }
-            let done = match way {
-                "again" => {
-                    thread::sleep(Duration::from_millis(150));
-                    SetForegroundWindow(wanted).as_bool()
-                }
-                "mouse" => {
-                    send(&[mouse]);
-                    SetForegroundWindow(wanted).as_bool()
-                }
-                "mouse-later" => {
-                    send(&[mouse]);
-                    thread::sleep(Duration::from_millis(50));
-                    SetForegroundWindow(wanted).as_bool()
-                }
-                "key" => {
-                    send(&[key(0xfc, false), key(0xfc, true)]);
-                    SetForegroundWindow(wanted).as_bool()
-                }
-                "key-later" => {
-                    send(&[key(0xfc, false), key(0xfc, true)]);
-                    thread::sleep(Duration::from_millis(50));
-                    SetForegroundWindow(wanted).as_bool()
-                }
-                "attach" => {
-                    let other = GetWindowThreadProcessId(GetForegroundWindow(), None);
-                    let is = AttachThreadInput(GetCurrentThreadId(), other, true).as_bool();
-                    let done = SetForegroundWindow(wanted).as_bool();
-                    let _ = AttachThreadInput(GetCurrentThreadId(), other, false);
-                    zekktris_desktop::log::add(&format!("FRONT attached {is}"));
-                    done
-                }
-                "switch" => {
-                    SwitchToThisWindow(wanted, true);
-                    true
-                }
-                "alt" => {
-                    send(&[key(0x12, false)]);
-                    let done = SetForegroundWindow(wanted).as_bool();
-                    send(&[key(0x12, true)]);
-                    done
-                }
-                "small" => {
-                    let _ = ShowWindow(wanted, SW_MINIMIZE);
-                    ShowWindow(wanted, SW_RESTORE).as_bool()
-                }
-                _ => false,
-            };
-            zekktris_desktop::log::add(&format!("FRONT {way}: {done}, now {}", who()));
-        }
-    }
+    // SAFETY: asks for a window of this program.
+    let is = unsafe { SetForegroundWindow(GetLastActivePopup(handle(window))) };
+    zekktris_desktop::log::add(&format!("TRIAL to the front: {}", is.as_bool()));
 }
 
 /// Gives the keyboard to the window, and by that to its page: wry passes it on. Windows has done so already, but a page that

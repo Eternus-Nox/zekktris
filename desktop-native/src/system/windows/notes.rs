@@ -4,14 +4,21 @@ use super::pictures::BUILT_IN;
 use super::{data_folder, id, registry};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::{fs, thread};
-use url::Url;
+use std::{ffi::c_void, fs, thread};
+use url::{Url, form_urlencoded};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager};
-use windows::core::{HSTRING, Result};
+use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_ACCESSDENIED};
+use windows::Win32::System::Com::{
+    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject, IClassFactory, IClassFactory_Impl,
+    REGCLS_MULTIPLEUSE,
+};
+use windows::Win32::UI::Notifications::{
+    INotificationActivationCallback, INotificationActivationCallback_Impl, NOTIFICATION_USER_INPUT_DATA,
+};
+use windows::core::{BOOL, GUID, HSTRING, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 use zekktris_desktop::bridge::Note;
 use zekktris_desktop::log;
 
@@ -29,14 +36,6 @@ enum Order {
 
 /// Who is told which one somebody has clicked. That comes from threads of Windows.
 type Clicked = Arc<dyn Fn(String) + Send + Sync>;
-
-/// Somebody has clicked one, and the window hasn't come forward yet.
-static CLICKED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the window comes forward because somebody has clicked a notification. It is true once for each click.
-pub fn was_clicked() -> bool {
-    CLICKED.swap(false, Ordering::SeqCst)
-}
 
 impl Notes {
     pub fn new(clicked: impl Fn(String) + Send + Sync + 'static) -> Notes {
@@ -60,7 +59,9 @@ impl Notes {
 
 fn carry_out(orders: &mpsc::Receiver<Order>, clicked: &Clicked) {
     introduce();
-    trial::begin(clicked);
+    if let Err(why) = listen(clicked) {
+        log::add(&format!("a click on a notification may leave the window behind: {:?}", why.code()));
+    }
     let id = HSTRING::from(id());
     // What is left from before means nothing to the page that is about to open.
     let _ = ToastNotificationManager::History().and_then(|history| history.ClearWithId(&id));
@@ -94,7 +95,77 @@ fn introduce() {
     let key = format!(r"Software\Classes\AppUserModelId\{}", id());
     registry::write(&key, "DisplayName", "Zekktris");
     registry::write(&key, "IconUri", &picture.to_string_lossy());
+    registry::write(&key, "CustomActivator", &format!("{{{:?}}}", class()));
 }
+
+// ── Clicks ──
+
+// Windows tells of each click twice; the website closes the notification with the first one, so the second finds nothing. The
+// notification itself tells of it always. But on Windows 10 the window stays behind then, and only its button in the taskbar
+// blinks: it may come forward only if Windows has called a class of its program.
+
+/// The name under which Windows finds who hears the clicks. Each was made once, for this.
+fn class() -> GUID {
+    GUID::from_u128(if id() == "com.zekktris.desktop" {
+        0x3369e107_df65_5012_8b34_87cba3254d9a
+    } else {
+        0xd63f48e9_99a1_5965_a537_1ae86af121cd
+    })
+}
+
+fn listen(clicked: &Clicked) -> Result<()> {
+    let maker: IClassFactory = Maker(clicked.clone()).into();
+    // SAFETY: the thread that begins this here stays for as long as the program, and Windows keeps the maker.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        CoRegisterClassObject(&class(), &maker, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE)?;
+    }
+    Ok(())
+}
+
+#[implement(INotificationActivationCallback)]
+struct Ear(Clicked);
+
+impl INotificationActivationCallback_Impl for Ear_Impl {
+    fn Activate(&self, _: &PCWSTR, what: &PCWSTR, _: *const NOTIFICATION_USER_INPUT_DATA, _: u32) -> Result<()> {
+        log::add("TRIAL the class is called");
+        // SAFETY: Windows gives a text that ends.
+        if let Some(key) = unsafe { what.to_string() }.ok().and_then(|what| clicked_key(&what)) {
+            (self.0)(key);
+        }
+        Ok(())
+    }
+}
+
+/// Windows asks for a new one each time.
+#[implement(IClassFactory)]
+struct Maker(Clicked);
+
+impl IClassFactory_Impl for Maker_Impl {
+    fn CreateInstance(&self, whole: Ref<IUnknown>, kind: *const GUID, to: *mut *mut c_void) -> Result<()> {
+        if whole.is_some() {
+            return Err(CLASS_E_NOAGGREGATION.into());
+        }
+        let ear: INotificationActivationCallback = Ear(self.0.clone()).into();
+        // SAFETY: Windows gives both places.
+        unsafe { ear.query(kind, to).ok() }
+    }
+
+    fn LockServer(&self, _: BOOL) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// What a notification gives back when it is clicked. Written like this no letter of the key means anything else in there.
+fn with_key(key: &str) -> String {
+    form_urlencoded::Serializer::new(String::new()).append_pair("key", key).finish()
+}
+
+fn clicked_key(what: &str) -> Option<String> {
+    form_urlencoded::parse(what.as_bytes()).find(|(name, _)| name == "key").map(|(_, key)| key.into_owned())
+}
+
+// ── What is shown ──
 
 /// Beside the words of each one stands the website's icon, in the colours of its theme. Windows reads it from there.
 fn picture() -> PathBuf {
@@ -116,15 +187,14 @@ fn show(note: &Note, id: &HSTRING, clicked: &Clicked) -> Result<ToastNotificatio
     toast.SetGroup(&GROUP.into())?;
     let (key, clicked) = (note.key.clone(), clicked.clone());
     toast.Activated(&TypedEventHandler::new(move |_, _| {
-        log::add("FRONT the event");
-        CLICKED.store(true, Ordering::SeqCst);
+        log::add("TRIAL the notification tells");
         clicked(key.clone());
         Ok(())
     }))?;
     let place = ToastNotificationManager::CreateToastNotifierWithId(id)?;
     // Until it has shown the first one of a program, Windows has no answer to this and calls that an error.
     if place.Setting().is_ok_and(|is| is != NotificationSetting::Enabled) {
-        return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+        return Err(E_ACCESSDENIED.into());
     }
     place.Show(&toast)?;
     Ok(toast)
@@ -148,9 +218,9 @@ fn described(note: &Note, picture: &Path) -> String {
         ("", "")
     };
     format!(
-        "<toast{kind}{}><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text>\
+        "<toast{kind} launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text>\
          <image placement=\"appLogoOverride\" src=\"{picture}\"/></binding></visual>{button}<audio silent=\"true\"/></toast>",
-        trial::more(&note.key)
+        with_key(&note.key)
     )
 }
 
@@ -169,71 +239,6 @@ fn in_xml(text: &str) -> String {
         }
     }
     all
-}
-
-mod trial {
-    use super::*;
-    use windows::Win32::Foundation::CLASS_E_NOAGGREGATION;
-    use windows::Win32::System::Com::*;
-    use windows::Win32::UI::Notifications::*;
-    use windows::core::{BOOL, GUID, IUnknown, Interface, PCWSTR, Ref, implement};
-
-    const CLASS: GUID = GUID::from_u128(0xd63f48e9_99a1_5965_a537_1ae86af121cd);
-
-    fn way() -> String {
-        std::env::var("ZK_WAY").unwrap_or_default()
-    }
-
-    pub fn more(key: &str) -> String {
-        match way().as_str() {
-            "activator" => format!(" launch=\"{}\"", in_xml(key)),
-            "protocol" => " activationType=\"protocol\" launch=\"zekktris://channel/5\"".into(),
-            _ => String::new(),
-        }
-    }
-
-    #[implement(INotificationActivationCallback)]
-    struct Heard(Clicked);
-
-    impl INotificationActivationCallback_Impl for Heard_Impl {
-        fn Activate(&self, _: &PCWSTR, key: &PCWSTR, _: *const NOTIFICATION_USER_INPUT_DATA, _: u32) -> Result<()> {
-            let key = unsafe { key.to_string() }.unwrap_or_default();
-            log::add("FRONT the activator");
-            CLICKED.store(true, Ordering::SeqCst);
-            (self.0)(key);
-            Ok(())
-        }
-    }
-
-    #[implement(IClassFactory)]
-    struct Factory(Clicked);
-
-    impl IClassFactory_Impl for Factory_Impl {
-        fn CreateInstance(&self, outer: Ref<IUnknown>, kind: *const GUID, to: *mut *mut core::ffi::c_void) -> Result<()> {
-            if outer.is_some() {
-                return Err(CLASS_E_NOAGGREGATION.into());
-            }
-            let it: INotificationActivationCallback = Heard(self.0.clone()).into();
-            unsafe { it.query(kind, to).ok() }
-        }
-
-        fn LockServer(&self, _: BOOL) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    pub fn begin(clicked: &Clicked) {
-        let key = format!(r"Software\Classes\AppUserModelId\{}", id());
-        if way() != "activator" {
-            return;
-        }
-        registry::write(&key, "CustomActivator", &format!("{{{CLASS:?}}}"));
-        let factory: IClassFactory = Factory(clicked.clone()).into();
-        let (began, is) = unsafe {
-            (CoInitializeEx(None, COINIT_MULTITHREADED), CoRegisterClassObject(&CLASS, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE))
-        };
-        log::add(&format!("FRONT activator {{{CLASS:?}}}: {began:?} {is:?}"));
-    }
 }
 
 #[cfg(test)]
@@ -267,6 +272,16 @@ mod tests {
                 assert_eq!((texts.Length().unwrap(), is.to_string()), (2, seen));
             }
         }
+    }
+
+    #[test]
+    fn a_click_gives_the_key_back() {
+        for key in ["tag 7", "a=1&key=2", "\"><x y='", "Zoë\n\t%20+\u{1}\u{1F600}", ""] {
+            let content = read(&Note { key: key.into(), ..note("Sam", false) }).unwrap();
+            let given = content.DocumentElement().unwrap().GetAttribute(&"launch".into()).unwrap().to_string();
+            assert_eq!(clicked_key(&given).as_deref(), Some(key));
+        }
+        assert_eq!(clicked_key("action=viewConversation"), None);
     }
 
     #[test]
