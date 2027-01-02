@@ -145,7 +145,50 @@ async function clickOnNews() {
   write();
   await hand('click', 'notification', '^Sam$');
   await until('the page hears it', () => went.slice(before).includes('/clicked'));
-  console.log(`WHAT WINDOWS KNOWS OF ITS NOTIFICATIONS:\n${powershell("Get-ItemProperty 'HKCU:\\Software\\Classes\\AppUserModelId\\com.zekktris.desktop' -ErrorAction SilentlyContinue | Format-List DisplayName, IconUri, CustomActivator | Out-String; Get-ChildItem 'HKCU:\\Software\\Classes\\CLSID' -ErrorAction SilentlyContinue | ForEach-Object Name; exit 0")}\nthe end of it`);
+}
+
+/** For now: what becomes of a notification that nobody has clicked when the app is quit? */
+async function leftOver(name) {
+  const count = () => powershell(`[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+    try { @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('com.zekktris.desktop')).Count } catch { "no answer: $($_.Exception.Message)" }; exit 0`);
+  const says = [`before ${count()}`];
+  write();
+  await until('it is shown', () => there('notification', '^Sam$'));
+  says.push(`shown ${count()}`);
+  // By then it has gone into the list.
+  await wait(9_000);
+  says.push(`a while later ${count()}`);
+  const ICON = '^Zekktris(?! -)';
+  let window = TASKBAR;
+  if (!(await there(window, ICON))) {
+    if (!(await there('Overflow', ICON))) await hand('click', window, 'Hidden Icons|Chevron');
+    window = 'Overflow';
+  }
+  await wait(500);
+  await hand('click', window, ICON, 'right');
+  await wait(1_000);
+  await hand('click', '^#32768', '^Quit$');
+  await until('it has ended', () => !known().runs.length, 20_000);
+  says.push(`after "Quit" ${count()}`);
+  await wait(3_000);
+  says.push(`and three seconds later ${count()}`);
+  powershell(`Add-Type -Namespace Keys -Name User -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte code, uint how, IntPtr more);'
+    $letter = if ([Environment]::OSVersion.Version.Build -ge 22000) { 0x4e } else { 0x41 }
+    foreach ($key in @(0x5b, 0), @($letter, 0), @($letter, 2), @(0x5b, 2)) { [Keys.User]::keybd_event($key[0], 0, $key[1], [IntPtr]::Zero); Start-Sleep -Milliseconds 80 }`);
+  await wait(3_000);
+  screen(`left over ${name}`);
+  const clicked = await hand('click', 'otification|ction center', '^Sam', '-Seconds', '3').then(() => 'clicked', (why) => `nothing to click`);
+  await wait(7_000);
+  screen(`left over ${name} after a click`);
+  says.push(`${clicked}: runs ${JSON.stringify(known().runs)}, in the list ${count()}`);
+  keys('{ESC}');
+  console.log(`LEFT OVER, ${name}: ${says.join('; ')}`);
+  if (known().runs.length) return;
+  const next = opened();
+  start();
+  await next;
+  await wait(3_000);
+  console.log(`LEFT OVER, ${name}: after the next start ${count()}`);
 }
 
 const step = (name, run) => test(name, { timeout: 400_000 }, async () => {
@@ -218,6 +261,7 @@ step('somebody has the app of today, and is signed in', async () => {
   assert.deepEqual(is.size, [1000, 600, 1]);
   await beDisturbed();
   await clickOnNews();
+  await leftOver('the app of today');
 });
 
 step('they open the new installer while the old app runs', async () => {
@@ -256,6 +300,7 @@ step('it was closed, somebody writes, and a click on the notification leads back
   await until('it is back', inFront);
   await wait(1_000);
   screen('after a click on a notification');
+  await leftOver('the new app');
 });
 
 step('the menu beside the clock', async () => {
