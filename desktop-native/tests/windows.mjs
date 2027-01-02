@@ -163,7 +163,7 @@ app('the system asks where a file goes, and again before it replaces one', async
   await app.write(place);
   await wait(500);
   await app.press('&Save');
-  await wait(1_000);
+  await until('the question whether to replace it', async () => (await app.look()).question?.[1].includes('&Yes'));
   screen('save as, a second time');
   assert.equal(readFileSync(place, 'utf8'), 'old');
   // Once for the question, once for the dialog.

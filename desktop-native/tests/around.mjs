@@ -220,12 +220,18 @@ app('a notification comes while the window is hidden, and a click on it leads ba
 }, { given: ['--hidden'] });
 
 app('two files that come at once are asked for one after the other, and after a question', async (app) => {
-  home.pages['/file'] = async (_, answer) => (await wait(500), answer.writeHead(200, { 'content-disposition': 'attachment' }).end('x'));
+  let bring;
+  const brought = new Promise((done) => (bring = done));
+  home.pages['/file'] = async (_, answer) => (await brought, answer.writeHead(200, { 'content-disposition': 'attachment' }).end('x'));
   await app.js(`void zekktris.onDownloadProgress((p) => p.state === 'cancelled' && (window.over ??= []).push(p.id))`);
-  for (const n of [1, 2]) await app.js(`void Object.assign(document.createElement('a'), { href: '/file?${n}', download: '' }).click()`);
+  for (const n of [1, 2]) {
+    await app.js(`void Object.assign(document.createElement('a'), { href: '/file?${n}', download: '' }).click()`);
+    // WebKit forgets a link when the next one is clicked before it has thought about the first.
+    await until('the wish', () => home.wanted(`/file?${n}`));
+  }
   await app.js(`void setTimeout(() => alert('One moment'), 50)`);
   await until('the question', async () => (await app.look()).question?.[0].includes('One moment'));
-  await until('both files', () => home.wanted('/file?1') && home.wanted('/file?2'));
+  bring();
   await wait(1_000);
   await app.press('OK');
   // These panels are macOS's own. Nobody wants the files, but each panel has to come.

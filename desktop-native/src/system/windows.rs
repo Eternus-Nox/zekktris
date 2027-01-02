@@ -570,7 +570,9 @@ pub mod stand_in {
     pub fn say_in_front(window: &Window) {
         // SAFETY: asks which window is in front.
         let front = unsafe { GetForegroundWindow() };
-        if window.is_visible() && front != handle(window) && dialog_on(handle(window)).is_none() {
+        // One that is only just coming up must get the keyboard, too.
+        let dialog = dialog_on(handle(window)).is_some() || WAITING.with_borrow(|all| !all.is_empty());
+        if window.is_visible() && front != handle(window) && !dialog {
             send(&[key_event(VIRTUAL_KEY(0xe8), true), key_event(VIRTUAL_KEY(0xe8), false)]);
             come_forward(window);
         }
