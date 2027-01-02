@@ -51,6 +51,7 @@ import { DmStreakPill } from './DMList';
 import { DmPetButton, PetAdoptBanner } from './ZekkPet';
 import { PetInChat } from './PetInChat';
 import { PokeBalloons } from './PokeBalloons';
+import { CloseChat } from './CloseChat';
 import { PokePendingBar } from './Pokes';
 import { conversationVisible, subscribeConversationVisible } from '../lib/onScreen';
 import { usePetPlace, usePetShownInChat } from '../lib/petPlace';
@@ -933,6 +934,8 @@ export function MessageView({
   // stable parent) so the full-screen, body-portaled modal isn't a child of
   // the click-outside-trapped DmSettingsPanel.
   const [mediaGalleryOpen, setMediaGalleryOpen] = useState(false);
+  // The chat that is asked about, so that the question never stands over another.
+  const [askToClose, setAskToClose] = useState<string | null>(null);
   // Reactive E2EE key availability so the locked-DM banner appears/disappears
   // live the moment the conversation is unlocked (mirrors MessageItem).
   const keyVersion = useSyncExternalStore(subscribeToKeyChanges, getKeyVersion, getKeyVersion);
@@ -1319,6 +1322,10 @@ export function MessageView({
                 setDmSettingsOpen(false);
                 setDisappearingOpen(true);
               }}
+              onAskToClose={() => {
+                setDmSettingsOpen(false);
+                setAskToClose(channel.id);
+              }}
               toggleButtonRef={dmSettingsToggleRef}
             />
           </Suspense>
@@ -1338,6 +1345,14 @@ export function MessageView({
               onClose={() => setMediaGalleryOpen(false)}
             />
           </Suspense>
+        )}
+        {isDM1to1 && askToClose === channel.id && (
+          <CloseChat
+            channel={channel}
+            name={headerLabel}
+            onClosed={() => nav('/channels/@me')}
+            onClose={() => setAskToClose(null)}
+          />
         )}
         {petsHere && petOpen && user && (
           <Suspense fallback={null}>

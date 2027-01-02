@@ -8692,6 +8692,7 @@ struct DmSettingsSheet: View {
     let channel: Channel
     @State private var showEnableE2EE = false
     @State private var confirmDisableE2EE = false
+    @State private var confirmClose = false
     @State private var showDisappearing = false
     @State private var showSearch = false
 
@@ -8812,13 +8813,23 @@ struct DmSettingsSheet: View {
 
                     Divider().overlay(Theme.line)
 
-                    Button(role: .destructive) {
-                        Task { await store.closeDM(channel); dismiss() }
-                    } label: {
+                    Button(role: .destructive) { confirmClose = true } label: {
                         Label("Close DM", systemImage: "xmark.circle")
                             .font(.zkSans(15)).foregroundColor(Theme.danger)
                     }
-                    Text("Removes this conversation from your list. The other person keeps their copy.")
+                    .confirmationDialog(
+                        "Close your chat with \(store.dmDisplayTitle(channel))?",
+                        isPresented: $confirmClose,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Close DM", role: .destructive) {
+                            Task { await store.closeDM(channel); dismiss() }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This deletes your copy, and nobody can bring it back. \(store.dmDisplayTitle(channel)) keeps theirs. If you write to each other again, a new, empty chat begins.")
+                    }
+                    Text("Deletes your copy of this chat. The other person keeps theirs.")
                         .font(.zkSans(11)).foregroundColor(Theme.ink4)
                 }
                 .padding(16)

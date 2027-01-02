@@ -913,6 +913,7 @@ private fun DmSettingsSheet(
     var e2eeBusy by remember(channelId) { mutableStateOf(false) }
     var e2eeErr by remember(channelId) { mutableStateOf<String?>(null) }
     var confirmDisableE2EE by remember(channelId) { mutableStateOf(false) }
+    var confirmClose by remember(channelId) { mutableStateOf(false) }
     var showMediaGallery by remember(channelId) { mutableStateOf(false) }
     var showDisappearing by remember(channelId) { mutableStateOf(false) }
 
@@ -1122,10 +1123,7 @@ private fun DmSettingsSheet(
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable {
-                        store.closeDm(channelId)
-                        onDismiss()
-                    }
+                    .clickable { confirmClose = true }
                     .padding(vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1133,7 +1131,7 @@ private fun DmSettingsSheet(
                 Text("Close DM", color = ZkStatus.danger, fontFamily = ZkSans, fontSize = 15.sp, modifier = Modifier.padding(start = 8.dp))
             }
             Text(
-                "Removes this conversation from your list. The other person keeps their copy.",
+                "Deletes your copy of this chat. The other person keeps theirs.",
                 color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 11.sp,
             )
         }
@@ -1145,6 +1143,19 @@ private fun DmSettingsSheet(
 
     if (showDisappearing) {
         DisappearingMessagesDialog(store, state, channelId, onDismiss = { showDisappearing = false })
+    }
+
+    if (confirmClose) {
+        val other = channel?.recipients?.firstOrNull()
+        val name = store.dmNickname(other?.id) ?: other?.bestName ?: "this person"
+        ConfirmDialog(
+            title = "Close your chat with $name?",
+            body = "This deletes your copy, and nobody can bring it back. $name keeps theirs. If you write to each other again, a new, empty chat begins.",
+            confirm = "Close DM",
+            danger = true,
+            onDismiss = { confirmClose = false },
+            onConfirm = { confirmClose = false; store.closeDm(channelId); onDismiss() },
+        )
     }
 
     if (confirmDisableE2EE) {
