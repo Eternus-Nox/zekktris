@@ -208,13 +208,34 @@ pub fn dress(window: &Window, theme: &Theme) {
     let _ = unsafe { SetWindowSubclass(window, Some(sized), 1, 0) };
 }
 
-/// Hears that a window has another size.
+/// Hears that a window has another size, or that its screen shows everything larger or smaller now.
 unsafe extern "system" fn sized(window: HWND, message: u32, one: WPARAM, two: LPARAM, _: usize, _: usize) -> LRESULT {
     if message == WM_SIZE {
         fit_the_menu(window);
     }
-    // SAFETY: passes on what came.
-    unsafe { DefSubclassProc(window, message, one, two) }
+    // SAFETY: passes on what came. With this one comes a pointer to a rectangle, and it is good until the answer.
+    unsafe {
+        let belongs = (message == WM_DPICHANGED).then(|| *(two.0 as *const RECT));
+        let answer = DefSubclassProc(window, message, one, two);
+        if let Some(place) = belongs {
+            keep_its_size(window, place);
+        }
+        answer
+    }
+}
+
+/// Windows says where a window belongs on a screen with another scale. Before Windows 11 tao goes its own way and forgets
+/// the frame that nobody sees: with each change, and on the way to another screen, the window would get smaller.
+fn keep_its_size(window: HWND, place: RECT) {
+    // SAFETY: asks about the window, and moves it.
+    unsafe {
+        // Without a caption it fills the whole screen.
+        let has_a_size = WINDOW_STYLE(GetWindowLongW(window, GWL_STYLE) as u32).contains(WS_CAPTION);
+        if has_a_size && !IsZoomed(window).as_bool() && !IsIconic(window).as_bool() {
+            let (wide, high) = (place.right - place.left, place.bottom - place.top);
+            let _ = SetWindowPos(window, None, place.left, place.top, wide, high, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
 }
 
 /// What its menu offers has to fit how large a window is. Where Windows draws the bar, it sees to that by itself.

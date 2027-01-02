@@ -254,6 +254,8 @@ step('where everything is shown larger, the window is as large as ever, at each 
   const sizes = [];
   const where = () => JSON.parse(readFileSync(`${DATA}\\zekktris-desktop.json`, 'utf8')).windowBounds;
   const before = where();
+  // The step before this one has made everything larger and smaller while the window was open.
+  assert.deepEqual(before, { x: 40, y: 40, width: 1000, height: 600 });
   try {
     await hand('scale', 2);
     for (let n = 0; n < 3; n++) {

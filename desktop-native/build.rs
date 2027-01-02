@@ -3,7 +3,7 @@
 
 use std::{env, fs, path::Path};
 
-/// The website's icon (apps/web/public/icon.svg) in the sizes that Windows asks for.
+/// The same one that the Electron app has.
 const ICON: &str = "pack/windows/icon.ico";
 const MANIFEST: &str = "pack/windows/app.manifest";
 /// `{controls}` in the manifest. It isn't written there, because in four parts a version looks like a computer's address

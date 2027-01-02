@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi, SystemParametersInfoForDpi};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SystemParametersInfoForDpi};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::Result;
 use zekktris_desktop::menu::Entry;
@@ -57,9 +57,10 @@ thread_local! {
     static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
 }
 
-/// From now on this menu is drawn here. If that can't be, Windows draws it as it draws all menus. Call `done` when it is closed.
-pub fn dress(window: HWND, menu: HMENU, entries: &[Entry]) -> Result<()> {
-    let open = Open::new(window, entries)?;
+/// From now on this menu is drawn here, as large as its screen wants it. If that can't be, Windows draws it as it draws all
+/// menus. Call `done` when it is closed.
+pub fn dress(menu: HMENU, at: POINT, entries: &[Entry]) -> Result<()> {
+    let open = Open::new(at, entries)?;
     // SAFETY: each value says itself how large it is, and the brush lives until `done`.
     unsafe {
         let brush = HBRUSH(open.back.0.0);
@@ -102,12 +103,14 @@ pub fn answer(message: u32, about: LPARAM) -> Option<LRESULT> {
 }
 
 impl Open {
-    fn new(window: HWND, entries: &[Entry]) -> Result<Open> {
+    fn new(at: POINT, entries: &[Entry]) -> Result<Open> {
         const THEME: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
         let look = if registry::number(HKEY_CURRENT_USER, THEME, "AppsUseLightTheme") == Some(0) { &DARK } else { &LIGHT };
         // SAFETY: fills in what says how large it is, and makes things that belong to what is given back.
         unsafe {
-            let dpi = GetDpiForWindow(window).max(96);
+            // The window to which the menu belongs isn't always told: nobody sees it.
+            let (mut dpi, mut same) = (96, 96);
+            GetDpiForMonitor(MonitorFromPoint(at, MONITOR_DEFAULTTOPRIMARY), MDT_EFFECTIVE_DPI, &mut dpi, &mut same)?;
             let mut fonts = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
             SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, fonts.cbSize, Some((&raw mut fonts).cast()), 0, dpi)?;
             let mut ticks = LOGFONTW { lfHeight: -dots(14, dpi as i32), lfCharSet: DEFAULT_CHARSET, lfQuality: ANTIALIASED_QUALITY, ..Default::default() };

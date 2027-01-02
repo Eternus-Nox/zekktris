@@ -59,6 +59,7 @@ impl Tray {
     /// On Windows this icon has the same colours in every theme, as in the Electron app.
     pub fn show_icons(&self, _: &Icons) {}
 
+    /// The icon stays as it is, as in the Electron app. The number stands in the words that come beside the mouse.
     pub fn show_unread(&self, count: u32) {
         change(|shown| shown.unread = count);
         put(self.0);
@@ -119,9 +120,8 @@ fn about(window: HWND) -> NOTIFYICONDATAW {
 fn put(window: HWND) {
     // SAFETY: asks about the window, and how wide a small icon is on its screen.
     let wide = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(window)) } as u32;
-    let Some((icon, tip)) = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| (draw(shown, wide), menu::tip(shown.unread)))) else {
-        return;
-    };
+    let Some(unread) = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.unread)) else { return };
+    let (icon, tip) = (Picture::of(BUILT_IN, wide).and_then(|picture| picture.icon()), menu::tip(unread));
     let mut is = about(window);
     is.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     is.uCallbackMessage = CLICKED;
@@ -143,11 +143,6 @@ fn put(window: HWND) {
         }
     }
     change(|shown| shown.drawn = icon);
-}
-
-fn draw(shown: &Shown, wide: u32) -> Option<Icon> {
-    let picture = Picture::of(BUILT_IN, wide)?;
-    if shown.unread > 0 { picture.with_dot() } else { picture }.icon()
 }
 
 // ── The menu ──
@@ -187,7 +182,7 @@ fn open_menu(window: HWND, at: POINT) {
     let Ok(menu) = Menu::of(&entries) else { return };
     // Whoever has set Windows to high contrast has chosen all colours for themselves.
     if !super::has_strong_contrasts() {
-        let _ = drawn::dress(window, menu.0, &entries);
+        let _ = drawn::dress(menu.0, at, &entries);
     }
     let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_VERTICAL;
     // It may not lie over this line above the mouse. So it opens to the right of it, and to the left where there is no room.
