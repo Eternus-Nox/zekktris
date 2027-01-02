@@ -41,12 +41,16 @@ after(async () => {
   forget();
 });
 
+/** When the first three fail the app doesn't work at all, and the others would only take their time. */
+let good = 0, bad = 0;
+
 /**
  * One start of the app, at the made-up server. It ends with the test, also when that fails. `given`: what it is started
  * with. `of`: its settings. `first`: done before it starts; then the test doesn't wait for the page.
  */
 export function app(name, run, { given = [], of = {}, first } = {}) {
-  test(name, { timeout: 120_000 }, async () => {
+  test(name, { timeout: 120_000 }, async (t) => {
+    if (!good && bad === 3) return t.skip();
     home.pages = {};
     elsewhere.pages = {};
     home.asked.length = 0;
@@ -58,7 +62,9 @@ export function app(name, run, { given = [], of = {}, first } = {}) {
       if (!first) await at(app, '/');
       await run(app);
       assert.equal(app.complaints, '');
+      good++;
     } catch (error) {
+      bad++;
       error.message += `\n${app.orders.slice(-12).join('\n')}\n${app.complaints}`;
       screen(`failed ${name}`);
       throw error;
