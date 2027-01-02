@@ -1,5 +1,5 @@
-// What only Windows has: keys that a browser would take for itself, its dialogs, its full screen, and a server at home
-// without https. Build the app first: cargo build --features stand-in
+// What the Mac doesn't have: keys that a browser would take for itself, its dialogs, its full screen, and a server at home
+// without https. Most of it is the same on Windows and Linux. Build the app first: cargo build --features stand-in
 //   node --test tests/windows.mjs
 // The mouse and the keys are real: run it on a computer that nobody needs in the meantime.
 import assert from 'node:assert/strict';
@@ -7,8 +7,11 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PROGRAM, screen, settings, until, wait, written } from './app.mjs';
+import { PROGRAM, WINDOWS, screen, settings, until, wait, written } from './app.mjs';
 import { app, at, crash, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
+
+/** What only Windows has. That of Linux is in linux.mjs. */
+const onWindows = WINDOWS ? app : () => {};
 
 // ── Keys ──
 
@@ -89,7 +92,7 @@ app('every other key is the page\'s, also those that a browser takes', async (ap
 
 // ── The right mouse button ──
 
-/** What the menu at this place offers, by the browser's own names. */
+/** What the menu at this place offers, by the browser's own names. "-" is a line. */
 async function offered(app, x, y, where) {
   app.orders.length = 0;
   await app.rightClick(x, y, where);
@@ -101,35 +104,75 @@ async function offered(app, x, y, where) {
 const put = (app, html) => app.js(`void (document.body.innerHTML = ${JSON.stringify(html)})`);
 
 app('the right mouse button offers what belongs to text, and nothing else', async (app) => {
-  await put(app, '<a href="/x" style="position:fixed;inset:0">a link</a>');
+  await put(app, '<a href="/x" style="position:fixed;inset:32px 0 0">a link</a>');
   assert.equal(await offered(app), '');
-  await put(app, '<textarea autofocus spellcheck="true" style="position:fixed;inset:0;width:100%">a word or two</textarea>');
+  await put(app, `<img src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=" style="position:fixed;inset:32px 0 0;width:100%;height:100%">`);
+  assert.equal(await offered(app), '');
+  await put(app, '<textarea autofocus spellcheck="true" style="position:fixed;inset:32px 0 0;width:100%">a word or two</textarea>');
   await app.js(`void document.querySelector('textarea').select()`);
-  const names = async () => (await offered(app, 40, 12)).split(/[ -]+/).sort();
-  assert.deepEqual(await names(), ['copy', 'cut', 'paste', 'selectAll']);
+  assert.equal(await offered(app, 40, 44), 'cut copy paste - selectAll');
   screen('the menu');
   await app.key('Esc');
-  // There is something to take back.
-  await app.click(40, 12);
-  await app.key('x');
-  assert.ok((await names()).includes('undo'));
-  await app.key('Esc');
+  // A text to read: of it all is selected, too.
+  await put(app, '<p style="position:fixed;left:20px;top:50px;font-size:40px">read <b>this</b></p>');
+  await app.js(`void getSelection().selectAllChildren(document.querySelector('b'))`);
+  assert.match(await offered(app, 130, 110), /^copy (all|selectAll)$/);
+  screen('the menu of a text');
+  for (const key of ['Down', 'Down', 'Enter']) await app.key(key);
+  await until('all of it', () => app.js(`getSelection().toString().trim() === 'read this'`));
+});
+
+app('whoever was typing goes on typing, whatever came in between', async (app) => {
+  await put(app, '<textarea style="position:fixed;inset:32px 0 0;width:100%"></textarea>');
+  await app.js(`document.querySelector('textarea').focus()`);
+  const letters = [...'abcdefgh'];
+  const goesOn = async (after) => {
+    await until(`the page has the keyboard after ${after}`, () => app.js('document.hasFocus()'), 5_000);
+    const letter = letters.shift();
+    await app.key(letter);
+    await until(`a letter after ${after}`, () => app.js(`document.querySelector('textarea').value.endsWith('${letter}')`), 5_000);
+  };
+  const asked = async (script, key) => {
+    await app.js(`void setTimeout(() => ${script})`);
+    await until('it asks', async () => (await app.look()).question);
+    // It hears no key before it is in front.
+    await wait(500);
+    await app.key(key);
+    await until('the answer', async () => !(await app.look()).question);
+  };
+  await goesOn('the start');
+  await asked(`confirm('Really?')`, 'Esc');
+  await goesOn('a no');
+  await asked(`confirm('Really?')`, 'Enter');
+  await goesOn('a yes');
+  await asked(`alert('So it is')`, 'Enter');
+  await goesOn('a message');
+  await servers(app);
+  await app.key('Alt+F4');
+  await until('the window for the server is closed', async () => !(await app.look()).servers);
+  await goesOn('the window for the server');
+  await app.key('F11');
+  await until('it fills the screen', async () => (await app.look())['fills the screen']);
+  await goesOn('the full screen');
+  await app.click(300, 16);
+  await goesOn('a click on the bar');
 });
 
 async function write(app, text) {
   await app.size(760, 420);
-  await put(app, '<textarea style="position:fixed;inset:0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>');
+  await put(app, '<textarea style="position:fixed;inset:32px 0 0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>');
   await app.js(`document.querySelector('textarea').focus()`);
   for (const key of text) await app.key(key);
 }
 /** Opens the menu of a word with a red line. The browser looks words up behind everything else, and is slow at first. */
 const wrong = (app) => until('a menu with better words', async () => {
   await wait(1_000);
-  if (/^spellcheck/.test(await offered(app, 120, 30))) return true;
+  const offers = await offered(app, 120, 62);
+  if (/^spellcheck/.test(offers)) return offers;
   await app.key('Esc');
 });
 
-app('a wrong word gets a red line, and the right mouse button knows a better one', async (app) => {
+onWindows('a wrong word gets a red line, and the right mouse button knows a better one', async (app) => {
   await write(app, 'a wrongg word ');
   await wrong(app);
   screen('the menu for a wrong word');
@@ -138,24 +181,25 @@ app('a wrong word gets a red line, and the right mouse button knows a better one
   await until('the right word', () => app.js(`document.querySelector('textarea').value === 'a wrong word '`));
 });
 
-app('a word that somebody puts into the dictionary is right from then on', async (app) => {
-  const dictionary = '$env:APPDATA\\Microsoft\\Spelling\\neutral\\default.dic';
+onWindows('a word that somebody puts into the dictionary is right from then on', async (app) => {
+  // In the folder of a language, or in one for all of them.
+  const dictionary = '"$env:APPDATA\\Microsoft\\Spelling\\*\\default.dic"';
   await write(app, 'a wrongg word ');
-  await wrong(app);
-  // Behind the only better word.
-  await app.key('Down');
+  // Behind the better words. An older Windows has more of them.
+  const offers = await wrong(app);
+  for (const _ of offers.match(/spellcheck/g)) await app.key('Down');
   await app.key('Enter');
   try {
-    await until('Windows knows it', () => powershell(`Get-Content "${dictionary}"`).includes('wrongg'));
+    await until('Windows knows it', () => powershell(`Get-Content ${dictionary}`).includes('wrongg'));
     // The browser still knows what it has found in the same text.
     await write(app, 'i wrongg you ');
     await wait(3_000);
     screen('a word that is right from now on');
-    assert.doesNotMatch(await offered(app, 120, 30), /spellcheck/);
+    assert.doesNotMatch(await offered(app, 120, 62), /spellcheck/);
     await app.key('Esc');
   } finally {
     // It belongs to whoever uses this computer.
-    powershell(`(Get-Content "${dictionary}") -ne 'wrongg' | Set-Content "${dictionary}" -Encoding Unicode`);
+    powershell(`foreach ($one in Get-Item ${dictionary}) { (Get-Content $one) -ne 'wrongg' | Set-Content $one -Encoding Unicode }`);
   }
 });
 
@@ -169,6 +213,15 @@ app('in the window for the server it offers no browser either', async (app) => {
   await app.key('Esc');
 });
 
+app('the window for the server stays when the page behind it is loaded again', async (app) => {
+  await servers(app);
+  const before = home.wanted('/');
+  await app.js('location.reload()');
+  await until('the page again', () => home.wanted('/') === before + 1);
+  await wait(500);
+  assert.ok((await app.look()).servers);
+});
+
 // ── The system's own dialogs ──
 
 const small = (_, answer) =>
@@ -178,7 +231,7 @@ const SAVE = `void Object.assign(document.createElement('a'), { href: '/file' })
 /** The numbers of the files the page has heard of. */
 const files = (app) => [...new Set(app.orders.flatMap((order) => /^Tell\(Download \{ id: (\d+)/.exec(order)?.[1] ?? []))];
 
-app('the system asks where a file goes, and again before it replaces one', async (app) => {
+onWindows('the system asks where a file goes, and again before it replaces one', async (app) => {
   home.pages['/file'] = small;
   const place = join(scratch, 'chosen.bin');
   await app.js(SAVE);
@@ -254,7 +307,7 @@ app('a file goes on when the line breaks, and nobody is asked a second time', as
   assert.ok(ranges.length > 1);
   assert.deepEqual(files(app), ['1']);
   // Because of this mark Windows warns before it starts a program from the internet.
-  assert.match(powershell(`Get-Content -LiteralPath '${place}' -Stream Zone.Identifier`), /ZoneId=3/);
+  if (WINDOWS) assert.match(powershell(`Get-Content -LiteralPath '${place}' -Stream Zone.Identifier`), /ZoneId=3/);
 });
 
 /** Saves both files at once, until half of each is there. Gives the places, and what makes both lines break. */
@@ -273,7 +326,7 @@ async function both(app, ...paths) {
 }
 const ended = (app, n, how) => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*${how}`));
 
-app('the same file twice, and both lines break at once: neither takes the place of the other', async (app) => {
+onWindows('the same file twice, and both lines break at once: neither takes the place of the other', async (app) => {
   const [places, breakOff] = await both(app, '/file', '/file');
   breakOff();
   for (const n of [1, 2]) await until(`the end of ${n}`, () => ended(app, n, 'Interrupted'));
@@ -295,7 +348,7 @@ app('two files, and both lines break at once: each one goes on or is given up', 
   }
 });
 
-app('a file of which nothing more comes is given up after a minute', async (app) => {
+onWindows('a file of which nothing more comes is given up after a minute', async (app) => {
   home.pages['/file'] = (_, answer) => answer
     .writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.bin"', 'content-length': SIZE })
     .write(WHOLE.subarray(0, 300_000));
@@ -309,7 +362,7 @@ app('a file of which nothing more comes is given up after a minute', async (app)
   await until('nothing is left of it', () => !existsSync(place));
 });
 
-app('a question that waits for its turn goes with its page', async (app) => {
+onWindows('a question that waits for its turn goes with its page', async (app) => {
   home.pages['/file'] = small;
   await app.js(SAVE);
   await question(app);
@@ -324,7 +377,7 @@ app('a question that waits for its turn goes with its page', async (app) => {
 
 // ── The browser behind the page ──
 
-app('a browser that has ended comes back with the page', async (app) => {
+onWindows('a browser that has ended comes back with the page', async (app) => {
   await app.js(`history.pushState(null, '', '/channel/5')`);
   // The app hears of it a moment later.
   await wait(300);
@@ -394,7 +447,7 @@ app('the window, the question, the server window and the page without a server',
 });
 
 const INSTEAD = 'WEBVIEW2_BROWSER_EXECUTABLE_FOLDER';
-app('without the web view it says what is missing', async (app) => {
+onWindows('without the web view it says what is missing', async (app) => {
   delete process.env[INSTEAD];
   await wait(4_000);
   screen('no web view');
@@ -407,7 +460,7 @@ app('without the web view it says what is missing', async (app) => {
 
 // ── The file itself ──
 
-test('the program says what it is', () => {
+test('the program says what it is', { skip: !WINDOWS }, () => {
   const version = /^version = "(.*)"$/m.exec(readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8'))[1];
   const about = JSON.parse(powershell(`(Get-Item '${PROGRAM}').VersionInfo | Select-Object FileDescription, ProductName, ProductVersion, FileVersion, CompanyName, FileVersionRaw | ConvertTo-Json`));
   assert.deepEqual([about.FileDescription, about.ProductName, about.CompanyName], ['Zekktris', 'Zekktris', 'Zekktris']);

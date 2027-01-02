@@ -10,7 +10,12 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 compile_error!("the program doesn't know this system yet: src/system/ has no file for it");
 
 /// The first line or the question itself is set in bold, the rest stands below.

@@ -20,7 +20,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, before, test } from 'node:test';
-import { screen, settings, start, until, wait } from './app.mjs';
+import { linux, screen, settings, start, until, wait } from './app.mjs';
 
 const { ZK_SERVER: SERVER, ZK_APP: IN_APP, ZK_CHROME: IN_CHROME, ZK_CODE, ZK_TRACKS, ZK_HIDDEN = '60', ZK_ONE_BY_ONE: ONE_BY_ONE, ZK_SEEN } = process.env;
 const password = readFileSync(process.env.ZK_PASSWORD, 'utf8').trim();
@@ -46,6 +46,11 @@ const press = (page, words) => js(page, `(() => {
   return !!button;
 })()`);
 const click = (page, what, words) => until(`a button for ${what}`, () => press(page, words));
+/** Only on Linux somebody is asked in a test, too, what they want to share. */
+async function share(page) {
+  await click(page, 'sharing', '/^share screen/i');
+  if (linux && page === app) await linux.shares('screen');
+}
 
 const inside = (page) => js(page, `!/login/.test(location.pathname) && document.readyState === 'complete'`);
 
@@ -134,10 +139,12 @@ async function encryptedChat() {
   return { id: chat.id, key: key.toString('base64'), token };
 }
 
+/** Who is in the call, as the server sees it. */
+const inIt = async () => (await api('GET', `/channels/${chat.id}/voice/states`, undefined, chat.token)).voiceStates;
+
 /** Out of the call, both of them. An earlier one may not be over yet, if its test was broken off. */
 async function hangUp() {
   for (const page of [app, other]) await press(page, '/^(leave call|hang up)/i');
-  const inIt = async () => (await api('GET', `/channels/${chat.id}/voice/states`, undefined, chat.token)).voiceStates;
   await until('the end of the call', async () => (await inIt()).length === 0);
 }
 
@@ -229,7 +236,7 @@ test('both see each other', { timeout: 120_000 }, async (t) => {
 
 test('both share their screen', { timeout: 120_000 }, async (t) => {
   for (const [from, to] of [[app, other], [other, app]]) {
-    await click(from, 'sharing', '/^share screen/i');
+    await share(from);
     await click(to, 'the shared screen', '/^view .*stream/i');
     t.diagnostic(JSON.stringify(await seen(to, ONE_BY_ONE ? 1 : 2)));
     await picture(to, 'screen');
@@ -240,7 +247,7 @@ test('both share their screen', { timeout: 120_000 }, async (t) => {
 /** Camera and screen of the app, for a website where both other buttons go with the first click. */
 async function showBoth() {
   await click(app, 'the camera', '/^turn on camera/i');
-  await click(app, 'sharing', '/^share screen/i');
+  await share(app);
   await until('both buttons', () => js(other, `(() => {
     const both = [...document.querySelectorAll('button')].filter((button) => /^view .*(webcam|stream)/i.test(button.title));
     if (both.length === 2) for (const button of both) button.click();
@@ -274,4 +281,14 @@ test('the server passes on nothing it could read', { skip: !ZK_TRACKS }, () => {
   // A microphone, a camera and a screen of each, or only the microphone of one.
   assert.ok(tracks.length >= (ONE_BY_ONE ? 4 : 6), tracks.join('\n'));
   for (const track of tracks) assert.match(track, /GCM/, track);
+});
+
+test('who quits is out of the call at once', { skip: !ZK_TRACKS, timeout: 60_000 }, async (t) => {
+  // Zekktris keeps the place for a while, in case that only the line has broken. The call itself has to know better.
+  const inTheCall = () => new Set(execSync(ZK_TRACKS).toString().trim().split('\n').map((track) => track.split(' ')[0])).size;
+  assert.equal(inTheCall(), 2);
+  const began = Date.now();
+  await app.quit('Quit');
+  await until('nobody but the other one', () => inTheCall() === 1, 5_000);
+  t.diagnostic(`after ${Date.now() - began} ms`);
 });

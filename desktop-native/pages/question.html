@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Zekktris</title>
+    <style>
+      :root { --navy: #0a0f1c; --panel: #131a2a; --line: #1e2a44; --ink-1: #e6ecf7; --ink-2: #b5becf; --cyan: #3dd7ec; }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; background: var(--navy); color: var(--ink-1); cursor: default;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .wrap { padding: 22px; display: flex; flex-direction: column; gap: 10px; }
+      h1 { font-size: 15px; line-height: 1.4; margin: 0; }
+      p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--ink-2); }
+      h1, p { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+      h1:empty, p:empty { display: none; }
+      h1:empty + p { font-size: 14px; color: var(--ink-1); }
+      .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+      button { padding: 9px 16px; min-width: 76px; font: inherit; font-size: 13px; font-weight: 600; border-radius: 9px;
+        cursor: pointer; border: 1px solid var(--line); background: var(--panel); color: var(--ink-1); }
+      button:last-child { background: var(--cyan); border-color: var(--cyan); color: #04111a; }
+      button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1 id="heading"></h1>
+      <p id="text"></p>
+      <div class="row" id="buttons"></div>
+    </div>
+    <script>
+      const { about, send } = window.zekktrisAsks;
+      const tell = (ask, more) => send(JSON.stringify({ ask, ...more }));
+      const $ = (id) => document.getElementById(id);
+
+      $('heading').textContent = about.heading;
+      $('text').textContent = about.text;
+      // The last one means yes, and Enter presses it. Anything else is a no.
+      about.buttons.forEach((title, n) => {
+        const button = document.createElement('button');
+        button.textContent = title;
+        button.addEventListener('click', () => tell('answer', { answer: n === about.buttons.length - 1 ? 'yes' : 'no' }));
+        $('buttons').append(button);
+      });
+      $('buttons').lastChild.autofocus = true;
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') tell('close');
+      });
+      window.addEventListener('load', () => {
+        $('buttons').lastChild.focus();
+        // Once the bar has taken its room. A very long text is scrolled.
+        tell('ready', { high: Math.min(560, document.querySelector('.wrap').getBoundingClientRect().bottom + window.scrollY) });
+      });
+    </script>
+  </body>
+</html>

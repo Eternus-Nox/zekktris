@@ -77,7 +77,7 @@ pub enum Way {
 
 /// The app's own page leads there when the server can't be reached. Nothing more can come of it than that window, and
 /// that one the website may open too. On Windows the browser makes `about:blank` of every other `about:` in a link.
-pub const SERVERS: &str = if cfg!(windows) { "zekktris-app:servers" } else { "about:servers" };
+pub const SERVERS: &str = if cfg!(any(windows, target_os = "linux")) { "zekktris-app:servers" } else { "about:servers" };
 
 /// Decides about everything that wants to open. `save`: the page asks for it as a file. `at_home`: the window shows a
 /// page of the server. Without one nobody can have clicked, so an address elsewhere comes from the server itself.

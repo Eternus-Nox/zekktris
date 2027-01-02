@@ -1,5 +1,5 @@
-// The app, driven by a script: `const app = start()`. On the Mac it is the one from tests/build.sh, on Windows the one from
-// `cargo build --features stand-in`.
+// The app, driven by a script: `const app = start()`. On the Mac it is the one from tests/build.sh, on Windows and Linux the one
+// from `cargo build --features stand-in`, or the one that `ZK_PROGRAM` names.
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -8,10 +8,23 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 export const WINDOWS = process.platform === 'win32';
+export const LINUX = process.platform === 'linux';
+/** There the tests run beside somebody who works. On the others they have a computer of their own, and use its mouse and keys. */
+export const MAC = process.platform === 'darwin';
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
-export const PROGRAM = here(WINDOWS ? '../target/debug/zekktris-desktop.exe' : '../target/Test.app/Contents/MacOS/zekktris-desktop');
+const BUILT = { win32: 'debug/zekktris-desktop.exe', linux: 'debug/zekktris-desktop', darwin: 'Test.app/Contents/MacOS/zekktris-desktop' };
+export const PROGRAM = process.env.ZK_PROGRAM ?? here(`../target/${BUILT[process.platform]}`);
 const ID = process.env.ZK_TEST_ID ?? 'test.zekktris.desktop';
-const FOLDER = `${WINDOWS ? process.env.LOCALAPPDATA : `${homedir()}/Library/Application Support`}/${ID}`;
+const DATA = {
+  win32: process.env.LOCALAPPDATA,
+  linux: process.env.XDG_DATA_HOME || `${homedir()}/.local/share`,
+  darwin: `${homedir()}/Library/Application Support`,
+};
+export const FOLDER = `${DATA[process.platform]}/${ID}`;
+/** Mouse, keys and screen of a computer with Linux. */
+export const linux = LINUX ? await import('./hands.mjs') : undefined;
+/** With Wayland a program doesn't know where its windows are. */
+export const WAYLAND = !!linux?.WAYLAND;
 const SETTINGS = `${FOLDER}/zekktris-desktop.json`;
 // The app works without the keychain. If WebKit still wanted to use it, macOS would ask whoever sits at this Mac.
 const WITHOUT_KEYCHAIN = '(version 1)(allow default)(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))';
@@ -44,22 +57,36 @@ export const forget = (folder = FOLDER) => until(`${folder} is gone`, () => (rmS
 
 /** What is on the screen of a computer that runs tests only. `ZK_SEEN` is the folder for it. */
 export function screen(name) {
-  if (!WINDOWS || !process.env.ZK_SEEN) return;
+  if (MAC || !process.env.ZK_SEEN) return;
   const file = `${process.env.ZK_SEEN}/${name.replace(/[^a-z0-9]+/gi, '-').slice(0, 60)}.png`;
+  if (LINUX) return linux.HANDS.picture(file);
   execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('screen.ps1'), file]);
 }
 
-/** Somebody on Windows who looks at the screen and uses its mouse: see hand.ps1. The servers here go on meanwhile. */
-export const hand = (...what) =>
-  promisify(execFile)('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('hand.ps1'), ...what.map(String)]).then(
+/** The colour of one dot on the screen of Windows or Linux. */
+export const colourAt = linux?.colourAt ?? ((x, y) =>
+  execFileSync('powershell', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Drawing
+    $dot = New-Object Drawing.Bitmap 1, 1
+    [Drawing.Graphics]::FromImage($dot).CopyFromScreen(${Math.round(x)}, ${Math.round(y)}, 0, 0, $dot.Size)
+    '#{0:x6}' -f ($dot.GetPixel(0, 0).ToArgb() -band 0xffffff)`]).toString().trim());
+
+/** Somebody who looks at the screen and uses its mouse: see hand.ps1 and hands.mjs. On Windows the servers here go on
+ *  meanwhile. */
+export const hand = async (...what) =>
+  LINUX ? linux.ORDERS[what[0]](...what.slice(1)) : promisify(execFile)('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('hand.ps1'), ...what.map(String)]).then(
     ({ stdout }) => stdout.trim(),
     (error) => { throw new Error(`nobody could ${what.join(' ')}: ${error.stdout} ${error.stderr}`); },
   );
 
+/** What the browser of Windows says when the program is gone before it has put everything away. Nothing is lost by that. */
+const LATE = /^.*Failed to unregister class Chrome_WidgetWin_0.*$\r?\n?/gm;
+
+export const SHUTS_DOWN = 'the computer shuts down';
+
 export const start = (...given) => startAt(PROGRAM, given);
 
 /** `free`: without the sandbox. Only for pages that store no keys, because then the keychain can be reached. */
-export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
+export function startAt(path, given, { env = {}, free = !MAC } = {}) {
   const [command, ...before] = free ? [path] : ['/usr/bin/sandbox-exec', '-p', WITHOUT_KEYCHAIN, path];
   const program = spawn(command, [...before, ...given], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } });
   const waiting = new Map();
@@ -74,7 +101,7 @@ export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
     if ('bad' in said) asked?.no(new Error(said.bad));
     else asked?.yes(said.is);
   });
-  program.stderr.on('data', (data) => (app.complaints += data));
+  program.stderr.on('data', (data) => (app.complaints += `${data}`.replace(LATE, '')));
   const ended = () => new Error(`the app has ended: ${JSON.stringify(app.ended)}`);
   const gone = new Promise((done) =>
     program.on('exit', async (code, signal) => {
@@ -108,15 +135,18 @@ export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
   };
   app.write = (text) => tell({ write: text });
   app.link = (link) => tell({ link });
-  /** A real click and a real key, unlike what a script in the page can make up. */
-  app.click = (x = 60, y = 30) => tell({ click: [x, y] });
+  /**
+   * A real click and a real key, unlike what a script in the page can make up. The place is under the bar that the page has
+   * on Windows, and still inside the tiny window on the Mac.
+   */
+  app.click = (x = 60, y = 45) => tell({ click: [x, y] });
   app.key = (letter) => tell({ key: letter });
   /** A click on a notification. The system never shows one in a test. */
   app.clicked = (key) => tell({ clicked: key });
   /** What happens to the computer: "locked", "unlocked", "asleep" or "awake". The real one isn't looked at in a test. */
   app.computer = (what) => tell({ computer: what });
   /** What its menu offers comes as orders: `Menu(…)`. On the Mac nothing of it is shown. */
-  app.rightClick = (x = 60, y = 30, where) => tell({ click: [x, y], right: true, in: where });
+  app.rightClick = (x = 60, y = 45, where) => tell({ click: [x, y], right: true, in: where });
   /** The page gets the room of a real window. Only a corner of it is on the screen. */
   app.size = (width, height, where) => tell({ size: [width, height], in: where });
   /** A picture is on the clipboard. That one belongs to the test app alone. */
@@ -130,9 +160,9 @@ export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
   /** An entry of the tray, or else of the menu bar. `false`: there is none, or it is grey. */
   app.choose = (title) => tell({ choose: title });
   app.canChoose = (title) => tell({ 'can choose': title });
-  /** By an entry of the tray or of the menu bar. It may be gone before it answers. */
-  app.quit = (title) => {
-    app.choose(title).catch(() => {});
+  /** By an entry of the tray or of the menu bar, or because the computer shuts down. It may be gone before it answers. */
+  app.quit = (way) => {
+    (way === SHUTS_DOWN ? hand('shut', 'down', program.pid) : app.choose(way)).catch(() => {});
     return until('the end', () => app.ended);
   };
   app.picture = (to, where) => tell({ picture: to, in: where });
@@ -140,6 +170,7 @@ export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
   app.pictureOf = (what, to, where) => tell({ picture: to, of: what, in: where });
   app.saw = (what) => app.orders.some((order) => (what instanceof RegExp ? what.test(order) : order === what));
   app.gone = gone;
+  if (LINUX) usesHands(app);
   /** One that hangs is stopped, so that none is left behind on this computer. */
   app.end = () => {
     program.stdin.end();
@@ -147,4 +178,24 @@ export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
     return gone.finally(() => clearTimeout(late));
   };
   return app;
+}
+
+/** On Linux mouse and keys aren't the app's: a script moves them for the whole computer. */
+function usesHands(app) {
+  const { look } = app, { HANDS, where } = linux, { pid } = app.program;
+  // Every order brings the app to the front first.
+  const at = async (x, y, small) => {
+    await look();
+    const [left, top] = where(pid, small);
+    return [Math.round(left + x), Math.round(top + y)];
+  };
+  app.click = async (x = 60, y = 45, small) => HANDS.press(...(await at(x, y, small)));
+  app.rightClick = async (x = 60, y = 45, small) => HANDS.press(...(await at(x, y, small)), 'right');
+  app.key = async (keys) => (await look(), HANDS.keys(keys));
+  if (WAYLAND) {
+    app.look = async () => {
+      const it = await look();
+      return it && { ...it, at: it.visible && !it.minimized ? where(pid).slice(0, 2) : null };
+    };
+  }
 }

@@ -2,6 +2,7 @@
 //! What a page does comes back as `FromPage`.
 
 use zekktris_desktop::bridge::Word;
+use zekktris_desktop::config::Theme;
 
 /// The main window's page.
 pub trait Page {
@@ -19,6 +20,8 @@ pub trait Page {
     fn look_at_downloads(&self);
     /// What somebody types goes into the page.
     fn focus(&self);
+    /// The website has other colours. An engine that draws the bar gives them to the pages that come from now on.
+    fn theme(&self, _: &Theme) {}
     /// What the server's website stored here is still needed, the sign-in with it. Said every hour.
     fn still_used(&self) {}
     /// The program ends, and nothing comes after this.
@@ -28,8 +31,12 @@ pub trait Page {
 #[cfg(target_os = "macos")]
 mod webkit;
 #[cfg(target_os = "macos")]
-pub use webkit::{ServerPage, Website};
+pub use webkit::{OWN_BAR, ServerPage, Website};
+#[cfg(target_os = "linux")]
+mod cef;
+#[cfg(target_os = "linux")]
+pub use self::cef::{OWN_BAR, OwnPage, ServerPage, Website, ask_for, begin, other_processes, version};
 #[cfg(windows)]
 mod webview2;
 #[cfg(windows)]
-pub use webview2::{ServerPage, Website};
+pub use webview2::{OWN_BAR, ServerPage, Website};

@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { until } from './app.mjs';
+import { linux, until } from './app.mjs';
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const WEBSITE = 'http://localhost:5173';
@@ -101,6 +101,7 @@ try {
   await sam.ask('POST', '/users/@me/channels', { recipientId: kim.id });
 
   if (process.platform === 'win32') run('powershell', ['-NoProfile', '-Command', MOVES]);
+  if (linux) programs.push(await linux.another('Something that moves'));
   const [command, ...given] = process.argv.slice(2);
   const test = run(command, given, {
     at: process.cwd(),

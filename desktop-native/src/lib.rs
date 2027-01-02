@@ -5,6 +5,7 @@
 pub type Ms = u64;
 
 pub mod app;
+pub mod arrive;
 pub mod bridge;
 pub mod config;
 pub mod downloads;

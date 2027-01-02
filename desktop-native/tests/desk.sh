@@ -35,6 +35,10 @@ if [ "$KIND" = x11 ]; then
   until_it_works xdpyinfo
   openbox >> "$LOG" 2>&1 &
   xsetroot -solid '#2d6a4f'
+  # Shows the notifications. A click on one counts as it does on other desktops.
+  mkdir -p "$XDG_CONFIG_HOME/dunst"
+  printf '[global]\nfont = Sans 12\nwidth = 400\nmouse_left_click = do_action, close_current\n' > "$XDG_CONFIG_HOME/dunst/dunstrc"
+  dunst >> "$LOG" 2>&1 &
 else
   export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME
   mkdir -p "$XDG_CONFIG_HOME/xdg-desktop-portal"
@@ -42,6 +46,9 @@ else
   gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
   gsettings set org.gnome.desktop.session idle-delay 0
   gsettings set org.gnome.desktop.notifications show-banners false
+  # As on every Ubuntu: a place for icons beside the clock, and windows that snap to the edges.
+  gsettings set org.gnome.shell enabled-extensions "['$(basename /usr/share/gnome-shell/extensions/*appindicator*)']"
+  gsettings set org.gnome.mutter edge-tiling true
   # "Unsafe" lets a script move the mouse and take pictures, which GNOME lets nobody do otherwise.
   gnome-shell --headless --no-x11 --unsafe-mode --virtual-monitor 1600x900 --virtual-monitor 800x800 --wayland-display wayland-zk >> "$LOG" 2>&1 &
   export WAYLAND_DISPLAY=wayland-zk

@@ -10,19 +10,29 @@ const APP = { origin: SERVER.url, server: SERVER, missing: ['PublicKeyCredential
 
 class PopStateEvent extends Event {}
 
-/** A page with the start script in it, and everything it sends to the program. */
-function open({ origin = SERVER.url, frame = false, colour, share, app } = {}) {
+/** The dot that a canvas has after it was filled. Only the way `#rrggbb` is known here. */
+const canvas = () => {
+  const brush = { fillRect() {}, getImageData: () => ({ data: [1, 3, 5].map((at) => parseInt(brush.fillStyle.slice(at, at + 2), 16)) }) };
+  return { getContext: () => brush };
+};
+
+/** A page with the start script in it, and everything it sends to the program. `colours`: what its style sheet says. */
+function open({ origin = SERVER.url, frame = false, colour, colours = {}, share, app } = {}) {
   const window = Object.assign(new EventTarget(), { PublicKeyCredential: class {}, PushManager: class {} });
   window.top = frame ? {} : window;
   const visited = [];
   const history = { pushState: (_state, _title, to) => visited.push(to) };
   const sent = [];
-  const document = { querySelector: (what) => (colour && what === 'meta[name="theme-color"]' ? { content: colour } : null) };
+  const document = {
+    querySelector: (what) => (colour && what === 'meta[name="theme-color"]' ? { content: colour } : null),
+    createElement: canvas,
+  };
+  const getComputedStyle = () => ({ getPropertyValue: (name) => colours[name] ?? '' });
   const said = [];
   const navigator = { mediaDevices: share && { getDisplayMedia: share } };
-  const names = ['window', 'document', 'location', 'history', 'PopStateEvent', 'navigator', 'alert'];
+  const names = ['window', 'document', 'location', 'history', 'PopStateEvent', 'navigator', 'alert', 'getComputedStyle'];
   const script = Function(...names, `return (${SCRIPT})`)(
-    window, document, { origin }, history, PopStateEvent, navigator, (text) => said.push(text),
+    window, document, { origin }, history, PopStateEvent, navigator, (text) => said.push(text), getComputedStyle,
   );
   script({ ...APP, ...app }, (text) => sent.push(JSON.parse(text)));
   // As bridge.rs writes it.
@@ -60,21 +70,24 @@ test('what the website asks for reaches the program', () => {
   zekktris.setAppIcon({ window: 'data:1', tray: 'data:2', more: 3 });
   zekktris.setAppIcon('data:3');
   zekktris.setAppIcon(undefined);
+  const accents = [null, null];
   assert.deepEqual(sent, [
     { ask: 'call', on: true },
     { ask: 'call', on: false },
     { ask: 'call', on: false },
     { ask: 'servers' },
-    { ask: 'look', window: 'data:1', tray: 'data:2' },
-    { ask: 'look', window: 'data:3' },
-    { ask: 'look' },
+    { ask: 'look', window: 'data:1', tray: 'data:2', accents },
+    { ask: 'look', window: 'data:3', accents },
+    { ask: 'look', accents },
   ]);
 });
 
-test('the bar gets its colour together with the icons', () => {
-  const { zekktris, sent } = open({ colour: '#0a0f1c' });
+test('the bar gets its colours together with the icons', () => {
+  const { zekktris, sent } = open({ colour: '#0a0f1c', colours: { '--accent': '#3dd7ec', '--accent-2': '#00ff0a' } });
   zekktris.setAppIcon({ window: 'data:1', tray: 'data:2' });
-  assert.deepEqual(sent, [{ ask: 'look', window: 'data:1', tray: 'data:2', bar: '#0a0f1c' }]);
+  assert.deepEqual(sent, [
+    { ask: 'look', window: 'data:1', tray: 'data:2', bar: '#0a0f1c', accents: ['#3dd7ec', '#00ff0a'] },
+  ]);
 });
 
 test('a notification goes through the program, and a click on it comes back', async () => {
@@ -250,4 +263,87 @@ test("Apple's menu for the right mouse button is for text only", () => {
   assert.equal(menu(new Element()), false);
   assert.equal(menu(new Element({ inside: ['a[href]'] }), 'a link'), false);
   assert.equal(menu({}, 'some words'), false);
+});
+
+// ── Linux: what a page may share (share.js) ──
+
+/** A page with that script in it. `asked`: what the page has asked Chromium for. `choose`: the program says what was chosen. */
+function sharing({ frame = false, clicked = true } = {}) {
+  class Navigator {
+    getUserMedia() {}
+    webkitGetUserMedia() {}
+  }
+  const asked = [];
+  class MediaDevices {
+    async getUserMedia(wishes) { return asked.push(wishes), 'a stream'; }
+    async getDisplayMedia() { return 'whatever Chromium likes'; }
+  }
+  const navigator = Object.assign(new Navigator(), { mediaDevices: new MediaDevices(), userActivation: { isActive: clicked } });
+  const window = {};
+  window.top = frame ? {} : window;
+  const said = [];
+  const names = ['window', 'navigator', 'Navigator', 'MediaDevices'];
+  const script = Function(...names, `return (${source('engine/cef/share.js')})`)(window, navigator, Navigator, MediaDevices);
+  return { asked, said, navigator, MediaDevices, media: navigator.mediaDevices, choose: script(() => said.push('wants to share')) };
+}
+
+const isRefused = { name: 'NotAllowedError' };
+
+test('a page shares what was chosen in our list, in the size it has asked for', async () => {
+  const { media, asked, said, choose } = sharing();
+  const stream = media.getDisplayMedia({ video: { width: { ideal: 1920, max: 2560 }, height: { ideal: 1080 }, frameRate: 30 }, audio: true });
+  assert.deepEqual([said, asked], [['wants to share'], []]);
+  choose('window:7:0');
+  assert.equal(await stream, 'a stream');
+  const plain = JSON.parse(JSON.stringify(asked));
+  const limits = { maxWidth: 2560, maxHeight: 1080, maxFrameRate: 30 };
+  assert.deepEqual(plain, [{
+    video: { mandatory: { ...limits, chromeMediaSource: 'desktop', chromeMediaSourceId: 'window:7:0' } },
+    audio: { mandatory: { chromeMediaSource: 'desktop' } },
+  }]);
+  // Once: nobody has chosen anything for the next one.
+  choose('screen:1:0');
+  assert.equal(asked.length, 1);
+});
+
+test('without a choice, without a click, in a frame and beside another wish nothing is shared', async () => {
+  const closed = sharing();
+  const stream = closed.media.getDisplayMedia();
+  closed.choose('');
+  await assert.rejects(stream, isRefused);
+
+  const alone = sharing({ clicked: false });
+  await assert.rejects(alone.media.getDisplayMedia(), isRefused);
+  const frame = sharing({ frame: true });
+  await assert.rejects(frame.media.getDisplayMedia(), isRefused);
+  assert.deepEqual([alone.said, frame.said, frame.choose], [[], [], undefined]);
+
+  const twice = sharing();
+  const first = twice.media.getDisplayMedia();
+  await assert.rejects(twice.media.getDisplayMedia(), isRefused);
+  twice.choose('screen:1:0');
+  assert.equal(await first, 'a stream');
+});
+
+test('no page can name a screen or a window itself', async () => {
+  const { media, asked, navigator, MediaDevices } = sharing();
+  const screen = { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: 'screen:1:0' }, optional: [{ chromeMediaSource: 'desktop' }] };
+  await media.getUserMedia({ audio: screen, video: { ...screen, deviceId: 'the camera' } });
+  await MediaDevices.prototype.getUserMedia.call(media, { video: Object.create(screen) });
+  Object.prototype.mandatory = screen.mandatory;
+  try {
+    await media.getUserMedia({ audio: true, video: {} });
+    for (const { audio, video } of asked) for (const wish of [audio, video]) assert.equal(wish?.mandatory ?? wish?.optional, wish === true ? screen.mandatory : undefined);
+  } finally {
+    delete Object.prototype.mandatory;
+  }
+  assert.deepEqual(asked.map(({ video }) => ({ ...video })), [{ deviceId: 'the camera' }, {}, {}]);
+  assert.deepEqual([navigator.getUserMedia, navigator.webkitGetUserMedia], [undefined, undefined]);
+});
+
+test('a microphone and a camera are asked for as before', async () => {
+  const { media, asked } = sharing();
+  await media.getUserMedia({ audio: { echoCancellation: true, deviceId: { exact: 'one' } }, video: false });
+  await media.getUserMedia({ audio: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(asked)), [{ audio: { echoCancellation: true, deviceId: { exact: 'one' } }, video: false }, { audio: true }]);
 });

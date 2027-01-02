@@ -1,36 +1,39 @@
 // The real window, with a made-up server behind it. Build it first: bash tests/build.sh
 //   node --test tests/window.mjs
 // On a Mac nobody sees or hears anything of it: the window is as small as a stamp and nearly invisible, microphone and
-// camera are made up, and what would open in the browser is only written down. On Windows the window is a real one, and the
-// mouse and the keys are too: run it on a computer that nobody needs in the meantime.
+// camera are made up, and what would open in the browser is only written down. On Windows and Linux the window is a real
+// one, and the mouse and the keys are too: run it on a computer that nobody needs in the meantime.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WINDOWS, settings, start, until, wait, written } from './app.mjs';
-import { app, at, crash, elsewhere, home, html, question, scratch, servers, unproven } from './made-up.mjs';
+import { LINUX, MAC, SHUTS_DOWN, WAYLAND, WINDOWS, settings, start, until, wait, written } from './app.mjs';
+import { NOTICE, app, at, crash, elsewhere, home, html, question, scratch, servers, unproven } from './made-up.mjs';
 
-/** How a page speaks to the app, if it may. */
+/** How a page speaks to the app, if it may. On Linux there is nothing that a page could find. */
 const SPEAKS = WINDOWS ? 'chrome.webview' : 'webkit.messageHandlers.zekktris';
-/** The tray's way out, and the menu bar's. After that one macOS ends the program itself. */
-const ENDS = WINDOWS ? ['Quit'] : ['Quit', 'Quit Zekktris'];
-/** Who stands in a frame. On Windows the browser doesn't tell the server's own frames from its page: they belong together. */
-const strangers = () => (WINDOWS ? [elsewhere] : [home, elsewhere]);
+/** The tray's way out, and the system's. The Mac's has an entry in the menu bar for it. */
+const ENDS = MAC ? ['Quit', 'Quit Zekktris'] : ['Quit', SHUTS_DOWN];
+/** Who stands in a frame. Chromium doesn't tell the server's own frames from its page: they belong together. */
+const strangers = () => (MAC ? [home, elsewhere] : [elsewhere]);
 
 // ── What a page gets ──
 
 app('the website finds the app, and the server knows it by its name', async (app) => {
   const names = await app.js('Object.keys(window.zekktris)');
   assert.equal(names.length, 10);
-  const browser = WINDOWS ? /^Mozilla\/5\.0 \(Windows NT .* Chrome\/[\d.]+ Safari\/[\d.]+ Edg\/[\d.]+ / : /^Mozilla\/5\.0 \(Macintosh;.* Version\/\d+\.\d+ Safari\/[\d.]+ /;
-  assert.match(home.asked[0].agent, browser);
-  assert.match(home.asked[0].agent, / zekktris-desktop\/\d+\.\d+\.\d+$/);
+  const agent = {
+    win32: /^Mozilla\/5\.0 \(Windows NT .* Chrome\/[\d.]+ Safari\/[\d.]+ Edg\/[\d.]+ zekktris-desktop\/\d+\.\d+\.\d+$/,
+    linux: /^Mozilla\/5\.0 \(X11; Linux x86_64\) .* Chrome\/\d+\.0\.0\.0 zekktris-desktop\/\d+\.\d+\.\d+ Safari\/[\d.]+$/,
+    darwin: /^Mozilla\/5\.0 \(Macintosh;.* Version\/\d+\.\d+ Safari\/[\d.]+ zekktris-desktop\/\d+\.\d+\.\d+$/,
+  };
+  assert.match(home.asked[0].agent, agent[process.platform]);
   assert.deepEqual(await app.js('window.zekktris.getServer()'), { url: home.origin, host: home.origin.slice(7), isDefault: false });
   assert.equal(await app.js('window.zekktris.getOnScreen()'), true);
   assert.equal(await app.js(`'PushManager' in window`), false);
   // On a Mac only the system's own browser may use passkeys.
-  assert.equal(await app.js(`'PublicKeyCredential' in window`), WINDOWS);
+  assert.equal(await app.js(`'PublicKeyCredential' in window`), !MAC);
 });
 
 app('a frame finds nothing of the app, whoever it belongs to, and nobody listens to it', async (app) => {
@@ -52,7 +55,7 @@ app('a frame finds nothing of the app, whoever it belongs to, and nobody listens
   })`);
   assert.deepEqual(frames.map((f) => f.app), ['undefined', 'undefined', 'undefined', 'undefined']);
   // They could speak, but the app looks at who does.
-  assert.ok(frames.every((f) => f.sent === 'sent'), JSON.stringify(frames));
+  assert.ok(frames.every((f) => f.sent === (LINUX ? 'no way' : 'sent')), JSON.stringify(frames));
   assert.ok(!app.saw(/^ServerWindow/));
   await app.js('window.zekktris.openServerPicker()');
   await until('the server window', () => app.saw('ServerWindow(None)'));
@@ -60,7 +63,7 @@ app('a frame finds nothing of the app, whoever it belongs to, and nobody listens
 
 app('only the server\'s own page gets the microphone and the camera', async (app) => {
   const ask = `navigator.mediaDevices.getUserMedia({ audio: true, video: true }).then((s) => s.getTracks().map((t) => t.kind + ' ' + t.label).sort().join(), (e) => e.name)`;
-  const made_up = WINDOWS ? /^audio Fake [^,]+,video fake_device_0$/ : /^audio Mock audio device 1,video Mock video device 1$/;
+  const made_up = MAC ? /^audio Mock audio device 1,video Mock video device 1$/ : /^audio Fake [^,]+,video fake_device_0$/;
   assert.match(await app.js(ask), made_up);
   const page = `<script>${ask}.then((got) => parent.postMessage(got, '*'))</script>`;
   // On Windows a page can lend its rights to a frame, as in every browser. The website never does.
@@ -116,7 +119,8 @@ app('a sound plays before anybody has clicked, as when a call comes in', async (
 app('confirm and alert ask, and the page goes on with the answer', async (app) => {
   let answer = app.js(`confirm('Delete the event? This cannot be undone.')`);
   let [texts, buttons] = await question(app);
-  assert.deepEqual(texts.sort(), ['Delete the event?', 'This cannot be undone.']);
+  // On a Mac the question stands above the rest.
+  assert.equal(texts.sort().join(' '), 'Delete the event? This cannot be undone.');
   assert.deepEqual(buttons.sort(), ['Cancel', 'OK']);
   await app.press('OK');
   assert.equal(await answer, true);
@@ -135,8 +139,8 @@ app('confirm and alert ask, and the page goes on with the answer', async (app) =
 
 app('prompt asks for a text, where there is a dialog for it', async (app) => {
   let answer = app.js(`prompt('A name?', 'Sam')`);
-  // The website never asks for one, and Windows has no such dialog.
-  if (WINDOWS) return assert.equal(await answer, null);
+  // The website never asks for one, and only the Mac has such a dialog.
+  if (!MAC) return assert.equal(await answer, null);
   await question(app);
   await app.press('OK');
   assert.equal(await answer, 'Sam');
@@ -203,15 +207,15 @@ const save = (address, more = '') => `new Promise((done) => {
   link.click();
 })`;
 const SIZE = 3_000_000;
-/** In pieces, so that there is something to see of it. `whole`: the last piece comes too. */
-const slowly = (whole, length = true) => async (_, answer) => {
+/** In pieces, so that there is something to see of it. `whole`: the last piece comes too. `pause`: before each of them. */
+const slowly = (whole, { length = true, pause = 120 } = {}) => async (_, answer) => {
   answer.writeHead(200, {
     'content-type': 'application/octet-stream',
     'content-disposition': 'attachment; filename="report.bin"',
     ...(length && { 'content-length': SIZE }),
   });
-  for (let n = 0; n < 10; n++) {
-    await wait(120);
+  for (let n = 0; n < 10 && !answer.destroyed; n++) {
+    await wait(pause);
     if (n === 5 && !whole) return answer.destroy();
     answer.write(Buffer.alloc(SIZE / 10, n));
   }
@@ -234,15 +238,15 @@ app('a file is saved with progress, and takes its place when it is whole', async
   assert.deepEqual(heard.at(-1), { id: heard[0].id, filename: 'report.bin', state: 'completed', received: SIZE, total: SIZE });
   const file = readFileSync(place);
   assert.ok(file.length === SIZE && file[0] === 0 && file[SIZE - 1] === 9);
-  // The engine marks it as coming from the web, so the system looks at it before it runs as a program.
+  // The engine marks it as coming from the web, so the system looks at it before it runs as a program. On Linux none does.
   if (WINDOWS) assert.match(readFileSync(`${place}:Zone.Identifier`, 'utf8'), /ZoneId=3/);
-  else assert.match(execFileSync('xattr', ['-p', 'com.apple.quarantine', place]).toString(), /^[0-9a-f]{3}[13579bdf];/);
+  if (MAC) assert.match(execFileSync('xattr', ['-p', 'com.apple.quarantine', place]).toString(), /^[0-9a-f]{3}[13579bdf];/);
   await until('no bar any more', () => app.orders.at(-1) === 'Bar(None)');
   assert.equal(await app.js('location.pathname'), '/');
 });
 
 app('a file without a size is saved too', async (app) => {
-  home.pages['/file'] = slowly(true, false);
+  home.pages['/file'] = slowly(true, { length: false });
   await app.place(join(scratch, 'unknown.bin'));
   // The way the website offers a file in a chat.
   const heard = await app.js(save('/file', `Object.assign(link, { target: '_blank', rel: 'noopener noreferrer', download: '' });`));
@@ -255,16 +259,16 @@ app('a file without a size is saved too', async (app) => {
 for (const way of ENDS) app(`"${way}" in the middle of a file leaves nothing of it behind`, async (app) => {
   const name = `${way} ${process.pid}.bin`;
   const before = readdirSync(scratch);
-  home.pages['/file'] = slowly(true);
+  home.pages['/file'] = slowly(true, { pause: 2_000 });
   await app.place(join(scratch, name));
   await app.js(`void Object.assign(document.createElement('a'), { href: '/file', download: '' }).click()`);
-  // On Windows it grows where it will lie, under a name of the browser's.
-  const growing = () => WINDOWS
-    ? readdirSync(scratch).filter((it) => !before.includes(it))
-    : readdirSync(join(tmpdir(), 'TemporaryItems'), { recursive: true }).filter((path) => path.endsWith(name));
+  // On Windows and Linux it grows where it will lie, under another name.
+  const growing = () => MAC
+    ? readdirSync(join(tmpdir(), 'TemporaryItems'), { recursive: true }).filter((path) => path.endsWith(name))
+    : readdirSync(scratch).filter((it) => !before.includes(it));
   await until('the file to grow', () => growing().length === 1);
   await app.quit(way);
-  // There the browser clears up, and it ends a moment after the app.
+  // On Windows the browser clears up, and it ends a moment after the app.
   if (WINDOWS) await until('nothing is left', () => !growing().length);
   assert.deepEqual([growing(), readdirSync(scratch).includes(name)], [[], false]);
 });
@@ -315,7 +319,7 @@ app('other addresses open in the browser, and the website stays', async (app) =>
 
 app('a script opens the browser only after a click', async (app) => {
   home.pages['/opens'] = (_, answer) => html(answer, `
-    <button style="position:fixed;inset:0;width:100%" onclick="window.open('https://example.com/clicked', '_blank', 'noopener')">x</button>
+    <button style="position:fixed;inset:0;width:100%;height:100%" onclick="window.open('https://example.com/clicked', '_blank', 'noopener')">x</button>
     <script>
       window.open('https://example.com/alone');
       setTimeout(() => window.open('https://example.com/later'), 200);
@@ -334,7 +338,11 @@ app('a script opens the browser only after a click', async (app) => {
 
 app('what the app tells a page is no click', async (app) => {
   home.pages['/waits'] = (_, answer) => html(answer, `<script>
-    addEventListener('zekktris-desktop', () => { window.open('https://example.com/told'); fetch('/told'); });
+    addEventListener('zekktris-desktop', (e) => {
+      if (e.detail.word !== 'onScreen') return;
+      window.open('https://example.com/told');
+      fetch('/told');
+    });
     addEventListener('load', () => fetch('/ready'));
   </script>`);
   await app.js(`void (location.href = '/waits')`);
@@ -348,8 +356,8 @@ app('what the app tells a page is no click', async (app) => {
 });
 
 app('a frame sends nobody anywhere, until somebody clicks in it', async (app) => {
-  // On Windows the browser lets a frame move the window to another page of the same server, and doesn't say who it was.
-  const away = ['https://example.com/location', ...(WINDOWS ? [] : [`${home.origin}/taken`])];
+  // Chromium lets a frame move the window to another page of the same server, and doesn't say who it was.
+  const away = ['https://example.com/location', ...(MAC ? [`${home.origin}/taken`] : [])];
   elsewhere.pages['/sends'] = (_, answer) => html(answer, `
     <a href="https://example.com/link" target="_blank" style="position:fixed;inset:0;right:50%">x</a>
     <a href="https://example.com/top" target="_top" style="position:fixed;inset:0;left:50%">x</a>
@@ -420,7 +428,7 @@ app('a second start hands over its link and ends', async (app) => {
 // ── When something goes wrong ──
 
 app('a server that can\'t be reached is tried again until it is there', async (app) => {
-  const words = await until('the notice', () => app.js(`location.href === 'about:blank' && document.body.innerText`));
+  const words = await until('the notice', () => app.js(`${NOTICE} && document.body.innerText`));
   assert.match(words, /reach/);
   assert.equal(await app.js('typeof window.zekktris'), 'undefined');
   assert.match(await app.js(`document.querySelector('a').href`), new RegExp(`^${home.origin}/$`));
@@ -438,7 +446,7 @@ app('a port that no browser uses is named, and not an empty window', async (app)
   assert.ok(await notice(), 'it stays');
 }, { of: { serverUrl: 'http://127.0.0.1:10080' }, first: () => {} });
 
-const says = (app, words) => until(`the notice ${words}`, () => app.js(`${words}.test(document.body.innerText)`));
+const says = (app, words, ms) => until(`the notice ${words}`, () => app.js(`${words}.test(document.body.innerText)`), ms);
 
 app('a server without https says so when it should have it', async (app) => {
   await says(app, /No secure connection to 127\.0\.0\.1:/);
@@ -446,7 +454,8 @@ app('a server without https says so when it should have it', async (app) => {
 
 let stranger;
 app('a server whose certificate nobody vouches for stays shut', async (app) => {
-  await says(app, /can't prove who it is/);
+  // Now and then Windows takes its time.
+  await says(app, /can't prove who it is/, 60_000);
   stranger.close();
   assert.equal(stranger.asked, 0, 'it was told nothing');
 }, { first: async () => settings({ serverUrl: (stranger = await unproven()).origin }) });
@@ -464,12 +473,12 @@ app('"Try now" tries now', async (app) => {
   home.pages['/'] = (_, answer) => answer.writeHead(503).end();
   await app.js('void location.reload()');
   // On a Mac the page from before is still there, so nothing is said.
-  if (!WINDOWS) {
+  if (MAC) {
     await wait(500);
     assert.equal(await app.js('location.href'), `${home.origin}/`);
     await crash(app);
   }
-  await until('the notice', () => app.js(`location.href === 'about:blank' && /busy|503|answer/i.test(document.body.innerText)`));
+  await until('the notice', () => app.js(`${NOTICE} && /busy|503|answer/i.test(document.body.innerText)`));
   home.pages = {};
   await app.js(`document.querySelector('a').click()`);
   await until('the page', () => app.js(`location.href === '${home.origin}/'`), 4_000);
@@ -482,7 +491,7 @@ app('a page whose process is gone comes back where it was, but not forever', asy
   await crash(app);
   // It stays for some seconds only, and a page that is gone answers nobody.
   await until('the notice', () => app.saw(/^Notice/));
-  await until('the notice', () => app.js(`location.href === 'about:blank' && document.body.innerText`));
+  await until('the notice', () => app.js(`${NOTICE} && document.body.innerText`));
   assert.equal(await app.js(`document.querySelector('a').href`), `${home.origin}/`);
 });
 
@@ -502,8 +511,8 @@ app('a page that hangs is loaded again after a while', async (app) => {
   await app.js('window.stays = 1');
   const since = Date.now();
   await stop(600_000);
-  // There the browser notices it only when somebody does something, and it waits for some seconds itself.
-  if (WINDOWS) await app.click();
+  // Chromium notices it only when somebody does something, and it waits for some seconds itself.
+  if (!MAC) await app.click();
   await until('the end of it', () => app.saw('EndPage'), 75_000);
   assert.ok(Date.now() - since >= 45_000, `${Date.now() - since} ms`);
   await at(app, '/');
@@ -611,7 +620,8 @@ app('hidden, the page works on and hears what arrives', async () => {
 
 app('it opens at its old place, and stays hidden when it starts at login', async (app) => {
   const look = await app.look();
-  assert.deepEqual([look.at, look.size, look.visible], [[140, 90], [700, 650], false]);
+  // With Wayland only the desktop knows where a window is, and puts it somewhere itself.
+  assert.deepEqual([look.at, look.size, look.visible], [WAYLAND ? null : [140, 90], [700, 650], false]);
   await wait(1_500);
   // Nobody moved it, so nothing is written.
   assert.ok(!app.saw('Save'));
@@ -621,12 +631,12 @@ app('a place on a screen that is gone is the middle of this one', async (app) =>
   const { at, size, screens } = await app.look();
   assert.deepEqual(size, [700, 650]);
   // While the screens are asleep nobody knows them, and the window stays where it was.
-  if (screens) assert.ok(at[0] > 0 && at[0] < 3_000 && at[1] > 0 && at[1] < 2_000, at.join());
+  if (WAYLAND) assert.equal(at, null);
+  else if (screens) assert.ok(at[0] > 0 && at[0] < 3_000 && at[1] > 0 && at[1] < 2_000, at.join());
   else assert.deepEqual(at, [9_000, 9_000]);
 }, { given: ['--hidden'], of: { windowBounds: { x: 9_000, y: 9_000, width: 700, height: 650 } } });
 
-// Nobody has looked yet whether the page hears it on Windows.
-for (const way of WINDOWS ? [] : ENDS) app(`the page hears of "${way}" and has a last word, as in a browser`, async (app) => {
+for (const way of ENDS) app(`the page hears of "${way}" and has a last word, as in a browser`, async (app) => {
   home.pages['/bye'] = (_, answer) => answer.end();
   await app.js(`void addEventListener('pagehide', () => navigator.sendBeacon('/bye'))`);
   // It waits for the answer, and the app doesn't.

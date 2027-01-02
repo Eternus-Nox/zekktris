@@ -3,14 +3,16 @@
 //! `bad`), or what the program was told to do (`order`).
 
 use crate::engine::Page;
+#[cfg(target_os = "macos")]
+use crate::frame::dpi::LogicalPosition;
+use crate::frame::dpi::LogicalSize;
+use crate::frame::event_loop::{EventLoopProxy, EventLoopWindowTarget};
+use crate::frame::window::Window;
 use crate::program::{Program, Told};
 use crate::system;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::{env, fs, io, path::PathBuf, process, thread, time::Duration};
-use tao::dpi::{LogicalPosition, LogicalSize};
-use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
-use tao::window::Window;
 use zekktris_desktop::app::{Computer, Do, Event, Window as Seen};
 use zekktris_desktop::idle::Sample;
 use zekktris_desktop::update::{Source, from_hex};
@@ -55,13 +57,18 @@ pub fn open_door(tell: EventLoopProxy<Told>) {
 /// What somebody at this Mac could see of the window.
 const STAMP: (f64, f64) = (120.0, 60.0);
 
-/// A window that is shown is as small as a stamp. One that starts hidden keeps its size, and so does every one on
-/// Windows: there the tests run on a computer that nobody uses.
+/// A window that is shown is as small as a stamp. One that starts hidden keeps its size, and so does every one on Windows
+/// and Linux: there the tests run on a computer that nobody uses.
 pub fn unseen(window: &Window) {
     system::stand_in::believe_in_front(window);
-    if cfg!(windows) || env::args().any(|a| a == "--hidden") {
-        return;
+    #[cfg(target_os = "macos")]
+    if !env::args().any(|a| a == "--hidden") {
+        shrink(window);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn shrink(window: &Window) {
     window.set_min_inner_size(None::<LogicalSize<f64>>);
     window.set_decorations(false);
     window.set_always_on_top(true);
@@ -71,9 +78,10 @@ pub fn unseen(window: &Window) {
 
 /// As large as somebody would have it, but only its upper right corner is on the screen: the lower left one of that.
 fn grow(window: &Window, width: f64, height: f64) {
-    let edge = window.primary_monitor().map_or(820.0, |screen| screen.size().to_logical::<f64>(screen.scale_factor()).height);
     window.set_inner_size(LogicalSize::new(width, height));
-    if cfg!(not(windows)) {
+    #[cfg(target_os = "macos")]
+    {
+        let edge = window.primary_monitor().map_or(820.0, |screen| screen.size().to_logical::<f64>(screen.scale_factor()).height);
         window.set_outer_position(LogicalPosition::new(STAMP.0 - width, edge - STAMP.1));
     }
 }
@@ -122,11 +130,11 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
     };
     let (main, servers) = program.parts();
     let Some(main) = main else { return say(json!({ "id": id, "bad": "there is no window yet" })) };
-    // On Windows one of them really is.
-    let front = servers.filter(|_| cfg!(windows)).map_or(&main.window, |servers| &servers.window);
+    // Except on the Mac one of them really is.
+    let front = servers.filter(|_| cfg!(not(target_os = "macos"))).map_or(&main.window, |servers| &servers.window);
     system::stand_in::say_in_front(front);
-    // On Windows that took the keyboard along, and a question may have it by now.
-    if cfg!(not(windows)) {
+    // Elsewhere that took the keyboard along, and a question may have it by now.
+    if cfg!(target_os = "macos") {
         main.page.focus();
     }
 
@@ -139,7 +147,7 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
     }
     if let Some(to) = text("picture") {
         let to = PathBuf::from(to);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let around = match text("of") {
             Some("tray") => Some(program.the_tray().and_then(system::Tray::drawn)),
             Some("dock") => Some(system::stand_in::dock_icon(&main.window)),
@@ -149,7 +157,7 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
         let done = move |data: Option<Vec<u8>>| {
             answer(data.ok_or("no picture".to_owned()).and_then(|d| fs::write(to, d).map_err(|e| e.to_string())).map(|()| json!(true)));
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         if let Some(around) = around {
             return done(around);
         }
@@ -171,7 +179,12 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
             return say(json!({ "id": id, "is": is }));
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if said["drag"].is_array() {
+        main.page.drag(&paths(&said["drag"]).unwrap_or_default());
+        return say(json!({ "id": id, "is": true }));
+    }
+    #[cfg(target_os = "macos")]
     if let Some(tray) = program.the_tray() {
         let is = match text("can choose") {
             Some(title) => Some(json!(tray.can_choose(title))),

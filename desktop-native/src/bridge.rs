@@ -1,7 +1,7 @@
 //! Between the program and its pages: what the website may ask for, what it is told, and the scripts that carry both.
 //! A page can't give the program a path, a command or an address to open: there is no message for it.
 
-use crate::config::Colour;
+use crate::config::{Colour, Theme, read_colour, read_colours};
 use crate::{downloads, server, trust};
 use serde_json::{Value, json};
 use std::fmt;
@@ -23,14 +23,37 @@ pub enum Ask {
     OnScreen,
     /// Whether the computer is left alone right now.
     Idle,
+    TitleBar(TitleBar),
+}
+
+/// What somebody does with the bar at the top of the window, where the page draws it (bar.js).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleBar {
+    /// Nothing yet: it has just been drawn.
+    IsThere,
+    Minimize,
+    /// Or, if it is maximized, back to the size from before.
+    Maximize,
+    Close,
+    /// Takes the window by this edge.
+    Pull(Edge),
+}
+
+/// The others lie outside of the page, and there the system itself sees what somebody does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    TopLeft,
+    TopRight,
 }
 
 /// How the app looks in the colours of the website's theme.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Look {
     pub icons: Icons,
-    /// Of the bar at the top of the window.
+    /// As in `Theme`. Another version of the website may not have them.
     pub bar: Option<Colour>,
+    pub accents: Option<[Colour; 2]>,
 }
 
 /// The same icon twice: 256 dots wide, and 32.
@@ -68,16 +91,22 @@ pub struct Sender<'a> {
 /// Two icons need a few kilobytes. Nobody needs more than this.
 const LONGEST: usize = 1_000_000;
 
+/// Who it is when the app's own page is in the window. That one has nothing but the bar.
+pub const OWN_PAGE: &str = "about:blank";
+
 /// Reads a message of the website. Anything from elsewhere, too long or unknown is dropped.
 pub fn asked(text: &str, from: &Sender, server: &str) -> Option<Ask> {
-    if !from.main_frame || !trust::same_origin(from.origin, server) {
-        return None;
-    }
-    let message = read(text)?;
+    let ask = read(text).filter(|_| from.main_frame).and_then(|message| ask(&message))?;
+    let is_own = from.origin == OWN_PAGE && matches!(ask, Ask::TitleBar(_));
+    (is_own || trust::same_origin(from.origin, server)).then_some(ask)
+}
+
+fn ask(message: &Value) -> Option<Ask> {
     Some(match message["ask"].as_str()? {
         "look" => Ask::Look(Look {
             icons: Icons { window: png(&message["window"]), tray: png(&message["tray"]) },
-            bar: message["bar"].as_str().and_then(Colour::read),
+            bar: read_colour(&message["bar"]),
+            accents: read_colours(&message["accents"]),
         }),
         "notify" => Ask::Notify(Note {
             key: key(&message["key"])?,
@@ -91,6 +120,16 @@ pub fn asked(text: &str, from: &Sender, server: &str) -> Option<Ask> {
         "servers" => Ask::Servers,
         "onScreen" => Ask::OnScreen,
         "idle" => Ask::Idle,
+        "maximized" => Ask::TitleBar(TitleBar::IsThere),
+        "minimize" => Ask::TitleBar(TitleBar::Minimize),
+        "maximize" => Ask::TitleBar(TitleBar::Maximize),
+        "close" => Ask::TitleBar(TitleBar::Close),
+        "pull" => Ask::TitleBar(TitleBar::Pull(match message["edge"].as_str()? {
+            "top" => Edge::Top,
+            "top-left" => Edge::TopLeft,
+            "top-right" => Edge::TopRight,
+            _ => return None,
+        })),
         _ => return None,
     })
 }
@@ -119,7 +158,7 @@ fn png(value: &Value) -> Option<Png> {
     (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && fits(number(16)?) && fits(number(20)?)).then_some(Png(bytes))
 }
 
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub fn base64(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
     let (mut rest, mut bits) = (0_u32, 0);
     for letter in text.trim_end_matches('=').bytes() {
@@ -153,6 +192,8 @@ pub enum Word {
     Go(String),
     /// Somebody has clicked the notification with this key.
     Clicked(String),
+    /// For the bar: the button in its middle leads back then.
+    Maximized(bool),
 }
 
 impl Word {
@@ -169,6 +210,7 @@ impl Word {
             }
             Word::Go(route) => ("go", json!(route)),
             Word::Clicked(key) => ("clicked", json!(key)),
+            Word::Maximized(is) => ("maximized", json!(is)),
         };
         json!({ "word": word, "value": value })
     }
@@ -194,6 +236,8 @@ pub struct Engine {
     pub plain_http_for_text_only: bool,
     /// With a screen or a window it can share what that one plays. In its own picker somebody chooses both.
     pub shares_sound: bool,
+    /// The page lies over the upper edge of the window, by which people make it larger. So its bar has grips for that.
+    pub grips: bool,
 }
 
 /// For an engine whose own menu for the right mouse button can't be changed from outside the page.
@@ -208,6 +252,21 @@ pub fn start_script(server: &str, engine: &Engine) -> String {
         "sharesSound": engine.shares_sound,
     });
     format!("({})({app}, {});", include_str!("page.js"), engine.send)
+}
+
+/// The buttons in the bar of a window.
+pub const ALL: &[&str] = &["minimize", "maximize", "close"];
+pub const ONLY_CLOSE: &[&str] = &["close"];
+
+/// Draws the bar at the top of a page. For a system whose own bar can't look like the app.
+pub fn bar_script(buttons: &[&str], theme: &Theme, engine: &Engine) -> String {
+    let look = json!({ "buttons": buttons, "grips": engine.grips, "theme": theme.css() });
+    format!("({})({look}, {});", include_str!("bar.js"), engine.send)
+}
+
+/// For a page that has its bar already, and no colours of its own yet.
+pub fn theme_script(theme: &Theme) -> String {
+    format!("if (window.top === window) {}", event(json!({ "word": "theme", "value": theme.css() })))
 }
 
 /// What the small window asks for, in which somebody chooses a server. It is the app's own page, and the only one that
@@ -271,6 +330,7 @@ mod tests {
         missing: &["PublicKeyCredential"],
         plain_http_for_text_only: true,
         shares_sound: false,
+        grips: false,
     };
 
     fn from_server(text: &str) -> Option<Ask> {
@@ -278,18 +338,19 @@ mod tests {
     }
 
     #[test]
-    fn the_website_can_ask_for_eight_things() {
+    fn the_website_can_ask_for_nine_things() {
         assert_eq!(from_server(r#"{"ask":"call","on":true}"#), Some(Ask::Call(true)));
         assert_eq!(from_server(r#"{"ask":"call","on":false}"#), Some(Ask::Call(false)));
         assert_eq!(from_server(r#"{"ask":"picks","on":true}"#), Some(Ask::Picks(true)));
         assert_eq!(from_server(r#"{"ask":"servers"}"#), Some(Ask::Servers));
         assert_eq!(from_server(r#"{"ask":"onScreen"}"#), Some(Ask::OnScreen));
         assert_eq!(from_server(r#"{"ask":"idle"}"#), Some(Ask::Idle));
-        let look = json!({ "ask": "look", "window": PNG, "bar": "#0a0f1c" }).to_string();
-        let Some(Ask::Look(Look { icons: Icons { window: Some(window), tray: None }, bar })) = from_server(&look) else {
+        assert_eq!(from_server(r#"{"ask":"maximize"}"#), Some(Ask::TitleBar(TitleBar::Maximize)));
+        let look = json!({ "ask": "look", "window": PNG, "bar": "#0a0f1c", "accents": ["#000001", "#000002"] }).to_string();
+        let Some(Ask::Look(Look { icons: Icons { window: Some(window), tray: None }, bar, accents })) = from_server(&look) else {
             panic!("{look}")
         };
-        assert_eq!(bar, Some(Colour(0x0a, 0x0f, 0x1c)));
+        assert_eq!((bar, accents), (Some(Colour(0x0a, 0x0f, 0x1c)), Some([Colour(0, 0, 1), Colour(0, 0, 2)])));
         assert_eq!((window.0.len(), &window.0[..4], &window.0[65..]), (70, &b"\x89PNG"[..], &b"D\xaeB`\x82"[..]));
     }
 
@@ -313,8 +374,8 @@ mod tests {
     #[test]
     fn only_a_small_picture_is_an_icon() {
         let icon = |address: &str| {
-            let look = json!({ "ask": "look", "window": address, "tray": 3, "bar": "red" }).to_string();
-            let Some(Ask::Look(Look { icons, bar: None })) = from_server(&look) else { panic!("{address}") };
+            let look = json!({ "ask": "look", "window": address, "tray": 3, "bar": "red", "accents": ["#000000"] }).to_string();
+            let Some(Ask::Look(Look { icons, bar: None, accents: None })) = from_server(&look) else { panic!("{address}") };
             assert_eq!(icons.tray, None);
             icons.window.is_some()
         };
@@ -346,6 +407,8 @@ mod tests {
             r#"{"ask":"call"}"#,
             r#"{"ask":"call","on":"yes"}"#,
             r#"{"ask":"picks"}"#,
+            r#"{"ask":"pull"}"#,
+            r#"{"ask":"pull","edge":"left"}"#,
             r#"{"ask":1}"#,
             r#"["call"]"#,
             r#"{"ask":"servers""#,
@@ -369,6 +432,32 @@ mod tests {
         ] {
             assert_eq!(asked(servers, &Sender { origin, main_frame }, SERVER), None, "{origin} {main_frame}");
         }
+    }
+
+    #[test]
+    fn the_apps_own_page_can_use_the_bar_and_nothing_else() {
+        let own = |text, main_frame| asked(text, &Sender { origin: OWN_PAGE, main_frame }, SERVER);
+        for (text, is) in [
+            (r#"{"ask":"maximized"}"#, TitleBar::IsThere),
+            (r#"{"ask":"minimize"}"#, TitleBar::Minimize),
+            (r#"{"ask":"close"}"#, TitleBar::Close),
+            (r#"{"ask":"pull","edge":"top"}"#, TitleBar::Pull(Edge::Top)),
+            (r#"{"ask":"pull","edge":"top-left"}"#, TitleBar::Pull(Edge::TopLeft)),
+            (r#"{"ask":"pull","edge":"top-right"}"#, TitleBar::Pull(Edge::TopRight)),
+        ] {
+            assert_eq!([own(text, true), from_server(text), own(text, false)], [Some(Ask::TitleBar(is)), Some(Ask::TitleBar(is)), None], "{text}");
+        }
+        for text in [r#"{"ask":"servers"}"#, r#"{"ask":"call","on":true}"#, r#"{"ask":"notify","key":"1","title":"","body":""}"#] {
+            assert_eq!(own(text, true), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_bar_has_its_buttons_and_the_last_colours() {
+        let script = bar_script(ONLY_CLOSE, &Theme::BUILT_IN, &ENGINE);
+        let given = r##"({"buttons":["close"],"grips":false,"theme":"--c-bg-0: 10 15 28; --accent: #3dd7ec; --accent-2: #9d7bff"}, (text) => window.send(text));"##;
+        assert!(script.ends_with(given), "{script}");
+        assert!(theme_script(&Theme::BUILT_IN).contains(r#"{"value":"--c-bg-0: 10 15 28; "#));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! lies in the folder with the same name.
 
 mod computer;
+mod drawn;
 mod login;
 mod notes;
 mod pictures;
@@ -27,14 +28,16 @@ use std::{env, ptr, thread};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event_loop::EventLoop;
 use tao::monitor::MonitorHandle;
-use tao::platform::windows::{IconExtWindows, MonitorHandleExtWindows, WindowExtWindows};
-use tao::window::{Icon, Theme, Window};
+use tao::platform::windows::{IconExtWindows, MonitorHandleExtWindows, WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
 use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
 use webview2_com::take_pwstr;
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{ISpellCheckerFactory, SpellCheckerFactory};
-use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, ReadFile, SECURITY_IDENTIFICATION};
@@ -47,16 +50,18 @@ use windows::Win32::System::Pipes::{
     PeekNamedPipe,
 };
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, SetFocus, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
-    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
+    DefSubclassProc, FOS_FORCEFILESYSTEM, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+    SIGDN_FILESYSPATH, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR, w};
 use zekktris_desktop::app::Start;
-use zekktris_desktop::config::{Colour, Point, Screen, Size};
+use zekktris_desktop::bridge::Edge;
+use zekktris_desktop::config::{Colour, Point, Screen, Size, Theme};
 use zekktris_desktop::menu::Choice;
 use zekktris_desktop::once::{self, LONGEST, PATIENCE};
 use zekktris_desktop::server::{LONGEST_REPLY, NoReply, Reply};
@@ -82,6 +87,12 @@ pub fn data_folder() -> PathBuf {
     // Where this isn't allowed the program forgets its settings, but it runs.
     let _ = fs::create_dir_all(&folder);
     folder
+}
+
+/// The folder of the app of Electron, which people had before this one. A test build is nobody's heir.
+pub fn before_this_one() -> Option<PathBuf> {
+    let all = env::var_os("APPDATA").filter(|_| id() == "com.zekktris.desktop")?;
+    Some(PathBuf::from(all).join("zekktris-desktop"))
 }
 
 type Procedure = extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -154,6 +165,7 @@ pub fn no_web_view<T>(error: wry::Error) -> T {
 pub fn prepare<T>(_: &mut EventLoop<T>, _: &Start) {
     // SAFETY: hands over a text. Without it Windows makes up an id from the place of the program.
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(id())) };
+    taskbar::offer_the_window();
 }
 
 pub fn handle(window: &Window) -> HWND {
@@ -163,36 +175,186 @@ pub fn handle(window: &Window) -> HWND {
 /// Windows has no menu bar for all programs. The window of this one has none either: its keys do what stands there.
 pub fn menu_bar(_: impl Fn(Choice) + 'static) {}
 
-/// The colour of its bar, and the icons: without them Windows shows a blank sheet. The website brings its own later.
-pub fn dress(window: &Window, bar: Colour) {
+/// Without the bar of Windows: the page draws one (bar.js). Shadow and edges stay, and so does everything Windows does with
+/// a window that somebody moves.
+pub fn framed(window: WindowBuilder) -> WindowBuilder {
+    window.with_decorations(false).with_undecorated_shadow(true)
+}
+
+/// Always in front of the big window, and without a button of its own in the taskbar.
+pub fn dialog_of(big: Option<&Window>, dialog: WindowBuilder) -> WindowBuilder {
+    match big {
+        Some(big) => dialog.with_owner_window(handle(big).0 as isize),
+        None => dialog,
+    }
+}
+
+/// While its dialog is open the big window takes neither clicks nor keys.
+pub fn waits(big: &Window, is: bool) {
+    big.set_enable(!is);
+}
+
+/// Its colours, and the icons: without them Windows shows a blank sheet. The website brings its own later.
+pub fn dress(window: &Window, theme: &Theme) {
     let dots = |size: f64| (size * window.scale_factor()) as u32;
     // Number 1 in the exe: build.rs.
     let icon = |size| Icon::from_resource(1, Some(PhysicalSize::new(dots(size), dots(size)))).ok();
     window.set_window_icon(icon(16.0));
     window.set_taskbar_icon(icon(32.0));
-    colour_the_bar(window, bar);
+    colour(window, theme);
+    let window = handle(window);
+    fit_the_menu(window);
+    // SAFETY: `sized` is there as long as the program, and it gets nothing but numbers.
+    let _ = unsafe { SetWindowSubclass(window, Some(sized), 1, 0) };
 }
 
-/// Windows 11 takes any colour. Windows 10 doesn't know it, and its bar is at least dark, as all themes of the website are.
-pub fn colour_the_bar(window: &Window, Colour(red, green, blue): Colour) {
-    window.set_theme(Some(Theme::Dark));
-    let colour = COLORREF(u32::from_le_bytes([red, green, blue, 0]));
-    // SAFETY: hands over one number.
-    let _ = unsafe { DwmSetWindowAttribute(handle(window), DWMWA_CAPTION_COLOR, (&raw const colour).cast(), size_of_val(&colour) as u32) };
+/// Hears that a window has another size, or that its screen shows everything larger or smaller now.
+unsafe extern "system" fn sized(window: HWND, message: u32, one: WPARAM, two: LPARAM, _: usize, _: usize) -> LRESULT {
+    if message == WM_SIZE {
+        fit_the_menu(window);
+    }
+    // SAFETY: passes on what came. With this one comes a pointer to a rectangle, and it is good until the answer.
+    unsafe {
+        let belongs = (message == WM_DPICHANGED).then(|| *(two.0 as *const RECT));
+        let answer = DefSubclassProc(window, message, one, two);
+        if let Some(place) = belongs {
+            keep_its_size(window, place);
+        }
+        answer
+    }
+}
+
+/// Windows says where a window belongs on a screen with another scale. Before Windows 11 tao goes its own way and forgets
+/// the frame that nobody sees: with each change, and on the way to another screen, the window would get smaller.
+fn keep_its_size(window: HWND, place: RECT) {
+    // SAFETY: asks about the window, and moves it.
+    unsafe {
+        // Without a caption it fills the whole screen.
+        let has_a_size = WINDOW_STYLE(GetWindowLongW(window, GWL_STYLE) as u32).contains(WS_CAPTION);
+        if has_a_size && !IsZoomed(window).as_bool() && !IsIconic(window).as_bool() {
+            let (wide, high) = (place.right - place.left, place.bottom - place.top);
+            let _ = SetWindowPos(window, None, place.left, place.top, wide, high, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// What its menu offers has to fit how large a window is. Where Windows draws the bar, it sees to that by itself.
+fn fit_the_menu(window: HWND) {
+    // SAFETY: asks about the window, and changes entries of its own menu.
+    unsafe {
+        let style = WINDOW_STYLE(GetWindowLongW(window, GWL_STYLE) as u32);
+        let can_be_sized = style.contains(WS_THICKFRAME);
+        let (is_large, can_be_large) = (IsZoomed(window).as_bool(), style.contains(WS_MAXIMIZEBOX));
+        let menu = GetSystemMenu(window, false);
+        for (entry, is_there) in [
+            (SC_RESTORE, is_large),
+            (SC_MOVE, !is_large),
+            (SC_SIZE, can_be_sized && !is_large),
+            (SC_MINIMIZE, style.contains(WS_MINIMIZEBOX)),
+            (SC_MAXIMIZE, can_be_large && !is_large),
+        ] {
+            let _ = EnableMenuItem(menu, entry, if is_there { MF_ENABLED } else { MF_GRAYED });
+        }
+        // In bold: what a double click on the bar does.
+        let usual = if is_large { SC_RESTORE } else if can_be_large { SC_MAXIMIZE } else { SC_CLOSE };
+        let _ = SetMenuDefaultItem(menu, usual, 0);
+    }
+}
+
+thread_local! {
+    /// The questions have it as well.
+    static BAR: Cell<Colour> = const { Cell::new(Theme::BUILT_IN.bar) };
+}
+
+pub fn colour(window: &Window, theme: &Theme) {
+    BAR.set(theme.bar);
+    paint(handle(window), theme.bar);
+}
+
+/// What Windows itself draws: the thin line around a window, and the bar of a question. Windows 11 takes any colour.
+/// Windows 10 doesn't know that, and its bar is at least dark, as all themes of the website are.
+fn paint(window: HWND, Colour(red, green, blue): Colour) {
+    if has_strong_contrasts() {
+        return;
+    }
+    let is = |what: DWMWINDOWATTRIBUTE, number: u32| {
+        // SAFETY: hands over one number.
+        let _ = unsafe { DwmSetWindowAttribute(window, what, (&raw const number).cast(), size_of::<u32>() as u32) };
+    };
+    let colour = u32::from_le_bytes([red, green, blue, 0]);
+    is(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+    is(DWMWA_CAPTION_COLOR, colour);
+    is(DWMWA_BORDER_COLOR, colour);
+}
+
+/// Whoever has set Windows to high contrast has chosen all colours for themselves.
+fn has_strong_contrasts() -> bool {
+    let mut is = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    // SAFETY: fills in what says how large it is.
+    let read = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, is.cbSize, Some((&raw mut is).cast()), Default::default()) };
+    read.is_ok() && is.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+/// Somebody holds the window by its upper edge, and it follows the mouse until they let go.
+pub fn pull(window: &Window, edge: Edge) {
+    // The word of the page takes a moment. Whoever has let go by now would drag the window along until the next click.
+    // SAFETY: asks about two keys.
+    let held = [VK_LBUTTON, VK_RBUTTON].iter().any(|button| unsafe { GetAsyncKeyState(button.0.into()) } < 0);
+    if held {
+        let _ = window.drag_resize_window(match edge {
+            Edge::Top => ResizeDirection::North,
+            Edge::TopLeft => ResizeDirection::NorthWest,
+            Edge::TopRight => ResizeDirection::NorthEast,
+        });
+    }
+}
+
+thread_local! {
+    /// The title of the window, for as long as it shows none (`leave_out`).
+    static TITLE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub fn show_title(window: &Window, title: &str) {
+    TITLE.with_borrow_mut(|later| match later {
+        Some(later) => title.clone_into(later),
+        None => window.set_title(title),
+    });
 }
 
 /// While somebody chooses what to share, the browser takes a picture of every window again and again, and closes that
 /// list only when the last one is done. A window of this program is done only when the browser helps to paint it, so
-/// both could wait for each other, for ever.
+/// both could wait for each other, for ever. One without a title doesn't come into the list.
 pub fn leave_out(window: &Window, is: bool) {
-    window.set_content_protection(is);
+    if is {
+        TITLE.set(Some(window.title()));
+        window.set_title("");
+    } else if let Some(title) = TITLE.take() {
+        window.set_title(&title);
+    }
 }
 
-/// Brings a window that is shown to the front, and the keyboard to it. Windows allows it to whoever was used last, and
-/// to those it names (`Door::say`).
+/// Brings a window that is shown to the front, and the keyboard to it or to the question that hangs on it. Windows allows
+/// it to whoever was used last, and to those it names (`Door::say`).
 pub fn come_forward(window: &Window) {
     // SAFETY: asks for a window of this program.
-    let _ = unsafe { SetForegroundWindow(handle(window)) };
+    let _ = unsafe { SetForegroundWindow(GetLastActivePopup(handle(window))) };
+}
+
+/// Gives the keyboard to the window, and by that to its page: wry passes it on. Windows has done so already, but a page that
+/// still waited for an answer never heard of it, and then not even a click into it helps.
+pub fn give_the_keyboard(window: HWND) {
+    // SAFETY: asks for a window of this program, on its own thread.
+    unsafe {
+        if GetForegroundWindow() == window {
+            let _ = SetFocus(Some(window));
+        }
+    }
+}
+
+/// Whether the keyboard may go into the window. Otherwise it belongs to what hangs on it.
+pub fn is_free(window: HWND) -> bool {
+    // SAFETY: asks about a window of this program.
+    unsafe { IsWindowEnabled(window) }.as_bool()
 }
 
 /// A hidden window may go on filling the screen: nothing of it stays behind.
@@ -203,51 +365,88 @@ pub fn leaves_the_full_screen_first(_: &Window) -> bool {
 /// Places are counted in dots here: between two screens of different scales nothing else is without doubt.
 pub fn screen(of: MonitorHandle) -> Screen {
     let (room, scale) = (room(&of), of.scale_factor());
-    let (wide, high) = frame(scale);
     let long = |dots: i32| f64::from(dots) / scale;
     Screen {
         at: Point { x: room.left.into(), y: room.top.into() },
-        size: Size { width: long(room.right - room.left - wide), height: long(room.bottom - room.top - high) },
+        size: Size { width: long(room.right - room.left), height: long(room.bottom - room.top) },
         scale,
     }
 }
 
 /// A screen without its taskbar, in dots.
 fn room(screen: &MonitorHandle) -> RECT {
-    let (at, size) = (screen.position(), screen.size());
-    let all = RECT { left: at.x, top: at.y, right: at.x + size.width as i32, bottom: at.y + size.height as i32 };
     let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     // SAFETY: fills in a value that says itself how large it is.
     let known = unsafe { GetMonitorInfoW(HMONITOR(screen.hmonitor() as *mut c_void), &mut about) };
-    if known.as_bool() { about.rcWork } else { all }
+    if known.as_bool() { about.rcWork } else { rect(screen.position(), screen.size()) }
 }
 
-/// How much wider and higher a window is than what is in it, in dots.
-fn frame(scale: f64) -> (i32, i32) {
-    let mut around = RECT::default();
-    // SAFETY: makes a rectangle larger.
-    let _ = unsafe { AdjustWindowRectExForDpi(&mut around, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), (scale * 96.0) as u32) };
-    (around.right - around.left, around.bottom - around.top)
+fn rect(at: PhysicalPosition<i32>, size: PhysicalSize<u32>) -> RECT {
+    RECT { left: at.x, top: at.y, right: at.x + size.width as i32, bottom: at.y + size.height as i32 }
 }
 
-pub fn put_at(window: &Window, at: Point) {
-    window.set_outer_position(PhysicalPosition::new(at.x as i32, at.y as i32));
-}
-
+/// A window has edges that nobody sees, to take it by. They don't count: its place is where its page begins.
 pub fn place_of(window: &Window) -> Option<Point> {
-    let at = window.outer_position().ok()?;
+    let at = window.inner_position().ok()?;
     Some(Point { x: at.x.into(), y: at.y.into() })
 }
 
-/// Where a window goes that has no place of its own.
-pub fn put_in_the_middle(window: &Window) {
-    let Some(screen) = window.current_monitor() else { return };
-    let (room, size) = (room(&screen), window.outer_size());
-    let middle = |from: i32, to: i32, long: u32| from + (to - from - long as i32).max(0) / 2;
-    window.set_outer_position(PhysicalPosition::new(
-        middle(room.left, room.right, size.width),
-        middle(room.top, room.bottom, size.height),
-    ));
+pub fn put_at(window: &Window, at: Point) {
+    // Twice: on a screen of another scale the edges are wider or narrower, and only there is it known how much.
+    for _ in 0..2 {
+        if let (Ok(window_at), Ok(page_at)) = (window.outer_position(), window.inner_position()) {
+            let (left, top) = (page_at.x - window_at.x, page_at.y - window_at.y);
+            window.set_outer_position(PhysicalPosition::new(at.x as i32 - left, at.y as i32 - top));
+        }
+    }
+}
+
+/// Where a window goes that has no place of its own: in front of the one it belongs to, or into the middle of the screen.
+pub fn put_in_the_middle(window: &Window, big: Option<&Window>) {
+    let Some(screen) = big.unwrap_or(window).current_monitor() else { return };
+    let room = room(&screen);
+    let of = big.and_then(|big| Some(rect(big.inner_position().ok()?, big.inner_size()))).unwrap_or(room);
+    let PhysicalSize { width, height } = window.inner_size().cast::<i32>();
+    // All of it on the screen, even if the big window reaches beyond that.
+    let x = ((of.left + of.right - width) / 2).min(room.right - width).max(room.left);
+    let y = ((of.top + of.bottom - height) / 2).min(room.bottom - height).max(room.top);
+    put_at(window, Point { x: x.into(), y: y.into() });
+}
+
+pub fn hide(window: HWND) {
+    // SAFETY: for a window of this program.
+    let _ = unsafe { ShowWindow(window, SW_HIDE) };
+}
+
+/// Goes on with what comes in until something is done, for a second at most. Only for the end of the program: nothing else
+/// may wait.
+pub fn go_on_until(done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(1);
+    let is_over = || done() || Instant::now() >= end;
+    // Nothing is painted any more: tao would ask for it again and again.
+    let (wait_for, take) = (QS_ALLINPUT & !QS_PAINT, PM_REMOVE | PM_QS_INPUT | PM_QS_POSTMESSAGE | PM_QS_SENDMESSAGE);
+    let mut message = MSG::default();
+    while !is_over() {
+        // SAFETY: what every program with a window does: each message goes to the window it is for.
+        unsafe {
+            MsgWaitForMultipleObjects(None, false, 50, wait_for);
+            while !is_over() && PeekMessageW(&mut message, None, 0, 0, take).as_bool() {
+                if !belongs_to_tao(message.hwnd) {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+}
+
+/// Whether tao hears in this window that its loop has to go on. When Windows shuts down the loop is over by now, and tao
+/// can't bear to hear of it again.
+fn belongs_to_tao(window: HWND) -> bool {
+    let mut name = [0; 40];
+    // SAFETY: fills in the name of a window's kind.
+    let length = unsafe { GetClassNameW(window, &mut name) };
+    String::from_utf16_lossy(&name[..length as usize]) == "Tao Thread Event Target"
 }
 
 /// The size of what is inside.
@@ -316,23 +515,37 @@ extern "system" fn ring(window: HWND, message: u32, id: WPARAM, more: LPARAM) ->
     LRESULT(0)
 }
 
-/// `alert()` of the page.
+/// What the app itself has to say.
 pub fn say(window: HWND, text: &str, done: impl FnOnce() + 'static) {
-    question(window, text, TDCBF_OK_BUTTON, |_| done());
+    question(window, split(text), TDCBF_OK_BUTTON, |_| done());
+}
+
+pub fn ask(window: HWND, text: &str, done: impl FnOnce(bool) + 'static) {
+    question(window, split(text), TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON, done);
+}
+
+/// `alert()` of the page. As in the Electron app, its words have no heading.
+pub fn page_says(window: HWND, text: &str, done: impl FnOnce() + 'static) {
+    question(window, ("", text), TDCBF_OK_BUTTON, |_| done());
 }
 
 /// `confirm()` of the page.
-pub fn ask(window: HWND, text: &str, done: impl FnOnce(bool) + 'static) {
-    question(window, text, TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON, done);
+pub fn page_asks(window: HWND, text: &str, done: impl FnOnce(bool) + 'static) {
+    question(window, ("", text), TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON, done);
 }
 
-fn question(window: HWND, text: &str, buttons: TASKDIALOG_COMMON_BUTTON_FLAGS, done: impl FnOnce(bool) + 'static) {
+fn question(
+    window: HWND,
+    (heading, text): (&str, &str),
+    buttons: TASKDIALOG_COMMON_BUTTON_FLAGS,
+    done: impl FnOnce(bool) + 'static,
+) {
     // The dialog grows with its text, and a page can write without end.
     let text: String = text.chars().take(2_000).collect();
-    let (question, rest) = split(&text);
     #[cfg(feature = "stand-in")]
-    stand_in::says(&[question, rest]);
-    let (window, question, rest) = (window.0 as isize, HSTRING::from(question), HSTRING::from(rest));
+    stand_in::says(&[heading, &text]);
+    let (window, heading, text) = (window.0 as isize, HSTRING::from(heading), HSTRING::from(text));
+    let Colour(red, green, blue) = BAR.get();
     let show = move || {
         let dialog = TASKDIALOGCONFIG {
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
@@ -341,8 +554,10 @@ fn question(window: HWND, text: &str, buttons: TASKDIALOG_COMMON_BUTTON_FLAGS, d
             dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
             dwCommonButtons: buttons,
             pszWindowTitle: w!("Zekktris"),
-            pszMainInstruction: PCWSTR(question.as_ptr()),
-            pszContent: if rest.is_empty() { PCWSTR::null() } else { PCWSTR(rest.as_ptr()) },
+            pszMainInstruction: unless_empty(&heading),
+            pszContent: unless_empty(&text),
+            pfCallback: Some(question_is_there),
+            lpCallbackData: i32::from_le_bytes([red, green, blue, 0]) as isize,
             ..Default::default()
         };
         let mut pressed = 0;
@@ -351,6 +566,20 @@ fn question(window: HWND, text: &str, buttons: TASKDIALOG_COMMON_BUTTON_FLAGS, d
         shown.is_ok() && pressed == IDOK.0
     };
     in_turn(show, done);
+}
+
+/// An empty text would leave room for itself.
+fn unless_empty(text: &HSTRING) -> PCWSTR {
+    if text.is_empty() { PCWSTR::null() } else { PCWSTR(text.as_ptr()) }
+}
+
+/// Hears what happens to a question. `bar`: the colour of its bar.
+unsafe extern "system" fn question_is_there(question: HWND, what: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, bar: isize) -> HRESULT {
+    if what == TDN_CREATED {
+        let [red, green, blue, _] = (bar as i32).to_le_bytes();
+        paint(question, Colour(red, green, blue));
+    }
+    S_OK
 }
 
 /// Takes away the question or the dialog that hangs on the window, and those that wait for it. The answer is "no".
@@ -366,9 +595,18 @@ fn close(dialog: HWND) -> bool {
     unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
+/// The dialog of Windows that hangs on this window, or on another dialog there. The window for the server isn't one.
 fn dialog_on(window: HWND) -> Option<HWND> {
-    // SAFETY: asks about a window of this program. Without a dialog the answer is the window itself.
-    unsafe { GetWindow(window, GW_ENABLEDPOPUP) }.ok().filter(|dialog| *dialog != window)
+    let mut dialog = None;
+    loop {
+        // SAFETY: asks for one dialog after the other. If one goes meanwhile, the search ends there.
+        dialog = Some(unsafe { FindWindowExW(None, dialog, w!("#32770"), None) }.ok()?);
+        // SAFETY: asks about this one.
+        let hangs = |it| unsafe { GetAncestor(it, GA_ROOTOWNER) == window && IsWindowEnabled(it).as_bool() };
+        if dialog.is_some_and(hangs) {
+            return dialog;
+        }
+    }
 }
 
 /// "Save as". `place` is what it suggests. `None`: they changed their mind.
@@ -699,6 +937,10 @@ pub mod stand_in {
             "Shift" => VK_SHIFT,
             "Esc" => VK_ESCAPE,
             "Enter" => VK_RETURN,
+            "Win" => VK_LWIN,
+            "Space" => VK_SPACE,
+            "Left" => VK_LEFT,
+            "Up" => VK_UP,
             "Down" => VK_DOWN,
             "Plus" => VK_OEM_PLUS,
             "Minus" => VK_OEM_MINUS,
@@ -725,7 +967,9 @@ pub mod stand_in {
     /// What the question on the window says, and its buttons.
     pub fn question(window: &Window) -> Option<(Vec<String>, Vec<String>)> {
         let buttons = inside(dialog_on(handle(window))?, "Button").into_iter().map(|(_, title)| title);
-        Some((SAYS.with_borrow(Vec::clone), buttons.filter(|title| !title.is_empty()).collect()))
+        let buttons: Vec<_> = buttons.filter(|title| !title.is_empty()).collect();
+        // It has none for a moment.
+        (!buttons.is_empty()).then(|| (SAYS.with_borrow(Vec::clone), buttons))
     }
 
     pub fn press(window: &Window, title: &str) -> bool {
@@ -912,15 +1156,5 @@ mod tests {
         }
         let next = || told.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!([next(), next()], [0, 0]);
-    }
-
-    // ── The window ──
-
-    #[test]
-    fn a_window_is_larger_than_what_is_in_it() {
-        let (wide, high) = frame(1.0);
-        assert!((1..40).contains(&wide) && (20..80).contains(&high), "{wide} {high}");
-        let (_, larger) = frame(1.5);
-        assert!(larger > high);
     }
 }

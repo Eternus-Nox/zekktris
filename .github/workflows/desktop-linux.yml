@@ -1,5 +1,5 @@
-# Tries on one of GitHub's Ubuntu computers whether Zekktris can make calls on Linux with Chromium inside the desktop app
-# (desktop-native/trial-linux). What it saw (pictures, logs) is kept for a week under "Artifacts", and nothing it built.
+# Builds the desktop app on GitHub's Ubuntu computers and tries it there, on both kinds of screens that Linux has. What it saw
+# (pictures, logs) is kept for a week under "Artifacts", and nothing it built.
 name: Desktop app on Linux
 
 on:
@@ -14,15 +14,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  trial:
-    name: The trial on ${{ matrix.desk }}
+  linux:
+    name: ${{ matrix.part }} on ${{ matrix.desk }}
     strategy:
       fail-fast: false
       matrix:
-        # The older kind of screen, and GNOME on the newer one (Wayland).
+        # The older kind of screen, and GNOME on the newer one (Wayland). On the first the app runs out of a folder, on the
+        # second it is the one file that people get.
         desk: [x11, gnome]
+        part: [window, calls]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 50
     defaults:
       run:
         # This way a step also fails when something in the middle of a line does.
@@ -34,12 +36,14 @@ jobs:
       LIVEKIT_SHA256: 80333fb3b7995ae927ca81216efe073109f6b08639c3b1b7b9a3e147ff708c76
       CEF_PATH: ${{ github.workspace }}/../chromium
       ZK_SEEN: ${{ github.workspace }}/seen
-      ZK_TRIAL: ${{ github.workspace }}/../trial/zekktris-trial-linux
-      ZK_PACKED: ${{ github.workspace }}/../Zekktris-Trial.AppImage
       ZK_CHROME_PROGRAM: /usr/bin/google-chrome
-      OF_ALL: dbus-daemon ffmpeg fuse3 imagemagick pipewire pipewire-pulse pulseaudio-utils tesseract-ocr wireplumber
-      OF_x11: openbox wmctrl x11-utils x11-xserver-utils xdotool xvfb
-      OF_gnome: dconf-gsettings-backend gnome-shell libgl1-mesa-dri libglib2.0-bin xdg-desktop-portal xdg-desktop-portal-gnome
+      OF_ALL: >-
+        dbus-bin dbus-daemon desktop-file-utils ffmpeg fuse3 imagemagick libgtk-3-0t64 ninja-build pipewire pipewire-pulse pkexec
+        polkitd pulseaudio-utils tesseract-ocr wireplumber xdg-utils
+      OF_x11: dunst openbox wmctrl x11-utils x11-xserver-utils xclip xdotool xvfb
+      OF_gnome: >-
+        dconf-gsettings-backend gnome-shell gnome-shell-extension-appindicator libgl1-mesa-dri libglib2.0-bin xdg-desktop-portal
+        xdg-desktop-portal-gnome
     steps:
       - name: Get the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,33 +71,101 @@ jobs:
           rustup toolchain install $RUST --profile minimal --no-self-update
           rustup default $RUST
 
+      - name: Take out what an earlier run has built
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: earlier
+        with:
+          path: |
+            ~/.cargo/registry
+            desktop-native/target
+          key: desktop-linux-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}
+
       - name: Get Chromium
+        run: bash pack/linux/get-cef.sh "$CEF_PATH"
+
+      - name: Build the app for the tests
         run: |
-          bash trial-linux/get-cef.sh "$CEF_PATH"
-          ls -lS "$CEF_PATH" | head -20
+          cargo build --locked --features stand-in
+          bash pack/linux/pack.sh lay target/debug/zekktris-desktop "$CEF_PATH" ~/zekktris
+          program=~/zekktris/zekktris-desktop
+          if [ ${{ matrix.desk }} = gnome ]; then
+            program=~/Zekktris.AppImage
+            bash pack/linux/pack.sh pack ~/zekktris "$program"
+          fi
+          echo "ZK_PROGRAM=$program" >> "$GITHUB_ENV"
 
-      - name: Build the bare window
-        run: cargo build --release --locked --package zekktris-trial-linux
-
-      - name: Pack it
-        run: bash trial-linux/pack.sh target/release/zekktris-trial-linux "$CEF_PATH" "$(dirname "$ZK_TRIAL")" "$ZK_PACKED" | tee "$ZK_SEEN/packed.txt"
-
-      # Ubuntu lets only programs it knows lock in a part of themselves, as Chromium does. Other systems let every program.
+      # Ubuntu lets only programs it knows lock in a part of themselves. What people see there has a test of its own.
       - name: Let every program have a sandbox
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Ask what it can play and send
-        if: matrix.desk == 'x11'
-        timeout-minutes: 5
-        run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/codecs.mjs | tee "$ZK_SEEN/codecs.txt"
+      - name: Tests without a window
+        if: matrix.part == 'window' && matrix.desk == 'x11'
+        run: LD_LIBRARY_PATH=$CEF_PATH cargo test --locked 2>&1 | tee "$ZK_SEEN/unit.txt"
 
-      - name: Try the sandbox
-        if: always() && matrix.desk == 'x11'
+      - name: Tests of the start script
+        if: always() && matrix.part == 'window' && matrix.desk == 'x11'
+        run: node --test tests/page.test.mjs
+
+      - name: Try the window against a made-up server
+        if: always() && matrix.part == 'window'
+        timeout-minutes: 15
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/window.mjs 2>&1 | tee "$ZK_SEEN/window.txt"
+
+      - name: Try what the system adds to it
+        if: always() && matrix.part == 'window'
         timeout-minutes: 8
-        run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/sandbox.mjs | tee "$ZK_SEEN/sandbox.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/windows.mjs 2>&1 | tee "$ZK_SEEN/windows.txt"
+
+      - name: Try the bar at the top of the window
+        if: always() && matrix.part == 'window'
+        timeout-minutes: 8
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/bar.mjs 2>&1 | tee "$ZK_SEEN/bar.txt"
+
+      - name: Try what is around the window
+        if: always() && matrix.part == 'window'
+        timeout-minutes: 8
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/around.mjs 2>&1 | tee "$ZK_SEEN/around.txt"
+
+      - name: Try what only Linux has
+        if: always() && matrix.part == 'window'
+        timeout-minutes: 12
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/linux.mjs 2>&1 | tee "$ZK_SEEN/linux.txt"
+
+      - name: Try it where nobody has told the system about it
+        if: always() && matrix.part == 'window' && matrix.desk == 'x11'
+        timeout-minutes: 10
+        run: |
+          bash pack/linux/pack.sh pack ~/zekktris ~/Zekktris.AppImage
+          ZK_PROGRAM=~/Zekktris.AppImage bash tests/desk.sh x11 node --test --test-reporter=spec tests/sandbox.mjs 2>&1 | tee "$ZK_SEEN/sandbox.txt"
+
+      - name: Build the app as people get it
+        if: always() && matrix.part == 'window' && matrix.desk == 'x11'
+        run: |
+          cargo build --release --locked
+          bash pack/linux/pack.sh lay target/release/zekktris-desktop "$CEF_PATH" ~/as-people-get-it
+          bash pack/linux/pack.sh pack ~/as-people-get-it ~/as-people-get-it.AppImage
+
+      # An older system has an older C library, and lets nothing start that asks for more.
+      - name: Look at what it needs
+        if: always() && matrix.part == 'window' && matrix.desk == 'x11'
+        run: |
+          for it in ~/as-people-get-it/zekktris-desktop ~/as-people-get-it/libcef.so; do
+            echo "$it, $(stat -c %s "$it") bytes"
+            readelf -d "$it" | sed -n 's/.*NEEDED.*\[\(.*\)\]/   \1/p'
+            for of in GLIBC GLIBCXX; do echo "   $(objdump -T "$it" | grep -oE "\b${of}_[0-9.]+" | sort -uV | tail -1)"; done
+          done | tee "$ZK_SEEN/needs.txt"
+
+      - name: Keep what was built
+        if: matrix.part == 'window' && matrix.desk == 'x11' && steps.earlier.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            desktop-native/target
+          key: desktop-linux-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}
 
       - name: Build the website
-        if: always()
+        if: matrix.part == 'calls'
         working-directory: .
         run: |
           npm install --global pnpm@12.30.1
@@ -102,7 +174,7 @@ jobs:
           pnpm exec vite build
 
       - name: Get the call server
-        if: always()
+        if: matrix.part == 'calls'
         run: |
           curl -fsSL --retry 3 -o /tmp/livekit.tar.gz "https://github.com/livekit/livekit/releases/download/v$LIVEKIT/livekit_${LIVEKIT}_linux_amd64.tar.gz"
           echo "$LIVEKIT_SHA256  /tmp/livekit.tar.gz" | sha256sum --check
@@ -111,38 +183,32 @@ jobs:
           echo "ZK_LIVEKIT=/tmp/livekit/livekit-server" >> "$GITHUB_ENV"
 
       - name: Start a database
-        if: always()
+        if: matrix.part == 'calls'
         run: |
           sudo systemctl start postgresql.service
           sudo -u postgres psql -c "CREATE ROLE whole SUPERUSER LOGIN PASSWORD 'whole'"
           for name in call rest; do sudo -u postgres createdb --owner whole "$name"; done
 
-      - name: Try a call with Chrome
-        if: always()
+      - name: Try a call between the app and Chrome
+        if: matrix.part == 'calls'
         timeout-minutes: 15
         env:
           DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call
-        # Once with the window in a folder, and once with the packed file, which is what people would get.
-        run: |
-          if [ ${{ matrix.desk }} = gnome ]; then export ZK_TRIAL=$ZK_PACKED; fi
-          bash trial-linux/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs | tee "$ZK_SEEN/call.txt"
-
-      - name: See what the window looks like
-        if: always()
-        timeout-minutes: 4
-        run: bash trial-linux/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec trial-linux/looks.mjs | tee "$ZK_SEEN/looks.txt"
+          # The website here offers somebody's picture only while one shows and watches none.
+          ZK_ONE_BY_ONE: 1
+        run: bash tests/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-reporter=spec tests/call.mjs 2>&1 | tee "$ZK_SEEN/call.txt"
 
       - name: Measure it at rest
-        if: always() && matrix.desk == 'x11'
+        if: always() && matrix.part == 'calls'
         timeout-minutes: 10
         env:
           DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/rest
-        run: bash trial-linux/desk.sh x11 node tests/whole.mjs node --test --test-reporter=spec trial-linux/rest.mjs | tee "$ZK_SEEN/rest.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-reporter=spec tests/rest.mjs 2>&1 | tee "$ZK_SEEN/rest.txt"
 
       - name: Keep what was seen
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: seen-${{ matrix.desk }}
+          name: ${{ matrix.part }}-${{ matrix.desk }}
           path: seen
           retention-days: 7

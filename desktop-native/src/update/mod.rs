@@ -41,7 +41,13 @@ pub struct Source {
 impl Source {
     /// Without any key, as now, the app never updates.
     pub fn ours() -> Source {
-        let system = if cfg!(windows) { "windows" } else { "mac" };
+        let system = if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else {
+            "mac"
+        };
         Source { place: "https://zekktris.com/desktop/updates/".into(), keys: vec![], system }
     }
 

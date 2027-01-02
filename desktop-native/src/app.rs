@@ -4,8 +4,8 @@
 //!
 //! There are no timers to stop again: `wake_at` says when `Event::Time` is due, by what the state is at that moment.
 
-use crate::bridge::{Ask, Icons, Moved, Note, ServerAsk, Word};
-use crate::config::{self, Bounds, Colour, Screen, Settings, ZOOM};
+use crate::bridge::{Ask, Edge, Icons, Moved, Note, ServerAsk, TitleBar, Word};
+use crate::config::{self, Bounds, Screen, Settings, Theme, ZOOM};
 use crate::downloads::{self, Bar, File, TELL_EVERY};
 use crate::idle::{Idle, Sample};
 use crate::menu::{self, Choice, Entry};
@@ -135,6 +135,10 @@ pub enum Do {
     Show,
     Hide,
     Minimize,
+    /// The window is as large as it can be, or as before.
+    Maximize(bool),
+    /// Somebody holds this edge of the window with the mouse, and it follows.
+    Pull(Edge),
     /// The window fills the screen, without a frame, or is as before.
     FullScreen(bool),
     /// How much larger than normal the page is.
@@ -169,8 +173,8 @@ pub enum Do {
     TakeBack(String),
     /// The app's icon, in the colours of the theme.
     Icons(Icons),
-    /// The bar at the top of the window has this one.
-    Colour(Colour),
+    /// The colours the window has from now on.
+    Theme(Theme),
     /// Looks for a newer version. `when::Event::Found` follows.
     LookForUpdate,
     /// Fetches it. `when::Event::Fetched` follows.
@@ -185,7 +189,7 @@ pub enum Do {
     ReadComputer,
     /// The computer doesn't fall asleep by itself: somebody is in a call.
     StayAwake(bool),
-    /// Whoever takes a picture of the screen doesn't get the window.
+    /// Whoever chooses what to share doesn't find the window there.
     LeaveOut(bool),
     /// Writes `State::settings` down.
     Save,
@@ -269,6 +273,8 @@ pub struct State {
     on_screen: bool,
     closed: bool,
     in_front: bool,
+    /// Otherwise the system draws it, and knows by itself how large the window is.
+    page_draws_the_bar: bool,
     full_screen: FullScreen,
     idle: Idle,
     left_alone: bool,
@@ -313,6 +319,7 @@ impl State {
             on_screen: false,
             closed: false,
             in_front: false,
+            page_draws_the_bar: false,
             full_screen: FullScreen::default(),
             idle: Idle::new(LEFT_ALONE),
             left_alone: false,
@@ -339,7 +346,7 @@ impl State {
     }
 
     pub fn step(&mut self, event: Event, now: Ms) -> Vec<Do> {
-        let (was_in_call, picked) = (self.in_call, self.picks);
+        let (was_in_call, picked, was_large) = (self.in_call, self.picks, self.is_large());
         let mut todo = self.hear(event, now);
         // Both end in many ways, also with the page they were in.
         if self.in_call != was_in_call {
@@ -347,6 +354,9 @@ impl State {
         }
         if self.picks != picked {
             todo.push(Do::LeaveOut(self.picks));
+        }
+        if self.is_large() != was_large && self.page_draws_the_bar {
+            todo.push(Do::Tell(Word::Maximized(self.is_large())));
         }
         let unused = self.is_unused();
         self.unused_since = unused.then(|| self.unused_since.unwrap_or(now));
@@ -645,6 +655,26 @@ impl State {
         }
     }
 
+    fn title_bar(&mut self, what: TitleBar, now: Ms) -> Vec<Do> {
+        match what {
+            // Whichever page it is: the app's own one has a bar, too.
+            TitleBar::IsThere => {
+                self.page_draws_the_bar = true;
+                vec![Do::Tell(Word::Maximized(self.is_large()))]
+            }
+            TitleBar::Minimize => vec![Do::Minimize],
+            TitleBar::Maximize if self.full_screen.person => self.pressed(Key::FullScreen, now),
+            TitleBar::Maximize => vec![Do::Maximize(!self.settings.maximized)],
+            TitleBar::Close => self.window(Window::CloseAsked, now),
+            TitleBar::Pull(edge) => vec![Do::Pull(edge)],
+        }
+    }
+
+    /// The button in the middle of the bar leads back, and the edges of the window can't be taken.
+    fn is_large(&self) -> bool {
+        self.settings.maximized || self.full_screen.person
+    }
+
     fn zoom(&mut self, zoom: f64, now: Ms) -> Vec<Do> {
         self.settings.zoom = zoom.clamp(*ZOOM.start(), *ZOOM.end());
         self.save_at = Some(now + SETTLED);
@@ -661,10 +691,12 @@ impl State {
         match ask {
             Ask::Look(look) => {
                 let mut todo = vec![Do::Icons(look.icons)];
-                if let Some(bar) = look.bar.filter(|bar| *bar != self.settings.bar) {
-                    self.settings.bar = bar;
+                let before = self.settings.theme;
+                let theme = Theme { bar: look.bar.unwrap_or(before.bar), accents: look.accents.unwrap_or(before.accents) };
+                if theme != before {
+                    self.settings.theme = theme;
                     self.save_at = Some(now + SETTLED);
-                    todo.push(Do::Colour(bar));
+                    todo.push(Do::Theme(theme));
                 }
                 todo
             }
@@ -681,6 +713,7 @@ impl State {
             Ask::Servers => self.choose_server(),
             Ask::OnScreen => self.tell(Word::OnScreen { is: self.on_screen, now: true }),
             Ask::Idle => self.tell(Word::Idle { is: self.left_alone, now: true }),
+            Ask::TitleBar(what) => self.title_bar(what, now),
         }
     }
 
@@ -906,7 +939,7 @@ fn is_due(at: &mut Option<Ms>, now: Ms) -> bool {
 mod tests {
     use super::*;
     use crate::bridge::{Look, Png};
-    use crate::config::{Point, Size};
+    use crate::config::{Colour, Point, Size};
     use crate::update::made_up;
 
     const SERVER: &str = "https://chat.example.com";
@@ -1171,18 +1204,66 @@ mod tests {
     }
 
     #[test]
-    fn the_app_takes_the_themes_colours_and_remembers_the_bars() {
+    fn the_window_takes_the_themes_colours_and_they_are_remembered() {
         let mut app = running();
-        let black = Colour(0, 0, 0);
+        let (black, red) = (Colour(0, 0, 0), [Colour(255, 0, 0); 2]);
         let icons = Icons { window: Some(Png(vec![1])), tray: None };
-        let look = |bar| says(FromPage::Asks(Ask::Look(Look { icons: icons.clone(), bar })));
+        let look = |bar, accents| says(FromPage::Asks(Ask::Look(Look { icons: icons.clone(), bar, accents })));
         let icons = || Do::Icons(icons.clone());
-        assert_eq!(app.step(look(Some(black)), 0), [icons(), Do::Colour(black)]);
-        assert_eq!((app.settings.bar, app.due()), (black, Some(1_000)));
+        let dark = Theme { bar: black, ..Theme::BUILT_IN };
+        assert_eq!(app.step(look(Some(black), None), 0), [icons(), Do::Theme(dark)]);
+        assert_eq!((app.settings.theme, app.due()), (dark, Some(1_000)));
         app.step(Event::Time, 1_000);
-        assert_eq!(app.step(look(Some(black)), 2_000), [icons()]);
-        assert_eq!(app.step(look(None), 2_000), [icons()]);
-        assert_eq!((app.settings.bar, app.due()), (black, None));
+        assert_eq!(app.step(look(Some(black), Some(dark.accents)), 2_000), [icons()]);
+        assert_eq!(app.step(look(None, None), 2_000), [icons()]);
+        assert_eq!((app.settings.theme, app.due()), (dark, None));
+        let other = Theme { bar: black, accents: red };
+        assert_eq!(app.step(look(None, Some(red)), 2_000), [icons(), Do::Theme(other)]);
+    }
+
+    // ── The bar, where the page draws it ──
+
+    fn title_bar(what: TitleBar) -> Event {
+        says(FromPage::Asks(Ask::TitleBar(what)))
+    }
+
+    #[test]
+    fn the_buttons_in_the_bar_do_what_those_of_the_system_would() {
+        let mut app = running();
+        assert_eq!(app.step(title_bar(TitleBar::Minimize), 0), [Do::Minimize]);
+        assert_eq!(app.step(title_bar(TitleBar::Close), 0), [Do::Hide]);
+        assert_eq!(app.step(title_bar(TitleBar::Pull(Edge::TopLeft)), 0), [Do::Pull(Edge::TopLeft)]);
+        app.settings.close_to_tray = false;
+        assert_eq!(app.step(title_bar(TitleBar::Close), 0), [Do::Save, Do::Quit]);
+    }
+
+    #[test]
+    fn the_bar_knows_whether_the_window_is_maximized() {
+        let mut app = running();
+        let bounds = app.settings.bounds;
+        let placed = |maximized| Event::Window(Window::Placed { bounds, maximized });
+        let told = |is| Do::Tell(Word::Maximized(is));
+        // Where the system draws the bar nobody is told.
+        assert_eq!(app.step(placed(true), 0), []);
+        assert_eq!(app.step(title_bar(TitleBar::IsThere), 0), [told(true)]);
+        assert_eq!(app.step(title_bar(TitleBar::Maximize), 0), [Do::Maximize(false)]);
+        assert_eq!(app.step(placed(false), 0), [told(false)]);
+        assert_eq!(app.step(placed(false), 0), []);
+        assert_eq!(app.step(title_bar(TitleBar::Maximize), 0), [Do::Maximize(true)]);
+        // The app's own page has one, too.
+        app.step(fails(Why::Offline), 0);
+        assert_eq!(app.step(placed(true), 0), [told(true)]);
+    }
+
+    #[test]
+    fn in_the_full_screen_the_button_in_the_middle_leads_out_of_it() {
+        let mut app = running();
+        app.step(title_bar(TitleBar::IsThere), 0);
+        let key = says(FromPage::Pressed(Key::FullScreen));
+        assert_eq!(app.step(key, 0), [Do::FullScreen(true), Do::Tell(Word::Maximized(true))]);
+        assert_eq!(app.step(title_bar(TitleBar::Maximize), 0), [Do::FullScreen(false), Do::Tell(Word::Maximized(false))]);
+        // A video lies over the bar.
+        assert_eq!(app.step(says(FromPage::FullScreen(true)), 0), [Do::FullScreen(true)]);
     }
 
     #[test]

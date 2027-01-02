@@ -1,7 +1,7 @@
 //! The icon beside the clock, and its menu.
 
-use super::hidden_window;
 use super::pictures::{BUILT_IN, Icon, Picture};
+use super::{drawn, hidden_window};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -10,7 +10,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result, w};
-use zekktris_desktop::bridge::{Icons, Png};
+use zekktris_desktop::bridge::Icons;
 use zekktris_desktop::menu::{self, Choice, Entry};
 
 /// Hears of the clicks.
@@ -20,8 +20,6 @@ pub struct Tray(HWND);
 struct Shown {
     tell: Rc<dyn Fn(Choice)>,
     entries: Vec<Entry>,
-    /// What the website has drawn.
-    icon: Option<Png>,
     unread: u32,
     /// What Windows shows right now.
     drawn: Option<Icon>,
@@ -47,7 +45,7 @@ static NEW_TASKBAR: LazyLock<u32> = LazyLock::new(|| {
 impl Tray {
     /// What somebody chooses goes to `tell`.
     pub fn new(tell: impl Fn(Choice) + 'static) -> Tray {
-        SHOWN.set(Some(Shown { tell: Rc::new(tell), entries: vec![], icon: None, unread: 0, drawn: None }));
+        SHOWN.set(Some(Shown { tell: Rc::new(tell), entries: vec![], unread: 0, drawn: None }));
         let window = hidden_window(w!("ZekktrisTray"), None, heard);
         put(window);
         Tray(window)
@@ -58,12 +56,10 @@ impl Tray {
         change(|shown| shown.entries = entries.to_vec());
     }
 
-    /// The large one: made smaller it is as sharp as the small one, and on a fine screen that would be too small.
-    pub fn show_icons(&self, icons: &Icons) {
-        change(|shown| shown.icon = icons.window.clone());
-        put(self.0);
-    }
+    /// On Windows this icon has the same colours in every theme, as in the Electron app.
+    pub fn show_icons(&self, _: &Icons) {}
 
+    /// The icon stays as it is, as in the Electron app. The number stands in the words that come beside the mouse.
     pub fn show_unread(&self, count: u32) {
         change(|shown| shown.unread = count);
         put(self.0);
@@ -98,9 +94,11 @@ extern "system" fn heard(window: HWND, message: u32, at: WPARAM, what: LPARAM) -
         },
         // The second one: the screen has another scale now, and the icon is as sharp as it is drawn.
         WM_TIMER | WM_DPICHANGED => put(window),
+        // Nobody can see this window. So it is an installer that wants to replace the program (pack/windows/installer.nsh).
+        WM_CLOSE => choose(Choice::Quit),
         _ if message == *NEW_TASKBAR => put(window),
         // SAFETY: passes on what came.
-        _ => return unsafe { DefWindowProcW(window, message, at, what) },
+        _ => return drawn::answer(message, what).unwrap_or_else(|| unsafe { DefWindowProcW(window, message, at, what) }),
     }
     LRESULT(0)
 }
@@ -122,9 +120,8 @@ fn about(window: HWND) -> NOTIFYICONDATAW {
 fn put(window: HWND) {
     // SAFETY: asks about the window, and how wide a small icon is on its screen.
     let wide = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(window)) } as u32;
-    let Some((icon, tip)) = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| (draw(shown, wide), menu::tip(shown.unread)))) else {
-        return;
-    };
+    let Some(unread) = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.unread)) else { return };
+    let (icon, tip) = (Picture::of(BUILT_IN, wide).and_then(|picture| picture.icon()), menu::tip(unread));
     let mut is = about(window);
     is.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     is.uCallbackMessage = CLICKED;
@@ -146,12 +143,6 @@ fn put(window: HWND) {
         }
     }
     change(|shown| shown.drawn = icon);
-}
-
-/// A picture that can't be read never leaves an empty place: then it is the built-in one.
-fn draw(shown: &Shown, wide: u32) -> Option<Icon> {
-    let picture = shown.icon.as_ref().and_then(|png| Picture::of(&png.0, wide)).or_else(|| Picture::of(BUILT_IN, wide))?;
-    if shown.unread > 0 { picture.with_dot() } else { picture }.icon()
 }
 
 // ── The menu ──
@@ -181,8 +172,6 @@ impl Menu {
                     }
                 }
             }
-            // In bold: a click on the icon does the same.
-            SetMenuDefaultItem(menu.0, 0, 1)?;
             Ok(menu)
         }
     }
@@ -191,16 +180,25 @@ impl Menu {
 fn open_menu(window: HWND, at: POINT) {
     let entries = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.entries.clone())).unwrap_or_default();
     let Ok(menu) = Menu::of(&entries) else { return };
-    let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN;
+    // Whoever has set Windows to high contrast has chosen all colours for themselves.
+    if !super::has_strong_contrasts() {
+        let _ = drawn::dress(menu.0, at, &entries);
+    }
+    let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_VERTICAL;
+    // It may not lie over this line above the mouse. So it opens to the right of it, and to the left where there is no room.
+    let line = RECT { left: at.x - 1, top: at.y - 2_000, right: at.x, bottom: at.y };
+    let beside = TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, rcExclude: line };
     // SAFETY: menu and window are there until the call is over, and that is when the menu is closed.
     let chosen = unsafe {
         // Otherwise a click elsewhere doesn't close it.
         let _ = SetForegroundWindow(window);
-        let chosen = TrackPopupMenuEx(menu.0, how.0, at.x, at.y, window, None).0;
+        let chosen = TrackPopupMenuEx(menu.0, how.0, at.x, at.y, window, Some(&beside)).0;
         // And the next time it would close at once. Microsoft asks for both.
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         chosen
     };
+    drop(menu);
+    drawn::done();
     if let Some(Entry::Item { choice, .. }) = entries.get((chosen as usize).wrapping_sub(1)) {
         choose(*choice);
     }

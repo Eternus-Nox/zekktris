@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { forget, hand, screen, until, wait } from './app.mjs';
+import { colourAt, forget, hand, screen, until, wait } from './app.mjs';
 import { html, powershell, server } from './made-up.mjs';
 
 const PROGRAM = fileURLToPath(new URL('../target/release/zekktris-desktop.exe', import.meta.url));
@@ -21,7 +21,11 @@ const end = (program) => new Promise((done) => program.on('exit', done));
 const logged = () => readFileSync(`${FOLDER}/log.txt`, 'utf8');
 
 const keys = (what) => powershell(`Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SendKeys]::SendWait('${what}')`);
+/** Left, top, width and height, out of what the hand says. */
+const at = (line) => line.match(/ at (-?\d+),(-?\d+),(\d+),(\d+)/).slice(1).map(Number);
 const inFront = async (app) => Number(await hand('front')) === app.program.pid;
+/** Its window, whatever it is called right now. */
+const OWN = '^Window Class ';
 /** Those that somebody can see: one without a name is never drawn. */
 const windows = async (app) =>
   (await hand('windows')).split(/\r?\n/).filter((line) => line.startsWith(`${app.program.pid} `) && !/^\d+ \w+ ""/.test(line));
@@ -88,7 +92,7 @@ function app(name, run, ...given) {
       await run({ home, js, program, ended: end(program) });
     } catch (error) {
       screen(`failed ${name}`);
-      console.log(`"${name}":\n${logged()}`);
+      console.log(`"${name}": ${error.message}\n${logged()}`);
       throw error;
     } finally {
       program.kill();
@@ -106,6 +110,8 @@ const ICON = '^Zekktris(?! -)';
 const MENU = '^#32768';
 /** Windows keeps a new icon behind this small arrow. Its name has changed with Windows 11. */
 const ARROW = 'Hidden Icons|Chevron';
+/** What the right mouse button opens above the taskbar. */
+const LIST = 'Jump List|CoreWindow|Popup|Xaml';
 const there = (window, name) => hand('find', window, name, '-Seconds', '1').catch(() => null);
 /** Gives the window that the icon is in. */
 async function icon() {
@@ -131,10 +137,13 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   assert.match(await hand('click', place, ICON), /3 unread/);
   await until('the window is back', () => inFront(app));
 
-  await hand('click', await icon(), ICON, 'right');
+  const [x, , wide] = at(await hand('click', await icon(), ICON, 'right'));
   await hand('find', MENU, 'Quit');
   screen('the menu of the icon');
-  const entries = [...(await hand('list', MENU)).matchAll(/^MenuItem "(.*)" .*?( On)?\r?$/gm)].map(([, name, ticked]) => name + (ticked ?? ''));
+  const menu = await hand('list', MENU);
+  const [left, , width] = at(menu), mouse = x + wide / 2;
+  assert.ok(left > mouse - 5 || left + width < mouse + 5, `the menu lies beside the mouse: ${left}, ${width}, ${mouse}`);
+  const entries = [...menu.matchAll(/^MenuItem "(.*)" .*?( On)?\r?$/gm)].map(([, name, ticked]) => name + (ticked ?? ''));
   assert.deepEqual(entries, ['Open Zekktris', 'Reload', `Change server… (127.0.0.1:${app.home.port})`, 'Start on login', 'Close to tray On', 'Quit']);
   // Whoever leaves it open stops nothing.
   assert.equal(await app.js('40 + 2'), 42);
@@ -143,6 +152,18 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   await hand('click', TASKBAR, ARROW).catch(() => {});
   assert.equal(await there('Overflow', ICON), null, 'the icon is gone');
   keys('{ESC}');
+});
+
+app('the button in the taskbar opens the window too', async (app) => {
+  await until('it is in front', () => inFront(app));
+  await hand('press', BOUNDS.x + BOUNDS.width - 115, BOUNDS.y + 16);
+  await until('it is put away', async () => !(await inFront(app)));
+  await hand('click', TASKBAR, '^(Zekktris|At home).* - ', 'right');
+  await hand('find', LIST, '^Open Zekktris$');
+  await wait(500);
+  screen('the menu in the taskbar');
+  await hand('click', LIST, '^Open Zekktris$');
+  await until('it is back', () => inFront(app));
 });
 
 // ── Notifications ──
@@ -165,10 +186,18 @@ app('a notification comes up, and a click on it brings the window', async (app) 
     const note = (window.notes ??= {})[${JSON.stringify(title)}] = new Notification(${JSON.stringify(title)}, ${JSON.stringify(more)});
     note.onclick = () => fetch('/clicked/' + encodeURIComponent(note.title ?? ${JSON.stringify(title)}));
   })()`);
-  await notify('Sam', { body: 'hello <b>there</b> & "you"', tag: '7' });
-  await hand('find', NOTE, '^Sam$');
+  await app.js(`void (() => {
+    const red = Object.assign(document.createElement('canvas'), { width: 256, height: 256 });
+    Object.assign(red.getContext('2d'), { fillStyle: '#ff0000' }).fillRect(0, 0, 256, 256);
+    zekktris.setAppIcon({ window: red.toDataURL(), tray: red.toDataURL() });
+  })()`);
   await wait(500);
+  await notify('Sam', { body: 'hello <b>there</b> & "you"', tag: '7' });
+  const [x, y] = at(await hand('find', NOTE, '^Sam$'));
+  await wait(1_000);
   screen('a notification');
+  // The picture of the website's theme stands before the name.
+  assert.equal(colourAt(x - 30, y + 20), '#ff0000');
   await hand('find', NOTE, '^hello <b>there</b> & "you"$');
   await hand('click', NOTE, '^Sam$');
   await until('the page hears it', () => app.home.wanted('/clicked/Sam'));
@@ -187,11 +216,11 @@ app('a notification comes up, and a click on it brings the window', async (app) 
 
 // ── What can be shared ──
 
-/** A page with one large button. `through`: what is asked for the screen. `answers`: what came of it. */
+/** A page with one large button that asks for the screen. `answers`: what came of it. */
 const SHARES = `void (() => {
-  document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Show my screen</button><iframe style="position:fixed;width:1px;height:1px"></iframe>';
-  Object.assign(window, { answers: [], through: navigator.mediaDevices });
-  document.querySelector('button').onclick = () => through.getDisplayMedia({ video: true, audio: true }).then((stream) => answers.push(stream), (error) => answers.push(String(error)));
+  document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Show my screen</button>';
+  Object.assign(window, { asked: 0, answers: [] });
+  document.querySelector('button').onclick = () => ++asked && navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }).then((stream) => answers.push(stream), (error) => answers.push(String(error)));
 })()`;
 const BUTTON = [BOUNDS.x + 200, BOUNDS.y + 300];
 const answer = (app, count) => until('an answer', async () => (await app.js('answers.length')) >= count && app.js('String(answers.at(-1))'));
@@ -199,23 +228,32 @@ const answer = (app, count) => until('an answer', async () => (await app.js('ans
 app('the browser asks what to share, and a change of mind is no fault', async (app) => {
   await app.js(SHARES);
   await until('it is in front', () => inFront(app));
-  // While it asks the window stays out of every picture. The page of a frame can ask without the app, so this one is seen.
-  await app.js(`void (through = document.querySelector('iframe').contentWindow.navigator.mediaDevices)`);
   await hand('press', ...BUTTON);
-  await hand('find', 'At home', '^Cancel$');
+  await hand('find', OWN, '^Cancel$');
   await wait(2_000);
   screen('what to share');
   keys('{ESC}');
   assert.match(await answer(app, 1), /NotAllowedError/);
+  await until('the window has its name again', async () => /"At home"/.test(await windows(app)));
+});
 
-  await app.js('void (through = navigator.mediaDevices)');
-  await hand('press', ...BUTTON);
-  await hand('find', 'At home', '^Cancel$');
-  screen('a picture while it asks');
-  keys('{ESC}');
-  assert.match(await answer(app, 2), /NotAllowedError/);
+app('the list of what can be shared has room in the smallest window', async (app) => {
+  await app.js(SHARES);
+  await until('it is in front', () => inFront(app));
+  await hand('pull', BOUNDS.x + BOUNDS.width + 3, BOUNDS.y + BOUNDS.height + 3, BOUNDS.x + 300, BOUNDS.y + 300);
   await wait(500);
-  screen('after a change of mind');
+  const [, width, height] = String(await windows(app)).match(/ at \d+,\d+,(\d+),(\d+)/).map(Number);
+  assert.ok(width < 520 && height < 600, `${width} x ${height}`);
+  await hand('press', ...BUTTON);
+  await hand('find', OWN, '^Cancel$');
+  await wait(1_500);
+  screen('what to share in the smallest window');
+  for (const part of ['^Window$', '^Entire Screen$', '^Share$', '^Cancel$']) {
+    const [x, y, wide, high] = at(await hand('find', OWN, part));
+    assert.ok(x >= BOUNDS.x && y >= BOUNDS.y && x + wide < BOUNDS.x + width && y + high < BOUNDS.y + height, `${part} ${x} ${y}`);
+  }
+  await hand('click', OWN, '^Cancel$');
+  assert.match(await answer(app, 1), /NotAllowedError/);
 });
 
 /** What is shared, and how large the pictures are that arrive. */
@@ -236,14 +274,19 @@ for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system aud
       await until('it is in front', () => inFront(app));
       await app.js(SHARES);
       await hand('press', ...BUTTON);
-      await hand('find', 'At home', '^Cancel$');
+      await hand('find', OWN, '^Cancel$');
+      // The window that asks isn't in the list, also when the website gives it another name meanwhile.
+      await app.js(`document.title = '(3) At home'`);
       await wait(1_500);
-      if (what === 'monitor') await hand('click', 'At home', '^Entire Screen$');
+      const offered = (await hand('list', OWN)).match(/(?<=").*(?=" \(DesktopMediaSourceView\))/g);
+      assert.ok(offered.includes('Character Map') && !offered.some((one) => one.includes('At home')), offered.join());
+      if (what === 'monitor') await hand('click', OWN, '^Entire Screen$');
       await wait(1_000);
-      await hand('click', 'At home', name);
-      await hand('click', 'At home', itsSound, 'toggle');
-      await hand('click', 'At home', '^Share with Audio$');
+      await hand('click', OWN, name);
+      await hand('click', OWN, itsSound, 'toggle');
+      await hand('click', OWN, '^Share with Audio$');
       assert.match(await answer(app, 1), /MediaStream/);
+      await until('it has the name', async () => /"\(3\) At home"/.test(await windows(app)));
       const [sound, picture, surface, width, height] = await app.js(SHARED);
       assert.deepEqual([sound, picture, surface], ['audio live', 'video live', what]);
       assert.ok(width > 200 && height > 200, `${width} x ${height}`);
@@ -255,13 +298,18 @@ for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system aud
   });
 }
 
-// The browser takes a picture of every window for its list, about once a second. Both wait for each other for ever when it
-// is closed while it takes one of ours. So ours stays out of it.
+// The browser takes a picture of every window in its list, about once a second. Both would wait for each other for ever if
+// the list were closed while it takes one of ours. So ours isn't in it.
 app('the list of what can be shared can be closed at any time', async (app) => {
   await app.js(SHARES);
   await until('it is in front', () => inFront(app));
   await hand('again', ...BUTTON, 20);
-  await answer(app, 20);
+  // Now and then the list comes up only after the key, and then the next click lands on it.
+  await until('an answer each time', async () => {
+    const [asked, answers] = await app.js('[asked, answers.length]');
+    console.log(`${answers} answers to ${asked} questions`);
+    return asked === answers || void keys('{ESC}');
+  });
   keys('%{F4}');
   await until('the window is hidden', async () => !(await windows(app)).length);
 });
@@ -307,11 +355,19 @@ app('where everything is larger, the icons are drawn anew', async (app) => {
   powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force');
   try {
     await hand('scale', 2);
-    await until('the window has grown', async () => / at \d+,\d+,1[34]\d\d,/.test(await windows(app)));
+    const where = async () => at(String(await windows(app)));
+    await until('the window has grown', async () => /^1[34]\d\d$/.test((await where())[2]));
     await wait(2_000);
     await icon();
     screen('at 150 percent');
     keys('{ESC}');
+    // So has its bar.
+    const [x, y, width, height] = await where();
+    await hand('pull', x + 600, y + 36, x + 700, y + 66);
+    await wait(500);
+    assert.deepEqual(await where(), [x + 100, y + 30, width, height]);
+    await hand('press', x + 100 + width - 110, y + 30 + 24);
+    await until('it is large', async () => (await where())[2] >= 1920);
   } finally {
     await hand('scale', 0);
   }

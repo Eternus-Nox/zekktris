@@ -91,14 +91,26 @@
     };
   }
 
+  // A colour of the website's as three numbers. Its style sheet may write it in any way, and a canvas knows them all.
+  const colour = (name) => {
+    const written = getComputedStyle(document.documentElement).getPropertyValue(name);
+    if (!written) return null;
+    const brush = document.createElement('canvas').getContext('2d');
+    brush.fillStyle = written;
+    brush.fillRect(0, 0, 1, 1);
+    const [red, green, blue] = brush.getImageData(0, 0, 1, 1).data;
+    return '#' + [red, green, blue].map((part) => part.toString(16).padStart(2, '0')).join('');
+  };
+
   Object.defineProperty(window, 'zekktris', {
     value: Object.freeze({
       isDesktop: true,
-      // The website calls this whenever its theme changes, so the bar of the window gets its colour along with it.
+      // The website calls this whenever its theme changes, so the bar of the window gets its colours along with it.
       setAppIcon: (icons) =>
         tell('look', {
           ...(typeof icons === 'string' ? { window: icons } : { window: icons?.window, tray: icons?.tray }),
           bar: document.querySelector('meta[name="theme-color"]')?.content,
+          accents: ['--accent', '--accent-2'].map(colour),
         }),
       setCallActive: (active) => tell('call', { on: active === true }),
       getOnScreen: ask('onScreen'),

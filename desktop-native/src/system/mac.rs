@@ -34,9 +34,10 @@ use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoop;
 use tao::monitor::MonitorHandle;
 use tao::platform::macos::{EventLoopExtMacOS, WindowExtMacOS};
-use tao::window::Window;
+use tao::window::{Window, WindowBuilder};
 use zekktris_desktop::app::Start;
-use zekktris_desktop::config::{Colour, Point, Screen, Size};
+use zekktris_desktop::bridge::Edge;
+use zekktris_desktop::config::{Colour, Point, Screen, Size, Theme};
 use zekktris_desktop::log;
 pub use computer::{read as read_computer, stay_awake, watch as watch_computer};
 pub use menus::{Tray, menu_bar};
@@ -58,6 +59,11 @@ pub fn data_folder() -> PathBuf {
     // Where this isn't allowed the program forgets its settings, but it runs.
     let _ = fs::create_dir_all(&folder);
     folder
+}
+
+/// What the app of Electron has left is of no use here: another browser wrote it.
+pub fn before_this_one() -> Option<PathBuf> {
+    None
 }
 
 unsafe extern "C" {
@@ -154,7 +160,7 @@ fn stay_quick() {
 
 /// The bar at the top with the title and the round buttons is macOS's own. It takes its colour from the window, and the
 /// writing on it is light, whatever somebody has chosen for the rest of their Mac: every theme of the website is dark.
-pub fn dress(window: &Window, bar: Colour) {
+pub fn dress(window: &Window, theme: &Theme) {
     let window = ns(window);
     window.setTitlebarAppearsTransparent(true);
     // Otherwise macOS decides by itself whether a window may fill the screen.
@@ -163,17 +169,31 @@ pub fn dress(window: &Window, bar: Colour) {
     }
     // SAFETY: a name of AppKit's own.
     window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-    colour(&window, bar);
+    paint(&window, theme.bar);
 }
 
-pub fn colour_the_bar(window: &Window, bar: Colour) {
-    colour(&ns(window), bar);
+pub fn colour(window: &Window, theme: &Theme) {
+    paint(&ns(window), theme.bar);
 }
 
-fn colour(window: &NSWindow, Colour(red, green, blue): Colour) {
+fn paint(window: &NSWindow, Colour(red, green, blue): Colour) {
     let [red, green, blue] = [red, green, blue].map(|part| f64::from(part) / 255.0);
     window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, 1.0)));
 }
+
+/// The bar is the system's, and so are all edges of the window.
+pub fn framed(window: WindowBuilder) -> WindowBuilder {
+    window
+}
+
+pub fn pull(_: &Window, _: Edge) {}
+
+/// On a Mac each window is for itself.
+pub fn dialog_of(_: Option<&Window>, dialog: WindowBuilder) -> WindowBuilder {
+    dialog
+}
+
+pub fn waits(_: &Window, _: bool) {}
 
 /// Brings a window that is shown to the front, and the keyboard to it. tao does nothing for one that is just coming up
 /// from the Dock.
@@ -213,7 +233,7 @@ pub fn place_of(window: &Window) -> Option<Point> {
 }
 
 /// Where a window goes that has no place of its own.
-pub fn put_in_the_middle(window: &Window) {
+pub fn put_in_the_middle(window: &Window, _: Option<&Window>) {
     ns(window).center();
 }
 
@@ -227,6 +247,10 @@ pub fn inner_size(window: &Window) -> Size {
 /// On the icon in the Dock.
 pub fn show_unread(window: &Window, count: u32) {
     window.set_badge_label((count > 0).then(|| count.to_string()));
+}
+
+pub fn show_title(window: &Window, title: &str) {
+    window.set_title(title);
 }
 
 /// Here the system takes the pictures for whoever chooses what to share. It can show this window too.

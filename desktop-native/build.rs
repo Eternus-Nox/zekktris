@@ -1,9 +1,11 @@
 //! Puts into the exe for Windows what the system reads there before it starts: the icon, the name and the version, and
 //! the manifest. The linker takes them as a compiled resource file (.res), which is simple enough to be written here.
+//!
+//! On Linux it says where Chromium's library will lie, and which version of it that is.
 
 use std::{env, fs, path::Path};
 
-/// The website's icon (apps/web/public/icon.svg) in the sizes that Windows asks for.
+/// The same one that the Electron app has.
 const ICON: &str = "pack/windows/icon.ico";
 const MANIFEST: &str = "pack/windows/app.manifest";
 /// `{controls}` in the manifest. It isn't written there, because in four parts a version looks like a computer's address
@@ -23,6 +25,9 @@ const LETTERS: u16 = 1200;
 fn main() {
     println!("cargo:rerun-if-changed={ICON}");
     println!("cargo:rerun-if-changed={MANIFEST}");
+    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|system| system == "linux") {
+        return for_linux();
+    }
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
@@ -39,6 +44,17 @@ fn main() {
     let file = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("zekktris.res");
     fs::write(&file, all.concat()).expect("cargo's folder can be written");
     println!("cargo:rustc-link-arg-bins={}", file.display());
+}
+
+/// `CEF_PATH` is the folder with Chromium's library (pack/linux/get-cef.sh), and a file there tells where that is from:
+/// `cef_binary_…+chromium-150.0.7871.287_linux64…`.
+fn for_linux() {
+    println!("cargo:rerun-if-env-changed=CEF_PATH");
+    let about = fs::read_to_string(Path::new(&env::var_os("CEF_PATH").unwrap_or_default()).join("archive.json")).unwrap_or_default();
+    let version = about.split("chromium-").nth(1).and_then(|rest| rest.split(['_', '"']).next()).unwrap_or("?");
+    println!("cargo:rustc-env=ZK_CHROMIUM={version}");
+    // The library lies beside the program, wherever both are.
+    println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
 }
 
 fn entry(kind: u16, number: u16, data: &[u8]) -> Vec<u8> {
