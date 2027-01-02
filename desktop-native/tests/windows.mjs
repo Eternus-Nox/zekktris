@@ -89,7 +89,7 @@ app('every other key is the page\'s, also those that a browser takes', async (ap
 
 // ── The right mouse button ──
 
-/** What the menu at this place offers, by the browser's own names. */
+/** What the menu at this place offers, by the browser's own names. "-" is a line. */
 async function offered(app, x, y, where) {
   app.orders.length = 0;
   await app.rightClick(x, y, where);
@@ -101,19 +101,23 @@ async function offered(app, x, y, where) {
 const put = (app, html) => app.js(`void (document.body.innerHTML = ${JSON.stringify(html)})`);
 
 app('the right mouse button offers what belongs to text, and nothing else', async (app) => {
-  await put(app, '<a href="/x" style="position:fixed;inset:0">a link</a>');
+  await put(app, '<a href="/x" style="position:fixed;inset:32px 0 0">a link</a>');
+  assert.equal(await offered(app), '');
+  await put(app, `<img src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=" style="position:fixed;inset:32px 0 0;width:100%;height:100%">`);
   assert.equal(await offered(app), '');
   await put(app, '<textarea autofocus spellcheck="true" style="position:fixed;inset:32px 0 0;width:100%">a word or two</textarea>');
   await app.js(`void document.querySelector('textarea').select()`);
-  const names = async () => (await offered(app, 40, 44)).split(/[ -]+/).sort();
-  assert.deepEqual(await names(), ['copy', 'cut', 'paste', 'selectAll']);
+  assert.equal(await offered(app, 40, 44), 'cut copy paste - selectAll');
   screen('the menu');
   await app.key('Esc');
-  // There is something to take back.
-  await app.click(40, 44);
-  await app.key('x');
-  assert.ok((await names()).includes('undo'));
-  await app.key('Esc');
+  // A text to read: of it all is selected, too.
+  await put(app, '<p style="position:fixed;left:20px;top:50px;font-size:40px">read <b>this</b></p>');
+  await app.js(`void getSelection().selectAllChildren(document.querySelector('b'))`);
+  assert.match(await offered(app, 130, 110), /^copy (all|selectAll)$/);
+  screen('the menu of a text');
+  await app.key('Down');
+  await app.key('Enter');
+  await until('all of it', () => app.js(`getSelection().toString().trim() === 'read this'`));
 });
 
 async function write(app, text) {

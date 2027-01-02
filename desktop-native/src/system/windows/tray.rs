@@ -10,7 +10,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result, w};
-use zekktris_desktop::bridge::{Icons, Png};
+use zekktris_desktop::bridge::Icons;
 use zekktris_desktop::menu::{self, Choice, Entry};
 
 /// Hears of the clicks.
@@ -20,8 +20,6 @@ pub struct Tray(HWND);
 struct Shown {
     tell: Rc<dyn Fn(Choice)>,
     entries: Vec<Entry>,
-    /// What the website has drawn.
-    icon: Option<Png>,
     unread: u32,
     /// What Windows shows right now.
     drawn: Option<Icon>,
@@ -47,7 +45,7 @@ static NEW_TASKBAR: LazyLock<u32> = LazyLock::new(|| {
 impl Tray {
     /// What somebody chooses goes to `tell`.
     pub fn new(tell: impl Fn(Choice) + 'static) -> Tray {
-        SHOWN.set(Some(Shown { tell: Rc::new(tell), entries: vec![], icon: None, unread: 0, drawn: None }));
+        SHOWN.set(Some(Shown { tell: Rc::new(tell), entries: vec![], unread: 0, drawn: None }));
         let window = hidden_window(w!("ZekktrisTray"), None, heard);
         put(window);
         Tray(window)
@@ -58,11 +56,8 @@ impl Tray {
         change(|shown| shown.entries = entries.to_vec());
     }
 
-    /// The large one: made smaller it is as sharp as the small one, and on a fine screen that would be too small.
-    pub fn show_icons(&self, icons: &Icons) {
-        change(|shown| shown.icon = icons.window.clone());
-        put(self.0);
-    }
+    /// On Windows this icon has the same colours in every theme, as in the Electron app.
+    pub fn show_icons(&self, _: &Icons) {}
 
     pub fn show_unread(&self, count: u32) {
         change(|shown| shown.unread = count);
@@ -148,9 +143,8 @@ fn put(window: HWND) {
     change(|shown| shown.drawn = icon);
 }
 
-/// A picture that can't be read never leaves an empty place: then it is the built-in one.
 fn draw(shown: &Shown, wide: u32) -> Option<Icon> {
-    let picture = shown.icon.as_ref().and_then(|png| Picture::of(&png.0, wide)).or_else(|| Picture::of(BUILT_IN, wide))?;
+    let picture = Picture::of(BUILT_IN, wide)?;
     if shown.unread > 0 { picture.with_dot() } else { picture }.icon()
 }
 
@@ -181,8 +175,6 @@ impl Menu {
                     }
                 }
             }
-            // In bold: a click on the icon does the same.
-            SetMenuDefaultItem(menu.0, 0, 1)?;
             Ok(menu)
         }
     }

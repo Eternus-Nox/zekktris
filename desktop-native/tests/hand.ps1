@@ -82,8 +82,12 @@ function Point($part) {
   Start-Sleep -Milliseconds 200
 }
 
+# A finger isn't faster.
 function Press([int[]]$Steps) {
-  foreach ($step in $Steps) { [Hand.User]::mouse_event($step, 0, 0, 0, [IntPtr]::Zero) }
+  foreach ($step in $Steps) {
+    [Hand.User]::mouse_event($step, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 40
+  }
 }
 
 # Windows takes it for a drag when the mouse has gone a little way, and tells whoever lies under it at each step.

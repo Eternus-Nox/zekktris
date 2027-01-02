@@ -14,7 +14,7 @@ const FILE: &str = "zekktris-desktop.json";
 /// Zoom goes in steps of 0.5 between these; each whole step is a fifth more or less.
 pub const ZOOM: std::ops::RangeInclusive<f64> = -3.0..=5.0;
 
-pub const SMALLEST: Size = Size { width: 480.0, height: 640.0 };
+pub const SMALLEST: Size = Size { width: 480.0, height: 560.0 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Size {

@@ -409,23 +409,36 @@ extern "system" fn ring(window: HWND, message: u32, id: WPARAM, more: LPARAM) ->
     LRESULT(0)
 }
 
-/// `alert()` of the page.
+/// What the app itself has to say.
 pub fn say(window: HWND, text: &str, done: impl FnOnce() + 'static) {
-    question(window, text, TDCBF_OK_BUTTON, |_| done());
+    question(window, split(text), TDCBF_OK_BUTTON, |_| done());
+}
+
+pub fn ask(window: HWND, text: &str, done: impl FnOnce(bool) + 'static) {
+    question(window, split(text), TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON, done);
+}
+
+/// `alert()` of the page. As in the Electron app, its words have no heading.
+pub fn page_says(window: HWND, text: &str, done: impl FnOnce() + 'static) {
+    question(window, ("", text), TDCBF_OK_BUTTON, |_| done());
 }
 
 /// `confirm()` of the page.
-pub fn ask(window: HWND, text: &str, done: impl FnOnce(bool) + 'static) {
-    question(window, text, TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON, done);
+pub fn page_asks(window: HWND, text: &str, done: impl FnOnce(bool) + 'static) {
+    question(window, ("", text), TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON, done);
 }
 
-fn question(window: HWND, text: &str, buttons: TASKDIALOG_COMMON_BUTTON_FLAGS, done: impl FnOnce(bool) + 'static) {
+fn question(
+    window: HWND,
+    (heading, text): (&str, &str),
+    buttons: TASKDIALOG_COMMON_BUTTON_FLAGS,
+    done: impl FnOnce(bool) + 'static,
+) {
     // The dialog grows with its text, and a page can write without end.
     let text: String = text.chars().take(2_000).collect();
-    let (question, rest) = split(&text);
     #[cfg(feature = "stand-in")]
-    stand_in::says(&[question, rest]);
-    let (window, question, rest) = (window.0 as isize, HSTRING::from(question), HSTRING::from(rest));
+    stand_in::says(&[heading, &text]);
+    let (window, heading, text) = (window.0 as isize, HSTRING::from(heading), HSTRING::from(text));
     let Colour(red, green, blue) = BAR.get();
     let show = move || {
         let dialog = TASKDIALOGCONFIG {
@@ -435,8 +448,8 @@ fn question(window: HWND, text: &str, buttons: TASKDIALOG_COMMON_BUTTON_FLAGS, d
             dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
             dwCommonButtons: buttons,
             pszWindowTitle: w!("Zekktris"),
-            pszMainInstruction: PCWSTR(question.as_ptr()),
-            pszContent: if rest.is_empty() { PCWSTR::null() } else { PCWSTR(rest.as_ptr()) },
+            pszMainInstruction: unless_empty(&heading),
+            pszContent: unless_empty(&text),
             pfCallback: Some(question_is_there),
             lpCallbackData: i32::from_le_bytes([red, green, blue, 0]) as isize,
             ..Default::default()
@@ -447,6 +460,11 @@ fn question(window: HWND, text: &str, buttons: TASKDIALOG_COMMON_BUTTON_FLAGS, d
         shown.is_ok() && pressed == IDOK.0
     };
     in_turn(show, done);
+}
+
+/// An empty text would leave room for itself.
+fn unless_empty(text: &HSTRING) -> PCWSTR {
+    if text.is_empty() { PCWSTR::null() } else { PCWSTR(text.as_ptr()) }
 }
 
 /// Hears what happens to a question. `bar`: the colour of its bar.

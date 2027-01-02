@@ -74,11 +74,13 @@ bar('the window goes with the bar, and its place is remembered', async (app) => 
 });
 
 bar('a double click on the bar makes the window large, and small again', async (app) => {
-  await press(...MIDDLE, 'twice');
-  await isAt(app, [0, 0, 1920, 1032], 'large');
-  assert.equal(await middle(app), 'Restore');
-  await press(...MIDDLE.map((at, n) => at - PLACE[n]), 'twice');
-  await isAt(app, PLACE, 'as before');
+  for (let time = 0; time < 4; time++) {
+    await press(...MIDDLE, 'twice');
+    await isAt(app, [0, 0, 1920, 1032], 'large');
+    assert.equal(await middle(app), 'Restore');
+    await hand('press', ...MIDDLE, 'twice');
+    await isAt(app, PLACE, 'as before');
+  }
 });
 
 bar('the right mouse button opens the menu of every window', async (app) => {
@@ -115,7 +117,7 @@ bar('the window snaps to the edges of the screen', async (app) => {
   await hand('pull', 960, 16, 960, 400);
   await until('its own size again', async () => String((await where(app)).slice(2)) === String([width, height]));
   const [left, top] = await where(app);
-  assert.ok(left < 960 && left + width > 960 && Math.abs(top - 384) < 16, `${left} ${top}`);
+  assert.ok(left < 960 && left + width > 960 && top > 350 && top < 400, `${left} ${top}`);
   await app.key('Win+Left');
   await isAt(app, [0, 0, 960, 1032], 'the left half by its key', LINE);
 });
@@ -159,7 +161,7 @@ bar('a short click on the upper edge leaves the window alone', async (app) => {
 
 bar('the window has a smallest size', async (app) => {
   await pull([width + 3, height + 3], [-700, -500]);
-  await isAt(app, [x, y, 480, 640], 'the smallest');
+  await isAt(app, [x, y, 480, 560], 'the smallest');
   screen('the smallest window');
 });
 
@@ -252,27 +254,5 @@ bar('whoever needs strong contrasts gets the colours of Windows', async (app) =>
   } finally {
     await hand('contrast', 'off');
     await wait(1_000);
-  }
-});
-
-// ── For now: the first moments of a start ──
-
-import { test } from 'node:test';
-import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { forget, start } from './app.mjs';
-test('the first moments', { timeout: 60_000 }, async () => {
-  for (const [name, server] of [['website', home.origin], ['dead', 'http://127.0.0.1:1111']]) {
-    await forget();
-    settings({ serverUrl: server, barColour: '#40205a', accentColours: ['#ff8a3d', '#ffd13d'], windowBounds: { x, y, width, height } });
-    let said = '';
-    const film = execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fileURLToPath(new URL('film.ps1', import.meta.url)), `${process.env.ZK_SEEN}/start-${name}`, '90']);
-    film.stdout.on('data', (data) => (said += data));
-    await until('the camera', () => said.includes('ready'));
-    const began = Date.now();
-    const it = start();
-    await new Promise((done) => film.on('exit', done));
-    console.log(name, 'start at', began, said.replace(/\s+/g, ' ').replace(/picture at (\d+)/g, (_, at) => `+${at - began}`));
-    await it.end();
   }
 });

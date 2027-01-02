@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_STATE, HWND
 use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, FindWindowExW};
-use windows::core::{HSTRING, Interface, PWSTR, Result, w};
+use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, Result, w};
 use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 use zekktris_desktop::app::{FromPage, Key, Step};
@@ -735,9 +735,9 @@ impl Guard {
             guard.waits.set(false);
         });
         if kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM {
-            system::ask(self.window, &words, answer);
+            system::page_asks(self.window, &words, answer);
         } else {
-            system::say(self.window, &words, || answer(true));
+            system::page_says(self.window, &words, || answer(true));
         }
         Ok(())
     }
@@ -753,7 +753,7 @@ impl Guard {
     }
 
     fn opens_a_menu(self: &Rc<Guard>, view: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
-        if self.devtools { Ok(()) } else { leave_the_text_its_menu(view, menu) }
+        if self.devtools { Ok(()) } else { fill_the_menu(view, menu) }
     }
 
     fn pressed(&self, what: &ICoreWebView2AcceleratorKeyPressedEventArgs) -> Result<()> {
@@ -958,66 +958,102 @@ fn why(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Why> {
     })
 }
 
-/// What the right mouse button offers, by the browser's own names: what somebody needs who writes or has selected
-/// something. The rest belongs to a browser: reload, open in a new window, save the picture.
-const FOR_TEXT: [&str; 7] = [BETTER_WORD, "undo", "redo", "cut", "copy", "paste", "selectAll"];
-const BETTER_WORD: &str = "spellcheck";
+// ── The right mouse button ──
 
-fn leave_the_text_its_menu(view: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
-    // SAFETY: reads the menu, and takes entries out and puts one in before it is shown.
+/// What the right mouse button can offer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Offer {
+    /// The browser's own entry at this place: it knows itself what to do.
+    Its(usize),
+    /// The browser has other words, but nothing for somebody's name, which is right as it is.
+    Learn,
+    /// Where the browser has none of its own.
+    SelectAll,
+    Line,
+}
+
+/// The same in the same order as in the Electron app: something for whoever writes or has selected a text, and nothing for
+/// anybody else. `names`: what the browser would offer, by its own names.
+fn offers(names: &[String], is_field: bool, is_selected: bool) -> Vec<Offer> {
+    let its = |name: &'static str| names.iter().enumerate().filter(move |(_, is)| *is == name).map(|(at, _)| Offer::Its(at));
+    let mut menu: Vec<_> = its("spellcheck").collect();
+    if !menu.is_empty() {
+        menu.extend([Offer::Line, Offer::Learn, Offer::Line]);
+    }
+    let all = its("selectAll").next().unwrap_or(Offer::SelectAll);
+    if is_field {
+        menu.extend(["cut", "copy", "paste"].into_iter().flat_map(its));
+        menu.extend([Offer::Line, all]);
+    } else if is_selected {
+        menu.extend(its("copy"));
+        menu.push(all);
+    }
+    menu
+}
+
+/// Takes everything out of the browser's menu and puts in what the app offers.
+fn fill_the_menu(view: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
+    // SAFETY: reads what is under the mouse, and changes the list before it is shown.
     unsafe {
-        let all = menu.MenuItems()?;
-        let mut names = vec![];
-        for at in 0..value(|it| all.Count(it))? {
-            let entry = all.GetValueAtIndex(at)?;
-            let is_line = value(|it| entry.Kind(it))? == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR;
-            names.push(if is_line { None } else { Some(text(|it| entry.Name(it))?) });
+        let under_it = menu.ContextMenuTarget()?;
+        let (is_field, is_selected) = (value(|it| under_it.IsEditable(it))?, value(|it| under_it.HasSelection(it))?);
+        let (list, mut its, mut names) = (menu.MenuItems()?, vec![], vec![]);
+        for _ in 0..value(|it| list.Count(it))? {
+            let entry = list.GetValueAtIndex(0)?;
+            list.RemoveValueAtIndex(0)?;
+            names.push(text(|it| entry.Name(it))?);
+            its.push(entry);
         }
-        let stays = staying(&names);
-        for at in (0..names.len()).rev().filter(|at| !stays.contains(at)) {
-            all.RemoveValueAtIndex(at as u32)?;
-        }
-        let better_words = stays.iter().take_while(|at| names[**at].as_deref() == Some(BETTER_WORD)).count();
-        if better_words > 0 {
-            all.InsertValueAtIndex(better_words as u32, &word_is_right(view, menu)?)?;
-        }
+        let offers = offers(&names, is_field.as_bool(), is_selected.as_bool());
         #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("Offers({})", stays.iter().map(|at| names[*at].as_deref().unwrap_or("-")).collect::<Vec<_>>().join(" ")));
-        menu.SetHandled(stays.is_empty())
+        crate::stand_in::note(format!("Offers({})", offers.iter().map(|offer| called(*offer, &names)).collect::<Vec<_>>().join(" ")));
+        for (at, offer) in offers.iter().enumerate() {
+            let entry = match offer {
+                Offer::Its(place) => its[*place].clone(),
+                Offer::Learn => {
+                    let word = text(|it| under_it.SelectionText(it))?;
+                    own_entry(view, w!("Add to dictionary"), move |_| system::learn(&word, &language()))?
+                }
+                Offer::SelectAll => own_entry(view, w!("Select all"), |view| {
+                    let _ = view.ExecuteScript(w!("document.execCommand('selectAll')"), None);
+                })?,
+                Offer::Line => maker(view)?.CreateContextMenuItem(w!(""), None, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)?,
+            };
+            list.InsertValueAtIndex(at as u32, &entry)?;
+        }
+        menu.SetHandled(offers.is_empty())
     }
 }
 
-/// The browser offers other words, but nothing for somebody's name, which is right as it is.
-fn word_is_right(view: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<ICoreWebView2ContextMenuItem> {
-    // SAFETY: reads which word it is, and makes an entry for the menu. Its handler goes with it.
+fn maker(view: &ICoreWebView2) -> Result<ICoreWebView2Environment9> {
+    // SAFETY: asks the view for what made it.
+    unsafe { view.cast::<ICoreWebView2_2>()?.Environment()?.cast() }
+}
+
+/// An entry of the app's own. `does` goes with it.
+fn own_entry(view: &ICoreWebView2, label: PCWSTR, does: impl Fn(&ICoreWebView2) + 'static) -> Result<ICoreWebView2ContextMenuItem> {
+    let on = view.clone();
+    let chosen = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+        does(&on);
+        Ok(())
+    }));
+    // SAFETY: the label lives until the call is over, and the entry keeps what hangs on it.
     unsafe {
-        let target = menu.ContextMenuTarget()?;
-        let word = text(|it| target.SelectionText(it))?;
-        let maker = view.cast::<ICoreWebView2_2>()?.Environment()?.cast::<ICoreWebView2Environment9>()?;
-        let entry = maker.CreateContextMenuItem(w!("Add to dictionary"), None, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?;
-        let chosen = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
-            system::learn(&word, &language());
-            Ok(())
-        }));
+        let entry = maker(view)?.CreateContextMenuItem(label, None, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?;
         entry.add_CustomItemSelected(&chosen, &mut 0)?;
         Ok(entry)
     }
 }
 
-/// The places of the entries that stay. `None` is a line: it stays where it parts two of them.
-fn staying(names: &[Option<String>]) -> Vec<usize> {
-    let (mut stays, mut line) = (vec![], None);
-    for (at, name) in names.iter().enumerate() {
-        match name {
-            None => line = Some(at),
-            Some(name) if FOR_TEXT.contains(&name.as_str()) => {
-                let parts = line.take().filter(|_| !stays.is_empty());
-                stays.extend(parts.into_iter().chain([at]));
-            }
-            Some(_) => {}
-        }
+/// What a test reads.
+#[cfg(any(test, feature = "stand-in"))]
+fn called(offer: Offer, names: &[String]) -> &str {
+    match offer {
+        Offer::Its(place) => &names[place],
+        Offer::Learn => "learn",
+        Offer::SelectAll => "all",
+        Offer::Line => "-",
     }
-    stays
 }
 
 /// What somebody wants who presses this key. `held`: Ctrl and Alt. Both together write letters on many keyboards.
@@ -1075,7 +1111,7 @@ impl ServerPage {
             Ok(())
         }));
         let menu = ContextMenuRequestedEventHandler::create(Box::new(|view, menu| match (view, menu) {
-            (Some(view), Some(menu)) => leave_the_text_its_menu(&view, &menu),
+            (Some(view), Some(menu)) => fill_the_menu(&view, &menu),
             _ => Ok(()),
         }));
         // SAFETY: each handler takes what its event gives, and goes with the view.
@@ -1250,17 +1286,15 @@ mod tests {
     }
 
     #[test]
-    fn of_the_browsers_menu_only_what_belongs_to_text_stays() {
-        let left = |all: &str| {
-            let names: Vec<_> = all.split(' ').map(|name| (name != "-").then(|| name.to_owned())).collect();
-            staying(&names).iter().map(|at| names[*at].as_deref().unwrap_or("-").to_owned()).collect::<Vec<_>>().join(" ")
+    fn the_right_mouse_button_offers_what_belongs_to_text() {
+        let offered = |names: &str, is_field, is_selected| {
+            let names: Vec<_> = names.split(' ').map(str::to_owned).collect();
+            offers(&names, is_field, is_selected).into_iter().map(|offer| called(offer, &names).to_owned()).collect::<Vec<_>>().join(" ")
         };
-        assert_eq!(
-            left("emoji - spellcheck spellcheck - undo redo - cut copy paste - share - selectAll - inspectElement"),
-            "spellcheck spellcheck - undo redo - cut copy paste - selectAll",
-        );
-        assert_eq!(left("back reload - copy"), "copy");
-        assert_eq!(left("openLinkInNewWindow - saveLinkAs - copyLinkLocation"), "");
+        assert_eq!(offered("emoji  undo redo  cut copy paste  share  selectAll  inspectElement", true, false), "cut copy paste - selectAll");
+        assert_eq!(offered("spellcheck spellcheck  cut copy paste", true, true), "spellcheck spellcheck - learn - cut copy paste - all");
+        assert_eq!(offered("back reload  copy  print", false, true), "copy all");
+        assert_eq!(offered("openLinkInNewWindow  saveLinkAs  copyLinkLocation", false, false), "");
     }
 
     #[test]

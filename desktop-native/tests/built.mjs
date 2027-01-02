@@ -240,6 +240,22 @@ app('the browser asks what to share, and a change of mind is no fault', async (a
   screen('after a change of mind');
 });
 
+app('the list of what can be shared has room in the smallest window', async (app) => {
+  await app.js(SHARES);
+  await until('it is in front', () => inFront(app));
+  await hand('pull', BOUNDS.x + BOUNDS.width + 3, BOUNDS.y + BOUNDS.height + 3, BOUNDS.x + 300, BOUNDS.y + 300);
+  await wait(500);
+  const [, width, height] = String(await windows(app)).match(/ at \d+,\d+,(\d+),(\d+)/).map(Number);
+  await hand('press', ...BUTTON);
+  const [, x, y, wide, high] = (await hand('find', 'At home', '^Cancel$')).match(/ at (\d+),(\d+),(\d+),(\d+)/).map(Number);
+  await wait(1_500);
+  screen('what to share in the smallest window');
+  console.log(`the window is ${width} x ${height}, "Cancel" lies at ${x - BOUNDS.x}, ${y - BOUNDS.y}`);
+  assert.ok(x + wide < BOUNDS.x + width && y + high < BOUNDS.y + height);
+  await hand('click', 'At home', '^Cancel$');
+  assert.match(await answer(app, 1), /NotAllowedError/);
+});
+
 /** What is shared, and how large the pictures are that arrive. */
 const SHARED = `(async () => {
   const video = Object.assign(document.createElement('video'), { srcObject: answers.at(-1), muted: true });

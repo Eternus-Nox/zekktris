@@ -278,10 +278,12 @@ test('the server passes on nothing it could read', { skip: !ZK_TRACKS }, () => {
   for (const track of tracks) assert.match(track, /GCM/, track);
 });
 
-test('who quits is out of the call at once', { timeout: 60_000 }, async (t) => {
-  assert.equal((await inIt()).length, 2);
+test('who quits is out of the call at once', { skip: !ZK_TRACKS, timeout: 60_000 }, async (t) => {
+  // Zekktris keeps the place for a while, in case that only the line has broken. The call itself has to know better.
+  const inTheCall = () => new Set(execSync(ZK_TRACKS).toString().trim().split('\n').map((track) => track.split(' ')[0])).size;
+  assert.equal(inTheCall(), 2);
   const began = Date.now();
   await app.quit('Quit');
-  await until('nobody but the other one', async () => (await inIt()).length === 1, 5_000);
+  await until('nobody but the other one', () => inTheCall() === 1, 5_000);
   t.diagnostic(`after ${Date.now() - began} ms`);
 });

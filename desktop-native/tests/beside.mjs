@@ -11,7 +11,7 @@ const { ZK_SERVER: SERVER, ZK_APP: MAIL, ZK_CHROME: OTHER, ZK_SEEN } = process.e
 const password = readFileSync(process.env.ZK_PASSWORD, 'utf8').trim();
 const SEEN = `${ZK_SEEN}\\beside`;
 mkdirSync(SEEN, { recursive: true });
-const powershell = (command) => execFileSync('powershell', ['-NoProfile', '-Command', command]).toString().trim();
+const powershell = (command) => execFileSync('powershell', ['-NoProfile', '-Command', `${command}\nexit 0`]).toString().trim();
 const PLACE = { x: 60, y: 40, width: 1280, height: 800 };
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 
@@ -104,19 +104,34 @@ const TASKBAR = 'Shell_TrayWnd';
 const ARROW = 'Hidden Icons|Chevron';
 const there = (window, name) => hand('find', window, name, '-Seconds', '1').catch(() => null);
 
+/** Where the window is, as Windows sees it. */
+const place = async (app) =>
+  (await hand('windows')).split(/\r?\n/).filter((line) => line.startsWith(`${app.program.pid} `)).map((line) => line.replace(/^\d+ /, '')).join(' | ');
+
 /** A moment that fails leaves the others alone. */
 async function moment(app, name, run, where) {
   try {
     await run();
     picture(`${name}-${app.name}`, where);
-    console.log(`${app.name}: ${name}`);
+    console.log(`${app.name}: ${name} ${await place(app)}`);
   } catch (error) {
     console.log(`${app.name}: ${name} FAILED: ${error.message.slice(0, 300)}`);
     picture(`${name}-${app.name}-failed`, [0, 0, 1920, 1080]);
   }
 }
 
-const TEXT = '<textarea style="position:fixed;left:40px;top:60px;width:600px;height:200px;font-size:30px;color:#000;background:#fff">some good words </textarea><p style="position:fixed;left:40px;top:300px;font-size:30px;user-select:text">words to read</p><a href="https://example.com" style="position:fixed;left:40px;top:400px;font-size:30px">a link</a><img src="/icon-192.png" style="position:fixed;left:40px;top:470px;width:100px">';
+/** The website lets no style in that stands in the markup. */
+const TEXT = `void (() => {
+  document.querySelector('#root').style.display = 'none';
+  const all = document.createElement('div');
+  all.id = 'try';
+  const add = (kind, style, more) => all.append(Object.assign(document.createElement(kind), more, { style: 'position:fixed;left:40px;margin:0;font-size:30px;' + style }));
+  add('textarea', 'top:60px;width:600px;height:200px;color:#000;background:#fff', { value: 'some good words ' });
+  add('p', 'top:300px;color:#fff;user-select:text', { textContent: 'words to read' });
+  add('a', 'top:400px', { textContent: 'a link', href: 'https://example.com' });
+  add('img', 'top:470px;width:100px', { src: '/icon-192.png' });
+  document.body.append(all);
+})()`;
 
 async function everything(make, chat) {
   let app = await make({ serverUrl: SERVER, windowBounds: PLACE });
@@ -165,6 +180,24 @@ async function everything(make, chat) {
   }, [0, 0, 1920, 1080]);
   await hand('press', 1920 - 69, 16);
   await wait(800);
+  await shot('06-pulled-down', async () => {
+    await on(1280 - 69, 16);
+    await wait(1_000);
+    await hand('pull', 960, 16, 960, 400);
+    await wait(800);
+  }, [0, 0, 1920, 1080]);
+  await shot('06-at-the-left-edge', async () => {
+    await hand('pull', 960, 390, 0, 500);
+    await wait(1_500);
+    keys('{ESC}');
+  }, [0, 0, 1920, 1080]);
+  await app.end();
+  app = await make({ serverUrl: SERVER, windowBounds: PLACE });
+  await loaded();
+  await js(`void (location.href = '/channels/@me/${chat.id}')`);
+  await wait(1_500);
+  await loaded();
+  await wait(2_500);
   await shot('07-double-click', async () => {
     await on(640, 16, 'twice');
     await wait(1_000);
@@ -224,7 +257,7 @@ async function everything(make, chat) {
   });
   keys('{ESC}');
   await wait(500);
-  await js(`void (document.querySelector('#root').style.display = 'none', document.body.insertAdjacentHTML('beforeend', ${JSON.stringify(`<div id="try">${TEXT}</div>`)}))`);
+  await js(TEXT);
   await shot('17-menu-in-a-field', async () => {
     await on(300, 200);
     await on(300, 200, 'right');
@@ -285,12 +318,14 @@ async function everything(make, chat) {
   }, [400, 560, 1120, 520]);
   keys('{ESC}');
   await shot('27-tray', async () => {
-    if (!(await there('Overflow', '^Zekktris'))) await hand('click', TASKBAR, ARROW);
-    await hand('find', 'Overflow', '^Zekktris');
-    await wait(700);
+    if (!(await there('Overflow', '.'))) await hand('click', TASKBAR, ARROW);
+    await wait(1_000);
+    console.log(await hand('list', 'Overflow'));
   }, [1400, 700, 520, 380]);
   await shot('28-menu-of-the-tray', async () => {
-    await hand('click', 'Overflow', '^Zekktris', 'right');
+    // The newest icon is the first one.
+    const [, x, y, wide, high] = (await hand('list', 'Overflow')).match(/^Button .* at (\d+),(\d+),(\d+),(\d+)/m).map(Number);
+    await hand('press', x + wide / 2, y + high / 2, 'right');
     await wait(1_200);
   }, [1200, 560, 720, 520]);
   keys('{ESC}');

@@ -116,7 +116,8 @@ app('a sound plays before anybody has clicked, as when a call comes in', async (
 app('confirm and alert ask, and the page goes on with the answer', async (app) => {
   let answer = app.js(`confirm('Delete the event? This cannot be undone.')`);
   let [texts, buttons] = await question(app);
-  assert.deepEqual(texts.sort(), ['Delete the event?', 'This cannot be undone.']);
+  // On a Mac the question stands above the rest.
+  assert.equal(texts.sort().join(' '), 'Delete the event? This cannot be undone.');
   assert.deepEqual(buttons.sort(), ['Cancel', 'OK']);
   await app.press('OK');
   assert.equal(await answer, true);
