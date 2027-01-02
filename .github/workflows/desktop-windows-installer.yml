@@ -1,5 +1,5 @@
-# Packs the desktop app for Windows into its installer and tries that on one of GitHub's computers: over the app that
-# people have today, back again, as an update, and taken off.
+# Packs the desktop app for Windows into its installer. That one file is then tried on two of GitHub's computers, one of
+# them as old as Windows 10: over the app that people have today, back again, as an update, and taken off.
 name: Installer for Windows
 
 on:
@@ -14,15 +14,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  installer:
-    name: Installer
+  pack:
+    name: Pack it
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       RUST: 1.100.1
-      ZK_SEEN: ${{ github.workspace }}\seen
       ZK_NEW: ${{ github.workspace }}\made\Zekktris-2.0.0.exe
-      ZK_TODAY: ${{ github.workspace }}\today\Zekktris.exe
     steps:
       - name: Get the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,7 +29,7 @@ jobs:
 
       - name: Get Rust
         run: |
-          New-Item -ItemType Directory -Force $env:ZK_SEEN, made, today | Out-Null
+          New-Item -ItemType Directory -Force made | Out-Null
           rustup toolchain install $env:RUST --profile minimal --no-self-update
           rustup default $env:RUST
 
@@ -79,8 +77,41 @@ jobs:
             if ($LASTEXITCODE) { throw "$file looks dangerous to it, or it could not look" }
           }
 
+      - name: Hand it on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer
+          path: made\Zekktris-2.0.0.exe
+          retention-days: 2
+
+  try:
+    name: Try it (${{ matrix.system }})
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    env:
+      ZK_SEEN: ${{ github.workspace }}\seen
+      ZK_NEW: ${{ github.workspace }}\made\Zekktris-2.0.0.exe
+      ZK_TODAY: ${{ github.workspace }}\today\Zekktris.exe
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer
+          path: made
+
       - name: Get the app that people have today
         run: |
+          New-Item -ItemType Directory -Force $env:ZK_SEEN, today | Out-Null
           $feed = 'https://zekktris.com/desktop/updates'
           $says = (Invoke-WebRequest "$feed/latest.yml").Content
           if ($says -is [byte[]]) { $says = [Text.Encoding]::UTF8.GetString($says) }
@@ -92,6 +123,8 @@ jobs:
       - name: Try the installer
         timeout-minutes: 20
         working-directory: desktop-native
+        # The older PowerShell, which the test uses, doesn't find all its parts when the newer one has started it.
+        shell: powershell
         run: |
           # The window of the program that runs all this covers most of the screen.
           (New-Object -ComObject Shell.Application).MinimizeAll()
@@ -101,14 +134,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: seen
+          name: seen-${{ matrix.system }}
           path: seen
           retention-days: 7
-
-      - name: Keep the installer
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: installer
-          path: made\Zekktris-2.0.0.exe
-          retention-days: 2
