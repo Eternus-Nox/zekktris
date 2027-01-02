@@ -153,49 +153,6 @@ async function clickOnNews() {
   await until('the page hears it', () => went.slice(before).includes('/clicked'));
 }
 
-const OTHER = '{5b1c6b7e-3f0e-4c55-9d52-6f3c1a0b7e11}';
-const link = (what, ...more) => powershell(`& '${import.meta.dirname}\\link.ps1' ${what} "$([Environment]::GetFolderPath('Programs'))\\Zekktris.lnk" ${more.map((one) => `'${one}'`).join(' ')}`);
-/** For now: what becomes of a notification of today's app that nobody has clicked when the app is quit? */
-async function leftOver() {
-  const count = () => powershell(`[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-    try { @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('com.zekktris.desktop')).Count } catch { "no answer: $($_.Exception.Message)" }; exit 0`);
-  const says = [`before ${count()}`];
-  await hand('press', 300, 300);
-  write();
-  await hand('find', 'notification', '^Sam$');
-  says.push(`shown ${count()}`);
-  await until('it is in the list', async () => !(await there('notification', '^Sam$')), 30_000);
-  says.push(`gone from the screen ${count()}`);
-  await hand('news');
-  await wait(2_500);
-  screen('left by the app of today while it runs');
-  says.push(`in the list while it runs: ${(await there('(ction|ification) [Cc]enter', '^Sam')) ?? 'nothing'}`);
-  keys('{ESC}');
-  await wait(1_000);
-  const ICON = '^Zekktris(?! -)';
-  let window = TASKBAR;
-  if (!(await there(window, ICON))) {
-    if (!(await there('Overflow', ICON))) await hand('click', window, 'Hidden Icons|Chevron');
-    window = 'Overflow';
-  }
-  await wait(500);
-  await hand('click', window, ICON, 'right');
-  await wait(1_500);
-  keys('{UP}{ENTER}');
-  await until('it has ended', () => !known().runs.length, 20_000);
-  await wait(2_000);
-  says.push(`after "Quit" ${count()}`);
-  await hand('news');
-  await wait(2_500);
-  screen('left by the app of today');
-  const clicked = await hand('click', '(ction|ification) [Cc]enter', '^Sam', '-Seconds', '3').then(() => 'clicked', () => 'nothing to click');
-  await wait(7_000);
-  screen('left by the app of today after a click');
-  says.push(`${clicked}: runs ${JSON.stringify(known().runs)}, in the list ${count()}`);
-  keys('{ESC}');
-  console.log(`LEFT BY TODAY'S APP: ${says.join('; ')}`);
-}
-
 const step = (name, run) => test(name, { timeout: 400_000 }, async () => {
   const began = logged().length;
   try {
@@ -266,13 +223,6 @@ step('somebody has the app of today, and is signed in', async () => {
   assert.deepEqual(is.size, [1000, 600, 1]);
   await beDisturbed();
   await clickOnNews();
-  await leftOver().catch((why) => console.log(`LEFT failed: ${why.stack}`));
-  if (!known().runs.length) {
-    const next = opened();
-    start();
-    await next;
-    await wait(3_000);
-  }
 });
 
 step('they open the new installer while the old app runs', async () => {
@@ -314,16 +264,15 @@ step('it was closed, somebody writes, and a click on the notification leads back
 });
 
 step('somebody has written, the app was quit, and a click in the list of notifications starts it', async () => {
-  // Away from where it comes up: it stays there for as long as the mouse is over it.
-  await hand('press', 300, 300);
   write();
   await hand('find', 'notification', '^Sam$');
-  await until('it is in the list', async () => !(await there('notification', '^Sam$')), 30_000);
   await hand('leave');
   await until('it has ended', () => !known().runs.length);
   const next = opened();
   next.catch(() => {});
+  // The list comes in from the side.
   await hand('news');
+  await wait(2_000);
   await hand('click', '(ction|ification) [Cc]enter', '^Sam');
   signedIn(await next, OURS);
   await until('it is in front', inFront);
