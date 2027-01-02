@@ -2,7 +2,7 @@
 #   powershell -File tests/hand.ps1 windows                        prints all windows, each behind the number of its program
 #   powershell -File tests/hand.ps1 list <window>                  prints everything in it
 #   powershell -File tests/hand.ps1 find <window> <name>           waits for something with this name, and prints where it is
-#   powershell -File tests/hand.ps1 click <window> <name> [right]  and clicks on it
+#   powershell -File tests/hand.ps1 click <window> <name> [right]  and clicks on it. "toggle" in place of "right": only on a switch
 #   powershell -File tests/hand.ps1 drag <window> <name> <x> <y>   and drags it to this place on the screen
 #   powershell -File tests/hand.ps1 press <x> <y>                  clicks at this place on the screen
 #   powershell -File tests/hand.ps1 again <x> <y> <times>          clicks there and presses Esc after a while, again and again

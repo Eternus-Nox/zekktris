@@ -326,6 +326,8 @@ fn alert(text: &str, mtm: MainThreadMarker) -> Retained<NSAlert> {
     alert.setMessageText(&NSString::from_str(question));
     alert.setInformativeText(&NSString::from_str(rest));
     alert.addButtonWithTitle(&NSString::from_str("OK"));
+    // As it is made, nobody could quit while it is open, and it would stop the whole Mac from starting again.
+    alert.window().setPreventsApplicationTerminationWhenModal(false);
     #[cfg(feature = "stand-in")]
     stand_in::unseen(&alert.window());
     alert

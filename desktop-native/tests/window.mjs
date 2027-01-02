@@ -625,6 +625,17 @@ app('a place on a screen that is gone is the middle of this one', async (app) =>
   else assert.deepEqual(at, [9_000, 9_000]);
 }, { given: ['--hidden'], of: { windowBounds: { x: 9_000, y: 9_000, width: 700, height: 650 } } });
 
+// Nobody has looked yet whether the page hears it on Windows.
+for (const way of WINDOWS ? [] : ENDS) app(`the page hears of "${way}" and has a last word, as in a browser`, async (app) => {
+  home.pages['/bye'] = (_, answer) => answer.end();
+  await app.js(`void addEventListener('pagehide', () => navigator.sendBeacon('/bye'))`);
+  // It waits for the answer, and the app doesn't.
+  app.js(`confirm('Really?')`).catch(() => {});
+  await question(app);
+  await app.quit(way);
+  await until('its last word', () => home.wanted('/bye') === 1);
+});
+
 for (const way of ENDS) app(`what the website has just stored is there at the next start, after "${way}"`, async (app) => {
   home.pages['/in'] = (_, answer) => answer.writeHead(200, { 'set-cookie': 'session=yes; Max-Age=600; HttpOnly; SameSite=Lax; Path=/' }).end();
   // So much isn't written by chance before the end. Once the answer is here, all of it has left the page.

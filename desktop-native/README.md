@@ -58,8 +58,10 @@ as a stamp and nearly invisible, it makes no sound, it has a clipboard of its ow
 Windows the window is real, and the tests move the mouse and press keys. They are meant for a computer that does nothing
 else. `ZK_SEEN=/path/of/a/folder` in front keeps pictures of what was seen: look at them when you change how something looks.
 
-`tests/windows.mjs` is for what only Windows has. `tests/built.mjs` tries the app there as people get it: with a mouse that
-looks for its icon beside the clock, clicks on a real notification, and locks the computer in the end.
+`tests/windows.mjs` is for what only Windows has. `tests/built.mjs` tries the app there as people get it. `tests/hand.ps1`
+finds things on the screen by their names and clicks on them: the icon beside the clock, a real notification, the
+browser's list of what can be shared. It changes settings of Windows and locks the computer in the end, so it is for
+GitHub's computers only.
 
 `tests/call.mjs` is an encrypted call between the app and Chrome. It needs a Zekktris server with calls and two people on
 it. Its first lines say what it wants to know. `tests/whole.mjs` sets up such a server for as long as the test runs.
@@ -114,6 +116,11 @@ computers a version is, so that a fault meets a few people first, and `0` stops 
 - **Notifications and starting at login** on the Mac need the packed app, and macOS talks to the person about both. So no
   test goes that far: try them by hand when you change `src/system/mac/notes.rs` or `start_at_login` in
   `src/system/mac.rs`.
+- **A file on Windows can stand still for ever.** When the lines of two files break at once, WebView2 sometimes forgets to
+  say that one of them goes on. So a file that hasn't grown for a minute counts as broken off (`Patience` in
+  `src/downloads.rs`).
+- **While somebody chooses what to share on Windows**, our window is left out of every picture of the screen. WebView2
+  takes pictures of all windows for its list, and both could wait for each other for ever.
 - **The log** (`log.txt` beside the settings, opened from the window for the server) says what the app did, and never an
   address, a name or a text. `src/log.rs` decides what stands in it.
 - **The Mac's icons** are made from the website's with `bash pack/mac/icons.sh`, and the finished files are kept in git.

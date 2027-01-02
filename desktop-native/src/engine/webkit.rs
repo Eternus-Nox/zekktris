@@ -12,12 +12,13 @@ use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::NSWindow;
 use objc2_foundation::{
-    NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSNumber, NSObject, NSProgressReporting, NSString, NSURL,
-    NSURLErrorDomain, NSURLErrorFailingURLErrorKey, NSURLRequest, NSURLResponse, NSUserDefaults, ns_string,
+    NSArray, NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSError, NSHTTPURLResponse, NSNumber, NSObject,
+    NSProgressReporting, NSRunLoop, NSString, NSURL, NSURLErrorDomain, NSURLErrorFailingURLErrorKey, NSURLRequest,
+    NSURLResponse, NSUserDefaults, ns_string,
 };
 use objc2_web_kit::*;
 use std::cell::{Cell, RefCell};
-use std::{fs, io::Read, path::Path, path::PathBuf};
+use std::{fs, io::Read, path::Path, path::PathBuf, time::Duration, time::Instant};
 use tao::window::Window;
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtMacOS};
 use zekktris_desktop::app::{FromPage, Step};
@@ -147,10 +148,39 @@ impl Page for Website {
         }
     }
 
-    /// Half a file is no use to anybody, so it goes. What the website has just stored has to stay, for example that
-    /// somebody has signed out. WebKit would write it down half a second later, but its processes end with this one.
     fn leave(&self) {
+        // Half a file is no use to anybody.
         self.guard.ivars().files.take().iter().for_each(Saving::clear);
+        self.say_goodbye();
+        self.write_down();
+    }
+}
+
+impl Website {
+    /// The page hears that it goes, as in a browser: then the website leaves a call. Otherwise the others would see
+    /// somebody in it for twenty seconds who is gone. An empty page takes its place, and it goes before that one comes.
+    fn say_goodbye(&self) {
+        let watch = self.guard.ivars();
+        if !watch.at_home.get() {
+            return;
+        }
+        // Who waits for an answer hears nothing else.
+        if let Some(window) = self.view.webview().window() {
+            system::end_question(&window);
+        }
+        self.notice("");
+        // One that hangs hears nothing any more.
+        let end = Instant::now() + Duration::from_secs(1);
+        while watch.notice.get() && Instant::now() < end {
+            // SAFETY: a constant of the system.
+            let mode = unsafe { NSDefaultRunLoopMode };
+            NSRunLoop::currentRunLoop().runMode_beforeDate(mode, &NSDate::dateWithTimeIntervalSinceNow(0.1));
+        }
+    }
+
+    /// What the website has just stored has to stay, for example that somebody has signed out. WebKit would write it
+    /// down half a second later, but its processes end with this one.
+    fn write_down(&self) {
         // SAFETY: reads a setting of the view.
         let stored = unsafe { self.view.webview().configuration().websiteDataStore() };
         if stored.respondsToSelector(sel!(_sendNetworkProcessWillSuspendImminently)) {

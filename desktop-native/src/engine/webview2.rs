@@ -204,9 +204,40 @@ impl Page for Website {
         let _ = self.view().focus();
     }
 
-    /// Half a file is no use to anybody, so it goes. The browser ends a moment after the app, and clears up until then.
     fn leave(&self) {
+        // Half a file is no use to anybody. The browser ends a moment after the app, and clears up until then.
         self.guard.files.take().iter().for_each(Saving::clear);
+        self.say_goodbye();
+    }
+}
+
+impl Website {
+    /// The page hears that it goes, as in a browser: then the website leaves a call. Otherwise the others would see
+    /// somebody in it for twenty seconds who is gone. An empty page takes its place, and it goes before that one comes.
+    fn say_goodbye(&self) {
+        if !self.guard.at_home.get() {
+            return;
+        }
+        let way = std::env::var("ZK_TRY").unwrap_or_default();
+        if way.is_empty() {
+            return;
+        }
+        // Who waits for an answer hears nothing else.
+        system::end_question(self.guard.window);
+        if way.contains("close") {
+            system::go_on_until(|| false, Duration::from_millis(200));
+            // SAFETY: nothing to hold.
+            let _ = unsafe { self.view().controller().Close() };
+            return;
+        }
+        self.notice("");
+        // One that hangs hears nothing any more.
+        let began = Instant::now();
+        system::go_on_until(|| !self.guard.at_home.get(), Duration::from_secs(1));
+        crate::stand_in::note(format!("Gone(after {} ms)", began.elapsed().as_millis()));
+        if way.contains("longer") {
+            system::go_on_until(|| false, Duration::from_millis(300));
+        }
     }
 }
 

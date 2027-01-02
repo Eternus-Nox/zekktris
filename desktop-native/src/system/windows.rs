@@ -250,6 +250,23 @@ pub fn put_in_the_middle(window: &Window) {
     ));
 }
 
+/// Goes on with what comes in until something is done, but not for ever. Only for the end of the program: nothing else may
+/// wait.
+pub fn go_on_until(done: impl Fn() -> bool, longest: Duration) {
+    let end = Instant::now() + longest;
+    let mut message = MSG::default();
+    while !done() && Instant::now() < end {
+        // SAFETY: what every program with a window does: each message goes to the window it is for.
+        unsafe {
+            MsgWaitForMultipleObjects(None, false, 50, QS_ALLINPUT);
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+}
+
 /// The size of what is inside.
 pub fn inner_size(window: &Window) -> Size {
     let size: LogicalSize<f64> = window.inner_size().to_logical(window.scale_factor());
