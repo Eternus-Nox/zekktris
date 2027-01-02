@@ -17,10 +17,11 @@ const STORED: &str = "Local Storage/leveldb";
 
 /// `from` is the folder of the other app, `to` that of this one. Gives what is to be written down, if anything was done.
 pub fn arrive(from: &Path, to: &Path) -> Option<String> {
-    if !from.join(SETTINGS).is_file() || to.join(SETTINGS).exists() || to.join(BROWSER).exists() {
+    let was_used = from.join(SETTINGS).is_file() || from.join(COOKIES[0]).is_file();
+    if !was_used || to.join(SETTINGS).exists() || to.join(BROWSER).exists() {
         return None;
     }
-    // Without what the browser stored they sign in once more. Without their settings they choose their server again.
+    // Without what the browser stored they sign in once more. Settings are missing where nobody ever changed any.
     let stored = stored(from, to);
     let settings = fs::copy(from.join(SETTINGS), to.join(SETTINGS)).map(drop);
     let said = |it: io::Result<()>| it.map_or_else(|error| format!("no ({error})"), |()| "yes".to_owned());
@@ -110,9 +111,20 @@ mod tests {
     }
 
     #[test]
+    fn nobody_has_to_have_changed_a_setting() {
+        let (from, to) = folders("plain");
+        fs::remove_file(from.join(SETTINGS)).unwrap();
+        assert!(arrive(&from, &to).unwrap().contains("sign-in yes, settings no ("));
+        assert_eq!(read(to.join("EBWebView/Default/Network/Cookies")), "who is signed in");
+        assert_eq!(arrive(&from, &to), None);
+        forget(&from);
+    }
+
+    #[test]
     fn nobody_comes_from_anywhere() {
         let (from, to) = folders("nobody");
         fs::remove_file(from.join(SETTINGS)).unwrap();
+        fs::remove_file(from.join(COOKIES[0])).unwrap();
         assert_eq!(arrive(&from, &to), None);
         assert_eq!(fs::read_dir(&to).unwrap().count(), 0);
         forget(&from);

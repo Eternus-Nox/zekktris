@@ -70,15 +70,13 @@ jobs:
           sha256sum made/Zekktris-2.0.0.exe desktop-native/target/release/zekktris-desktop.exe
 
       - name: Ask the virus scanner of Windows
-        if: always()
-        continue-on-error: true
         run: |
           $scanner = (Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe", "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1).FullName
           "scanner: $scanner"
           & $scanner -SignatureUpdate
           foreach ($file in $env:ZK_NEW, "$pwd\desktop-native\target\release\zekktris-desktop.exe") {
             & $scanner -Scan -ScanType 3 -File $file -DisableRemediation
-            "$file ended with $LASTEXITCODE"
+            if ($LASTEXITCODE) { throw "$file looks dangerous to it, or it could not look" }
           }
 
       - name: Get the app that people have today
