@@ -1,5 +1,6 @@
-# Packs the desktop app for Windows into its installer. That one file is then tried on two of GitHub's computers, one of
-# them as old as Windows 10: over the app that people have today, back again, as an update, and taken off.
+# Packs the desktop app for Windows into its installer. That one file is then tried on GitHub's computers, two kinds of
+# them, one as old as Windows 10: over the app that people have today, back again, as an update, and taken off. Others try
+# what happens when something goes wrong in the middle of it.
 name: Installer for Windows
 
 on:
@@ -85,14 +86,15 @@ jobs:
           retention-days: 2
 
   try:
-    name: Try it (${{ matrix.system }})
+    name: Try it (${{ matrix.system }}, ${{ matrix.test }})
     needs: pack
     strategy:
       fail-fast: false
       matrix:
         system: [windows-2025, windows-2022]
+        test: [installer, interrupted]
     runs-on: ${{ matrix.system }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       ZK_SEEN: ${{ github.workspace }}\seen
       ZK_NEW: ${{ github.workspace }}\made\Zekktris-2.0.0.exe
@@ -121,19 +123,19 @@ jobs:
           if (-not $says.Contains($is)) { throw 'this is another file than the feed names' }
 
       - name: Try the installer
-        timeout-minutes: 20
+        timeout-minutes: 28
         working-directory: desktop-native
         # The older PowerShell, which the test uses, doesn't find all its parts when the newer one has started it.
         shell: powershell
         run: |
           # The window of the program that runs all this covers most of the screen.
           (New-Object -ComObject Shell.Application).MinimizeAll()
-          node --test --test-reporter=spec tests/installer.mjs
+          node --test --test-reporter=spec tests/${{ matrix.test }}.mjs
 
       - name: Keep what was seen
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: seen-${{ matrix.system }}
+          name: seen-${{ matrix.system }}-${{ matrix.test }}
           path: seen
           retention-days: 7

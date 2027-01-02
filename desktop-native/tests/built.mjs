@@ -167,14 +167,16 @@ async function icon() {
   await wait(500);
   return 'Overflow';
 }
-/** Opens its menu. Windows moves a new icon to another place after a while, and then the click meets its neighbour. */
-async function openMenu() {
+/** Until something comes of it: Windows moves a new icon to another place after a while, and then a click meets its neighbour. */
+async function clickIcon(comes, ...button) {
   for (let time = 1; ; time++) {
-    const is = await hand('click', await icon(), ICON, 'right');
-    if (time === 3 || (await there(MENU, '^Open Zekktris$'))) return is;
+    const is = await hand('click', await icon(), ICON, ...button);
+    if (time === 3 || (await comes())) return is;
     keys('{ESC}{ESC}');
   }
 }
+const openMenu = () => clickIcon(() => there(MENU, '^Open Zekktris$'), 'right');
+const openWindow = (app) => clickIcon(() => wait(1_000).then(() => inFront(app)));
 
 app('the icon beside the clock leads back to the window, and its menu ends the app', async (app) => {
   await app.js(`document.title = '(3) At home'`);
@@ -186,9 +188,9 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   keys('%{F4}');
   await until('the window is hidden', async () => !(await windows(app)).length);
   assert.equal(await app.js('40 + 2'), 42);
-  const place = await icon();
+  await icon();
   screen('the icon beside the clock');
-  assert.match(await hand('click', place, ICON), /3 unread/);
+  assert.match(await openWindow(app), /3 unread/);
   await until('the window is back', () => inFront(app));
 
   const [x, , wide] = at(await openMenu());
@@ -330,7 +332,7 @@ for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system aud
     try {
       await hand('find', 'Character Map$', '^Character Map$');
       // The other one has come up in front.
-      await hand('click', await icon(), ICON);
+      await openWindow(app);
       await until('it is in front', () => inFront(app));
       await app.js(SHARES);
       await hand('press', ...BUTTON);
