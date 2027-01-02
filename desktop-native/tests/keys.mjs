@@ -39,7 +39,13 @@ async function everything(app) {
   const fresh = () => app.js(`void (document.body.innerHTML = '<textarea autofocus style="position:fixed;inset:32px 0 0;width:100%;height:80%;font-size:30px"></textarea>', document.querySelector('textarea').focus())`);
   await fresh();
   const goesOn = async (after, between) => {
-    await between();
+    try {
+      await between();
+    } catch (error) {
+      console.log(`COULDN'T TRY ${after}: ${error.message.slice(0, 200)}`);
+      screen(`failed ${after.replace(/[^a-z]/gi, ' ')}`);
+      keys('{ESC}');
+    }
     await wait(700);
     const came = async () => {
       const letter = letters.shift();
@@ -70,13 +76,13 @@ async function everything(app) {
   await goesOn('a click', () => press(300, 300));
   await goesOn('a question, Esc', async () => (await question(`confirm('Really?')`), keys('{ESC}')));
   await goesOn('a question, Enter', async () => (await question(`confirm('Really?')`), keys('{ENTER}')));
-  await goesOn('a question, its button', async () => (await question(`confirm('Really?')`), await hand('click', '^#32770', '^OK$')));
+  await goesOn('a question, its button', async () => (await question(`confirm('Really?')`), await hand('click', '.', '^OK$')));
   await goesOn('a message, Esc', async () => (await question(`alert('So it is')`), keys('{ESC}')));
   await goesOn('two questions', async () => (await question(`(confirm('One?'), confirm('Two?'))`), keys('{ESC}'), await wait(1_000), keys('{ESC}')));
   const serverWindow = async () => (await servers(app), await wait(1_000));
   await goesOn('the server window, Esc', async () => (await serverWindow(), keys('{ESC}')));
   await goesOn('the server window, Alt+F4', async () => (await serverWindow(), keys('%{F4}')));
-  await goesOn('the server window, its button', async () => (await serverWindow(), await hand('click', '^Window Class Server|Server', '^Close$').catch((e) => console.log(e.message.slice(0, 80)))));
+  await goesOn('the server window, its button', async () => (await serverWindow(), await app.servers(`void [...document.querySelectorAll('button')].find((it) => it.textContent === 'Cancel').click()`)));
   await app.do('close servers').catch(() => {});
   await goesOn('F11 and back', async () => (keys('{F11}'), await wait(1_000), keys('{F11}')));
   await goesOn('a video and back', async () => (await app.js(`document.documentElement.requestFullscreen().then(() => true)`), await wait(1_000), keys('{ESC}'), await wait(700)));
@@ -97,6 +103,11 @@ async function everything(app) {
     await wait(500);
     other.kill();
   });
+  await goesOn('a place for a file, Esc', async () => {
+    await app.js(`void (() => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['x'])); a.download = 'x.txt'; document.body.append(a); a.click(); a.remove(); })()`);
+    await wait(2_500);
+    keys('{ESC}');
+  });
   await goesOn('the page loaded again', async () => (await app.js('void location.reload()'), await wait(1_500), await fresh()));
   await goesOn('a question right at the start of a page', async () => {
     home.pages['/asks'] = (_, answer) => (answer.writeHead(200, { 'content-type': 'text/html' }), answer.end(`<body><script>confirm('Really?')</script>`));
@@ -106,4 +117,18 @@ async function everything(app) {
     await wait(500);
     await fresh();
   });
+
+  // What the browser says about a word without any better one.
+  for (const word of ['wrongg', 'zxqvkjw', 'Zekktris']) {
+    await app.js(`void (document.body.innerHTML = '<textarea spellcheck="true" style="position:fixed;inset:32px 0 0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>', document.querySelector('textarea').focus())`);
+    await wait(300);
+    keys(`a ${word} word `);
+    await wait(3_000);
+    app.orders.length = 0;
+    await press(90, 62, 'right');
+    await wait(1_000);
+    console.log(`the menu of "${word}":`, app.orders.filter((order) => /^(All|Offers)/.test(order)));
+    screen(`the menu of ${word}`);
+    keys('{ESC}');
+  }
 }

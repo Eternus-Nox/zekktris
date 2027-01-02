@@ -50,7 +50,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, SetFocus, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, FOS_FORCEFILESYSTEM, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
@@ -293,6 +293,17 @@ pub fn leave_out(window: &Window, is: bool) {
 pub fn come_forward(window: &Window) {
     // SAFETY: asks for a window of this program.
     let _ = unsafe { SetForegroundWindow(GetLastActivePopup(handle(window))) };
+}
+
+/// Gives the keyboard to the window, and by that to its page: wry passes it on. Windows has done so already, but a page that
+/// still waited for an answer never heard of it, and then not even a click into it helps.
+pub fn give_the_keyboard(window: HWND) {
+    // SAFETY: asks for a window of this program, on its own thread.
+    unsafe {
+        if GetForegroundWindow() == window {
+            let _ = SetFocus(Some(window));
+        }
+    }
 }
 
 /// Whether the keyboard may go into the window. Otherwise it belongs to what hangs on it.

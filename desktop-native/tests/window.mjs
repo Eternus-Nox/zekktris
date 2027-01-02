@@ -204,15 +204,15 @@ const save = (address, more = '') => `new Promise((done) => {
   link.click();
 })`;
 const SIZE = 3_000_000;
-/** In pieces, so that there is something to see of it. `whole`: the last piece comes too. */
-const slowly = (whole, length = true) => async (_, answer) => {
+/** In pieces, so that there is something to see of it. `whole`: the last piece comes too. `pause`: before each of them. */
+const slowly = (whole, { length = true, pause = 120 } = {}) => async (_, answer) => {
   answer.writeHead(200, {
     'content-type': 'application/octet-stream',
     'content-disposition': 'attachment; filename="report.bin"',
     ...(length && { 'content-length': SIZE }),
   });
-  for (let n = 0; n < 10; n++) {
-    await wait(120);
+  for (let n = 0; n < 10 && !answer.destroyed; n++) {
+    await wait(pause);
     if (n === 5 && !whole) return answer.destroy();
     answer.write(Buffer.alloc(SIZE / 10, n));
   }
@@ -243,7 +243,7 @@ app('a file is saved with progress, and takes its place when it is whole', async
 });
 
 app('a file without a size is saved too', async (app) => {
-  home.pages['/file'] = slowly(true, false);
+  home.pages['/file'] = slowly(true, { length: false });
   await app.place(join(scratch, 'unknown.bin'));
   // The way the website offers a file in a chat.
   const heard = await app.js(save('/file', `Object.assign(link, { target: '_blank', rel: 'noopener noreferrer', download: '' });`));
@@ -256,7 +256,7 @@ app('a file without a size is saved too', async (app) => {
 for (const way of ENDS) app(`"${way}" in the middle of a file leaves nothing of it behind`, async (app) => {
   const name = `${way} ${process.pid}.bin`;
   const before = readdirSync(scratch);
-  home.pages['/file'] = slowly(true);
+  home.pages['/file'] = slowly(true, { pause: 2_000 });
   await app.place(join(scratch, name));
   await app.js(`void Object.assign(document.createElement('a'), { href: '/file', download: '' }).click()`);
   // On Windows it grows where it will lie, under a name of the browser's.

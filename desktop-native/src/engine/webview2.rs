@@ -734,13 +734,16 @@ impl Guard {
         let later = unsafe { question.GetDeferral()? };
         let (guard, question) = (self.clone(), question.clone());
         self.waits.set(true);
-        // SAFETY: as above.
-        let answer = self.waiting(move |yes: bool| unsafe {
-            if yes {
-                let _ = question.Accept();
+        let answer = self.waiting(move |yes: bool| {
+            // SAFETY: as above.
+            unsafe {
+                if yes {
+                    let _ = question.Accept();
+                }
+                let _ = later.Complete();
             }
-            let _ = later.Complete();
             guard.waits.set(false);
+            system::give_the_keyboard(guard.window);
         });
         if kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM {
             system::page_asks(self.window, &words, answer);

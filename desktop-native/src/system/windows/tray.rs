@@ -183,7 +183,8 @@ impl Menu {
 fn open_menu(window: HWND, at: POINT) {
     let entries = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.entries.clone())).unwrap_or_default();
     let Ok(menu) = Menu::of(&entries) else { return };
-    let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN;
+    // Above the mouse and to its left: beside the clock there is no room on the other side.
+    let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN;
     // SAFETY: menu and window are there until the call is over, and that is when the menu is closed.
     let chosen = unsafe {
         // Otherwise a click elsewhere doesn't close it.
