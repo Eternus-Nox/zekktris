@@ -21,6 +21,7 @@ import com.zekktris.data.Disappearing
 import com.zekktris.data.EmailVerification
 import com.zekktris.data.FamilyOutcome
 import com.zekktris.data.Gateway
+import com.zekktris.data.HiddenText
 import com.zekktris.data.LoginResult
 import com.zekktris.data.PasswordChange
 import com.zekktris.data.Pokes
@@ -5654,10 +5655,11 @@ class AppStore(
     /** Decrypt an E2EE push-preview ciphertext for [channelId] with the stored
      *  channel key, or null if we don't hold it (locked / not set up on this
      *  device). Lets a notification show the real preview instead of "Encrypted
-     *  message" without the server ever seeing plaintext. */
+     *  message" without the server ever seeing plaintext. Hidden words stay
+     *  hidden there, as in the text the server sends for other chats. */
     fun decryptPushPreview(channelId: String, wire: String): String? {
         val key = e2eeKeyFor(channelId) ?: return null
-        return runCatching { com.zekktris.crypto.E2EE.decrypt(wire, key) }.getOrNull()
+        return runCatching { com.zekktris.crypto.E2EE.decrypt(wire, key) }.getOrNull()?.let(HiddenText::without)
     }
 
     /**

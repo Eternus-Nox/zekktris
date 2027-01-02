@@ -187,6 +187,7 @@ import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.data.Config
 import com.zekktris.data.Disappearing
+import com.zekktris.data.HiddenText
 import com.zekktris.data.Motion
 import com.zekktris.data.Pokes
 import com.zekktris.data.ZekkPet
@@ -1223,7 +1224,7 @@ private fun PinRow(m: Message, onUnpin: () -> Unit) {
 }
 
 private fun pinPreview(m: Message): String = when {
-    m.content.isNotBlank() -> m.content
+    m.content.isNotBlank() -> HiddenText.without(m.content)
     m.sticker != null -> "🏷️ Sticker"
     m.attachments.isNotEmpty() -> "📎 Attachment"
     else -> "Message"
@@ -2813,7 +2814,7 @@ private fun MessageRow(
             val refBody: String? = remember(ref?.channelId, ref?.content, refUnlocked, maskProfane) {
                 if (ref == null) null else {
                     val rendered = store.renderContent(ref.channelId, ref.content)
-                    (if (maskProfane) ProfanityFilter.mask(rendered) else rendered).ifBlank { "attachment" }
+                    HiddenText.without(if (maskProfane) ProfanityFilter.mask(rendered) else rendered).ifBlank { "attachment" }
                 }
             }
             Row(
@@ -5116,7 +5117,7 @@ private fun ChannelSearchSheet(
                                     Text(shortTime(m.createdAt), color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp))
                                 }
                                 val preview = when {
-                                    m.content.isNotBlank() -> store.renderContent(m.channelId, m.content)
+                                    m.content.isNotBlank() -> HiddenText.without(store.renderContent(m.channelId, m.content))
                                     m.poll != null -> "📊 Poll"
                                     m.attachments.isNotEmpty() -> "📎 Attachment"
                                     else -> "Message"

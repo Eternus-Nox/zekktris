@@ -85,6 +85,7 @@ import com.zekktris.RailPage
 import com.zekktris.data.ChannelMoves
 import com.zekktris.data.Config
 import com.zekktris.data.GuildFolders
+import com.zekktris.data.HiddenText
 import com.zekktris.data.mayCopyIds
 import com.zekktris.data.rows
 import com.zekktris.data.model.Channel
@@ -1038,7 +1039,7 @@ private fun MentionsPane(store: AppStore, state: AppState) {
                             }
                         }
                         Text(
-                            m.content ?: "",
+                            HiddenText.without(m.content ?: ""),
                             color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 13.sp,
                             maxLines = 2, overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(top = 2.dp),

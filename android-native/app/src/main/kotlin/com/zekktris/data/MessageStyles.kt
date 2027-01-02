@@ -6,7 +6,7 @@ const val SHRUG = "¯\\_(ツ)_/¯"
 /** Bold, italic and the like in the text of a message: where one begins and where it ends. */
 object MessageStyles {
     /** The long ones first: `**` is not two `*`. */
-    private val markers = listOf("**", "__", "~~", "||", "*", "_")
+    private val markers = listOf("**", "__", "~~", "*", "_")
 
     /**
      * The marker at [at] that begins a style or ends one, or null: then the signs there are only text.

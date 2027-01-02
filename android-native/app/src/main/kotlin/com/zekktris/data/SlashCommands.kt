@@ -81,7 +81,7 @@ object SlashCommands {
             "shrug" -> after(SHRUG)
             "tableflip" -> after("(╯°□°)╯︵ ┻━┻")
             "unflip" -> after("┬─┬ ノ( ゜-゜ノ)")
-            "spoiler" -> if (arg.isEmpty()) input else "||$arg||"
+            "spoiler" -> if (arg.isEmpty()) input else HiddenText.hiding(arg)
             else -> input
         }
     }

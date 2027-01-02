@@ -23,7 +23,10 @@ class MessageLinksTest {
     @Test fun `a style ends before its marker`() {
         assertEquals("https://a.example/b", link("**https://a.example/b.** more", "**"))
         assertEquals("https://a.example/b", link("*https://a.example/b*.", "*", "_"))
-        assertEquals("https://a.example/b", link("||https://a.example/b||c", "||"))
+    }
+
+    @Test fun `hidden words behind a link are not part of it`() {
+        assertEquals("https://a.example/", link("https://a.example/${HiddenText.SIGN}c"))
     }
 
     @Test fun `no link`() {

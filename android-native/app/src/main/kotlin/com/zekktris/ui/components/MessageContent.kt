@@ -43,12 +43,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.zekktris.AppState
 import com.zekktris.data.Config
+import com.zekktris.data.HiddenText
 import com.zekktris.data.MessageLinks
 import com.zekktris.data.MessageStyles
 import com.zekktris.ui.theme.ZkInk
@@ -61,8 +63,8 @@ import com.zekktris.ui.theme.ZkTheme
  * **bold**, `code`, <@123>, <#456>, links, etc. all leaked their syntax.
  *
  * Handles: fenced ``` code blocks (monospace, horizontal-scroll), inline
- * `code`, **bold**, *italic* / _italic_, __underline__, ~~strike~~, ||spoiler||,
- * > quote lines, user/role/channel mentions + @everyone/@here (accent), and
+ * `code`, **bold**, *italic* / _italic_, __underline__, ~~strike~~,
+ * ||hidden words|| (HiddenWords.kt), > quote lines, user/role/channel mentions + @everyone/@here (accent), and
  * bare http(s) links (accent, [onLink] when tapped). Emoji-only messages render jumbo.
  */
 @Composable
@@ -85,7 +87,7 @@ fun MessageContent(
     // read ack, a presence change) — on the main thread. Memoize it; the
     // resolvers are themselves remembered on the state slices they read, so
     // they're stable keys.
-    val blocks = remember(text) { splitBlocks(text) }
+    val blocks = remember(text) { messageBlocks(text) }
     val jumbo = blocks.size == 1 && blocks[0] is Block.Plain && isEmojiOnly((blocks[0] as Block.Plain).text)
 
     Column(modifier) {
@@ -100,26 +102,15 @@ fun MessageContent(
                         // `used` is filled by buildInline as it walks the text (side-effect,
                         // read after) with the custom :emoji: it emitted inline placeholders for.
                         val used = LinkedHashMap<String, String>()
-                        RenderedText(buildInline(body, p.accent, resolve, emojiUrl, used), used, quoted)
+                        RenderedText(buildInline(body, b.hidden, p.accent, resolve, emojiUrl, used), used, quoted)
                     }
-                    val inline = emojiInlineContent(rendered.emoji)
-                    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
-                    val links = Modifier.opensLinks(rendered.annotated, { layout }, onLink)
                     if (rendered.quoted) {
                         Row(Modifier.padding(vertical = 1.dp).height(IntrinsicSize.Min)) {
                             Box(Modifier.width(3.dp).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(p.line))
-                            Text(rendered.annotated, color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 15.sp, inlineContent = inline, onTextLayout = { layout = it }, modifier = Modifier.padding(start = 8.dp).then(links))
+                            Words(rendered, ZkInk.ink2, jumbo = false, onLink, Modifier.padding(start = 8.dp))
                         }
                     } else {
-                        Text(
-                            rendered.annotated,
-                            color = color,
-                            fontFamily = if (jumbo) FontFamily.Default else ZkSans,
-                            fontSize = if (jumbo) 34.sp else 15.sp,
-                            inlineContent = inline,
-                            onTextLayout = { layout = it },
-                            modifier = links,
-                        )
+                        Words(rendered, color, jumbo, onLink)
                     }
                 }
             }
@@ -127,24 +118,50 @@ fun MessageContent(
     }
 }
 
+@Composable
+private fun Words(rendered: RenderedText, color: Color, jumbo: Boolean, onLink: (String) -> Unit, modifier: Modifier = Modifier) {
+    val text = rendered.annotated
+    val inline = emojiInlineContent(rendered.emoji)
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val cover = rememberCover(text)
+    val links = Modifier.opensLinks(text, { layout }, { cover?.covers(it) == true }, onLink)
+    val words = @Composable { around: Modifier ->
+        Text(
+            text,
+            color = color,
+            fontFamily = if (jumbo) FontFamily.Default else ZkSans,
+            fontSize = if (jumbo) 34.sp else 15.sp,
+            inlineContent = inline,
+            onTextLayout = { layout = it; cover?.laidOut(it) },
+            modifier = around.then(links),
+        )
+    }
+    if (cover == null) words(modifier)
+    else UnderFog(cover, color, modifier, { text.links().filterNot { cover.covers(it.start) }.map { it.opens(onLink) } }, words)
+}
+
+private fun AnnotatedString.links() = getStringAnnotations(LINK, 0, length)
+
+private fun AnnotatedString.Range<String>.opens(onLink: (String) -> Unit) = CustomAccessibilityAction("Open $item") { onLink(item); true }
+
 /**
- * A tap on a link opens it. Everything else is left to the message around the
- * text, also holding a link: that is why it isn't Compose's own LinkAnnotation,
- * which keeps every touch that begins on it.
+ * A tap on a link opens it, unless it [isHidden]. Everything else is left to
+ * the message around the text, also holding a link: that is why it isn't
+ * Compose's own LinkAnnotation, which keeps every touch that begins on it.
  */
-private fun Modifier.opensLinks(text: AnnotatedString, layout: () -> TextLayoutResult?, onLink: (String) -> Unit): Modifier {
-    val links = text.getStringAnnotations(LINK, 0, text.length)
+private fun Modifier.opensLinks(text: AnnotatedString, layout: () -> TextLayoutResult?, isHidden: (Int) -> Boolean, onLink: (String) -> Unit): Modifier {
+    val links = text.links()
     if (links.isEmpty()) return this
     return pointerInput(text, onLink) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
-            val link = layout()?.characterAt(down.position)?.let { at -> links.find { at >= it.start && at < it.end } } ?: return@awaitEachGesture
+            val link = layout()?.characterAt(down.position)?.takeUnless(isHidden)?.let { at -> links.find { at >= it.start && at < it.end } } ?: return@awaitEachGesture
             val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { waitForUpOrCancellation() } ?: return@awaitEachGesture
             up.consume()
             onLink(link.item)
         }
     }.semantics {
-        customActions = links.map { link -> CustomAccessibilityAction("Open ${link.item}") { onLink(link.item); true } }
+        customActions = links.map { it.opens(onLink) }
     }
 }
 
@@ -191,12 +208,25 @@ private fun CodeBlock(code: String) {
 
 // ---- parsing ---------------------------------------------------------------
 
-private sealed interface Block {
-    data class Plain(val text: String) : Block
+internal sealed interface Block {
+    /** With a sign in the place of each of its [hidden] words (HiddenText). */
+    data class Plain(val text: String, val hidden: List<String> = emptyList()) : Block
     data class Code(val text: String) : Block
 }
 
-private val FENCE = Regex("```[a-zA-Z0-9+#-]*\\n?([\\s\\S]*?)```")
+/** (A first line of its own may name the language.) */
+private val FENCE = Regex("```(?:[a-zA-Z0-9+#._-]*\\n)?([\\s\\S]*?)```")
+
+internal fun messageBlocks(text: String): List<Block> {
+    val (around, hidden) = HiddenText.apart(text)
+    var given = 0
+    return splitBlocks(around).map { block ->
+        if (block !is Block.Plain) return@map block
+        val here = block.text.count { it == HiddenText.SIGN }
+        given += here
+        block.copy(hidden = hidden.subList(given - here, given))
+    }
+}
 
 /** Split fenced ``` code blocks out from the surrounding plain text. */
 private fun splitBlocks(text: String): List<Block> {
@@ -220,16 +250,19 @@ private fun splitBlocks(text: String): List<Block> {
 
 private val MENTION = Regex("<@!?(\\d+)>|<@&(\\d+)>|<#(\\d+)>|@everyone|@here")
 private const val LINK = "link"
+private val CODE get() = SpanStyle(fontFamily = FontFamily.Monospace, background = ZkInk.ink4.copy(alpha = 0.2f))
 private val EMOJI_TOKEN = Regex(":([a-zA-Z0-9_]{2,32}):")
 
 /**
- * A single left-to-right scan producing a styled AnnotatedString.
+ * A single left-to-right scan producing a styled AnnotatedString. [hidden]:
+ * the words that belong in the place of each sign in the text (HiddenText).
  * [emojiUrl] maps a custom-emoji `:name:` to its image URL (null if unknown);
  * matched ones are emitted as inline-content placeholders and recorded in
  * [usedEmoji] (name → url) for the caller to build InlineTextContent.
  */
-private fun buildInline(
+internal fun buildInline(
     text: String,
+    hidden: List<String>,
     accent: Color,
     resolve: (Char, String) -> String,
     emojiUrl: (String) -> String?,
@@ -240,6 +273,7 @@ private fun buildInline(
         val n = text.length
         // The styles the text stands in, by their markers.
         val open = mutableSetOf<String>()
+        var place = 0
 
         fun style() = SpanStyle(
             fontWeight = if ("**" in open) FontWeight.Bold else null,
@@ -250,12 +284,23 @@ private fun buildInline(
                 "~~" in open -> TextDecoration.LineThrough
                 else -> null
             },
-            color = if ("||" in open) ZkInk.ink4 else Color.Unspecified,
-            background = if ("||" in open) ZkInk.ink4.copy(alpha = 0.25f) else Color.Unspecified,
         )
         fun emit(s: String) { pushStyle(style()); append(s); pop() }
 
         while (i < n) {
+            // Hidden words: on one line with the rest, also where code stands in them.
+            if (text[i] == HiddenText.SIGN && place < hidden.size) {
+                pushStringAnnotation(HIDDEN, place.toString()); pushStyle(style())
+                splitBlocks(hidden[place++]).forEachIndexed { n, block ->
+                    if (n > 0) append("\n")
+                    when (block) {
+                        is Block.Plain -> append(buildInline(block.text, emptyList(), accent, resolve, emojiUrl, usedEmoji))
+                        is Block.Code -> withStyle(CODE) { append(block.text) }
+                    }
+                }
+                pop(); pop()
+                i++; continue
+            }
             // Every token match is anchored AT the cursor. The old form
             // (`text.substring(i)` then `find` from 0, keeping it only when it
             // landed at offset 0) re-copied and re-scanned the whole remainder
@@ -284,8 +329,7 @@ private fun buildInline(
             // Inline code — literal, no nested formatting.
             if (text[i] == '`' && text.indexOf('`', i + 1) > i) {
                 val end = text.indexOf('`', i + 1)
-                pushStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = ZkInk.ink4.copy(alpha = 0.2f)))
-                append(text.substring(i + 1, end)); pop()
+                withStyle(CODE) { append(text.substring(i + 1, end)) }
                 i = end + 1; continue
             }
             // Custom :emoji: — render as an inline image when the name is known.

@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.data.HiddenText
 import com.zekktris.data.model.Message
 import com.zekktris.data.model.PublicUser
 import com.zekktris.ui.components.Avatar
@@ -338,12 +339,12 @@ fun SavedScreen(store: AppStore, state: AppState, onBack: () -> Unit) {
 /** Mirrors iOS savedText (MessageViews.swift:4744-4755): decrypt (or tombstone)
  *  E2EE content, then sticker / voice / attachment / poll / forward fallbacks. */
 private fun savedPreview(store: AppStore, channelId: String, m: Message): String = when {
-    m.content.isNotBlank() -> store.renderContent(channelId, m.content)
+    m.content.isNotBlank() -> HiddenText.without(store.renderContent(channelId, m.content))
     m.sticker != null -> "🏷️ Sticker"
     m.attachments.any { it.isVoiceMessage == true } -> "🎤 Voice message"
     m.attachments.isNotEmpty() -> "📎 Attachment"
     m.poll != null -> "📊 Poll"
-    m.forwardedFrom != null -> "↪︎ ${m.forwardedFrom!!.content.ifBlank { "Forwarded message" }}"
+    m.forwardedFrom != null -> "↪︎ ${HiddenText.without(m.forwardedFrom!!.content).ifBlank { "Forwarded message" }}"
     else -> "Message"
 }
 
@@ -461,7 +462,7 @@ fun DmSearchScreen(store: AppStore, state: AppState, onBack: () -> Unit) {
                                 Text(m.author?.bestName ?: "Unknown", color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                 Text("${dayLabel(m.createdAt)} ${shortTime(m.createdAt)}", color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp))
                             }
-                            Text(m.content.ifBlank { "📎 Attachment" }, color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 14.sp, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+                            Text(HiddenText.without(m.content).ifBlank { "📎 Attachment" }, color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 14.sp, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
                         }
                     }
                 }
