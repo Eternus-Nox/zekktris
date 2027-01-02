@@ -98,7 +98,7 @@ extern "system" fn heard(window: HWND, message: u32, at: WPARAM, what: LPARAM) -
     /// The same as `NIN_SELECT`, but with a key.
     const BY_KEY: u32 = NIN_SELECT | NINF_KEY;
     match message {
-        CLICKED if trace(what.0 as u32 & 0xffff) => match what.0 as u32 & 0xffff {
+        CLICKED => match what.0 as u32 & 0xffff {
             NIN_SELECT | BY_KEY => choose(Choice::Open),
             // The right button, or its key. Two numbers in one: where on the screen.
             WM_CONTEXTMENU => open_menu(window, POINT { x: (at.0 as i16).into(), y: ((at.0 >> 16) as i16).into() }),
@@ -245,12 +245,4 @@ impl Tray {
         });
         chosen.map(choose).is_some()
     }
-}
-
-/// For now.
-fn trace(what: u32) -> bool {
-    use std::io::Write;
-    let file = std::fs::File::options().create(true).append(true).open(super::data_folder().join("tray.txt"));
-    let _ = file.and_then(|mut file| writeln!(file, "{what:x}"));
-    true
 }
