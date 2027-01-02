@@ -7,7 +7,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WINDOWS, hand, logged, screen, settings, until, wait, written } from './app.mjs';
+import { WINDOWS, colourAt, hand, logged, screen, settings, until, wait, written } from './app.mjs';
 import { app, at, home, html, powershell, scratch } from './made-up.mjs';
 
 const pictures = process.env.ZK_SEEN ?? scratch;
@@ -19,10 +19,7 @@ const MAIN = WINDOWS ? 'Ctrl' : 'Cmd';
 /** The colour of the window's bar on the screen of Windows. */
 async function barColour(app) {
   const { at: [x, y], size: [width] } = await app.look();
-  return powershell(`Add-Type -AssemblyName System.Drawing
-    $dot = New-Object Drawing.Bitmap 1, 1
-    [Drawing.Graphics]::FromImage($dot).CopyFromScreen(${Math.round(x + width / 2)}, ${y + 12}, 0, 0, $dot.Size)
-    '#{0:x6}' -f ($dot.GetPixel(0, 0).ToArgb() -band 0xffffff)`);
+  return colourAt(x + width / 2, y + 12);
 }
 
 /** Everything in this folder, by hand from its window onto the page. */
@@ -393,6 +390,9 @@ app('in a call this computer doesn\'t fall asleep', async (app) => {
 app('the bar and the icons have the colours of the theme', async (app) => {
   // As the website does it: first the colour, then the icon in the same theme.
   const theme = (bar, accent) => app.js(`(() => {
+    const { style } = document.documentElement;
+    style.setProperty('--c-bg-0', '${bar}'.match(/[0-9a-f]{2}/g).map((part) => parseInt(part, 16)).join(' '));
+    for (const name of ['--accent', '--accent-2']) style.setProperty(name, '${accent}');
     document.head.querySelector('meta')?.remove();
     document.head.append(Object.assign(document.createElement('meta'), { name: 'theme-color', content: '${bar}' }));
     const canvas = Object.assign(document.createElement('canvas'), { width: 256, height: 256 });
@@ -407,8 +407,8 @@ app('the bar and the icons have the colours of the theme', async (app) => {
   })()`);
   if (!WINDOWS) await app.pictureOf('bar', join(pictures, 'bar-first.png'));
   await theme('#000000', '#ff8a3d');
-  await until('the bar is black', () => app.saw('Colour(Colour(0, 0, 0))'));
-  await until('the colour is kept for the next start', () => written().barColour === '#000000');
+  await until('the bar is black', () => app.saw('Theme(Theme { bar: Colour(0, 0, 0), accents: [Colour(255, 138, 61), Colour(255, 138, 61)] })'));
+  await until('the colours are kept for the next start', () => written().barColour === '#000000' && written().accentColours[1] === '#ff8a3d');
   if (WINDOWS) {
     await app.do('reopen');
     for (const [bar, accent] of [['#000000', '#ff8a3d'], ['#40205a', '#7be0c3']]) {

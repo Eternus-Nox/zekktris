@@ -63,8 +63,27 @@ impl Colour {
     }
 }
 
-/// The background of the website in its first theme, and of the page for choosing a server.
-pub const BUILT_IN_BAR: Colour = Colour(0x0a, 0x0f, 0x1c);
+/// The colours the website's theme lends to the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    /// Of the bar at the top.
+    pub bar: Colour,
+    /// The name in it goes from the first to the second one.
+    pub accents: [Colour; 2],
+}
+
+impl Theme {
+    /// The website's first one.
+    pub const BUILT_IN: Theme =
+        Theme { bar: Colour(0x0a, 0x0f, 0x1c), accents: [Colour(0x3d, 0xd7, 0xec), Colour(0x9d, 0x7b, 0xff)] };
+
+    /// By the names the website has for them.
+    pub fn css(&self) -> String {
+        let Theme { bar: Colour(red, green, blue), accents } = self;
+        let [from, to] = accents.map(Colour::write);
+        format!("--c-bg-0: {red} {green} {blue}; --accent: {from}; --accent-2: {to}")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -75,8 +94,8 @@ pub struct Settings {
     pub open_at_login: bool,
     /// 0 is the normal size.
     pub zoom: f64,
-    /// Of the bar at the top of the window: the last one the website named, so that it is right from the start.
-    pub bar: Colour,
+    /// The last one the website named, so that the window is right from the start.
+    pub theme: Theme,
     pub update: Memory,
     /// How the program starts when it comes back as a new version. Windows' installer can't tell it.
     pub after_update: Start,
@@ -94,7 +113,7 @@ impl Default for Settings {
             close_to_tray: true,
             open_at_login: false,
             zoom: 0.0,
-            bar: BUILT_IN_BAR,
+            theme: Theme::BUILT_IN,
             update: Memory::default(),
             after_update: Start::default(),
             server: None,
@@ -129,7 +148,10 @@ impl Settings {
             close_to_tray: take("closeToTray").as_bool().unwrap_or(built_in.close_to_tray),
             open_at_login: take("openAtLogin").as_bool().unwrap_or(built_in.open_at_login),
             zoom: take("zoomLevel").as_f64().map_or(built_in.zoom, |z| z.clamp(*ZOOM.start(), *ZOOM.end())),
-            bar: take("barColour").as_str().and_then(Colour::read).unwrap_or(built_in.bar),
+            theme: Theme {
+                bar: read_colour(&take("barColour")).unwrap_or(built_in.theme.bar),
+                accents: read_colours(&take("accentColours")).unwrap_or(built_in.theme.accents),
+            },
             update: Memory::read(&take("update")),
             after_update: read_start(&take("afterUpdate")),
             server: take("serverUrl").as_str().and_then(|s| server::origin(s).ok()).filter(|s| s != server::DEFAULT),
@@ -148,7 +170,8 @@ impl Settings {
         all.insert("closeToTray".into(), self.close_to_tray.into());
         all.insert("openAtLogin".into(), self.open_at_login.into());
         all.insert("zoomLevel".into(), self.zoom.into());
-        all.insert("barColour".into(), self.bar.write().into());
+        all.insert("barColour".into(), self.theme.bar.write().into());
+        all.insert("accentColours".into(), json!(self.theme.accents.map(Colour::write)));
         all.insert("update".into(), self.update.write());
         let Start { hidden, link } = &self.after_update;
         all.insert("afterUpdate".into(), json!({ "hidden": hidden, "link": link }));
@@ -180,6 +203,14 @@ fn read_bounds(value: &Value) -> Option<Bounds> {
         at: number("x").zip(number("y")).map(|(x, y)| Point { x, y }),
         size: Size { width: width.max(SMALLEST.width), height: height.max(SMALLEST.height) },
     })
+}
+
+pub fn read_colour(value: &Value) -> Option<Colour> {
+    value.as_str().and_then(Colour::read)
+}
+
+pub fn read_colours(value: &Value) -> Option<[Colour; 2]> {
+    Some([read_colour(&value[0])?, read_colour(&value[1])?])
 }
 
 fn read_start(value: &Value) -> Start {
@@ -237,8 +268,8 @@ mod tests {
 
     #[test]
     fn what_is_written_is_read_again() {
-        let bar = Colour(0, 16, 255);
-        let mut settings = Settings { maximized: true, zoom: -0.5, open_at_login: true, bar, ..Settings::default() };
+        let theme = Theme { bar: Colour(0, 16, 255), accents: [Colour(1, 2, 3), Colour(4, 5, 6)] };
+        let mut settings = Settings { maximized: true, zoom: -0.5, open_at_login: true, theme, ..Settings::default() };
         settings.choose_server("http://192.168.1.20:5550");
         assert_eq!(Settings::read(&settings.write()), settings);
         settings.bounds = bounds(-1200.0, 30.5, 800.0, 700.0);
@@ -272,6 +303,15 @@ mod tests {
         assert_eq!(Colour::read("#0a0F1c"), Some(Colour(10, 15, 28)));
         for text in ["", "#", "#000", "0a0f1c", "#0a0f1c00", "#+a0f1c", "#0a0f1é", "red"] {
             assert_eq!(Colour::read(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_theme_has_all_its_colours_or_the_built_in_ones() {
+        let accents = |written| Settings::read(&json!({ "barColour": "#000000", "accentColours": written }).to_string()).theme;
+        assert_eq!(accents(json!(["#ff8a3d", "#ffd13d"])).css(), "--c-bg-0: 0 0 0; --accent: #ff8a3d; --accent-2: #ffd13d");
+        for written in [json!(["#ff8a3d"]), json!(["#ff8a3d", "red; }"]), json!("#ff8a3d"), json!(null)] {
+            assert_eq!(accents(written), Theme { bar: Colour(0, 0, 0), ..Theme::BUILT_IN });
         }
     }
 

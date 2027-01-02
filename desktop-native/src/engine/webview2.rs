@@ -25,6 +25,7 @@ use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win3
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 use zekktris_desktop::app::{FromPage, Key, Step};
 use zekktris_desktop::bridge::{self, Ask, Engine, Moved, Sender, ServerAsk, Word};
+use zekktris_desktop::config::Theme;
 use zekktris_desktop::downloads::{self, File, Patience};
 use zekktris_desktop::notice::Why;
 use zekktris_desktop::server::NoReply;
@@ -37,6 +38,9 @@ const ENGINE: Engine = Engine {
     plain_http_for_text_only: false,
     shares_sound: true,
 };
+
+/// How high the bar is that each page draws for itself (bar.js).
+pub const OWN_BAR: f64 = 32.0;
 
 /// What is seen before the first picture: the website's own background.
 const BACKGROUND: wry::RGBA = (0x0e, 0x14, 0x22, 0xff);
@@ -122,10 +126,17 @@ pub struct Website {
 
 impl Website {
     /// Opens nothing yet.
-    pub fn new(window: &Window, server: &str, devtools: bool, tell: impl Fn(FromPage) + Clone + 'static) -> wry::Result<Website> {
+    pub fn new(
+        window: &Window,
+        server: &str,
+        theme: &Theme,
+        devtools: bool,
+        tell: impl Fn(FromPage) + Clone + 'static,
+    ) -> wry::Result<Website> {
         let guard = Rc::new(Guard {
             window: system::handle(window),
             server: server.to_owned(),
+            theme: Cell::new(*theme),
             devtools,
             tell: Box::new(tell),
             at_home: Cell::new(false),
@@ -135,6 +146,7 @@ impl Website {
             arrives: Cell::new(false),
             notice: RefCell::default(),
             silent: Cell::new(false),
+            waits: Cell::new(false),
             gone: Cell::new(false),
             files: RefCell::default(),
             files_so_far: Cell::new(0),
@@ -201,42 +213,26 @@ impl Page for Website {
     }
 
     fn focus(&self) {
-        let _ = self.view().focus();
+        if system::is_free(self.guard.window) {
+            let _ = self.view().focus();
+        }
     }
 
+    /// Every later page hears it right after its bar is drawn. Those words add up, but nobody changes the theme a thousand
+    /// times.
+    fn theme(&self, theme: &Theme) {
+        self.guard.theme.set(*theme);
+        // SAFETY: a text.
+        let _ = unsafe { self.view().webview().AddScriptToExecuteOnDocumentCreated(&HSTRING::from(bridge::theme_script(theme)), None) };
+    }
+
+    /// The browser ends a moment after the app. Until then it clears up what is left of a file, and the page hears that it
+    /// goes, as in any browser: then the website leaves a call. Only who waits for an answer would hear nothing.
     fn leave(&self) {
-        // Half a file is no use to anybody. The browser ends a moment after the app, and clears up until then.
         self.guard.files.take().iter().for_each(Saving::clear);
-        self.say_goodbye();
-    }
-}
-
-impl Website {
-    /// The page hears that it goes, as in a browser: then the website leaves a call. Otherwise the others would see
-    /// somebody in it for twenty seconds who is gone. An empty page takes its place, and it goes before that one comes.
-    fn say_goodbye(&self) {
-        if !self.guard.at_home.get() {
-            return;
-        }
-        let way = std::env::var("ZK_TRY").unwrap_or_default();
-        if way.is_empty() {
-            return;
-        }
-        // Who waits for an answer hears nothing else.
-        system::end_question(self.guard.window);
-        if way.contains("close") {
-            system::go_on_until(|| false, Duration::from_millis(200));
-            // SAFETY: nothing to hold.
-            let _ = unsafe { self.view().controller().Close() };
-            return;
-        }
-        self.notice("");
-        // One that hangs hears nothing any more.
-        let began = Instant::now();
-        system::go_on_until(|| !self.guard.at_home.get(), Duration::from_secs(1));
-        crate::stand_in::note(format!("Gone(after {} ms)", began.elapsed().as_millis()));
-        if way.contains("longer") {
-            system::go_on_until(|| false, Duration::from_millis(300));
+        if self.guard.waits.get() {
+            system::end_question(self.guard.window);
+            system::go_on_until(|| !self.guard.waits.get());
         }
     }
 }
@@ -263,19 +259,24 @@ fn clear(window: HWND) {
     }
 }
 
-/// Passes on the app's messages to `page.js`, and says how the server answered before anything of its page can be seen. The
-/// browser itself tells that when everything is loaded. A server that is just starting answers 502 or 503, and the app has
-/// a better page for it.
+/// Passes on the app's messages to `page.js` and `bar.js`, and says how the server answered before anything of its page can
+/// be seen. The browser itself tells that when everything is loaded. A server that is just starting answers 502 or 503, and
+/// the app has a better page for it.
 fn own_script(server: &str) -> String {
     format!(
-        "if (window.top === window && location.origin === {}) {{
-            window.chrome.webview.addEventListener('message', (e) =>
-                window.dispatchEvent(new CustomEvent('zekktris-desktop', {{ detail: e.data }})));
-            const status = performance.getEntriesByType('navigation')[0]?.responseStatus ?? 200;
-            if (status >= 500) window.stop();
-            window.chrome.webview.postMessage(`there ${{status}}`);
+        "if (window.top === window) {{
+            const isServer = location.origin === {};
+            if (isServer || location.href === '{}')
+                window.chrome.webview.addEventListener('message', (e) =>
+                    window.dispatchEvent(new CustomEvent('zekktris-desktop', {{ detail: e.data }})));
+            if (isServer) {{
+                const status = performance.getEntriesByType('navigation')[0]?.responseStatus ?? 200;
+                if (status >= 500) window.stop();
+                window.chrome.webview.postMessage(`there ${{status}}`);
+            }}
         }}",
-        serde_json::json!(server)
+        serde_json::json!(server),
+        bridge::OWN_PAGE,
     )
 }
 
@@ -286,6 +287,7 @@ fn own_script(server: &str) -> String {
 struct Guard {
     window: HWND,
     server: String,
+    theme: Cell<Theme>,
     devtools: bool,
     tell: Box<dyn Fn(FromPage)>,
     /// The window shows a page of the server.
@@ -302,6 +304,8 @@ struct Guard {
     notice: RefCell<Option<String>>,
     /// The page doesn't answer.
     silent: Cell<bool>,
+    /// The page has asked something and stands still until somebody answers.
+    waits: Cell<bool>,
     /// The view is of no use any more.
     gone: Cell<bool>,
     files: RefCell<Vec<Saving>>,
@@ -365,13 +369,15 @@ impl Guard {
     }
 
     fn new_view(self: &Rc<Guard>) -> wry::Result<WebView> {
+        let (bar, own) = (bridge::bar_script(bridge::ALL, &self.theme.get(), &ENGINE), own_script(&self.server));
         let view = patiently(|| {
             clear(self.window);
             let guard = self.clone();
             WebViewBuilder::new()
                 .with_environment(environment(&self.server)?)
                 .with_initialization_script(bridge::start_script(&self.server, &ENGINE))
-                .with_initialization_script(own_script(&self.server))
+                .with_initialization_script(&bar)
+                .with_initialization_script(&own)
                 .with_document_title_changed_handler(move |title| guard.tell(FromPage::Title(title)))
                 .with_background_color(BACKGROUND)
                 // The browser's own: search in the page, print, view the source.
@@ -382,6 +388,8 @@ impl Guard {
                 .build(&Inside(self.window))
         })?;
         self.watch(&view)?;
+        // The window has its bar before there is any page in it.
+        view.evaluate_script(&(own + &bar))?;
         Ok(view)
     }
 
@@ -392,7 +400,8 @@ impl Guard {
         let token = &mut 0;
         // SAFETY: each handler takes what its event gives, and they all go with the view. The settings are plain values.
         unsafe {
-            let settings = web.Settings()?.cast::<ICoreWebView2Settings8>()?;
+            // The ninth is the first whose pages can have a bar to take the window by. wry switches that on.
+            let settings = web.Settings()?.cast::<ICoreWebView2Settings9>()?;
             settings.SetUserAgent(&HSTRING::from(user_agent(&text(|it| settings.UserAgent(it))?)))?;
             settings.SetAreDefaultScriptDialogsEnabled(false)?;
             settings.SetIsBuiltInErrorPageEnabled(false)?;
@@ -706,13 +715,15 @@ impl Guard {
         }
         // SAFETY: the page waits until this is completed, which happens exactly once: `system` promises it.
         let later = unsafe { question.GetDeferral()? };
-        let question = question.clone();
+        let (guard, question) = (self.clone(), question.clone());
+        self.waits.set(true);
         // SAFETY: as above.
         let answer = self.waiting(move |yes: bool| unsafe {
             if yes {
                 let _ = question.Accept();
             }
             let _ = later.Complete();
+            guard.waits.set(false);
         });
         if kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM {
             system::ask(self.window, &words, answer);
@@ -1022,13 +1033,20 @@ pub struct ServerPage {
 }
 
 impl ServerPage {
-    pub fn new(window: &Window, server: &str, moved: Option<&Moved>, tell: impl Fn(ServerAsk) + 'static) -> wry::Result<ServerPage> {
+    pub fn new(
+        window: &Window,
+        server: &str,
+        moved: Option<&Moved>,
+        theme: &Theme,
+        tell: impl Fn(ServerAsk) + 'static,
+    ) -> wry::Result<ServerPage> {
         let view = patiently(|| {
             clear(system::handle(window));
             WebViewBuilder::new()
                 .with_environment(environment(server)?)
                 .with_incognito(true)
                 .with_initialization_script(bridge::server_script(server, moved, &ENGINE))
+                .with_initialization_script(bridge::bar_script(bridge::ONLY_CLOSE, theme, &ENGINE))
                 .with_html(bridge::SERVER_PAGE)
                 .with_navigation_handler(|address| address.starts_with("data:text/html"))
                 .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)

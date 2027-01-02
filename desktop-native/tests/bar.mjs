@@ -1,0 +1,268 @@
+// The bar at the top of the window, where the page draws it: the mouse can do with it what it can do with one of the
+// system's. Build the app first: cargo build --features stand-in
+//   node --test tests/bar.mjs
+// The mouse is real, and the screen gets another size: run it on a computer that nobody needs in the meantime.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { after, before } from 'node:test';
+import { colourAt, hand, screen, settings, until, wait, written } from './app.mjs';
+import { app, at, home, html, powershell, servers } from './made-up.mjs';
+
+// There has to be room around the window, and nothing of its colours may come from Windows. Only the Windows of a server
+// knows the first command.
+const LIGHT = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize';
+before(() => powershell(`Set-DisplayResolution -Width 1920 -Height 1080 -Force
+  Set-ItemProperty '${LIGHT}' AppsUseLightTheme 1; Set-ItemProperty '${LIGHT}' SystemUsesLightTheme 1`));
+after(() => powershell('Set-DisplayResolution -Width 1024 -Height 768 -Force'));
+
+const PLACE = [300, 100, 900, 700];
+const [x, y, width, height] = PLACE;
+const bar = (name, run, more = {}) => app(name, run, { ...more, of: { windowBounds: { x, y, width, height }, ...more.of } });
+
+const where = async (app) => (({ at, size }) => [...at, ...size])(await app.look());
+/** The window gets to this place, and stays there. */
+async function isAt(app, place, what) {
+  await until(`${what}: ${place}`, async () => String(await where(app)) === String(place)).catch(async (error) => {
+    throw new Error(`${error.message}, but to ${await where(app)}`);
+  });
+  await wait(300);
+  assert.deepEqual(await where(app), place, what);
+}
+
+/** Of a window at `PLACE`, `right` and `down` from its corner. */
+const press = (right, down, how) => hand('press', x + right, y + down, ...(how ? [how] : []));
+const pull = ([right, down], [byRight, byDown]) => hand('pull', x + right, y + down, x + right + byRight, y + down + byDown);
+/** In the bar, away from everything else in it. */
+const MIDDLE = [450, 16];
+const button = (app, name, where = 'js') =>
+  app[where](`(({ x, y, width, height }) => [x + width / 2, y + height / 2])(document.querySelector('#zk-frame-bar .${name}').getBoundingClientRect())`);
+const clicks = async (app, name) => app.click(...(await button(app, name)));
+const middle = (app) => app.js(`document.querySelector('#zk-frame-bar .maximize').title`);
+
+bar('its buttons put the window away, make it large and small, and close it', async (app) => {
+  await app.js(`void (document.body.innerHTML = '<textarea></textarea>', document.querySelector('textarea').focus())`);
+  assert.deepEqual(await where(app), PLACE);
+  screen('the bar');
+
+  await clicks(app, 'maximize');
+  await isAt(app, [0, 0, 1920, 1032], 'all of the screen but the taskbar');
+  assert.equal(await middle(app), 'Restore');
+  screen('the bar of a large window');
+  await clicks(app, 'maximize');
+  await isAt(app, PLACE, 'as before');
+  assert.equal(await middle(app), 'Maximize');
+  // Whoever was writing goes on.
+  await app.key('a');
+  await until('the letter', () => app.js(`document.querySelector('textarea').value === 'a'`));
+
+  await clicks(app, 'minimize');
+  await until('a small one', async () => (await app.look()).minimized);
+  await app.do('reopen');
+  await isAt(app, PLACE, 'back again');
+  await clicks(app, 'close');
+  await until('a hidden one', async () => !(await app.look()).visible);
+});
+
+bar('the window goes with the bar, and its place is remembered', async (app) => {
+  await pull(MIDDLE, [120, 60]);
+  await isAt(app, [x + 120, y + 60, width, height], 'moved');
+  await until('the settings', () => written().windowBounds.x === x + 120);
+  assert.deepEqual(written().windowBounds, { x: x + 120, y: y + 60, width, height });
+});
+
+bar('a double click on the bar makes the window large, and small again', async (app) => {
+  await press(...MIDDLE, 'twice');
+  await isAt(app, [0, 0, 1920, 1032], 'large');
+  assert.equal(await middle(app), 'Restore');
+  await press(...MIDDLE.map((at, n) => at - PLACE[n]), 'twice');
+  await isAt(app, PLACE, 'as before');
+});
+
+bar('the right mouse button opens the menu of every window', async (app) => {
+  for (const open of [() => press(...MIDDLE, 'right'), () => app.key('Alt+Space')]) {
+    await open();
+    await hand('find', '^#32768', 'Close');
+    screen('the menu of the window');
+    const entries = [...(await hand('list', '^#32768')).matchAll(/^MenuItem "([A-Z][a-z]+)/gm)].map(([, name]) => name);
+    assert.deepEqual(entries, ['Restore', 'Move', 'Size', 'Minimize', 'Maximize', 'Close']);
+    await app.key('Esc');
+  }
+  await press(...MIDDLE, 'right');
+  await hand('click', '^#32768', 'Maximize');
+  await isAt(app, [0, 0, 1920, 1032], 'large');
+});
+
+bar('the window snaps to the edges of the screen', async (app) => {
+  const to = (toX, toY) => hand('pull', x + MIDDLE[0], y + MIDDLE[1], toX, toY);
+  await to(0, 500);
+  await isAt(app, [0, 0, 960, 1032], 'the left half');
+  screen('the left half');
+  await app.key('Esc');
+  // From there it comes back as it was.
+  await hand('pull', 450, 16, 1000, 300);
+  await until('its own size', async () => String((await where(app)).slice(2)) === String([width, height]));
+  await app.key('Win+Up');
+  await isAt(app, [0, 0, 1920, 1032], 'large');
+  // A large one comes off when it is pulled down, and stays under the mouse.
+  await hand('pull', 960, 16, 960, 400);
+  await until('its own size again', async () => String((await where(app)).slice(2)) === String([width, height]));
+  const [left, top] = await where(app);
+  assert.ok(left < 960 && left + width > 960 && Math.abs(top - 384) < 16, `${left} ${top}`);
+  await app.key('Win+Left');
+  await isAt(app, [0, 0, 960, 1032], 'the left half by its key');
+});
+
+// Left, right and below the edges lie outside of what can be seen. Above, the page has to help.
+bar('the window can be taken by every edge and every corner', async (app) => {
+  const across = { left: -3, middle: 200, right: width + 3 };
+  const down = { top: 2, middle: 200, bottom: height + 3 };
+  const corner = { left: 4, right: width - 4 };
+  const by = [30, 20];
+  const wrong = [];
+  for (const [vertical, atY] of Object.entries(down)) {
+    for (const [horizontal, outside] of Object.entries(across)) {
+      if (vertical === 'middle' && horizontal === 'middle') continue;
+      const atX = vertical === 'top' ? (corner[horizontal] ?? outside) : outside;
+      const is = [...PLACE];
+      if (horizontal === 'left') (is[0] += by[0]), (is[2] -= by[0]);
+      if (horizontal === 'right') is[2] += by[0];
+      if (vertical === 'top') (is[1] += by[1]), (is[3] -= by[1]);
+      if (vertical === 'bottom') is[3] += by[1];
+      await pull([atX, atY], by);
+      await wait(300);
+      const now = await where(app);
+      if (String(now) !== String(is)) wrong.push(`${vertical} ${horizontal}: ${now} and not ${is}`);
+      // And back.
+      await hand('pull', x + atX + by[0], y + atY + by[1], x + atX, y + atY);
+      await wait(300);
+      const back = await where(app);
+      if (String(back) !== String(PLACE)) wrong.push(`${vertical} ${horizontal}, back: ${back}`);
+      await app.size(width, height);
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+bar('a short click on the upper edge leaves the window alone', async (app) => {
+  for (let time = 0; time < 5; time++) await press(200, 2);
+  await hand('press', x + 200, y + 400);
+  assert.deepEqual(await where(app), PLACE);
+});
+
+bar('the window has a smallest size', async (app) => {
+  await pull([width + 3, height + 3], [-700, -500]);
+  await isAt(app, [x, y, 480, 640], 'the smallest');
+  screen('the smallest window');
+});
+
+bar('in the full screen the bar stays, and its middle button leads out', async (app) => {
+  await app.key('F11');
+  await isAt(app, [0, 0, 1920, 1080], 'the whole screen');
+  assert.equal(await middle(app), 'Restore');
+  await clicks(app, 'maximize');
+  await isAt(app, PLACE, 'as before');
+
+  // A video lies over the bar.
+  await app.js(`document.body.appendChild(document.createElement('video')).requestFullscreen().then(() => true)`);
+  await isAt(app, [0, 0, 1920, 1080], 'the whole screen for the video');
+  assert.equal(await app.js(`document.elementFromPoint(960, 16).localName`), 'video');
+  await app.key('Esc');
+  await isAt(app, PLACE, 'as before the video');
+});
+
+// ── Its colours ──
+
+const DARK = { serverUrl: 'http://127.0.0.1:1111', barColour: '#40205a', accentColours: ['#ff8a3d', '#ffd13d'] };
+
+bar('the app\'s own pages have the bar too, in the last colours of the website', async (app) => {
+  await until('the notice', () => app.js(`/^Can't reach/.test(document.querySelector('h1')?.textContent)`));
+  assert.equal(colourAt(x + MIDDLE[0], y + 12), '#40205a');
+  screen('the bar without a connection');
+  await pull(MIDDLE, [50, 50]);
+  await isAt(app, [x + 50, y + 50, width, height], 'moved');
+
+  await app.js(`[...document.querySelectorAll('a')].find((a) => a.textContent === 'Choose another server').click()`);
+  await until('the window for another server', () => app.servers(`!!document.getElementById('address')`));
+  await wait(500);
+  screen('the window for the server');
+  const names = `[...document.querySelectorAll('#zk-frame-bar button')].map((button) => button.title)`;
+  assert.deepEqual(await app.servers(names), ['Close']);
+  // It lies in front of the middle of the big one, which waits.
+  const [left, top] = [x + 50 + (width - 460) / 2, y + 50 + (height - 472) / 2];
+  assert.equal(colourAt(left + 200, top + 12), '#40205a');
+  await hand('press', x + 50 + 20, y + 50 + 300);
+  await clicks(app, 'maximize');
+  assert.deepEqual(await where(app), [x + 50, y + 50, width, height]);
+  await hand('press', left + 460 - 23, top + 16);
+  await until('it is closed', async () => !(await app.look()).servers);
+  await clicks(app, 'maximize');
+  await isAt(app, [0, 0, 1920, 1032], 'the big one goes on');
+}, { first: () => settings({ ...DARK, windowBounds: { x, y, width, height } }) });
+
+bar('no rule of a page keeps the bar away, and its own colours count', async (app) => {
+  home.pages['/strict'] = (_, answer) => {
+    answer.setHeader('content-security-policy', `default-src 'self'`);
+    html(answer, '<link rel="stylesheet" href="/theme.css"><h1>strict</h1>');
+  };
+  home.pages['/theme.css'] = (_, answer) => answer.writeHead(200, { 'content-type': 'text/css' }).end(':root { --c-bg-0: 0 64 0; --accent: #fff }');
+  await app.js(`location.href = '/strict'`);
+  await at(app, '/strict');
+  await wait(500);
+  assert.equal(colourAt(x + MIDDLE[0], y + 12), '#004000');
+  const style = await app.js(`(({ height, position }) => [height, position])(getComputedStyle(document.getElementById('zk-frame-bar')))`);
+  assert.deepEqual(style, ['32px', 'fixed']);
+  assert.equal(await app.js(`document.body.getBoundingClientRect().top`), 32);
+});
+
+bar('while another window is in front the bar keeps its colours', async (app) => {
+  await app.js(`document.documentElement.style.setProperty('--c-bg-0', '64 32 90')`);
+  await wait(300);
+  const other = spawn('powershell', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Windows.Forms
+    $form = New-Object Windows.Forms.Form -Property @{ Text = 'Another window'; StartPosition = 'Manual'; Left = 700; Top = 300; Width = 700; Height = 300 }
+    $form.Add_Shown({ $form.Activate() }); $form.ShowDialog()`], { stdio: 'ignore' });
+  try {
+    await hand('find', 'Another window', 'Another window');
+    await hand('press', 1000, 450);
+    await wait(500);
+    assert.notEqual(Number(await hand('front')), app.program.pid);
+    screen('another window is in front');
+    assert.equal(colourAt(x + MIDDLE[0], y + 12), '#40205a');
+  } finally {
+    other.kill();
+  }
+});
+
+bar('whoever needs strong contrasts gets the colours of Windows', async (app) => {
+  await hand('contrast');
+  try {
+    await until('the page knows', () => app.js(`matchMedia('(forced-colors: active)').matches`));
+    await wait(1_500);
+    screen('strong contrasts');
+    assert.equal(colourAt(x + MIDDLE[0], y + 12), '#000000');
+  } finally {
+    await hand('contrast', 'off');
+    await wait(1_000);
+  }
+});
+
+// ── For now: the first moments of a start ──
+
+import { test } from 'node:test';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { forget, start } from './app.mjs';
+test('the first moments', { timeout: 60_000 }, async () => {
+  for (const [name, server] of [['website', home.origin], ['dead', 'http://127.0.0.1:1111']]) {
+    await forget();
+    settings({ serverUrl: server, barColour: '#40205a', accentColours: ['#ff8a3d', '#ffd13d'], windowBounds: { x, y, width, height } });
+    let said = '';
+    const film = execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fileURLToPath(new URL('film.ps1', import.meta.url)), `${process.env.ZK_SEEN}/start-${name}`, '90']);
+    film.stdout.on('data', (data) => (said += data));
+    await until('the camera', () => said.includes('ready'));
+    const began = Date.now();
+    const it = start();
+    await new Promise((done) => film.on('exit', done));
+    console.log(name, 'start at', began, said.replace(/\s+/g, ' ').replace(/picture at (\d+)/g, (_, at) => `+${at - began}`));
+    await it.end();
+  }
+});

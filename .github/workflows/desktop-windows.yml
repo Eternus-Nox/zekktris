@@ -65,14 +65,70 @@ jobs:
           key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
           restore-keys: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
 
+      - name: Tests without a window
+        run: cargo test --locked
+
+      - name: Tests of the start script
+        if: always()
+        run: node --test tests/page.test.mjs
+
       - name: Build the app for the tests
         if: always()
         run: cargo build --locked --features stand-in
 
-      - name: Ask what a page hears at the end
+      - name: Try the window against a made-up server
         if: always()
-        timeout-minutes: 12
-        run: node --test --test-reporter=spec tests/tries.mjs
+        timeout-minutes: 15
+        run: node --test --test-reporter=spec tests/window.mjs
+
+      - name: Try what only Windows has
+        if: always()
+        timeout-minutes: 8
+        run: node --test --test-reporter=spec tests/windows.mjs
+
+      - name: Try the bar at the top of the window
+        if: always()
+        timeout-minutes: 8
+        run: node --test --test-reporter=spec tests/bar.mjs
+
+      - name: Try what is around the window
+        if: always()
+        timeout-minutes: 6
+        run: node --test --test-reporter=spec tests/around.mjs
+
+      - name: Build the app as people get it
+        if: always()
+        run: cargo build --release --locked
+
+      - name: Keep what was built
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~\.cargo\registry
+            desktop-native\target
+          key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
+
+      - name: Look at what it needs
+        if: always()
+        run: |
+          $exe = Get-Item target\release\zekktris-desktop.exe
+          "$($exe.Length) bytes"
+          Add-Type -AssemblyName System.Drawing
+          [System.Drawing.Icon]::ExtractAssociatedIcon($exe.FullName).ToBitmap().Save("$env:SEEN\icon.png")
+          $visual = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $visual -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          $asks = & $dumpbin /nologo /dependents $exe.FullName | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ -like '*.dll' }
+          $asks | Tee-Object "$env:SEEN\dlls.txt"
+          # The C library of Visual Studio, and the part that finds the web view: both are in the program itself.
+          $lacks = $asks -match '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt|webview2)'
+          if ($lacks) { throw "a fresh Windows has no $lacks" }
+
+      # It locks the computer in the end, so nothing that needs the screen can come after it.
+      - name: Try the app as people get it
+        if: always()
+        timeout-minutes: 10
+        run: node --test --test-reporter=spec tests/built.mjs
 
       - name: Keep what was seen
         if: always()
@@ -82,3 +138,75 @@ jobs:
           path: seen
           retention-days: 7
 
+  call:
+    name: An encrypted call
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      RUST: 1.100.1
+      LIVEKIT: 1.9.12
+      LIVEKIT_SHA256: f3b86833f2dfc887edb85f428b05f8555eb2c2b783e869039637cf6613c24dc5
+      ZK_SEEN: ${{ github.workspace }}\seen
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get Rust
+        run: |
+          New-Item -ItemType Directory -Force $env:ZK_SEEN | Out-Null
+          rustup toolchain install $env:RUST --profile minimal --no-self-update
+          rustup default $env:RUST
+
+      - name: Take out what an earlier run has built
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~\.cargo\registry
+            desktop-native\target
+          key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+
+      - name: Build the app for the tests
+        working-directory: desktop-native
+        run: cargo build --locked --features stand-in
+
+      - name: Build the website
+        run: |
+          npm install --global pnpm@12.30.1
+          pnpm install --frozen-lockfile
+          cd apps/web
+          pnpm exec vite build
+
+      - name: Get the call server
+        run: |
+          $zip = "$env:RUNNER_TEMP\livekit.zip"
+          Invoke-WebRequest "https://github.com/livekit/livekit/releases/download/v$env:LIVEKIT/livekit_${env:LIVEKIT}_windows_amd64.zip" -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne $env:LIVEKIT_SHA256) { throw 'this is another file' }
+          Expand-Archive $zip "$env:RUNNER_TEMP\livekit"
+
+      - name: Start a database
+        run: |
+          Get-Service postgresql* | Set-Service -StartupType Manual -PassThru | Start-Service
+          & "$env:PGBIN\createdb" zekktris_call
+
+      - name: Try a call between the app and Chrome
+        timeout-minutes: 12
+        working-directory: desktop-native
+        env:
+          DATABASE_URL: postgres://postgres:root@127.0.0.1:5432/zekktris_call
+          ZK_LIVEKIT: ${{ runner.temp }}\livekit\livekit-server.exe
+          # The website here offers somebody's picture only while one shows and watches none.
+          ZK_ONE_BY_ONE: 1
+        run: |
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          node tests/whole.mjs node --test --test-reporter=spec tests/call.mjs
+
+      - name: Keep what was seen
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: call
+          path: seen
+          retention-days: 7

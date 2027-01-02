@@ -49,12 +49,21 @@ export function screen(name) {
   execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('screen.ps1'), file]);
 }
 
+/** The colour of one dot on the screen of Windows. */
+export const colourAt = (x, y) =>
+  execFileSync('powershell', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Drawing
+    $dot = New-Object Drawing.Bitmap 1, 1
+    [Drawing.Graphics]::FromImage($dot).CopyFromScreen(${Math.round(x)}, ${Math.round(y)}, 0, 0, $dot.Size)
+    '#{0:x6}' -f ($dot.GetPixel(0, 0).ToArgb() -band 0xffffff)`]).toString().trim();
+
 /** Somebody on Windows who looks at the screen and uses its mouse: see hand.ps1. The servers here go on meanwhile. */
 export const hand = (...what) =>
   promisify(execFile)('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('hand.ps1'), ...what.map(String)]).then(
     ({ stdout }) => stdout.trim(),
     (error) => { throw new Error(`nobody could ${what.join(' ')}: ${error.stdout} ${error.stderr}`); },
   );
+
+export const SHUTS_DOWN = 'Windows shuts down';
 
 export const start = (...given) => startAt(PROGRAM, given);
 
@@ -109,14 +118,14 @@ export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
   app.write = (text) => tell({ write: text });
   app.link = (link) => tell({ link });
   /** A real click and a real key, unlike what a script in the page can make up. */
-  app.click = (x = 60, y = 30) => tell({ click: [x, y] });
+  app.click = (x = 60, y = 60) => tell({ click: [x, y] });
   app.key = (letter) => tell({ key: letter });
   /** A click on a notification. The system never shows one in a test. */
   app.clicked = (key) => tell({ clicked: key });
   /** What happens to the computer: "locked", "unlocked", "asleep" or "awake". The real one isn't looked at in a test. */
   app.computer = (what) => tell({ computer: what });
   /** What its menu offers comes as orders: `Menu(…)`. On the Mac nothing of it is shown. */
-  app.rightClick = (x = 60, y = 30, where) => tell({ click: [x, y], right: true, in: where });
+  app.rightClick = (x = 60, y = 60, where) => tell({ click: [x, y], right: true, in: where });
   /** The page gets the room of a real window. Only a corner of it is on the screen. */
   app.size = (width, height, where) => tell({ size: [width, height], in: where });
   /** A picture is on the clipboard. That one belongs to the test app alone. */
@@ -130,9 +139,9 @@ export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
   /** An entry of the tray, or else of the menu bar. `false`: there is none, or it is grey. */
   app.choose = (title) => tell({ choose: title });
   app.canChoose = (title) => tell({ 'can choose': title });
-  /** By an entry of the tray or of the menu bar. It may be gone before it answers. */
-  app.quit = (title) => {
-    app.choose(title).catch(() => {});
+  /** By an entry of the tray or of the menu bar, or because Windows shuts down. It may be gone before it answers. */
+  app.quit = (way) => {
+    (way === SHUTS_DOWN ? hand('shut', 'down', program.pid) : app.choose(way)).catch(() => {});
     return until('the end', () => app.ended);
   };
   app.picture = (to, where) => tell({ picture: to, in: where });

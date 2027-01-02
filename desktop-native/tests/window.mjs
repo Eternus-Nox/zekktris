@@ -8,13 +8,13 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WINDOWS, settings, start, until, wait, written } from './app.mjs';
+import { SHUTS_DOWN, WINDOWS, settings, start, until, wait, written } from './app.mjs';
 import { app, at, crash, elsewhere, home, html, question, scratch, servers, unproven } from './made-up.mjs';
 
 /** How a page speaks to the app, if it may. */
 const SPEAKS = WINDOWS ? 'chrome.webview' : 'webkit.messageHandlers.zekktris';
-/** The tray's way out, and the menu bar's. After that one macOS ends the program itself. */
-const ENDS = WINDOWS ? ['Quit'] : ['Quit', 'Quit Zekktris'];
+/** The tray's way out, and the system's. The Mac's has an entry in the menu bar for it. */
+const ENDS = WINDOWS ? ['Quit', SHUTS_DOWN] : ['Quit', 'Quit Zekktris'];
 /** Who stands in a frame. On Windows the browser doesn't tell the server's own frames from its page: they belong together. */
 const strangers = () => (WINDOWS ? [elsewhere] : [home, elsewhere]);
 
@@ -625,8 +625,7 @@ app('a place on a screen that is gone is the middle of this one', async (app) =>
   else assert.deepEqual(at, [9_000, 9_000]);
 }, { given: ['--hidden'], of: { windowBounds: { x: 9_000, y: 9_000, width: 700, height: 650 } } });
 
-// Nobody has looked yet whether the page hears it on Windows.
-for (const way of WINDOWS ? [] : ENDS) app(`the page hears of "${way}" and has a last word, as in a browser`, async (app) => {
+for (const way of ENDS) app(`the page hears of "${way}" and has a last word, as in a browser`, async (app) => {
   home.pages['/bye'] = (_, answer) => answer.end();
   await app.js(`void addEventListener('pagehide', () => navigator.sendBeacon('/bye'))`);
   // It waits for the answer, and the app doesn't.

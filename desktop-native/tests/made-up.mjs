@@ -9,6 +9,9 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { WINDOWS, forget, screen, settings, start, until } from './app.mjs';
 
+/** By the names the website has for them. */
+const THEME = '<style>:root { --c-bg-0: 10 15 28; --accent: #3dd7ec; --accent-2: #9d7bff }</style>';
+
 /** A made-up server. `pages`: what it answers, by path. Without an entry: a small page. `asked`: who wanted what. */
 export async function server(host = '127.0.0.1') {
   const it = { asked: [], pages: {}, open: new Set() };
@@ -17,7 +20,7 @@ export async function server(host = '127.0.0.1') {
     const page = it.pages[request.url.split('?')[0]] ?? it.pages['*'];
     if (page) return page(request, answer);
     if (request.url === '/api/v1/instance/info') return json(answer, { software: 'zekktris' });
-    html(answer, `<title>At home</title><h1>${request.url}</h1>`);
+    html(answer, `<title>At home</title>${THEME}<h1>${request.url}</h1>`);
   });
   http.on('connection', (socket) => it.open.add(socket.on('close', () => it.open.delete(socket))));
   it.listen = () => new Promise((done) => (http.listening ? done() : http.listen(it.port ?? 0, host, done)));

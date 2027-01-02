@@ -10,19 +10,29 @@ const APP = { origin: SERVER.url, server: SERVER, missing: ['PublicKeyCredential
 
 class PopStateEvent extends Event {}
 
-/** A page with the start script in it, and everything it sends to the program. */
-function open({ origin = SERVER.url, frame = false, colour, share, app } = {}) {
+/** The dot that a canvas has after it was filled. Only the way `#rrggbb` is known here. */
+const canvas = () => {
+  const brush = { fillRect() {}, getImageData: () => ({ data: [1, 3, 5].map((at) => parseInt(brush.fillStyle.slice(at, at + 2), 16)) }) };
+  return { getContext: () => brush };
+};
+
+/** A page with the start script in it, and everything it sends to the program. `colours`: what its style sheet says. */
+function open({ origin = SERVER.url, frame = false, colour, colours = {}, share, app } = {}) {
   const window = Object.assign(new EventTarget(), { PublicKeyCredential: class {}, PushManager: class {} });
   window.top = frame ? {} : window;
   const visited = [];
   const history = { pushState: (_state, _title, to) => visited.push(to) };
   const sent = [];
-  const document = { querySelector: (what) => (colour && what === 'meta[name="theme-color"]' ? { content: colour } : null) };
+  const document = {
+    querySelector: (what) => (colour && what === 'meta[name="theme-color"]' ? { content: colour } : null),
+    createElement: canvas,
+  };
+  const getComputedStyle = () => ({ getPropertyValue: (name) => colours[name] ?? '' });
   const said = [];
   const navigator = { mediaDevices: share && { getDisplayMedia: share } };
-  const names = ['window', 'document', 'location', 'history', 'PopStateEvent', 'navigator', 'alert'];
+  const names = ['window', 'document', 'location', 'history', 'PopStateEvent', 'navigator', 'alert', 'getComputedStyle'];
   const script = Function(...names, `return (${SCRIPT})`)(
-    window, document, { origin }, history, PopStateEvent, navigator, (text) => said.push(text),
+    window, document, { origin }, history, PopStateEvent, navigator, (text) => said.push(text), getComputedStyle,
   );
   script({ ...APP, ...app }, (text) => sent.push(JSON.parse(text)));
   // As bridge.rs writes it.
@@ -60,21 +70,24 @@ test('what the website asks for reaches the program', () => {
   zekktris.setAppIcon({ window: 'data:1', tray: 'data:2', more: 3 });
   zekktris.setAppIcon('data:3');
   zekktris.setAppIcon(undefined);
+  const accents = [null, null];
   assert.deepEqual(sent, [
     { ask: 'call', on: true },
     { ask: 'call', on: false },
     { ask: 'call', on: false },
     { ask: 'servers' },
-    { ask: 'look', window: 'data:1', tray: 'data:2' },
-    { ask: 'look', window: 'data:3' },
-    { ask: 'look' },
+    { ask: 'look', window: 'data:1', tray: 'data:2', accents },
+    { ask: 'look', window: 'data:3', accents },
+    { ask: 'look', accents },
   ]);
 });
 
-test('the bar gets its colour together with the icons', () => {
-  const { zekktris, sent } = open({ colour: '#0a0f1c' });
+test('the bar gets its colours together with the icons', () => {
+  const { zekktris, sent } = open({ colour: '#0a0f1c', colours: { '--accent': '#3dd7ec', '--accent-2': '#00ff0a' } });
   zekktris.setAppIcon({ window: 'data:1', tray: 'data:2' });
-  assert.deepEqual(sent, [{ ask: 'look', window: 'data:1', tray: 'data:2', bar: '#0a0f1c' }]);
+  assert.deepEqual(sent, [
+    { ask: 'look', window: 'data:1', tray: 'data:2', bar: '#0a0f1c', accents: ['#3dd7ec', '#00ff0a'] },
+  ]);
 });
 
 test('a notification goes through the program, and a click on it comes back', async () => {

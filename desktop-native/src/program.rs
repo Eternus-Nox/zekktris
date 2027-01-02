@@ -1,6 +1,6 @@
 //! Carries out what `app.rs` decides: the windows, the pages in them, and the questions to the web.
 
-use crate::engine::{Page, ServerPage, Website};
+use crate::engine::{OWN_BAR, Page, ServerPage, Website};
 use crate::system::{self, Notes, Tray};
 use crate::NAME;
 use std::{path::PathBuf, sync::Arc, thread, time::Duration, time::Instant};
@@ -9,7 +9,7 @@ use tao::event_loop::{ControlFlow, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Fullscreen, ProgressBarState, ProgressState, Window, WindowBuilder, WindowId};
 use zekktris_desktop::app::{Computer, Do, Event, State, Window as Seen};
 use zekktris_desktop::bridge::{Moved, ServerAsk};
-use zekktris_desktop::config::{self, BUILT_IN_BAR, Bounds, SMALLEST};
+use zekktris_desktop::config::{self, Bounds, SMALLEST, Settings};
 use zekktris_desktop::downloads::Bar;
 use zekktris_desktop::update::{Source, Version, kept::Kept, when};
 use zekktris_desktop::{Ms, log, server};
@@ -157,11 +157,17 @@ impl Program {
             Do::Show => self.show(),
             Do::Hide => self.hide(),
             Do::Minimize => self.window(|window| window.set_minimized(true)),
+            Do::Maximize(is) => self.window(|window| window.set_maximized(is)),
+            Do::Pull(edge) => self.window(|window| system::pull(window, edge)),
             Do::FullScreen(fills) => self.window(|window| window.set_fullscreen(fills.then_some(Fullscreen::Borderless(None)))),
             Do::Zoom(factor) => self.page(|page| page.zoom(factor)),
             Do::Outside(address) => system::open_outside(&address),
             Do::ServerWindow(moved) => self.show_servers(moved.as_ref(), target),
-            Do::CloseServerWindow => self.servers = None,
+            Do::CloseServerWindow => {
+                // First, or Windows would give the keyboard to another program.
+                self.window(|window| system::waits(window, false));
+                self.servers = None;
+            }
             Do::ServerFailed(why) => {
                 if let Some(servers) = &self.servers {
                     servers.page.failed(&why);
@@ -187,7 +193,10 @@ impl Program {
                 self.window(|window| system::show_icons(window, &icons));
                 self.tray(|tray| tray.show_icons(&icons));
             }
-            Do::Colour(bar) => self.window(|window| system::colour_the_bar(window, bar)),
+            Do::Theme(theme) => {
+                self.window(|window| system::colour(window, &theme));
+                self.page(|page| page.theme(&theme));
+            }
             Do::LookForUpdate => {
                 let source = self.source.clone();
                 self.meanwhile(move || Event::Update(when::Event::Found(source.look(&system::get, Version::own()))));
@@ -273,7 +282,8 @@ impl Program {
 
     fn make(&self, bounds: Bounds, maximized: bool, zoom: f64, target: &Target) -> Main {
         let size = bounds.size;
-        let builder = WindowBuilder::new()
+        let Settings { theme, .. } = &self.state.settings;
+        let builder = system::framed(WindowBuilder::new())
             .with_title(NAME)
             .with_inner_size(LogicalSize::new(size.width, size.height))
             // On a very small screen even the smallest size gives way.
@@ -283,7 +293,7 @@ impl Program {
             .with_visible(false)
             .with_focused(false);
         let window = builder.build(target).expect("the system makes a window");
-        system::dress(&window, self.state.settings.bar);
+        system::dress(&window, theme);
         // Only now: the builder would take it for the place of what is inside, and the window would climb a little with
         // every start.
         put(&window, bounds);
@@ -295,7 +305,8 @@ impl Program {
         crate::stand_in::unseen(&window);
         let tell = self.tell.clone();
         let tell = move |what| drop(tell.send_event(Told::App(Event::Page(what))));
-        let page = Website::new(&window, self.state.settings.server(), self.devtools, tell).unwrap_or_else(system::no_web_view);
+        let server = self.state.settings.server();
+        let page = Website::new(&window, server, theme, self.devtools, tell).unwrap_or_else(system::no_web_view);
         page.zoom(zoom);
         Main { page, window }
     }
@@ -324,10 +335,13 @@ impl Program {
     }
 
     fn show_servers(&mut self, moved: Option<&Moved>, target: &Target) {
+        // It belongs to the big window. But if the server has moved, there is nothing to see in that one.
+        let big = self.main.as_ref().map(|main| &main.window).filter(|_| moved.is_none());
         if self.servers.is_none() {
-            let window = WindowBuilder::new()
-                .with_title("Choose a server")
-                .with_inner_size(LogicalSize::new(460.0, 440.0))
+            let Settings { theme, .. } = &self.state.settings;
+            let window = system::dialog_of(big, system::framed(WindowBuilder::new()))
+                .with_title("Server")
+                .with_inner_size(LogicalSize::new(460.0, 440.0 + OWN_BAR))
                 .with_resizable(false)
                 .with_minimizable(false)
                 .with_maximizable(false)
@@ -336,19 +350,23 @@ impl Program {
                 .with_focused(false)
                 .build(target)
                 .expect("the system makes a window");
-            system::dress(&window, BUILT_IN_BAR);
-            system::put_in_the_middle(&window);
+            system::dress(&window, theme);
+            system::put_in_the_middle(&window, big);
             #[cfg(feature = "stand-in")]
             crate::stand_in::unseen(&window);
             let tell = self.tell.clone();
             let tell = move |ask| drop(tell.send_event(Told::App(Event::ServerWindow(ask))));
-            let page = ServerPage::new(&window, self.state.settings.server(), moved, tell).unwrap_or_else(system::no_web_view);
+            let server = self.state.settings.server();
+            let page = ServerPage::new(&window, server, moved, theme, tell).unwrap_or_else(system::no_web_view);
             self.servers = Some(Servers { page, window });
         }
         if let Some(Servers { page, window }) = &self.servers {
             window.set_visible(true);
             system::come_forward(window);
             page.focus();
+            if let Some(big) = big {
+                system::waits(big, true);
+            }
         }
     }
 
@@ -384,7 +402,7 @@ fn put(window: &Window, Bounds { at, size }: Bounds) {
     window.set_inner_size(LogicalSize::new(size.width, size.height));
     match at {
         Some(at) => system::put_at(window, at),
-        None => system::put_in_the_middle(window),
+        None => system::put_in_the_middle(window, None),
     }
 }
 

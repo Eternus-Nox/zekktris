@@ -134,10 +134,12 @@ async function encryptedChat() {
   return { id: chat.id, key: key.toString('base64'), token };
 }
 
+/** Who is in the call, as the server sees it. */
+const inIt = async () => (await api('GET', `/channels/${chat.id}/voice/states`, undefined, chat.token)).voiceStates;
+
 /** Out of the call, both of them. An earlier one may not be over yet, if its test was broken off. */
 async function hangUp() {
   for (const page of [app, other]) await press(page, '/^(leave call|hang up)/i');
-  const inIt = async () => (await api('GET', `/channels/${chat.id}/voice/states`, undefined, chat.token)).voiceStates;
   await until('the end of the call', async () => (await inIt()).length === 0);
 }
 
@@ -274,4 +276,12 @@ test('the server passes on nothing it could read', { skip: !ZK_TRACKS }, () => {
   // A microphone, a camera and a screen of each, or only the microphone of one.
   assert.ok(tracks.length >= (ONE_BY_ONE ? 4 : 6), tracks.join('\n'));
   for (const track of tracks) assert.match(track, /GCM/, track);
+});
+
+test('who quits is out of the call at once', { timeout: 60_000 }, async (t) => {
+  assert.equal((await inIt()).length, 2);
+  const began = Date.now();
+  await app.quit('Quit');
+  await until('nobody but the other one', async () => (await inIt()).length === 1, 5_000);
+  t.diagnostic(`after ${Date.now() - began} ms`);
 });

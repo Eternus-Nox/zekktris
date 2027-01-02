@@ -103,14 +103,14 @@ const put = (app, html) => app.js(`void (document.body.innerHTML = ${JSON.string
 app('the right mouse button offers what belongs to text, and nothing else', async (app) => {
   await put(app, '<a href="/x" style="position:fixed;inset:0">a link</a>');
   assert.equal(await offered(app), '');
-  await put(app, '<textarea autofocus spellcheck="true" style="position:fixed;inset:0;width:100%">a word or two</textarea>');
+  await put(app, '<textarea autofocus spellcheck="true" style="position:fixed;inset:32px 0 0;width:100%">a word or two</textarea>');
   await app.js(`void document.querySelector('textarea').select()`);
-  const names = async () => (await offered(app, 40, 12)).split(/[ -]+/).sort();
+  const names = async () => (await offered(app, 40, 44)).split(/[ -]+/).sort();
   assert.deepEqual(await names(), ['copy', 'cut', 'paste', 'selectAll']);
   screen('the menu');
   await app.key('Esc');
   // There is something to take back.
-  await app.click(40, 12);
+  await app.click(40, 44);
   await app.key('x');
   assert.ok((await names()).includes('undo'));
   await app.key('Esc');
@@ -118,14 +118,14 @@ app('the right mouse button offers what belongs to text, and nothing else', asyn
 
 async function write(app, text) {
   await app.size(760, 420);
-  await put(app, '<textarea style="position:fixed;inset:0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>');
+  await put(app, '<textarea style="position:fixed;inset:32px 0 0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>');
   await app.js(`document.querySelector('textarea').focus()`);
   for (const key of text) await app.key(key);
 }
 /** Opens the menu of a word with a red line. The browser looks words up behind everything else, and is slow at first. */
 const wrong = (app) => until('a menu with better words', async () => {
   await wait(1_000);
-  if (/^spellcheck/.test(await offered(app, 120, 30))) return true;
+  if (/^spellcheck/.test(await offered(app, 120, 62))) return true;
   await app.key('Esc');
 });
 
@@ -151,7 +151,7 @@ app('a word that somebody puts into the dictionary is right from then on', async
     await write(app, 'i wrongg you ');
     await wait(3_000);
     screen('a word that is right from now on');
-    assert.doesNotMatch(await offered(app, 120, 30), /spellcheck/);
+    assert.doesNotMatch(await offered(app, 120, 62), /spellcheck/);
     await app.key('Esc');
   } finally {
     // It belongs to whoever uses this computer.
@@ -167,6 +167,15 @@ app('in the window for the server it offers no browser either', async (app) => {
   assert.equal(await on('h1'), '');
   assert.match(await on('input'), /paste/);
   await app.key('Esc');
+});
+
+app('the window for the server stays when the page behind it is loaded again', async (app) => {
+  await servers(app);
+  const before = home.wanted('/');
+  await app.js('location.reload()');
+  await until('the page again', () => home.wanted('/') === before + 1);
+  await wait(500);
+  assert.ok((await app.look()).servers);
 });
 
 // ── The system's own dialogs ──

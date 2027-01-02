@@ -23,6 +23,7 @@ use tao::window::Window;
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtMacOS};
 use zekktris_desktop::app::{FromPage, Step};
 use zekktris_desktop::bridge::{self, Ask, Engine, Moved, Sender, ServerAsk, Word};
+use zekktris_desktop::config::Theme;
 use zekktris_desktop::downloads::{self, File};
 use zekktris_desktop::notice::Why;
 use zekktris_desktop::trust::{self, Place, Right, Way};
@@ -34,6 +35,9 @@ const ENGINE: Engine = Engine {
     plain_http_for_text_only: true,
     shares_sound: false,
 };
+
+/// How high the bar is that each page draws for itself. Here the system does.
+pub const OWN_BAR: f64 = 0.0;
 
 /// What is seen before the first picture: the website's own background.
 const BACKGROUND: wry::RGBA = (0x0e, 0x14, 0x22, 0xff);
@@ -47,7 +51,7 @@ pub struct Website {
 
 impl Website {
     /// Opens nothing yet.
-    pub fn new(window: &Window, server: &str, devtools: bool, tell: impl Fn(FromPage) + Clone + 'static) -> wry::Result<Website> {
+    pub fn new(window: &Window, server: &str, _: &Theme, devtools: bool, tell: impl Fn(FromPage) + Clone + 'static) -> wry::Result<Website> {
         let mtm = MainThreadMarker::new().ok_or(wry::Error::NotMainThread)?;
         let config = configuration(mtm);
         let (of, say) = (server.to_owned(), tell.clone());
@@ -700,7 +704,7 @@ pub struct ServerPage {
 }
 
 impl ServerPage {
-    pub fn new(window: &Window, server: &str, moved: Option<&Moved>, tell: impl Fn(ServerAsk) + 'static) -> wry::Result<ServerPage> {
+    pub fn new(window: &Window, server: &str, moved: Option<&Moved>, _: &Theme, tell: impl Fn(ServerAsk) + 'static) -> wry::Result<ServerPage> {
         let mtm = MainThreadMarker::new().ok_or(wry::Error::NotMainThread)?;
         // SAFETY: a new configuration that stores nothing.
         let config = unsafe {
