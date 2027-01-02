@@ -11,7 +11,7 @@
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
       .wrap { height: 100%; display: flex; flex-direction: column; padding: 16px; }
       h1 { font-size: 14px; margin: 0 0 10px; height: 24px; line-height: 24px; }
-      .grid { flex: 1; display: grid; grid-template-columns: repeat(3, 168px); gap: 10px; justify-content: center;
+      .grid { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, 168px); gap: 10px; justify-content: center;
         align-content: start; overflow: hidden auto; padding-right: 4px; }
       .grid::-webkit-scrollbar { width: 10px; }
       .grid::-webkit-scrollbar-thumb { background: #1e2a44; border-radius: 6px; border: 2px solid #0a0f1c; }
@@ -58,9 +58,11 @@
         if (e.key === 'Escape') tell('close');
       });
 
-      // As in the Electron app: as high as the rows need it, and from some height on they are scrolled.
+      // As in the Electron app: as high as the rows need it, and from some height on they are scrolled. Three are beside each
+      // other, or two where Zekktris has a small window.
       const [BAR, PADDING, HEADING, TILE, GAP, FOOT] = [32, 16, 40, 152, 10, 56];
-      const rows = Math.max(1, Math.ceil(sources.length / 3));
+      const beside = getComputedStyle(grid).gridTemplateColumns.split(' ').length;
+      const rows = Math.max(1, Math.ceil(sources.length / beside));
       const high = HEADING + PADDING + rows * TILE + (rows - 1) * GAP + FOOT + PADDING;
       tell('ready', { high: BAR + Math.min(760, Math.max(240, high)) });
     </script>

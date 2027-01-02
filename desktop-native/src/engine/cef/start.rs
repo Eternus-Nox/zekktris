@@ -1,6 +1,7 @@
 //! How Chromium starts. It works with several processes, and each of them is this same program once more.
 
 use super::inside::{Inside, Pages};
+use super::spelling;
 use crate::frame::event_loop;
 use crate::system;
 use cef::args::Args;
@@ -9,7 +10,7 @@ use cef::*;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::ptr::null_mut;
-use std::{env, fs, process};
+use std::{env, fs, io, process};
 use zekktris_desktop::log;
 
 /// The first thing in the program. In one of Chromium's other processes it never comes back.
@@ -27,12 +28,16 @@ pub fn other_processes() {
 pub fn begin(data: &Path, server: &str) {
     let root = data.join("Chromium");
     let profile = root.join("Default");
+    let language = language(|name| env::var(name).ok());
     clear(&root);
-    if let Err(error) = give_preferences(&profile) {
+    let words = spelling::bring_words(&root, &language).unwrap_or_else(|error| {
+        log::add(&format!("there are no words for the spelling: {error}"));
+        None
+    });
+    if let Err(error) = give_preferences(&profile, &spelling::preferences(words)) {
         log::add(&format!("the browser's settings couldn't be written: {error}"));
     }
     let path = |it: &Path| CefString::from(it.to_string_lossy().as_ref());
-    let language = language(|name| env::var(name).ok());
     let settings = Settings {
         root_cache_path: path(&root),
         cache_path: path(&profile),
@@ -63,14 +68,30 @@ fn clear(root: &Path) {
     }
 }
 
-/// Before the very first start. Afterwards they are Chromium's own.
-fn give_preferences(profile: &Path) -> std::io::Result<()> {
+/// Before every start, because the computer may speak another language today. After the very first one the rest in this file
+/// is Chromium's own.
+fn give_preferences(profile: &Path, spelling: &[(&str, &str, Value)]) -> io::Result<()> {
     let file = profile.join("Preferences");
-    if file.exists() {
+    let so_far = fs::read(&file).ok().and_then(|text| serde_json::from_slice(&text).ok()).filter(Value::is_object);
+    let all = with(so_far.clone().unwrap_or_else(|| preferences(&system::folder_for_files())), spelling);
+    if so_far.as_ref() == Some(&all) {
         return Ok(());
     }
     fs::create_dir_all(profile)?;
-    fs::write(file, preferences(&system::folder_for_files()).to_string())
+    let new = profile.join("Preferences.new");
+    fs::write(&new, all.to_string())?;
+    fs::rename(new, file)
+}
+
+/// The same preferences with these in them: group, name and value. The others in such a group stay.
+fn with(mut all: Value, these: &[(&str, &str, Value)]) -> Value {
+    for (group, name, value) in these {
+        if !all[*group].is_object() {
+            all[*group] = json!({});
+        }
+        all[*group][*name] = value.clone();
+    }
+    all
 }
 
 /// What a browser offers its people and an app doesn't: it keeps no passwords, and looks for none and for no address in
@@ -228,6 +249,15 @@ mod tests {
         assert!(named.starts_with("Chrome/1") && named.contains(" zekktris-desktop/2."));
         // "Electron/" would make the website take it for the other app, and a big Z the server for a phone.
         assert!(!named.contains("Electron/") && !named.contains("Zekktris"));
+    }
+
+    #[test]
+    fn what_chromium_has_written_down_stays() {
+        let its = json!({ "browser": { "window_placement": { "left": 7 } }, "spellcheck": "broken", "zoom": 1.25 });
+        let all = with(its, &spelling::preferences(Some("en-GB")));
+        assert_eq!(all["browser"], json!({ "window_placement": { "left": 7 }, "enable_spellchecking": true }));
+        assert_eq!(all["spellcheck"], json!({ "dictionaries": ["en-GB"], "dictionary": "" }));
+        assert_eq!(all["zoom"], 1.25);
     }
 
     #[test]

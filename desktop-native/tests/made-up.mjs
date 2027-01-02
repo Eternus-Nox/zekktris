@@ -7,7 +7,7 @@ import { createServer as createSecure } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { LINUX, WINDOWS, forget, screen, settings, start, until } from './app.mjs';
+import { LINUX, WINDOWS, forget, hand, screen, settings, start, until, wait } from './app.mjs';
 
 /** By the names the website has for them. */
 const THEME = '<style>:root { --c-bg-0: 10 15 28; --accent: #3dd7ec; --accent-2: #9d7bff }</style>';
@@ -117,9 +117,26 @@ export async function servers(app) {
 }
 
 export const powershell = (command) => execFileSync('powershell', ['-NoProfile', '-Command', command]).toString().trim();
+export const keys = (what) => powershell(`Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SendKeys]::SendWait('${what}')`);
+
+export const TASKBAR = 'Shell_TrayWnd';
+/** Whether the screen shows something with this name right now. */
+export const there = (window, name) => hand('find', window, name, '-Seconds', '1').catch(() => null);
+/** The Windows of a server keeps back whatever could disturb, notifications too. */
+export async function beDisturbed() {
+  if (!(await there(TASKBAR, 'Do not disturb on'))) return;
+  await hand('click', TASKBAR, '^Notifications');
+  await hand('click', 'Experience Host', '^Do Not Disturb$');
+  await wait(700);
+  keys('{ESC}');
+  await wait(700);
+}
+
+/** The number of the page's process. Without one, a signal would go to all that belongs to this test, and to who runs it. */
+export const processOf = (app) => until("the page's process", async () => (await app.look()).process);
 /** Ends the page's process, as the system does when it has no memory left. */
 export async function crash(app) {
-  const { process: page } = await app.look();
+  const page = await processOf(app);
   if (!WINDOWS) return process.kill(page, 'SIGKILL');
   // There the app knows only the browser, which has one for the page and one in reserve. Both at once: otherwise the page
   // would be in the second one by the time that ends.

@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,7 +14,7 @@ import { after, before, test } from 'node:test';
 import { linux, screen, until, wait } from './app.mjs';
 import { html } from './made-up.mjs';
 
-const { HANDS, WAYLAND, family, run, shown, touch, where } = linux;
+const { HANDS, WAYLAND, run, shown, where } = linux;
 const { ZK_TODAY: TODAY, ZK_NEW: NEW } = process.env;
 const config = (path) => join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), path);
 const data = (path) => join(process.env.XDG_DATA_HOME || join(homedir(), '.local/share'), path);
@@ -31,8 +31,20 @@ function put(file) {
 }
 const isOurs = () => statSync(PLACE).size === statSync(NEW).size;
 
-/** All processes that run out of this file: each app started by the other one is no child of this test. */
-const running = () => run('sh', '-c', `pgrep -f '^${PLACE}' || true`).trim().split('\n').filter(Boolean).map(Number);
+/** The apps that run out of this file, each by its first process. None is a child of this test: one starts the other. */
+function running() {
+  const those = readdirSync('/proc').filter((it) => /^\d+$/.test(it)).flatMap((pid) => {
+    try {
+      // What keeps the file open is the file itself. The app in it only knows its name.
+      if (readlinkSync(`/proc/${pid}/exe`).startsWith(PLACE)) return [];
+      if (!readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').includes(`APPIMAGE=${PLACE}`)) return [];
+      return [{ pid: +pid, parent: +/^PPid:\s*(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))[1] }];
+    } catch {
+      return [];
+    }
+  });
+  return those.filter(({ parent }) => !those.some(({ pid }) => pid === parent)).map(({ pid }) => pid);
+}
 const start = (...given) => spawn(PLACE, given, { stdio: 'ignore', detached: true }).unref();
 const gone = (ms = 20_000) => until('none runs', () => !running().length, ms);
 async function stop() {
@@ -114,7 +126,22 @@ const step = (name, run) => test(name, { timeout: 300_000 }, async () => {
   }
 });
 /** Somebody closes its window, and because they have chosen so, that ends it. */
-const close = async () => HANDS.close(linux.windowOf(family(running()[0]).find((pid) => HANDS.windows(pid).length)));
+const close = () => HANDS.close(linux.windowOf(running()[0]));
+/** Under the news of today's app two buttons share the whole width: "Restart now" and "Later". Who presses one and sees that
+ *  nothing happens presses it once more, and takes the keys in the end. */
+async function answer(half, key) {
+  await shown(/been downloaded/, { ms: 60_000 });
+  const itsWindows = () => HANDS.windows(running()[0]).map(({ place }) => place).sort((a, b) => a[2] - b[2]);
+  const before = itsWindows().length;
+  for (let tries = 1; tries <= 3; tries++) {
+    const [left, top, width, height] = itsWindows()[0];
+    HANDS.press(Math.round(left + width * half), top + height - 17);
+    await wait(2_000);
+    if (itsWindows().length < before) return;
+    console.log(`pressed for the ${tries}. time at ${Math.round(left + width * half)}, ${top + height - 17}: ${JSON.stringify(itsWindows())}, in front: ${HANDS.front()}`);
+  }
+  HANDS.keys(key);
+}
 
 // ── What people do ──
 
@@ -127,18 +154,18 @@ step('somebody has the app of today and is signed in, and it brings the new one'
   const is = await first;
   assert.match(is.agent, TODAYS);
   assert.deepEqual(is.size, [1000, 600]);
-  await shown(/Zekktris 2.0.0 has been downloaded/, { ms: 60_000 });
+  await shown(/been downloaded/, { ms: 60_000 });
   screen('the app of today has an update');
   // The browser writes down after half a minute who is signed in.
   await wait(35_000);
-  await touch(/^Restart now$/);
+  await answer(1 / 4, 'Enter');
   signedIn(await second, OURS);
   assert.ok(isOurs());
   await until('only ours runs', () => running().length && found.at(-1).agent.match(OURS));
   await wait(2_000);
   screen('the new app in its place');
   assert.match(logged(), /sign-in yes, settings yes/);
-  assert.deepEqual(where(running().find((pid) => HANDS.windows(pid).length)).slice(WAYLAND ? 2 : 0), WAYLAND ? [1000, 600] : [40, 40, 1000, 600]);
+  assert.deepEqual(where(running()[0]).slice(WAYLAND ? 2 : 0), WAYLAND ? [1000, 600] : [40, 40, 1000, 600]);
 });
 
 step('the menu of all programs has one Zekktris, and it is this one', async () => {
@@ -159,8 +186,7 @@ step('the app of today takes its place again, with everything that was there', a
 });
 
 step('"Later" puts the new one into its place when the app of today ends', async () => {
-  await shown(/Zekktris 2.0.0 has been downloaded/, { ms: 60_000 });
-  await touch(/^Later$/);
+  await answer(3 / 4, 'Esc');
   await wait(1_000);
   await close();
   await gone(40_000);

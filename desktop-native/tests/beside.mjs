@@ -192,11 +192,21 @@ async function walk(which, t) {
   await moment('22-the-whole-screen', async () => (HANDS.keys('F11'), await wait(1_000)));
   HANDS.keys('F11');
   await wait(1_000);
-  await moment('23-a-call', async () => {
+  let key;
+  await moment('23-a-passkey', async () => {
+    key = it.js(`PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().then((has) => Promise.race([
+      navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: 'localhost', userVerification: 'required', timeout: 6000 } }).then(() => 'a key', (error) => error.name),
+      new Promise((done) => setTimeout(done, 10000, 'no answer')),
+    ]).then((end) => 'it has one of its own: ' + has + ', asked for one: ' + end))`);
+    key.catch(() => {});
+    await wait(2_500);
+  });
+  t.diagnostic(`${which.name}: a passkey: ${await key.catch((error) => error.message)}`);
+  await moment('24-a-call', async () => {
     await until('a button for a call', () => it.js(press('/^start (a )?call/i')));
     await wait(4_000);
   });
-  await moment('24-what-to-share', async () => {
+  await moment('25-what-to-share', async () => {
     await until('a button for it', () => it.js(press('/^share screen/i')));
     await wait(3_000);
   });
@@ -204,7 +214,7 @@ async function walk(which, t) {
   await esc();
   await it.js(press('/^(leave call|hang up)/i'));
   await wait(1_500);
-  await moment('25-a-notification', async () => {
+  await moment('26-a-notification', async () => {
     if (WAYLAND) run('gsettings', 'set', 'org.gnome.desktop.notifications', 'show-banners', 'true');
     HANDS.close(windowOf(it.pid));
     await wait(1_500);
@@ -212,7 +222,7 @@ async function walk(which, t) {
     await shown(/Are you there/);
   });
   if (WAYLAND) {
-    await moment('26-beside-the-clock', async () => {
+    await moment('27-beside-the-clock', async () => {
       const place = linux.gnome(`const it = Object.entries(Main.panel.statusArea).find(([name]) => name.startsWith('appindicator'))[1];
         const [x, y] = it.get_transformed_position(), [wide, high] = it.get_transformed_size(); return [x + wide / 2, y + high / 2];`);
       HANDS.press(...place, 'right');
@@ -240,7 +250,7 @@ test('both go the same way', { timeout: 900_000 }, async (t) => {
       const both = [theirs, ours].flatMap((file) => ['(', file, '-crop', `${wide}x${high}+${x}+${y}`, '+repage', ')']);
       // How much of the screen has another colour. Small steps don't count: letters are drawn a little differently each time.
       const other = run('convert', ...both, '-fuzz', '6%', '-compose', 'ChangeMask', '-composite', '-channel', 'A', '-separate', '-format', '%[fx:mean*100]', 'info:');
-      t.diagnostic(`${name}: ${(100 - +other > 50 ? 100 - +other : +other).toFixed(2)} % of the screen is different`);
+      t.diagnostic(`${name}: ${Math.min(+other, 100 - +other).toFixed(2)} % of the screen is different`);
       run('convert', ...both, '+append', join(SEEN, `both-${name}.png`));
       run('rm', theirs, ours);
     } catch (error) {

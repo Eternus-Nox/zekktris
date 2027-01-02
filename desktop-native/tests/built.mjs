@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { colourAt, forget, hand, screen, until, wait } from './app.mjs';
-import { html, powershell, server } from './made-up.mjs';
+import { TASKBAR, beDisturbed, html, keys, powershell, server, there } from './made-up.mjs';
 
 const PROGRAM = fileURLToPath(new URL('../target/release/zekktris-desktop.exe', import.meta.url));
 const FOLDER = `${process.env.LOCALAPPDATA}/com.zekktris.desktop`;
@@ -22,7 +22,6 @@ const start = (...given) => spawn(PROGRAM, given, { stdio: 'ignore' });
 const end = (program) => new Promise((done) => program.on('exit', done));
 const logged = () => readFileSync(`${FOLDER}/log.txt`, 'utf8');
 
-const keys = (what) => powershell(`Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SendKeys]::SendWait('${what}')`);
 /** Left, top, width and height, out of what the hand says. */
 const at = (line) => line.match(/ at (-?\d+),(-?\d+),(\d+),(\d+)/).slice(1).map(Number);
 const inFront = async (app) => Number(await hand('front')) === app.program.pid;
@@ -145,7 +144,6 @@ test('a double click brings it to the front, and its page gets the keys', { time
 
 // ── The icon beside the clock ──
 
-const TASKBAR = 'Shell_TrayWnd';
 /** The button of the window has more words behind a line. */
 const ICON = '^Zekktris(?! -)';
 const MENU = '^#32768';
@@ -153,7 +151,6 @@ const MENU = '^#32768';
 const ARROW = 'Hidden Icons|Chevron';
 /** What the right mouse button opens above the taskbar. */
 const LIST = 'Jump List|CoreWindow|Popup|Xaml';
-const there = (window, name) => hand('find', window, name, '-Seconds', '1').catch(() => null);
 /** Gives the window that the icon is in. */
 async function icon() {
   if (await there(TASKBAR, ICON)) return TASKBAR;
@@ -211,15 +208,6 @@ app('the button in the taskbar opens the window too', async (app) => {
 // ── Notifications ──
 
 const NOTE = 'notification';
-/** The Windows of a server keeps back whatever could disturb. */
-async function beDisturbed() {
-  if (!(await there(TASKBAR, 'Do not disturb on'))) return;
-  await hand('click', TASKBAR, '^Notifications');
-  await hand('click', 'Experience Host', '^Do Not Disturb$');
-  await wait(700);
-  keys('{ESC}');
-  await wait(700);
-}
 
 app('a notification comes up, and a click on it brings the window', async (app) => {
   assert.deepEqual(await windows(app), [], 'it starts hidden');

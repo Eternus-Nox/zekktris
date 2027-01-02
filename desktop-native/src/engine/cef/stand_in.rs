@@ -42,14 +42,15 @@ impl Website {
         }
     }
 
-    /// The number of the page's process, for a test that ends it. 0: it has none.
-    pub fn process(&self) -> u32 {
-        // Chromium counts its processes itself. A page is called by the number of its own, and each was started with it.
-        let page = self.view.browser().and_then(|browser| browser.main_frame()).map(|page| CefString::from(&page.identifier()).to_string());
-        let its = format!("--renderer-client-id={}", page.unwrap_or_default().split('-').next().unwrap_or_default());
-        let all = fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|it| it.file_name().to_str()?.parse::<u32>().ok());
+    /// The number of the page's process, for a test that ends it. `None`: it has none.
+    pub fn process(&self) -> Option<u32> {
+        // Chromium counts its processes itself. A page's name begins with the number of its own, in sixteens, and each was
+        // started with it.
+        let page = CefString::from(&self.view.browser()?.main_frame()?.identifier()).to_string();
+        let its = format!("--renderer-client-id={}", u64::from_str_radix(page.split('-').next()?, 16).ok()?);
+        let mut all = fs::read_dir("/proc").ok()?.flatten().filter_map(|it| it.file_name().to_str()?.parse::<u32>().ok());
         let started = |number: u32| fs::read_to_string(format!("/proc/{number}/cmdline")).unwrap_or_default();
-        all.into_iter().find(|number| started(*number).split(['\0', ' ']).any(|word| word == its)).unwrap_or(0)
+        all.find(|number| started(*number).split(['\0', ' ']).any(|word| word == its))
     }
 }
 
@@ -130,38 +131,6 @@ wrap_dev_tools_message_observer! {
                 waits.hears.take();
                 done(if success != 0 { Ok(said) } else { Err(said.to_string()) });
             });
-        }
-    }
-}
-
-wrap_dialog_handler! {
-    pub struct Chooses {}
-
-    impl DialogHandler {
-        /// The files a test has laid ready. 0: the desktop's own dialog opens.
-        fn on_file_dialog(
-            &self,
-            _browser: Option<&mut Browser>,
-            _mode: FileDialogMode,
-            _title: Option<&CefString>,
-            _default_file_path: Option<&CefString>,
-            _accept_filters: Option<&mut CefStringList>,
-            _accept_extensions: Option<&mut CefStringList>,
-            _accept_descriptions: Option<&mut CefStringList>,
-            callback: Option<&mut FileDialogCallback>,
-        ) -> c_int {
-            let (Some(files), Some(callback)) = (crate::stand_in::next_files(), callback) else { return 0 };
-            match files {
-                Some(files) => {
-                    let mut list = CefStringList::new();
-                    for file in files {
-                        list.append(&file.to_string_lossy());
-                    }
-                    callback.cont(Some(&mut list));
-                }
-                None => callback.cancel(),
-            }
-            1
         }
     }
 }

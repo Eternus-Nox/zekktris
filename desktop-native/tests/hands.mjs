@@ -110,22 +110,36 @@ export const colourAt = (x, y) => {
 
 // ── Reading what stands on the screen ──
 
-const [NOW, TWICE] = ['/tmp/zk-now.png', '/tmp/zk-twice-as-large.png'];
+const NOW = '/tmp/zk-now.png';
 /** No single way finds every text. Dark letters on something bright are read best, so for the others the picture is turned
- *  round. And whoever is told how large the dots are misses some buttons and finds other texts. */
-const WAYS = [[], ['-negate']].flatMap((turned) => [['--dpi', 192], []].map((dots) => ({ turned, dots })));
+ *  round. And whoever is told how large the dots are misses some buttons and finds other texts. All four at once, and each
+ *  with one thread: with more they only wait for each other. Small letters are read better when they are larger. */
+const READS = `cd "$(mktemp -d)"
+  convert ${NOW} -crop ${SCREEN.join('x')}+0+0 +repage -colorspace Gray -resize 200% dark.png
+  convert dark.png -negate bright.png
+  for of in dark bright; do
+    tesseract $of.png $of-1 --dpi 192 --psm 11 tsv &
+    tesseract $of.png $of-2 --psm 11 tsv &
+  done 2> /dev/null
+  wait
+  for way in dark-1 dark-2 bright-1 bright-2; do cat $way.tsv; echo ----; done
+  rm -rf "$PWD"`;
 
-/** Every text in the picture of the first screen, and where its middle is. Words next to each other are one text if no more
- *  than a space is between them. */
-function read({ turned, dots }) {
-  // Small letters are read better when they are larger.
-  run('convert', NOW, '-crop', `${SCREEN.join('x')}+0+0`, '+repage', '-colorspace', 'Gray', ...turned, '-resize', '200%', TWICE);
-  const rows = run('tesseract', TWICE, '-', ...dots, '--psm', 11, 'tsv').split('\n').slice(1).map((row) => row.split('\t'));
+/** Every text on the first screen and where its middle is, as each of the ways has read it. */
+function read() {
+  HANDS.picture(NOW);
+  const env = { ...process.env, OMP_THREAD_LIMIT: '1' };
+  return execFileSync('bash', ['-c', READS], { encoding: 'utf8', env }).split('----\n').map(textsOf);
+}
+
+/** Words next to each other are one text if not much more than a space is between them. */
+function textsOf(table) {
+  const rows = table.split('\n').slice(1).map((row) => row.split('\t'));
   const words = rows.filter(([,,,,,,,,,, sure, word]) => word?.trim() && sure >= 20)
     .map(([,,,,,, left, top, wide, tall,, text]) => ({ text, left: +left, right: +left + +wide, y: +top + tall / 2, tall: +tall }));
   const texts = [];
   for (const word of words.sort((a, b) => a.left - b.left)) {
-    const beside = (it) => Math.abs(it.y - word.y) < Math.max(it.tall, word.tall) / 2 && Math.abs(word.left - it.right) < 24;
+    const beside = (it) => Math.abs(it.y - word.y) < Math.max(it.tall, word.tall) / 2 && Math.abs(word.left - it.right) < 40;
     const it = texts.find(beside);
     if (it) Object.assign(it, { right: word.right, text: `${it.text} ${word.text}` });
     else texts.push(word);
@@ -133,22 +147,17 @@ function read({ turned, dots }) {
   return texts.map(({ text, left, right, y }) => ({ text, x: Math.round((left + right) / 4), y: Math.round(y / 2) }));
 }
 
-/** Every place on the screen where a text like this stands, from the top down. */
-export function find(like) {
-  HANDS.picture(NOW);
-  for (const way of WAYS) {
-    const those = read(way).filter(({ text }) => like.test(text));
-    if (those.length) return those.sort((a, b) => a.y - b.y);
-  }
-  return [];
-}
+/** Every place where a text like this stands, from the top down. */
+const among = (ways, like) => (ways.map((texts) => texts.filter(({ text }) => like.test(text))).find((some) => some.length) ?? []).sort((a, b) => a.y - b.y);
+export const find = (like) => among(read(), like);
 
 /** Waits for a text on the screen. Of several it takes the first, or the last one. */
 export async function shown(like, { ms = 15_000, last = false } = {}) {
   for (const end = Date.now() + ms; ; await rest(300)) {
-    const it = find(like).at(last ? -1 : 0);
+    // On a busy computer reading takes seconds. So there is always one more look after the time is over.
+    const late = Date.now() > end, ways = read(), it = among(ways, like).at(last ? -1 : 0);
     if (it) return it;
-    if (Date.now() > end) throw new Error(`${like} never stood on the screen, only: ${WAYS.flatMap(read).map(({ text }) => text).join(' | ')}`);
+    if (late) throw new Error(`${like} never stood on the screen, only:\n${ways.map((texts) => texts.map(({ text }) => text).join(' | ')).join('\n')}`);
   }
 }
 export async function touch(like, how) {
@@ -159,7 +168,7 @@ export async function touch(like, how) {
 /** Somebody has just asked for a screen or a window, and now chooses one: on X11 in the app's own list. With Wayland that
  *  only asks for the kind, and then GNOME shows its list. */
 export async function shares(what = 'screen', title = 'Another window') {
-  await shown(/^Choose what to share/);
+  await shown(/^Entire screen/);
   await rest(500);
   if (!WAYLAND) return touch(what === 'screen' ? /^Entire screen/ : new RegExp(`^${title}`));
   await touch(what === 'screen' ? /^Entire screen/ : /^One window/);

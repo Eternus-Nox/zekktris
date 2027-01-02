@@ -4,6 +4,7 @@
 use super::inside::{BEFORE, RUN, SAID, SHARE};
 use crate::frame::event_loop::{self, Open};
 use crate::frame::window::{Handle, Window};
+use crate::system;
 use cef::sys::{cef_event_flags_t as Flags, cef_menu_id_t as Menu};
 use cef::*;
 use std::cell::{Cell, RefCell};
@@ -316,9 +317,8 @@ wrap_client! {
             Some(Bar::new(self.window.clone()))
         }
 
-        #[cfg(feature = "stand-in")]
         fn dialog_handler(&self) -> Option<DialogHandler> {
-            Some(super::stand_in::Chooses::new())
+            Some(Dialogs::new(self.window.clone()))
         }
 
         fn on_process_message_received(
@@ -614,6 +614,63 @@ wrap_permission_handler! {
             1
         }
     }
+}
+
+wrap_dialog_handler! {
+    struct Dialogs {
+        window: Handle,
+    }
+
+    impl DialogHandler {
+        /// 0: Chromium asks the desktop for its dialog.
+        fn on_file_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            mode: FileDialogMode,
+            _title: Option<&CefString>,
+            default_file_path: Option<&CefString>,
+            _accept_filters: Option<&mut CefStringList>,
+            accept_extensions: Option<&mut CefStringList>,
+            accept_descriptions: Option<&mut CefStringList>,
+            callback: Option<&mut FileDialogCallback>,
+        ) -> c_int {
+            let Some(callback) = callback.cloned() else { return 0 };
+            #[cfg(feature = "stand-in")]
+            if let Some(files) = crate::stand_in::next_files() {
+                chosen(&callback, files.unwrap_or_default());
+                return 1;
+            }
+            if system::desktop_has_a_dialog() {
+                return 0;
+            }
+            let all = |list: Option<&mut CefStringList>| list.map(mem::take).into_iter().flatten().collect::<Vec<String>>();
+            let ends = all(accept_extensions).into_iter().map(|all| all.split(';').filter(|end| !end.is_empty()).map(str::to_owned).collect());
+            let wish = system::FileWish {
+                kind: match mode {
+                    FileDialogMode::SAVE => system::FileKind::Save,
+                    FileDialogMode::OPEN_FOLDER => system::FileKind::Folder,
+                    _ => system::FileKind::Open,
+                },
+                several: mode == FileDialogMode::OPEN_MULTIPLE,
+                name: default_file_path.map(ToString::to_string).unwrap_or_default(),
+                only: all(accept_descriptions).into_iter().zip(ends).collect(),
+            };
+            system::choose_files(self.window.clone(), wish, move |files| chosen(&callback, files));
+            1
+        }
+    }
+}
+
+/// None at all: somebody has changed their mind.
+fn chosen(callback: &FileDialogCallback, files: Vec<PathBuf>) {
+    if files.is_empty() {
+        return callback.cancel();
+    }
+    let mut list = CefStringList::new();
+    for file in files {
+        list.append(&file.to_string_lossy());
+    }
+    callback.cont(Some(&mut list));
 }
 
 wrap_jsdialog_handler! {

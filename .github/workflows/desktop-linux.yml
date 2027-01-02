@@ -245,7 +245,8 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
-          echo "ZK_ELECTRON=$(node -p "require('electron')")" >> "$GITHUB_ENV"
+          # Whoever asks for its place first loads it, and hears about that as well.
+          echo "ZK_ELECTRON=$(node -p "require('electron')" | tail -1)" >> "$GITHUB_ENV"
 
       - name: Compare the two
         if: env.STARTS && matrix.part == 'beside'

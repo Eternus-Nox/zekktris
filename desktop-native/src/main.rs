@@ -49,6 +49,9 @@ fn main() -> ExitCode {
         if is_given(system::SET_UP) {
             return system::set_up_the_sandbox();
         }
+        if is_given(system::CHOOSE) {
+            return system::show_the_dialog();
+        }
     }
     #[cfg(feature = "stand-in")]
     stand_in::only_in_tests();

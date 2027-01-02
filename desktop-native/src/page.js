@@ -13,6 +13,12 @@
   // What this engine offers although it can't work in an app. The website hides its buttons when a name is missing.
   for (const name of app.missing) delete window[name];
 
+  // Chromium says here that it could make an app of the website, and the website would offer that to people. They have one.
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  });
+
   const tell = (ask, more) => send(JSON.stringify({ ask, ...more }));
 
   // The program answers through an event of the window: a script is the only way from it into the page. The page

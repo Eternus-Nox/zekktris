@@ -248,6 +248,15 @@ class Element {
   closest(selector) { return this.inside.some((one) => selector.includes(one)) ? this : null; }
 }
 
+test('the website offers nobody to make an app of it', () => {
+  const { window } = open();
+  const offers = [];
+  window.addEventListener('beforeinstallprompt', () => offers.push('an app'));
+  const asks = new Event('beforeinstallprompt', { cancelable: true });
+  window.dispatchEvent(asks);
+  assert.deepEqual([offers, asks.defaultPrevented], [[], true]);
+});
+
 test("Apple's menu for the right mouse button is for text only", () => {
   const menu = (at, selected = '') => {
     const window = new EventTarget();

@@ -6,6 +6,7 @@
 //! question is a window that answers later.
 
 mod inside;
+mod spelling;
 mod start;
 #[cfg(feature = "stand-in")]
 mod stand_in;

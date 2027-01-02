@@ -8,9 +8,9 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, afterEach, before, test } from 'node:test';
 import { PROGRAM, forget, linux, screen, settings, startAt, until, wait } from './app.mjs';
-import { server } from './made-up.mjs';
+import { processOf, server } from './made-up.mjs';
 
-const { HANDS, find, run, shown, touch } = linux;
+const { HANDS, run, shown, where } = linux;
 const RULES = '/etc/apparmor.d', RULE = `${RULES}/zekktris-${process.getuid()}`;
 const onlyKnownOnesMay = (yes) => run('sudo', 'sysctl', '-w', `kernel.apparmor_restrict_unprivileged_userns=${yes ? 1 : 0}`);
 /** What `pkexec` gets told when it asks whether this person may. Nobody types a password here. */
@@ -53,16 +53,29 @@ afterEach(async (t) => {
 const itRuns = () => until('the website', () => home.wanted('/') && app.js(`document.readyState === 'complete'`), 30_000);
 /** The page is in a box, by what the system itself says about its process. */
 async function isLockedIn() {
-  const { process: page } = await app.look();
+  const page = await processOf(app);
   const state = readFileSync(`/proc/${page}/status`, 'utf8');
   assert.match(state, /^Seccomp:\s*2$/m);
   assert.ok(/^NSpid:\s*(.+)$/m.exec(state)[1].split('\t').length > 1);
 }
-const quits = async () => {
-  await touch(/^Quit$/);
+/** The buttons of its window stand in a row at the bottom, the first one on the right. What is written on them is too little
+ *  for a program that reads the screen. */
+const press = (nth = 1) => {
+  const [left, top, width, height] = where(app.program.pid);
+  HANDS.press(left + width + 20 - nth * 80, top + height - 50);
+};
+/** "Quit" is the second one where the window can set something up, and otherwise the only one. */
+const quits = async (nth = 1) => {
+  press(nth);
   assert.deepEqual(await until('the end', () => app.ended), { code: 1, signal: null });
   assert.equal(home.asked.length, 0, 'it has loaded nothing');
 };
+const setsUp = async () => {
+  await shown(/^Zekktris has to be set up once/);
+  press();
+};
+/** The line in the window is marked from the beginning, so that the middle button of the mouse pastes it. */
+const forTheTerminal = () => run('xclip', '-o', '-selection', 'primary');
 const test_ = (name, run) => test(name, { timeout: 120_000 }, async () => {
   settings({ serverUrl: home.origin });
   await run();
@@ -72,14 +85,14 @@ test_('where the system doesn\'t know it, Zekktris says so and loads nothing', a
   start(put('Zekktris.AppImage'));
   await shown(/^Zekktris has to be set up once/);
   screen('sandbox it has to be set up');
-  for (const text of [/Set up/, /administrator's password/]) await shown(text);
-  await quits();
+  await shown(/administrator's password/);
+  await quits(2);
 });
 
 test_('"Set up" tells the system about exactly this file, and Zekktris starts', async () => {
   administratorSays('YES');
   const file = start(put('Zekktris.AppImage')).program.spawnfile;
-  await touch(/^Set up$/);
+  await setsUp();
   await itRuns();
   await isLockedIn();
   assert.ok(known().includes(`profile zekktris-${process.getuid()} "${file}" flags=(unconfined) {\n  userns,\n}\n`), known());
@@ -101,7 +114,7 @@ test_('from then on it starts at once, also when an update has taken its place',
 test_('somebody who moves it is asked once more, and the old place is forgotten', async () => {
   const file = put('My Apps (new)', 'Zekktris 2.AppImage');
   start(file);
-  await touch(/^Set up$/);
+  await setsUp();
   await itRuns();
   await isLockedIn();
   assert.ok(known().includes(`"${file}"`));
@@ -113,14 +126,15 @@ test_('whoever says no gets the line for a terminal, and that line works', async
   administratorSays('NO');
   const file = put('Zekktris.AppImage');
   start(file);
-  await touch(/^Set up$/);
+  await setsUp();
   await shown(/^Zekktris isn.t set up yet/);
   screen('sandbox somebody said no');
   assert.equal(known(), null);
-  await shown(/^sudo/);
+  const line = forTheTerminal();
+  assert.equal(line, `sudo '${file}' --set-up-sandbox`);
   await quits();
   // The program in there runs without a screen, and without the person's own settings.
-  run('bash', '-c', `sudo '${file}' --set-up-sandbox`);
+  run('bash', '-c', line);
   assert.ok(known().includes(`"${file}"`));
   start(file);
   await itRuns();
@@ -132,8 +146,8 @@ test_('where the system can\'t ask, there is the line for a terminal at once', a
   const without = mkdtempSync(join(tmpdir(), 'zk-path-'));
   for (const name of ['sh', 'fusermount3', 'fusermount', 'mount', 'umount']) run('sh', '-c', `ln -s "$(command -v ${name})" '${without}' || true`);
   start(put('Zekktris.AppImage'), { PATH: without });
-  await shown(/^sudo/);
-  assert.equal(find(/^Set up$/).length, 0);
+  await shown(/^You can also tell it in a terminal/);
+  assert.match(forTheTerminal(), /^sudo '/);
   await quits();
 });
 
@@ -143,7 +157,6 @@ test_('a file whose path means something to the system, or that others can chang
     const file = put(odd, 'Zekktris.AppImage');
     start(file);
     await shown(/^Put Zekktris into another folder first/);
-    assert.equal(find(/^Set up$/).length, 0);
     await quits();
     // Nor by the way around the window.
     assert.throws(() => run('sudo', file, '--set-up-sandbox'));

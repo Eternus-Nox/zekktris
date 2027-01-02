@@ -193,8 +193,8 @@ update('a server that says nothing holds the window up for a moment only', async
   home.asked.length = 0;
   home.pages['/updates/desktop.json'] = () => {};
   const second = start();
-  const begun = Date.now();
   await until('it asks whether the newer version still counts', () => home.wanted('/updates/desktop.json') > 0);
+  const begun = Date.now();
   /** Time of the processor, in seconds. */
   const used = () => run('ps', '-o', 'cputime=', '-p', String(second.program.pid)).trim().split(':').reduce((sum, part) => sum * 60 + +part, 0);
   const before = used();

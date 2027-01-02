@@ -9,6 +9,7 @@ use zekktris_desktop::config::{Colour, Theme};
 type Thing = *mut c_void;
 type Called = unsafe extern "C" fn(Thing, Thing) -> c_int;
 
+/// Makes a `Gtk` with these functions of it. `Gtk::load` gives none if the computer has no such library.
 macro_rules! from_gtk {
     ($(fn $name:ident($($kind:ty),*) $(-> $back:ty)?;)*) => {
         #[derive(Clone, Copy)]
@@ -39,6 +40,8 @@ macro_rules! from_gtk {
         }
     };
 }
+
+pub(super) use from_gtk;
 
 from_gtk! {
     fn gtk_init_check(*mut c_int, *mut c_void) -> c_int;
@@ -159,10 +162,9 @@ pub fn show(theme: &Theme, first: &Says, asks: Box<dyn Asks>) {
         }
         (gtk.g_timeout_add)(200, look, null_mut());
         WINDOW.set(Some(Window { gtk, heading, text, line, button, asks }));
+        (gtk.gtk_widget_grab_focus)(if first.button.is_some() { button } else { quit });
         say(first);
         (gtk.gtk_widget_show_all)(window);
-        // Or the text of the line would be marked as soon as the window is there.
-        (gtk.gtk_widget_grab_focus)(if first.button.is_some() { button } else { quit });
         (gtk.gtk_main)();
     }
     process::exit(1);
@@ -227,6 +229,10 @@ fn say(says: &Says) {
         (gtk.gtk_widget_set_visible)(line, says.line.is_some().into());
         (gtk.gtk_widget_set_visible)(button, says.button.is_some().into());
         (gtk.gtk_widget_set_sensitive)(button, says.button.as_ref().is_some_and(|it| !it.waits).into());
+        if says.line.is_some() {
+            // It is marked then, and can be copied at once.
+            (gtk.gtk_widget_grab_focus)(line);
+        }
     }
 }
 

@@ -8,6 +8,21 @@ use cef::*;
 /// What lies under it is a little darker, and waits.
 const SHADE: u32 = 0x6600_0000;
 
+wrap_panel_delegate! {
+    struct Shade {}
+
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            // Chromium takes the colour away whenever those of the system change, and once before it is seen at all.
+            if let Some(view) = view {
+                view.set_background_color(SHADE);
+            }
+        }
+    }
+
+    impl PanelDelegate {}
+}
+
 #[derive(Clone)]
 pub struct Small {
     /// Lies over all of the big window and takes every click.
@@ -18,8 +33,7 @@ pub struct Small {
 impl Small {
     /// Nobody sees it yet. `None`: the big window is about to go.
     pub fn new(big: &cef::Window, page: &BrowserView) -> Option<Small> {
-        let shade = panel_create(None)?;
-        shade.set_background_color(SHADE);
+        let shade = panel_create(Some(&mut Shade::new()))?;
         let lies = |view: &mut View, takes_keys: bool| big.add_overlay_view(Some(view), DockingMode::CUSTOM, takes_keys.into());
         Some(Small { shade: lies(&mut View::from(&shade), false)?, page: lies(&mut View::from(page), true)? })
     }

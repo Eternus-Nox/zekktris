@@ -15,6 +15,8 @@ const UNFINISHED: &str = "arriving";
 /// Who is signed in, and what the website remembers. On Windows Chromium keeps the first a folder deeper.
 const COOKIES: [&str; 2] = if cfg!(windows) { ["Network/Cookies", "Network/Cookies-journal"] } else { ["Cookies", "Cookies-journal"] };
 const STORED: &str = "Local Storage/leveldb";
+/// The words that somebody has put into the dictionary. Windows has one for all programs.
+const WORDS: &str = "Custom Dictionary.txt";
 
 /// `from` is the folder of the other app, `to` that of this one. Gives what is to be written down, if anything was done.
 pub fn arrive(from: &Path, to: &Path) -> Option<String> {
@@ -41,7 +43,7 @@ fn copy(from: &Path, unfinished: &Path) -> io::Result<()> {
     let _ = fs::remove_dir_all(unfinished);
     let profile = unfinished.join("Default");
     fs::create_dir_all(profile.join(STORED))?;
-    for file in COOKIES.iter().filter(|file| from.join(file).exists()) {
+    for file in COOKIES.iter().chain([&WORDS]).filter(|file| from.join(file).exists()) {
         let to = profile.join(file);
         fs::create_dir_all(to.parent().unwrap_or(&profile))?;
         fs::copy(from.join(file), to)?;
@@ -73,6 +75,7 @@ mod tests {
             (COOKIES[0], "who is signed in"),
             ("Local Storage/leveldb/000003.log", "what is stored"),
             ("Local Storage/leveldb/LOCK", ""),
+            (WORDS, "zekk"),
         ] {
             fs::write(from.join(file), text).unwrap();
         }
@@ -93,6 +96,7 @@ mod tests {
         assert_eq!(read(profile.join(COOKIES[0])), "who is signed in");
         assert_eq!(read(profile.join("Local Storage/leveldb/000003.log")), "what is stored");
         assert!(!profile.join("Local Storage/leveldb/LOCK").exists());
+        assert_eq!(read(profile.join(WORDS)), "zekk");
         assert!(read(to.join(SETTINGS)).contains("chat.example.com"));
         assert!(!to.join(UNFINISHED).exists());
         assert_eq!(read(from.join(COOKIES[0])), "who is signed in");

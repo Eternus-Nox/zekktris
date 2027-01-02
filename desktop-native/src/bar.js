@@ -33,8 +33,8 @@
         display: inline-flex; align-items: center; justify-content: center;
         app-region: no-drag; cursor: default; transition: background 0.12s, color 0.12s;
       }
-      .zk-frame-btn:hover { background: rgba(255, 255, 255, 0.08); color: #e6ecf7; }
-      .zk-frame-btn.close:hover { background: #e23b3b; color: #fff; }
+      &:not(.used) .zk-frame-btn:hover { background: rgba(255, 255, 255, 0.08); color: #e6ecf7; }
+      &:not(.used) .zk-frame-btn.close:hover { background: #e23b3b; color: #fff; }
       /* Here somebody takes the window by its upper edge. The other edges lie outside of the page. */
       .zk-frame-edge { position: absolute; top: 0; height: 5px; app-region: no-drag; }
       .zk-frame-edge.top { left: 0; right: 0; cursor: ns-resize; }
@@ -68,6 +68,10 @@
   };
   // What somebody types goes on where it went before, also after they moved the window.
   bar.onmousedown = (e) => e.preventDefault();
+  // The window may be gone before the mouse has left the button. The page never hears of that, and the button would still
+  // be red when somebody opens the window again.
+  bar.onclick = () => bar.classList.add('used');
+  window.addEventListener('mousemove', () => bar.classList.remove('used'), true);
   add('span', 'title', { textContent: 'Zekktris' });
   add('span', 'spacer');
   for (const name of look.buttons) show(add('button', `btn ${name}`, { tabIndex: -1, onclick: () => tell(name) }), name);

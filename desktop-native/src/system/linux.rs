@@ -7,6 +7,7 @@
 mod bus;
 mod computer;
 mod desktop;
+mod files;
 mod gtk;
 mod launcher;
 mod notes;
@@ -42,6 +43,7 @@ use zekktris_desktop::server::{LONGEST_REPLY, NoReply, Reply};
 
 pub use computer::{read_computer, stay_awake, watch_computer};
 pub use desktop::{start_at_login, started_at_login, starts_at_login};
+pub use files::{CHOOSE, Kind as FileKind, Wish as FileWish, choose_files, desktop_has_a_dialog, show_the_dialog};
 pub use launcher::{ask_for_a_look, show_icons, show_progress, show_unread};
 pub use notes::Notes;
 pub use question::{ask, choose_what_to_share, closes_its_question, end_question, page_asks, page_says, say};
@@ -170,6 +172,7 @@ pub fn folder_for_files() -> PathBuf {
 
 /// Before the event loop runs.
 pub fn prepare<T>(_: &mut EventLoop<T>, _: &Start) {
+    files::look_for_the_dialog();
     desktop::introduce();
 }
 

@@ -7,7 +7,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PROGRAM, WAYLAND, hand, linux, screen, until, wait } from './app.mjs';
-import { app, at, home, question, scratch } from './made-up.mjs';
+import { app, at, home, processOf, question, scratch } from './made-up.mjs';
 
 const { HANDS, find, gnome, run, shares, shown, touch } = linux;
 const nothing = () => {};
@@ -29,7 +29,7 @@ function listen(rule) {
 // ── Around the window ──
 
 app('the page is locked into a process of its own', async (app) => {
-  const { process: page } = await app.look();
+  const page = await processOf(app);
   const state = readFileSync(`/proc/${page}/status`, 'utf8');
   assert.match(state, /^Seccomp:\s*2$/m);
   assert.ok(/^NSpid:\s*(.+)$/m.exec(state)[1].split('\t').length > 1, 'it sees no other processes');
@@ -285,7 +285,7 @@ app('somebody chooses what the page may see, and it hears what the computer play
   const other = await linux.another(), over = () => app.js(`shared.getTracks().forEach((track) => track.stop())`);
   try {
     const window = await share(app, async () => {
-      await shown(/^Choose what to share/);
+      await shown(/^Entire screen/);
       await wait(500);
       screen('what to share');
       await shares('window');
@@ -303,10 +303,28 @@ app('somebody chooses what the page may see, and it hears what the computer play
   }
 });
 
+/** The button on the bottom right of the list. */
+async function cancel(app) {
+  const { small: [, , width, height] } = await app.look();
+  await app.click(width - 51, height - 38, true);
+}
+
+app('the list has room in the smallest window', async (app) => {
+  const got = await share(app, async () => {
+    await shown(/^Entire screen/);
+    await wait(500);
+    screen('what to share in the smallest window');
+    const { small: [left, top, width, height], size } = await app.look();
+    assert.ok(left >= 0 && top >= 0 && left + width <= size[0] && top + height <= size[1], `${[left, top, width, height]} in ${size}`);
+    await cancel(app);
+  });
+  assert.equal(got, 'NotAllowedError');
+}, { of: { windowBounds: { x: 200, y: 100, width: 480, height: 560 } } });
+
 app('whoever chooses nothing shares nothing, and a page asks only after a click', async (app) => {
-  for (const no of [() => hand('keys', 'Esc'), () => touch(/^Cancel$/)]) {
+  for (const no of [() => hand('keys', 'Esc'), () => cancel(app)]) {
     const got = await share(app, async () => {
-      await shown(/^Choose what to share/);
+      await shown(/^Entire screen/);
       await wait(500);
       await no();
     });

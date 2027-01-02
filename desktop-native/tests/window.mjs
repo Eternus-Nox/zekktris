@@ -9,7 +9,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LINUX, MAC, SHUTS_DOWN, WAYLAND, WINDOWS, settings, start, until, wait, written } from './app.mjs';
-import { NOTICE, app, at, crash, elsewhere, home, html, question, scratch, servers, unproven } from './made-up.mjs';
+import { NOTICE, app, at, crash, elsewhere, home, html, processOf, question, scratch, servers, unproven } from './made-up.mjs';
 
 /** How a page speaks to the app, if it may. On Linux there is nothing that a page could find. */
 const SPEAKS = WINDOWS ? 'chrome.webview' : 'webkit.messageHandlers.zekktris';
@@ -496,7 +496,7 @@ app('a page whose process is gone comes back where it was, but not forever', asy
 });
 
 app('a page that hangs is loaded again after a while', async (app) => {
-  const { process: page } = await app.look();
+  const page = await processOf(app);
   const stop = async (ms) => {
     // Node can't stop another program on Windows for a while, but a page can keep itself busy.
     if (WINDOWS) await app.js(`void setTimeout(() => { for (const end = Date.now() + ${ms}; Date.now() < end; ); }, 100)`);

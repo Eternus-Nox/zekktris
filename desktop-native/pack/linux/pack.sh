@@ -11,9 +11,11 @@ lay() {
   mkdir "$app"
   cp "$program" "$app/zekktris-desktop"
   for name in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json \
-    chrome_100_percent.pak chrome_200_percent.pak resources.pak icudtl.dat v8_context_snapshot.bin locales; do
+    chrome_100_percent.pak chrome_200_percent.pak resources.pak icudtl.dat v8_context_snapshot.bin locales Dictionaries; do
     cp -R "$chromium/$name" "$app/"
   done
+  # Under which terms Chromium is given away.
+  for name in LICENSE.txt CREDITS.html; do [ ! -f "$chromium/$name" ] || cp "$chromium/$name" "$app/"; done
   # Seven eighths of the library are notes for whoever looks for faults in it.
   strip --strip-unneeded "$app"/*.so*
   ln -s zekktris-desktop "$app/AppRun"
