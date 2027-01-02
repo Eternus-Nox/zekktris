@@ -51,11 +51,12 @@ function net(t, name) {
 
 /** What turns off the services that Google offers in Chrome, for a program that is no browser: its updates, signing in
  *  there, help with forms, its search and what belongs to it, its clock, and the looks into lists of bad sites and of stolen
- *  passwords. */
+ *  passwords. Nothing turns off that it asks once a day who is signed in at Google. So it asks at a door that Chromium itself
+ *  never opens: number 1. */
 const QUIET = {
   given: [
     '--disable-background-networking', '--disable-component-update', '--disable-sync', '--allow-browser-signin=false',
-    '--disable-features=AutofillServerCommunication,PreconnectToSearch,AimEnabled,NetworkTimeServiceQuerying',
+    '--disable-features=AutofillServerCommunication,PreconnectToSearch,AimEnabled,NetworkTimeServiceQuerying', '--gaia-url=http://localhost:1',
   ],
   settings: { credentials_enable_service: false, profile: { password_manager_leak_detection: false }, safebrowsing: { enabled: false } },
 };
@@ -65,8 +66,8 @@ after(async () => {
   other?.kill();
 });
 
-test('the window at rest', { timeout: 300_000 }, async (t) => {
-  app = await open(SERVER, join(folder, 'window'), { given: [paper('window.json')] });
+/** Somebody signs in, leaves the window alone for a while, and hides it. */
+async function rest(t) {
   await signIn(app, MAIL, password);
   await wait(30_000);
   screen('rest');
@@ -75,18 +76,20 @@ test('the window at rest', { timeout: 300_000 }, async (t) => {
   await wait(5_000);
   await measure(t, 'hidden', app.pid);
   await app.close();
+}
+
+test('the window at rest', { timeout: 300_000 }, async (t) => {
+  app = await open(SERVER, join(folder, 'window'), { given: [paper('window.json')] });
+  await rest(t);
   net(t, 'window.json');
 });
 
-test('without the services of Google it talks to nobody but its server', { timeout: 240_000 }, async (t) => {
+test('without the services of Google it talks to nobody but its server', { timeout: 300_000 }, async (t) => {
   const home = join(folder, 'quiet', 'Default');
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, 'Preferences'), JSON.stringify(QUIET.settings));
   app = await open(SERVER, join(folder, 'quiet'), { given: [...QUIET.given, paper('quiet.json')] });
-  await signIn(app, MAIL, password);
-  // As long as the one before it.
-  await wait(150_000);
-  await app.close();
+  await rest(t);
   assert.deepEqual(net(t, 'quiet.json'), ['localhost']);
 });
 
