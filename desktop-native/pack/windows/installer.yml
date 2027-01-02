@@ -20,4 +20,6 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   include: build/installer.nsh
+  # A program of Electron's updater, for a computer where the app is there for everybody. Ours asks Windows itself.
+  packElevateHelper: false
   artifactName: Zekktris-${version}.${ext}
