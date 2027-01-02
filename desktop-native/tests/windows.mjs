@@ -188,8 +188,10 @@ async function write(app, text) {
   await app.js(`document.querySelector('textarea').focus()`);
   for (const key of text) await app.key(key);
 }
-/** Opens the menu of a word with a red line. The browser looks words up behind everything else, and is slow at first. */
+/** Opens the menu of a word with a red line. The browser looks words up when something changes, and at first it can't yet. */
 const wrong = (app) => until('a menu with better words', async () => {
+  await app.js(`document.querySelector('textarea').setSelectionRange(99, 99)`);
+  await app.key(' ');
   await wait(1_000);
   if (/^spellcheck/.test(await offered(app, 120, 62))) return true;
   await app.key('Esc');
@@ -201,7 +203,7 @@ app('a wrong word gets a red line, and the right mouse button knows a better one
   screen('the menu for a wrong word');
   // The first entry is chosen already.
   await app.key('Enter');
-  await until('the right word', () => app.js(`document.querySelector('textarea').value === 'a wrong word '`));
+  await until('the right word', () => app.js(`/^a wrong word +$/.test(document.querySelector('textarea').value)`));
 });
 
 app('a word that somebody puts into the dictionary is right from then on', async (app) => {
@@ -214,15 +216,15 @@ app('a word that somebody puts into the dictionary is right from then on', async
   await app.key('Enter');
   try {
     await until('Windows knows it', () => powershell(`Get-Content ${dictionary}`).includes('wrongg'));
-    // The browser hears of it a little later than Windows, and looks a text up again only when something changes in it.
-    for (let time = 1; ; time++) {
-      await write(app, 'i wrongg you ');
+    // The browser hears of it a little later than Windows, and never asks twice about the same text.
+    for (const end of ['one', 'two', 'three', 'four']) {
+      await write(app, `a wrongg ${end} `);
       await wait(3_000);
       screen('a word that is right from now on');
       const offers = await offered(app, 120, 62);
       await app.key('Esc');
       if (!/spellcheck/.test(offers)) break;
-      assert.ok(time < 4, `it is still wrong: ${offers}`);
+      assert.notEqual(end, 'four', `it is still wrong: ${offers}`);
     }
   } finally {
     // It belongs to whoever uses this computer. Now and then something else is reading it just then.
@@ -531,7 +533,7 @@ app('for now: a word in the dictionary', async (app) => {
     says.push(`${what} ${/spellcheck/.test(offers) ? 'WRONG' : 'right'}`);
   };
   const type = async (text) => {
-    await app.js(`{ const field = document.querySelector('textarea'); field.focus(); field.setSelectionRange(999, 999); }`);
+    await app.js(`document.querySelector('textarea').setSelectionRange(999, 999)`);
     for (const key of text) await app.key(key);
   };
   try {

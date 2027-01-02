@@ -77,7 +77,13 @@ const writes = (home) => {
   writeFileSync(`${FOLDER}/zekktris-desktop.json`, JSON.stringify({ serverUrl: home.origin, windowBounds: BOUNDS }));
 };
 
-before(() => assert.ok(!existsSync(FOLDER), 'somebody uses Zekktris on this computer'));
+before(async () => {
+  assert.ok(!existsSync(FOLDER), 'somebody uses Zekktris on this computer');
+  // A program that was stopped by force leaves its icon until the mouse comes by, and other tests do that to the app.
+  await hand('click', TASKBAR, ARROW).catch(() => {});
+  for (const place of [TASKBAR, 'Overflow']) await hand('sweep', place, ICON);
+  keys('{ESC}');
+});
 
 /** In peace. Otherwise the icon stays beside the clock until the mouse comes by, and the next test finds that one. */
 async function leave(program) {
@@ -189,7 +195,7 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   await hand('click', MENU, 'Quit');
   assert.equal(await app.ended, 0);
   await hand('click', TASKBAR, ARROW).catch(() => {});
-  assert.equal(await there('Overflow', ICON), null, 'the icon is gone');
+  for (const place of [TASKBAR, 'Overflow']) assert.equal(await there(place, ICON), null, 'the icon is gone');
   keys('{ESC}');
 });
 
@@ -205,7 +211,10 @@ app('the button in the taskbar opens the window too', async (app) => {
   await until('it is back', () => inFront(app));
 });
 
-app('the log opens in the editor of Windows', async () => {
+app('the log opens in the editor of Windows', async (app) => {
+  // A window that comes to the front closes the menu of another one.
+  await until('it is in front', () => inFront(app));
+  await wait(500);
   await hand('click', await icon(), ICON, 'right');
   await hand('click', MENU, '^Change server');
   await hand('click', OWN, '^Open the log$');
@@ -232,12 +241,14 @@ app('a notification comes up, and a click on it brings the window', async (app) 
     zekktris.setAppIcon({ window: red.toDataURL(), tray: red.toDataURL() });
   })()`);
   await wait(500);
-  await notify('Sam', { body: 'hello <b>there</b> & "you"', tag: '7' });
+  await notify('Sam', { body: 'hello', tag: '7' });
   const [x, y] = at(await hand('find', NOTE, '^Sam$'));
   await wait(1_000);
   screen('a notification');
   // The picture of the website's theme stands before the name.
   assert.equal(colourAt(x - 30, y + 20), '#ff0000');
+  // It goes after five seconds, and looking takes its time. With the same name the next one takes its place, and comes up anew.
+  await notify('Sam', { body: 'hello <b>there</b> & "you"', tag: '7' });
   await hand('find', NOTE, '^hello <b>there</b> & "you"$');
   await hand('click', NOTE, '^Sam$');
   await until('the page hears it', () => app.home.wanted('/clicked/Sam'));
@@ -304,7 +315,8 @@ const SHARED = `(async () => {
   return [video.srcObject.getVideoTracks()[0].getSettings().displaySurface, video.videoWidth, video.videoHeight, ...tracks];
 })()`;
 
-for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system audio$'], ['window', '^Character Map$', 'app audio']]) {
+// Before Windows 11 the sound of everything belongs to a single window, too.
+for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system audio$'], ['window', '^Character Map$', '(app|system) audio']]) {
   app(`a ${what} is shared with its sound`, async (app) => {
     const other = spawn('charmap.exe');
     try {

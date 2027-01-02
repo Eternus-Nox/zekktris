@@ -266,13 +266,13 @@ step('it was closed, somebody writes, and a click on the notification leads back
 step('somebody has written, the app was quit, and a click in the list of notifications starts it', async () => {
   write();
   await hand('find', 'notification', '^Sam$');
-  // It goes into the list after it was on the screen for a while.
-  await until('it is in the list', async () => !(await there('notification', '^Sam$')), 30_000);
   await hand('leave');
   await until('it has ended', () => !known().runs.length);
   const next = opened();
   next.catch(() => {});
+  // The list comes in from the side.
   await hand('news');
+  await wait(2_000);
   await hand('click', '(ction|ification) [Cc]enter', '^Sam');
   signedIn(await next, OURS);
   await until('it is in front', inFront);
