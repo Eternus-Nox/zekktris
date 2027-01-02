@@ -2,6 +2,7 @@
 //! lies in the folder with the same name.
 
 mod computer;
+mod drawn;
 mod login;
 mod notes;
 mod pictures;
@@ -88,6 +89,12 @@ pub fn data_folder() -> PathBuf {
     // Where this isn't allowed the program forgets its settings, but it runs.
     let _ = fs::create_dir_all(&folder);
     folder
+}
+
+/// The folder of the app of Electron, which people had before this one. A test build is nobody's heir.
+pub fn before_this_one() -> Option<PathBuf> {
+    let all = env::var_os("APPDATA").filter(|_| id() == "com.zekktris.desktop")?;
+    Some(PathBuf::from(all).join("zekktris-desktop"))
 }
 
 type Procedure = extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -199,17 +206,42 @@ pub fn dress(window: &Window, theme: &Theme) {
     colour(window, theme);
     let window = handle(window);
     fit_the_menu(window);
-    // SAFETY: `sized` is there as long as the program, and it gets nothing but numbers.
-    let _ = unsafe { SetWindowSubclass(window, Some(sized), 1, 0) };
+    // SAFETY: `heard` is there as long as the program, and it gets nothing but numbers.
+    let _ = unsafe { SetWindowSubclass(window, Some(heard), 1, 0) };
 }
 
-/// Hears that a window has another size.
-unsafe extern "system" fn sized(window: HWND, message: u32, one: WPARAM, two: LPARAM, _: usize, _: usize) -> LRESULT {
-    if message == WM_SIZE {
-        fit_the_menu(window);
+/// Hears that a window has another size, or that its screen shows everything larger or smaller now.
+unsafe extern "system" fn heard(window: HWND, message: u32, one: WPARAM, two: LPARAM, _: usize, _: usize) -> LRESULT {
+    match message {
+        WM_SIZE => fit_the_menu(window),
+        // Alt or F10, and nothing with it. There is no menu for them, but Windows would look for the next letter in one, and
+        // whoever is writing would miss it.
+        WM_SYSCOMMAND if one.0 as u32 & 0xfff0 == SC_KEYMENU && two.0 == 0 => return LRESULT(0),
+        _ => {}
     }
-    // SAFETY: passes on what came.
-    unsafe { DefSubclassProc(window, message, one, two) }
+    // SAFETY: passes on what came. With this one comes a pointer to a rectangle, and it is good until the answer.
+    unsafe {
+        let belongs = (message == WM_DPICHANGED).then(|| *(two.0 as *const RECT));
+        let answer = DefSubclassProc(window, message, one, two);
+        if let Some(place) = belongs {
+            keep_its_size(window, place);
+        }
+        answer
+    }
+}
+
+/// Windows says where a window belongs on a screen with another scale. Before Windows 11 tao goes its own way and forgets
+/// the frame that nobody sees: with each change, and on the way to another screen, the window would get smaller.
+fn keep_its_size(window: HWND, place: RECT) {
+    // SAFETY: asks about the window, and moves it.
+    unsafe {
+        // Without a caption it fills the whole screen.
+        let has_a_size = WINDOW_STYLE(GetWindowLongW(window, GWL_STYLE) as u32).contains(WS_CAPTION);
+        if has_a_size && !IsZoomed(window).as_bool() && !IsIconic(window).as_bool() {
+            let (wide, high) = (place.right - place.left, place.bottom - place.top);
+            let _ = SetWindowPos(window, None, place.left, place.top, wide, high, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
 }
 
 /// What its menu offers has to fit how large a window is. Where Windows draws the bar, it sees to that by itself.
@@ -299,11 +331,6 @@ pub fn show_title(window: &Window, title: &str) {
 /// list only when the last one is done. A window of this program is done only when the browser helps to paint it, so
 /// both could wait for each other, for ever. One without a title doesn't come into the list.
 pub fn leave_out(window: &Window, is: bool) {
-    match std::env::var("ZK_WAY").as_deref() {
-        Ok("none") => return,
-        Ok("pictures") => return window.set_content_protection(is),
-        _ => {}
-    }
     if is {
         TITLE.set(Some(window.title()));
         window.set_title("");
@@ -315,15 +342,83 @@ pub fn leave_out(window: &Window, is: bool) {
 /// Brings a window that is shown to the front, and the keyboard to it or to the question that hangs on it. Windows allows
 /// it to whoever was used last, and to those it names (`Door::say`).
 pub fn come_forward(window: &Window) {
-    // SAFETY: asks for a window of this program, and says how long the one word of the mouse is.
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let way = env::var("ZK_WAY").unwrap_or_default();
+    // SAFETY: a trial.
     unsafe {
         let wanted = GetLastActivePopup(handle(window));
-        let _ = SetForegroundWindow(wanted);
-        // Windows 10 says that somebody who clicked a notification has used Windows, and not this program. An empty word of
-        // the mouse, which moves and presses nothing, makes up for that.
-        if notes::was_clicked() && GetForegroundWindow() != wanted {
-            SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
-            let _ = SetForegroundWindow(wanted);
+        let who = || {
+            let mut name = [0; 80];
+            let long = GetClassNameW(GetForegroundWindow(), &mut name);
+            String::from_utf16_lossy(&name[..long as usize])
+        };
+        let before = who();
+        let first = SetForegroundWindow(wanted).as_bool();
+        let clicked = notes::was_clicked();
+        zekktris_desktop::log::add(&format!("FRONT {way}: before {before}, plain {first}, clicked {clicked}, now {}", who()));
+        if !clicked {
+            return;
+        }
+        let mouse = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+        let key = |key: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(key), dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, ..Default::default() } },
+        };
+        let send = |what: &[INPUT]| SendInput(what, size_of::<INPUT>() as i32);
+        let all = if way.is_empty() { vec!["again", "mouse", "mouse-later", "key", "key-later", "attach", "switch", "alt"] } else { vec![way.as_str()] };
+        for way in all {
+            if GetForegroundWindow() == wanted {
+                return;
+            }
+            let done = match way {
+                "again" => {
+                    thread::sleep(Duration::from_millis(150));
+                    SetForegroundWindow(wanted).as_bool()
+                }
+                "mouse" => {
+                    send(&[mouse]);
+                    SetForegroundWindow(wanted).as_bool()
+                }
+                "mouse-later" => {
+                    send(&[mouse]);
+                    thread::sleep(Duration::from_millis(50));
+                    SetForegroundWindow(wanted).as_bool()
+                }
+                "key" => {
+                    send(&[key(0xfc, false), key(0xfc, true)]);
+                    SetForegroundWindow(wanted).as_bool()
+                }
+                "key-later" => {
+                    send(&[key(0xfc, false), key(0xfc, true)]);
+                    thread::sleep(Duration::from_millis(50));
+                    SetForegroundWindow(wanted).as_bool()
+                }
+                "attach" => {
+                    let other = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                    let is = AttachThreadInput(GetCurrentThreadId(), other, true).as_bool();
+                    let done = SetForegroundWindow(wanted).as_bool();
+                    let _ = AttachThreadInput(GetCurrentThreadId(), other, false);
+                    zekktris_desktop::log::add(&format!("FRONT attached {is}"));
+                    done
+                }
+                "switch" => {
+                    SwitchToThisWindow(wanted, true);
+                    true
+                }
+                "alt" => {
+                    send(&[key(0x12, false)]);
+                    let done = SetForegroundWindow(wanted).as_bool();
+                    send(&[key(0x12, true)]);
+                    done
+                }
+                "small" => {
+                    let _ = ShowWindow(wanted, SW_MINIMIZE);
+                    ShowWindow(wanted, SW_RESTORE).as_bool()
+                }
+                _ => false,
+            };
+            zekktris_desktop::log::add(&format!("FRONT {way}: {done}, now {}", who()));
         }
     }
 }

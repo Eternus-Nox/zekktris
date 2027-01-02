@@ -7,10 +7,10 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::WindowsAndMessaging::{CreateIcon, DestroyIcon, HICON};
 use windows::core::{Interface, Result};
 
-/// The website's icon in its first colours, for as long as it hasn't drawn one.
-pub const BUILT_IN: &[u8] = include_bytes!("../../../pack/icon.png");
-
-const RED: [u8; 3] = [0xff, 0x45, 0x3a];
+/// The icon beside the clock, the same as in the Electron app. Until the website has drawn its own, everything wears it.
+pub const BUILT_IN: &[u8] = include_bytes!("../../../pack/windows/tray.png");
+/// A red dot, from there as well. It lies on the program's button in the taskbar while something is unread.
+pub const UNREAD: &[u8] = include_bytes!("../../../pack/windows/unread.png");
 
 /// A square. Of each dot it holds red, green, blue, and how much of it can be seen.
 pub struct Picture {
@@ -22,36 +22,6 @@ impl Picture {
     /// However many dots the PNG has.
     pub fn of(png: &[u8], wide: u32) -> Option<Picture> {
         with_com(|| dots(&frame(png)?, wide)).ok().map(|dots| Picture { wide, dots })
-    }
-
-    /// Nothing but a red dot.
-    pub fn dot(wide: u32) -> Picture {
-        let middle = wide as f32 / 2.0;
-        Picture { wide, dots: vec![0; (wide * wide * 4) as usize] }.with_red((middle, middle), middle * 0.8, 0.0)
-    }
-
-    /// With a red dot in the upper right corner, and a thin gap around it, so that it stands out from every theme.
-    pub fn with_dot(self) -> Picture {
-        let wide = self.wide as f32;
-        let (radius, gap) = (wide * 0.22, (wide / 16.0).max(1.0));
-        self.with_red((wide - radius, radius), radius, gap)
-    }
-
-    fn with_red(mut self, middle: (f32, f32), radius: f32, gap: f32) -> Picture {
-        let wide = self.wide as usize;
-        for (n, dot) in self.dots.chunks_exact_mut(4).enumerate() {
-            let (across, down) = ((n % wide) as f32 + 0.5, (n / wide) as f32 + 0.5);
-            let far = (across - middle.0).hypot(down - middle.1);
-            // How much of this dot lies in a circle: otherwise its edge has steps.
-            let inside = |radius: f32| (radius - far + 0.5).clamp(0.0, 1.0);
-            if inside(radius) > 0.0 {
-                dot[..3].copy_from_slice(&RED);
-                dot[3] = (inside(radius) * 255.0) as u8;
-            } else if gap > 0.0 {
-                dot[3] = (f32::from(dot[3]) * (1.0 - inside(radius + gap))) as u8;
-            }
-        }
-        self
     }
 
     pub fn icon(&self) -> Option<Icon> {
@@ -116,37 +86,6 @@ mod tests {
     }
 
     const BLUE: [u8; 4] = [0, 0, 255, 255];
-    const RED_DOT: [u8; 4] = [RED[0], RED[1], RED[2], 255];
-
-    fn blue(wide: u32) -> Picture {
-        Picture { wide, dots: BLUE.repeat((wide * wide) as usize) }
-    }
-
-    #[test]
-    fn a_dot_sits_in_the_upper_right_corner_with_a_gap_around_it() {
-        for wide in [16, 20, 24, 32, 48] {
-            let it = blue(wide).with_dot();
-            let (radius, gap) = (wide as f32 * 0.22, (wide as f32 / 16.0).max(1.0));
-            // Straight down from its middle.
-            let below = |far: f32| it.at(wide - 1 - radius as u32, (radius + far) as u32);
-            assert_eq!(below(0.0), RED_DOT, "{wide}");
-            assert!(below(radius + gap / 2.0)[3] < 40, "{wide}");
-            assert_eq!(below(radius + gap + 1.0), BLUE, "{wide}");
-            assert_eq!([it.at(0, 0), it.at(0, wide - 1), it.at(wide - 1, wide - 1)], [BLUE; 3], "{wide}");
-        }
-    }
-
-    #[test]
-    fn a_dot_alone_is_round() {
-        let it = Picture::dot(16);
-        assert_eq!(it.at(8, 8), RED_DOT);
-        for (across, down) in [(0, 0), (15, 0), (0, 15), (15, 15)] {
-            assert_eq!(it.at(across, down)[3], 0);
-        }
-        let seen: f32 = it.dots.chunks_exact(4).map(|dot| f32::from(dot[3]) / 255.0).sum();
-        let circle = 6.4_f32.powi(2) * std::f32::consts::PI;
-        assert!((seen / circle - 1.0).abs() < 0.05, "{seen} of {circle}");
-    }
 
     /// Two dots wide and high: a red one, a green one that nobody can see, and two blue ones.
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x02\x08\x06\0\0\0r\xb6\r$\0\0\0\x14IDATx\xdac\xf8\xcf\xc0\xf0\x1f\x08A\xe0?\x88\xfd\x1f\x008\xd9\x06\xfa\xe3\xd7v\xe1\0\0\0\0IEND\xaeB`\x82";
@@ -161,12 +100,12 @@ mod tests {
         assert!(green == 0 && red > 60 && blue > red && (180..200).contains(&seen), "{red} {green} {blue} {seen}");
         assert_eq!(Picture::of(PNG, 20).unwrap().dots.len(), 1_600);
         assert!(Picture::of(&PNG[..40], 16).is_none() && Picture::of(b"", 16).is_none());
-        assert!(Picture::of(BUILT_IN, 16).is_some());
     }
 
     #[test]
     fn windows_takes_it_as_an_icon() {
-        assert!(Picture::dot(16).icon().is_some());
-        assert!(blue(20).with_dot().icon().is_some());
+        for (png, wide) in [(BUILT_IN, 16), (BUILT_IN, 20), (UNREAD, 16), (UNREAD, 32)] {
+            assert!(Picture::of(png, wide).unwrap().icon().is_some());
+        }
     }
 }

@@ -61,6 +61,11 @@ pub fn data_folder() -> PathBuf {
     folder
 }
 
+/// What the app of Electron has left is of no use here: another browser wrote it.
+pub fn before_this_one() -> Option<PathBuf> {
+    None
+}
+
 unsafe extern "C" {
     fn proc_pidpath(process: c_int, path: *mut c_void, length: u32) -> c_int;
 }

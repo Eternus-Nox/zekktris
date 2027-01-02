@@ -3,7 +3,7 @@
 use std::iter;
 use windows::Win32::Foundation::WIN32_ERROR;
 pub use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-use windows::Win32::System::Registry::{REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
+use windows::Win32::System::Registry::{REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
 use windows::core::{HSTRING, PCWSTR};
 
 /// Nothing that is asked here is longer.
@@ -18,6 +18,16 @@ pub fn text(from: HKEY, key: &str, name: &str) -> Option<String> {
     };
     // It always ends with a zero, and that counts.
     (read == WIN32_ERROR(0)).then(|| String::from_utf16_lossy(&text[..bytes as usize / 2]).trim_end_matches('\0').to_owned())
+}
+
+pub fn number(from: HKEY, key: &str, name: &str) -> Option<u32> {
+    let mut number = 0_u32;
+    let mut long = size_of::<u32>() as u32;
+    // SAFETY: as above.
+    let read = unsafe {
+        RegGetValueW(from, &HSTRING::from(key), &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some((&raw mut number).cast()), Some(&mut long))
+    };
+    (read == WIN32_ERROR(0)).then_some(number)
 }
 
 pub fn bytes(from: HKEY, key: &str, name: &str) -> Option<Vec<u8>> {

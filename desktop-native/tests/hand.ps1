@@ -28,10 +28,6 @@ Add-Type -Namespace Hand -Name User -MemberDefinition @'
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr window, uint what, IntPtr one, IntPtr other);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, int what, out int value, int size);
-  [DllImport("user32.dll")] public static extern int GetDisplayConfigBufferSizes(int which, out int paths, out int modes);
-  [DllImport("user32.dll")] public static extern int QueryDisplayConfig(int which, ref int paths, [Out] byte[] path, ref int modes, [Out] byte[] mode, IntPtr nothing);
-  [DllImport("user32.dll")] public static extern int DisplayConfigSetDeviceInfo(ref Scale scale);
-  [StructLayout(LayoutKind.Sequential, Pack = 4)] public struct Scale { public int What, Size; public long Card; public int Screen, Step; }
 '@
 # Places are dots on the screen, also where everything is larger.
 [Hand.User]::SetProcessDPIAware() | Out-Null
@@ -148,16 +144,10 @@ switch ($What) {
       Start-Sleep -Milliseconds 500
     }
   }
-  # The same as in the settings of the screen. Microsoft has no name for the number -4, but uses it there.
-  'scale' {
-    $paths = $modes = 0
-    [Hand.User]::GetDisplayConfigBufferSizes(2, [ref]$paths, [ref]$modes) | Out-Null
-    $path, $mode = (New-Object byte[] (72 * $paths)), (New-Object byte[] (64 * $modes))
-    [Hand.User]::QueryDisplayConfig(2, [ref]$paths, $path, [ref]$modes, $mode, [IntPtr]::Zero) | Out-Null
-    $scale = New-Object Hand.User+Scale -Property @{ What = -4; Size = 24; Card = [BitConverter]::ToInt64($path, 0); Screen = [BitConverter]::ToInt32($path, 8); Step = [int]$Window }
-    $no = [Hand.User]::DisplayConfigSetDeviceInfo([ref]$scale)
-    if ($no) { throw "Windows says $no" }
-  }
+  # The same as in the settings of the screen. Microsoft has no name for this number, but uses it there.
+  # As its installer does it. Who is ended in this way takes the icon beside the clock away.
+  'leave' { [Hand.User]::SendMessageW([Hand.User]::FindWindowExW(0, 0, 'ZekktrisTray', 0), 0x10, 0, 0) | Out-Null }
+  'scale' { [Hand.User]::SystemParametersInfo(0x9f, [int]$Window, [IntPtr]::Zero, 1) }
   'contrast' {
     # How large it is, what it says, and the name of a theme: without one Windows takes its own.
     $words = [Runtime.InteropServices.Marshal]::AllocHGlobal(16)

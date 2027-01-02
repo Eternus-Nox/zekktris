@@ -1,7 +1,7 @@
 //! The icon beside the clock, and its menu.
 
-use super::hidden_window;
 use super::pictures::{BUILT_IN, Icon, Picture};
+use super::{drawn, hidden_window};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -59,6 +59,7 @@ impl Tray {
     /// On Windows this icon has the same colours in every theme, as in the Electron app.
     pub fn show_icons(&self, _: &Icons) {}
 
+    /// The icon stays as it is, as in the Electron app. The number stands in the words that come beside the mouse.
     pub fn show_unread(&self, count: u32) {
         change(|shown| shown.unread = count);
         put(self.0);
@@ -93,9 +94,11 @@ extern "system" fn heard(window: HWND, message: u32, at: WPARAM, what: LPARAM) -
         },
         // The second one: the screen has another scale now, and the icon is as sharp as it is drawn.
         WM_TIMER | WM_DPICHANGED => put(window),
+        // Nobody can see this window. So it is an installer that wants to replace the program (pack/windows/installer.nsh).
+        WM_CLOSE => choose(Choice::Quit),
         _ if message == *NEW_TASKBAR => put(window),
         // SAFETY: passes on what came.
-        _ => return unsafe { DefWindowProcW(window, message, at, what) },
+        _ => return drawn::answer(message, what).unwrap_or_else(|| unsafe { DefWindowProcW(window, message, at, what) }),
     }
     LRESULT(0)
 }
@@ -117,9 +120,8 @@ fn about(window: HWND) -> NOTIFYICONDATAW {
 fn put(window: HWND) {
     // SAFETY: asks about the window, and how wide a small icon is on its screen.
     let wide = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(window)) } as u32;
-    let Some((icon, tip)) = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| (draw(shown, wide), menu::tip(shown.unread)))) else {
-        return;
-    };
+    let Some(unread) = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.unread)) else { return };
+    let (icon, tip) = (Picture::of(BUILT_IN, wide).and_then(|picture| picture.icon()), menu::tip(unread));
     let mut is = about(window);
     is.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     is.uCallbackMessage = CLICKED;
@@ -141,11 +143,6 @@ fn put(window: HWND) {
         }
     }
     change(|shown| shown.drawn = icon);
-}
-
-fn draw(shown: &Shown, wide: u32) -> Option<Icon> {
-    let picture = Picture::of(BUILT_IN, wide)?;
-    if shown.unread > 0 { picture.with_dot() } else { picture }.icon()
 }
 
 // ── The menu ──
@@ -183,6 +180,10 @@ impl Menu {
 fn open_menu(window: HWND, at: POINT) {
     let entries = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.entries.clone())).unwrap_or_default();
     let Ok(menu) = Menu::of(&entries) else { return };
+    // Whoever has set Windows to high contrast has chosen all colours for themselves.
+    if !super::has_strong_contrasts() {
+        let _ = drawn::dress(menu.0, at, &entries);
+    }
     let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_VERTICAL;
     // It may not lie over this line above the mouse. So it opens to the right of it, and to the left where there is no room.
     let line = RECT { left: at.x - 1, top: at.y - 2_000, right: at.x, bottom: at.y };
@@ -196,6 +197,8 @@ fn open_menu(window: HWND, at: POINT) {
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         chosen
     };
+    drop(menu);
+    drawn::done();
     if let Some(Entry::Item { choice, .. }) = entries.get((chosen as usize).wrapping_sub(1)) {
         choose(*choice);
     }

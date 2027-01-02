@@ -80,6 +80,15 @@ const writes = (home) => {
 
 before(() => assert.ok(!existsSync(FOLDER), 'somebody uses Zekktris on this computer'));
 
+/** In peace. Otherwise the icon stays beside the clock until the mouse comes by, and the next test finds that one. */
+async function leave(program) {
+  if (program.exitCode !== null) return;
+  const ended = end(program);
+  await hand('leave');
+  await Promise.race([ended, wait(5_000)]);
+  program.kill();
+}
+
 /** One start of the app. `run` gets its page (`js`), its program and its server. */
 function app(name, run, ...given) {
   test(name, { timeout: 180_000 }, async () => {
@@ -99,7 +108,7 @@ function app(name, run, ...given) {
       console.log(`"${name}": ${error.message}\n${logged()}`);
       throw error;
     } finally {
-      program.kill();
+      await leave(program);
       await home.stop();
       await forget(FOLDER);
     }
@@ -118,6 +127,7 @@ test('a double click brings it to the front, and its page gets the keys', { time
     await hand('press', x + width / 2, y + height / 2, 'twice');
     await until('the page', () => home.wanted('/next'));
     const program = powershell('(Get-Process Zekktris).Id');
+    assert.match(program, /^\d+$/);
     await until('it is in front', async () => (await hand('front')) === program);
     assert.ok(await js('document.hasFocus()'));
     screen('after a double click');
@@ -125,7 +135,8 @@ test('a double click brings it to the front, and its page gets the keys', { time
     screen('failed after a double click');
     throw error;
   } finally {
-    powershell(`Stop-Process -Name Zekktris -ErrorAction SilentlyContinue; (New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.Quit() }`);
+    await hand('leave');
+    powershell(`(New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.Quit() }; Wait-Process Zekktris -Timeout 10 -ErrorAction SilentlyContinue`);
     await home.stop();
     await forget(FOLDER);
     await forget(folder);
@@ -314,7 +325,7 @@ for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system aud
       await wait(1_000);
       await hand('click', OWN, name);
       await hand('click', OWN, itsSound, 'toggle');
-      await hand('click', OWN, '^Share with Audio$');
+      await hand('click', OWN, '^Share( with Audio)?$');
       assert.match(await answer(app, 1), /MediaStream/);
       await until('it has the name', async () => /"\(3\) At home"/.test(await windows(app)));
       const [sound, picture, surface, width, height] = await app.js(SHARED);

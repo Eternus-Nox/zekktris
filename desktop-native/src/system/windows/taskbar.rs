@@ -1,6 +1,6 @@
 //! The window's button in the taskbar: its icon, and a red dot on it while something is unread.
 
-use super::pictures::Picture;
+use super::pictures::{self, Picture};
 use super::{handle, id, notes, with_com};
 use std::cell::Cell;
 use std::sync::LazyLock;
@@ -104,7 +104,7 @@ fn mark(window: HWND) -> Result<()> {
     // SAFETY: asks about the window. The icon and the text live until the taskbar has its own copies.
     with_com(|| unsafe {
         let wide = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(window)) as u32;
-        let dot = if count > 0 { Picture::dot(wide).icon() } else { None };
+        let dot = if count > 0 { Picture::of(pictures::UNREAD, wide).and_then(|picture| picture.icon()) } else { None };
         let taskbar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
         taskbar.HrInit()?;
         taskbar.SetOverlayIcon(window, dot.as_ref().map(|dot| dot.0).unwrap_or_default(), &HSTRING::from(format!("{count} unread")))

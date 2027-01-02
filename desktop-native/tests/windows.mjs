@@ -12,13 +12,31 @@ import { app, at, crash, home, powershell, question, scratch, server, servers, u
 
 // ── Keys ──
 
-app('F5 and Ctrl+R load the website again', async (app) => {
-  for (const key of ['F5', 'Ctrl+R']) {
-    const before = home.wanted('/');
+app('Ctrl+R loads the website again, and F5 only where it isn\'t there', async (app) => {
+  await app.js(`void (window.keys = [], addEventListener('keydown', (e) => keys.push(e.key)))`);
+  await app.key('F5');
+  await until('the page hears F5', async () => String(await app.js('keys')) === 'F5');
+  await app.key('Ctrl+R');
+  await until('the page again', () => home.wanted('/') === 2);
+  await at(app, '/');
+  await home.stop();
+  await app.key('Ctrl+R');
+  await until('the notice', () => app.js(`/^Can't reach/.test(document.querySelector('h1')?.textContent)`));
+  await home.listen();
+  // It would also try again by itself, but later.
+  await app.key('F5');
+  await until('the website', () => home.wanted('/') === 3, 2_000);
+});
+
+app('Alt and F10 open no menu that would take the next letter', async (app) => {
+  await app.js(`void (document.body.innerHTML = '<textarea style="position:fixed;inset:32px 0 0;width:100%"></textarea>', document.querySelector('textarea').focus())`);
+  for (const key of ['Alt', 'F10', 'Alt']) {
     await app.key(key);
-    await until(`the page again after ${key}`, () => home.wanted('/') === before + 1);
-    await at(app, '/');
+    await wait(300);
+    await app.key('a');
+    await wait(300);
   }
+  await until('three letters', async () => (await app.js(`document.querySelector('textarea').value`)) === 'aaa');
 });
 
 app('the page grows and shrinks with its keys, and stays so', async (app) => {
@@ -31,7 +49,7 @@ app('the page grows and shrinks with its keys, and stays so', async (app) => {
   await after('Ctrl+Plus', 1.2 ** 0.5);
   await after('Ctrl+Plus', 1.2);
   await until('the settings', () => written().zoomLevel === 1);
-  await app.key('F5');
+  await app.key('Ctrl+R');
   await wait(500);
   await at(app, '/');
   assert.ok((await scale()) > normal, 'also after it was loaded again');
@@ -179,14 +197,15 @@ app('a wrong word gets a red line, and the right mouse button knows a better one
 });
 
 app('a word that somebody puts into the dictionary is right from then on', async (app) => {
-  const dictionary = '$env:APPDATA\\Microsoft\\Spelling\\neutral\\default.dic';
+  // In the folder of a language, or in one for all of them.
+  const dictionary = '"$env:APPDATA\\Microsoft\\Spelling\\*\\default.dic"';
   await write(app, 'a wrongg word ');
   // Behind the better words. An older Windows has more of them.
   const offers = await wrong(app);
   for (const _ of offers.match(/spellcheck/g)) await app.key('Down');
   await app.key('Enter');
   try {
-    await until('Windows knows it', () => powershell(`Get-Content "${dictionary}"`).includes('wrongg'));
+    await until('Windows knows it', () => powershell(`Get-Content ${dictionary}`).includes('wrongg'));
     // The browser still knows what it has found in the same text.
     await write(app, 'i wrongg you ');
     await wait(3_000);
@@ -195,7 +214,7 @@ app('a word that somebody puts into the dictionary is right from then on', async
     await app.key('Esc');
   } finally {
     // It belongs to whoever uses this computer.
-    powershell(`(Get-Content "${dictionary}") -ne 'wrongg' | Set-Content "${dictionary}" -Encoding Unicode`);
+    powershell(`foreach ($one in Get-Item ${dictionary}) { (Get-Content $one) -ne 'wrongg' | Set-Content $one -Encoding Unicode }`);
   }
 });
 
@@ -383,18 +402,21 @@ app('a browser that has ended comes back with the page', async (app) => {
   await at(app, '/channel/5');
   // It is as useful as the first one.
   assert.equal(await app.js('typeof window.zekktris'), 'object');
-  await app.key('F5');
+  await app.key('Ctrl+R');
   await until('a reload', () => home.wanted('/channel/5') === 2);
 });
 
 const own = Object.values(networkInterfaces()).flat().find((it) => it.family === 'IPv4' && !it.internal)?.address;
 let at_home;
 app('a server at home without https can encrypt and call', async (app) => {
-  const has = await until('the page', () => app.js(`location.href === '${at_home.origin}/' && [isSecureContext, !!crypto.subtle, !!navigator.mediaDevices?.getDisplayMedia]`));
-  assert.deepEqual(has, [true, true, true]);
-  const ask = `navigator.mediaDevices.getUserMedia({ audio: true }).then((s) => s.getTracks().length, (e) => e.name)`;
-  assert.equal(await app.js(ask), 1);
-  await at_home.stop();
+  try {
+    const has = await until('the page', () => app.js(`location.href === '${at_home.origin}/' && [isSecureContext, !!crypto.subtle, !!navigator.mediaDevices?.getDisplayMedia]`), 45_000);
+    assert.deepEqual(has, [true, true, true]);
+    const ask = `navigator.mediaDevices.getUserMedia({ audio: true }).then((s) => s.getTracks().length, (e) => e.name)`;
+    assert.equal(await app.js(ask), 1);
+  } finally {
+    await at_home.stop();
+  }
 }, {
   first: async () => {
     at_home = await server(own);

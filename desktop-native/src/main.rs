@@ -17,7 +17,7 @@ use tao::event_loop::EventLoopBuilder;
 use zekktris_desktop::app::{Event, Start, State};
 use zekktris_desktop::config::Settings;
 use zekktris_desktop::update::{Version, kept::Kept};
-use zekktris_desktop::{log, once};
+use zekktris_desktop::{arrive, log, once};
 
 const NAME: &str = "Zekktris";
 /// Given to a program that takes the place of another one: it waits until that one has ended.
@@ -48,6 +48,9 @@ fn main() {
     log::begin(&folder);
     log::add(&format!("Zekktris {} starts: {}, {}", env!("CARGO_PKG_VERSION"), system::about(), env::consts::ARCH));
     system::tidy();
+    if let Some(said) = system::before_this_one().and_then(|other| arrive::arrive(&other, &folder)) {
+        log::add(&said);
+    }
     let settings = Settings::load(&folder);
     let start = if is_given(UPDATED) { settings.after_update.clone() } else { Start { hidden: is_given(HIDDEN), link } };
     let mut events = EventLoopBuilder::<Told>::with_user_event().build();

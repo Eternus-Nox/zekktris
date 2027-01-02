@@ -15,7 +15,7 @@ powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force; Start-Sleep 2
 const picture = (name, [x, y, width, height] = [40, 20, 1320, 840]) =>
   powershell(`Add-Type -AssemblyName System.Drawing
     $one = New-Object Drawing.Bitmap ${width}, ${height}
-    [Drawing.Graphics]::FromImage($one).CopyFromScreen(${x}, ${y}, 0, 0, $one.Size)
+    [Drawing.Graphics]::FromImage($one).CopyFromScreen(${x}, ${y}, 0, 0, $one.Size, [Drawing.CopyPixelOperation](0x00CC0020 -bor 0x40000000))
     $one.Save('${SEEN}\\${name}.png')`);
 
 // ── A hand that stays ──

@@ -769,7 +769,7 @@ impl Guard {
                 [VK_CONTROL, VK_MENU].map(|key| GetKeyState(key.0.into()) < 0),
             )
         };
-        let Some(key) = meant(VIRTUAL_KEY(key as u16), held) else { return Ok(()) };
+        let Some(key) = meant(VIRTUAL_KEY(key as u16), held, self.at_home.get()) else { return Ok(()) };
         // SAFETY: the answer, given once.
         unsafe { what.SetHandled(true)? };
         let steps = matches!(key, Key::Larger | Key::Smaller);
@@ -1060,9 +1060,11 @@ fn called(offer: Offer, names: &[String]) -> &str {
 }
 
 /// What somebody wants who presses this key. `held`: Ctrl and Alt. Both together write letters on many keyboards.
-fn meant(key: VIRTUAL_KEY, held: [bool; 2]) -> Option<Key> {
+/// `at_home`: the website is there. It gets F5 like any other key, as in the Electron app: that would end a call.
+fn meant(key: VIRTUAL_KEY, held: [bool; 2], at_home: bool) -> Option<Key> {
     Some(match (key, held) {
-        (VK_F5, [false, false]) | (VK_R, [true, false]) => Key::Reload,
+        (VK_F5, [false, false]) if !at_home => Key::Reload,
+        (VK_R, [true, false]) => Key::Reload,
         (VK_F11, [false, false]) => Key::FullScreen,
         (VK_W, [true, false]) => Key::Close,
         (VK_M, [true, false]) => Key::Minimize,
@@ -1303,7 +1305,6 @@ mod tests {
     #[test]
     fn keys_mean_something_only_as_they_are_known() {
         for (key, held, is) in [
-            (VK_F5, [false, false], Some(Key::Reload)),
             (VK_R, [true, false], Some(Key::Reload)),
             (VK_F11, [false, false], Some(Key::FullScreen)),
             (VK_W, [true, false], Some(Key::Close)),
@@ -1317,8 +1318,11 @@ mod tests {
             // Ctrl and Alt together are the key for the third letter on a German keyboard.
             (VK_OEM_MINUS, [true, true], None),
             (VK_K, [true, false], None),
+            (VK_F5, [false, false], None),
         ] {
-            assert_eq!(meant(key, held), is, "{key:?} {held:?}");
+            assert_eq!(meant(key, held, true), is, "{key:?} {held:?}");
         }
+        // Where the website isn't there, somebody asks for it with the key of every browser.
+        assert_eq!(meant(VK_F5, [false, false], false), Some(Key::Reload));
     }
 }
