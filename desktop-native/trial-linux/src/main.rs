@@ -137,6 +137,23 @@ wrap_client! {
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(Permissions::new(self.website.clone()))
         }
+
+        fn drag_handler(&self) -> Option<DragHandler> {
+            Some(Bar::new())
+        }
+    }
+}
+
+wrap_drag_handler! {
+    struct Bar;
+
+    impl DragHandler {
+        /// Where the page draws a bar of its own, people take hold of the window.
+        fn on_draggable_regions_changed(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, regions: Option<&[DraggableRegion]>) {
+            if let Some(window) = browser_view_get_for_browser(browser).and_then(|page| page.window()) {
+                window.set_draggable_regions(regions);
+            }
+        }
     }
 }
 

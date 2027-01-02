@@ -124,7 +124,7 @@ export const window = (pid) => parseInt(run('wmctrl', '-l', '-p').split('\n').ma
 
 const onX11 = {
   picture: (file) => run('import', '-window', 'root', file),
-  touch: (x, y) => run('xdotool', 'mousemove', x, y, 'sleep', '0.2', 'click', '1'),
+  touch: (x, y, times = 1) => run('xdotool', 'mousemove', x, y, 'sleep', '0.2', 'click', '--repeat', times, '--delay', '100', '1'),
   pull: (x, y, by) => run('xdotool', 'mousemove', x, y, 'sleep', '0.3', 'mousedown', '1', 'sleep', '0.3', ...Array(10).fill(['mousemove_relative', '--', by / 10, '0', 'sleep', '0.05']).flat(), 'mouseup', '1'),
   press: (...keys) => run('xdotool', 'key', keys.join('+')),
   close: (pid) => run('wmctrl', '-i', '-c', window(pid)),
@@ -149,7 +149,8 @@ const ITS_WINDOW = (pid) => `const window = global.get_window_actors().map((it) 
 
 const onGnome = {
   picture: (file) => run('gdbus', 'call', '--session', '--dest', 'org.gnome.Shell.Screenshot', '--object-path', '/org/gnome/Shell/Screenshot', '--method', 'org.gnome.Shell.Screenshot.Screenshot', 'false', 'false', file),
-  touch: (x, y) => gnome(`${BY_HAND} move(${x}, ${y}); await rest(200); button('PRESSED'); await rest(50); button('RELEASED');`),
+  touch: (x, y, times = 1) => gnome(`${BY_HAND} move(${x}, ${y}); await rest(200);
+    for (let n = 0; n < ${times}; n++) { button('PRESSED'); await rest(50); button('RELEASED'); await rest(50); }`),
   pull: (x, y, by) => gnome(`${BY_HAND} move(${x}, ${y}); await rest(300); button('PRESSED'); await rest(300);
     for (let n = 1; n <= 10; n++) { move(${x} + (${by} * n) / 10, ${y}); await rest(50); }
     button('RELEASED');`),

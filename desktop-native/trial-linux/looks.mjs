@@ -1,6 +1,6 @@
 // What the bare window looks like on a desktop, with the frame it gets there and without one. An app that draws its own bar
-// needs the second: it has to start like that, to stand there without an edge, and to get smaller when somebody pulls at its
-// side. The pictures are in `ZK_SEEN`.
+// needs the second: it has to start like that, to stand there without an edge, to get smaller when somebody pulls at its side,
+// and to go where somebody pulls its bar. The pictures are in `ZK_SEEN`.
 //   bash trial-linux/desk.sh gnome node --test trial-linux/looks.mjs
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { HANDS, WAYLAND, open, run, screen, wait } from './desktop.mjs';
 
-const PAGE = 'data:text/html,<title>Looks</title><body style="margin: 0; background: teal">';
+const BAR = '<div style="height: 32px; background: navy; -webkit-app-region: drag"></div>';
+const PAGE = `data:text/html,<title>Looks</title><body style="margin: 0; background: teal">${BAR}`;
 const picture = (what) => screen(`looks-${process.env.ZK_DESK}-${what}`);
 const colour = (file, x, y) => run('convert', file, '-format', `%[pixel:p{${x},${y}}]`, 'info:');
 const size = (it) => it.eval('[innerWidth, innerHeight]');
@@ -51,4 +52,24 @@ test('without a frame', { timeout: 60_000 }, async (t) => {
   picture('without-a-frame-pulled');
   await it.close();
   assert.ok(wider > 50 && narrower < -200, `${wider} and ${narrower}`);
+});
+
+test('by the bar that its page draws', { timeout: 60_000 }, async (t) => {
+  const { it } = await look(t, 'with-its-own-bar', ['--no-frame']);
+  /** Does something in the middle of the bar. Says where the left side of the window is afterwards, and how wide it is. */
+  const there = async (what) => {
+    const [x, y, width] = HANDS.where(it.pid);
+    what(x + Math.round(width / 2), y + 16);
+    await wait(1_500);
+    const [left, , wide] = HANDS.where(it.pid);
+    return { left, wide };
+  };
+  const [start] = HANDS.where(it.pid);
+  const moved = await there((x, y) => HANDS.pull(x, y, 150)), large = await there((x, y) => HANDS.touch(x, y, 2));
+  picture('with-its-own-bar-large');
+  const back = await there((x, y) => HANDS.touch(x, y, 2));
+  t.diagnostic(`its left side is at ${start}, and at ${moved.left} after somebody pulled the bar by 150`);
+  t.diagnostic(`it is ${moved.wide} wide, ${large.wide} after a double click on the bar, and ${back.wide} after another one`);
+  await it.close();
+  assert.ok(moved.left - start > 100 && large.wide === 1600 && back.wide === 1200);
 });

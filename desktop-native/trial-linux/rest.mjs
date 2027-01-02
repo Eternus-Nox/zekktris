@@ -1,6 +1,7 @@
 // What the window needs while nobody does anything: memory and processor, shown and hidden, with the website signed in. Next to
 // it Chrome with the same page. And whom it talks to by itself.
 //   bash trial-linux/desk.sh x11 node tests/whole.mjs node --test trial-linux/rest.mjs
+import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -38,13 +39,24 @@ async function measure(t, what, pid) {
 
 const folder = mkdtempSync(join(tmpdir(), 'zk-rest-'));
 const paper = (name) => `--log-net-log=${join(folder, name)}`;
-/** Whom a window has looked for on the net, by what Chromium itself wrote down about it. */
-const names = (name) => [...new Set([...readFileSync(join(folder, name), 'utf8').matchAll(/"host":"(?:\w+:\/\/)?([^":/]+)/g)].map(([, host]) => host))].sort().join(', ');
+/** Whom a window has looked for on the net, and what it asked others for, by what Chromium itself wrote down about it. */
+function net(t, name) {
+  const text = readFileSync(join(folder, name), 'utf8');
+  const all = (like) => [...new Set([...text.matchAll(like)].map(([, it]) => it))].sort();
+  const names = all(/"host":"(?:\w+:\/\/)?([^":/]+)/g), asked = all(/"url":"(https?:\/\/(?!localhost)[^"?]+)/g);
+  t.diagnostic(`it looked for these names: ${names.join(', ')}`);
+  for (const address of asked) t.diagnostic(`   it asked for ${address.slice(0, 160)}`);
+  return names;
+}
 
 /** What turns off the services that Google offers in Chrome, for a program that is no browser: its updates, signing in
- *  there, help with forms, and the looks into lists of bad sites and of stolen passwords. */
+ *  there, help with forms, its search and what belongs to it, its clock, and the looks into lists of bad sites and of stolen
+ *  passwords. */
 const QUIET = {
-  given: ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--allow-browser-signin=false', '--disable-features=AutofillServerCommunication,PreconnectToSearch'],
+  given: [
+    '--disable-background-networking', '--disable-component-update', '--disable-sync', '--allow-browser-signin=false',
+    '--disable-features=AutofillServerCommunication,PreconnectToSearch,AimEnabled,NetworkTimeServiceQuerying',
+  ],
   settings: { credentials_enable_service: false, profile: { password_manager_leak_detection: false }, safebrowsing: { enabled: false } },
 };
 let app, other;
@@ -63,18 +75,19 @@ test('the window at rest', { timeout: 300_000 }, async (t) => {
   await wait(5_000);
   await measure(t, 'hidden', app.pid);
   await app.close();
-  t.diagnostic(`it looked for these names: ${names('window.json')}`);
+  net(t, 'window.json');
 });
 
-test('without the services of Google', { timeout: 120_000 }, async (t) => {
+test('without the services of Google it talks to nobody but its server', { timeout: 240_000 }, async (t) => {
   const home = join(folder, 'quiet', 'Default');
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, 'Preferences'), JSON.stringify(QUIET.settings));
   app = await open(SERVER, join(folder, 'quiet'), { given: [...QUIET.given, paper('quiet.json')] });
   await signIn(app, MAIL, password);
-  await wait(60_000);
+  // As long as the one before it.
+  await wait(150_000);
   await app.close();
-  t.diagnostic(`it looked for these names: ${names('quiet.json')}`);
+  assert.deepEqual(net(t, 'quiet.json'), ['localhost']);
 });
 
 test('Chrome at rest with the same page', { timeout: 300_000 }, async (t) => {
