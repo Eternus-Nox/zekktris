@@ -1,0 +1,23 @@
+# How the program for Windows is packed into the one file that people load. The packer is that of the app they had before
+# (desktop/), so that this one takes its place: the same entry among the installed apps, the same folder, the same
+# shortcuts. pack.sh uses this.
+appId: com.zekktris.desktop
+productName: Zekktris
+copyright: Copyright © Zekktris
+# Nothing of Electron is packed. The packer only wants to have heard a version.
+electronVersion: 45.8.1
+
+win:
+  target: nsis
+  icon: build/icon.ico
+
+nsis:
+  # The packer would make the same one from the appId. With another one a computer would have two apps called Zekktris.
+  guid: c066b0b5-61e5-5f1d-af63-a8bed8e4367e
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  include: build/installer.nsh
+  artifactName: Zekktris-${version}.${ext}
