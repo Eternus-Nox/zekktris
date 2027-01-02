@@ -2,6 +2,7 @@
 //! lies in the folder with the same name.
 
 mod computer;
+mod drawn;
 mod login;
 mod notes;
 mod pictures;
@@ -50,7 +51,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, SetFocus, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, FOS_FORCEFILESYSTEM, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
@@ -301,6 +302,17 @@ pub fn come_forward(window: &Window) {
     let _ = unsafe { SetForegroundWindow(GetLastActivePopup(handle(window))) };
 }
 
+/// Gives the keyboard to the window, and by that to its page: wry passes it on. Windows has done so already, but a page that
+/// still waited for an answer never heard of it, and then not even a click into it helps.
+pub fn give_the_keyboard(window: HWND) {
+    // SAFETY: asks for a window of this program, on its own thread.
+    unsafe {
+        if GetForegroundWindow() == window {
+            let _ = SetFocus(Some(window));
+        }
+    }
+}
+
 /// Whether the keyboard may go into the window. Otherwise it belongs to what hangs on it.
 pub fn is_free(window: HWND) -> bool {
     // SAFETY: asks about a window of this program.
@@ -372,17 +384,31 @@ pub fn hide(window: HWND) {
 /// may wait.
 pub fn go_on_until(done: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(1);
+    let is_over = || done() || Instant::now() >= end;
+    // Nothing is painted any more: tao would ask for it again and again.
+    let (wait_for, take) = (QS_ALLINPUT & !QS_PAINT, PM_REMOVE | PM_QS_INPUT | PM_QS_POSTMESSAGE | PM_QS_SENDMESSAGE);
     let mut message = MSG::default();
-    while !done() && Instant::now() < end {
+    while !is_over() {
         // SAFETY: what every program with a window does: each message goes to the window it is for.
         unsafe {
-            MsgWaitForMultipleObjects(None, false, 50, QS_ALLINPUT);
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
+            MsgWaitForMultipleObjects(None, false, 50, wait_for);
+            while !is_over() && PeekMessageW(&mut message, None, 0, 0, take).as_bool() {
+                if !belongs_to_tao(message.hwnd) {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
             }
         }
     }
+}
+
+/// Whether tao hears in this window that its loop has to go on. When Windows shuts down the loop is over by now, and tao
+/// can't bear to hear of it again.
+fn belongs_to_tao(window: HWND) -> bool {
+    let mut name = [0; 40];
+    // SAFETY: fills in the name of a window's kind.
+    let length = unsafe { GetClassNameW(window, &mut name) };
+    String::from_utf16_lossy(&name[..length as usize]) == "Tao Thread Event Target"
 }
 
 /// The size of what is inside.
@@ -903,7 +929,9 @@ pub mod stand_in {
     /// What the question on the window says, and its buttons.
     pub fn question(window: &Window) -> Option<(Vec<String>, Vec<String>)> {
         let buttons = inside(dialog_on(handle(window))?, "Button").into_iter().map(|(_, title)| title);
-        Some((SAYS.with_borrow(Vec::clone), buttons.filter(|title| !title.is_empty()).collect()))
+        let buttons: Vec<_> = buttons.filter(|title| !title.is_empty()).collect();
+        // It has none for a moment.
+        (!buttons.is_empty()).then(|| (SAYS.with_borrow(Vec::clone), buttons))
     }
 
     pub fn press(window: &Window, title: &str) -> bool {

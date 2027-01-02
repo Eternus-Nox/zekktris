@@ -1,7 +1,7 @@
 //! The icon beside the clock, and its menu.
 
-use super::hidden_window;
 use super::pictures::{BUILT_IN, Icon, Picture};
+use super::{drawn, hidden_window};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -93,9 +93,11 @@ extern "system" fn heard(window: HWND, message: u32, at: WPARAM, what: LPARAM) -
         },
         // The second one: the screen has another scale now, and the icon is as sharp as it is drawn.
         WM_TIMER | WM_DPICHANGED => put(window),
+        // Nobody can see this window. So it is an installer that wants to replace the program (pack/windows/installer.nsh).
+        WM_CLOSE => choose(Choice::Quit),
         _ if message == *NEW_TASKBAR => put(window),
         // SAFETY: passes on what came.
-        _ => return unsafe { DefWindowProcW(window, message, at, what) },
+        _ => return drawn::answer(message, what).unwrap_or_else(|| unsafe { DefWindowProcW(window, message, at, what) }),
     }
     LRESULT(0)
 }
@@ -183,16 +185,25 @@ impl Menu {
 fn open_menu(window: HWND, at: POINT) {
     let entries = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.entries.clone())).unwrap_or_default();
     let Ok(menu) = Menu::of(&entries) else { return };
-    let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN;
+    // Whoever has set Windows to high contrast has chosen all colours for themselves.
+    if !super::has_strong_contrasts() {
+        let _ = drawn::dress(window, menu.0, &entries);
+    }
+    let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_VERTICAL;
+    // It may not lie over this line above the mouse. So it opens to the right of it, and to the left where there is no room.
+    let line = RECT { left: at.x - 1, top: at.y - 2_000, right: at.x, bottom: at.y };
+    let beside = TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, rcExclude: line };
     // SAFETY: menu and window are there until the call is over, and that is when the menu is closed.
     let chosen = unsafe {
         // Otherwise a click elsewhere doesn't close it.
         let _ = SetForegroundWindow(window);
-        let chosen = TrackPopupMenuEx(menu.0, how.0, at.x, at.y, window, None).0;
+        let chosen = TrackPopupMenuEx(menu.0, how.0, at.x, at.y, window, Some(&beside)).0;
         // And the next time it would close at once. Microsoft asks for both.
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         chosen
     };
+    drop(menu);
+    drawn::done();
     if let Some(Entry::Item { choice, .. }) = entries.get((chosen as usize).wrapping_sub(1)) {
         choose(*choice);
     }

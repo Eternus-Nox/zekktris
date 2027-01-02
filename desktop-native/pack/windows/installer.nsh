@@ -44,6 +44,68 @@
   ${endIf}
 !macroend
 
+; 1 in IT: the program is there and runs. Windows lets nobody write into one that does.
+!macro appRuns IT
+  System::Call 'kernel32::CreateFile(t "$INSTDIR\${APP_EXECUTABLE_FILENAME}", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p .r1 ?e'
+  Pop ${IT}
+  ${if} $1 != -1
+    System::Call 'kernel32::CloseHandle(p r1)'
+    StrCpy ${IT} 0
+  ${elseIf} ${IT} == 32
+    StrCpy ${IT} 1
+  ${else}
+    StrCpy ${IT} 0
+  ${endIf}
+!macroend
+
+; Until it has ended, but for no longer than this many fifths of a second.
+!macro waitForApp IT LONGEST
+  ${for} $2 1 ${LONGEST}
+    !insertmacro appRuns ${IT}
+    ${if} ${IT} == 0
+      ${exitFor}
+    ${endIf}
+    Sleep 200
+  ${next}
+!macroend
+
+; Nobody can replace or remove a program that runs, so it has to end first. The packer looks for it, too, but counts what
+; PowerShell finds, and that has no number for a single one. The app before this one runs as five programs, this one as
+; one: it would stay open, and nobody would hear of it. An uninstaller is used by all later versions. So this has to be
+; right from the first one on.
+!macro customCheckAppRunning
+  !insertmacro appRuns $0
+  ${if} $0 == 1
+    ${if} ${isUpdated}
+      ; It has started this, and is about to end by itself.
+      !insertmacro waitForApp $0 10
+    ${elseIf} ${Cmd} `MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(appRunning)" /SD IDOK IDCANCEL`
+      Quit
+    ${endIf}
+  ${endIf}
+
+  ${doWhile} $0 == 1
+    DetailPrint "$(appClosing)"
+    ; Ours listens. It leaves a call, and takes its icon away.
+    FindWindow $3 "ZekktrisTray"
+    ${if} $3 != 0
+      SendMessage $3 ${WM_CLOSE} 0 0 /TIMEOUT=2000
+      !insertmacro waitForApp $0 25
+    ${endIf}
+    ${if} $0 == 1
+      ; The app before this one doesn't. The name of a folder can have a ' in it, so it isn't written into the command.
+      System::Call 'kernel32::SetEnvironmentVariable(t "ZEKKTRIS", t "$INSTDIR\${APP_EXECUTABLE_FILENAME}")'
+      nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -eq $$env:ZEKKTRIS } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
+      Pop $3
+      !insertmacro waitForApp $0 25
+    ${endIf}
+    ${if} $0 == 1
+    ${andIf} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDCANCEL`
+      Quit
+    ${endIf}
+  ${loop}
+!macroend
+
 ; zekktris:// links, as the app before this one has them.
 !macro customInstall
   WriteRegStr SHELL_CONTEXT "${LINKS}" "" "URL:zekktris"

@@ -88,7 +88,7 @@ function app(name, run, ...given) {
       await run({ home, js, program, ended: end(program) });
     } catch (error) {
       screen(`failed ${name}`);
-      console.log(`"${name}":\n${logged()}`);
+      console.log(`"${name}": ${error.message}\n${logged()}`);
       throw error;
     } finally {
       program.kill();
@@ -133,10 +133,14 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   assert.match(await hand('click', place, ICON), /3 unread/);
   await until('the window is back', () => inFront(app));
 
-  await hand('click', await icon(), ICON, 'right');
+  const at = (line) => line.match(/ at (\d+),(\d+),(\d+),(\d+)/).slice(1).map(Number);
+  const [x, , wide] = at(await hand('click', await icon(), ICON, 'right'));
   await hand('find', MENU, 'Quit');
   screen('the menu of the icon');
-  const entries = [...(await hand('list', MENU)).matchAll(/^MenuItem "(.*)" .*?( On)?\r?$/gm)].map(([, name, ticked]) => name + (ticked ?? ''));
+  const menu = await hand('list', MENU);
+  const [left, , width] = at(menu), mouse = x + wide / 2;
+  assert.ok(left > mouse - 5 || left + width < mouse + 5, `the menu lies beside the mouse: ${left}, ${width}, ${mouse}`);
+  const entries = [...menu.matchAll(/^MenuItem "(.*)" .*?( On)?\r?$/gm)].map(([, name, ticked]) => name + (ticked ?? ''));
   assert.deepEqual(entries, ['Open Zekktris', 'Reload', `Change server… (127.0.0.1:${app.home.port})`, 'Start on login', 'Close to tray On', 'Quit']);
   // Whoever leaves it open stops nothing.
   assert.equal(await app.js('40 + 2'), 42);
@@ -212,8 +216,8 @@ app('a notification comes up, and a click on it brings the window', async (app) 
 /** A page with one large button. `through`: what is asked for the screen. `answers`: what came of it. */
 const SHARES = `void (() => {
   document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Show my screen</button><iframe style="position:fixed;width:1px;height:1px"></iframe>';
-  Object.assign(window, { answers: [], through: navigator.mediaDevices });
-  document.querySelector('button').onclick = () => through.getDisplayMedia({ video: true, audio: true }).then((stream) => answers.push(stream), (error) => answers.push(String(error)));
+  Object.assign(window, { asked: 0, answers: [], through: navigator.mediaDevices });
+  document.querySelector('button').onclick = () => ++asked && through.getDisplayMedia({ video: true, audio: true }).then((stream) => answers.push(stream), (error) => answers.push(String(error)));
 })()`;
 /** While it asks the window stays out of every picture. The page of a frame can ask without the app, so then it is seen. */
 const SEEN = `void (through = document.querySelector('iframe').contentWindow.navigator.mediaDevices)`;
@@ -304,7 +308,12 @@ app('the list of what can be shared can be closed at any time', async (app) => {
   await app.js(SHARES);
   await until('it is in front', () => inFront(app));
   await hand('again', ...BUTTON, 20);
-  await answer(app, 20);
+  // Now and then the list comes up only after the key, and then the next click lands on it.
+  await until('an answer each time', async () => {
+    const [asked, answers] = await app.js('[asked, answers.length]');
+    console.log(`${answers} answers to ${asked} questions`);
+    return asked === answers || void keys('{ESC}');
+  });
   keys('%{F4}');
   await until('the window is hidden', async () => !(await windows(app)).length);
 });

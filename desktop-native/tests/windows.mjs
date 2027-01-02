@@ -119,6 +119,42 @@ app('the right mouse button offers what belongs to text, and nothing else', asyn
   await until('all of it', () => app.js(`getSelection().toString().trim() === 'read this'`));
 });
 
+app('whoever was typing goes on typing, whatever came in between', async (app) => {
+  await put(app, '<textarea style="position:fixed;inset:32px 0 0;width:100%"></textarea>');
+  await app.js(`document.querySelector('textarea').focus()`);
+  const letters = [...'abcdefgh'];
+  const goesOn = async (after) => {
+    await until(`the page has the keyboard after ${after}`, () => app.js('document.hasFocus()'), 5_000);
+    const letter = letters.shift();
+    await app.key(letter);
+    await until(`a letter after ${after}`, () => app.js(`document.querySelector('textarea').value.endsWith('${letter}')`), 5_000);
+  };
+  const asked = async (script, key) => {
+    await app.js(`void setTimeout(() => ${script})`);
+    await until('it asks', async () => (await app.look()).question);
+    // It hears no key before it is in front.
+    await wait(500);
+    await app.key(key);
+    await until('the answer', async () => !(await app.look()).question);
+  };
+  await goesOn('the start');
+  await asked(`confirm('Really?')`, 'Esc');
+  await goesOn('a no');
+  await asked(`confirm('Really?')`, 'Enter');
+  await goesOn('a yes');
+  await asked(`alert('So it is')`, 'Enter');
+  await goesOn('a message');
+  await servers(app);
+  await app.key('Alt+F4');
+  await until('the window for the server is closed', async () => !(await app.look()).servers);
+  await goesOn('the window for the server');
+  await app.key('F11');
+  await until('it fills the screen', async () => (await app.look())['fills the screen']);
+  await goesOn('the full screen');
+  await app.click(300, 16);
+  await goesOn('a click on the bar');
+});
+
 async function write(app, text) {
   await app.size(760, 420);
   await put(app, '<textarea style="position:fixed;inset:32px 0 0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>');

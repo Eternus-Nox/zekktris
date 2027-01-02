@@ -51,6 +51,8 @@ export async function unproven() {
   const [key, cert] = ['key.pem', 'cert.pem'].map((name) => join(scratch, name));
   execFileSync(WINDOWS ? 'openssl' : '/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-keyout', key, '-out', cert], { stdio: 'ignore' });
   const it = createSecure({ key: readFileSync(key), cert: readFileSync(cert) }, (_, answer) => (it.asked++, html(answer, 'let in')));
+  // After a test that failed it holds nobody up.
+  it.unref();
   it.asked = 0;
   await new Promise((done) => it.listen(0, '127.0.0.1', done));
   it.origin = `https://127.0.0.1:${it.address().port}`;

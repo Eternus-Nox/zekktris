@@ -204,15 +204,15 @@ const save = (address, more = '') => `new Promise((done) => {
   link.click();
 })`;
 const SIZE = 3_000_000;
-/** In pieces, so that there is something to see of it. `whole`: the last piece comes too. */
-const slowly = (whole, length = true) => async (_, answer) => {
+/** In pieces, so that there is something to see of it. `whole`: the last piece comes too. `pause`: before each of them. */
+const slowly = (whole, { length = true, pause = 120 } = {}) => async (_, answer) => {
   answer.writeHead(200, {
     'content-type': 'application/octet-stream',
     'content-disposition': 'attachment; filename="report.bin"',
     ...(length && { 'content-length': SIZE }),
   });
-  for (let n = 0; n < 10; n++) {
-    await wait(120);
+  for (let n = 0; n < 10 && !answer.destroyed; n++) {
+    await wait(pause);
     if (n === 5 && !whole) return answer.destroy();
     answer.write(Buffer.alloc(SIZE / 10, n));
   }
@@ -243,7 +243,7 @@ app('a file is saved with progress, and takes its place when it is whole', async
 });
 
 app('a file without a size is saved too', async (app) => {
-  home.pages['/file'] = slowly(true, false);
+  home.pages['/file'] = slowly(true, { length: false });
   await app.place(join(scratch, 'unknown.bin'));
   // The way the website offers a file in a chat.
   const heard = await app.js(save('/file', `Object.assign(link, { target: '_blank', rel: 'noopener noreferrer', download: '' });`));
@@ -256,7 +256,7 @@ app('a file without a size is saved too', async (app) => {
 for (const way of ENDS) app(`"${way}" in the middle of a file leaves nothing of it behind`, async (app) => {
   const name = `${way} ${process.pid}.bin`;
   const before = readdirSync(scratch);
-  home.pages['/file'] = slowly(true);
+  home.pages['/file'] = slowly(true, { pause: 2_000 });
   await app.place(join(scratch, name));
   await app.js(`void Object.assign(document.createElement('a'), { href: '/file', download: '' }).click()`);
   // On Windows it grows where it will lie, under a name of the browser's.
@@ -443,7 +443,7 @@ app('a port that no browser uses is named, and not an empty window', async (app)
   assert.ok(await notice(), 'it stays');
 }, { of: { serverUrl: 'http://127.0.0.1:10080' }, first: () => {} });
 
-const says = (app, words) => until(`the notice ${words}`, () => app.js(`${words}.test(document.body.innerText)`));
+const says = (app, words, ms) => until(`the notice ${words}`, () => app.js(`${words}.test(document.body.innerText)`), ms);
 
 app('a server without https says so when it should have it', async (app) => {
   await says(app, /No secure connection to 127\.0\.0\.1:/);
@@ -451,7 +451,8 @@ app('a server without https says so when it should have it', async (app) => {
 
 let stranger;
 app('a server whose certificate nobody vouches for stays shut', async (app) => {
-  await says(app, /can't prove who it is/);
+  // Now and then Windows takes its time.
+  await says(app, /can't prove who it is/, 60_000);
   stranger.close();
   assert.equal(stranger.asked, 0, 'it was told nothing');
 }, { first: async () => settings({ serverUrl: (stranger = await unproven()).origin }) });

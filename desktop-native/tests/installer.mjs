@@ -3,12 +3,12 @@
 //   ZK_TODAY=<installer of today's app> ZK_NEW=<ours> node --test tests/installer.mjs
 // Only for a computer that nobody needs afterwards, and as an administrator. It stops at once where somebody uses Zekktris.
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
+import { dirname } from 'node:path';
 import { after, before, test } from 'node:test';
-import { promisify } from 'node:util';
 import { forget, hand, screen, until, wait } from './app.mjs';
 import { html, powershell } from './made-up.mjs';
 
@@ -48,7 +48,17 @@ function only(is, version) {
   assert.equal(is.files.includes('resources'), version.startsWith('1.'), `what the other app needs: ${is.files}`);
 }
 
-const install = (file, ...given) => promisify(execFile)(file, given, { timeout: 180_000 });
+// Word for word as it is given: an installer takes the name of a folder only without quotes around it.
+const install = (file, ...given) => new Promise((done, failed) => {
+  const runs = spawn(file, given, { stdio: 'ignore', timeout: 180_000, argv0: `"${file}"`, windowsVerbatimArguments: true });
+  runs.on('error', failed).on('exit', (code) => (code === 0 ? done() : failed(new Error(`${file} ${given} ended with ${code}`))));
+});
+/** Somebody opens it from a folder, so it comes to the front. What a test starts would stay behind the other windows. */
+async function open(file) {
+  powershell('(New-Object -ComObject Shell.Application).MinimizeAll()');
+  await wait(1_000);
+  spawn(file, { stdio: 'ignore', detached: true }).unref();
+}
 const start = (...given) => spawn(PROGRAM, given, { stdio: 'ignore', detached: true }).unref();
 const stop = () => until('none runs', async () => {
   powershell('Get-Process Zekktris -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0');
@@ -59,7 +69,7 @@ const stop = () => until('none runs', async () => {
 
 const HOSTS = `${SystemRoot}\\System32\\drivers\\etc\\hosts`;
 const PROOF = `${tmpdir()}\\made-up`;
-const found = [], went = [];
+const found = [], went = [], left = [];
 let site, hosts;
 
 /** The app of today knows one address only. So this computer, and no other one, finds the made-up website there. */
@@ -82,18 +92,23 @@ before(async () => {
       return found.push({ cookie, ...JSON.parse(said) });
     }
     if (path.startsWith('/went/')) return went.push(path.slice(5)), answer.end();
+    if (path === '/left') return left.push(path), answer.end();
     if (path === '/api/v1/instance/info') return answer.writeHead(200, { 'content-type': 'application/json' }).end('{"software":"zekktris"}');
     if (/\./.test(path)) return answer.writeHead(404).end();
-    html(answer, `<title>At home</title>
+    html(answer, `<meta charset="utf-8"><title>At home</title>
       <body style="margin:0;background:#0e1422;color:#dfe6f5;font:16px system-ui;display:grid;place-items:center;height:100vh">A made-up website
       <script>
         const kept = localStorage.getItem('kept');
         localStorage.setItem('kept', kept ?? '${KEPT}');
-        fetch('/found', { method: 'POST', body: JSON.stringify({ kept, agent: navigator.userAgent }) });
+        const size = [innerWidth, innerHeight, devicePixelRatio];
+        fetch('/found', { method: 'POST', body: JSON.stringify({ kept, agent: navigator.userAgent, size }) });
         addEventListener('popstate', () => fetch('/went' + location.pathname));
+        addEventListener('pagehide', () => navigator.sendBeacon('/left'));
       </script>`);
   });
   await new Promise((done) => site.listen(443, '127.0.0.1', done));
+  // Only the Windows of a server knows this command. On a smaller screen nothing can be shown larger.
+  powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force');
   hosts = readFileSync(HOSTS, 'utf8');
   writeFileSync(HOSTS, `${hosts}\r\n127.0.0.1 zekktris.com\r\n`);
   powershell('ipconfig /flushdns | Out-Null');
@@ -123,7 +138,7 @@ function signedIn(is, browser) {
 }
 const TODAYS = /Electron/, OURS = /Edg\//;
 
-const step = (name, run) => test(name, { timeout: 300_000 }, async () => {
+const step = (name, run) => test(name, { timeout: 400_000 }, async () => {
   const began = logged().length;
   try {
     await run();
@@ -135,9 +150,9 @@ const step = (name, run) => test(name, { timeout: 300_000 }, async () => {
 });
 
 /** Goes through the pages of an installer as somebody does who wants nothing special. Ends at the last one. */
-async function goThrough(setup) {
+async function goThrough(setup, within = 150_000) {
   const pages = [];
-  for (const end = Date.now() + 150_000; ; await wait(300)) {
+  for (const end = Date.now() + within; ; await wait(300)) {
     assert.ok(Date.now() < end, 'the installer comes to its last page');
     const all = await hand('list', '^#32770 Zekktris').catch(() => '');
     const buttons = [...all.matchAll(/^Button "(.*?)" \(Button\) at [^\r\n]*?( greyed)?\r?$/gm)].filter(([, , grey]) => !grey).map(([, name]) => name);
@@ -154,25 +169,50 @@ async function goThrough(setup) {
   }
 }
 
+/** Opens the menu of the icon beside the clock and gives its entries. Windows keeps a new icon behind its small arrow. */
+async function menu(name) {
+  const ICON = '^Zekktris(?! -)';
+  const there = (window, name) => hand('find', window, name, '-Seconds', '1').catch(() => null);
+  let window = 'Shell_TrayWnd';
+  if (!(await there(window, ICON))) {
+    if (!(await there('Overflow', ICON))) await hand('click', window, 'Hidden Icons|Chevron');
+    window = 'Overflow';
+  }
+  await wait(500);
+  await hand('click', window, ICON, 'right');
+  await wait(1_000);
+  screen(name);
+  const all = await hand('list', '^#32768');
+  powershell("Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SendKeys]::SendWait('{ESC}'); [Windows.Forms.SendKeys]::SendWait('{ESC}')");
+  console.log(`${name}:\n${all}`);
+  return [...all.matchAll(/^MenuItem "(.*)" .*?( On)?\r?$/gm)].map(([, entry, ticked]) => entry + (ticked ?? ''));
+}
+const light = (yes) => {
+  powershell(`'AppsUseLightTheme', 'SystemUsesLightTheme' | ForEach-Object { Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' $_ ${yes ? 1 : 0} }`);
+  return wait(1_500);
+};
+
 // ── What people do ──
 
 step('somebody has the app of today, and is signed in', async () => {
   await install(TODAY, '/S');
   only(known(), '1.0.6');
   mkdirSync(OLD_DATA, { recursive: true });
-  writeFileSync(`${OLD_DATA}\\zekktris-desktop.json`, JSON.stringify({ closeToTray: true, windowBounds: { x: 60, y: 60, width: 1000, height: 700 } }));
+  writeFileSync(`${OLD_DATA}\\zekktris-desktop.json`, JSON.stringify({ closeToTray: true, windowBounds: { x: 40, y: 40, width: 1000, height: 600 } }));
   const first = opened();
   start();
-  assert.match((await first).agent, TODAYS);
+  const is = await first;
+  assert.match(is.agent, TODAYS);
   // The browser writes down after half a minute who is signed in.
   await wait(40_000);
   screen('the app of today');
+  assert.deepEqual(is.size, [1000, 600, 1]);
 });
 
 step('they open the new installer while the old app runs', async () => {
   const next = opened(240_000);
   next.catch(() => {});
-  spawn(NEW, { stdio: 'ignore', detached: true }).unref();
+  await open(NEW);
   await goThrough('the new installer');
   only(known(), '2.0.0');
   // "Run Zekktris" is ticked.
@@ -194,19 +234,69 @@ step('a link and a second start lead to the one that runs', async () => {
   assert.equal(known().runs.length, 1, 'still one');
 });
 
+step('the menu beside the clock', async () => {
+  const entries = ['Open Zekktris', 'Reload', 'Change server… (zekktris.com)', 'Start on login', 'Close to tray On', 'Quit'];
+  try {
+    for (const is of [true, false]) {
+      await light(is);
+      assert.deepEqual(await menu(`the menu ${is ? 'light' : 'dark'}`), entries);
+    }
+    await hand('scale', 2);
+    await wait(3_000);
+    assert.deepEqual(await menu('the menu at 150 percent'), entries);
+  } finally {
+    await hand('scale', 0);
+    await light(true);
+  }
+});
+
+step('where everything is shown larger, the window is as large as ever, at each start', async () => {
+  const sizes = [];
+  const where = () => JSON.parse(readFileSync(`${DATA}\\zekktris-desktop.json`, 'utf8')).windowBounds;
+  const before = where();
+  try {
+    await hand('scale', 2);
+    for (let n = 0; n < 3; n++) {
+      await stop();
+      const next = opened();
+      start();
+      sizes.push((await next).size);
+      await wait(2_000);
+      if (!n) screen('the new app at 150 percent');
+      // Its button to close. By then it has stored where it was.
+      await hand('press', 1.5 * (before.x + before.width - 23), 1.5 * (before.y + 16));
+      await wait(1_500);
+      assert.deepEqual(where(), before);
+    }
+  } finally {
+    await hand('scale', 0);
+  }
+  assert.deepEqual(sizes, Array(3).fill([1000, 600, 1.5]));
+});
+
 step('the same version once more, over the one that runs', async () => {
-  const next = opened(120_000);
-  next.catch(() => {});
-  await install(NEW, '/S');
-  only(known(), '2.0.0');
-  start();
-  signedIn(await next, OURS);
+  // That is what it is called on the download page: as the program itself.
+  const loaded = `${tmpdir()}\\loaded\\Zekktris.exe`;
+  mkdirSync(dirname(loaded), { recursive: true });
+  copyFileSync(NEW, loaded);
+  for (const file of [NEW, loaded]) {
+    const next = opened();
+    next.catch(() => {});
+    if (!known().runs.length) start();
+    const before = left.length;
+    await install(file, '/S');
+    only(known(), '2.0.0');
+    assert.deepEqual([known().runs, left.length], [[], before + 1], 'it has ended, and its page could say goodbye');
+    start();
+    signedIn(await next, OURS);
+    await wait(1_000);
+  }
 });
 
 step('the app of today takes its place again', async () => {
   const next = opened(120_000);
   next.catch(() => {});
-  spawn(TODAY, { stdio: 'ignore', detached: true }).unref();
+  await open(TODAY);
   await goThrough('the installer of today');
   only(known(), '1.0.6');
   await hand('click', '^#32770 Zekktris', '^Finish$');
@@ -235,6 +325,40 @@ step('taken off, nothing is left but what somebody has stored', async () => {
   const is = known();
   assert.deepEqual([is.entries, is.links, is.scheme, is.login, is.runs], [[], [], '', '', []]);
   assert.ok(existsSync(DATA) && existsSync(OLD_DATA));
+});
+
+step("in a folder with a name like Jörg O'Neill", async () => {
+  const place = `${LOCALAPPDATA}\\Jörg O'Neill\\Zekktris`;
+  await install(NEW, '/S', `/D=${place}`);
+  const next = opened();
+  spawn(`${place}\\Zekktris.exe`, { stdio: 'ignore', detached: true }).unref();
+  signedIn(await next, OURS);
+  const links = [`Desktop\\Zekktris.lnk > ${place}\\Zekktris.exe`, `Programs\\Zekktris.lnk > ${place}\\Zekktris.exe`];
+  assert.deepEqual([known().runs, known().links], [[`${place}\\Zekktris.exe`], links]);
+  // It knows by itself where the app is.
+  await install(NEW, '/S');
+  assert.deepEqual([known().runs, known().links, existsSync(PLACE)], [[], links, false]);
+  await install(`${place}\\Uninstall Zekktris.exe`, '/S');
+  await until('it is gone', () => !existsSync(place), 60_000);
+});
+
+step('the part of Windows that shows the pages is missing, and comes along', async () => {
+  const PART = 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  const version = () => powershell(`(Get-ItemProperty '${PART}' -ErrorAction SilentlyContinue).pv`);
+  const before = version();
+  powershell(`Start-Process -Wait "\${env:ProgramFiles(x86)}\\Microsoft\\EdgeWebView\\Application\\${before}\\Installer\\setup.exe" '--uninstall --msedgewebview --system-level --force-uninstall'; exit 0`);
+  assert.equal(version(), '', `${before} is gone`);
+  const next = opened(390_000);
+  next.catch(() => {});
+  await open(NEW);
+  await wait(5_000);
+  screen('the missing part comes');
+  await goThrough('the installer that had to fetch something', 300_000);
+  await hand('click', '^#32770 Zekktris', '^Finish$');
+  signedIn(await next, OURS);
+  console.log(`WebView2 was ${before} and is ${version()}`);
+  await stop();
+  await install(`${PLACE}\\Uninstall Zekktris.exe`, '/S');
 });
 
 step('on a computer that never had one, the real website comes up', async () => {
