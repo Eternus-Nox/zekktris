@@ -2,7 +2,7 @@
 
 A window around the website of one Zekktris server. The system's own web view shows it: WebKit on the Mac, WebView2 on
 Windows. It is going to take the place of the Electron app in `desktop`, and on Windows it is meant to be a replica of it:
-whoever changes over should notice nothing but the speed. So far nobody has it, and for Windows there is no installer yet.
+whoever changes over should notice nothing but the speed. So far nobody has it.
 
 ## How it works
 
@@ -67,8 +67,12 @@ Windows and locks the computer in the end, so it is for GitHub's computers only.
 `tests/call.mjs` is an encrypted call between the app and Chrome. It needs a Zekktris server with calls and two people on
 it. Its first lines say what it wants to know. `tests/whole.mjs` sets up such a server for as long as the test runs.
 
-On GitHub all of this runs on Windows after each push to `desktop-in-rust` (`.github/workflows/desktop-windows.yml`).
-Pictures of the screen are kept with the run.
+`tests/installer.mjs` puts the app where people have the Electron app today, with a click on every button, and takes it off
+again. It needs both installers, and a computer that nobody uses afterwards.
+
+On GitHub all of this runs on Windows after each push to `desktop-in-rust` (`.github/workflows/desktop-windows.yml`), and
+the installer after one to `desktop-in-rust-installer` (`desktop-windows-installer.yml`). Pictures of the screen are kept
+with the run.
 
 ## Put it together
 
@@ -84,9 +88,11 @@ for a try on the same Mac only: for anybody else it has to be signed with a "Dev
 Apple. The script does both when it is told the names; its first lines say how. Never change the id
 `com.zekktris.desktop` in `pack/mac/Info.plist`: everybody's sign-in is stored under it.
 
-On Windows `cargo build --release` is enough: `build.rs` puts the icon, the name and the version into the exe. Don't set
-`RUSTFLAGS` there. It would take the place of `.cargo/config.toml`, and then the exe asks for a part of Visual Studio that
-many computers don't have.
+On Windows `cargo build --release` makes one exe that runs as it is: `build.rs` puts the icon, the name and the version into
+it. Don't set `RUSTFLAGS` there. It would take the place of `.cargo/config.toml`, and then the exe asks for a part of Visual
+Studio that many computers don't have. `pack/windows/pack.sh` makes the installer out of it, with the packer of the Electron
+app, so that the one takes the other's place. Never change the id and the `guid` in `pack/windows/installer.yml`: a computer
+would have two apps called Zekktris then. Nothing is signed, and Windows says so when somebody opens the installer.
 
 ## A newer version
 
