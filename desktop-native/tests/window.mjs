@@ -536,6 +536,7 @@ app('closing hides it, and a click on its icon brings it back', async (app) => {
   await app.js(`(window.heard = [], window.zekktris.onOnScreenChange((is) => window.heard.push(is)))`);
   await app.do('close');
   await until('a hidden window', async () => !(await app.look()).visible);
+  await until('the first word', () => app.js('window.heard.length'));
   await app.do('reopen');
   await until('the window', async () => (await app.look()).visible);
   assert.deepEqual(await until('both', () => app.js('window.heard.length === 2 && window.heard')), [false, true]);

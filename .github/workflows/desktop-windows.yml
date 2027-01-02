@@ -15,8 +15,12 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows
-    runs-on: windows-2025
+    name: Windows (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.system }}
     timeout-minutes: 45
     defaults:
       run:
@@ -85,11 +89,6 @@ jobs:
         timeout-minutes: 6
         run: node --test --test-reporter=spec tests/windows.mjs
 
-      - name: Find out what the browser does
-        if: always()
-        timeout-minutes: 5
-        run: node tests/probe.mjs
-
       - name: Build the app as people get it
         if: always()
         run: cargo build --release --locked
@@ -127,7 +126,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: seen
+          name: seen-${{ matrix.system }}
           path: seen
           retention-days: 7
 

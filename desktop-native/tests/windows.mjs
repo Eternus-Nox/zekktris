@@ -117,12 +117,16 @@ app('the right mouse button offers what belongs to text, and nothing else', asyn
 
 // ── The system's own dialogs ──
 
+/** The page saves a file by itself: nobody has really clicked. */
+const SAVE = `void Object.assign(document.createElement('a'), { href: '/file' }).click()`;
+/** The numbers of the files the page has heard of. */
+const files = (app) => [...new Set(app.orders.flatMap((order) => /^Tell\(Download \{ id: (\d+)/.exec(order)?.[1] ?? []))];
+
 app('the system asks where a file goes, and again before it replaces one', async (app) => {
   home.pages['/file'] = (_, answer) =>
     answer.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.bin"' }).end('new');
   const place = join(scratch, 'chosen.bin');
-  const save = () => app.js(`void Object.assign(document.createElement('a'), { href: '/file' }).click()`);
-  await save();
+  await app.js(SAVE);
   await question(app);
   await wait(1_000);
   screen('save as');
@@ -133,7 +137,7 @@ app('the system asks where a file goes, and again before it replaces one', async
   await until('the file', () => existsSync(place) && readFileSync(place, 'utf8') === 'new');
 
   writeFileSync(place, 'old');
-  await save();
+  await app.js(SAVE);
   await question(app);
   await wait(1_000);
   await app.write(place);
@@ -145,6 +149,24 @@ app('the system asks where a file goes, and again before it replaces one', async
   // Once for the question, once for the dialog.
   for (let n = 0; n < 5 && (await app.look()).question; n++) await app.do('cancel').then(() => wait(500));
   assert.equal(readFileSync(place, 'utf8'), 'old');
+});
+
+app('the same file twice is two files', async (app) => {
+  // The second halves, held back: until then both files have the same bytes.
+  const halves = [];
+  home.pages['/file'] = (_, answer) => {
+    answer.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.bin"', 'content-length': 6, 'cache-control': 'no-store' });
+    answer.write('one');
+    halves.push(() => answer.end('two'));
+  };
+  const places = ['first.bin', 'second.bin'].map((name) => join(scratch, name));
+  for (const [n, place] of places.entries()) {
+    await app.place(place);
+    await app.js(SAVE);
+    await until(`file ${n + 1}`, () => files(app).length === n + 1);
+  }
+  for (const go of halves) go();
+  await until('both', () => places.every((place) => existsSync(place) && readFileSync(place, 'utf8') === 'onetwo'));
 });
 
 const SIZE = 3_000_000;
@@ -171,12 +193,12 @@ app('a file goes on when the line breaks, and nobody is asked a second time', as
   };
   const place = join(scratch, 'goes on.bin');
   await app.place(place);
-  await app.js(`void Object.assign(document.createElement('a'), { href: '/file' }).click()`);
+  await app.js(SAVE);
   await until('all of it', () => app.saw(/^Tell\(Download .*Completed/));
   assert.ok(readFileSync(place).equals(all));
   console.log(`it was asked for ${ranges.length} times: ${ranges.join(', ')}`);
   assert.ok(ranges.length > 1);
-  assert.equal(new Set(app.orders.flatMap((order) => /^Tell\(Download \{ id: (\d+)/.exec(order)?.[1] ?? [])).size, 1);
+  assert.deepEqual(files(app), ['1']);
 });
 
 // ── The browser behind the page ──

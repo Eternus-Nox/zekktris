@@ -358,23 +358,6 @@ impl Guard {
             web.add_PermissionRequested(&PermissionRequestedEventHandler::create(on(self, Guard::wants_a_right)), token)?;
             web.add_ScriptDialogOpening(&ScriptDialogOpeningEventHandler::create(on(self, Guard::asks)), token)?;
             web.add_ProcessFailed(&ProcessFailedEventHandler::create(on(self, Guard::has_failed)), token)?;
-            // One file after another, also without a click in between. Where each of them goes is asked all the same.
-            #[cfg(feature = "stand-in")]
-            let ahead = std::env::var_os("ZK_NOT_AHEAD").is_none();
-            #[cfg(not(feature = "stand-in"))]
-            let ahead = true;
-            if ahead {
-                web.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile4>()?.SetPermissionState(
-                    COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
-                    &HSTRING::from(&*self.server),
-                    COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-                    &SetPermissionStateCompletedHandler::create(Box::new(|_done| {
-                        #[cfg(feature = "stand-in")]
-                        crate::stand_in::note(format!("Ahead({_done:?})"));
-                        Ok(())
-                    })),
-                )?;
-            }
             let web = web.cast::<ICoreWebView2_18>()?;
             web.add_DownloadStarting(&DownloadStartingEventHandler::create(on(self, Guard::asks_where_to)), token)?;
             web.add_ContextMenuRequested(&ContextMenuRequestedEventHandler::create(on(self, Guard::opens_a_menu)), token)?;
@@ -631,8 +614,6 @@ impl Guard {
         // SAFETY: reads what the browser says about the wish.
         let (asking, kind) = unsafe { (text(|it| wish.Uri(it))?, value(|it| wish.PermissionKind(it))?) };
         let allowed = trust::allowed(right(kind), &asking, &self.server);
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("Right({} {asking}: {allowed})", kind.0));
         let answer = if allowed { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY };
         // SAFETY: the answer to the wish, given once.
         unsafe {
@@ -746,12 +727,6 @@ impl Guard {
             // SAFETY: the answer, given once.
             return unsafe { file.SetCancel(true) };
         }
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!(
-            "File({address} now {} before {:?})",
-            about(&download),
-            self.files.borrow().iter().map(|file| file.downloads.iter().map(about).collect::<Vec<_>>()).collect::<Vec<_>>()
-        ));
         if let Some((id, target)) = self.goes_on(&address, &download) {
             return self.take_care_of(id, &target, &download, file);
         }
@@ -779,8 +754,12 @@ impl Guard {
     }
 
     /// When the line breaks the browser asks for the file again by itself, a few times, and each time that comes as a new
-    /// one. Both tell of the same bytes then, so nobody is asked again where it goes.
+    /// one. It knows then why the line broke, and both tell of the same bytes. So nobody is asked again where it goes.
     fn goes_on(&self, address: &str, download: &ICoreWebView2DownloadOperation) -> Option<(u64, PathBuf)> {
+        // SAFETY: reads a number.
+        if value(|it| unsafe { download.InterruptReason(it) }).ok()? == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
+            return None;
+        }
         let mut files = self.files.borrow_mut();
         let file = files.iter_mut().find(|file| file.address == address && received(file.newest()) == received(download))?;
         file.downloads.push(download.clone());
@@ -815,8 +794,6 @@ impl Guard {
     }
 
     fn file_changed(&self, id: u64, download: &ICoreWebView2DownloadOperation) -> Result<()> {
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("State({id} {})", about(download)));
         // SAFETY: reads how it goes.
         let how = match value(|it| unsafe { download.State(it) })? {
             COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => downloads::State::Completed,
@@ -835,23 +812,6 @@ impl Guard {
         // Nobody can go on with it later, so its part goes too.
         // SAFETY: nothing to hold.
         if how == downloads::State::Interrupted { unsafe { download.Cancel() } } else { Ok(()) }
-    }
-}
-
-#[cfg(feature = "stand-in")]
-fn about(download: &ICoreWebView2DownloadOperation) -> String {
-    // SAFETY: reads what the browser says about it.
-    unsafe {
-        format!(
-            "[state {} reason {} {} of {} resumes {} ends {:?} to {:?}]",
-            value(|it| download.State(it)).unwrap_or_default().0,
-            value(|it| download.InterruptReason(it)).unwrap_or_default().0,
-            received(download),
-            value(|it| download.TotalBytesToReceive(it)).unwrap_or_default(),
-            value(|it| download.CanResume(it)).unwrap_or_default().as_bool(),
-            text(|it| download.EstimatedEndTime(it)).unwrap_or_default(),
-            text(|it| download.ResultFilePath(it)).unwrap_or_default().rsplit('\\').next(),
-        )
     }
 }
 
