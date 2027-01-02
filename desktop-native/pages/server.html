@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Server</title>
+    <style>
+      :root {
+        --navy: #0a0f1c; --panel: #131a2a; --line: #1e2a44;
+        --ink-1: #e6ecf7; --ink-2: #b5becf; --ink-3: #7f8db0; --cyan: #3dd7ec; --red: #f87171;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; background: var(--navy); color: var(--ink-1); cursor: default; user-select: none;
+        -webkit-user-select: none; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .wrap { padding: 22px; display: flex; flex-direction: column; gap: 14px; }
+      h1 { font-size: 17px; margin: 0; }
+      p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--ink-2); }
+      .small { color: var(--ink-3); font-size: 12px; }
+      .small b { color: var(--ink-1); font-weight: 600; }
+      label { font-size: 11px; font-weight: 600; letter-spacing: 0.05em; color: var(--ink-3); }
+      input { width: 100%; margin-top: 6px; padding: 10px 12px; font-size: 14px; color: var(--ink-1);
+        background: var(--panel); border: 1px solid var(--line); border-radius: 9px; outline: none; }
+      input:focus { border-color: var(--cyan); }
+      #error { color: var(--red); font-size: 13px; min-height: 1.3em; line-height: 1.3; }
+      .row { display: flex; gap: 8px; justify-content: flex-end; align-items: center; }
+      button { padding: 9px 16px; font: inherit; font-size: 13px; font-weight: 600; border-radius: 9px;
+        border: 1px solid var(--line); background: var(--panel); color: var(--ink-1); }
+      button.primary { background: var(--cyan); border-color: var(--cyan); color: #04111a; }
+      button:disabled { opacity: 0.5; }
+      button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+      .link { background: none; border: none; padding: 0; color: var(--cyan); font-weight: 500; }
+      .row .link { margin-right: auto; }
+      .small .link { font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1 id="title">Server</h1>
+      <p id="intro">
+        Zekktris runs on zekktris.com, and anyone can run their own server. Enter the address you
+        were given: a web address like chat.example.com, or an IP address.
+      </p>
+      <div class="small">Now using <b id="current"></b></div>
+      <div>
+        <label for="address">SERVER ADDRESS</label>
+        <input id="address" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus />
+      </div>
+      <div id="error" role="alert"></div>
+      <div class="row">
+        <button id="reset" class="link" hidden>Go back to zekktris.com</button>
+        <button id="cancel">Cancel</button>
+        <button id="connect" class="primary" disabled>Connect</button>
+      </div>
+      <p class="small">
+        Zekktris restarts to switch servers. You'll sign in on the new server.
+        <span id="plain" hidden>On a server without https:// only text works here: no calls, no encrypted chats.</span>
+      </p>
+      <p class="small">
+        Trouble? <button id="log" class="link">Open the log</button>. It holds no names and no messages.
+      </p>
+    </div>
+    <script>
+      const app = window.zekktrisServer;
+      const $ = (id) => document.getElementById(id);
+      const [input, connectBtn] = [$('address'), $('connect')];
+      const tell = (ask, more) => app.send(JSON.stringify({ ask, ...more }));
+
+      $('current').textContent = app.host;
+      $('reset').hidden = app.isDefault;
+      $('plain').hidden = !app.plainHttpForTextOnly;
+
+      // Opened because the server now sends the app to another address. The app has nothing else to show, so Cancel
+      // quits; the new address is offered, not taken.
+      if (app.moved) {
+        const { from, to } = app.moved;
+        $('title').textContent = 'Your server moved';
+        $('intro').textContent = to
+          ? `${from} now sends the app to ${new URL(to).host}, a different address. ` +
+            'Zekktris only opens the server you chose, so connect to the new address if you trust it, or enter another one.'
+          : `${from} now sends the app somewhere else. Enter your server's current address.`;
+        $('cancel').textContent = 'Quit';
+        input.value = to ?? '';
+      }
+
+      const ready = () => { connectBtn.disabled = !input.value.trim(); };
+      ready();
+
+      input.addEventListener('input', () => {
+        ready();
+        $('error').textContent = '';
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !connectBtn.disabled) connect();
+      });
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') tell('close');
+      });
+      connectBtn.addEventListener('click', connect);
+      $('cancel').addEventListener('click', () => tell('close'));
+      $('reset').addEventListener('click', () => tell('reset'));
+      $('log').addEventListener('click', () => tell('log'));
+
+      function connect() {
+        connectBtn.disabled = true;
+        connectBtn.textContent = 'Checking…';
+        $('error').textContent = '';
+        tell('connect', { address: input.value });
+      }
+
+      // If it works the app starts again, so there is only bad news.
+      window.addEventListener('zekktris-desktop', (e) => {
+        if (e.detail.word !== 'failed') return;
+        $('error').textContent = e.detail.value;
+        connectBtn.textContent = 'Connect';
+        ready();
+        input.focus();
+      });
+    </script>
+  </body>
+</html>

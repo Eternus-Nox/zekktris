@@ -1,0 +1,139 @@
+# Tries on one of GitHub's Ubuntu computers whether Zekktris can make calls on Linux with Chromium inside the desktop app
+# (desktop-native/trial-linux). What it saw (pictures, logs) is kept for a week under "Artifacts", and nothing it built.
+name: Desktop app on Linux
+
+on:
+  push:
+    branches: [desktop-in-rust-linux]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-linux
+  cancel-in-progress: true
+
+jobs:
+  trial:
+    name: The trial
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: desktop-native
+    env:
+      RUST: 1.100.1
+      LIVEKIT: 1.9.12
+      LIVEKIT_SHA256: 80333fb3b7995ae927ca81216efe073109f6b08639c3b1b7b9a3e147ff708c76
+      CEF_PATH: ${{ github.workspace }}/../chromium
+      ZK_SEEN: ${{ github.workspace }}/seen
+      ZK_TRIAL: ${{ github.workspace }}/desktop-native/target/release/zekktris-trial-linux
+      ZK_PACKED: ${{ github.workspace }}/../Zekktris-Trial.AppImage
+      ZK_CHROME_PROGRAM: /usr/bin/google-chrome
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: What kind of computer this is
+        run: |
+          mkdir -p "$ZK_SEEN"
+          {
+            . /etc/os-release && echo "$PRETTY_NAME, $(uname -r)"
+            echo "$(nproc) processors, $(free -g | awk '/^Mem/ { print $2 }') GB"
+            sysctl kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone || true
+            google-chrome --version
+            echo "Node $(node --version)"
+          } 2>&1 | tee "$ZK_SEEN/computer.txt"
+
+      - name: Get what a desktop needs
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            xvfb openbox xdotool wmctrl x11-utils x11-xserver-utils imagemagick tesseract-ocr ffmpeg fuse3 \
+            pipewire pipewire-pulse wireplumber pulseaudio-utils sway swaybg grim wtype \
+            xdg-desktop-portal xdg-desktop-portal-wlr dbus-daemon > /dev/null
+
+      - name: Get Rust
+        run: |
+          rustup toolchain install $RUST --profile minimal --no-self-update
+          rustup default $RUST
+
+      - name: Get Chromium
+        run: |
+          bash trial-linux/get-cef.sh "$CEF_PATH"
+          ls -lS "$CEF_PATH" | head -20
+
+      - name: Build the bare window
+        run: cargo build --release --locked --package zekktris-trial-linux
+
+      - name: Pack it
+        run: bash trial-linux/pack.sh target/release "$ZK_PACKED" 2>&1 | tee "$ZK_SEEN/packed.txt"
+
+      # Ubuntu lets only programs it knows lock in a part of themselves, as Chromium does. Other systems let every program.
+      - name: Let every program have a sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Ask what it can play and send
+        timeout-minutes: 5
+        run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/codecs.mjs
+
+      - name: Try the sandbox
+        if: always()
+        timeout-minutes: 8
+        run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/sandbox.mjs
+
+      - name: Build the website
+        if: always()
+        working-directory: .
+        run: |
+          npm install --global pnpm@12.30.1
+          pnpm install --frozen-lockfile
+          cd apps/web
+          pnpm exec vite build
+
+      - name: Get the call server
+        if: always()
+        run: |
+          curl -fsSL --retry 3 -o /tmp/livekit.tar.gz "https://github.com/livekit/livekit/releases/download/v$LIVEKIT/livekit_${LIVEKIT}_linux_amd64.tar.gz"
+          echo "$LIVEKIT_SHA256  /tmp/livekit.tar.gz" | sha256sum --check
+          mkdir /tmp/livekit
+          tar -xzf /tmp/livekit.tar.gz -C /tmp/livekit
+          echo "ZK_LIVEKIT=/tmp/livekit/livekit-server" >> "$GITHUB_ENV"
+
+      - name: Start a database
+        if: always()
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "CREATE ROLE whole SUPERUSER LOGIN PASSWORD 'whole'"
+          for name in x11 wayland rest; do sudo -u postgres createdb --owner whole "call_$name"; done
+
+      - name: Try a call with Chrome on X11
+        if: always()
+        timeout-minutes: 15
+        env:
+          DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call_x11
+        run: bash trial-linux/desk.sh x11 node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs
+
+      - name: Try a call with Chrome on Wayland
+        if: always()
+        timeout-minutes: 12
+        env:
+          DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call_wayland
+        run: bash trial-linux/desk.sh wayland node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs
+
+      - name: Measure it at rest
+        if: always()
+        timeout-minutes: 10
+        env:
+          DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call_rest
+        run: bash trial-linux/desk.sh x11 node tests/whole.mjs node --test --test-reporter=spec trial-linux/rest.mjs
+
+      - name: Keep what was seen
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seen
+          path: seen
+          retention-days: 7

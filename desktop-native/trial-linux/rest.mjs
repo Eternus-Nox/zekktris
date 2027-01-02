@@ -1,0 +1,78 @@
+// What the window needs while nobody does anything: memory and processor, shown and hidden, with the website signed in. Next to
+// it Chrome with the same page. And whom it talks to by itself.
+//   bash trial-linux/desk.sh x11 node tests/whole.mjs node --test trial-linux/rest.mjs
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { SEEN, family, open, run, screen, until, wait, window } from './desktop.mjs';
+import { inside, signIn } from './people.mjs';
+
+const { ZK_SERVER: SERVER, ZK_APP: MAIL, ZK_CHROME_PROGRAM: CHROME } = process.env;
+const password = readFileSync(process.env.ZK_PASSWORD, 'utf8').trim();
+const REST = 60;
+
+/** Processor time of these processes so far, in seconds. The clock of Linux has a hundred ticks a second. */
+const busy = (pids) => pids.reduce((sum, pid) => {
+  try {
+    const [user, system] = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1).split(' ').slice(11, 13);
+    return sum + (+user + +system) / 100;
+  } catch {
+    return sum;
+  }
+}, 0);
+
+/** Their memory in MB. What several of them share counts once. Chromium's locked-in processes show it only to the administrator. */
+const memory = (pids) => {
+  const about = run('sudo', 'sh', '-c', `cat ${pids.map((pid) => `/proc/${pid}/smaps_rollup`).join(' ')} 2>/dev/null || true`);
+  return [...about.matchAll(/^Pss:\s+(\d+) kB/gm)].reduce((sum, [, kb]) => sum + +kb, 0) / 1024;
+};
+
+async function measure(t, what, pid) {
+  const pids = family(pid), before = busy(pids);
+  await wait(REST * 1000);
+  const now = family(pid);
+  t.diagnostic(`${what}: ${memory(now).toFixed(0)} MB in ${now.length} processes, ${(((busy(now) - before) / REST) * 100).toFixed(1)} % of one processor`);
+}
+
+const folder = mkdtempSync(join(tmpdir(), 'zk-rest-'));
+let app, other;
+after(async () => {
+  await app?.kill?.();
+  other?.kill();
+});
+
+test('the window at rest', { timeout: 300_000 }, async (t) => {
+  app = await open(SERVER, join(folder, 'window'), { given: [`--log-net-log=${join(folder, 'net.json')}`] });
+  await signIn(app, MAIL, password);
+  await wait(30_000);
+  screen('rest');
+  await measure(t, 'shown', app.pid);
+  run('xdotool', 'windowminimize', window(app.pid));
+  await wait(5_000);
+  await measure(t, 'hidden', app.pid);
+  await app.close();
+  const names = [...new Set([...readFileSync(join(folder, 'net.json'), 'utf8').matchAll(/"host":"([^"]+)"/g)].map(([, host]) => host))];
+  t.diagnostic(`it looked for these names: ${names.sort().join(', ')}`);
+  writeFileSync(join(SEEN, 'names.txt'), names.sort().join('\n'));
+});
+
+test('Chrome at rest with the same page', { timeout: 300_000 }, async (t) => {
+  const given = [`--user-data-dir=${join(folder, 'chrome')}`, '--remote-debugging-port=9444', '--no-first-run', '--no-default-browser-check', '--password-store=basic', `--app=${SERVER}`, '--window-size=1200,800'];
+  other = spawn(CHROME, given, { stdio: 'ignore' });
+  const page = await until('the page in Chrome', async () => (await (await fetch('http://127.0.0.1:9444/json/list')).json()).find(({ type }) => type === 'page'));
+  const line = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((yes, no) => Object.assign(line, { onopen: yes, onerror: no }));
+  let last = 0;
+  const ask = (expression) => new Promise((done) => {
+    const id = ++last;
+    line.addEventListener('message', ({ data }) => { const said = JSON.parse(data); if (said.id === id) done(said.result?.result?.value); });
+    line.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true, userGesture: true } }));
+  });
+  await signIn({ eval: ask }, MAIL, password);
+  await until('inside', () => inside({ eval: ask }));
+  await wait(30_000);
+  screen('rest-of-chrome');
+  await measure(t, 'Chrome, shown', other.pid);
+});
