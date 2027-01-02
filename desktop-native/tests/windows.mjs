@@ -186,8 +186,10 @@ async function write(app, text) {
   await app.js(`document.querySelector('textarea').focus()`);
   for (const key of text) await app.key(key);
 }
-/** Opens the menu of a word with a red line. The browser looks words up behind everything else, and is slow at first. */
+/** Opens the menu of a word with a red line. The browser looks words up when something changes, and at first it can't yet. */
 const wrong = (app) => until('a menu with better words', async () => {
+  await app.js(`document.querySelector('textarea').setSelectionRange(99, 99)`);
+  await app.key(' ');
   await wait(1_000);
   if (/^spellcheck/.test(await offered(app, 120, 62))) return true;
   await app.key('Esc');
@@ -199,7 +201,7 @@ app('a wrong word gets a red line, and the right mouse button knows a better one
   screen('the menu for a wrong word');
   // The first entry is chosen already.
   await app.key('Enter');
-  await until('the right word', () => app.js(`document.querySelector('textarea').value === 'a wrong word '`));
+  await until('the right word', () => app.js(`/^a wrong word +$/.test(document.querySelector('textarea').value)`));
 });
 
 app('a word that somebody puts into the dictionary is right from then on', async (app) => {

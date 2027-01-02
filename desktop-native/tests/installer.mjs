@@ -160,6 +160,7 @@ async function leftOver() {
   const count = () => powershell(`[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
     try { @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('com.zekktris.desktop')).Count } catch { "no answer: $($_.Exception.Message)" }; exit 0`);
   const says = [`before ${count()}`];
+  await hand('press', 300, 300);
   write();
   await hand('find', 'notification', '^Sam$');
   says.push(`shown ${count()}`);
@@ -272,9 +273,6 @@ step('somebody has the app of today, and is signed in', async () => {
     await next;
     await wait(3_000);
   }
-  console.log(`LINK of today's app: ${link('get')}`);
-  console.log(`LINK as of a newer Electron: ${link('set', OTHER)}`);
-  powershell(`New-Item 'HKCU:\\Software\\Classes\\CLSID\\${OTHER}\\LocalServer32' -Force -Value '${PROGRAM}' | Out-Null`);
 });
 
 step('they open the new installer while the old app runs', async () => {
@@ -291,7 +289,6 @@ step('they open the new installer while the old app runs', async () => {
   assert.equal(known().scheme, `"${PROGRAM}" "%1"`);
   assert.match(logged(), /sign-in yes, settings yes/);
   assert.equal(JSON.parse(readFileSync(`${DATA}\\zekktris-desktop.json`, 'utf8')).windowBounds.width, 1000);
-  console.log(`LINK after our installer: ${link('get')}`);
 });
 
 step('a link and a second start lead to the one that runs', async () => {
@@ -317,9 +314,10 @@ step('it was closed, somebody writes, and a click on the notification leads back
 });
 
 step('somebody has written, the app was quit, and a click in the list of notifications starts it', async () => {
+  // Away from where it comes up: it stays there for as long as the mouse is over it.
+  await hand('press', 300, 300);
   write();
   await hand('find', 'notification', '^Sam$');
-  // It goes into the list after it was on the screen for a while.
   await until('it is in the list', async () => !(await there('notification', '^Sam$')), 30_000);
   await hand('leave');
   await until('it has ended', () => !known().runs.length);
