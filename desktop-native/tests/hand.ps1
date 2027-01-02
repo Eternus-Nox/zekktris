@@ -35,7 +35,7 @@ function See($part) {
   $is = $part.Current
   $switch = $null
   if ($part.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$switch)) { $switch = " $($switch.Current.ToggleState)" }
-  '{0} "{1}" ({2}) at {3}{4}' -f $is.ControlType.ProgrammaticName.Replace('ControlType.', ''), $is.Name, $is.ClassName, $is.BoundingRectangle, $switch
+  '{0} "{1}" ({2}) at {3}{4}{5}' -f $is.ControlType.ProgrammaticName.Replace('ControlType.', ''), $is.Name, $is.ClassName, $is.BoundingRectangle, $switch, $(if (-not $is.IsEnabled) { ' greyed' })
 }
 
 # All windows that can be seen. UI Automation's own list leaves out those of Windows itself, such as notifications.
@@ -63,7 +63,9 @@ function Parts {
 function Find {
   $end = (Get-Date).AddSeconds($Seconds)
   do {
-    foreach ($part in Parts) {
+    # Now and then Windows can't say what there is, and a moment later it can.
+    $parts = try { @(Parts) } catch { @() }
+    foreach ($part in $parts) {
       try {
         if ($part.Current.Name -cmatch $Name -and -not $part.Current.BoundingRectangle.IsEmpty) {
           $switch = $null

@@ -203,6 +203,13 @@ jobs:
           (New-Object -ComObject Shell.Application).MinimizeAll()
           node tests/whole.mjs node --test --test-reporter=spec tests/call.mjs
 
+      # For now.
+      - name: Find out who has the keyboard
+        if: always()
+        timeout-minutes: 8
+        working-directory: desktop-native
+        run: node --test --test-reporter=spec tests/keys.mjs
+
       # For now: the app of today and this one in the same moments.
       - name: Get the app of today
         if: always()

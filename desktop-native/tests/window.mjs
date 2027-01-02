@@ -316,7 +316,7 @@ app('other addresses open in the browser, and the website stays', async (app) =>
 
 app('a script opens the browser only after a click', async (app) => {
   home.pages['/opens'] = (_, answer) => html(answer, `
-    <button style="position:fixed;inset:0;width:100%" onclick="window.open('https://example.com/clicked', '_blank', 'noopener')">x</button>
+    <button style="position:fixed;inset:0;width:100%;height:100%" onclick="window.open('https://example.com/clicked', '_blank', 'noopener')">x</button>
     <script>
       window.open('https://example.com/alone');
       setTimeout(() => window.open('https://example.com/later'), 200);

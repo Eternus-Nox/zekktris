@@ -53,8 +53,8 @@ use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
-    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
+    DefSubclassProc, FOS_FORCEFILESYSTEM, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+    SIGDN_FILESYSPATH, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR, w};
@@ -195,6 +195,42 @@ pub fn dress(window: &Window, theme: &Theme) {
     window.set_window_icon(icon(16.0));
     window.set_taskbar_icon(icon(32.0));
     colour(window, theme);
+    let window = handle(window);
+    fit_the_menu(window);
+    // SAFETY: `sized` is there as long as the program, and it gets nothing but numbers.
+    let _ = unsafe { SetWindowSubclass(window, Some(sized), 1, 0) };
+}
+
+/// Hears that a window has another size.
+unsafe extern "system" fn sized(window: HWND, message: u32, one: WPARAM, two: LPARAM, _: usize, _: usize) -> LRESULT {
+    if message == WM_SIZE {
+        fit_the_menu(window);
+    }
+    // SAFETY: passes on what came.
+    unsafe { DefSubclassProc(window, message, one, two) }
+}
+
+/// What its menu offers has to fit how large a window is. Where Windows draws the bar, it sees to that by itself.
+fn fit_the_menu(window: HWND) {
+    // SAFETY: asks about the window, and changes entries of its own menu.
+    unsafe {
+        let style = WINDOW_STYLE(GetWindowLongW(window, GWL_STYLE) as u32);
+        let can_be_sized = style.contains(WS_THICKFRAME);
+        let (is_large, can_be_large) = (IsZoomed(window).as_bool(), style.contains(WS_MAXIMIZEBOX));
+        let menu = GetSystemMenu(window, false);
+        for (entry, is_there) in [
+            (SC_RESTORE, is_large),
+            (SC_MOVE, !is_large),
+            (SC_SIZE, can_be_sized && !is_large),
+            (SC_MINIMIZE, style.contains(WS_MINIMIZEBOX)),
+            (SC_MAXIMIZE, can_be_large && !is_large),
+        ] {
+            let _ = EnableMenuItem(menu, entry, if is_there { MF_ENABLED } else { MF_GRAYED });
+        }
+        // In bold: what a double click on the bar does.
+        let usual = if is_large { SC_RESTORE } else if can_be_large { SC_MAXIMIZE } else { SC_CLOSE };
+        let _ = SetMenuDefaultItem(menu, usual, 0);
+    }
 }
 
 thread_local! {
@@ -330,17 +366,31 @@ pub fn hide(window: HWND) {
 /// may wait.
 pub fn go_on_until(done: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(1);
+    let is_over = || done() || Instant::now() >= end;
+    // Nothing is painted any more: tao would ask for it again and again.
+    let (wait_for, take) = (QS_ALLINPUT & !QS_PAINT, PM_REMOVE | PM_QS_INPUT | PM_QS_POSTMESSAGE | PM_QS_SENDMESSAGE);
     let mut message = MSG::default();
-    while !done() && Instant::now() < end {
+    while !is_over() {
         // SAFETY: what every program with a window does: each message goes to the window it is for.
         unsafe {
-            MsgWaitForMultipleObjects(None, false, 50, QS_ALLINPUT);
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
+            MsgWaitForMultipleObjects(None, false, 50, wait_for);
+            while !is_over() && PeekMessageW(&mut message, None, 0, 0, take).as_bool() {
+                if !belongs_to_tao(message.hwnd) {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
             }
         }
     }
+}
+
+/// Whether tao hears in this window that its loop has to go on. When Windows shuts down the loop is over by now, and tao
+/// can't bear to hear of it again.
+fn belongs_to_tao(window: HWND) -> bool {
+    let mut name = [0; 40];
+    // SAFETY: fills in the name of a window's kind.
+    let length = unsafe { GetClassNameW(window, &mut name) };
+    String::from_utf16_lossy(&name[..length as usize]) == "Tao Thread Event Target"
 }
 
 /// The size of what is inside.
@@ -861,7 +911,9 @@ pub mod stand_in {
     /// What the question on the window says, and its buttons.
     pub fn question(window: &Window) -> Option<(Vec<String>, Vec<String>)> {
         let buttons = inside(dialog_on(handle(window))?, "Button").into_iter().map(|(_, title)| title);
-        Some((SAYS.with_borrow(Vec::clone), buttons.filter(|title| !title.is_empty()).collect()))
+        let buttons: Vec<_> = buttons.filter(|title| !title.is_empty()).collect();
+        // It has none for a moment.
+        (!buttons.is_empty()).then(|| (SAYS.with_borrow(Vec::clone), buttons))
     }
 
     pub fn press(window: &Window, title: &str) -> bool {

@@ -169,6 +169,14 @@ impl Website {
     }
 }
 
+#[cfg(feature = "stand-in")]
+impl Website {
+    // TEMPORARY
+    pub fn focus_parent(&self) {
+        let _ = self.view().focus_parent();
+    }
+}
+
 impl Page for Website {
     fn open(&self, address: &str) {
         self.guard.address.replace(address.to_owned());
@@ -1007,6 +1015,9 @@ fn fill_the_menu(view: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedE
         let offers = offers(&names, is_field.as_bool(), is_selected.as_bool());
         #[cfg(feature = "stand-in")]
         crate::stand_in::note(format!("Offers({})", offers.iter().map(|offer| called(*offer, &names)).collect::<Vec<_>>().join(" ")));
+        // TEMPORARY
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!("All({}) field {} selected {} text {:?}", names.join(" "), is_field.as_bool(), is_selected.as_bool(), text(|it| under_it.SelectionText(it)).unwrap_or_default()));
         for (at, offer) in offers.iter().enumerate() {
             let entry = match offer {
                 Offer::Its(place) => its[*place].clone(),

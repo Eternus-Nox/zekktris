@@ -180,17 +180,6 @@ async function everything(make, chat) {
   }, [0, 0, 1920, 1080]);
   await hand('press', 1920 - 69, 16);
   await wait(800);
-  await shot('06-pulled-down', async () => {
-    await on(1280 - 69, 16);
-    await wait(1_000);
-    await hand('pull', 960, 16, 960, 400);
-    await wait(800);
-  }, [0, 0, 1920, 1080]);
-  await shot('06-at-the-left-edge', async () => {
-    await hand('pull', 960, 390, 0, 500);
-    await wait(1_500);
-    keys('{ESC}');
-  }, [0, 0, 1920, 1080]);
   await app.end();
   app = await make({ serverUrl: SERVER, windowBounds: PLACE });
   await loaded();
@@ -270,15 +259,9 @@ async function everything(make, chat) {
     await wait(1_000);
   });
   keys('{ESC}');
-  await shot('19-menu-of-a-wrong-word', async () => {
-    await on(500, 200);
-    keys('^{END}');
-    keys('a wrongg word ');
-    await wait(4_000);
-    await on(310, 80, 'right');
-    await wait(1_500);
-  });
-  keys('{ESC}');
+  await on(500, 200);
+  keys('^{END}');
+  keys('a wrongg word ');
   await shot('20-menu-of-text-to-read', async () => {
     await on(80, 350, 'twice');
     await on(80, 350, 'right');
@@ -293,6 +276,11 @@ async function everything(make, chat) {
   await shot('22-menu-of-a-picture', async () => {
     await on(90, 520, 'right');
     await wait(1_000);
+  });
+  keys('{ESC}');
+  await shot('19-menu-of-a-wrong-word', async () => {
+    await on(310, 80, 'right');
+    await wait(1_500);
   });
   keys('{ESC}');
   await shot('23-video', async () => {
@@ -349,6 +337,49 @@ async function everything(make, chat) {
   await app.end();
 }
 
+/** The same where somebody has set Windows itself to dark. */
+async function inTheDark(make, chat) {
+  const app = await make({ serverUrl: SERVER, windowBounds: PLACE });
+  const shot = (name, run, where) => moment(app, name, run, where);
+  await wait(3_000);
+  await app.js(`void (location.href = '/channels/@me/${chat.id}')`);
+  await wait(5_000);
+  await shot('40-dark-menu-of-the-window', async () => {
+    await on(640, 16, 'right');
+    await wait(800);
+  });
+  keys('{ESC}');
+  await shot('41-dark-question', async () => {
+    await app.js(`void setTimeout(() => confirm('Delete this message?'), 50)`);
+    await wait(1_500);
+  });
+  keys('{ESC}');
+  await wait(500);
+  await app.js(TEXT);
+  await shot('42-dark-menu-in-a-field', async () => {
+    await on(100, 80, 'twice');
+    await on(100, 80, 'right');
+    await wait(1_000);
+  });
+  keys('{ESC}');
+  await shot('43-dark-server-window', async () => {
+    await app.js('void zekktris.openServerPicker()');
+    await wait(2_500);
+  });
+  keys('%{F4}');
+  await wait(700);
+  await shot('44-dark-menu-of-the-tray', async () => {
+    if (!(await there('Overflow', '.'))) await hand('click', TASKBAR, ARROW);
+    await wait(1_000);
+    const [, x, y, wide, high] = (await hand('list', 'Overflow')).match(/^Button .* at (\d+),(\d+),(\d+),(\d+)/m).map(Number);
+    await hand('press', x + wide / 2, y + high / 2, 'right');
+    await wait(1_200);
+  }, [1200, 560, 720, 520]);
+  keys('{ESC}');
+  keys('{ESC}');
+  await app.end();
+}
+
 // ── Here it begins ──
 
 powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force');
@@ -359,6 +390,12 @@ try { await everything(old, chat); } catch (error) { console.log('the old one', 
 powershell('Stop-Process -Name Zekktris -Force -ErrorAction SilentlyContinue');
 await forget();
 try { await everything(fresh, chat); } catch (error) { console.log('the new one', error); }
+powershell(`$a = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'; Set-ItemProperty $a AppsUseLightTheme 0; Set-ItemProperty $a SystemUsesLightTheme 0`);
+await forget();
+for (const make of [old, fresh]) {
+  try { await inTheDark(make, chat); } catch (error) { console.log('in the dark', error); }
+  powershell('Stop-Process -Name Zekktris -Force -ErrorAction SilentlyContinue');
+}
 
 // Beside each other.
 powershell(`Add-Type -AssemblyName System.Drawing

@@ -215,14 +215,15 @@ const SHARES = `void (() => {
   Object.assign(window, { answers: [], through: navigator.mediaDevices });
   document.querySelector('button').onclick = () => through.getDisplayMedia({ video: true, audio: true }).then((stream) => answers.push(stream), (error) => answers.push(String(error)));
 })()`;
+/** While it asks the window stays out of every picture. The page of a frame can ask without the app, so then it is seen. */
+const SEEN = `void (through = document.querySelector('iframe').contentWindow.navigator.mediaDevices)`;
 const BUTTON = [BOUNDS.x + 200, BOUNDS.y + 300];
 const answer = (app, count) => until('an answer', async () => (await app.js('answers.length')) >= count && app.js('String(answers.at(-1))'));
 
 app('the browser asks what to share, and a change of mind is no fault', async (app) => {
   await app.js(SHARES);
   await until('it is in front', () => inFront(app));
-  // While it asks the window stays out of every picture. The page of a frame can ask without the app, so this one is seen.
-  await app.js(`void (through = document.querySelector('iframe').contentWindow.navigator.mediaDevices)`);
+  await app.js(SEEN);
   await hand('press', ...BUTTON);
   await hand('find', 'At home', '^Cancel$');
   await wait(2_000);
@@ -246,12 +247,16 @@ app('the list of what can be shared has room in the smallest window', async (app
   await hand('pull', BOUNDS.x + BOUNDS.width + 3, BOUNDS.y + BOUNDS.height + 3, BOUNDS.x + 300, BOUNDS.y + 300);
   await wait(500);
   const [, width, height] = String(await windows(app)).match(/ at \d+,\d+,(\d+),(\d+)/).map(Number);
+  assert.ok(width < 520 && height < 600, `${width} x ${height}`);
+  await app.js(SEEN);
   await hand('press', ...BUTTON);
-  const [, x, y, wide, high] = (await hand('find', 'At home', '^Cancel$')).match(/ at (\d+),(\d+),(\d+),(\d+)/).map(Number);
+  await hand('find', 'At home', '^Cancel$');
   await wait(1_500);
   screen('what to share in the smallest window');
-  console.log(`the window is ${width} x ${height}, "Cancel" lies at ${x - BOUNDS.x}, ${y - BOUNDS.y}`);
-  assert.ok(x + wide < BOUNDS.x + width && y + high < BOUNDS.y + height);
+  for (const part of ['^Window$', '^Entire Screen$', '^Share$', '^Cancel$']) {
+    const [x, y, wide, high] = (await hand('find', 'At home', part)).match(/ at (\d+),(\d+),(\d+),(\d+)/).slice(1).map(Number);
+    assert.ok(x >= BOUNDS.x && y >= BOUNDS.y && x + wide < BOUNDS.x + width && y + high < BOUNDS.y + height, `${part} ${x} ${y}`);
+  }
   await hand('click', 'At home', '^Cancel$');
   assert.match(await answer(app, 1), /NotAllowedError/);
 });

@@ -84,13 +84,22 @@ bar('a double click on the bar makes the window large, and small again', async (
 });
 
 bar('the right mouse button opens the menu of every window', async (app) => {
-  await press(...MIDDLE, 'right');
-  await hand('find', '^#32768', 'Close');
-  screen('the menu of the window');
-  const entries = [...(await hand('list', '^#32768')).matchAll(/^MenuItem "([A-Z][a-z]+)/gm)].map(([, name]) => name);
-  assert.deepEqual(entries, ['Restore', 'Move', 'Size', 'Minimize', 'Maximize', 'Close']);
-  await hand('click', '^#32768', 'Maximize');
-  await isAt(app, [0, 0, 1920, 1032], 'large');
+  const opened = async (...at) => {
+    await hand('press', ...at, 'right');
+    await hand('find', '^#32768', 'Close');
+    const lines = (await hand('list', '^#32768')).split(/\r?\n/).filter((line) => line.startsWith('MenuItem'));
+    return lines.map((line) => line.match(/"([A-Z][a-z]+)/)[1] + (line.endsWith('greyed') ? ' (no)' : '')).join(', ');
+  };
+  // What it offers fits the window, also after it was another size.
+  for (let time = 0; time < 2; time++) {
+    assert.equal(await opened(x + MIDDLE[0], y + MIDDLE[1]), 'Restore (no), Move, Size, Minimize, Maximize, Close');
+    screen('the menu of the window');
+    await hand('click', '^#32768', 'Maximize');
+    await isAt(app, [0, 0, 1920, 1032], 'large');
+    assert.equal(await opened(960, 16), 'Restore, Move (no), Size (no), Minimize, Maximize (no), Close');
+    await hand('click', '^#32768', 'Restore');
+    await isAt(app, PLACE, 'as before');
+  }
 });
 
 bar('the keys open the menu of the window too', async (app) => {

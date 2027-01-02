@@ -115,8 +115,7 @@ app('the right mouse button offers what belongs to text, and nothing else', asyn
   await app.js(`void getSelection().selectAllChildren(document.querySelector('b'))`);
   assert.match(await offered(app, 130, 110), /^copy (all|selectAll)$/);
   screen('the menu of a text');
-  await app.key('Down');
-  await app.key('Enter');
+  for (const key of ['Down', 'Down', 'Enter']) await app.key(key);
   await until('all of it', () => app.js(`getSelection().toString().trim() === 'read this'`));
 });
 
