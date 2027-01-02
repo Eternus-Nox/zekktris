@@ -5,7 +5,7 @@
 // Only for a computer that nobody needs afterwards, and as an administrator. It stops at once where somebody uses Zekktris.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { after, before, test } from 'node:test';
@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { forget, hand, screen, settings, startAt, until, wait } from './app.mjs';
 import { TASKBAR, at, home, html, keys, powershell, there } from './made-up.mjs';
 
-const { ZK_TODAY: TODAY, ZK_NEW: NEW, ZK_NEWER: NEWER, ZK_FEED: FEED, ZK_TESTED: TESTED, APPDATA, LOCALAPPDATA, SystemRoot } = process.env;
+const { ZK_TODAY: TODAY, ZK_NEW: NEW, ZK_NEWER: NEWER, ZK_FEED: FEED, ZK_TESTED: TESTED } = process.env;
+const { APPDATA, LOCALAPPDATA, ProgramFiles, SystemRoot } = process.env;
 const SEEN = process.env.ZK_SEEN ?? tmpdir();
 const PLACE = `${LOCALAPPDATA}\\Programs\\Zekktris`;
 const PROGRAM = `${PLACE}\\Zekktris.exe`;
@@ -22,7 +23,6 @@ const DATA = `${LOCALAPPDATA}\\com.zekktris.desktop`;
 /** Here a newer version waits until it is taken, and here the older updater and the installers leave what nobody needs. */
 const WAITS = `${DATA}\\update`, LEFT = `${LOCALAPPDATA}\\zekktris-desktop-updater`;
 const ENTRY = 'c066b0b5-61e5-5f1d-af63-a8bed8e4367e';
-const LINKS = [`Desktop\\Zekktris.lnk > ${PROGRAM}`, `Programs\\Zekktris.lnk > ${PROGRAM}`];
 const KEPT = 'what the website stores: ü';
 const TODAYS = /Electron/, OURS = /Edg\//;
 const logged = () => (existsSync(`${DATA}\\log.txt`) ? readFileSync(`${DATA}\\log.txt`, 'utf8') : '');
@@ -33,8 +33,8 @@ const started = () => [...logged().matchAll(/Zekktris ([\d.]+) starts/g)].at(-1)
 
 // ── What is on this computer ──
 
-/** What the whole system knows about Zekktris, wherever it stands. */
-const known = () => JSON.parse(powershell(`
+/** What the whole system knows about Zekktris, wherever it stands, and what lies in this folder. */
+const known = (folder = PLACE) => JSON.parse(powershell(`
   $uninstall = 'Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
   $entries = @("HKCU:\\Software\\$uninstall", "HKLM:\\Software\\$uninstall", "HKLM:\\Software\\WOW6432Node\\$uninstall" |
     ForEach-Object { Get-ItemProperty $_ -ErrorAction SilentlyContinue } | Where-Object { $_.DisplayName -like '*zekktris*' } |
@@ -43,14 +43,16 @@ const known = () => JSON.parse(powershell(`
   $links = @('Desktop', 'Programs', 'CommonDesktopDirectory', 'CommonPrograms' |
     ForEach-Object { Get-ChildItem ([Environment]::GetFolderPath($_)) -Recurse -Filter *zekktris*.lnk } |
     ForEach-Object { "$($_.Directory.Name)\\$($_.Name) > $($shell.CreateShortcut($_.FullName).TargetPath)" } | Sort-Object)
-  $version = if (Test-Path '${PROGRAM}') { (Get-Item '${PROGRAM}').VersionInfo.ProductVersion } else { '' }
-  $files = @(Get-ChildItem '${PLACE}' -ErrorAction SilentlyContinue | ForEach-Object Name)
+  $program = '${folder}\\Zekktris.exe'
+  $version = if (Test-Path $program) { (Get-Item $program).VersionInfo.ProductVersion } else { '' }
+  $files = @(Get-ChildItem '${folder}' -ErrorAction SilentlyContinue | ForEach-Object Name)
   @{ entries = $entries; links = $links; version = "$version"; files = $files } | ConvertTo-Json -Compress`));
 
-/** One app called Zekktris, and it is this one. */
-function only(is, version) {
+/** One app called Zekktris, and it is the one in this folder. */
+function only(version, folder = PLACE) {
+  const is = known(folder);
   assert.deepEqual(is.entries, [`${ENTRY} ${version}`]);
-  assert.deepEqual(is.links, LINKS);
+  assert.deepEqual(is.links, ['Desktop', 'Programs'].map((name) => `${name}\\Zekktris.lnk > ${folder}\\Zekktris.exe`));
   assert.ok(is.version.startsWith(version), is.version);
   assert.equal(is.files.includes('resources'), version.startsWith('1.'), `what the other app needs: ${is.files}`);
 }
@@ -89,15 +91,16 @@ async function end() {
   for (const late = Date.now() + 5_000; running().length && Date.now() < late; ) await wait(300);
   if (!running().length) return;
   await until('none runs', () => (powershell('Get-Process Zekktris* | Stop-Process -Force; exit 0'), !running().length), 30_000);
-  await hand('click', TASKBAR, ARROW).catch(() => {});
-  for (const window of [TASKBAR, 'Overflow']) await hand('sweep', window, ICON);
+  await hand('sweep', TASKBAR, ICON);
+  await behind().catch(() => {});
+  await hand('sweep', 'Overflow', '^');
   keys('{ESC}');
 }
 /** This version is there, and doesn't run. */
 async function has(version, installer) {
   await end();
   if (!known().version.startsWith(version)) await install(installer, '/S');
-  only(known(), version);
+  only(version);
 }
 
 // ── A website that signs somebody in once, and what it has for the apps ──
@@ -176,6 +179,8 @@ before(async () => {
   // Only the Windows of a server knows this command.
   powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force');
   await closeOthers();
+  nameless = (await behind()).filter(({ name }) => !name).length;
+  keys('{ESC}');
   hosts = readFileSync(HOSTS, 'utf8');
   writeFileSync(HOSTS, `${hosts}\r\n127.0.0.1 zekktris.com ${ELSEWHERE}\r\n`);
   powershell('ipconfig /flushdns | Out-Null');
@@ -257,28 +262,41 @@ async function film(name) {
 /** The button of a window in the taskbar has more words behind a line. */
 const ICON = '^Zekktris(?! -)';
 const ARROW = 'Hidden Icons|Chevron';
-/** Windows keeps a new icon behind its small arrow, and moves it there after a while. Gives the window that it is in. */
-async function icon() {
-  if (await there(TASKBAR, ICON)) return TASKBAR;
-  if (!(await there('Overflow', ICON))) await hand('click', TASKBAR, ARROW);
-  await hand('find', 'Overflow', ICON);
-  await wait(500);
-  return 'Overflow';
+const buttons = async (window) => [...(await hand('list', window)).matchAll(/^Button "(.*?)" \(.*?\) at ([-\d.,]+)/gm)].map(([, name, at]) => ({ name, at }));
+/** Windows keeps a new icon behind its small arrow, and moves it there after a while. The newest stands first. */
+async function behind() {
+  if (!(await there(TASKBAR, ARROW))) return [];
+  if (!/Overflow\w*\) at -?\d/.test(await hand('windows'))) {
+    await hand('click', TASKBAR, ARROW);
+    await hand('find', 'Overflow', '.');
+    await wait(500);
+  }
+  return buttons('Overflow');
 }
-/** How many of them there are, on both sides of the arrow. */
+const isOurs = ({ name }) => new RegExp(ICON).test(name);
+/** Windows 11 finds no name for that of the app of today. So each one without a name counts that wasn't there before. */
+let nameless = 0;
 async function icons() {
-  await icon();
-  let all = '';
-  for (const window of [TASKBAR, 'Overflow']) all += `${await hand('list', window)}\n`;
+  const beside = await buttons(TASKBAR), rest = await behind();
   keys('{ESC}');
-  return all.match(/^Button "Zekktris(?! -).*$/gm) ?? [];
+  return [...[...beside, ...rest].filter(isOurs), ...rest.filter(({ name }) => !name).slice(nameless)].map(({ name, at }) => `"${name}" at ${at}`);
+}
+/** Opens its menu. */
+async function rightClick() {
+  if (await there(TASKBAR, ICON)) return hand('click', TASKBAR, ICON, 'right');
+  const all = await behind();
+  if (all.some(isOurs)) return hand('click', 'Overflow', ICON, 'right');
+  console.log(`behind the arrow: ${all.map(({ name, at }) => `"${name}" at ${at}`).join(', ')}`);
+  assert.ok(all.length, 'there is an icon');
+  const [x, y, width, height] = all[0].at.split(',').map(Number);
+  return hand('press', Math.round(x + width / 2), Math.round(y + height / 2), 'right');
 }
 const MENUS = '^#32768|^Chrome_WidgetWin';
 /** By name, or by the keys that lead there: the app of today draws its menu itself, and Windows may not read it out. */
 const OPEN = ['^Open Zekktris$', '{DOWN}{ENTER}'], CHECK = ['^Check for updates', '{DOWN 3}{ENTER}'], QUIT = ['^Quit$', '{UP}{ENTER}'];
 async function choose([name, way]) {
   for (let time = 1; ; time++) {
-    await hand('click', await icon(), ICON, 'right');
+    await rightClick();
     if (await there(MENUS, name)) return hand('click', MENUS, name);
     if (time < 3) {
       keys('{ESC}{ESC}');
@@ -293,9 +311,9 @@ async function choose([name, way]) {
 const where = async () => new RegExp(`^${number()} \\w+ "At home" .* at (.*)$`, 'm').exec(await hand('windows'))?.[1].trim();
 
 /** One Zekktris is there and runs, in front of the others, and nothing of the update is left. */
-async function settled(version) {
+async function settled(version, folder) {
   await until('only the app runs', () => running().join() === 'Zekktris', 30_000);
-  only(known(), version);
+  only(version, folder);
   await noDialog();
   const program = `${number()}`;
   await until('it is in front', async () => (await hand('front')) === program);
@@ -316,7 +334,7 @@ const today = {};
 
 step('the app of today, while the new one is for nobody yet', async () => {
   await install(TODAY, '/S');
-  only(known(), '1.0.6');
+  only('1.0.6');
   mkdirSync(OLD_DATA, { recursive: true });
   writeFileSync(`${OLD_DATA}\\zekktris-desktop.json`, JSON.stringify({ closeToTray: true, windowBounds: { x: 40, y: 40, width: 1000, height: 600 } }));
   release('2.0.0', 0, NEW);
@@ -348,7 +366,7 @@ step('the app of today, while the new one is for nobody yet', async () => {
   assert.deepEqual(wants(/exe/), [], 'nothing was loaded');
   await choose(QUIT);
   await until('it has ended', () => !running().length, 30_000);
-  only(known(), '1.0.6');
+  only('1.0.6');
 });
 
 step('it finds the new one by itself, and after "Restart now" that one runs', async () => {
@@ -382,11 +400,15 @@ step('after "Later" and "Quit" the next start is the new one', async () => {
   await noDialog();
   assert.ok(running().length > 1, 'it goes on');
   const shown = await film('the app of today quits');
-  await choose(QUIT);
-  const quit = Date.now();
-  await until('it has ended, and its installer too', () => !running().length && known().version.startsWith('2.0.0'), 90_000);
-  await shown(quit);
-  only(known(), '2.0.0');
+  let quit = Date.now();
+  try {
+    await choose(QUIT);
+    quit = Date.now();
+    await until('it has ended, and its installer too', () => !running().length && known().version.startsWith('2.0.0'), 90_000);
+  } finally {
+    await shown(quit);
+  }
+  only('2.0.0');
   const next = opened();
   await doubleClick();
   signedIn(await next, OURS);
@@ -452,7 +474,8 @@ step('with nothing newer it says so as the app of today', async () => {
     const told = await dialog();
     screen(`this one with nothing newer, ${theme}`);
     console.log(`this one, with nothing newer: ${told.join(' | ')}`);
-    assert.deepEqual(told, today.newest);
+    // Only its title is another one. That of the app of today has the name that it has for programmers.
+    assert.deepEqual(told, today.newest.map((line) => line.replace('zekktris-desktop', 'Zekktris')));
     await press('OK');
   }
 });
@@ -464,7 +487,7 @@ step('after "Later" and "Quit" its next start is the next version, before there 
   await press('Later');
   await choose(QUIT);
   await until('it has ended', () => !running().length, 15_000);
-  only(known(), '2.0.0');
+  only('2.0.0');
   const next = opened();
   await doubleClick();
   const began = Date.now();
@@ -548,23 +571,33 @@ step('nobody hears of it who has not asked', async () => {
 
 // ── In the middle of it ──
 
+/** When the program that is there was made. 0: there is none. */
+const made = () => {
+  try {
+    return statSync(PROGRAM).mtimeMs;
+  } catch {
+    return 0;
+  }
+};
 /** How far it is: 1, it begins. 2, the old one has ended. 3, its program is gone. 4, the new program is there. */
-function far(old, before) {
-  if (before > 2) return existsSync(PROGRAM) ? 4 : 3;
-  if (!existsSync(PROGRAM)) return 3;
+function far(old, first) {
+  const now = made();
+  if (now !== first) return now ? 4 : 3;
   // It counts before it begins.
   return lives(old) ? Number(/"times": [1-9]/.test(readFileSync(SETTINGS, 'utf8'))) : 2;
 }
+/** To this moment, or to the next one: there may be no time without a program. */
 async function comesTo(moment, old) {
+  const first = made();
   let is = 0;
   for (const late = Date.now() + 60_000; is < moment; await wait(1)) {
-    is = far(old, is);
+    is = far(old, first);
     assert.ok(Date.now() < late, `it only came to ${is}`);
   }
   return is;
 }
 
-for (const [moment, name] of [[1, 'just begins'], [2, 'has ended the old one'], [3, 'has no program for a moment'], [4, 'has the new program in its place']]) {
+for (const [moment, name] of [[1, 'just begins'], [2, 'has ended the old one'], [3, 'exchanges the program'], [4, 'has exchanged it']]) {
   step(`a click on a link while it ${name}`, async () => {
     await asks();
     const link = `/invite/moment-${moment}`, old = number(), before = found.length;
@@ -620,7 +653,7 @@ step('Windows ends while it is being loaded, and while the question is open', as
   start();
   await dialog(60);
   await shutsDown();
-  only(known(), '2.0.0');
+  only('2.0.0');
   const next = opened();
   await doubleClick();
   const is = await next;
@@ -656,8 +689,50 @@ step('not taken: the disk is full', async () => {
   } finally {
     await end();
     powershell(`Remove-Item Z:\\full; (Get-Item '${DATA}').Delete(); robocopy Z:\\data '${DATA}' /E /MOVE /R:10 /W:1 | Out-Null; exit 0`);
-    diskpart(`select vdisk file="${disk}"`, 'detach vdisk');
+    try {
+      diskpart(`select vdisk file="${disk}"`, 'detach vdisk');
+    } catch {
+      // Windows may still look at it. It is empty, and nobody needs this computer afterwards.
+    }
   }
+});
+
+// Then it lies in another folder, and Windows asks for an administrator before it is replaced. At GitHub everybody is one,
+// and nobody is asked.
+step('there for everybody, it is replaced after "Restart now" only, and stays there for everybody', async () => {
+  const folder = `${ProgramFiles}\\Zekktris`;
+  await end();
+  // It copies itself away, and that copy does the work.
+  await install(`${PLACE}\\Uninstall Zekktris.exe`, '/S');
+  await until('it is gone', () => !existsSync(PLACE), 60_000);
+  await install(TODAY, '/S', '/allusers');
+  only('1.0.6', folder);
+  release('2.0.0', 100, NEW);
+  await doubleClick();
+  await dialog(60);
+  let next = opened();
+  await press('Restart now');
+  signedIn(await next, OURS);
+  await settled('2.0.0', folder);
+
+  await end();
+  release('2.0.1', 100, NEWER);
+  await doubleClick();
+  await dialog(60);
+  await press('Later');
+  await choose(QUIT);
+  await until('it has ended', () => !running().length, 15_000);
+  next = opened();
+  await doubleClick();
+  assert.equal((await next).by, '2.0.0', 'nobody has said yes');
+  await dialog(60);
+  next = opened();
+  await press('Restart now');
+  const clicked = Date.now(), is = await next;
+  console.log(`there for everybody, the next one shows its page ${Date.now() - clicked} ms after the click`);
+  signedIn(is, OURS);
+  assert.equal(is.by, '2.0.1');
+  await settled('2.0.1', folder);
 });
 
 // ── By itself ──
@@ -760,6 +835,6 @@ step('closed for a real hour, it takes the next one by itself and stays closed',
   screen('the next one an hour later');
   await noDialog();
   assert.equal(await where(), undefined, 'its window stays closed');
-  only(known(), '2.0.1');
+  only('2.0.1');
   assert.equal((await icons()).length, 1);
 }, { hour: true });

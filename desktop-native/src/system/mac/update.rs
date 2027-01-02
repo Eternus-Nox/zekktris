@@ -84,6 +84,11 @@ pub fn is_being_replaced() -> bool {
     false
 }
 
+/// Whether the system asks for an administrator before this program can be replaced. A Mac doesn't: there `take` fails.
+pub fn is_guarded() -> bool {
+    false
+}
+
 /// Deletes what an update has left. At the start, when the program that ran before has ended.
 pub fn tidy() {
     let _ = place().and_then(|app| fs::remove_dir_all(beside(&app)));

@@ -339,9 +339,12 @@ impl State {
         state
     }
 
-    /// The app keeps itself new. `kept`: the version that waits since an earlier run.
-    pub fn with_updates(mut self, own: Version, kept: Option<Offer>) -> State {
-        self.updating = Some(Updating::new(own, self.settings.update, kept));
+    /// The app keeps itself new. `kept`: the version that waits since an earlier run. `guarded`: only an administrator may
+    /// replace this one.
+    pub fn with_updates(mut self, own: Version, kept: Option<Offer>, guarded: bool) -> State {
+        let mut updating = Updating::new(own, self.settings.update, kept);
+        updating.guarded = guarded;
+        self.updating = Some(updating);
         self
     }
 
@@ -568,9 +571,10 @@ impl State {
         if self.shown || manner == Manner::Question { vec![order] } else { vec![Do::Show, order] }
     }
 
-    /// When the app starts again for a newer engine. A newer version of the app that waits does that anyway.
+    /// When the app starts again for a newer engine. A newer version of the app that waits for the same moment does that
+    /// anyway.
     fn engine_at(&self) -> Option<Ms> {
-        let waits = self.updating.as_ref().is_some_and(|updating| matches!(updating.entry(), when::Entry::StartAgain(_)));
+        let waits = self.updating.as_ref().is_some_and(|updating| updating.waits_for_a_moment() || updating.takes_over());
         self.unused_since.filter(|_| self.new_engine && !waits).map(|since| since + when::UNUSED)
     }
 
@@ -1391,7 +1395,7 @@ mod tests {
 
     /// 2.0.1 waits since an earlier run.
     fn with_one_waiting(start: Start) -> State {
-        let mut app = State::new(settings(), start).with_updates(own(), Some(made_up("2.0.1", 100)));
+        let mut app = State::new(settings(), start).with_updates(own(), Some(made_up("2.0.1", 100)), false);
         app.read_at = Ms::MAX;
         in_manner(Manner::Menu, app)
     }
@@ -1408,7 +1412,7 @@ mod tests {
 
     /// The same as `running`, but it keeps itself new, and has just looked.
     fn up_to_date() -> State {
-        let mut app = in_manner(Manner::Menu, running().with_updates(own(), None));
+        let mut app = in_manner(Manner::Menu, running().with_updates(own(), None, false));
         assert_eq!(app.step(Event::Time, app.wake_at())[0], Do::LookForUpdate);
         app.step(updates(when::Event::Found(Ok(None))), 0);
         app
@@ -1565,7 +1569,7 @@ mod tests {
         let mut settings = settings();
         settings.update.tried = Version::read("2.0.1").unwrap();
         settings.update.times = 3;
-        let mut app = in_manner(Manner::Menu, State::new(settings, Start::default()).with_updates(own(), None));
+        let mut app = in_manner(Manner::Menu, State::new(settings, Start::default()).with_updates(own(), None, false));
         let todo = app.step(Event::Ready(vec![SCREEN]), 0);
         assert_eq!(update_entry(&todo), Some("Get version 2.0.1 from zekktris.com…"));
         assert_eq!(app.step(Event::Chosen(Choice::Update), 0), [Do::Outside(DOWNLOADS.into())]);
@@ -1634,12 +1638,21 @@ mod tests {
 
     #[test]
     fn a_newer_version_of_the_app_brings_the_newer_engine_along() {
-        let mut app = one_waits();
-        app.step(says(FromPage::NewEngine), 0);
-        app.step(Event::Window(Window::Shown(false)), 0);
-        app.step(Event::Window(Window::Closed(true)), 0);
-        app.step(is(LEFT_ALONE, false), 0);
+        let out_of_use = |guarded| {
+            let mut app = one_waits();
+            app.updating.as_mut().unwrap().guarded = guarded;
+            app.step(says(FromPage::NewEngine), 0);
+            app.step(Event::Window(Window::Shown(false)), 0);
+            app.step(Event::Window(Window::Closed(true)), 0);
+            app.step(is(LEFT_ALONE, false), 0);
+            app
+        };
+        let mut app = out_of_use(false);
         assert_eq!(app.step(Event::Time, when::UNUSED), take());
+        // It is at it, and that takes a moment.
+        assert_eq!(app.step(Event::Time, when::UNUSED + 1), []);
+        // That one waits for somebody who says yes.
+        assert_eq!(out_of_use(true).step(Event::Time, when::UNUSED), [Do::Save, Do::StartAgain { hidden: true }]);
     }
 
     // ── The menus ──

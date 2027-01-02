@@ -1,6 +1,6 @@
 //! A newer version on Windows: how somebody hears of it, how it comes here, and how it takes the place of the app that runs.
 
-use super::{BAR, aside, asked, before_this_one, close, last_address, parts, question_is_there, split, status, unless_empty};
+use super::{BAR, aside, asked, before_this_one, close, last_address, parts, question_is_there, registry, split, status, unless_empty, with_com};
 use std::ffi::c_void;
 use std::io::{self, Write};
 use std::process::Command;
@@ -12,7 +12,8 @@ use url::Url;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 use zekktris_desktop::config::Colour;
 use zekktris_desktop::update::Version;
@@ -114,8 +115,32 @@ pub fn fetch(address: &str, to: &Path, size: u64) -> io::Result<()> {
 /// Starts the installer and leaves the rest to it. It waits until this program has ended, exchanges everything, and
 /// starts the new one with `--updated`.
 pub fn take(installer: &Path, _: Version) -> io::Result<()> {
+    const HOW: [&str; 3] = ["--updated", "/S", "--force-run"];
+    if is_guarded() {
+        as_administrator(installer, &HOW.join(" "))?;
+    } else {
+        Command::new(installer).args(HOW).spawn()?;
+    }
     let_the_next_come_forward();
-    Command::new(installer).args(["--updated", "/S", "--force-run"]).spawn().map(drop)
+    Ok(())
+}
+
+/// Whether the app is there for everybody on this computer. Then Windows asks for an administrator before it can be
+/// replaced. The installer writes down where it is.
+pub fn is_guarded() -> bool {
+    let place = registry::text(registry::HKEY_LOCAL_MACHINE, r"Software\c066b0b5-61e5-5f1d-af63-a8bed8e4367e", "InstallLocation");
+    place.zip(env::current_exe().ok()).is_some_and(|(place, program)| program.starts_with(place))
+}
+
+/// Starts this program when an administrator has said yes. The app is still there meanwhile, and goes on if they don't.
+fn as_administrator(program: &Path, how: &str) -> io::Result<()> {
+    let (program, how) = (HSTRING::from(program), HSTRING::from(how));
+    with_com(|| {
+        // SAFETY: both texts live until the call is over.
+        let it = unsafe { ShellExecuteW(None, w!("runas"), &program, &how, None, SW_SHOWNORMAL) };
+        // Up to this number it is an error.
+        if it.0 as usize > 32 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    })
 }
 
 /// Somebody has just clicked on something here, or on this program. So the one that takes its place may come to the front

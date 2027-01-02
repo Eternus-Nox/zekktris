@@ -101,7 +101,8 @@ would have two apps called Zekktris then. Nothing is signed, and Windows says so
 The app finds newer versions of itself beside its download (`src/update`). It looks a few seconds after its start and then
 every six hours, fetches what is new, and waits for a good moment: somebody agrees, the app has been out of use for an
 hour, or it starts anew. How somebody hears of it is another thing on each system (`Manner` in `src/update/when.rs`): on the
-Mac the menu says so, and elsewhere a question comes up, with the words of the Electron app that people had before.
+Mac the menu says so, and elsewhere a question comes up, with the words of the Electron app that people had before. Where
+the app is there for everybody on a Windows computer, an administrator has to allow it. Then it only happens after a yes.
 
 It counts because it comes from the address in `Source::ours`, over https, as in the Electron app. The file that says so has
 to lie there itself: when the server leads to another address, it doesn't count. **Whoever may write there can give everybody

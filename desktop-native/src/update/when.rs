@@ -1,7 +1,8 @@
 //! When the app looks for a newer version, and when that one takes its place.
 //!
 //! It disturbs nobody. It looks and fetches behind everything else, and then it waits: until somebody says so, until the
-//! app has been out of use for an hour, or until the next start, before there is a window.
+//! app has been out of use for an hour, or until the next start, before there is a window. Where the system asks for an
+//! administrator first, only the word of somebody counts.
 //!
 //! Whatever goes wrong with a version, the next look begins from the start with it. After three times it is left to
 //! the person.
@@ -153,6 +154,9 @@ enum Stage {
 pub struct Updating {
     own: Version,
     pub manner: Manner,
+    /// Only an administrator may replace this program, and the system asks for one. Who hasn't just said yes wouldn't know
+    /// what that is about.
+    pub guarded: bool,
     pub memory: Memory,
     drawn: u8,
     stage: Stage,
@@ -169,7 +173,18 @@ impl Updating {
     pub fn new(own: Version, mut memory: Memory, kept: Option<Offer>) -> Updating {
         let drawn = *memory.drawn.get_or_insert_with(draw);
         let stage = kept.filter(|offer| memory.failures(offer.version) < ENOUGH).map_or(Stage::Rests, Stage::Has);
-        Updating { own, manner: OURS, memory, drawn, stage, asked: false, window_at: None, look_at: FIRST, unused_since: None }
+        Updating {
+            own,
+            manner: OURS,
+            guarded: false,
+            memory,
+            drawn,
+            stage,
+            asked: false,
+            window_at: None,
+            look_at: FIRST,
+            unused_since: None,
+        }
     }
 
     pub fn wake_at(&self) -> Option<Ms> {
@@ -183,7 +198,12 @@ impl Updating {
 
     /// When the one that is here is taken without a word.
     fn take_at(&self) -> Option<Ms> {
-        self.unused_since.filter(|_| matches!(self.stage, Stage::Has(_))).map(|since| since + UNUSED)
+        self.unused_since.filter(|_| self.waits_for_a_moment()).map(|since| since + UNUSED)
+    }
+
+    /// One is here, and will be taken without a word.
+    pub fn waits_for_a_moment(&self) -> bool {
+        !self.guarded && matches!(self.stage, Stage::Has(_))
     }
 
     /// Another version is just taking this one's place.
@@ -247,7 +267,7 @@ impl Updating {
     fn starts(&mut self, now: Ms) -> Vec<Do> {
         self.window_at = Some(now + PATIENCE);
         match &self.stage {
-            Stage::Has(offer) if self.memory.failures(offer.version) == 0 => self.look(),
+            Stage::Has(offer) if !self.guarded && self.memory.failures(offer.version) == 0 => self.look(),
             _ => vec![],
         }
     }
@@ -717,6 +737,21 @@ mod tests {
         let mut app = Updating { manner: Manner::Question, ..with(Memory::default(), Some(made_up("2.0.1", 100))) };
         assert_eq!(app.step(Event::Starts, 0), [Do::Look]);
         assert_eq!(app.step(found("2.0.1", 100), 200), take(false));
+    }
+
+    #[test]
+    fn where_only_an_administrator_may_it_waits_for_a_yes() {
+        let mut app = with(Memory::default(), Some(made_up("2.0.1", 100)));
+        (app.manner, app.guarded) = (Manner::Question, true);
+        assert_eq!(app.step(Event::Starts, 0), [Do::Begin]);
+        app.step(Event::Unused(true), 0);
+        assert_eq!(app.step(Event::Time, FIRST), [Do::Look]);
+        // Somebody finds the question when they come back, however long that takes.
+        assert_eq!(app.step(found("2.0.1", 100), FIRST), [Do::Ask(version("2.0.1"))]);
+        assert_eq!((app.step(Event::Time, 2 * HOUR), app.wake_at()), (vec![], Some(FIRST + EVERY)));
+        assert_eq!(app.step(Event::Agreed, 3 * HOUR), take(true));
+        // The administrator said no.
+        assert_eq!(app.step(Event::Failed, 3 * HOUR), [Do::Tell(Told::Failed(version("2.0.1")))]);
     }
 
     #[test]

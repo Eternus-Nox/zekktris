@@ -45,7 +45,7 @@ pub use notes::Notes;
 pub use pictures::show_icons;
 pub use zekktris_desktop::once::Socket as Door;
 use zekktris_desktop::server::{LONGEST_REPLY, NoReply, Reply};
-pub use update::{ask_to_update, fetch, is_being_replaced, say_about_updates, take, tidy};
+pub use update::{ask_to_update, fetch, is_being_replaced, is_guarded, say_about_updates, take, tidy};
 
 /// The id macOS knows this program by. Everything that is stored lies under it. Outside a bundle there is none, and
 /// then it is the one of the tests: nobody's real settings are touched by accident.

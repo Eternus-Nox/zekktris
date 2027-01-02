@@ -76,7 +76,7 @@ fn main() {
 
     let mut state = State::new(settings, start);
     if !source.place.is_empty() {
-        state = state.with_updates(own, kept);
+        state = state.with_updates(own, kept, system::is_guarded());
     }
     let mut program = Program::new(state, folder, tell, source, is_given("--devtools"));
     events.run(move |event, target, flow| {

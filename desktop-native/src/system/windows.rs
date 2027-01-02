@@ -74,7 +74,7 @@ pub use login::{start_at_login, started_at_login, starts_at_login};
 pub use notes::Notes;
 pub use taskbar::{ask_for_a_look, show_icons, show_unread};
 pub use tray::Tray;
-pub use update::{ask_to_update, fetch, is_being_replaced, say_about_updates, take, tidy};
+pub use update::{ask_to_update, fetch, is_being_replaced, is_guarded, say_about_updates, take, tidy};
 
 /// The id Windows knows this program by. Everything that is stored lies under it. Only a finished build has the real
 /// one: nobody's real settings are touched by accident.
