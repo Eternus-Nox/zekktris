@@ -24,8 +24,13 @@ android {
     }
 
     buildTypes {
+        // What people get. A debug build lets anybody with a cable and the open
+        // phone copy the app's files out, and Android runs it slower.
         release {
             isMinifyEnabled = false
+            // The key every version so far was signed with: with another one
+            // nobody could install it over the app they have.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
@@ -42,6 +47,12 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    // A release build would otherwise run Android's "lint", which this project
+    // has never used and which fetches itself from the internet.
+    lint {
+        checkReleaseBuilds = false
     }
 
     // Kotlin sources live under src/main/kotlin (JVM unit tests: src/test/kotlin).
