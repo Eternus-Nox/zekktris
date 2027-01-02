@@ -13,7 +13,7 @@ settings:
     # Keep in sync with Info.plist CFBundleShortVersionString / pbxproj
     # MARKETING_VERSION so a future `xcodegen generate` doesn't regress the
     # shipping version. Bump all three together on release.
-    MARKETING_VERSION: "5.0"
+    MARKETING_VERSION: "6.0"
     # THE build number, for every target: each one's CFBundleVersion is
     # "$(CURRENT_PROJECT_VERSION)", so they can't drift apart (App Store
     # Connect rejects an extension whose build differs from its app's). Bump
@@ -82,7 +82,7 @@ targets:
       path: Zekktris/Info.plist
       properties:
         CFBundleDisplayName: Zekktris
-        CFBundleShortVersionString: "5.0"
+        CFBundleShortVersionString: "6.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UIApplicationSceneManifest:
@@ -236,7 +236,7 @@ targets:
       properties:
         CFBundleDisplayName: Zekktris
         # MUST match the app's version/build or App Store upload is rejected.
-        CFBundleShortVersionString: "5.0"
+        CFBundleShortVersionString: "6.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
@@ -294,7 +294,7 @@ targets:
         # MUST match the app's version/build or App Store upload is rejected
         # (ITMS). Bump alongside the app's CFBundleShortVersionString / the
         # MARKETING_VERSION + CURRENT_PROJECT_VERSION base settings.
-        CFBundleShortVersionString: "5.0"
+        CFBundleShortVersionString: "6.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
@@ -338,7 +338,7 @@ targets:
       path: ZekktrisWidgets/Info.plist
       properties:
         CFBundleDisplayName: Zekktris
-        CFBundleShortVersionString: "5.0"
+        CFBundleShortVersionString: "6.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
@@ -408,7 +408,7 @@ targets:
       path: ZekktrisWatch/Info.plist
       properties:
         CFBundleDisplayName: Zekktris
-        CFBundleShortVersionString: "5.0"
+        CFBundleShortVersionString: "6.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         WKApplication: true
         # Ties this watch app to the iOS app so it installs alongside it.
@@ -511,7 +511,7 @@ targets:
       path: ZekktrisWatchWidgets/Info.plist
       properties:
         CFBundleDisplayName: Zekktris
-        CFBundleShortVersionString: "5.0"
+        CFBundleShortVersionString: "6.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
@@ -554,7 +554,7 @@ targets:
       path: ZekktrisWatchIntents/Info.plist
       properties:
         CFBundleDisplayName: Zekktris
-        CFBundleShortVersionString: "5.0"
+        CFBundleShortVersionString: "6.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.intents-service
@@ -605,7 +605,7 @@ targets:
       properties:
         CFBundleDisplayName: Zekktris
         # MUST match the app's version/build or App Store upload is rejected.
-        CFBundleShortVersionString: "5.0"
+        CFBundleShortVersionString: "6.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.intents-service
@@ -653,7 +653,7 @@ targets:
       path: ZekktrisWatchAppIntents/Info.plist
       properties:
         CFBundleDisplayName: Zekktris
-        CFBundleShortVersionString: "5.0"
+        CFBundleShortVersionString: "6.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         EXAppExtensionAttributes:
           EXExtensionPointIdentifier: com.apple.appintents-extension
