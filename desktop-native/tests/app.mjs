@@ -16,10 +16,10 @@ const WITHOUT_KEYCHAIN = '(version 1)(allow default)(deny mach-lookup (global-na
 
 export const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
-/** Asks again and again until the answer is something. */
+/** Asks again and again until the answer is something. A page that has just gone never answers. */
 export async function until(what, look, ms = 15_000) {
   for (const end = Date.now() + ms; ; await wait(100)) {
-    const it = await Promise.resolve().then(look).catch(() => undefined);
+    const it = await Promise.race([Promise.resolve().then(look).catch(() => undefined), wait(5_000)]);
     if (it) return it;
     if (Date.now() > end) throw new Error(`it never came to this: ${what}`);
   }
@@ -82,7 +82,12 @@ export function start(...given) {
   app.js = (js) => tell({ js });
   app.servers = (js) => tell({ js, in: 'servers' });
   app.look = () => tell({ do: 'look' });
-  app.press = (button) => tell({ press: button });
+  /** On Windows a dialog that is just coming up may not hear it, so somebody presses until it is gone. */
+  app.press = async (button) => {
+    if (!WINDOWS) return tell({ press: button });
+    await until(`the button ${button}`, () => tell({ press: button }));
+    return until(`the end of ${button}`, async () => (await wait(200), !(await tell({ press: button }))));
+  };
   app.write = (text) => tell({ write: text });
   app.link = (link) => tell({ link });
   /** A real click and a real key, unlike what a script in the page can make up. */

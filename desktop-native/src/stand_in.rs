@@ -109,7 +109,9 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
     };
     let (main, servers) = program.parts();
     let Some(main) = main else { return say(json!({ "id": id, "bad": "there is no window yet" })) };
-    system::stand_in::say_in_front(&main.window);
+    // On Windows one of them really is.
+    let front = servers.filter(|_| cfg!(windows)).map_or(&main.window, |servers| &servers.window);
+    system::stand_in::say_in_front(front);
     // On Windows that took the keyboard along, and a question may have it by now.
     if cfg!(not(windows)) {
         main.page.focus();

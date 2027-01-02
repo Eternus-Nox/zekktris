@@ -202,7 +202,7 @@ thread_local! {
 }
 
 /// Runs `work` on a thread of its own and hands the answer to `done` on this one, which has to be the main thread.
-fn aside<A: Send + 'static>(work: impl FnOnce() -> A + Send + 'static, done: impl FnOnce(A) + 'static) {
+pub fn aside<A: Send + 'static>(work: impl FnOnce() -> A + Send + 'static, done: impl FnOnce(A) + 'static) {
     static SO_FAR: AtomicUsize = AtomicUsize::new(0);
     let id = SO_FAR.fetch_add(1, Ordering::Relaxed);
     let (send, answer) = mpsc::channel();

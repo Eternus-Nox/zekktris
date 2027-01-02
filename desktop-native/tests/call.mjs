@@ -16,8 +16,8 @@ import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
-import { settings, start, until, wait } from './app.mjs';
+import { after, afterEach, before, test } from 'node:test';
+import { screen, settings, start, until, wait } from './app.mjs';
 
 const { ZK_SERVER: SERVER, ZK_APP: IN_APP, ZK_CHROME: IN_CHROME, ZK_CODE, ZK_TRACKS } = process.env;
 const password = readFileSync(process.env.ZK_PASSWORD, 'utf8').trim();
@@ -151,6 +151,8 @@ after(async () => {
   await browser?.close();
   rmSync(scratch, { recursive: true });
 });
+
+afterEach((t) => screen(`call ${t.name}`));
 
 test('whoever signed in once stays signed in after a new start', { timeout: 90_000 }, async () => {
   await until('the website', () => js(app, `document.readyState === 'complete'`));

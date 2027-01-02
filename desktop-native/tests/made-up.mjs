@@ -13,7 +13,7 @@ import { WINDOWS, forget, screen, settings, start, until } from './app.mjs';
 export async function server(host = '127.0.0.1') {
   const it = { asked: [], pages: {}, open: new Set() };
   const http = createServer((request, answer) => {
-    it.asked.push({ path: request.url, cookie: request.headers.cookie ?? '', agent: request.headers['user-agent'] });
+    it.asked.push({ path: request.url, headers: request.headers, cookie: request.headers.cookie ?? '', agent: request.headers['user-agent'] });
     const page = it.pages[request.url.split('?')[0]] ?? it.pages['*'];
     if (page) return page(request, answer);
     if (request.url === '/api/v1/instance/info') return json(answer, { software: 'zekktris' });
@@ -80,6 +80,7 @@ export function app(name, run, { given = [], of = {}, first } = {}) {
       good++;
     } catch (error) {
       bad++;
+      console.log(`"${name}":\n${app.orders.map((order) => order.slice(0, 150)).join('\n')}`);
       error.message += `\n${app.orders.slice(-12).join('\n')}\n${app.complaints}`;
       screen(`failed ${name}`);
       throw error;
@@ -104,6 +105,8 @@ export const powershell = (command) => execFileSync('powershell', ['-NoProfile',
 export async function crash(app) {
   const { process: page } = await app.look();
   if (!WINDOWS) return process.kill(page, 'SIGKILL');
-  // There the app knows only the browser.
-  powershell(`Get-CimInstance Win32_Process -Filter "ParentProcessId=${page}" | Where-Object CommandLine -like '*--type=renderer*' | ForEach-Object { Stop-Process -Force $_.ProcessId }`);
+  // There the app knows only the browser, which has one for the page and one in reserve. Both at once: otherwise the page
+  // would be in the second one by the time that ends.
+  const all = powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${page}" | Where-Object CommandLine -like '*--type=renderer*').ProcessId`);
+  for (const one of all.split(/\s+/)) process.kill(Number(one));
 }

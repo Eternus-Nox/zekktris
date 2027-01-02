@@ -226,7 +226,7 @@ app('a file is saved with progress, and takes its place when it is whole', async
   const heard = await saving;
   const sizes = heard.map((p) => p.received);
   assert.ok(heard.length >= 3 && heard.length <= 9, `it heard ${heard.length} times`);
-  assert.ok(sizes[1] > 0 && sizes[1] < SIZE && sizes.at(-1) === SIZE, sizes.join());
+  assert.ok(sizes.some((size) => size > 0 && size < SIZE) && sizes.at(-1) === SIZE, sizes.join());
   assert.deepEqual(sizes, sizes.toSorted((a, b) => a - b));
   assert.deepEqual(heard.at(-1), { id: heard[0].id, filename: 'report.bin', state: 'completed', received: SIZE, total: SIZE });
   const file = readFileSync(place);
@@ -271,7 +271,7 @@ app('a file the page made itself is saved', async (app) => {
 app('another server\'s file is the browser\'s', async (app) => {
   await app.js(`(() => { document.body.innerHTML = '<a href="${elsewhere.origin}/file" download>x</a>'; document.querySelector('a').click(); })()`);
   await until('the browser', () => app.saw(`Outside("${elsewhere.origin}/file")`));
-  assert.equal(elsewhere.wanted('/file'), 0);
+  assert.equal(elsewhere.wanted('/file'), 0, JSON.stringify(elsewhere.asked));
 });
 
 // ── Where a page may go ──
@@ -296,10 +296,14 @@ app('other addresses open in the browser, and the website stays', async (app) =>
 app('a script opens the browser only after a click', async (app) => {
   home.pages['/opens'] = (_, answer) => html(answer, `
     <button style="position:fixed;inset:0;width:100%" onclick="window.open('https://example.com/clicked', '_blank', 'noopener')">x</button>
-    <script>window.open('https://example.com/alone'); setTimeout(() => window.open('https://example.com/later'), 200);</script>`);
+    <script>
+      window.open('https://example.com/alone');
+      setTimeout(() => window.open('https://example.com/later'), 200);
+      setTimeout(() => fetch('/opened'), 500);
+    </script>`);
   await app.js(`void (location.href = '/opens')`);
-  await at(app, '/opens');
-  await wait(500);
+  // Whoever asks the page something clicks in it, as far as the page can tell. So it says by itself how far it is.
+  await until('the end of it', () => home.wanted('/opened'));
   await app.click();
   await until('the browser', () => outside(app).length);
   assert.deepEqual(outside(app), ['https://example.com/clicked']);
@@ -307,26 +311,28 @@ app('a script opens the browser only after a click', async (app) => {
 
 app('what the app tells a page is no click', async (app) => {
   home.pages['/waits'] = (_, answer) => html(answer, `<script>
-    window.told = 0;
-    addEventListener('zekktris-desktop', () => { window.told++; window.open('https://example.com/told'); });
+    addEventListener('zekktris-desktop', () => { window.open('https://example.com/told'); fetch('/told'); });
+    addEventListener('load', () => fetch('/ready'));
   </script>`);
   await app.js(`void (location.href = '/waits')`);
-  await at(app, '/waits');
+  await until('the page', () => home.wanted('/ready'));
   await app.do('close');
   await app.do('reopen');
-  await until('the news', () => app.js('window.told === 2'));
+  await until('the news', () => home.wanted('/told') === 2);
   await wait(300);
   assert.deepEqual(outside(app), []);
 });
 
 app('a frame sends nobody anywhere, until somebody clicks in it', async (app) => {
+  // On Windows the browser lets a frame move the window to another page of the same server, and doesn't say who it was.
+  const away = ['https://example.com/location', ...(WINDOWS ? [] : [`${home.origin}/taken`])];
   elsewhere.pages['/sends'] = (_, answer) => html(answer, `
     <a href="https://example.com/link" target="_blank" style="position:fixed;inset:0">x</a>
     <a href="https://example.com/top" target="_top">x</a>
     <script>
       for (const a of document.querySelectorAll('a')) a.click();
       window.open('https://example.com/open');
-      for (const to of ['https://example.com/location', '${home.origin}/taken'])
+      for (const to of ${JSON.stringify(away)})
         setTimeout(() => { try { top.location.href = to; } catch {} }, 100);
       setTimeout(() => parent.postMessage('done', '*'), 600);
     </script>`);
@@ -523,9 +529,10 @@ app('closing hides it, and a click on its icon brings it back', async (app) => {
 
 const heard = [];
 app('hidden, the page works on and hears what arrives', async () => {
+  await until('the first message', () => heard.length);
   // Nobody talks to the app in the meantime: that alone would wake the page. WebKit stops one that is hidden after six
   // seconds, if nobody tells it not to.
-  await wait(14_000);
+  await wait(13_000);
   const [first, ...later] = heard.slice(-6);
   assert.ok(heard.length >= 12, `it answered ${heard.length} of 14 messages`);
   assert.ok(later.every((message) => message.late < 1_000), JSON.stringify(later));

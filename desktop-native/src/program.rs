@@ -114,7 +114,7 @@ impl Program {
             Do::Open(address) if !crate::stand_in::is_here(&address) => {}
             Do::Open(address) => self.page(|page| page.open(&address)),
             Do::Notice(html) => self.page(|page| page.notice(&html)),
-            Do::Tell(word) => self.page(|page| page.run(&word.script())),
+            Do::Tell(word) => self.page(|page| page.tell(&word)),
             Do::Reload => self.page(Page::reload),
             Do::EndPage => self.page(Page::end),
             Do::LookAtDownloads => self.page(Page::look_at_downloads),

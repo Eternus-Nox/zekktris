@@ -70,8 +70,8 @@ pub enum Word {
 }
 
 impl Word {
-    /// The script that tells it. `page.js` listens.
-    pub fn script(&self) -> String {
+    /// What `page.js` hears of it.
+    pub fn news(&self) -> Value {
         let (word, value) = match self {
             Word::OnScreen { is, now } => (if *now { "onScreen now" } else { "onScreen" }, json!(is)),
             Word::Idle { is, now } => (if *now { "idle now" } else { "idle" }, json!(is)),
@@ -83,7 +83,12 @@ impl Word {
             }
             Word::Go(route) => ("go", json!(route)),
         };
-        event(json!({ "word": word, "value": value }))
+        json!({ "word": word, "value": value })
+    }
+
+    /// The script that tells it.
+    pub fn script(&self) -> String {
+        event(self.news())
     }
 }
 

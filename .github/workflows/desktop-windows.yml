@@ -80,7 +80,7 @@ jobs:
         timeout-minutes: 15
         run: node --test --test-reporter=spec tests/window.mjs
 
-      - name: How the browser names what goes wrong
+      - name: What the browser does with a file that breaks off
         if: always()
         timeout-minutes: 5
         run: node tests/probe.mjs

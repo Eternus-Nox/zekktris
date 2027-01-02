@@ -6,7 +6,6 @@
 
 use super::Page;
 use crate::system;
-use serde_json::{Value, json};
 use std::cell::{Cell, Ref, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -14,19 +13,21 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{num::NonZeroIsize, thread};
 use tao::window::Window;
+use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_STATE, HWND};
 use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, FindWindowExW};
-use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, Result, w};
+use windows::core::{HSTRING, Interface, PWSTR, Result, w};
 use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 use zekktris_desktop::app::{FromPage, Key, Step};
-use zekktris_desktop::bridge::{self, Engine, Moved, Sender, ServerAsk};
+use zekktris_desktop::bridge::{self, Engine, Moved, Sender, ServerAsk, Word};
 use zekktris_desktop::downloads::{self, File};
 use zekktris_desktop::notice::Why;
+use zekktris_desktop::server::NoReply;
 use zekktris_desktop::trust::{self, Place, Right, Way};
 
 const ENGINE: Engine = Engine {
@@ -39,16 +40,6 @@ const ENGINE: Engine = Engine {
 
 /// What is seen before the first picture: the website's own background.
 const BACKGROUND: wry::RGBA = (0x0e, 0x14, 0x22, 0xff);
-
-/// Asks the browser in the words of its developer tools, for what its other calls don't do. `done` gets the answer.
-fn call(view: &ICoreWebView2, method: PCWSTR, about: &Value, done: impl FnOnce(Result<Value>) + 'static) {
-    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, said| {
-        done(result.map(|()| serde_json::from_str(&said).unwrap_or_default()));
-        Ok(())
-    }));
-    // SAFETY: the texts live until the call is over, and the handler takes what it gives.
-    let _ = unsafe { view.CallDevToolsProtocolMethod(method, &HSTRING::from(about.to_string()), &done) };
-}
 
 // ── The browser behind the pages ──
 
@@ -139,7 +130,6 @@ impl Website {
             tell: Box::new(tell),
             at_home: Cell::new(false),
             address: RefCell::default(),
-            reason: RefCell::default(),
             came_with: Cell::new(0),
             arrives: Cell::new(false),
             notice: RefCell::default(),
@@ -156,7 +146,10 @@ impl Website {
         if self.guard.gone.take() {
             // The old one goes first: it stands in the same place.
             drop(self.view.take());
-            self.view.replace(Some(self.guard.new_view().unwrap_or_else(system::no_web_view)));
+            let view = self.guard.new_view().unwrap_or_else(system::no_web_view);
+            // The keyboard was in the old one.
+            let _ = view.focus();
+            self.view.replace(Some(view));
             self.zoom(self.zoom.get());
         }
         Ref::map(self.view.borrow(), |view| view.as_ref().expect("a new one is there before anybody looks"))
@@ -164,17 +157,10 @@ impl Website {
 }
 
 impl Page for Website {
-    /// `Navigate` would do the same, but half of the reasons for a failure are "unknown" then.
     fn open(&self, address: &str) {
         self.guard.address.replace(address.to_owned());
-        self.guard.reason.take();
-        let guard = self.guard.clone();
-        call(&self.view().webview(), w!("Page.navigate"), &json!({ "url": address }), move |said| {
-            #[cfg(feature = "stand-in")]
-            crate::stand_in::note(format!("Navigated({said:?})"));
-            let reason = said.ok().and_then(|said| Some(said["errorText"].as_str()?.to_owned()));
-            guard.reason.replace(reason.unwrap_or_default());
-        });
+        // SAFETY: a web address; loading it is what the view is for.
+        let _ = unsafe { self.view().webview().Navigate(&HSTRING::from(address)) };
     }
 
     fn notice(&self, html: &str) {
@@ -183,9 +169,11 @@ impl Page for Website {
         let _ = unsafe { self.view().webview().NavigateToString(&HSTRING::from(html)) };
     }
 
-    /// `ExecuteScript` would count as a click of the person, and a click may open the browser.
-    fn run(&self, script: &str) {
-        call(&self.view().webview(), w!("Runtime.evaluate"), &json!({ "expression": script }), drop);
+    /// As a message (`own_script` passes it on): what an app runs in a page counts there as a click of the person. The
+    /// words of the developer tools wouldn't count, but after the first one the browser never again says that a page hangs.
+    fn tell(&self, word: &Word) {
+        // SAFETY: a text. A page that isn't ready yet misses it.
+        let _ = unsafe { self.view().webview().PostWebMessageAsJson(&HSTRING::from(word.news().to_string())) };
     }
 
     fn zoom(&self, factor: f64) {
@@ -239,11 +227,14 @@ fn clear(window: HWND) {
     }
 }
 
-/// Says how the server answered, before anything of its page can be seen. The browser itself tells it when everything is
-/// loaded. A server that is just starting answers 502 or 503, and the app has a better page for that.
-fn arrival(server: &str) -> String {
+/// Passes on the app's messages to `page.js`, and says how the server answered before anything of its page can be seen. The
+/// browser itself tells that when everything is loaded. A server that is just starting answers 502 or 503, and the app has
+/// a better page for it.
+fn own_script(server: &str) -> String {
     format!(
         "if (window.top === window && location.origin === {}) {{
+            window.chrome.webview.addEventListener('message', (e) =>
+                window.dispatchEvent(new CustomEvent('zekktris-desktop', {{ detail: e.data }})));
             const status = performance.getEntriesByType('navigation')[0]?.responseStatus ?? 200;
             if (status >= 500) window.stop();
             window.chrome.webview.postMessage(`there ${{status}}`);
@@ -265,11 +256,9 @@ struct Guard {
     at_home: Cell<bool>,
     /// Where it is, or wants to go.
     address: RefCell<String>,
-    /// What the browser calls it when that fails. Empty: it has come, or a page wanted to go there by itself.
-    reason: RefCell<String>,
     /// The number of the wish that brought the page which is there now.
     came_with: Cell<u64>,
-    /// A page of the server is there, and hasn't said yet how it was answered.
+    /// A page of the server is there, or the browser's own in its place, and the app hasn't heard of it yet.
     arrives: Cell<bool>,
     /// The app's own page, until the website is there.
     notice: RefCell<Option<String>>,
@@ -319,7 +308,7 @@ impl Guard {
             WebViewBuilder::new()
                 .with_environment(environment(&self.server)?)
                 .with_initialization_script(bridge::start_script(&self.server, &ENGINE))
-                .with_initialization_script(arrival(&self.server))
+                .with_initialization_script(own_script(&self.server))
                 .with_document_title_changed_handler(move |title| guard.tell(FromPage::Title(title)))
                 .with_background_color(BACKGROUND)
                 // The browser's own: search in the page, print, view the source.
@@ -442,7 +431,7 @@ impl Guard {
             unsafe { (text(|it| view.Source(it))?, value(|it| what.IsErrorPage(it))?, value(|it| what.NavigationId(it))?) };
         let at_home = !failed.as_bool() && trust::same_origin(&address, &self.server);
         self.at_home.set(at_home);
-        self.arrives.set(at_home);
+        self.arrives.set(at_home || failed.as_bool());
         self.came_with.set(number);
         Ok(())
     }
@@ -457,9 +446,8 @@ impl Guard {
         Ok(())
     }
 
-    /// The word of `arrival`.
+    /// The word of `own_script`, or the browser's when everything is loaded. The first one counts.
     fn has_come(&self, view: &ICoreWebView2, status: u16) {
-        // Once for each page. Otherwise a page could say it again and again.
         if !self.arrives.take() {
             return;
         }
@@ -471,6 +459,7 @@ impl Guard {
     }
 
     fn has_not_come(&self, view: &ICoreWebView2, why: Why) {
+        self.arrives.set(false);
         self.at_home.set(false);
         // An empty page has taken the place of the app's own one, which still says what is wrong.
         if let Some(notice) = self.notice.borrow().clone() {
@@ -492,18 +481,45 @@ impl Guard {
             )
         };
         #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("Complete({} {} {status} {})", good.as_bool(), error.0, self.reason.borrow()));
+        crate::stand_in::note(format!("Complete({} {} {status})", good.as_bool(), error.0));
         // Otherwise something else was asked for, or a file came: the page from before is still there.
         if number != self.came_with.get() {
             return Ok(());
         }
-        // A page on which no script ran, or that says "not found": it is there.
+        // A page on which no script ran, or that says "not found": it is there. So is an answer without a page.
         if good.as_bool() || status >= 400 {
             self.has_come(view, status.try_into().unwrap_or(200));
-        } else if let Some(why) = why(error, &self.reason.take()) {
+        } else if error == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN {
+            self.find_out(view, number);
+        } else if let Some(why) = why(error) {
             self.has_not_come(view, why);
         }
         Ok(())
+    }
+
+    /// The browser has no name for a closed port, for a port it doesn't use, and for a server without https. So the app
+    /// looks itself.
+    fn find_out(self: &Rc<Guard>, view: &ICoreWebView2, number: u64) {
+        let (guard, view, address) = (self.clone(), view.clone(), self.address.borrow().clone());
+        let port = Url::parse(&address).ok().and_then(|url| url.port_or_known_default());
+        if port.is_some_and(|port| NO_BROWSER_USES.contains(&port)) {
+            return self.has_not_come(&view, Why::Refused);
+        }
+        if !address.starts_with("https:") {
+            return self.has_not_come(&view, Why::Unreachable);
+        }
+        let look = move || match system::get(&address) {
+            Err(NoReply::NotHttps) => Why::NotHttps,
+            Err(NoReply::Certificate) => Why::Certificate,
+            // Also when it answers by now: the next try will show it.
+            _ => Why::Unreachable,
+        };
+        system::aside(look, move |why| {
+            // Something else may have been opened in the meantime.
+            if guard.came_with.get() == number && guard.arrives.get() {
+                guard.has_not_come(&view, why);
+            }
+        });
     }
 
     fn has_failed(self: &Rc<Guard>, view: &ICoreWebView2, what: &ICoreWebView2ProcessFailedEventArgs) -> Result<()> {
@@ -540,11 +556,14 @@ impl Guard {
         }
         self.tell(FromPage::Silent(true));
         let guard = self.clone();
-        call(view, w!("Runtime.evaluate"), &json!({ "expression": "0" }), move |said| {
-            if said.is_ok() && guard.silent.take() {
+        let answered = ExecuteScriptCompletedHandler::create(Box::new(move |result, _| {
+            if result.is_ok() && guard.silent.take() {
                 guard.tell(FromPage::Silent(false));
             }
-        });
+            Ok(())
+        }));
+        // SAFETY: the handler takes what this call gives.
+        let _ = unsafe { view.ExecuteScript(w!("0"), &answered) };
     }
 
     // ── What a page asks for ──
@@ -680,6 +699,8 @@ impl Guard {
         }
         let id = self.files_so_far.get() + 1;
         self.files_so_far.set(id);
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!("File({id} {total} {address})"));
         let name = suggested.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let begins = Step::Begins(File { name, received: 0, total: total.try_into().unwrap_or(0) });
         // SAFETY: the file waits until this is completed, which happens exactly once: `system` promises it.
@@ -730,6 +751,15 @@ impl Guard {
     }
 
     fn file_changed(&self, id: u64, download: &ICoreWebView2DownloadOperation) -> Result<()> {
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!(
+            "State({id} {:?} {:?} {:?} {:?})",
+            // SAFETY: reads four values.
+            unsafe { value(|it| download.State(it)) },
+            unsafe { value(|it| download.InterruptReason(it)) },
+            unsafe { value(|it| download.BytesReceived(it)) },
+            unsafe { value(|it| download.CanResume(it)) },
+        ));
         // SAFETY: reads how it goes.
         let how = match value(|it| unsafe { download.State(it) })? {
             COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => downloads::State::Completed,
@@ -768,15 +798,19 @@ fn right(kind: COREWEBVIEW2_PERMISSION_KIND) -> Right {
     }
 }
 
-/// Why a page didn't come. `None`: nothing is wrong, something else was opened instead, or the guard said no. `reason`:
-/// see `Guard::reason`.
-fn why(error: COREWEBVIEW2_WEB_ERROR_STATUS, reason: &str) -> Option<Why> {
+/// Ports that belong to something else than web pages, so no browser opens one there: the Fetch standard lists them.
+#[rustfmt::skip]
+const NO_BROWSER_USES: [u16; 82] = [
+    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111,
+    113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548,
+    554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+    6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+];
+
+/// Why a page didn't come. `None`: nothing is wrong, something else was opened instead, or the guard said no.
+fn why(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Why> {
     Some(match error {
         COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED => return None,
-        COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN if reason == "net::ERR_UNSAFE_PORT" => Why::Refused,
-        COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN if reason.starts_with("net::ERR_SSL_") => Why::NotHttps,
-        // Most often nobody listens at the server's port.
-        COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN => Why::Unreachable,
         COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => Why::Offline,
         COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
         | COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT
@@ -863,6 +897,8 @@ impl ServerPage {
 #[cfg(feature = "stand-in")]
 mod stand_in {
     use super::*;
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
@@ -899,19 +935,39 @@ mod stand_in {
         }
     }
 
-    /// As from the developer tools: it waits for a promise, and counts as a click.
+    /// It counts as a click. The answer comes as a message of the page, because the browser itself doesn't wait for a
+    /// promise. Not with the words of the developer tools: see `Website::tell`.
     fn ask(view: &WebView, script: &str, answer: impl FnOnce(Answer) + 'static) {
-        let whole = format!("(async () => {{ const it = await ({script}\n); return JSON.stringify(it === undefined ? null : it) }})()");
-        let what = json!({ "expression": whole, "awaitPromise": true, "returnByValue": true, "userGesture": true });
-        call(&view.webview(), w!("Runtime.evaluate"), &what, |said| answer(said.map_err(|error| error.to_string()).and_then(|said| read(&said))));
+        static SO_FAR: AtomicU64 = AtomicU64::new(0);
+        let name = format!("answer {} ", SO_FAR.fetch_add(1, Ordering::Relaxed));
+        let whole = format!(
+            "(async () => {{ const it = await ({script}\n); return {{ is: it === undefined ? null : it }} }})()
+                .catch((error) => ({{ bad: String(error?.stack ?? error) }}))
+                .then((said) => window.chrome.webview.postMessage('{name}' + JSON.stringify(said)))"
+        );
+        let (web, token) = (view.webview(), Rc::new(Cell::new(0)));
+        let (answer, own) = (Cell::new(Some(answer)), token.clone());
+        let hears = WebMessageReceivedEventHandler::create(Box::new(move |web, what| {
+            let Some((web, what)) = web.zip(what) else { return Ok(()) };
+            // SAFETY: reads what was said.
+            let said = text(|it| unsafe { what.TryGetWebMessageAsString(it) })?;
+            let Some(said) = said.strip_prefix(&name) else { return Ok(()) };
+            // SAFETY: nobody else has this number.
+            unsafe { web.remove_WebMessageReceived(own.get())? };
+            if let Some(answer) = answer.take() {
+                answer(read(said));
+            }
+            Ok(())
+        }));
+        let mut number = 0;
+        // SAFETY: the handler takes what the event gives, and the text lives until the call is over.
+        let _ = unsafe { web.add_WebMessageReceived(&hears, &mut number).and_then(|()| web.ExecuteScript(&HSTRING::from(whole), None)) };
+        token.set(number);
     }
 
-    fn read(said: &Value) -> Answer {
-        match &said["exceptionDetails"] {
-            // Something JSON has no word for, like a function.
-            Value::Null => Ok(said["result"]["value"].as_str().and_then(|it| serde_json::from_str(it).ok()).unwrap_or_default()),
-            bad => Err(bad["exception"]["description"].as_str().unwrap_or("it went wrong").to_owned()),
-        }
+    fn read(said: &str) -> Answer {
+        let said: Value = serde_json::from_str(said).map_err(|error| error.to_string())?;
+        said["bad"].as_str().map_or(Ok(said["is"].clone()), |bad| Err(bad.to_owned()))
     }
 
     /// What the page looks like, as PNG.
@@ -970,25 +1026,16 @@ mod tests {
 
     #[test]
     fn a_failure_says_why_and_a_change_of_mind_is_none() {
-        let why = |error, reason| why(COREWEBVIEW2_WEB_ERROR_STATUS(error), reason);
-        assert_eq!(why(14, "net::ERR_ABORTED"), None);
-        assert_eq!(why(11, ""), Some(Why::Offline));
+        let why = |error| why(COREWEBVIEW2_WEB_ERROR_STATUS(error));
+        assert_eq!(why(14), None);
+        assert_eq!(why(11), Some(Why::Offline));
         for unreachable in [6, 7, 12, 13] {
-            assert_eq!(why(unreachable, ""), Some(Why::Unreachable), "{unreachable}");
+            assert_eq!(why(unreachable), Some(Why::Unreachable), "{unreachable}");
         }
         for certificate in 1..=5 {
-            assert_eq!(why(certificate, ""), Some(Why::Certificate), "{certificate}");
+            assert_eq!(why(certificate), Some(Why::Certificate), "{certificate}");
         }
-        assert_eq!(why(16, ""), Some(Why::Other(16)));
-        // Here only the reason helps.
-        for (reason, is) in [
-            ("net::ERR_UNSAFE_PORT", Why::Refused),
-            ("net::ERR_SSL_PROTOCOL_ERROR", Why::NotHttps),
-            ("net::ERR_CONNECTION_REFUSED", Why::Unreachable),
-            ("", Why::Unreachable),
-        ] {
-            assert_eq!(why(0, reason), Some(is), "{reason}");
-        }
+        assert_eq!(why(16), Some(Why::Other(16)));
     }
 
     #[test]

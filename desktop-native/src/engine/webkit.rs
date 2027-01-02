@@ -21,7 +21,7 @@ use std::{fs, io::Read, path::Path, path::PathBuf};
 use tao::window::Window;
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtMacOS};
 use zekktris_desktop::app::{FromPage, Step};
-use zekktris_desktop::bridge::{self, Engine, Moved, Sender, ServerAsk};
+use zekktris_desktop::bridge::{self, Engine, Moved, Sender, ServerAsk, Word};
 use zekktris_desktop::downloads::{self, File};
 use zekktris_desktop::notice::Why;
 use zekktris_desktop::trust::{self, Place, Right, Way};
@@ -93,9 +93,9 @@ impl Page for Website {
         unsafe { self.view.webview().loadHTMLString_baseURL(&NSString::from_str(html), None) };
     }
 
-    fn run(&self, script: &str) {
-        let (web, script) = (self.view.webview(), NSString::from_str(script));
-        // What an app runs in a page counts there as a click of the person, and a click may open the browser.
+    fn tell(&self, word: &Word) {
+        let (web, script) = (self.view.webview(), NSString::from_str(&word.script()));
+        // What an app runs in a page counts there as a click of the person, if it isn't said otherwise.
         if web.respondsToSelector(sel!(_evaluateJavaScriptWithoutUserGesture:completionHandler:)) {
             let nobody_waits: Option<&DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>> = None;
             // SAFETY: WebKit has the method. It takes a text, and a block or nil.

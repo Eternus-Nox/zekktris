@@ -1,13 +1,16 @@
 //! The engine that shows the website, behind one small interface. Nothing outside this folder knows which one it is.
 //! What a page does comes back as `FromPage`.
 
+use zekktris_desktop::bridge::Word;
+
 /// The main window's page.
 pub trait Page {
     /// Opens an address of the server.
     fn open(&self, address: &str);
     /// Shows a page of the app's own, which can ask for nothing.
     fn notice(&self, html: &str);
-    fn run(&self, script: &str);
+    /// `page.js` hears it. It is no click of the person: that may open the browser.
+    fn tell(&self, word: &Word);
     fn zoom(&self, factor: f64);
     fn reload(&self);
     /// Ends the page's process. `FromPage::Ended` follows.
