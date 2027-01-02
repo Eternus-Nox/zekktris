@@ -53,6 +53,8 @@ function Outside({ to, children }: { to: string; children: ReactNode }) {
 }
 
 const NEW: Array<[what: string, more: string]> = [
+  ['Words under a fog', 'Put ||two bars|| around words, or write “/spoiler” in front of a message. Whoever wants to read it wipes the fog away.'],
+  ['A face for your bot', 'Whoever made a bot can give it a picture: in the settings, under Bots.'],
   ['All of the server in Rust', 'Every request is answered by it now, and it does the work in the background too.'],
   ['Your pet lives in the chat', 'The Zekk Pet that two of you raise floats over your messages and is always up to something. Drag it wherever you like.'],
   ['Pokes rise like balloons', 'Somebody poked you? Open the chat, and the emoji goes up through it, many times over. The settings can switch that off.'],
@@ -63,8 +65,6 @@ const NEW: Array<[what: string, more: string]> = [
   ['Servers in folders, the same everywhere', 'Drag servers into folders. Their order is the same on all your devices.'],
   ['Channels move by dragging', 'Hold a channel and move it, also into another category, with the mouse or with a finger.'],
   ['The chat stays where you stopped', 'Reading back is no longer interrupted when somebody writes.'],
-  ['Rights count at once', 'Whoever loses the right to speak or to see a channel is out right away, in calls too.'],
-  ['Encrypted voice notes', 'In end-to-end encrypted chats, photos and voice notes are locked on your device before they are sent.'],
 ];
 
 export function AboutPage() {
