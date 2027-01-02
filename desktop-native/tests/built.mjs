@@ -158,7 +158,7 @@ async function beDisturbed() {
   await hand('click', TASKBAR, '^Notifications');
   await wait(1_500);
   console.log(await hand('list', 'Experience Host'));
-  await hand('click', 'Experience Host', 'disturb', '-Seconds', '3').catch(async (error) => {
+  await hand('click', 'Experience Host', '^Do Not Disturb$', '-Seconds', '3').catch(async (error) => {
     console.log(String(error));
     await hand('press', 983, 389);
   });
@@ -236,27 +236,31 @@ const SHOWN = `(async () => {
   return [is.getTracks().map((track) => [track.kind, track.label, track.readyState, track.getSettings().displaySurface]), video.videoWidth, video.videoHeight];
 })()`;
 
-for (const [what, tab, name] of [['a screen', 'Entire Screen', '^Entire screen$'], ['a window', 'Window', 'Character Map'], ['a screen with its sound', 'Entire Screen', '^Entire screen$'], ['a window with its sound', 'Window', 'Character Map']]) {
+for (const [what, name, sound] of [['a screen', '^Entire screen$'], ['a window', '^Character Map$'], ['a screen with its sound', '^Entire screen$', 'system audio$'], ['a window with its sound', '^Character Map$', 'app audio']]) {
   app(`${what} is shared through the browser's own list`, async (app) => {
     const other = spawn('charmap.exe');
-    await app.js(SHARES);
-    await until('it is in front', () => inFront(app));
-    await hand('press', ...BUTTON);
-    await wait(2_500);
-    console.log((await hand('list', 'At home')).split(/\r?\n/).filter((line) => !/""/.test(line)).join('\n'));
-    console.log(await hand('click', 'At home', `^${tab}$`).catch(String));
-    await wait(700);
-    console.log(await hand('click', 'At home', name).catch(String));
-    await wait(700);
-    if (/sound/.test(what)) console.log(await hand('click', 'At home', '(audio|sound)$', 'toggle').catch(String));
-    await wait(700);
-    console.log((await hand('list', 'At home')).split(/\r?\n/).filter((line) => /udio|Button/.test(line)).join('\n'));
-    console.log(await hand('click', 'At home', '^Share$').catch(String));
-    await answer(app, 1);
-    console.log(JSON.stringify(await app.js(SHOWN)));
-    await wait(1_000);
-    screen(`${what} is shared`);
-    other.kill();
+    try {
+      await hand('find', 'Character Map$', '^Character Map$');
+      await hand('click', await icon(), ICON);
+      await until('it is in front', () => inFront(app));
+      await app.js(SHARES);
+      await hand('press', ...BUTTON);
+      await hand('find', 'At home', '^Cancel$');
+      await wait(1_500);
+      if (/screen/.test(what)) await hand('click', 'At home', '^Entire Screen$');
+      await wait(1_000);
+      console.log(await hand('click', 'At home', name));
+      if (sound) console.log(await hand('click', 'At home', sound, 'toggle'));
+      await wait(700);
+      screen(`${what} is chosen`);
+      await hand('click', 'At home', '^Share$');
+      await answer(app, 1);
+      console.log(JSON.stringify(await app.js(SHOWN)));
+      await wait(1_000);
+      screen(`${what} is shared`);
+    } finally {
+      other.kill();
+    }
   });
 }
 

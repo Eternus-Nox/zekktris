@@ -203,6 +203,14 @@ impl Page for Website {
     fn focus(&self) {
         let _ = self.view().focus();
     }
+
+    /// Half a file is no use to anybody, so it goes. The browser ends a moment after the app, and clears up until then.
+    fn leave(&self) {
+        for download in self.guard.files.take().iter().flat_map(|file| &file.downloads) {
+            // SAFETY: nothing to hold.
+            let _ = unsafe { download.Cancel() };
+        }
+    }
 }
 
 /// The window again, for a view that is made later.
@@ -300,17 +308,24 @@ impl Saving {
         }
         self.still.set((at, Instant::now(), tried + 1));
         for (n, download) in self.downloads.iter().enumerate() {
-            // SAFETY: an experiment.
-            unsafe {
-                let (state, why, can) = (value(|it| download.State(it)), value(|it| download.InterruptReason(it)), value(|it| download.CanResume(it)));
-                let did = match tried {
-                    0 => ("resume", download.Resume(), Ok(())),
-                    1 => ("pause and resume", download.Pause(), download.Resume()),
-                    _ => ("cancel", download.Cancel(), Ok(())),
-                };
-                crate::stand_in::note(format!("Still({} {n}: {state:?} {why:?} {can:?} at {}) {did:?}", self.id, received(download)));
-            }
+            crate::stand_in::note(format!("Still({} {n}: {} {:?})", self.id, described(download), unsafe { download.Cancel() }));
         }
+    }
+}
+
+#[cfg(feature = "stand-in")]
+fn described(download: &ICoreWebView2DownloadOperation) -> String {
+    // SAFETY: an experiment.
+    unsafe {
+        format!(
+            "{:?}: state {:?} why {:?} at {} of {:?} in {:?}",
+            download.as_raw(),
+            value(|it| download.State(it)).map(|it| it.0),
+            value(|it| download.InterruptReason(it)).map(|it| it.0),
+            received(download),
+            value(|it| download.TotalBytesToReceive(it)),
+            text(|it| download.ResultFilePath(it)).map(|it| it.rsplit('\\').next().map(str::to_owned)),
+        )
     }
 }
 
@@ -742,6 +757,8 @@ impl Guard {
     // ── Files ──
 
     fn asks_where_to(self: &Rc<Guard>, _: &ICoreWebView2, file: &ICoreWebView2DownloadStartingEventArgs) -> Result<()> {
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!("Starting({:?})", unsafe { file.DownloadOperation() }.map(|it| described(&it))));
         // SAFETY: reads what the browser says about the file. Its own list of files isn't shown.
         let (download, address, suggested, total) = unsafe {
             file.SetHandled(true)?;
@@ -754,16 +771,9 @@ impl Guard {
             // SAFETY: the answer, given once.
             return unsafe { file.SetCancel(true) };
         }
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!(
-            "Starting({} why {:?} at {} to {:?})",
-            address.rsplit('/').next().unwrap_or_default(),
-            // SAFETY: reads a number.
-            value(|it| unsafe { download.InterruptReason(it) }).map(|it| it.0),
-            received(&download),
-            suggested.file_name()
-        ));
         if let Some((id, target)) = self.goes_on(&address, &download) {
+            #[cfg(feature = "stand-in")]
+            crate::stand_in::note(format!("Again({id} of {:?})", self.files.borrow().iter().map(|file| (file.id, file.downloads.iter().map(described).collect::<Vec<_>>())).collect::<Vec<_>>()));
             return self.take_care_of(id, &target, &download, file);
         }
         let id = self.files_so_far.get() + 1;
@@ -796,12 +806,6 @@ impl Guard {
         if value(|it| unsafe { download.InterruptReason(it) }).ok()? == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
             return None;
         }
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!(
-            "Again(at {}, of {:?})",
-            received(download),
-            self.files.borrow().iter().map(|file| (file.id, file.downloads.len(), received(file.newest()))).collect::<Vec<_>>()
-        ));
         let mut files = self.files.borrow_mut();
         let same = files.iter_mut().filter(|file| file.address == address && received(file.newest()) == received(download));
         // The same file twice, and both lines broke at once: the one that has gone on already isn't meant again.
@@ -840,15 +844,9 @@ impl Guard {
     }
 
     fn file_changed(&self, id: u64, download: &ICoreWebView2DownloadOperation) -> Result<()> {
-        // SAFETY: reads how it goes.
         #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!(
-            "Changed({id} {:?} {:?} at {})",
-            // SAFETY: reads numbers.
-            value(|it| unsafe { download.State(it) }),
-            value(|it| unsafe { download.InterruptReason(it) }),
-            received(download)
-        ));
+        crate::stand_in::note(format!("Changed({id} {})", described(download)));
+        // SAFETY: reads how it goes.
         let how = match value(|it| unsafe { download.State(it) })? {
             COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => downloads::State::Completed,
             COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => downloads::State::Interrupted,
@@ -931,10 +929,11 @@ fn why(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Why> {
 
 /// What the right mouse button offers, by the browser's own names: what somebody needs who writes or has selected
 /// something. The rest belongs to a browser: reload, open in a new window, save the picture.
-const FOR_TEXT: [&str; 7] = ["spellcheck", "undo", "redo", "cut", "copy", "paste", "selectAll"];
+const FOR_TEXT: [&str; 7] = [BETTER_WORD, "undo", "redo", "cut", "copy", "paste", "selectAll"];
+const BETTER_WORD: &str = "spellcheck";
 
 fn leave_the_text_its_menu(view: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
-    // SAFETY: reads the menu and takes entries out before it is shown.
+    // SAFETY: reads the menu, and takes entries out and puts one in before it is shown.
     unsafe {
         let all = menu.MenuItems()?;
         let mut names = vec![];
@@ -942,14 +941,12 @@ fn leave_the_text_its_menu(view: &ICoreWebView2, menu: &ICoreWebView2ContextMenu
             let entry = all.GetValueAtIndex(at)?;
             let is_line = value(|it| entry.Kind(it))? == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR;
             names.push(if is_line { None } else { Some(text(|it| entry.Name(it))?) });
-            #[cfg(feature = "stand-in")]
-            crate::stand_in::note(format!("Menu({:?} {:?})", names.last(), text(|it| entry.Label(it))?));
         }
         let stays = staying(&names);
         for at in (0..names.len()).rev().filter(|at| !stays.contains(at)) {
             all.RemoveValueAtIndex(at as u32)?;
         }
-        let better_words = stays.iter().take_while(|at| names[**at].as_deref() == Some(FOR_TEXT[0])).count();
+        let better_words = stays.iter().take_while(|at| names[**at].as_deref() == Some(BETTER_WORD)).count();
         if better_words > 0 {
             all.InsertValueAtIndex(better_words as u32, &word_is_right(view, menu)?)?;
         }

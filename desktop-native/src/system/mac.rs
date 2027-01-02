@@ -532,19 +532,19 @@ pub mod stand_in {
         window.setIgnoresMouseEvents(true);
     }
 
-    /// Makes the window believe it is the one in front. WebKit asks it, and a page that isn't in front gets neither
-    /// microphone nor screen.
+    /// Makes the window believe it is the one in front, for as long as it is open. WebKit asks it, and a page that isn't
+    /// in front gets neither microphone nor screen.
     pub fn believe_in_front(window: &Window) {
-        extern "C" fn yes(_: &AnyObject, _: Sel) -> Bool {
-            Bool::YES
+        extern "C" fn is_open(window: &NSWindow, _: Sel) -> Bool {
+            Bool::new(window.isVisible())
         }
         unseen(&ns(window));
-        // SAFETY: these methods take nothing and give a yes or no, like `yes`. The class is tao's own.
+        // SAFETY: these methods take nothing and give a yes or no, like `is_open`. The class is tao's own.
         unsafe {
             let class: *const AnyClass = msg_send![&*ns(window), class];
             for which in [sel!(isKeyWindow), sel!(isMainWindow), sel!(hasKeyAppearance)] {
-                let yes = mem::transmute::<extern "C" fn(&AnyObject, Sel) -> Bool, objc2::runtime::Imp>(yes);
-                ffi::class_replaceMethod(class.cast_mut(), which, yes, c"B@:".as_ptr());
+                let is_open = mem::transmute::<extern "C" fn(&NSWindow, Sel) -> Bool, objc2::runtime::Imp>(is_open);
+                ffi::class_replaceMethod(class.cast_mut(), which, is_open, c"B@:".as_ptr());
             }
         }
         believe_it_has_the_keyboard(&ns(window));
@@ -557,7 +557,7 @@ pub mod stand_in {
     /// The same for the whole program: an entry of the menus asks it whose turn it is. The last window that was made.
     fn believe_it_has_the_keyboard(window: &NSWindow) {
         extern "C" fn window_in_front(_: &AnyObject, _: Sel) -> *const NSWindow {
-            WITH_KEYBOARD.with_borrow(|window| window.as_ref().map_or(std::ptr::null(), Retained::as_ptr))
+            WITH_KEYBOARD.with_borrow(|window| window.as_ref().filter(|window| window.isVisible()).map_or(std::ptr::null(), Retained::as_ptr))
         }
         WITH_KEYBOARD.set(Some(window.retain()));
         let app = NSApplication::sharedApplication(window.mtm());

@@ -19,8 +19,10 @@ pub trait Page {
     fn look_at_downloads(&self);
     /// What somebody types goes into the page.
     fn focus(&self);
-    /// What the server's website stored here is still needed, the sign-in with it. Said once a day.
+    /// What the server's website stored here is still needed, the sign-in with it. Said every hour.
     fn still_used(&self) {}
+    /// The program ends, and nothing comes after this.
+    fn leave(&self) {}
 }
 
 #[cfg(target_os = "macos")]

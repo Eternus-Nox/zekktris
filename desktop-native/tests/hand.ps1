@@ -8,7 +8,7 @@
 #   powershell -File tests/hand.ps1 again <x> <y> <times>          clicks there and presses Esc after a while, again and again
 #   powershell -File tests/hand.ps1 front                          prints the number of the program that is used right now
 #   powershell -File tests/hand.ps1 scale <step>                   makes everything larger, step by step. 0: as it was
-# <window> and <name> are patterns. A window also goes by the name of its kind. What isn't there in time ends with 1.
+# <window> and <name> are patterns. Small and large letters differ in a name. A window also goes by the name of its kind. What isn't there in time ends with 1.
 param([string]$What, [string]$Window, [string]$Name, [string]$Button, [string]$Y, [int]$Seconds = 10)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
@@ -61,7 +61,7 @@ function Find {
   do {
     foreach ($part in Parts) {
       try {
-        if ($part.Current.Name -match $Name -and -not $part.Current.BoundingRectangle.IsEmpty) {
+        if ($part.Current.Name -cmatch $Name -and -not $part.Current.BoundingRectangle.IsEmpty) {
           $switch = $null
           if ($Button -ne 'toggle' -or $part.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$switch)) { return $part }
         }

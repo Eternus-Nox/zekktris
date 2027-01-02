@@ -106,6 +106,9 @@ computers a version is, so that a fault meets a few people first, and `0` stops 
 - **Hidden is not asleep.** A browser slows down a page that nobody sees, and then messages come late and calls break off.
   What keeps it going stands in `go_on_while_hidden` (`src/engine/webkit.rs`). Each line of it is needed, but without some
   of them it takes a minute until anything goes wrong.
+- **A loudspeaker that is open keeps a Mac awake.** In WebKit an `AudioContext` holds it open for as long as it runs, also
+  when nothing is to be heard. So the website lets its own one rest after every sound (`restLater` in
+  `apps/web/src/lib/sounds.ts`). Whoever adds another one closes it, or does the same.
 - **WebKit forgets what a website has stored** when nobody clicked in it on thirty days of use. Who only reads would be
   signed out. So the app says every hour that the website is in use (`still_used`).
 - **Notifications and starting at login** on the Mac need the packed app, and macOS talks to the person about both. So no

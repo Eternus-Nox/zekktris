@@ -96,7 +96,8 @@ fn show(note: &Note, id: &HSTRING, clicked: &Clicked) -> Result<ToastNotificatio
         Ok(())
     }))?;
     let place = ToastNotificationManager::CreateToastNotifierWithId(id)?;
-    if place.Setting()? != NotificationSetting::Enabled {
+    // Until it has shown the first one of a program, Windows has no answer to this and calls that an error.
+    if place.Setting().is_ok_and(|is| is != NotificationSetting::Enabled) {
         return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
     }
     place.Show(&toast)?;

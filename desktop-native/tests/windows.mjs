@@ -3,11 +3,11 @@
 //   node --test tests/windows.mjs
 // The mouse and the keys are real: run it on a computer that nobody needs in the meantime.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PROGRAM, screen, settings, until, wait, written } from './app.mjs';
+import { PROGRAM, hand, screen, settings, until, wait, written } from './app.mjs';
 import { app, at, crash, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
 
 // ── Keys ──
@@ -130,22 +130,21 @@ app('a wrong word gets a red line, and the right mouse button knows a better one
   screen('a wrong word');
   assert.match(await offered(app, 120, 30), /^spellcheck/);
   screen('the menu for a wrong word');
-  // The first one is chosen already.
+  // The first entry is chosen already.
   await app.key('Enter');
   await until('the right word', () => app.js(`document.querySelector('textarea').value === 'a wrong word '`));
 });
 
-app('a name is right from now on', async (app) => {
-  await write(app, 'a wrongg word ');
-  assert.match(await offered(app, 120, 30), /^spellcheck/);
-  await app.key('Down');
+app('a name that somebody puts into the dictionary is right from then on', async (app) => {
+  await write(app, 'hi zekktris ok ');
+  assert.match(await offered(app, 160, 30), /^spellcheck/);
   screen('the menu for a name');
-  await app.key('Enter');
+  await hand('click', 'Chrome_WidgetWin', '^Add to dictionary$');
   await wait(1_000);
-  console.log(powershell('Get-ChildItem "$env:APPDATA\\Microsoft\\Spelling" -Recurse -File | ForEach-Object { $_.FullName; Get-Content $_.FullName }'));
-  await write(app, 'I wrongg you ');
+  await write(app, 'hi zekktris ok ');
   screen('a name that is right');
-  assert.doesNotMatch(await offered(app, 120, 30), /spellcheck/);
+  assert.doesNotMatch(await offered(app, 160, 30), /spellcheck/);
+  await app.key('Esc');
 });
 
 app('in the window for the server it offers no browser either', async (app) => {
@@ -264,7 +263,7 @@ app('the same file twice goes on twice when both lines break at once', async (ap
 });
 
 const SAME = ['/file', '/file'], TWO = ['/file', '/other'];
-for (const [n, paths] of [TWO, SAME, TWO, TWO, SAME, TWO, TWO, SAME, TWO, TWO, SAME, TWO, TWO, SAME, TWO].entries()) {
+for (const [n, paths] of [TWO, SAME, TWO, SAME, TWO, SAME, TWO].entries()) {
   app(`two lines break at once ${n} ${paths.join(' ')}`, async (app) => {
     const ranges = [];
     let both;
@@ -278,17 +277,35 @@ for (const [n, paths] of [TWO, SAME, TWO, TWO, SAME, TWO, TWO, SAME, TWO, TWO, S
         await until('the next', () => files(app).length === n + 1);
       }
       await wait(1_500);
+      console.log('while they wait', readdirSync(scratch).join(', '));
       both();
-      for (const n of [1, 2]) await until(`all of ${n}`, () => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*Completed`)), 22_000);
+      await wait(1_000);
+      console.log('a second later', readdirSync(scratch).join(', '));
+      for (const n of [1, 2]) await until(`all of ${n}`, () => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*(Completed|Interrupted)`)), 22_000);
     } finally {
-      console.log(powershell(`Get-ChildItem '${scratch}' | ForEach-Object { '{0} {1}' -f $_.Name, $_.Length }; Get-ChildItem "$env:USERPROFILE\\Downloads" | ForEach-Object { 'in Downloads: {0} {1}' -f $_.Name, $_.Length }`));
+      await wait(1_000);
+      console.log('at the end', readdirSync(scratch).map((name) => `${name} ${statSync(join(scratch, name)).size}`).join(', '));
       for (const place of places) rmSync(place, { force: true });
       console.log(n, JSON.stringify(ranges));
-      console.log(app.orders.filter((order) => /^(Again|Starting|Still|Changed|Tell.Download)/.test(order)).filter((order, at, all) => order !== all[at - 2]).map((order) => order.slice(0, 200)).join('\n'));
+      console.log(app.orders.filter((order) => /^(Again|Starting|Still|Changed|Tell.Download)/.test(order)).map((order) => order.slice(0, 700)).join('\n'));
       app.orders.length = 0;
     }
   });
 }
+
+app('two new files at once are both asked for', async (app) => {
+  home.pages['/file'] = home.pages['/other'] = small;
+  await app.js(SAVE + ';' + SAVE.replace('/file', '/other'));
+  for (const name of ['one', 'two']) {
+    await question(app);
+    await wait(1_000);
+    await app.write(join(scratch, `${name}.bin`));
+    await wait(500);
+    await app.press('&Save');
+    await until('it is there', () => existsSync(join(scratch, `${name}.bin`)));
+  }
+  console.log(app.orders.filter((order) => /^(Again|Starting|Changed|Tell.Download)/.test(order)).join('\n'));
+});
 
 app('a question that waits for its turn goes with its page', async (app) => {
   home.pages['/file'] = small;

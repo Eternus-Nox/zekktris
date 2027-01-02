@@ -82,16 +82,14 @@ app('the tray has the entries people know, and ticks what is on', async (app) =>
 });
 
 app('"Quit" in the tray ends it', async (app) => {
-  await app.choose('Quit');
-  assert.deepEqual(await app.gone, { code: 0, signal: null });
+  assert.deepEqual(await app.quit('Quit'), { code: 0, signal: null });
   assert.equal(logged().match(/ ends$/gm).length, 1);
 });
 
 onAMac('"Quit" in the menu bar ends it too, and what somebody has set is kept', async (app) => {
   await app.key('Cmd+=');
   await until('it is larger', () => app.saw(/^Zoom/));
-  app.choose('Quit Zekktris').catch(() => {});
-  assert.deepEqual(await app.gone, { code: 0, signal: null });
+  assert.deepEqual(await app.quit('Quit Zekktris'), { code: 0, signal: null });
   assert.equal(written().zoomLevel, 0.5);
   assert.equal(logged().match(/ ends$/gm).length, 1);
 });
@@ -360,13 +358,18 @@ app('the website hears when nobody can see the window', async (app) => {
     await until(what, () => app.js(`heard.length >= ${changes.length}`));
     assert.deepEqual(await app.js('heard.splice(0)'), changes);
   };
+  // By this word the website decides whether a message makes a sound and a notification.
+  const reads = (what, is) => until(what, async () => (await app.js('document.hasFocus()')) === is);
+  await reads('somebody reads', true);
   for (const what of ['locked', 'unlocked', 'asleep', 'awake']) await app.computer(what);
   const locked = ['seen false', 'alone true', 'seen true', 'alone false'];
   await hears('the computer', ...locked, ...locked);
   await app.do('close');
   await hears('the window is closed', 'seen false');
+  await reads('nobody reads', false);
   await app.do('reopen');
   await hears('it is back', 'seen true');
+  await reads('somebody reads again', true);
   if (WINDOWS) await app.key('Ctrl+M');
   else await app.do('hide all');
   await hears('the whole app is away', 'seen false');

@@ -6,12 +6,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WINDOWS, settings, start, until, wait, written } from './app.mjs';
 import { app, at, crash, elsewhere, home, html, question, scratch, servers, unproven } from './made-up.mjs';
 
 /** How a page speaks to the app, if it may. */
 const SPEAKS = WINDOWS ? 'chrome.webview' : 'webkit.messageHandlers.zekktris';
+/** The tray's way out, and the menu bar's. After that one macOS ends the program itself. */
+const ENDS = WINDOWS ? ['Quit'] : ['Quit', 'Quit Zekktris'];
 /** Who stands in a frame. On Windows the browser doesn't tell the server's own frames from its page: they belong together. */
 const strangers = () => (WINDOWS ? [elsewhere] : [home, elsewhere]);
 
@@ -247,6 +250,23 @@ app('a file without a size is saved too', async (app) => {
   assert.equal(heard.at(-1).state, 'completed');
   assert.ok(app.saw('Bar(Unknown)'));
   assert.equal(readFileSync(join(scratch, 'unknown.bin')).length, SIZE);
+});
+
+for (const way of ENDS) app(`"${way}" in the middle of a file leaves nothing of it behind`, async (app) => {
+  const name = `${way} ${process.pid}.bin`;
+  const before = readdirSync(scratch);
+  home.pages['/file'] = slowly(true);
+  await app.place(join(scratch, name));
+  await app.js(`void Object.assign(document.createElement('a'), { href: '/file', download: '' }).click()`);
+  // On Windows it grows where it will lie, under a name of the browser's.
+  const growing = () => WINDOWS
+    ? readdirSync(scratch).filter((it) => !before.includes(it))
+    : readdirSync(join(tmpdir(), 'TemporaryItems'), { recursive: true }).filter((path) => path.endsWith(name));
+  await until('the file to grow', () => growing().length === 1);
+  await app.quit(way);
+  // There the browser clears up, and it ends a moment after the app.
+  if (WINDOWS) await until('nothing is left', () => !growing().length);
+  assert.deepEqual([growing(), readdirSync(scratch).includes(name)], [[], false]);
 });
 
 app('a file that breaks off, or that nobody wants, leaves nothing behind', async (app) => {
@@ -605,14 +625,15 @@ app('a place on a screen that is gone is the middle of this one', async (app) =>
   else assert.deepEqual(at, [9_000, 9_000]);
 }, { given: ['--hidden'], of: { windowBounds: { x: 9_000, y: 9_000, width: 700, height: 650 } } });
 
-app('what the website keeps is there after a new start', async (app) => {
+for (const way of ENDS) app(`what the website has just stored is there at the next start, after "${way}"`, async (app) => {
   home.pages['/in'] = (_, answer) => answer.writeHead(200, { 'set-cookie': 'session=yes; Max-Age=600; HttpOnly; SameSite=Lax; Path=/' }).end();
-  await app.js(`fetch('/in').then(() => localStorage.setItem('kept', 'yes'))`);
-  await wait(500);
-  await app.end();
+  // So much isn't written by chance before the end. Once the answer is here, all of it has left the page.
+  await app.js(`(localStorage.setItem('kept', 'x'.repeat(1_000_000)), fetch('/in').then(() => true))`);
+  await app.quit(way);
   const again = start();
   try {
-    await until('the page', () => again.js(`localStorage.getItem('kept') === 'yes'`));
+    await at(again, '/');
+    assert.equal(await again.js(`localStorage.getItem('kept')?.length`), 1_000_000);
     assert.equal(home.asked.at(-1).cookie, 'session=yes');
     await again.js('localStorage.clear()');
   } finally {

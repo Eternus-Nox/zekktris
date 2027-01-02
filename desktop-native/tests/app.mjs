@@ -130,6 +130,11 @@ export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
   /** An entry of the tray, or else of the menu bar. `false`: there is none, or it is grey. */
   app.choose = (title) => tell({ choose: title });
   app.canChoose = (title) => tell({ 'can choose': title });
+  /** By an entry of the tray or of the menu bar. It may be gone before it answers. */
+  app.quit = (title) => {
+    app.choose(title).catch(() => {});
+    return until('the end', () => app.ended);
+  };
   app.picture = (to, where) => tell({ picture: to, in: where });
   /** `what`: "tray", "dock" or "bar". */
   app.pictureOf = (what, to, where) => tell({ picture: to, of: what, in: where });

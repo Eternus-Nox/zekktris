@@ -238,8 +238,11 @@ impl Program {
         }
     }
 
-    /// tao ends the process after this, and drops nothing. Windows would leave the icon beside the clock.
+    /// Everything that has to happen before the end happens here: if it was the system that ended the program, nothing
+    /// of it runs afterwards.
     fn end(&mut self) {
+        self.page(Page::leave);
+        // tao drops nothing either, and Windows would leave the icon beside the clock.
         self.tray = None;
         self.ends = true;
     }

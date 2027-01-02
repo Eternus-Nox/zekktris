@@ -146,6 +146,18 @@ impl Page for Website {
             let _: () = unsafe { msg_send![&*stored, _logUserInteraction: &*address, completionHandler: &*done] };
         }
     }
+
+    /// Half a file is no use to anybody, so it goes. What the website has just stored has to stay, for example that
+    /// somebody has signed out. WebKit would write it down half a second later, but its processes end with this one.
+    fn leave(&self) {
+        self.guard.ivars().files.take().iter().for_each(Saving::clear);
+        // SAFETY: reads a setting of the view.
+        let stored = unsafe { self.view.webview().configuration().websiteDataStore() };
+        if stored.respondsToSelector(sel!(_sendNetworkProcessWillSuspendImminently)) {
+            // SAFETY: WebKit has the method, it takes nothing and gives nothing. It comes back when all is written.
+            let _: () = unsafe { msg_send![&*stored, _sendNetworkProcessWillSuspendImminently] };
+        }
+    }
 }
 
 fn configuration(mtm: MainThreadMarker) -> Retained<WKWebViewConfiguration> {
@@ -290,6 +302,15 @@ struct Saving {
     /// It grows in a folder of its own, and takes its place only when it is whole.
     part: PathBuf,
     target: PathBuf,
+}
+
+impl Saving {
+    /// Takes its folder away.
+    fn clear(&self) {
+        if let Some(folder) = self.part.parent() {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
 }
 
 define_class!(
@@ -604,9 +625,7 @@ impl Guard {
         drop(files);
         let whole = how == downloads::State::Completed;
         let how = if whole && fs::rename(&file.part, &file.target).is_err() { downloads::State::Interrupted } else { how };
-        if let Some(folder) = file.part.parent() {
-            let _ = fs::remove_dir_all(folder);
-        }
+        file.clear();
         self.tell(FromPage::Download { id: file.id, step: Step::Ends(how) });
     }
 }

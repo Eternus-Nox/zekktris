@@ -69,10 +69,20 @@ jobs:
         if: always()
         run: cargo build --locked --features stand-in
 
+      - name: Try the window against a made-up server
+        if: always()
+        timeout-minutes: 15
+        run: node --test --test-reporter=spec --test-name-pattern="in the middle of a file|just stored" tests/window.mjs
+
       - name: Try what only Windows has
         if: always()
         timeout-minutes: 6
-        run: node --test --test-reporter=spec --test-name-pattern="a name is right|two lines" tests/windows.mjs
+        run: node --test --test-reporter=spec --test-name-pattern="dictionary|two " tests/windows.mjs
+
+      - name: Try what is around the window
+        if: always()
+        timeout-minutes: 6
+        run: node --test --test-reporter=spec --test-name-pattern="nobody can see" tests/around.mjs
 
       - name: Build the app as people get it
         if: always()
@@ -81,7 +91,7 @@ jobs:
       - name: Try the app as people get it
         if: always()
         timeout-minutes: 10
-        run: node --test --test-reporter=spec --test-name-pattern="icon beside|notification|shared through" tests/built.mjs
+        run: node --test --test-reporter=spec --test-name-pattern="notification|shared through" tests/built.mjs
 
       - name: Keep what was seen
         if: always()
