@@ -207,6 +207,7 @@ import com.zekktris.ui.components.ImageLightbox
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.MessageContent
 import com.zekktris.ui.components.PrimaryButton
+import com.zekktris.ui.components.AuthorMark
 import com.zekktris.ui.components.NameTag
 import com.zekktris.ui.components.StaffName
 import com.zekktris.ui.components.StreakPill
@@ -2885,6 +2886,9 @@ private fun MessageRow(
                                 .weight(1f, fill = false)
                                 .clickable(enabled = profileTapEnabled) { msg.author?.let { store.openProfile(it) } },
                         )
+                        val mark = Modifier.align(Alignment.CenterVertically).padding(start = 5.dp)
+                        if (msg.webhookId != null) AuthorMark("WEBHOOK", p.accent2, mark)
+                        else if (realAuthor?.isBot == true) AuthorMark("BOT", p.accent, mark)
                         Text(
                             shortTime(msg.createdAt),
                             color = ZkInk.ink3,
