@@ -270,17 +270,24 @@ fn look(program: &Program) -> Value {
     let Some(main) = main else { return json!(null) };
     let window = &main.window;
     let (at, size) = (system::place_of(window), system::inner_size(window));
+    #[cfg(target_os = "linux")]
+    let small = system::stand_in::small(window);
+    // On the others it is a window of its own.
+    #[cfg(not(target_os = "linux"))]
+    let small = None::<[i32; 4]>;
     json!({
         "visible": window.is_visible(),
         "minimized": window.is_minimized(),
         "maximized": window.is_maximized(),
         "fills the screen": window.fullscreen().is_some(),
+        "in front": window.is_focused(),
         "title": window.title(),
         "at": at.map(|at| [at.x, at.y]),
         "size": [size.width, size.height],
         // None while the screens are asleep.
         "screens": window.available_monitors().count(),
         "question": system::stand_in::question(window),
+        "small": small,
         "servers": servers.is_some(),
         "process": main.page.process(),
     })

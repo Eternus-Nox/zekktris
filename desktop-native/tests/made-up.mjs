@@ -91,7 +91,7 @@ export function app(name, run, { given = [], of = {}, first } = {}) {
       bad++;
       const asked = home.asked.map(({ at, path }) => `${path} after ${at - began} ms`);
       console.log(`"${name}":\n${app.orders.map((order) => order.slice(0, 150)).join('\n')}\nThe server was asked for: ${asked.join(', ') || 'nothing'}`);
-      error.message += `\n${app.orders.slice(-12).join('\n')}\n${app.complaints}`;
+      error.message += app.story();
       screen(`failed ${name}`);
       throw error;
     } finally {

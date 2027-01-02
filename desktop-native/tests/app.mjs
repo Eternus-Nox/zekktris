@@ -168,6 +168,8 @@ export function startAt(path, given, { env = {}, free = !MAC } = {}) {
   app.picture = (to, where) => tell({ picture: to, in: where });
   /** `what`: "tray", "dock" or "bar". */
   app.pictureOf = (what, to, where) => tell({ picture: to, of: what, in: where });
+  /** What it did and said last, for whoever reads why a test has failed. */
+  app.story = () => `\n${app.orders.slice(-12).join('\n')}\n${app.complaints}${app.ended ? `\nIt has ended: ${JSON.stringify(app.ended)}` : ''}`;
   app.saw = (what) => app.orders.some((order) => (what instanceof RegExp ? what.test(order) : order === what));
   app.gone = gone;
   if (LINUX) usesHands(app);
@@ -185,9 +187,9 @@ function usesHands(app) {
   const { look } = app, { HANDS, where } = linux, { pid } = app.program;
   // Every order brings the app to the front first.
   const at = async (x, y, small) => {
-    await look();
-    const [left, top] = where(pid, small);
-    return [Math.round(left + x), Math.round(top + y)];
+    const its = small ? (await look()).small : (await look(), [0, 0]);
+    const [left, top] = where(pid);
+    return [Math.round(left + its[0] + x), Math.round(top + its[1] + y)];
   };
   app.click = async (x = 60, y = 45, small) => HANDS.press(...(await at(x, y, small)));
   app.rightClick = async (x = 60, y = 45, small) => HANDS.press(...(await at(x, y, small)), 'right');

@@ -77,7 +77,9 @@ jobs:
           rustup default $RUST
 
       - name: Get Chromium
-        run: bash pack/linux/get-cef.sh "$CEF_PATH"
+        run: |
+          bash pack/linux/get-cef.sh "$CEF_PATH"
+          echo "Chromium knows the dialogs of GTK: $(grep -c gtk_file_chooser "$CEF_PATH/libcef.so" || true)" | tee -a "$ZK_SEEN/computer.txt"
 
       - name: Build the app for the tests
         run: |
@@ -94,12 +96,12 @@ jobs:
       - name: Let every program have a sandbox
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      # When it doesn't, nobody has to wait for the rest.
+      # When it doesn't, nobody has to wait for the rest. Here and below: what a failed test has left open would keep its step
+      # waiting (`--test-force-exit`).
       - name: See whether it starts
         timeout-minutes: 3
         run: |
-          [ "${{ matrix.part }}" != package ] || echo "STARTS=yes" >> "$GITHUB_ENV"
-          bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec --test-name-pattern "the website finds the app" tests/window.mjs 2>&1 | tee "$ZK_SEEN/start.txt"
+          bash tests/desk.sh ${{ matrix.desk }} node --test --test-force-exit --test-reporter=spec --test-name-pattern "the website finds the app" tests/window.mjs 2>&1 | tee "$ZK_SEEN/start.txt"
           echo "STARTS=yes" >> "$GITHUB_ENV"
 
       # ── The window ──
@@ -115,39 +117,39 @@ jobs:
       - name: Try the window against a made-up server
         if: always() && env.STARTS && matrix.part == 'window'
         timeout-minutes: 15
-        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/window.mjs 2>&1 | tee "$ZK_SEEN/window.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-force-exit --test-reporter=spec tests/window.mjs 2>&1 | tee "$ZK_SEEN/window.txt"
 
       - name: Try what the system adds to it
         if: always() && env.STARTS && matrix.part == 'window'
         timeout-minutes: 10
-        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/windows.mjs 2>&1 | tee "$ZK_SEEN/windows.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-force-exit --test-reporter=spec tests/windows.mjs 2>&1 | tee "$ZK_SEEN/windows.txt"
 
       - name: Try the bar at the top of the window
         if: always() && env.STARTS && matrix.part == 'window'
         timeout-minutes: 10
-        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/bar.mjs 2>&1 | tee "$ZK_SEEN/bar.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-force-exit --test-reporter=spec tests/bar.mjs 2>&1 | tee "$ZK_SEEN/bar.txt"
 
       - name: Try what is around the window
         if: always() && env.STARTS && matrix.part == 'window'
         timeout-minutes: 10
-        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/around.mjs 2>&1 | tee "$ZK_SEEN/around.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-force-exit --test-reporter=spec tests/around.mjs 2>&1 | tee "$ZK_SEEN/around.txt"
 
       - name: Try what only Linux has
         if: always() && env.STARTS && matrix.part == 'window'
         timeout-minutes: 10
-        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/linux.mjs 2>&1 | tee "$ZK_SEEN/linux.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-force-exit --test-reporter=spec tests/linux.mjs 2>&1 | tee "$ZK_SEEN/linux.txt"
 
       # ── The file that people get ──
 
       - name: Try it where nobody has told the system about it
         if: always() && env.STARTS && matrix.part == 'package' && matrix.desk == 'x11'
         timeout-minutes: 10
-        run: bash tests/desk.sh x11 node --test --test-reporter=spec tests/sandbox.mjs 2>&1 | tee "$ZK_SEEN/sandbox.txt"
+        run: bash tests/desk.sh x11 node --test --test-force-exit --test-reporter=spec tests/sandbox.mjs 2>&1 | tee "$ZK_SEEN/sandbox.txt"
 
       - name: Try an update
         if: always() && env.STARTS && matrix.part == 'package'
         timeout-minutes: 10
-        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/update.mjs 2>&1 | tee "$ZK_SEEN/update.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node --test --test-force-exit --test-reporter=spec tests/update.mjs 2>&1 | tee "$ZK_SEEN/update.txt"
 
       - name: Build the app as people get it
         if: always() && env.STARTS && matrix.part == 'package'
@@ -192,7 +194,7 @@ jobs:
         timeout-minutes: 12
         run: |
           ZK_TODAY=~/today.AppImage ZK_NEW=~/as-people-get-it.AppImage \
-            bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec tests/arrive.mjs 2>&1 | tee "$ZK_SEEN/arrive.txt"
+            bash tests/desk.sh ${{ matrix.desk }} node --test --test-force-exit --test-reporter=spec tests/arrive.mjs 2>&1 | tee "$ZK_SEEN/arrive.txt"
 
       # ── With a whole Zekktris behind it ──
 
@@ -228,14 +230,14 @@ jobs:
           DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call
           # The website here offers somebody's picture only while one shows and watches none.
           ZK_ONE_BY_ONE: 1
-        run: bash tests/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-reporter=spec tests/call.mjs 2>&1 | tee "$ZK_SEEN/call.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-force-exit --test-reporter=spec tests/call.mjs 2>&1 | tee "$ZK_SEEN/call.txt"
 
       - name: Measure it at rest
         if: always() && env.STARTS && matrix.part == 'calls'
         timeout-minutes: 10
         env:
           DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/rest
-        run: bash tests/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-reporter=spec tests/rest.mjs 2>&1 | tee "$ZK_SEEN/rest.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-force-exit --test-reporter=spec tests/rest.mjs 2>&1 | tee "$ZK_SEEN/rest.txt"
 
       - name: Build the app of Electron
         if: env.STARTS && matrix.part == 'beside'
@@ -250,7 +252,7 @@ jobs:
         timeout-minutes: 18
         env:
           DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/beside
-        run: bash tests/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-reporter=spec tests/beside.mjs 2>&1 | tee "$ZK_SEEN/beside.txt"
+        run: bash tests/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-force-exit --test-reporter=spec tests/beside.mjs 2>&1 | tee "$ZK_SEEN/beside.txt"
 
       - name: Keep what was seen
         if: always()

@@ -1,7 +1,7 @@
 //! Small windows that want to know something: a question of the program or of the page, and what somebody wants to share.
 //! The desktop has windows for questions, but not in the colours of the theme. One is shown at a time, and the others wait.
 
-use super::{colours, is_wayland, sources, waits_for};
+use super::{colours, is_wayland, sources};
 use crate::engine::{OWN_BAR, OwnPage};
 use crate::frame::dpi::LogicalSize;
 use crate::frame::event_loop::{aside, later};
@@ -19,7 +19,7 @@ const SHARE: &str = include_str!("../../../pages/share.html");
 const YES: &str = "yes";
 
 struct Question {
-    /// The window it belongs to.
+    /// The window in which it is asked.
     of: Handle,
     title: &'static str,
     page: &'static str,
@@ -104,10 +104,7 @@ fn show_next() {
     system::dress(&window, &theme);
     let script = format!("window.zekktrisAsks = {{ about: {}, send }};", asked.about);
     match OwnPage::new(&window, asked.page, script, &theme, heard) {
-        Ok(page) => {
-            waits_for(&asked.of, true);
-            SHOWN.set(Some(Shown { page, window, asked }));
-        }
+        Ok(page) => SHOWN.set(Some(Shown { page, window, asked })),
         // Chromium makes no page any more: the program is about to end.
         Err(_) => (asked.done)(None),
     }
@@ -135,7 +132,6 @@ fn appear(high: f64) {
     SHOWN.with_borrow(|shown| {
         let Some(Shown { page, window, asked }) = shown else { return };
         window.set_inner_size(LogicalSize::new(asked.wide, high));
-        super::put_before(window, &asked.of);
         window.set_visible(true);
         system::come_forward(window);
         page.focus();
@@ -144,15 +140,13 @@ fn appear(high: f64) {
 
 fn finish(answer: Option<String>) {
     let Some(Shown { page, window, asked }) = SHOWN.take() else { return };
-    // First, or the desktop would give the keyboard to another program.
-    waits_for(&asked.of, false);
     drop(page);
     drop(window);
     (asked.done)(answer);
     show_next();
 }
 
-/// Takes away the question that hangs on this window, and those that wait for it. The answer is "no".
+/// Takes away the question that lies in this window, and those that wait for it. The answer is "no".
 pub fn end_question(window: &Handle) {
     let of_it = |question: &Question| question.of == *window;
     let waiting = WAITING.with_borrow_mut(|all| {
@@ -168,16 +162,24 @@ pub fn end_question(window: &Handle) {
     }
 }
 
-/// The window of the question that hangs on this one.
-pub fn on(window: &Handle) -> Option<Handle> {
-    SHOWN.with_borrow(|shown| shown.as_ref().filter(|shown| shown.asked.of == *window).map(|shown| shown.window.handle()))
+pub fn is_open(window: &Handle) -> bool {
+    SHOWN.with_borrow(|shown| shown.as_ref().is_some_and(|shown| shown.asked.of == *window && shown.window.is_visible()))
+}
+
+/// Somebody closes this window. If a question lies in it, they mean that one.
+pub fn closes_its_question(window: &Handle) -> bool {
+    let is_open = is_open(window);
+    if is_open {
+        later(Duration::ZERO, || finish(None));
+    }
+    is_open
 }
 
 #[cfg(feature = "stand-in")]
 pub mod stand_in {
     use super::*;
 
-    /// What the question on the window says, and its buttons. Once somebody can see it.
+    /// What the question in the window says, and its buttons. Once somebody can see it.
     pub fn question(window: &Window) -> Option<(Vec<String>, Vec<String>)> {
         SHOWN.with_borrow(|shown| {
             let Shown { window, asked, .. } = shown.as_ref().filter(|shown| shown.asked.of == window.handle())?;

@@ -79,14 +79,13 @@ const onGnome = {
 export const HANDS = WAYLAND ? onGnome : onX11;
 
 const area = ({ place: [, , width, height] }) => width * height;
-/** A window of this program: its large one, or the small one in front of that. */
-export function windowOf(pid, small = false) {
-  const all = HANDS.windows(pid).sort((a, b) => area(b) - area(a));
-  const it = small ? all.at(-1) : all[0];
+/** The window of this program, or the largest if it has several. */
+export function windowOf(pid) {
+  const [it] = HANDS.windows(pid).sort((a, b) => area(b) - area(a));
   if (!it) throw new Error(`no window of ${pid} can be seen`);
   return it;
 }
-export const where = (pid, small) => windowOf(pid, small).place;
+export const where = (pid) => windowOf(pid).place;
 
 /** Another program with a window of 400 x 400 dots, until it is killed. Something moves in it: of a screen on which nothing
  *  does no pictures are sent. */
@@ -111,29 +110,37 @@ export const colourAt = (x, y) => {
 
 // ── Reading what stands on the screen ──
 
-/** Every text on the first screen, and where its middle is. Words of one line are one text if no more than a space is between
- *  them. Dark letters on something bright are read best, so for the others the picture is turned round. */
-function read(turned) {
-  const [now, large] = ['/tmp/zk-now.png', '/tmp/zk-large.png'];
-  if (!turned) HANDS.picture(now);
+const [NOW, TWICE] = ['/tmp/zk-now.png', '/tmp/zk-twice-as-large.png'];
+/** No single way finds every text. Dark letters on something bright are read best, so for the others the picture is turned
+ *  round. And whoever is told how large the dots are misses some buttons and finds other texts. */
+const WAYS = [[], ['-negate']].flatMap((turned) => [['--dpi', 192], []].map((dots) => ({ turned, dots })));
+
+/** Every text in the picture of the first screen, and where its middle is. Words next to each other are one text if no more
+ *  than a space is between them. */
+function read({ turned, dots }) {
   // Small letters are read better when they are larger.
-  run('convert', now, '-crop', `${SCREEN.join('x')}+0+0`, '+repage', '-colorspace', 'Gray', ...(turned ? ['-negate'] : []), '-resize', '200%', large);
-  const rows = run('tesseract', large, '-', '--dpi', 192, '--psm', 11, 'tsv').split('\n').slice(1).map((row) => row.split('\t'));
+  run('convert', NOW, '-crop', `${SCREEN.join('x')}+0+0`, '+repage', '-colorspace', 'Gray', ...turned, '-resize', '200%', TWICE);
+  const rows = run('tesseract', TWICE, '-', ...dots, '--psm', 11, 'tsv').split('\n').slice(1).map((row) => row.split('\t'));
+  const words = rows.filter(([,,,,,,,,,, sure, word]) => word?.trim() && sure >= 20)
+    .map(([,,,,,, left, top, wide, tall,, text]) => ({ text, left: +left, right: +left + +wide, y: +top + tall / 2, tall: +tall }));
   const texts = [];
-  for (const [, page, block, part, row, , left, top, wide, tall, sure, word] of rows) {
-    if (!word?.trim() || sure < 20) continue;
-    const line = [page, block, part, row].join(), last = texts.at(-1), right = +left + +wide;
-    if (last?.line === line && left - last.right < 24) Object.assign(last, { right, text: `${last.text} ${word}` });
-    else texts.push({ line, left: +left, right, text: word, y: (+top + tall / 2) / 2 });
+  for (const word of words.sort((a, b) => a.left - b.left)) {
+    const beside = (it) => Math.abs(it.y - word.y) < Math.max(it.tall, word.tall) / 2 && Math.abs(word.left - it.right) < 24;
+    const it = texts.find(beside);
+    if (it) Object.assign(it, { right: word.right, text: `${it.text} ${word.text}` });
+    else texts.push(word);
   }
-  return texts.map(({ text, left, right, y }) => ({ text, x: Math.round((left + right) / 4), y: Math.round(y) }));
+  return texts.map(({ text, left, right, y }) => ({ text, x: Math.round((left + right) / 4), y: Math.round(y / 2) }));
 }
 
 /** Every place on the screen where a text like this stands, from the top down. */
 export function find(like) {
-  const those = (all) => all.filter(({ text }) => like.test(text)).sort((a, b) => a.y - b.y);
-  const first = those(read());
-  return first.length ? first : those(read(true));
+  HANDS.picture(NOW);
+  for (const way of WAYS) {
+    const those = read(way).filter(({ text }) => like.test(text));
+    if (those.length) return those.sort((a, b) => a.y - b.y);
+  }
+  return [];
 }
 
 /** Waits for a text on the screen. Of several it takes the first, or the last one. */
@@ -141,7 +148,7 @@ export async function shown(like, { ms = 15_000, last = false } = {}) {
   for (const end = Date.now() + ms; ; await rest(300)) {
     const it = find(like).at(last ? -1 : 0);
     if (it) return it;
-    if (Date.now() > end) throw new Error(`${like} never stood on the screen, only: ${[...read(), ...read(true)].map(({ text }) => text).join(' | ')}`);
+    if (Date.now() > end) throw new Error(`${like} never stood on the screen, only: ${WAYS.flatMap(read).map(({ text }) => text).join(' | ')}`);
   }
 }
 export async function touch(like, how) {

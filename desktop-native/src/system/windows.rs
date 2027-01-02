@@ -49,9 +49,12 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, PIPE_REJECT_REMOTE_CLIENTS,
     PeekNamedPipe,
 };
-use windows::Win32::UI::Controls::*;
+use windows::Win32::System::SystemServices::APPCOMMAND_ID;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, SetFocus, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, IsWindowEnabled, SetFocus, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, FOS_FORCEFILESYSTEM, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
@@ -204,14 +207,18 @@ pub fn dress(window: &Window, theme: &Theme) {
     colour(window, theme);
     let window = handle(window);
     fit_the_menu(window);
-    // SAFETY: `sized` is there as long as the program, and it gets nothing but numbers.
-    let _ = unsafe { SetWindowSubclass(window, Some(sized), 1, 0) };
+    // SAFETY: `heard` is there as long as the program, and it gets nothing but numbers.
+    let _ = unsafe { SetWindowSubclass(window, Some(heard), 1, 0) };
 }
 
 /// Hears that a window has another size, or that its screen shows everything larger or smaller now.
-unsafe extern "system" fn sized(window: HWND, message: u32, one: WPARAM, two: LPARAM, _: usize, _: usize) -> LRESULT {
-    if message == WM_SIZE {
-        fit_the_menu(window);
+unsafe extern "system" fn heard(window: HWND, message: u32, one: WPARAM, two: LPARAM, _: usize, _: usize) -> LRESULT {
+    match message {
+        WM_SIZE => fit_the_menu(window),
+        // Alt or F10, and nothing with it. There is no menu for them, but Windows would look for the next letter in one, and
+        // whoever is writing would miss it.
+        WM_SYSCOMMAND if one.0 as u32 & 0xfff0 == SC_KEYMENU && two.0 == 0 => return LRESULT(0),
+        _ => {}
     }
     // SAFETY: passes on what came. With this one comes a pointer to a rectangle, and it is good until the answer.
     unsafe {
@@ -331,6 +338,12 @@ pub fn leave_out(window: &Window, is: bool) {
     } else if let Some(title) = TITLE.take() {
         window.set_title(&title);
     }
+}
+
+/// Windows does what somebody wants from it with a key of its own.
+pub fn pass_on(window: HWND, command: APPCOMMAND_ID) {
+    // SAFETY: what Windows does by itself for a window that doesn't know this key.
+    unsafe { DefWindowProcW(window, WM_APPCOMMAND, WPARAM(window.0 as usize), LPARAM((command.0 << 16) as isize)) };
 }
 
 /// Brings a window that is shown to the front, and the keyboard to it or to the question that hangs on it. Windows allows

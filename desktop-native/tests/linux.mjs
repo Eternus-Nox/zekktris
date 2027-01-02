@@ -7,7 +7,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PROGRAM, WAYLAND, hand, linux, screen, until, wait } from './app.mjs';
-import { app, at, home, scratch } from './made-up.mjs';
+import { app, at, home, question, scratch } from './made-up.mjs';
 
 const { HANDS, find, gnome, run, shares, shown, touch } = linux;
 const nothing = () => {};
@@ -33,6 +33,61 @@ app('the page is locked into a process of its own', async (app) => {
   const state = readFileSync(`/proc/${page}/status`, 'utf8');
   assert.match(state, /^Seccomp:\s*2$/m);
   assert.ok(/^NSpid:\s*(.+)$/m.exec(state)[1].split('\t').length > 1, 'it sees no other processes');
+});
+
+app('a question lies in the window, and nothing under it hears the mouse or the keys', async (app) => {
+  const asks = async () => {
+    await app.js(`void (window.said = 'nothing', setTimeout(() => (window.said = confirm('Leave this server?')), 50))`);
+    assert.deepEqual(await question(app), [['Leave this server?'], ['Cancel', 'OK']]);
+    await wait(500);
+  };
+  const isInTheMiddle = async () => {
+    const { small: [left, top, width, height], size } = await app.look();
+    return Math.abs(left - (size[0] - width) / 2) < 1 && Math.abs(top - (size[1] - height) / 2) < 1;
+  };
+  const says = (what) => until(`the answer ${what}`, () => app.js(`window.said === ${what}`));
+  await app.js(`void (window.heard = [], ['mousedown', 'mouseup', 'keydown', 'wheel'].forEach((what) => window.addEventListener(what, () => heard.push(what))))`);
+
+  await asks();
+  screen('a question');
+  assert.ok(await isInTheMiddle());
+  // As before, for the program too: otherwise the icon would ask for a look at what somebody is looking at.
+  assert.ok((await app.look())['in front']);
+  // Beside it, and on the button that closes the window.
+  await app.click(60, 300);
+  await app.click((await app.look()).size[0] - 23, 16);
+  await app.key('a');
+  // The window can still be moved and made larger, and the question stays in the middle.
+  const [left, top] = linux.where(app.program.pid);
+  await hand('press', left + 300, top + 16, 'twice');
+  await until('a large window', async () => (await app.look()).maximized);
+  await until('the question in the middle of it', isInTheMiddle);
+  await wait(500);
+  screen('a question in a large window');
+  await hand('press', 300, linux.LARGE[1] + 16, 'twice');
+  await until('the window as before', async () => !(await app.look()).maximized);
+  await app.key('Enter');
+  await says(true);
+
+  await asks();
+  await app.key('Esc');
+  await says(false);
+  // Another button than the one that Enter presses.
+  await asks();
+  await app.key('Tab');
+  await app.key('Tab');
+  await app.key('Tab');
+  await app.key('a');
+  await app.press('Cancel');
+  await says(false);
+  // Somebody who closes the window means the question.
+  await asks();
+  HANDS.close(linux.windowOf(app.program.pid));
+  await says(false);
+  assert.ok((await app.look()).visible);
+  assert.deepEqual(await app.js('heard'), []);
+  await app.key('b');
+  await until('the page has the keyboard again', () => app.js(`String(heard) === 'keydown'`));
 });
 
 app('the desktop shows a notification, and a click on it brings the window', async (app) => {
@@ -106,6 +161,38 @@ onGnome('on Ubuntu the icon is in the bar, and its menu opens there', async (app
   const before = home.wanted('/');
   await touch(/^Reload/);
   await until('the page again', () => home.wanted('/') === before + 1);
+});
+
+app('a wrong word gets a red line: the right mouse button knows better ones, or learns it', async (app) => {
+  const write = async (text) => {
+    await app.js(`void (document.body.innerHTML = '<textarea spellcheck="true" style="position:fixed;inset:32px 0 0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>', document.querySelector('textarea').focus())`);
+    for (const key of text) await app.key(key);
+  };
+  const offered = async () => {
+    await app.key('Esc');
+    app.orders.length = 0;
+    await app.rightClick(120, 62);
+    await until('a menu', () => app.saw(/^Offers/));
+    await wait(500);
+    return app.orders.find((order) => /^Offers/.test(order));
+  };
+  // Chromium looks words up behind everything else, and is slow at first.
+  const wrong = () => until('a menu with better words', async () => (await wait(1_000), await offered()).match(/spellcheck/g)?.length);
+  await write('a wrongg word ');
+  await wrong();
+  screen('the menu for a wrong word');
+  for (const key of ['Down', 'Enter']) await app.key(key);
+  await until('the right word', () => app.js(`document.querySelector('textarea').value === 'a wrong word '`));
+
+  await write('a wrongg word ');
+  // Behind the better ones.
+  for (let count = await wrong(); count; count--) await app.key('Down');
+  await app.key('Enter');
+  const dictionary = data(`${ID}/Chromium/Default/Custom Dictionary.txt`);
+  await until('Chromium knows it', () => existsSync(dictionary) && /^wrongg$/m.test(readFileSync(dictionary, 'utf8')));
+  await write('a wrongg word ');
+  await wait(3_000);
+  assert.doesNotMatch(await offered(), /spellcheck/);
 });
 
 app('"Start on login" is a file that starts exactly this program', async (app) => {

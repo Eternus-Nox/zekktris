@@ -1,5 +1,8 @@
 //! What runs in the process of a page. A page can do nothing but ask, and here it is asked from: the app's scripts run
 //! before the page's own, what they say goes to the program, and what the program sends runs in the page.
+//!
+//! They come in two steps. The guard over what a page shares runs as early as it gets. But then the window isn't complete:
+//! Chromium still puts names into it, and would overwrite ours. So everything else waits until the page has just begun.
 
 use cef::*;
 use std::cell::RefCell;
@@ -8,8 +11,11 @@ use std::os::raw::c_int;
 use std::rc::Rc;
 
 /// The program hands over the app's scripts under this name: one function. It gets `send`, which takes a text for the
-/// program, and `ask`, by which a page wants to share something (share.js). What it gives back hears what to share.
+/// program.
 pub const BEFORE: &str = "before";
+
+/// Also one function. It gets `ask`, by which a page wants to share something, and gives back the one that hears what.
+const GUARD: &str = include_str!("share.js");
 
 /// Messages between the two: a script from the program, a text for it, and what the page shares.
 pub const RUN: &str = "run";
@@ -20,7 +26,7 @@ pub const SHARE: &str = "share";
 #[derive(Default)]
 pub struct Page {
     before: String,
-    /// What the function gave back, and where it lives.
+    /// What the guard gave back, and where it lives.
     shares: Option<(V8Context, V8Value)>,
 }
 
@@ -35,34 +41,22 @@ wrap_render_process_handler! {
         /// Comes again in every new process. A page that goes elsewhere comes before the one from before has gone, under the
         /// same number, so nothing is taken away when one goes.
         fn on_browser_created(&self, browser: Option<&mut Browser>, extra_info: Option<&mut DictionaryValue>) {
-            eprintln!("page: browser {:?} begins, knows more: {}", browser.as_ref().map(|it| it.identifier()), extra_info.is_some());
             let (Some(browser), Some(known)) = (browser, extra_info) else { return };
             let before = CefString::from(&known.string(Some(&BEFORE.into()))).to_string();
-            eprintln!("page: has the key {}, {} letters, starts with {:?}", known.has_key(Some(&BEFORE.into())), before.len(), before.get(..20));
             self.pages.borrow_mut().insert(browser.identifier(), Page { before, shares: None });
         }
 
-        /// Before any script of the page, and of every frame in it.
+        /// In every frame, also in one that never loads anything.
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
-            eprintln!("page: a context, {} {} {}", browser.is_some(), frame.is_some(), context.is_some());
             let (Some(browser), Some(frame), Some(context)) = (browser, frame, context) else { return };
-            let number = browser.identifier();
-            eprintln!("page: in browser {number}, main {}, at {}, known {}", frame.is_main(), CefString::from(&frame.url()), self.pages.borrow().contains_key(&number));
-            let Some(before) = self.pages.borrow().get(&number).map(|page| page.before.clone()) else { return };
-            let mut function = None;
-            let mut wrong = None;
-            let ran = context.eval(Some(&before.as_str().into()), None, 0, Some(&mut function), Some(&mut wrong));
-            eprintln!("page: it ran {ran}, a function {:?}, wrong {:?}", function.as_ref().map(|it| it.is_function()), wrong.map(|it| CefString::from(&it.message()).to_string()));
-            let says = |name: &str| v8_value_create_function(Some(&name.into()), Some(&mut Says::new(frame.clone())));
-            let given = [says(SAID), says(SHARE)];
-            eprintln!("page: gives {} {}", given[0].is_some(), given[1].is_some());
-            let called = function.clone();
-            let shares = function.and_then(|it| it.execute_function(None, Some(&given)));
-            let wrong = called.and_then(|it| it.exception()).map(|it| CefString::from(&it.message()).to_string());
-            eprintln!("page: it gave {:?}, wrong {wrong:?}", shares.as_ref().map(|it| (it.is_function(), it.is_undefined())));
-            if frame.is_main() != 0 && let Some(page) = self.pages.borrow_mut().get_mut(&number) {
+            let shares = starts(context, frame, GUARD, SHARE);
+            if frame.is_main() != 0 && let Some(page) = self.pages.borrow_mut().get_mut(&browser.identifier()) {
                 page.shares = shares.filter(|it| it.is_function() != 0).map(|it| (context.clone(), it));
             }
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(Begins::new(self.pages.clone()))
         }
 
         fn on_context_released(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
@@ -84,7 +78,7 @@ wrap_render_process_handler! {
             match CefString::from(&message.name()).to_string().as_str() {
                 RUN => {
                     if let Some(context) = frame.v8_context() {
-                        context.eval(Some(&text), None, 0, Some(&mut None), Some(&mut None));
+                        run(&context, &text);
                     }
                 }
                 SHARE => {
@@ -98,6 +92,54 @@ wrap_render_process_handler! {
             }
             1
         }
+    }
+}
+
+wrap_load_handler! {
+    struct Begins {
+        pages: Pages,
+    }
+
+    impl LoadHandler {
+        /// The page is there, and nothing of it has run. Who asks for its context gets one: Chromium itself waits for the
+        /// page's first script, and some pages have none.
+        fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
+            let (Some(browser), Some(frame)) = (browser, frame.filter(|it| it.is_main() != 0)) else { return };
+            let Some(mut context) = frame.v8_context() else { return };
+            let before = self.pages.borrow().get(&browser.identifier()).map(|page| page.before.clone());
+            if let Some(before) = before {
+                starts(&mut context, frame, &before, SAID);
+            }
+        }
+    }
+}
+
+/// Runs a script that is one function, and calls it with one of the program's, which hands on what it hears as `what`.
+fn starts(context: &mut V8Context, frame: &Frame, script: &str, what: &str) -> Option<V8Value> {
+    if context.enter() == 0 {
+        return None;
+    }
+    let says = v8_value_create_function(Some(&what.into()), Some(&mut Says::new(frame.clone())));
+    let gives = run(context, &script.into()).and_then(|function| {
+        let gives = function.execute_function(None, Some(&[says]));
+        is_wrong(function.exception());
+        gives
+    });
+    context.exit();
+    gives
+}
+
+fn run(context: &V8Context, script: &CefString) -> Option<V8Value> {
+    let (mut gives, mut wrong) = (None, None);
+    context.eval(Some(script), None, 0, Some(&mut gives), Some(&mut wrong));
+    is_wrong(wrong);
+    gives
+}
+
+/// When a script of the app's own goes wrong nothing happens, so a test has to hear of it.
+fn is_wrong(what: Option<V8Exception>) {
+    if cfg!(feature = "stand-in") && let Some(what) = what {
+        eprintln!("A script of the app: {}", CefString::from(&what.message()));
     }
 }
 

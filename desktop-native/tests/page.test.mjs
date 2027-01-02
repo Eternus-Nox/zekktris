@@ -282,8 +282,8 @@ function sharing({ frame = false, clicked = true } = {}) {
   const window = {};
   window.top = frame ? {} : window;
   const said = [];
-  const names = ['window', 'navigator', 'Navigator', 'MediaDevices'];
-  const script = Function(...names, `return (${source('engine/cef/share.js')})`)(window, navigator, Navigator, MediaDevices);
+  // So early there is no `MediaDevices` in the window yet.
+  const script = Function('window', 'navigator', 'Navigator', `return (${source('engine/cef/share.js')})`)(window, navigator, Navigator);
   return { asked, said, navigator, MediaDevices, media: navigator.mediaDevices, choose: script(() => said.push('wants to share')) };
 }
 

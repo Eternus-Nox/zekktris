@@ -21,7 +21,7 @@ mod x11;
 use crate::engine;
 use crate::frame::event_loop::EventLoop;
 use crate::frame::window::{Handle, MonitorHandle, Window, WindowBuilder};
-use cef::{ImplDisplay, ImplView, ImplWindow, Rect};
+use cef::{ImplDisplay, ImplView, ImplWindow};
 use std::cell::Cell;
 use std::ffi::c_int;
 use std::fmt::Display;
@@ -44,7 +44,7 @@ pub use computer::{read_computer, stay_awake, watch_computer};
 pub use desktop::{start_at_login, started_at_login, starts_at_login};
 pub use launcher::{ask_for_a_look, show_icons, show_progress, show_unread};
 pub use notes::Notes;
-pub use question::{ask, choose_what_to_share, end_question, page_asks, page_says, say};
+pub use question::{ask, choose_what_to_share, closes_its_question, end_question, page_asks, page_says, say};
 pub use sandbox::{SET_UP, ensure as ensure_the_sandbox, set_up as set_up_the_sandbox};
 pub use tray::Tray;
 pub use update::{fetch, take, tidy};
@@ -216,7 +216,7 @@ pub fn framed(window: WindowBuilder) -> WindowBuilder {
     window
 }
 
-/// Always in front of the big window.
+/// A part of the big window, in front of everything else in it.
 pub fn dialog_of(big: Option<&Window>, dialog: WindowBuilder) -> WindowBuilder {
     match big {
         Some(big) => dialog.with_owner(&big.handle()),
@@ -224,18 +224,12 @@ pub fn dialog_of(big: Option<&Window>, dialog: WindowBuilder) -> WindowBuilder {
     }
 }
 
-/// While its dialog is open the big window takes neither clicks nor keys.
-pub fn waits(big: &Window, is: bool) {
-    waits_for(&big.handle(), is);
-}
+/// The big window takes neither clicks nor keys as long as a small one lies in it. Nobody has to tell it.
+pub fn waits(_: &Window, _: bool) {}
 
-fn waits_for(big: &Handle, is: bool) {
-    big.wait(is);
-}
-
-/// Whether the keyboard may go into the window. Otherwise it belongs to what hangs on it.
+/// Whether the keyboard may go to the page of this window. Otherwise it belongs to the small one that lies in it.
 pub fn is_free(window: &Handle) -> bool {
-    !window.waits()
+    !window.is_covered()
 }
 
 thread_local! {
@@ -268,13 +262,15 @@ pub fn show_title(window: &Window, title: &str) {
 /// The list of what can be shared is our own here, and its pictures are made before it is shown.
 pub fn leave_out(_: &Window, _: bool) {}
 
-/// Brings a window that is shown to the front, and the keyboard to it or to the question that hangs on it.
+/// Brings a window that is shown to the front, and with it whatever lies in it.
 pub fn come_forward(window: &Window) {
-    let question = question::on(&window.handle());
-    question.unwrap_or_else(|| window.handle()).on(|view| {
+    let window = window.handle().outer();
+    window.on(|view| {
         view.bring_to_top();
         view.activate();
     });
+    // If it was in front already, Chromium has taken the keyboard away from a small one in it.
+    window.give_the_keyboard();
 }
 
 /// A hidden window may go on filling the screen: nothing of it stays behind.
@@ -302,32 +298,14 @@ pub fn put_at(window: &Window, at: Point) {
     window.handle().on(|view| view.set_position(Some(&cef::Point { x: at.x as i32, y: at.y as i32 })));
 }
 
-/// Where a window goes that has no place of its own: in front of the one it belongs to, or into the middle of the screen.
-/// With Wayland the desktop does so by itself.
+/// Where a window goes that has no place of its own. A small one lies in the middle of the big one by itself, and with
+/// Wayland the desktop finds a place for every window.
 pub fn put_in_the_middle(window: &Window, big: Option<&Window>) {
-    match big {
-        Some(big) => put_before(window, &big.handle()),
-        None => put_within(window, None),
+    let screen = window.handle().on(ImplWindow::display).flatten().filter(|_| big.is_none());
+    if let Some(Screen { at, size: room, .. }) = screen.map(self::screen) {
+        let size = inner_size(window);
+        put_at(window, Point { x: at.x + (room.width - size.width) / 2.0, y: at.y + (room.height - size.height) / 2.0 });
     }
-}
-
-fn put_before(window: &Window, big: &Handle) {
-    put_within(window, big.on(|view| (view.bounds_in_screen(), view.display())).and_then(|(at, screen)| Some((at, screen?))));
-}
-
-fn put_within(window: &Window, big: Option<(Rect, MonitorHandle)>) {
-    let Some(screen) = big.as_ref().map(|(_, screen)| screen.clone()).or_else(|| window.handle().on(ImplWindow::display)?) else { return };
-    let room = screen.work_area();
-    let of = big.map_or(room.clone(), |(at, _)| at);
-    let Size { width, height } = inner_size(window);
-    let middle = |of: i32, long: i32, own: f64, from: i32, most: i32| {
-        let at = f64::from(of) + (f64::from(long) - own) / 2.0;
-        // All of it on the screen, even if the big window reaches beyond that.
-        at.min(f64::from(from + most) - own).max(from.into())
-    };
-    let x = middle(of.x, of.width, width, room.x, room.width);
-    let y = middle(of.y, of.height, height, room.y, room.height);
-    put_at(window, Point { x, y });
 }
 
 /// The size of what is inside. There is nothing around it.
@@ -361,7 +339,8 @@ pub mod stand_in {
     pub fn believe_in_front(_: &Window) {}
 
     pub fn say_in_front(window: &Window) {
-        if window.is_visible() && !window.is_focused() && question::on(&window.handle()).is_none() {
+        let window_of_the_desktop = window.handle().outer();
+        if window.is_visible() && !window_of_the_desktop.is_focused() && is_free(&window_of_the_desktop) {
             come_forward(window);
         }
     }
@@ -382,9 +361,14 @@ pub mod stand_in {
         false
     }
 
+    /// Where the small window lies in this one, and how large it is.
+    pub fn small(window: &Window) -> Option<[i32; 4]> {
+        window.handle().place_of_the_front().map(|at| [at.x, at.y, at.width, at.height])
+    }
+
     /// Takes back the question that is open.
     pub fn cancel_panel(window: &Window) -> bool {
-        let is_open = question::on(&window.handle()).is_some();
+        let is_open = question::is_open(&window.handle());
         end_question(&window.handle());
         is_open
     }

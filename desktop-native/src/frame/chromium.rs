@@ -3,6 +3,8 @@
 //! Chromium calls back in the middle of what it is asked to do. So nothing goes on to the program from within such a
 //! call: it is put down, and the program hears of it in its next turn (`event_loop::nudge`).
 
+mod small;
+
 pub mod dpi {
     #[derive(Clone, Copy)]
     pub struct LogicalSize<T> {
@@ -345,6 +347,7 @@ pub mod event_loop {
 pub mod window {
     use super::dpi::LogicalSize;
     use super::event_loop::{self, EventLoopWindowTarget, Open};
+    use super::small::Small;
     use crate::system;
     use cef::*;
     use std::cell::{Cell, RefCell};
@@ -352,6 +355,7 @@ pub mod window {
     use std::mem;
     use std::os::raw::c_int;
     use std::rc::Rc;
+    use std::time::Duration;
 
     pub type RGBA = (u8, u8, u8, u8);
 
@@ -397,7 +401,7 @@ pub mod window {
         resizable: bool,
         minimizable: bool,
         maximizable: bool,
-        owner: Option<cef::Window>,
+        big: Option<Handle>,
     }
 
     impl WindowBuilder {
@@ -411,7 +415,7 @@ pub mod window {
                 resizable: true,
                 minimizable: true,
                 maximizable: true,
-                owner: None,
+                big: None,
             }
         }
 
@@ -447,9 +451,9 @@ pub mod window {
             WindowBuilder { maximizable, ..self }
         }
 
-        /// It lies before the other one, and is done first.
-        pub fn with_owner(self, owner: &Handle) -> Self {
-            WindowBuilder { owner: owner.view.borrow().clone(), ..self }
+        /// It lies in front of the big one, and is done first.
+        pub fn with_owner(self, big: &Handle) -> Self {
+            WindowBuilder { big: Some(big.clone()), ..self }
         }
 
         /// A new window is always hidden here, and the keyboard goes to it only when it is asked to take it.
@@ -471,15 +475,23 @@ pub mod window {
             SO_FAR.set(SO_FAR.get() + 1);
             let is = Handle(Rc::new(Is {
                 id: WindowId(SO_FAR.get()),
+                size: RefCell::new(self.size.clone()),
                 wish: self,
                 view: RefCell::default(),
+                small: RefCell::default(),
+                holds: RefCell::default(),
+                bar: RefCell::default(),
                 shown: Cell::new(false),
                 goes: Cell::new(false),
-                waits: Cell::new(0),
                 pages: Cell::new(0),
-                open: RefCell::new(Some(Open::new())),
+                open: RefCell::default(),
             }));
-            window_create_top_level(Some(&mut Around::new(is.clone())));
+            if let Some(big) = &is.wish.big {
+                big.holds.borrow_mut().push(is.clone());
+            } else {
+                is.open.replace(Some(Open::new()));
+                window_create_top_level(Some(&mut Around::new(is.clone())));
+            }
             Window { is }
         }
     }
@@ -517,13 +529,17 @@ pub mod window {
     pub struct Is {
         id: WindowId,
         wish: WindowBuilder,
-        /// Chromium's window, for as long as it is there.
+        size: RefCell<Size>,
+        /// Chromium's window, for as long as it is there. A small one has none: it lies in the big one.
         view: RefCell<Option<cef::Window>>,
+        small: RefCell<Option<Small>>,
+        /// The small ones in this one. The last is in front.
+        holds: RefCell<Vec<Handle>>,
+        /// Where its page has the bar.
+        bar: RefCell<Vec<DraggableRegion>>,
         shown: Cell<bool>,
         /// The program doesn't need it any more, so nobody is asked when it closes.
         goes: Cell<bool>,
-        /// How many windows hang on it that have to be done first.
-        waits: Cell<usize>,
         /// How many pages are in it. They go first.
         pages: Cell<usize>,
         open: RefCell<Option<Open>>,
@@ -543,7 +559,13 @@ pub mod window {
 
         pub fn put_in(&self, page: &BrowserView) {
             self.pages.set(self.pages.get() + 1);
-            self.on(|view| view.add_child_view(Some(&mut View::from(page))));
+            if let Some(big) = &self.wish.big {
+                let small = big.on(|big| Small::new(big, page)).flatten();
+                self.small.replace(small);
+                self.lie_in_the_middle();
+            } else {
+                self.on(|view| view.add_child_view(Some(&mut View::from(page))));
+            }
         }
 
         /// The last page takes the window with it, once nobody needs that any more.
@@ -556,10 +578,20 @@ pub mod window {
             self.goes.get()
         }
 
+        pub fn is_small(&self) -> bool {
+            self.wish.big.is_some()
+        }
+
         /// Nobody has to look at it while its page says goodbye.
         pub fn let_go(&self) {
             self.goes.set(true);
             self.hide();
+            if let Some(big) = &self.wish.big {
+                big.holds.borrow_mut().retain(|it| it.id != self.id);
+                if let Some(small) = self.small.take() {
+                    small.take_out();
+                }
+            }
         }
 
         fn close_if_empty(&self) {
@@ -568,22 +600,93 @@ pub mod window {
             }
         }
 
+        fn show(&self, is: bool) {
+            self.shown.set(is);
+            self.on(|view| if is { view.show() } else { view.hide() });
+            if let Some(small) = self.small() {
+                small.show(is);
+            }
+            if let Some(big) = &self.wish.big {
+                big.can_be_taken();
+            }
+        }
+
         pub fn hide(&self) {
-            self.shown.set(false);
-            self.on(ImplWindow::hide);
+            self.show(false);
+            if let Some(big) = self.wish.big.as_ref().filter(|big| !big.goes()) {
+                big.give_the_keyboard();
+            }
         }
 
+        /// As long as a small one in it has the keyboard, Chromium says that the big one isn't in front.
         pub fn is_focused(&self) -> bool {
-            self.is(ImplWindow::is_active)
+            self.is(ImplWindow::is_active) || self.front().and_then(|small| small.small()).is_some_and(|small| small.has_the_keyboard())
         }
 
-        /// Another window wants to be done first, or is.
-        pub fn wait(&self, waits: bool) {
-            self.waits.set(if waits { self.waits.get() + 1 } else { self.waits.get().saturating_sub(1) });
+        // ── What has to do with small windows ──
+
+        fn small(&self) -> Option<Small> {
+            self.small.borrow().clone()
         }
 
-        pub fn waits(&self) -> bool {
-            self.waits.get() > 0
+        /// The small window in front of everything else in this one.
+        fn front(&self) -> Option<Handle> {
+            self.holds.borrow().iter().rfind(|small| small.shown.get()).cloned()
+        }
+
+        #[cfg(feature = "stand-in")]
+        pub fn place_of_the_front(&self) -> Option<Rect> {
+            self.front()?.small().map(|small| small.place())
+        }
+
+        /// A small window lies in it, and has to be done first.
+        pub fn is_covered(&self) -> bool {
+            self.front().is_some()
+        }
+
+        /// To the page in front.
+        pub fn give_the_keyboard(&self) {
+            if let Some(small) = self.front() {
+                small.small().inspect(Small::take_the_keyboard);
+            } else if let Some(page) = self.on(|view| view.child_view_at(0)).flatten() {
+                page.request_focus();
+            }
+        }
+
+        fn lie_in_the_middle(&self) {
+            let (Some(big), Some(small)) = (&self.wish.big, self.small()) else { return };
+            if let Some(room) = big.on(ImplView::size) {
+                small.put(&self.size.borrow(), &room);
+                big.can_be_taken();
+            }
+        }
+
+        /// Where the page of this window has its bar.
+        pub fn has_its_bar(&self, bar: &[DraggableRegion]) {
+            self.bar.replace(bar.to_vec());
+            self.wish.big.as_deref().unwrap_or(self).can_be_taken();
+        }
+
+        /// People take hold of a window by its bar, and by that of a small one in it, too.
+        fn can_be_taken(&self) {
+            let mut all = self.bar.borrow().clone();
+            for small in self.holds.borrow().iter().filter(|small| small.shown.get()) {
+                let Some(at) = small.small().map(|small| small.place()) else { continue };
+                let its = small.bar.borrow().clone().into_iter().map(|DraggableRegion { bounds, draggable }| DraggableRegion {
+                    bounds: Rect { x: at.x + bounds.x, y: at.y + bounds.y, ..bounds },
+                    draggable,
+                });
+                all.push(DraggableRegion { bounds: at.clone(), draggable: 0 });
+                all.extend(its);
+            }
+            self.on(|view| view.set_draggable_regions(Some(&all)));
+        }
+    }
+
+    impl Handle {
+        /// The one that the desktop knows.
+        pub fn outer(&self) -> Handle {
+            self.wish.big.clone().unwrap_or_else(|| self.clone())
         }
     }
 
@@ -630,23 +733,12 @@ pub mod window {
 
             fn on_window_bounds_changed(&self, _window: Option<&mut cef::Window>, _new_bounds: Option<&Rect>) {
                 event_loop::nudge();
+                let small_ones = self.is.holds.borrow().clone();
+                event_loop::later(Duration::ZERO, move || small_ones.iter().for_each(|small| small.lie_in_the_middle()));
             }
 
             fn on_window_fullscreen_transition(&self, _window: Option<&mut cef::Window>, _is_completed: c_int) {
                 event_loop::nudge();
-            }
-
-            fn parent_window(
-                &self,
-                _window: Option<&mut cef::Window>,
-                _is_menu: Option<&mut c_int>,
-                _can_activate_menu: Option<&mut c_int>,
-            ) -> Option<cef::Window> {
-                self.is.wish.owner.clone()
-            }
-
-            fn is_window_modal_dialog(&self, _window: Option<&mut cef::Window>) -> c_int {
-                self.is.wish.owner.is_some().into()
             }
 
             fn initial_show_state(&self, _window: Option<&mut cef::Window>) -> ShowState {
@@ -669,9 +761,10 @@ pub mod window {
                 self.is.wish.minimizable.into()
             }
 
+            /// If a small window lies in it, somebody who closes it means that one.
             fn can_close(&self, _window: Option<&mut cef::Window>) -> c_int {
-                if !self.is.goes.get() {
-                    event_loop::close_asked(self.is.id);
+                if !self.is.goes.get() && !system::closes_its_question(&self.is) {
+                    event_loop::close_asked(self.is.front().map_or(self.is.id, |small| small.id));
                 }
                 self.is.goes.get().into()
             }
@@ -702,12 +795,7 @@ pub mod window {
         }
 
         pub fn set_visible(&self, visible: bool) {
-            if visible {
-                self.is.shown.set(true);
-                self.is.on(ImplWindow::show);
-            } else {
-                self.is.hide();
-            }
+            if visible { self.is.show(true) } else { self.is.hide() }
         }
 
         pub fn is_visible(&self) -> bool {
@@ -756,7 +844,9 @@ pub mod window {
         }
 
         pub fn set_inner_size(&self, size: LogicalSize<f64>) {
+            self.is.size.replace(whole(size));
             self.is.on(|view| view.set_size(Some(&whole(size))));
+            self.is.lie_in_the_middle();
         }
 
         pub fn available_monitors(&self) -> impl Iterator<Item = MonitorHandle> {

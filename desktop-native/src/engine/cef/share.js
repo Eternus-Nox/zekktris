@@ -14,7 +14,8 @@
 
   // Taken now: later the page may have put something else in their places.
   const { mediaDevices } = navigator;
-  const { prototype } = MediaDevices;
+  // By this way: its name is put into the window only after this script.
+  const prototype = Object.getPrototypeOf(mediaDevices);
   const { getUserMedia } = prototype;
   const { apply } = Reflect;
 

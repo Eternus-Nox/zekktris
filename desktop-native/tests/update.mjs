@@ -67,9 +67,11 @@ function update(name, it) {
     try {
       await it({ place, start });
     } catch (error) {
-      error.message += apps.map((app) => `\n${app.orders.slice(-12).join('\n')}\n${app.complaints}`).join('\n--');
+      error.message += apps.map((app) => app.story()).join('\n--');
       throw error;
     } finally {
+      // Otherwise nobody could delete the folder.
+      chmodSync(dirname(place), 0o700);
       for (const app of apps) await app.end();
       // The new one has no script, so it ends by itself after some seconds.
       const runs = () => run('ps', '-axo', 'command').includes(`\n${dirname(place)}/`);
@@ -219,5 +221,4 @@ update('where it may not be written it stays as it is and says so', async ({ pla
   assert.ok((await app.do('tray')).includes('Check for updates…') && !stored('update'));
   assert.equal(version(place), '2.0.0');
   assert.equal(written().update.times, 1);
-  chmodSync(dirname(place), 0o700);
 });

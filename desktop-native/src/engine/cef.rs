@@ -36,7 +36,7 @@ use zekktris_desktop::server::NoReply;
 use zekktris_desktop::trust::{self, Place, Right, Way};
 
 const ENGINE: Engine = Engine {
-    // One of the two things that the function in `before` gets.
+    // What the function in `before` gets.
     send: "send",
     // Chromium would take words from the server while the app is closed, but nobody passes them on.
     missing: &["PushManager"],
@@ -51,7 +51,7 @@ pub const OWN_BAR: f64 = 32.0;
 
 /// One function out of everything that runs before a page's own scripts (inside.rs).
 fn before(scripts: &[String]) -> String {
-    format!("((send, ask) => {{\nconst shares = ({})(ask);\n{}\nreturn shares;\n}})", include_str!("cef/share.js"), scripts.join("\n"))
+    format!("((send) => {{\n{}\n}})", scripts.join("\n"))
 }
 
 // ── The website ──
@@ -468,6 +468,10 @@ impl Watch for Rc<Guard> {
         later(Duration::ZERO, move || system::end_question(&window));
     }
 
+    fn is_at_home(&self) -> bool {
+        self.at_home.get()
+    }
+
     fn pressed(&self, key: Key) -> bool {
         self.tell(FromPage::Pressed(key));
         true
@@ -733,7 +737,7 @@ mod tests {
     #[test]
     fn the_scripts_before_a_page_are_one_function() {
         let all = before(&["first(send);".into(), "second(send);".into()]);
-        assert!(all.starts_with("((send, ask) => {") && all.ends_with("return shares;\n})"));
+        assert!(all.starts_with("((send) => {\n") && all.ends_with("\n})"));
         assert!(all.find("first(").unwrap() < all.find("second(").unwrap());
     }
 }

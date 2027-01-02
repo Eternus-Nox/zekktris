@@ -6,7 +6,9 @@
 // only for a computer that nobody needs afterwards: it changes the screen and the browser's entries, and locks it at the end.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { colourAt, forget, hand, screen, until, wait } from './app.mjs';
@@ -78,6 +80,15 @@ const writes = (home) => {
 
 before(() => assert.ok(!existsSync(FOLDER), 'somebody uses Zekktris on this computer'));
 
+/** In peace. Otherwise the icon stays beside the clock until the mouse comes by, and the next test finds that one. */
+async function leave(program) {
+  if (program.exitCode !== null) return;
+  const ended = end(program);
+  await hand('leave');
+  await Promise.race([ended, wait(5_000)]);
+  program.kill();
+}
+
 /** One start of the app. `run` gets its page (`js`), its program and its server. */
 function app(name, run, ...given) {
   test(name, { timeout: 180_000 }, async () => {
@@ -89,18 +100,48 @@ function app(name, run, ...given) {
     try {
       await js('1');
       console.log(`"${name}": the page spoke ${Date.now() - began} ms after the start`);
+      // No person has started it, and then Windows 10 leaves it behind.
+      if (!given.includes('--hidden')) await hand('press', BOUNDS.x + 300, BOUNDS.y + 16);
       await run({ home, js, program, ended: end(program) });
     } catch (error) {
       screen(`failed ${name}`);
       console.log(`"${name}": ${error.message}\n${logged()}`);
       throw error;
     } finally {
-      program.kill();
+      await leave(program);
       await home.stop();
       await forget(FOLDER);
     }
   });
 }
+
+test('a double click brings it to the front, and its page gets the keys', { timeout: 60_000 }, async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'zk-start-'));
+  copyFileSync(PROGRAM, join(folder, 'Zekktris.exe'));
+  const home = await server();
+  const js = obedient(home);
+  writes(home);
+  spawn('explorer', [folder]);
+  try {
+    const [x, y, width, height] = at(await hand('find', 'CabinetWClass', '^Zekktris([.]exe)?$'));
+    await hand('press', x + width / 2, y + height / 2, 'twice');
+    await until('the page', () => home.wanted('/next'));
+    const program = powershell('(Get-Process Zekktris).Id');
+    assert.match(program, /^\d+$/);
+    await until('it is in front', async () => (await hand('front')) === program);
+    assert.ok(await js('document.hasFocus()'));
+    screen('after a double click');
+  } catch (error) {
+    screen('failed after a double click');
+    throw error;
+  } finally {
+    await hand('leave');
+    powershell(`(New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.Quit() }; Wait-Process Zekktris -Timeout 10 -ErrorAction SilentlyContinue; exit 0`);
+    await home.stop();
+    await forget(FOLDER);
+    await forget(folder);
+  }
+});
 
 // ── The icon beside the clock ──
 
@@ -118,6 +159,7 @@ async function icon() {
   if (await there(TASKBAR, ICON)) return TASKBAR;
   if (!(await there('Overflow', ICON))) await hand('click', TASKBAR, ARROW);
   await hand('find', 'Overflow', ICON);
+  await hand('sweep', 'Overflow', ICON);
   await wait(500);
   return 'Overflow';
 }
@@ -261,7 +303,7 @@ const SHARED = `(async () => {
   const video = Object.assign(document.createElement('video'), { srcObject: answers.at(-1), muted: true });
   await video.play();
   const tracks = video.srcObject.getTracks().map((track) => track.kind + ' ' + track.readyState);
-  return [...tracks, video.srcObject.getVideoTracks()[0].getSettings().displaySurface, video.videoWidth, video.videoHeight];
+  return [video.srcObject.getVideoTracks()[0].getSettings().displaySurface, video.videoWidth, video.videoHeight, ...tracks];
 })()`;
 
 for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system audio$'], ['window', '^Character Map$', 'app audio']]) {
@@ -283,12 +325,14 @@ for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system aud
       if (what === 'monitor') await hand('click', OWN, '^Entire Screen$');
       await wait(1_000);
       await hand('click', OWN, name);
-      await hand('click', OWN, itsSound, 'toggle');
-      await hand('click', OWN, '^Share with Audio$');
+      // An older engine has sound for a whole screen only, and says so.
+      const silent = await there(OWN, 'share a screen instead');
+      if (!silent) await hand('click', OWN, itsSound, 'toggle');
+      await hand('click', OWN, '^Share( with Audio)?$');
       assert.match(await answer(app, 1), /MediaStream/);
       await until('it has the name', async () => /"\(3\) At home"/.test(await windows(app)));
-      const [sound, picture, surface, width, height] = await app.js(SHARED);
-      assert.deepEqual([sound, picture, surface], ['audio live', 'video live', what]);
+      const [surface, width, height, ...tracks] = await app.js(SHARED);
+      assert.deepEqual([surface, ...tracks], [what, ...(silent ? [] : ['audio live']), 'video live']);
       assert.ok(width > 200 && height > 200, `${width} x ${height}`);
       await wait(1_000);
       screen(`a shared ${what}`);

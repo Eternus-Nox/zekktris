@@ -57,7 +57,9 @@ else
   if [ -z "$OLDER" ]; then
     until_it_works grep 'public X11 display' "$ROOM/said"
     DISPLAY=$(sed -n 's/.*public X11 display \(:[0-9]*\).*/\1/p' "$ROOM/said")
-    export DISPLAY
+    # It lets in only who knows the word in this file.
+    XAUTHORITY=$(echo "$ROOM"/.mutter-Xwaylandauth.*)
+    export DISPLAY XAUTHORITY
   fi
   dbus-update-activation-environment --all
   # It begins with the view of all windows. A person would leave it with a click.

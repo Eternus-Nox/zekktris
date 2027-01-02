@@ -81,6 +81,10 @@ pub trait Watch {
     }
     /// It went elsewhere, and doesn't wait for an answer any more.
     fn asks_no_more(&self) {}
+    /// The website is there, and not a page of the app's own in its place.
+    fn is_at_home(&self) -> bool {
+        false
+    }
     fn pressed(&self, _: Key) -> bool {
         false
     }
@@ -143,6 +147,10 @@ impl Drop for View {
     /// The page hears that it goes, as in any browser: then it leaves a call, and keeps what it still has to keep.
     fn drop(&mut self) {
         self.window.let_go();
+        // One of the app's own has nothing to say. It goes with the last one who holds it, and that was this view.
+        if self.window.is_small() {
+            return;
+        }
         let close = |page: &BrowserView, by_force: bool| {
             if let Some(host) = page.browser().and_then(|browser| browser.host()) {
                 host.close_browser(by_force.into());
@@ -294,6 +302,10 @@ wrap_client! {
 
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
             Some(Keys::new(self.on.clone(), self.down.clone()))
+        }
+
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(Keyboard::new())
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
@@ -732,17 +744,22 @@ wrap_context_menu_handler! {
 
 const CTRL: u32 = Flags::EVENTFLAG_CONTROL_DOWN.0;
 const ALT: u32 = Flags::EVENTFLAG_ALT_DOWN.0 | Flags::EVENTFLAG_ALTGR_DOWN.0;
+const SHIFT: u32 = Flags::EVENTFLAG_SHIFT_DOWN.0;
 
-/// What somebody wants who presses this key. Ctrl and Alt together write letters on many keyboards.
-fn meant(key: i32, held: u32) -> Option<Key> {
-    Some(match (key, held & CTRL != 0, held & ALT != 0) {
-        (0x74, false, false) | (0x52, true, false) => Key::Reload,
-        (0x7a, false, false) => Key::FullScreen,
-        (0x57, true, false) => Key::Close,
-        (0x4d, true, false) => Key::Minimize,
-        (0xbb | 0x6b, true, false) => Key::Larger,
-        (0xbd | 0x6d, true, false) => Key::Smaller,
-        (0x30 | 0x60, true, false) => Key::Normal,
+/// What somebody wants who presses this key, as in the Electron app. Whatever isn't here belongs to the website. Ctrl and Alt
+/// together write letters on many keyboards. `at_home`: the website is there. It gets F5 like any other key, because a reload
+/// would end a call.
+fn meant(key: i32, held: u32, at_home: bool) -> Option<Key> {
+    Some(match (key, [CTRL, ALT, SHIFT].map(|it| held & it != 0)) {
+        (0x74, [false, false, false]) if !at_home => Key::Reload,
+        (0x52, [true, false, _]) => Key::Reload,
+        (0x7a, [false, false, false]) => Key::FullScreen,
+        (0x57, [true, false, false]) => Key::Close,
+        (0x4d, [true, false, false]) => Key::Minimize,
+        // The plus is above another sign on many keyboards, and the zero on some.
+        (0xbb | 0x6b, [true, false, _]) => Key::Larger,
+        (0xbd | 0x6d, [true, false, false]) => Key::Smaller,
+        (0x30 | 0x60, [true, false, _]) => Key::Normal,
         _ => return None,
     })
 }
@@ -777,7 +794,7 @@ wrap_keyboard_handler! {
                 }
                 return 1;
             }
-            let Some(key) = meant(event.windows_key_code, event.modifiers) else { return 0 };
+            let Some(key) = meant(event.windows_key_code, event.modifiers, self.on.is_at_home()) else { return 0 };
             // A key that is held is pressed again and again.
             let is_held = self.down.replace(Some(event.windows_key_code)) == Some(event.windows_key_code);
             let steps = matches!(key, Key::Larger | Key::Smaller);
@@ -831,6 +848,17 @@ wrap_download_handler! {
     }
 }
 
+wrap_focus_handler! {
+    struct Keyboard {}
+
+    impl FocusHandler {
+        /// A window counts as the one in front as soon as its page has the keyboard.
+        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+            event_loop::nudge();
+        }
+    }
+}
+
 wrap_drag_handler! {
     struct Bar {
         window: Handle,
@@ -844,7 +872,7 @@ wrap_drag_handler! {
 
         /// Where the page has its bar, people take hold of the window.
         fn on_draggable_regions_changed(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, regions: Option<&[DraggableRegion]>) {
-            self.window.on(|window| window.set_draggable_regions(regions));
+            self.window.has_its_bar(regions.unwrap_or_default());
         }
     }
 }
@@ -867,22 +895,29 @@ mod tests {
     #[test]
     fn keys_mean_something_only_as_they_are_known() {
         for (key, held, is) in [
-            (0x74, 0, Some(Key::Reload)),
             (0x52, CTRL, Some(Key::Reload)),
+            (0x52, CTRL | SHIFT, Some(Key::Reload)),
             (0x7a, 0, Some(Key::FullScreen)),
             (0x57, CTRL, Some(Key::Close)),
             (0x4d, CTRL, Some(Key::Minimize)),
             (0x6b, CTRL, Some(Key::Larger)),
+            (0xbb, CTRL | SHIFT, Some(Key::Larger)),
             (0xbd, CTRL, Some(Key::Smaller)),
             (0x60, CTRL, Some(Key::Normal)),
             // Somebody writes.
             (0x52, 0, None),
             (0x30, 0, None),
             (0xbd, CTRL | ALT, None),
+            // These are the website's.
             (0x4b, CTRL, None),
+            (0x4d, CTRL | SHIFT, None),
+            (0x57, CTRL | SHIFT, None),
+            (0x74, 0, None),
         ] {
-            assert_eq!(meant(key, held), is, "{key:#x} {held}");
+            assert_eq!(meant(key, held, true), is, "{key:#x} {held}");
         }
+        // Where the website isn't there, somebody asks for it with the key of every browser.
+        assert_eq!(meant(0x74, 0, false), Some(Key::Reload));
     }
 
     #[test]

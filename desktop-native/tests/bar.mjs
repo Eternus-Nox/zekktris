@@ -257,7 +257,7 @@ bar('the app\'s own pages have the bar too, in the last colours of the website',
   assert.deepEqual(await app.servers(names), ['Close']);
   // It lies in front of the middle of the big one, which waits.
   const [left, top] = [big[0] + (width - 460) / 2, big[1] + (height - 472) / 2];
-  if (LINUX) assert.deepEqual(linux.where(app.program.pid, 'small'), [left, top, 460, 472]);
+  if (LINUX) assert.deepEqual((await app.look()).small, [(width - 460) / 2, (height - 472) / 2, 460, 472]);
   assert.equal(colourAt(left + 200, top + 12), '#40205a');
   await hand('press', big[0] + 20, big[1] + 300);
   await clicks(app, 'maximize');
