@@ -922,7 +922,20 @@ async function rewriteFileReferences(
  * re-encodes it, and the result would be written back to the old, guessable
  * path and its URL set back to it.
  */
-export async function compressStorageItem(
+export function compressStorageItem(
+  attachmentId: bigint,
+  opts?: { maxDimension?: number; quality?: number },
+): Promise<{ changed: boolean; beforeBytes: number; afterBytes: number }> {
+  const mine = smallerTurn.then(() => compressInTurn(attachmentId, opts));
+  smallerTurn = mine.catch(() => undefined);
+  return mine;
+}
+
+/** One after the other: the second of two would otherwise begin with what the
+ *  first is about to take away. (The lock in the database ends before that.) */
+let smallerTurn: Promise<unknown> = Promise.resolve();
+
+async function compressInTurn(
   attachmentId: bigint,
   opts?: { maxDimension?: number; quality?: number },
 ): Promise<{ changed: boolean; beforeBytes: number; afterBytes: number }> {
