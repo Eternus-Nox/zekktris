@@ -113,11 +113,13 @@
   WriteRegStr SHELL_CONTEXT "${LINKS}\shell\open\command" "" '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" "%1"'
 !macroend
 
-; What the app itself has written goes with it. But not when a newer version takes its place in the same moment.
+; What the app itself has written goes with it. Links and its start at login stay when another version takes its place in the
+; same moment. What it has told Windows about its notifications doesn't: every start writes that anew, and the app before
+; this one doesn't know of it.
 !macro customUnInstall
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\${APP_ID}"
   ${ifNot} ${isUpdated}
     DeleteRegKey SHELL_CONTEXT "${LINKS}"
-    DeleteRegKey HKCU "Software\Classes\AppUserModelId\${APP_ID}"
     DeleteRegValue HKCU "${AT_LOGIN}" "${APP_ID}"
     DeleteRegValue HKCU "${NOT_AT_LOGIN}" "${APP_ID}"
   ${endIf}

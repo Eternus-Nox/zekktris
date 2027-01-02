@@ -89,7 +89,7 @@ fn main() -> ExitCode {
     let source = zekktris_desktop::update::Source::ours();
     #[cfg(feature = "stand-in")]
     let source = stand_in::source();
-    if !source.keys.is_empty() {
+    if !source.place.is_empty() {
         let own = Version::own();
         state = state.with_updates(own, Kept::new(&folder).offer(&source, own));
     }

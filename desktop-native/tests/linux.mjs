@@ -333,7 +333,7 @@ app('whoever chooses nothing shares nothing, and a page asks only after a click'
   // What a test says to the page counts as a click for some seconds.
   await app.js(`void setTimeout(() => navigator.mediaDevices.getDisplayMedia({ video: true }).then(() => (window.late = 'shared'), (error) => (window.late = error.name)), 7000)`);
   await wait(7_500);
-  assert.equal(await until('the answer', () => app.js('window.late')), 'NotAllowedError');
+  assert.equal(await until('the answer', () => app.js('window.late')), 'InvalidStateError');
 });
 
 app('no script gets to see a screen that nobody has chosen', async (app) => {

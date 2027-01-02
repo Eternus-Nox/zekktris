@@ -296,7 +296,7 @@ function sharing({ frame = false, clicked = true } = {}) {
   return { asked, said, navigator, MediaDevices, media: navigator.mediaDevices, choose: script(() => said.push('wants to share')) };
 }
 
-const isRefused = { name: 'NotAllowedError' };
+const isRefused = { name: 'NotAllowedError' }, comesTooEarly = { name: 'InvalidStateError' };
 
 test('a page shares what was chosen in our list, in the size it has asked for', async () => {
   const { media, asked, said, choose } = sharing();
@@ -322,14 +322,14 @@ test('without a choice, without a click, in a frame and beside another wish noth
   await assert.rejects(stream, isRefused);
 
   const alone = sharing({ clicked: false });
-  await assert.rejects(alone.media.getDisplayMedia(), isRefused);
+  await assert.rejects(alone.media.getDisplayMedia(), comesTooEarly);
   const frame = sharing({ frame: true });
   await assert.rejects(frame.media.getDisplayMedia(), isRefused);
   assert.deepEqual([alone.said, frame.said, frame.choose], [[], [], undefined]);
 
   const twice = sharing();
   const first = twice.media.getDisplayMedia();
-  await assert.rejects(twice.media.getDisplayMedia(), isRefused);
+  await assert.rejects(twice.media.getDisplayMedia(), comesTooEarly);
   twice.choose('screen:1:0');
   assert.equal(await first, 'a stream');
 });

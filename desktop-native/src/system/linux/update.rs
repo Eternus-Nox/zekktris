@@ -17,7 +17,7 @@ const SILENCE: Duration = Duration::from_secs(30);
 pub fn fetch(address: &str, to: &Path, size: u64) -> io::Result<()> {
     let (mut file, mut left) = (fs::File::create(to)?, size);
     let answered = engine::ask_for(address, SILENCE, |part| {
-        // More is coming than was signed. That is another file, and it may never end.
+        // More is coming than was said. That is another file, and it may never end.
         let fits = part.len() as u64 <= left;
         left = left.saturating_sub(part.len() as u64);
         fits && file.write_all(part).is_ok()

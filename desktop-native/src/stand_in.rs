@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::{env, fs, io, path::PathBuf, process, thread, time::Duration};
 use zekktris_desktop::app::{Computer, Do, Event, Window as Seen};
 use zekktris_desktop::idle::Sample;
-use zekktris_desktop::update::{Source, from_hex};
+use zekktris_desktop::update::Source;
 
 /// Under any other id it would write into what somebody's own Zekktris has stored.
 pub fn only_in_tests() {
@@ -33,11 +33,10 @@ pub fn is_here(address: &str) -> bool {
     names.filter_map(|name| rest.strip_prefix(name)).any(|rest| rest.starts_with(':'))
 }
 
-/// `ZK_UPDATES` names the place of the newer version and the key that has signed it. Without it there is none.
+/// `ZK_UPDATES` names the place of the newer version. Without it there is none.
 pub fn source() -> Source {
-    let said = env::var("ZK_UPDATES").unwrap_or_default();
-    let (place, key) = said.split_once(' ').filter(|(place, _)| is_here(place)).unwrap_or_default();
-    Source { place: place.to_owned(), keys: from_hex(key).into_iter().collect(), ..Source::ours() }
+    let place = env::var("ZK_UPDATES").ok().filter(|place| is_here(place)).unwrap_or_default();
+    Source { place, ..Source::ours() }
 }
 
 pub fn open_door(tell: EventLoopProxy<Told>) {

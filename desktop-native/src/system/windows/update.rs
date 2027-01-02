@@ -13,7 +13,7 @@ pub fn fetch(address: &str, to: &Path, size: u64) -> io::Result<()> {
     let arrived = asked(address, |request| {
         let good = status(request)? == 200;
         parts(request, |part| {
-            // More is coming than was signed. That is another file, and it may never end.
+            // More is coming than was said. That is another file, and it may never end.
             let fits = part.len() as u64 <= left;
             left = left.saturating_sub(part.len() as u64);
             good && fits && file.write_all(part).is_ok()

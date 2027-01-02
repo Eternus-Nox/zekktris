@@ -89,8 +89,8 @@ fn exchange(app: &Path, zip: &Path, version: Version) -> io::Result<()> {
         .inspect_err(|_| drop(fs::remove_dir_all(&beside)))
 }
 
-/// Our key has signed the zip, so nobody else has made it. This is for our own mistakes: a version signed wrongly
-/// would lose the microphone, the camera and the sign-in, and one that can't run here would leave nothing that does.
+/// An app that is signed takes only one of the same maker. And this is for our own mistakes: a version signed wrongly would
+/// lose the microphone, the camera and the sign-in, and one that can't run here would leave nothing that does.
 fn is_the_same_app(new: &Path, old: &Path, version: Version) -> io::Result<()> {
     let id = "CFBundleIdentifier";
     if says(new, id)? != says(old, id)? {

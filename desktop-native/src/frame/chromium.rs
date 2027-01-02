@@ -684,6 +684,15 @@ pub mod window {
     }
 
     impl Handle {
+        /// Chromium gives the keyboard to the page of the big window whenever that comes to the front or is pressed. As long
+        /// as a small one lies before it, that one gets it back.
+        pub fn has_the_keyboard(&self) {
+            if self.is_covered() {
+                let is = self.clone();
+                event_loop::later(Duration::ZERO, move || is.give_the_keyboard());
+            }
+        }
+
         /// The one that the desktop knows.
         pub fn outer(&self) -> Handle {
             self.wish.big.clone().unwrap_or_else(|| self.clone())
@@ -727,8 +736,11 @@ pub mod window {
                 self.is.open.take();
             }
 
-            fn on_window_activation_changed(&self, _window: Option<&mut cef::Window>, _active: c_int) {
+            fn on_window_activation_changed(&self, _window: Option<&mut cef::Window>, active: c_int) {
                 event_loop::nudge();
+                if active != 0 {
+                    self.is.has_the_keyboard();
+                }
             }
 
             fn on_window_bounds_changed(&self, _window: Option<&mut cef::Window>, _new_bounds: Option<&Rect>) {
@@ -802,12 +814,11 @@ pub mod window {
             self.is.shown.get()
         }
 
+        /// Whoever wants it back brings it to the front, and nothing else is needed (system/linux.rs). Chromium's own way
+        /// back would forget that it was maximized.
         pub fn set_minimized(&self, is: bool) {
             if is {
                 self.is.on(ImplWindow::minimize);
-            } else if self.is_minimized() {
-                // Chromium's own way back would forget that it was maximized.
-                self.is.on(ImplWindow::activate);
             }
         }
 

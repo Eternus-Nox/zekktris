@@ -17,6 +17,7 @@ mod sandbox;
 mod sources;
 mod tray;
 mod update;
+mod word;
 mod x11;
 
 use crate::engine;
@@ -39,6 +40,7 @@ use zekktris_desktop::app::Start;
 use zekktris_desktop::bridge::Edge;
 use zekktris_desktop::config::{Point, Screen, Size, Theme};
 use zekktris_desktop::menu::Choice;
+use zekktris_desktop::once::{self, Socket};
 use zekktris_desktop::server::{LONGEST_REPLY, NoReply, Reply};
 
 pub use computer::{read_computer, stay_awake, watch_computer};
@@ -50,7 +52,6 @@ pub use question::{ask, choose_what_to_share, closes_its_question, end_question,
 pub use sandbox::{SET_UP, ensure as ensure_the_sandbox, set_up as set_up_the_sandbox};
 pub use tray::Tray;
 pub use update::{fetch, take, tidy};
-pub use zekktris_desktop::once::Socket as Door;
 
 /// The id this desktop knows the program by. Everything that is stored lies under it. Only a finished build has the real
 /// one: nobody's real settings are touched by accident.
@@ -110,6 +111,26 @@ pub fn about() -> String {
     let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let screen = if is_wayland() { "Wayland" } else { "X11" };
     format!("{name}, {desktop} with {screen}, Chromium {}", engine::version())
+}
+
+/// The door of once.rs. A visitor says the desktop's word first (word.rs), and then the link.
+pub struct Door(Socket);
+
+impl once::Door for Door {
+    fn open(folder: &Path) -> io::Result<Door> {
+        Socket::open(folder).map(Door)
+    }
+
+    fn hear(&self) -> io::Result<Option<String>> {
+        let said = self.0.hear()?.unwrap_or_default();
+        let (word, link) = said.split_once('\n').unwrap_or_default();
+        word::given(word);
+        Ok((!link.is_empty()).then(|| link.to_owned()))
+    }
+
+    fn say(folder: &Path, link: &str) -> io::Result<()> {
+        Socket::say(folder, &format!("{}\n{link}", word::of_this_start()))
+    }
 }
 
 /// Starts the program once more. The new one waits until this one is gone (`once.rs`).
@@ -268,12 +289,25 @@ pub fn leave_out(_: &Window, _: bool) {}
 /// Brings a window that is shown to the front, and with it whatever lies in it.
 pub fn come_forward(window: &Window) {
     let window = window.handle().outer();
-    window.on(|view| {
-        view.bring_to_top();
-        view.activate();
-    });
-    // If it was in front already, Chromium has taken the keyboard away from a small one in it.
-    window.give_the_keyboard();
+    let word = word::take().filter(|_| is_wayland());
+    let is_away = is_wayland() && window.on(ImplWindow::is_minimized).is_some_and(|is| is != 0);
+    if is_away && word.is_none() {
+        // Without the desktop's word it stays away. But a window that is opened anew is seen.
+        window.on(ImplWindow::hide);
+        window.on(ImplWindow::show);
+    }
+    let comes = move || {
+        window.on(|view| {
+            view.bring_to_top();
+            view.activate();
+        });
+        // If it was in front already, Chromium has taken the keyboard away from a small one in it.
+        window.give_the_keyboard();
+    };
+    match word {
+        Some(word) => engine::hear_the_word(&word, comes),
+        None => comes(),
+    }
 }
 
 /// A hidden window may go on filling the screen: nothing of it stays behind.
@@ -374,5 +408,36 @@ pub mod stand_in {
         let is_open = question::is_open(&window.handle());
         end_question(&window.handle());
         is_open
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use once::Door as _;
+
+    #[test]
+    fn a_visitor_says_the_desktops_word_and_then_the_link() {
+        // Short, because the path of a socket has a limit.
+        let folder = PathBuf::from(format!("/tmp/zk-{}-word", process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let door = Door::open(&folder).unwrap();
+        let hears = |said: &str| {
+            Socket::say(&folder, said).unwrap();
+            (door.hear().unwrap(), word::take())
+        };
+        let (link, word) = ("zekktris://channel/1".to_owned(), "gnome-shell/Zekktris/2345-1-computer_TIME67".to_owned());
+        assert_eq!(hears(&format!("{word}\n{link}")), (Some(link.clone()), Some(word.clone())));
+        assert_eq!(hears(&format!("\n{link}")), (Some(link), None));
+        assert_eq!(hears(&format!("{word}\n")), (None, Some(word)));
+        // It counts once.
+        assert_eq!(word::take(), None);
+        // Nothing in it may look like more than one word to whoever gets it next.
+        for strange in ["a\0--b", "a\tb", &"a".repeat(500)] {
+            assert_eq!(hears(&format!("{strange}\n")), (None, None), "{strange:?}");
+        }
+        Door::say(&folder, "zekktris://channel/2").unwrap();
+        assert_eq!(door.hear().unwrap().as_deref(), Some("zekktris://channel/2"));
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

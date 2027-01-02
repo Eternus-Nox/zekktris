@@ -35,7 +35,7 @@ pub use webkit::{OWN_BAR, ServerPage, Website};
 #[cfg(target_os = "linux")]
 mod cef;
 #[cfg(target_os = "linux")]
-pub use self::cef::{OWN_BAR, OwnPage, ServerPage, Website, ask_for, begin, other_processes, version};
+pub use self::cef::{OWN_BAR, OwnPage, ServerPage, Website, ask_for, begin, hear_the_word, other_processes, version};
 #[cfg(windows)]
 mod webview2;
 #[cfg(windows)]

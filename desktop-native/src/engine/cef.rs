@@ -17,7 +17,7 @@ use crate::frame::event_loop::{self, later};
 use crate::frame::window::{Handle, Window};
 use crate::system;
 use cef::*;
-pub use start::{begin, other_processes, version};
+pub use start::{begin, hear_the_word, other_processes, version};
 use std::cell::{Cell, RefCell};
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
@@ -97,6 +97,9 @@ impl Website {
 impl Page for Website {
     fn open(&self, address: &str) {
         self.guard.address.replace(address.to_owned());
+        if self.guard.notice.borrow().is_some() {
+            return self.guard.asks_first();
+        }
         self.guard.browser(|browser| view::open(browser, address));
     }
 
@@ -205,11 +208,13 @@ impl Saving {
     }
 }
 
-/// A name beside this place that nobody has yet.
-fn beside(place: &Path) -> Option<PathBuf> {
+/// Where a file for this place grows: beside it, under a name that nobody has yet. Nothing is put there: Chromium would take
+/// that for somebody else's, and choose another name. `is_taken`: by another one on its way.
+fn beside(place: &Path, is_taken: impl Fn(&Path) -> bool) -> PathBuf {
     // A name has room for 255 bytes, and a letter needs up to four.
-    let name: String = place.file_name()?.to_string_lossy().chars().take(60).collect();
-    (1..100).map(|n| place.with_file_name(format!("{name}.{n}.part"))).find(|path| fs::File::create_new(path).is_ok())
+    let name: String = place.file_name().unwrap_or_default().to_string_lossy().chars().take(60).collect();
+    let mut names = (1..100).map(|n| place.with_file_name(format!("{name}.{n}.part")));
+    names.find(|path| path.symlink_metadata().is_err() && !is_taken(path)).unwrap_or_else(|| place.to_owned())
 }
 
 /// From the choice to Chromium's question for it only two messages go through the computer.
@@ -239,6 +244,29 @@ impl Guard {
 
     fn is_server(&self, address: &str) -> bool {
         trust::same_origin(address, &self.server)
+    }
+
+    /// Goes where it wants to go as soon as somebody answers there. Until then the app's own page stays, which says what is
+    /// wrong: whenever nobody is there, Chromium shows a page of its own for a moment.
+    fn asks_first(self: &Rc<Self>) {
+        const PATIENCE: Duration = Duration::from_secs(30);
+        let (guard, address) = (self.clone(), self.address.borrow().clone());
+        let (to, end) = (address.clone(), Instant::now() + PATIENCE);
+        let ask = move || asked(&to, PATIENCE, |_| Instant::now() < end);
+        event_loop::aside(ask, move |answer| {
+            // In the meantime it may have come, or somebody has asked for something else.
+            if guard.notice.borrow().is_none() || *guard.address.borrow() != address {
+                return;
+            }
+            let why = match answer {
+                Ok((_, status)) => (status >= 500).then_some(Why::Busy(status)),
+                Err(error) => why(error),
+            };
+            match why {
+                Some(why) => guard.tell(FromPage::Failed { why, address }),
+                None => guard.browser(|browser| view::open(browser, &address)),
+            }
+        });
     }
 
     fn has_not_come(&self, why: Why) {
@@ -278,13 +306,13 @@ impl Guard {
     /// `None`: nobody wants it any more.
     fn has_a_place(&self, id: u32, to: Option<PathBuf>) {
         let mut files = self.files.borrow_mut();
+        let is_taken = |path: &Path| files.iter().any(|file| file.way.as_ref().is_some_and(|(grows, _)| grows == path));
+        let way = to.map(|to| (beside(&to, is_taken), to));
         let Some(file) = files.iter_mut().find(|file| file.id == id) else { return };
-        match (to, file.place.take(), &file.in_chromium) {
-            (Some(to), Some(place), _) => {
-                // Where nothing can be written Chromium finds that out, too, and says so.
-                let grows = beside(&to).unwrap_or_else(|| to.clone());
-                view::goes_to(&place, &grows);
-                file.way = Some((grows, to));
+        match (way, file.place.take(), &file.in_chromium) {
+            (Some(way), Some(place), _) => {
+                view::goes_to(&place, &way.0);
+                file.way = Some(way);
             }
             (None, _, Some(in_chromium)) => in_chromium.cancel(),
             _ => {}
@@ -332,7 +360,7 @@ impl Watch for Rc<Guard> {
 
     fn may_go(&self, wish: Wish) -> bool {
         let Wish { address, place, clicked, again } = wish;
-        if address == bridge::OWN_PAGE || (view::is_own(&address) && self.notice.borrow().is_some()) {
+        if view::is_own(&address) && self.notice.borrow().is_some() {
             // No page can open such an address in the window by itself.
             return true;
         }
@@ -342,7 +370,12 @@ impl Watch for Rc<Guard> {
             Way::Open if is_frame => return true,
             Way::Open => {
                 self.address.replace(address);
-                return true;
+                // "Try now" on the app's own page.
+                let tries = clicked && self.notice.borrow().is_some();
+                if tries {
+                    self.asks_first();
+                }
+                return !tries;
             }
             // Without a click a page could open one address after another.
             Way::Leave if clicked => self.tell(FromPage::Leaves(address)),
@@ -362,6 +395,11 @@ impl Watch for Rc<Guard> {
     }
 
     fn is_there(&self, address: &str, status: u16) {
+        // A page may empty the window, and Chromium asks nobody before. Then the website comes back.
+        if address == bridge::OWN_PAGE && self.at_home.get() {
+            let back = self.address.borrow().clone();
+            return self.browser(|browser| view::open(browser, &back));
+        }
         self.at_home.set(self.is_server(address));
         self.zooms();
         if !self.at_home.get() {
@@ -375,8 +413,10 @@ impl Watch for Rc<Guard> {
         self.tell(FromPage::Opened);
     }
 
-    fn has_failed(&self, error: Errorcode) {
-        if let Some(why) = why(error) {
+    fn has_failed(&self, error: Errorcode, status: u16) {
+        // The server has answered with a number and not one word.
+        let is_busy = error == Errorcode::HTTP_RESPONSE_CODE_FAILURE;
+        if let Some(why) = if is_busy { Some(Why::Busy(status)) } else { why(error) } {
             self.has_not_come(why);
         }
     }
@@ -483,6 +523,14 @@ impl Watch for Rc<Guard> {
     }
 
     fn saves(&self, id: u32, name: &str, total: u64, place: BeforeDownloadCallback) -> bool {
+        // When the line breaks Chromium may have to begin from the start, and asks as if it were a new one.
+        if let Some(file) = self.files.borrow_mut().iter_mut().find(|file| file.id == id) {
+            match &file.way {
+                Some((grows, _)) => view::goes_to(&place, grows),
+                None => file.place = Some(place),
+            }
+            return true;
+        }
         self.tell(FromPage::Waits(true));
         let begins = Some(File { name: name.to_owned(), received: 0, total });
         self.files.borrow_mut().push(Saving { id, begins, place: Some(place), way: None, received: 0, total, in_chromium: None });
@@ -728,10 +776,11 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("zk-beside-{}", std::process::id()));
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("report.bin.1.part"), "somebody's own").unwrap();
-        assert_eq!(beside(&folder.join("report.bin")), Some(folder.join("report.bin.2.part")));
-        assert_eq!(beside(&folder.join("report.bin")), Some(folder.join("report.bin.3.part")));
-        assert!(beside(&folder.join("ü".repeat(127))).is_some_and(|path| path.exists()));
-        assert_eq!(beside(&folder.join("nowhere/report.bin")), None);
+        let (place, second) = (folder.join("report.bin"), folder.join("report.bin.2.part"));
+        assert_eq!(beside(&place, |_| false), second);
+        assert_eq!(beside(&place, |path| path == second), folder.join("report.bin.3.part"));
+        // A disk has room for it, however long the name is.
+        fs::write(beside(&folder.join("ü".repeat(127)), |_| false), "").unwrap();
         fs::remove_dir_all(&folder).unwrap();
     }
 

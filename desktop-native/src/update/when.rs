@@ -34,7 +34,7 @@ pub enum Event {
     Agreed,
     /// The answer to `Do::Look`. An error: no answer, or none that counts.
     Found(Result<Option<Offer>, &'static str>),
-    /// The answer to `Do::Fetch`: whether the file is here, as it was signed.
+    /// The answer to `Do::Fetch`: whether the file is here, and whole.
     Fetched(bool),
     /// `Do::Take` didn't work, and this program still runs. The file is gone.
     Failed,

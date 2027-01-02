@@ -55,8 +55,8 @@ pub trait Watch {
     fn wants_a_window(&self, _: Wish) {}
     /// Another page has taken the place. What is on it isn't there yet. `status`: the server's answer, 0 without one.
     fn is_there(&self, _address: &str, _status: u16) {}
-    /// What was asked for didn't come, and an empty page is there instead.
-    fn has_failed(&self, _: Errorcode) {}
+    /// What was asked for didn't come, and an empty page is there instead. `status`: as above.
+    fn has_failed(&self, _: Errorcode, _status: u16) {}
     /// Also without another page: the website goes from one of its places to the next.
     fn is_elsewhere(&self, _address: &str) {}
     /// The page's process is gone.
@@ -204,7 +204,8 @@ pub fn open(browser: &Browser, address: &str) {
 pub fn ask_for_a_place(browser: &Browser, name: &str, done: impl FnOnce(Option<PathBuf>) + 'static) {
     let Some(host) = browser.host() else { return done(None) };
     let mut answer = HasAPlace::new(Rc::new(Cell::new(Some(Box::new(done)))));
-    host.run_file_dialog(FileDialogMode::SAVE, None, Some(&name.into()), None, Some(&mut answer));
+    // Chromium looks into the list of endings without asking whether there is one.
+    host.run_file_dialog(FileDialogMode::SAVE, None, Some(&name.into()), Some(&mut CefStringList::new()), Some(&mut answer));
 }
 
 /// Lets a file that has waited for it go here.
@@ -269,7 +270,7 @@ wrap_client! {
         on: On,
         window: Handle,
         open: Rc<RefCell<Option<Open>>>,
-        down: Rc<Cell<Option<i32>>>,
+        again: Rc<Cell<bool>>,
     }
 
     impl Client {
@@ -278,7 +279,7 @@ wrap_client! {
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(Ways::new(self.on.clone()))
+            Some(Ways::new(self.on.clone(), self.again.clone()))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
@@ -302,11 +303,11 @@ wrap_client! {
         }
 
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
-            Some(Keys::new(self.on.clone(), self.down.clone()))
+            Some(Keys::new(self.on.clone()))
         }
 
         fn focus_handler(&self) -> Option<FocusHandler> {
-            Some(Keyboard::new())
+            Some(Keyboard::new(self.window.clone()))
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
@@ -398,6 +399,7 @@ wrap_life_span_handler! {
 wrap_request_handler! {
     struct Ways {
         on: On,
+        again: Rc<Cell<bool>>,
     }
 
     impl RequestHandler {
@@ -408,12 +410,16 @@ wrap_request_handler! {
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             user_gesture: c_int,
-            _is_redirect: c_int,
+            is_redirect: c_int,
         ) -> c_int {
             let (Some(frame), Some(request)) = (frame, request) else { return 1 };
+            let address = free(&request.url());
             let place = if frame.is_main() != 0 { Place::Window } else { Place::Frame };
-            let wish = Wish { address: free(&request.url()), place, clicked: user_gesture != 0, again: is_again(request) };
-            (!self.on.may_go(wish)).into()
+            // The server may send it on from there. That is a second question about the same wish.
+            if place == Place::Window && is_redirect == 0 {
+                self.again.set(address == free(&frame.url()));
+            }
+            (!self.on.may_go(Wish { address, place, clicked: user_gesture != 0, again: self.again.get() })).into()
         }
 
         /// As a click with the middle mouse button does.
@@ -477,11 +483,10 @@ wrap_request_handler! {
     }
 }
 
-/// It leads elsewhere then only when the server has moved in the meantime.
-fn is_again(request: &Request) -> bool {
-    use cef::sys::cef_transition_type_t as Kind;
-    let kind: &Kind = &request.transition_type().into();
-    *kind as u32 & Kind::TT_SOURCE_MASK as u32 == Kind::TT_RELOAD as u32
+/// The server's answer to what the window shows. 0: there was none.
+fn status(browser: &Browser) -> u16 {
+    let entry = browser.host().and_then(|host| host.visible_navigation_entry());
+    entry.and_then(|entry| entry.http_status_code().try_into().ok()).unwrap_or(0)
 }
 
 wrap_load_handler! {
@@ -491,22 +496,21 @@ wrap_load_handler! {
 
     impl LoadHandler {
         fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
-            let (Some(browser), Some(frame)) = (browser, frame.filter(|frame| frame.is_main() != 0)) else { return };
-            let entry = browser.host().and_then(|host| host.visible_navigation_entry());
-            let status = entry.map_or(0, |entry| entry.http_status_code());
-            self.on.is_there(&free(&frame.url()), status.try_into().unwrap_or(0));
+            if let (Some(browser), Some(frame)) = (browser, frame.filter(|frame| frame.is_main() != 0)) {
+                self.on.is_there(&free(&frame.url()), status(browser));
+            }
         }
 
         fn on_load_error(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             error_code: Errorcode,
             _error_text: Option<&CefString>,
             _failed_url: Option<&CefString>,
         ) {
-            if frame.is_some_and(|frame| frame.is_main() != 0) {
-                self.on.has_failed(error_code);
+            if let (Some(browser), Some(_)) = (browser, frame.filter(|frame| frame.is_main() != 0)) {
+                self.on.has_failed(error_code, status(browser));
             }
         }
     }
@@ -740,15 +744,15 @@ fn offers(suggestions: usize, is_misspelled: bool, is_field: bool, is_selected: 
     menu
 }
 
-/// The words of Electron's menu, and what has to be possible for it.
-fn words(entry: i32) -> Option<(&'static str, u32)> {
+/// The words of Electron's menu, the key that does the same together with Ctrl, and what has to be possible for it.
+fn words(entry: i32) -> Option<(&'static str, Option<u8>, u32)> {
     use cef::sys::cef_context_menu_edit_state_flags_t as Can;
     Some(match entry {
-        it if it == Menu::MENU_ID_CUT as i32 => ("Cut", Can::CM_EDITFLAG_CAN_CUT.0),
-        it if it == Menu::MENU_ID_COPY as i32 => ("Copy", Can::CM_EDITFLAG_CAN_COPY.0),
-        it if it == Menu::MENU_ID_PASTE as i32 => ("Paste", Can::CM_EDITFLAG_CAN_PASTE.0),
-        it if it == Menu::MENU_ID_SELECT_ALL as i32 => ("Select All", 0),
-        it if it == Menu::MENU_ID_ADD_TO_DICTIONARY as i32 => ("Add to dictionary", 0),
+        it if it == Menu::MENU_ID_CUT as i32 => ("Cut", Some(b'X'), Can::CM_EDITFLAG_CAN_CUT.0),
+        it if it == Menu::MENU_ID_COPY as i32 => ("Copy", Some(b'C'), Can::CM_EDITFLAG_CAN_COPY.0),
+        it if it == Menu::MENU_ID_PASTE as i32 => ("Paste", Some(b'V'), Can::CM_EDITFLAG_CAN_PASTE.0),
+        it if it == Menu::MENU_ID_SELECT_ALL as i32 => ("Select All", Some(b'A'), 0),
+        it if it == Menu::MENU_ID_ADD_TO_DICTIONARY as i32 => ("Add to dictionary", None, 0),
         _ => return None,
     })
 }
@@ -787,9 +791,12 @@ wrap_context_menu_handler! {
             for entry in menu {
                 let suggestion = usize::try_from(entry - Menu::MENU_ID_SPELLCHECK_SUGGESTION_0 as i32).ok().and_then(|at| suggestions.get(at));
                 match (words(entry), suggestion) {
-                    (Some((label, needs)), _) => {
+                    (Some((label, key, needs)), _) => {
                         model.add_item(entry, Some(&label.into()));
                         model.set_enabled(entry, (can & needs == needs).into());
+                        if let Some(key) = key {
+                            model.set_accelerator(entry, key.into(), 0, 1, 0);
+                        }
                     }
                     (None, Some(suggestion)) => drop(model.add_item(entry, Some(&suggestion.as_str().into()))),
                     (None, None) => drop(model.add_separator()),
@@ -802,6 +809,7 @@ wrap_context_menu_handler! {
 const CTRL: u32 = Flags::EVENTFLAG_CONTROL_DOWN.0;
 const ALT: u32 = Flags::EVENTFLAG_ALT_DOWN.0 | Flags::EVENTFLAG_ALTGR_DOWN.0;
 const SHIFT: u32 = Flags::EVENTFLAG_SHIFT_DOWN.0;
+const ESC: i32 = 0x1b;
 
 /// What somebody wants who presses this key, as in the Electron app. Whatever isn't here belongs to the website. Ctrl and Alt
 /// together write letters on many keyboards. `at_home`: the website is there. It gets F5 like any other key, because a reload
@@ -824,7 +832,6 @@ fn meant(key: i32, held: u32, at_home: bool) -> Option<Key> {
 wrap_keyboard_handler! {
     struct Keys {
         on: On,
-        down: Rc<Cell<Option<i32>>>,
     }
 
     impl KeyboardHandler {
@@ -836,24 +843,21 @@ wrap_keyboard_handler! {
             _os_event: Option<&mut sys::XEvent>,
             _is_keyboard_shortcut: Option<&mut c_int>,
         ) -> c_int {
-            let Some(event) = event else { return 0 };
-            if event.type_ == KeyEventType::KEYUP {
-                self.down.take();
-                return 0;
-            }
-            if event.type_ != KeyEventType::RAWKEYDOWN {
-                return 0;
-            }
+            let Some(event) = event.filter(|event| event.type_ == KeyEventType::RAWKEYDOWN) else { return 0 };
+            let Some(host) = browser.and_then(|browser| browser.host()) else { return 0 };
             // Ctrl+Shift+I, as in every browser.
             if self.on.has_tools() && event.windows_key_code == 0x49 && event.modifiers & CTRL != 0 {
-                if let Some(host) = browser.and_then(|browser| browser.host()) {
-                    host.show_dev_tools(None, None, None, None);
-                }
+                host.show_dev_tools(None, None, None, None);
+                return 1;
+            }
+            // Chromium leaves it to the program that nobody is caught in a video on all of the screen.
+            if event.windows_key_code == ESC && event.modifiers & (CTRL | ALT | SHIFT) == 0 && host.is_fullscreen() != 0 {
+                host.exit_fullscreen(1);
                 return 1;
             }
             let Some(key) = meant(event.windows_key_code, event.modifiers, self.on.is_at_home()) else { return 0 };
-            // A key that is held is pressed again and again.
-            let is_held = self.down.replace(Some(event.windows_key_code)) == Some(event.windows_key_code);
+            // A key that is held is pressed again and again. The page hears of none of them.
+            let is_held = event.modifiers & Flags::EVENTFLAG_IS_REPEAT.0 != 0;
             let steps = matches!(key, Key::Larger | Key::Smaller);
             if is_held && !steps { 1 } else { self.on.pressed(key).into() }
         }
@@ -906,12 +910,15 @@ wrap_download_handler! {
 }
 
 wrap_focus_handler! {
-    struct Keyboard {}
+    struct Keyboard {
+        window: Handle,
+    }
 
     impl FocusHandler {
         /// A window counts as the one in front as soon as its page has the keyboard.
         fn on_got_focus(&self, _browser: Option<&mut Browser>) {
             event_loop::nudge();
+            self.window.has_the_keyboard();
         }
     }
 }

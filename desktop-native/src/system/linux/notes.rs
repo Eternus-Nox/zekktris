@@ -2,7 +2,7 @@
 
 use super::bus;
 use super::pictures::BUILT_IN;
-use super::{data_folder, id};
+use super::{data_folder, id, word};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -56,13 +56,12 @@ fn listen(line: &'static Connection, shown: Shown, clicked: impl Fn(String) + Se
     bus::listen(line, "type='signal',interface='org.freedesktop.Notifications'", move |message| {
         let body = message.body();
         match bus::name_of(message).as_str() {
-            "ActionInvoked" => {
+            what @ ("ActivationToken" | "ActionInvoked") => {
                 // Others show notifications, too, and everybody hears of every click.
-                let number = body.deserialize::<(u32, String)>().map(|(number, _)| number).unwrap_or_default();
-                let key = all(&shown).get(&number).cloned();
-                if let Some(key) = key {
-                    clicked(key);
-                }
+                let Ok((number, said)) = body.deserialize::<(u32, String)>() else { return };
+                let Some(key) = all(&shown).get(&number).cloned() else { return };
+                // The desktop's word comes first.
+                if what == "ActivationToken" { word::given(&said) } else { clicked(key) }
             }
             "NotificationClosed" => {
                 if let Ok((number, _)) = body.deserialize::<(u32, u32)>() {

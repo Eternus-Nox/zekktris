@@ -7,7 +7,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PROGRAM, WINDOWS, screen, settings, until, wait, written } from './app.mjs';
+import { PROGRAM, WINDOWS, colourAt, screen, settings, until, wait, written } from './app.mjs';
 import { app, at, crash, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
 
 /** What only Windows has. That of Linux is in linux.mjs. */
@@ -215,12 +215,16 @@ onWindows('a word that somebody puts into the dictionary is right from then on',
   await app.key('Enter');
   try {
     await until('Windows knows it', () => powershell(`Get-Content ${dictionary}`).includes('wrongg'));
-    // The browser still knows what it has found in the same text.
-    await write(app, 'i wrongg you ');
-    await wait(3_000);
-    screen('a word that is right from now on');
-    assert.doesNotMatch(await offered(app, 120, 62), /spellcheck/);
-    await app.key('Esc');
+    // The browser hears of it a little later than Windows, and looks a text up again only when something changes in it.
+    for (let time = 1; ; time++) {
+      await write(app, 'i wrongg you ');
+      await wait(3_000);
+      screen('a word that is right from now on');
+      const offers = await offered(app, 120, 62);
+      await app.key('Esc');
+      if (!/spellcheck/.test(offers)) break;
+      assert.ok(time < 4, `it is still wrong: ${offers}`);
+    }
   } finally {
     // It belongs to whoever uses this computer. Now and then something else is reading it just then.
     await until('the word is out again', () => {
@@ -248,6 +252,22 @@ app('the window for the server stays when the page behind it is loaded again', a
   await wait(500);
   assert.ok((await app.look()).servers);
 });
+
+app('the page that says what is wrong stays there while the app tries again', async (app) => {
+  const corner = await until('the button to try', () => app.js(`(({ left, top }) => [left + 20, top + 6])(document.querySelector('a').getBoundingClientRect())`), 30_000);
+  await wait(500);
+  const [x, y] = (await app.look()).at.map((side, n) => side + corner[n]);
+  const colour = colourAt(x, y), before = app.orders.length;
+  let since, longest = 0;
+  for (const end = Date.now() + 12_000; Date.now() < end; await wait(30)) {
+    if (colourAt(x, y) === colour) since = undefined;
+    else longest = Math.max(longest, Date.now() - (since ??= Date.now()));
+  }
+  assert.ok(app.orders.slice(before).some((order) => order.startsWith('Open(')), 'it has tried again');
+  // It blinks. But to look what is wrong takes two seconds there, and for those it mustn't be away.
+  assert.equal(colour, '#3dd7ec');
+  assert.ok(longest < 1_000, `it was away for ${longest} ms`);
+}, { first: () => settings({ serverUrl: 'https://127.0.0.1:1111' }) });
 
 // ── The system's own dialogs ──
 

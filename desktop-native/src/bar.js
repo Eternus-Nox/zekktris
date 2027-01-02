@@ -69,9 +69,14 @@
   // What somebody types goes on where it went before, also after they moved the window.
   bar.onmousedown = (e) => e.preventDefault();
   // The window may be gone before the mouse has left the button. The page never hears of that, and the button would still
-  // be red when somebody opens the window again.
-  bar.onclick = () => bar.classList.add('used');
-  window.addEventListener('mousemove', () => bar.classList.remove('used'), true);
+  // be red when somebody opens the window again. Chromium then tells of a mouse that is where it was.
+  let used;
+  bar.onclick = ({ x, y }) => {
+    used = { x, y };
+    bar.classList.add('used');
+  };
+  const moved = ({ x, y }) => x !== used?.x || y !== used.y;
+  window.addEventListener('mousemove', (e) => moved(e) && bar.classList.remove('used'), true);
   add('span', 'title', { textContent: 'Zekktris' });
   add('span', 'spacer');
   for (const name of look.buttons) show(add('button', `btn ${name}`, { tabIndex: -1, onclick: () => tell(name) }), name);

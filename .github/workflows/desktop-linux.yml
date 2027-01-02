@@ -108,7 +108,9 @@ jobs:
 
       - name: Tests without a window
         if: always() && matrix.part == 'window' && matrix.desk == 'x11'
-        run: LD_LIBRARY_PATH=$CEF_PATH cargo test --locked 2>&1 | tee "$ZK_SEEN/unit.txt"
+        run: |
+          LD_LIBRARY_PATH=$CEF_PATH cargo test --locked 2>&1 | tee "$ZK_SEEN/unit.txt"
+          LD_LIBRARY_PATH=$CEF_PATH cargo test --locked --example feed 2>&1 | tee -a "$ZK_SEEN/unit.txt"
 
       - name: Tests of the start script
         if: always() && matrix.part == 'window' && matrix.desk == 'x11'
@@ -160,7 +162,10 @@ jobs:
             cargo build --release --locked --offline --target-dir target/for-people'
           sudo chown -R "$USER" ~/.cargo target
           bash pack/linux/pack.sh lay target/for-people/release/zekktris-desktop "$CEF_PATH" ~/as-people-get-it
-          bash pack/linux/pack.sh pack ~/as-people-get-it ~/as-people-get-it.AppImage
+          mkdir ~/updates
+          bash pack/linux/pack.sh pack ~/as-people-get-it ~/updates/Zekktris.AppImage
+          cargo run --locked --example feed -- ~/updates 2.0.0 100 linux=Zekktris.AppImage
+          cat ~/updates/latest-linux.yml
 
       - name: Get the app that people have today
         if: always() && env.STARTS && matrix.part == 'package'
@@ -193,7 +198,7 @@ jobs:
         if: always() && env.STARTS && matrix.part == 'package'
         timeout-minutes: 12
         run: |
-          ZK_TODAY=~/today.AppImage ZK_NEW=~/as-people-get-it.AppImage \
+          ZK_TODAY=~/today.AppImage ZK_NEW=~/updates \
             bash tests/desk.sh ${{ matrix.desk }} node --test --test-force-exit --test-reporter=spec tests/arrive.mjs 2>&1 | tee "$ZK_SEEN/arrive.txt"
 
       # ── With a whole Zekktris behind it ──

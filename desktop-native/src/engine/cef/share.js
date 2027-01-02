@@ -39,11 +39,12 @@
     return undefined;
   }
 
-  // One at a time, and only after a click: as with Chromium's own list.
+  // One at a time, and only after a click: as with Chromium's own list, and in its words. They mean that nobody was asked.
+  const tooEarly = () => new DOMException('Somebody has to click first, and one list is open at most.', 'InvalidStateError');
   let waiting = null;
   prototype.getDisplayMedia = (wishes) =>
     new Promise((resolve, reject) => {
-      if (waiting || !navigator.userActivation.isActive) return reject(refused());
+      if (waiting || !navigator.userActivation.isActive) return reject(tooEarly());
       waiting = { wishes, resolve, reject };
       ask();
     });

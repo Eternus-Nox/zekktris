@@ -8,10 +8,20 @@ use cef::args::Args;
 use cef::rc::*;
 use cef::*;
 use serde_json::{Value, json};
+use std::cell::Cell;
+use std::io::{self, Write};
+use std::os::raw::c_int;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::ptr::null_mut;
-use std::{env, fs, io, process};
+use std::time::Duration;
+use std::{env, fs, process};
 use zekktris_desktop::log;
+
+/// Chromium's own folder in the app's.
+const FOLDER: &str = "Chromium";
+/// In there: a second start of it would speak to the first one here.
+const DOOR: &str = "SingletonSocket";
 
 /// The first thing in the program. In one of Chromium's other processes it never comes back.
 pub fn other_processes() {
@@ -26,7 +36,7 @@ pub fn other_processes() {
 
 /// Starts Chromium for this server. `data`: the folder in which the app keeps everything.
 pub fn begin(data: &Path, server: &str) {
-    let root = data.join("Chromium");
+    let root = data.join(FOLDER);
     let profile = root.join("Default");
     let language = language(|name| env::var(name).ok());
     clear(&root);
@@ -62,7 +72,7 @@ pub fn begin(data: &Path, server: &str) {
 /// Chromium notes here which computer and which process has the folder, and asks when it was another one. But that is for
 /// us to say: only one program runs at a time (once.rs), so whoever left the note is gone.
 fn clear(root: &Path) {
-    for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+    for name in ["SingletonLock", "SingletonCookie", DOOR] {
         // Most of the time there is none.
         let _ = fs::remove_file(root.join(name));
     }
@@ -122,7 +132,11 @@ fn switches(server: &str, is_wayland: bool) -> Vec<Switch> {
         ("disable-component-update", ""),
         ("disable-sync", ""),
         ("allow-browser-signin", "false"),
-        ("disable-features", "AutofillServerCommunication,PreconnectToSearch,AimEnabled,NetworkTimeServiceQuerying"),
+        // And the last one keeps no process ready for a page of some other server, as in Electron: there is only one.
+        (
+            "disable-features",
+            "AutofillServerCommunication,PreconnectToSearch,AimEnabled,NetworkTimeServiceQuerying,SpareRendererForSitePerProcess",
+        ),
         // Nothing turns off that it asks once a day who is signed in at Google. So it asks at a door that it never opens.
         ("gaia-url", "http://localhost:1"),
         ("ozone-platform", if is_wayland { "wayland" } else { "x11" }),
@@ -136,6 +150,28 @@ fn switches(server: &str, is_wayland: bool) -> Vec<Switch> {
     #[cfg(feature = "stand-in")]
     all.extend(super::stand_in::switches());
     all
+}
+
+/// Runs `then` as soon as Chromium knows the desktop's word, by which a window may come to the front (system/linux/word.rs).
+/// There is no call for that. But Chromium takes such a word from a second start of itself, so this says what that one would
+/// say (`process_singleton_posix.cc` in Chromium).
+pub fn hear_the_word(word: &str, then: impl FnOnce() + 'static) {
+    COMES.set(Some(Box::new(then)));
+    let door = fs::read_link(system::data_folder().join(FOLDER).join(DOOR)).and_then(UnixStream::connect);
+    let said = door.and_then(|mut door| door.write_all(format!("START\0/\0zekktris\0--xdg-activation-token={word}").as_bytes()));
+    // If it doesn't hear, the window comes as well as it can.
+    event_loop::later(if said.is_ok() { Duration::from_millis(500) } else { Duration::ZERO }, comes);
+}
+
+thread_local! {
+    /// The window that waits for it.
+    static COMES: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+fn comes() {
+    if let Some(comes) = COMES.take() {
+        comes();
+    }
 }
 
 /// That of the library beside the program, for the log: build.rs has read it there.
@@ -205,8 +241,9 @@ wrap_browser_process_handler! {
             event_loop::is_ready();
         }
 
-        /// 1: nothing more happens. It would open a browser's window.
-        fn on_already_running_app_relaunch(&self, _command_line: Option<&mut CommandLine>, _current_directory: Option<&CefString>) -> std::os::raw::c_int {
+        /// It has heard the word. 1: nothing more happens. It would open a browser's window.
+        fn on_already_running_app_relaunch(&self, _command_line: Option<&mut CommandLine>, _current_directory: Option<&CefString>) -> c_int {
+            comes();
             1
         }
     }

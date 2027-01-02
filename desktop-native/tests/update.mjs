@@ -4,7 +4,7 @@
 //   node --test tests/update.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { before, test } from 'node:test';
@@ -16,8 +16,6 @@ import { at, home, html, question, scratch } from './made-up.mjs';
 const [BUILT, NAME] = MAC ? [fileURLToPath(new URL('../target/Test.app', import.meta.url)), 'Zekktris.app'] : [PROGRAM, 'Zekktris.AppImage'];
 const PACKED = MAC ? 'Zekktris-2.0.1.zip' : 'Zekktris-2.0.1.AppImage';
 const put = (place) => (MAC ? run('ditto', BUILT, place) : copyFileSync(BUILT, place));
-const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-const key = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex');
 const run = (command, ...given) => execFileSync(command, given, { encoding: 'utf8' });
 
 let next;
@@ -32,12 +30,11 @@ before(() => {
   next = readFileSync(`${app}.zip`);
 });
 
-/** What the server has for the apps: 2.0.1, signed by us. */
+/** What the server has for the apps: 2.0.1. */
 function offer() {
-  const file = { file: PACKED, size: next.length, sha256: createHash('sha256').update(next).digest('hex') };
-  const text = JSON.stringify({ version: '2.0.1', share: 100, [MAC ? 'mac' : 'linux']: file });
-  const signature = sign(null, Buffer.from(`Zekktris desktop update\n${text}`), privateKey).toString('hex');
-  home.pages['/updates/desktop.json'] = (_, answer) => answer.end(JSON.stringify({ signature, text }));
+  const program = { file: PACKED, size: next.length, sha256: createHash('sha256').update(next).digest('hex') };
+  const says = { version: '2.0.1', share: 100, [MAC ? 'mac' : 'linux']: program };
+  home.pages['/updates/desktop.json'] = (_, answer) => answer.end(JSON.stringify(says));
   home.pages[`/updates/${PACKED}`] = (_, answer) => answer.end(next);
 }
 
@@ -61,7 +58,7 @@ function update(name, it) {
     const apps = [];
     const start = (...given) => {
       // From a sandbox macOS passes nothing on to a program that it is asked to start, not even how it is started.
-      apps.push(startAt(program, given, { env: { ZK_UPDATES: `${home.origin}/updates/ ${key}` }, free: true }));
+      apps.push(startAt(program, given, { env: { ZK_UPDATES: `${home.origin}/updates/` }, free: true }));
       return apps.at(-1);
     };
     try {

@@ -1,8 +1,8 @@
 //! The icon beside the clock, and its menu. The desktop draws both. Some have no place for them, plain GNOME for one: then
 //! there is none, and starting Zekktris once more brings its window.
 
-use super::id;
 use super::pictures::{BUILT_IN, Picture};
+use super::{id, word};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 use ksni::{Category, Icon, ToolTip};
@@ -113,11 +113,11 @@ impl ksni::Tray for Item {
 
     /// Somebody has clicked the icon. Where a click opens the menu, a second one does this, or the middle button.
     fn activate(&mut self, _x: i32, _y: i32) {
-        (self.tell)(Choice::Open);
+        self.chosen(Choice::Open);
     }
 
     fn secondary_activate(&mut self, _x: i32, _y: i32) {
-        (self.tell)(Choice::Open);
+        self.chosen(Choice::Open);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -125,11 +125,20 @@ impl ksni::Tray for Item {
     }
 }
 
+impl Item {
+    fn chosen(&self, choice: Choice) {
+        if let Some(word) = ksni::current_xdg_activation_token() {
+            word::given(&word);
+        }
+        (self.tell)(choice);
+    }
+}
+
 fn in_the_menu(entry: &Entry) -> MenuItem<Item> {
     let Entry::Item { label, choice, ticked } = entry else { return MenuItem::Separator };
     // One alone would be taken away, and the letter after it underlined.
     let (label, choice) = (label.replace('_', "__"), *choice);
-    let chosen = Box::new(move |item: &mut Item| (item.tell)(choice));
+    let chosen = Box::new(move |item: &mut Item| item.chosen(choice));
     match *ticked {
         Some(checked) => CheckmarkItem { label, checked, activate: chosen, ..Default::default() }.into(),
         None => StandardItem { label, activate: chosen, ..Default::default() }.into(),

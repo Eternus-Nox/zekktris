@@ -1,5 +1,6 @@
-//! The folder in which a newer version waits until it is taken: the program, and the file that offered it. Whoever
-//! reads them again believes neither: what somebody else has put here doesn't get past the signature.
+//! The folder in which a newer version waits until it is taken: the program, and the file that offered it. Only this person
+//! may write here, as in the folder of the app itself. Both are looked at again before they are used: a computer that went
+//! off in the middle leaves half a file.
 
 use super::{FILE, Offer, Source, Version};
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ impl Kept {
         fetch(&offer.address, &self.0.join(&offer.file), offer.size)?;
         self.program(offer)?;
         // Last: without this one nothing waits here.
-        fs::write(self.0.join(FILE), &offer.signed)
+        fs::write(self.0.join(FILE), &offer.said)
     }
 
     /// What waits here, if it is whole and newer than the program that runs. Anything else is thrown away.
@@ -33,11 +34,11 @@ impl Kept {
         offer
     }
 
-    /// The program of this offer, if it is here and still what was signed.
+    /// The program of this offer, if it is here and whole.
     pub fn program(&self, offer: &Offer) -> io::Result<PathBuf> {
         let program = self.0.join(&offer.file);
-        let is_signed = offer.is(fs::File::open(&program)?)?;
-        if is_signed { Ok(program) } else { Err(io::Error::other("it isn't the program that was signed")) }
+        let is_whole = offer.is(fs::File::open(&program)?)?;
+        if is_whole { Ok(program) } else { Err(io::Error::other("it isn't the program that was offered")) }
     }
 
     pub fn clear(&self) {

@@ -573,14 +573,18 @@ impl Guard {
     }
 
     fn has_not_come(&self, view: &ICoreWebView2, why: Why) {
+        self.stays_away(view);
+        self.tell(FromPage::Failed { why, address: self.address.borrow().clone() });
+    }
+
+    /// An empty page has taken the place of the app's own one, which still says what is wrong.
+    fn stays_away(&self, view: &ICoreWebView2) {
         self.arrives.set(false);
         self.at_home.set(false);
-        // An empty page has taken the place of the app's own one, which still says what is wrong.
         if let Some(notice) = self.notice.borrow().clone() {
             // SAFETY: as in `Website::notice`.
             let _ = unsafe { view.NavigateToString(&HSTRING::from(notice)) };
         }
-        self.tell(FromPage::Failed { why, address: self.address.borrow().clone() });
     }
 
     fn is_complete(self: &Rc<Guard>, view: &ICoreWebView2, what: &ICoreWebView2NavigationCompletedEventArgs) -> Result<()> {
@@ -602,7 +606,7 @@ impl Guard {
         if good.as_bool() || status >= 400 {
             self.has_come(view, status.try_into().unwrap_or(200));
         } else if error == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN {
-            self.find_out(view, number);
+            self.find_out(view);
         } else if let Some(why) = why(error) {
             self.has_not_come(view, why);
         }
@@ -611,25 +615,28 @@ impl Guard {
 
     /// The browser has no name for a closed port, for a port it doesn't use, and for a server without https. So the app
     /// looks itself.
-    fn find_out(self: &Rc<Guard>, view: &ICoreWebView2, number: u64) {
-        let (guard, view, address) = (self.clone(), view.clone(), self.address.borrow().clone());
+    fn find_out(self: &Rc<Guard>, view: &ICoreWebView2) {
+        let (guard, address) = (self.clone(), self.address.borrow().clone());
         let port = Url::parse(&address).ok().and_then(|url| url.port_or_known_default());
         if port.is_some_and(|port| NO_BROWSER_USES.contains(&port)) {
-            return self.has_not_come(&view, Why::Refused);
+            return self.has_not_come(view, Why::Refused);
         }
         if !address.starts_with("https:") {
-            return self.has_not_come(&view, Why::Unreachable);
+            return self.has_not_come(view, Why::Unreachable);
         }
-        let look = move || match system::get(&address) {
+        // To look takes some seconds, and nobody should sit before an empty page for that long each time.
+        self.stays_away(view);
+        let asked = address.clone();
+        let look = move || match system::get(&asked) {
             Err(NoReply::NotHttps) => Why::NotHttps,
             Err(NoReply::Certificate) => Why::Certificate,
             // Also when it answers by now: the next try will show it.
             _ => Why::Unreachable,
         };
         system::aside(look, move |why| {
-            // Something else may have been opened in the meantime.
-            if guard.came_with.get() == number && guard.arrives.get() {
-                guard.has_not_come(&view, why);
+            // It may have come in the meantime.
+            if !guard.at_home.get() {
+                guard.tell(FromPage::Failed { why, address });
             }
         });
     }
