@@ -7,7 +7,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PROGRAM, screen, settings, until, wait, written } from './app.mjs';
+import { PROGRAM, colourAt, screen, settings, until, wait, written } from './app.mjs';
 import { app, at, crash, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
 
 // ── Keys ──
@@ -219,7 +219,7 @@ app('a word that somebody puts into the dictionary is right from then on', async
       screen('a word that is right from now on');
       const offers = await offered(app, 120, 62);
       await app.key('Esc');
-      if (!/spellcheck/.test(offers)) break;
+      if (!/spellcheck/.test(offers)) { console.log(`the browser knew it at the ${time}. time`); break; }
       assert.ok(time < 4, `it is still wrong: ${offers}`);
     }
   } finally {
@@ -251,18 +251,19 @@ app('the window for the server stays when the page behind it is loaded again', a
 });
 
 app('the page that says what is wrong stays there while the app tries again', async (app) => {
-  // A page that is going doesn't always answer.
-  const says = () => Promise.race([app.js(`/^Can't reach/.test(document.querySelector('h1')?.textContent)`).catch(() => false), wait(300)]);
-  await until('the notice', says, 30_000);
-  const before = app.orders.length;
+  const corner = await until('the button to try', () => app.js(`(({ left, top }) => [left + 20, top + 6])(document.querySelector('a').getBoundingClientRect())`), 30_000);
+  await wait(500);
+  const [x, y] = (await app.look()).at.map((side, n) => side + corner[n]);
+  const colour = colourAt(x, y), before = app.orders.length;
   let since, longest = 0;
   for (const end = Date.now() + 12_000; Date.now() < end; await wait(30)) {
-    if (await says()) since = undefined;
+    if (colourAt(x, y) === colour) since = undefined;
     else longest = Math.max(longest, Date.now() - (since ??= Date.now()));
   }
   assert.ok(app.orders.slice(before).some((order) => order.startsWith('Open(')), 'it has tried again');
-  // To look what is wrong takes two seconds there.
-  assert.ok(longest < 1_500, `it was away for ${longest} ms`);
+  // It blinks. But to look what is wrong takes two seconds there, and for those it mustn't be away.
+  assert.equal(colour, '#3dd7ec');
+  assert.ok(longest < 1_000, `it was away for ${longest} ms`);
 }, { first: () => settings({ serverUrl: 'https://127.0.0.1:1111' }) });
 
 // ── The system's own dialogs ──

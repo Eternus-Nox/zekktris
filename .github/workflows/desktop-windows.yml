@@ -16,7 +16,7 @@ concurrency:
 jobs:
   windows:
     name: Windows (${{ matrix.system }})
-    # This time both: windows-2022 is close to Windows 10, and its web view is an old one.
+    # For now both.
     strategy:
       fail-fast: false
       matrix:
@@ -219,3 +219,56 @@ jobs:
           name: call
           path: seen
           retention-days: 7
+
+  # For now: when does a program hear of a word that another one has put into the dictionary of Windows?
+  words:
+    name: The dictionary (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 25
+    env:
+      RUST: 1.100.1
+      ZK_SEEN: ${{ github.workspace }}\seen
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get Rust
+        run: |
+          rustup toolchain install $env:RUST --profile minimal --no-self-update
+          rustup default $env:RUST
+
+      - name: Take out what an earlier run has built
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~\.cargo\registry
+            desktop-native\target
+          key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+            desktop-windows-${{ env.RUST }}-
+
+      - name: Two programs and one dictionary
+        timeout-minutes: 8
+        working-directory: desktop-native
+        run: node tests/dictionary.mjs
+
+      - name: The app itself, again and again
+        if: always()
+        timeout-minutes: 10
+        working-directory: desktop-native
+        run: |
+          cargo build --locked --features stand-in
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          foreach ($time in 1..8) {
+            if ($time % 2) { Remove-Item "$env:APPDATA\Microsoft\Spelling\*\default.dic" -ErrorAction SilentlyContinue }
+            "round $time"
+            node --test --test-force-exit --test-reporter=spec --test-name-pattern "into the dictionary" tests/windows.mjs | Select-String 'knew it|still wrong|pass |fail '
+          }
+          exit 0
