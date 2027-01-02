@@ -73,6 +73,13 @@ const install = (file, ...given) => new Promise((done, failed) => {
 });
 /** In the middle of an update there may be no program. */
 const start = (...given) => spawn(PROGRAM, given, { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+/** As somebody does it: with the icon on the desktop. */
+async function doubleClick() {
+  powershell('(New-Object -ComObject Shell.Application).MinimizeAll()');
+  await wait(1_000);
+  const [x, y, width, height] = /at (.*)$/.exec(await hand('find', 'Progman|WorkerW', '^Zekktris$'))[1].split(',').map(Number);
+  await hand('press', x + width / 2, y + height / 2, 'twice');
+}
 /** As a browser does it. */
 const clickOn = (link) => spawn('cmd', ['/c', 'start', '', `zekktris:/${link}`], { stdio: 'ignore' });
 
@@ -168,6 +175,7 @@ before(async () => {
   await listen();
   // Only the Windows of a server knows this command.
   powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force');
+  await closeOthers();
   hosts = readFileSync(HOSTS, 'utf8');
   writeFileSync(HOSTS, `${hosts}\r\n127.0.0.1 zekktris.com ${ELSEWHERE}\r\n`);
   powershell('ipconfig /flushdns | Out-Null');
@@ -215,7 +223,12 @@ const step = (name, run, { hour = false } = {}) => hour === HOUR && test(name, {
   }
 });
 
-const DIALOG = '^#32770 ';
+/** Not what a computer at GitHub may have to say about its own memory when it has just begun. */
+const DIALOG = '^#32770 (?!System Properties)';
+/** The dialogs of other programs. They would lie in the way of the mouse. */
+async function closeOthers() {
+  for (const [, program] of (await hand('windows')).matchAll(/^(\d+) .*\(#32770\)/gm)) process.kill(Number(program));
+}
 /** The dialog that is open: its title, what it says, and its buttons. */
 async function dialog(within = 15) {
   await hand('find', DIALOG, '.', '-Seconds', within);
@@ -277,7 +290,7 @@ async function choose([name, way]) {
 }
 
 /** Where the window of ours is. */
-const where = async () => new RegExp(`^${number()} Window ".*" \\((?!#32770).* at (.*)$`, 'm').exec(await hand('windows'))?.[1].trim();
+const where = async () => new RegExp(`^${number()} \\w+ "At home" .* at (.*)$`, 'm').exec(await hand('windows'))?.[1].trim();
 
 /** One Zekktris is there and runs, in front of the others, and nothing of the update is left. */
 async function settled(version) {
@@ -341,8 +354,8 @@ step('the app of today, while the new one is for nobody yet', async () => {
 step('it finds the new one by itself, and after "Restart now" that one runs', async () => {
   await has('1.0.6', TODAY);
   release('2.0.0', 100, NEW);
+  await doubleClick();
   const began = Date.now();
-  start();
   today.question = await dialog(60);
   console.log(`today, ${Date.now() - began} ms after the start:\n${await hand('list', DIALOG)}`);
   screen('today asks');
@@ -375,7 +388,7 @@ step('after "Later" and "Quit" the next start is the new one', async () => {
   await shown(quit);
   only(known(), '2.0.0');
   const next = opened();
-  start();
+  await doubleClick();
   signedIn(await next, OURS);
   await settled('2.0.0');
 });
@@ -387,16 +400,14 @@ async function asks() {
   await has('2.0.0', NEW);
   writeFileSync(SETTINGS, JSON.stringify({ ...stored(), update: undefined }));
   release('2.0.1', 100, NEWER);
+  await doubleClick();
   const began = Date.now();
-  start();
   const is = await dialog(60);
   console.log(`asks ${Date.now() - began} ms after the start`);
   return is;
 }
 
 step('this one finds the next by itself and asks as the app of today, and after "Restart now" that one runs', async () => {
-  // Somebody works with something else, too.
-  spawn('notepad', { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
   light(false);
   const is = await asks();
   screen('this one asks, dark');
@@ -405,7 +416,9 @@ step('this one finds the next by itself and asks as the app of today, and after 
   await press('Later');
   await wait(1_000);
   await noDialog();
-  // They move the window.
+  // They work with something else, too, come back to the window, and move it.
+  spawn('notepad', { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+  await hand('find', '^Notepad', '.');
   await choose(OPEN);
   const first = await where();
   await hand('pull', 400, 56, 500, 106);
@@ -439,7 +452,7 @@ step('with nothing newer it says so as the app of today', async () => {
     const told = await dialog();
     screen(`this one with nothing newer, ${theme}`);
     console.log(`this one, with nothing newer: ${told.join(' | ')}`);
-    assert.deepEqual(words(told), words(today.newest));
+    assert.deepEqual(told, today.newest);
     await press('OK');
   }
 });
@@ -452,8 +465,9 @@ step('after "Later" and "Quit" its next start is the next version, before there 
   await choose(QUIT);
   await until('it has ended', () => !running().length, 15_000);
   only(known(), '2.0.0');
-  const next = opened(), began = Date.now();
-  start();
+  const next = opened();
+  await doubleClick();
+  const began = Date.now();
   const is = await next;
   console.log(`the next one shows its page ${Date.now() - began} ms after the start`);
   signedIn(is, OURS);
@@ -557,21 +571,23 @@ for (const [moment, name] of [[1, 'just begins'], [2, 'has ended the old one'], 
     const click = press('Restart now');
     const was = await comesTo(moment, old), began = Date.now();
     clickOn(link);
+    while (lives(old)) await wait(2);
+    const ended = Date.now() - began;
     await click;
     await until('the next one is open', () => found.slice(before).some(({ by }) => by === '2.0.1'), 60_000);
     await wait(3_000);
     const went = found.slice(before).map(({ what, path, by }) => `${by} ${what} ${path}`);
-    console.log(`at moment ${was}, the next one is open ${Date.now() - began - 3_000} ms after the click on the link: ${went.join(', ')}`);
+    console.log(`at moment ${was}, the old one has ended ${ended} ms after the click on the link, the next one is open ${Date.now() - began - 3_000} ms after it: ${went.join(', ')}`);
     const box = await there(DIALOG, '.');
     if (box) {
       // Windows itself speaks here. It has no program for the link at this moment.
       screen(`a link while it ${name}`);
       console.log(`Windows says: ${(await dialog()).join(' | ')}`);
-      keys('{ENTER}');
+      await closeOthers();
     }
     await settled('2.0.1');
     const arrived = found.slice(before).some(({ path, by }) => path === link && by === '2.0.1');
-    if (moment !== 3) assert.ok(arrived, `the link leads on: ${went}`);
+    assert.ok(arrived || box, `the link leads on: ${went}`);
   });
 }
 
@@ -606,7 +622,7 @@ step('Windows ends while it is being loaded, and while the question is open', as
   await shutsDown();
   only(known(), '2.0.0');
   const next = opened();
-  start();
+  await doubleClick();
   const is = await next;
   signedIn(is, OURS);
   assert.equal(is.by, '2.0.1');

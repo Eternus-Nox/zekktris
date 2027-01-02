@@ -154,6 +154,8 @@
 
   Function startByItself
     ${if} ${isForceRun}
+      ; The app comes to the front for whoever waits for it. Only a window that is there itself can hand that on.
+      System::Call 'user32::AllowSetForegroundWindow(i -1)'
       HideWindow
       Call StartApp
       Abort

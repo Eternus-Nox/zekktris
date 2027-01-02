@@ -12,6 +12,7 @@ use url::Url;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 use zekktris_desktop::config::Colour;
 use zekktris_desktop::update::Version;
@@ -113,24 +114,43 @@ pub fn fetch(address: &str, to: &Path, size: u64) -> io::Result<()> {
 /// Starts the installer and leaves the rest to it. It waits until this program has ended, exchanges everything, and
 /// starts the new one with `--updated`.
 pub fn take(installer: &Path, _: Version) -> io::Result<()> {
+    let_the_next_come_forward();
     Command::new(installer).args(["--updated", "/S", "--force-run"]).spawn().map(drop)
 }
 
+/// Somebody has just clicked on something here, or on this program. So the one that takes its place may come to the front
+/// as this one could, unless they go on with something else meanwhile.
+fn let_the_next_come_forward() {
+    // SAFETY: hands on a right of this program. If it has none, nothing happens.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
 /// Whether an installer of ours is at work and about to replace this program. Windows knows it by the `guid` in
-/// pack/windows/installer.yml for as long as it runs. One that has failed starts the app again and ends in the same moment.
+/// pack/windows/installer.yml for as long as it runs.
 pub fn is_being_replaced() -> bool {
-    let is_at_work = || {
-        // SAFETY: asks for something by a name that lives forever, and gives it back.
-        let found = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("c066b0b5-61e5-5f1d-af63-a8bed8e4367e")) };
-        found.map(|it| unsafe { CloseHandle(it) }).is_ok()
+    let is = is_at_work(w!("c066b0b5-61e5-5f1d-af63-a8bed8e4367e"));
+    if is {
+        let_the_next_come_forward();
+    }
+    is
+}
+
+/// It needs a moment until Windows knows of it. And one that has failed starts the app again, and is about to end.
+fn is_at_work(name: PCWSTR) -> bool {
+    let is = || {
+        // SAFETY: asks for something by a name that lives until the call is over, and gives it back.
+        unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name).map(|it| CloseHandle(it)) }.is_ok()
     };
-    (0..10).all(|_| {
-        let is = is_at_work();
-        if is {
-            thread::sleep(Duration::from_millis(100));
-        }
-        is
-    })
+    let stays = |so: bool, tenths: u32| {
+        (0..tenths).all(|_| {
+            let stays = is() == so;
+            if stays {
+                thread::sleep(Duration::from_millis(100));
+            }
+            stays
+        })
+    };
+    !stays(false, 5) && stays(true, 10)
 }
 
 /// Deletes what stays of an update besides our own: each installer puts a copy of itself away for the updater of the
@@ -147,5 +167,37 @@ pub fn tidy() {
                 is_gone()
             })
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    /// Whether one counts that Windows knows from this moment to that one, in milliseconds.
+    fn counts(from: u64, to: u64) -> bool {
+        let name = HSTRING::from(format!("zekktris-{from}-{to}-{}", std::process::id()));
+        let works = name.clone();
+        let installer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(from));
+            // SAFETY: the name lives until the call is over, and the handle is given back once.
+            unsafe {
+                let it = CreateMutexW(None, false, &works).unwrap();
+                thread::sleep(Duration::from_millis(to - from));
+                CloseHandle(it).unwrap();
+            }
+        });
+        let is = is_at_work(PCWSTR(name.as_ptr()));
+        installer.join().unwrap();
+        is
+    }
+
+    #[test]
+    fn an_installer_counts_as_soon_as_it_has_begun_and_as_long_as_it_stays() {
+        assert!(counts(0, 2_500));
+        assert!(counts(200, 2_500));
+        assert!(!counts(0, 400), "it has failed");
+        assert!(!counts(2_000, 2_100), "there is none");
     }
 }
