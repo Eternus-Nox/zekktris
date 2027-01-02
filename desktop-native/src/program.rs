@@ -83,6 +83,10 @@ impl Program {
     }
 
     pub fn step(&mut self, event: Event, target: &Target) {
+        // The loop says "quit" when it is over, because the system can end it too. If it was us, everything is done.
+        if self.ends {
+            return;
+        }
         if let Some(words) = log::event(&event) {
             log::add(&words);
         }

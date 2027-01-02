@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { logged, until, written } from './app.mjs';
+import { logged, settings, until, wait, written } from './app.mjs';
 import { app, at, home, html, scratch } from './made-up.mjs';
 
 const pictures = process.env.ZK_SEEN ?? scratch;
@@ -39,6 +39,7 @@ app('the tray has the entries people know, and ticks what is on', async (app) =>
 app('"Quit" in the tray ends it', async (app) => {
   await app.choose('Quit');
   assert.deepEqual(await app.gone, { code: 0, signal: null });
+  assert.equal(logged().match(/ ends$/gm).length, 1);
 });
 
 app('"Quit" in the menu bar ends it too, and what somebody has set is kept', async (app) => {
@@ -47,6 +48,7 @@ app('"Quit" in the menu bar ends it too, and what somebody has set is kept', asy
   app.choose('Quit Zekktris').catch(() => {});
   assert.deepEqual(await app.gone, { code: 0, signal: null });
   assert.equal(written().zoomLevel, 0.5);
+  assert.equal(logged().match(/ ends$/gm).length, 1);
 });
 
 app('the keys of the menu bar work, and each press counts once', async (app) => {
@@ -138,6 +140,52 @@ app('what was copied elsewhere reaches the page when somebody pastes it, and not
   await until('it is written', () => app.js(`document.querySelector('textarea').value === 'a link'`));
 });
 
+// ── The right mouse button ──
+
+/** What its menu offers at this place, by WebKit's own names. Empty: it has none. */
+async function offered(app, x, y, where) {
+  app.orders.length = 0;
+  await app.rightClick(x, y, where);
+  await wait(600);
+  return app.orders.flatMap((order) => /^Menu\((.*)\)$/.exec(order)?.[1] ?? []);
+}
+const FILLS = 'style="position:fixed;inset:0;width:100%;height:100%;border:0"';
+const put = (app, html) => app.js(`void (document.body.innerHTML = ${JSON.stringify(html)})`);
+
+app('the right mouse button has a menu for text, and for nothing else', async (app) => {
+  home.pages['/frame'] = (_, answer) => html(answer, 'words in a frame');
+  for (const thing of [`<div ${FILLS}></div>`, `<a href="/x" ${FILLS}>a link</a>`, `<img src="/icon.svg" ${FILLS}>`, `<iframe src="/frame" ${FILLS}></iframe>`]) {
+    await put(app, thing);
+    await until('a frame with a page in it', () => app.js(`!window[0] || window[0].document.body?.innerText === 'words in a frame'`));
+    assert.deepEqual(await offered(app), [], thing);
+  }
+  await put(app, `<textarea ${FILLS}>a word</textarea>`);
+  const writing = await offered(app, 40, 12);
+  assert.ok(['Copy', 'Paste', 'SpellingMenu'].every((one) => writing.includes(one)), writing.join());
+  // On a Mac the right button also selects the word it hits.
+  await put(app, '<p style="margin:0">something</p>');
+  const reading = await offered(app, 20, 8);
+  assert.ok(reading.includes('Copy') && !reading.includes('Paste'), reading.join());
+  assert.deepEqual([...writing, ...reading].filter((one) => /Reload|Back|Open|Download|Inspect/.test(one)), []);
+});
+
+app('the app\'s own pages have no menu of a browser either', async (app) => {
+  await until('the notice', () => app.js(`/^Can't reach/.test(document.querySelector('h1')?.textContent)`));
+  assert.deepEqual(await offered(app, 3, 3), []);
+  await app.js(`[...document.querySelectorAll('a')].find((a) => a.textContent === 'Choose another server').click()`);
+  await until('the window for another server', () => app.servers(`!!document.getElementById('address')`));
+  await app.size(460, 440, 'servers');
+  const middle = (of) => app.servers(`(({ x, y, width, height }) => [x + width / 2, y + height / 2])(document.querySelector('${of}').getBoundingClientRect())`);
+  assert.deepEqual(await offered(app, 3, 3, 'servers'), []);
+  assert.deepEqual(await offered(app, ...(await middle('#cancel')), 'servers'), []);
+  assert.ok((await offered(app, ...(await middle('#address')), 'servers')).includes('Paste'));
+}, { first: () => settings({ serverUrl: 'http://127.0.0.1:1111' }) });
+
+app('the developer tools are there for whoever asks for them at the start', async (app) => {
+  await put(app, '<p style="margin:0">something</p>');
+  assert.ok((await offered(app, 20, 8)).includes('InspectElement'));
+}, { given: ['--devtools'] });
+
 app('the window has the title of the page, and the number of what is unread', async (app) => {
   await app.js(`void (document.title = '(3) #general · Zekktris')`);
   await until('the title', async () => (await app.look()).title === '(3) #general · Zekktris');
@@ -170,6 +218,20 @@ app('a notification comes while the window is hidden, and a click on it leads ba
   assert.equal((await app.look()).visible, true);
   await until('it is gone', () => app.saw('TakeBack("tag 7")'));
 }, { given: ['--hidden'] });
+
+app('two files that come at once are asked for one after the other, and after a question', async (app) => {
+  home.pages['/file'] = async (_, answer) => (await wait(500), answer.writeHead(200, { 'content-disposition': 'attachment' }).end('x'));
+  await app.js(`void zekktris.onDownloadProgress((p) => p.state === 'cancelled' && (window.over ??= []).push(p.id))`);
+  for (const n of [1, 2]) await app.js(`void Object.assign(document.createElement('a'), { href: '/file?${n}', download: '' }).click()`);
+  await app.js(`void setTimeout(() => alert('One moment'), 50)`);
+  await until('the question', async () => (await app.look()).question?.[0].includes('One moment'));
+  await until('both files', () => home.wanted('/file?1') && home.wanted('/file?2'));
+  await wait(1_000);
+  await app.press('OK');
+  // These panels are macOS's own. Nobody wants the files, but each panel has to come.
+  await until('the end of both', async () => (await app.do('cancel'), (await app.js('window.over'))?.length === 2));
+  assert.equal(new Set(await app.js('window.over')).size, 2);
+});
 
 app('files that somebody drops on the page reach it, and open nothing else', async (app) => {
   const files = ['a.txt', 'b.txt'].map((name) => join(scratch, name));

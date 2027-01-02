@@ -101,7 +101,8 @@ export function start(...given) {
   app.clicked = (key) => tell({ clicked: key });
   /** What happens to the computer: "locked", "unlocked", "asleep" or "awake". The real one isn't looked at in a test. */
   app.computer = (what) => tell({ computer: what });
-  app.rightClick = (x = 60, y = 30) => tell({ click: [x, y], right: true });
+  /** What its menu offers comes as orders: `Menu(…)`. On the Mac nothing of it is shown. */
+  app.rightClick = (x = 60, y = 30, where) => tell({ click: [x, y], right: true, in: where });
   /** The page gets the room of a real window. Only a corner of it is on the screen. */
   app.size = (width, height, where) => tell({ size: [width, height], in: where });
   /** A picture is on the clipboard. That one belongs to the test app alone. */

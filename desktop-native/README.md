@@ -16,6 +16,7 @@ the app does something odd.
 | `src/app.rs` | What the app does, and when |
 | `src/trust.rs` | Which address may be in the window, what goes to the browser, who may use the microphone |
 | `src/bridge.rs`, `src/page.js` | `window.zekktris`: what the website can ask of the app, and what it is told |
+| `src/right_click.js` | On the Mac: the menu of the right mouse button is for text only |
 | `src/server.rs`, `config.rs`, `downloads.rs`, `idle.rs`, `log.rs`, `menu.rs`, `notice.rs`, `once.rs`, `title.rs` | The rules for one thing each |
 | `pages` | The app's own two pages: choosing a server, and no connection |
 | `src/engine` | The web view, one file for each. Nobody outside this folder knows which one it is |
@@ -35,6 +36,8 @@ cargo run
 It shows zekktris.com. Another server is chosen on the page for signing in. Started like this it keeps what it stores apart
 from an installed Zekktris, and no `zekktris://` link leads to it. On the Mac it is a bare program, so the website finds no
 microphone and no camera.
+
+`cargo run -- --devtools` brings the developer tools of the web view: on the Mac a right click on a word offers them.
 
 ## Try it
 

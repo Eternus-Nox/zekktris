@@ -34,7 +34,6 @@ const ENGINE: Engine = Engine {
     send: "(text) => window.chrome.webview.postMessage(text)",
     // The browser would take words from the server while the app is closed, but nobody passes them on.
     missing: &["PushManager"],
-    menu_for_text_only: false,
     plain_http_for_text_only: false,
 };
 
@@ -670,25 +669,8 @@ impl Guard {
         }
     }
 
-    /// Only what somebody needs who writes or has selected something. The rest belongs to a browser: reload, open in a new
-    /// window, save the picture.
     fn opens_a_menu(self: &Rc<Guard>, _: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
-        // SAFETY: reads the menu and takes entries out before it is shown.
-        unsafe {
-            let all = menu.MenuItems()?;
-            let mut left = value(|it| all.Count(it))?;
-            for at in (0..left).rev() {
-                let name = text(|it| all.GetValueAtIndex(at)?.Name(it))?;
-                let stays = self.devtools || for_text(&name);
-                #[cfg(feature = "stand-in")]
-                crate::stand_in::note(format!("Menu({name}: {stays})"));
-                if !stays {
-                    all.RemoveValueAtIndex(at)?;
-                    left -= 1;
-                }
-            }
-            menu.SetHandled(left == 0)
-        }
+        if self.devtools { Ok(()) } else { leave_the_text_its_menu(menu) }
     }
 
     fn pressed(&self, what: &ICoreWebView2AcceleratorKeyPressedEventArgs) -> Result<()> {
@@ -875,9 +857,25 @@ fn why(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Why> {
     })
 }
 
-/// What the names of the menu's entries for text are.
-fn for_text(name: &str) -> bool {
-    ["undo", "redo", "cut", "copy", "paste", "selectAll"].contains(&name)
+/// The right mouse button offers only what somebody needs who writes or has selected something. The rest belongs to a
+/// browser: reload, open in a new window, save the picture.
+fn leave_the_text_its_menu(menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
+    // SAFETY: reads the menu and takes entries out before it is shown.
+    unsafe {
+        let all = menu.MenuItems()?;
+        let mut left = value(|it| all.Count(it))?;
+        for at in (0..left).rev() {
+            let name = text(|it| all.GetValueAtIndex(at)?.Name(it))?;
+            let stays = ["undo", "redo", "cut", "copy", "paste", "selectAll"].contains(&&*name);
+            #[cfg(feature = "stand-in")]
+            crate::stand_in::note(format!("Menu({name}: {stays})"));
+            if !stays {
+                all.RemoveValueAtIndex(at)?;
+                left -= 1;
+            }
+        }
+        menu.SetHandled(left == 0)
+    }
 }
 
 /// What somebody wants who presses this key. `held`: Ctrl and Alt. Both together write letters on many keyboards.
@@ -927,8 +925,12 @@ impl ServerPage {
             }
             Ok(())
         }));
-        // SAFETY: the handler takes what the event gives, and goes with the view.
-        unsafe { view.webview().add_WebMessageReceived(&hears, &mut 0)? };
+        let menu = ContextMenuRequestedEventHandler::create(Box::new(|_, menu| menu.map_or(Ok(()), |menu| leave_the_text_its_menu(&menu))));
+        // SAFETY: each handler takes what its event gives, and goes with the view.
+        unsafe {
+            view.webview().add_WebMessageReceived(&hears, &mut 0)?;
+            view.webview().cast::<ICoreWebView2_11>()?.add_ContextMenuRequested(&menu, &mut 0)?;
+        }
         Ok(ServerPage { view })
     }
 

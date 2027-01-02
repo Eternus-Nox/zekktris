@@ -3,23 +3,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const SCRIPT = readFileSync(new URL('../src/page.js', import.meta.url), 'utf8');
+const source = (name) => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8');
+const SCRIPT = source('page.js');
 const SERVER = { url: 'https://chat.example.com', host: 'chat.example.com', isDefault: false };
-const APP = { origin: SERVER.url, server: SERVER, missing: ['PublicKeyCredential'], menuForTextOnly: true };
+const APP = { origin: SERVER.url, server: SERVER, missing: ['PublicKeyCredential'] };
 
 class PopStateEvent extends Event {}
 
-/** Something in the page. `is`: the selectors it answers to, `inside`: those of what it lies in. */
-class Element {
-  constructor({ is = [], inside = [], isContentEditable = false } = {}) {
-    Object.assign(this, { is, inside, isContentEditable });
-  }
-  matches(selector) { return this.is.some((one) => selector.startsWith(one)); }
-  closest(selector) { return this.inside.some((one) => selector.includes(one)) ? this : null; }
-}
-
 /** A page with the start script in it, and everything it sends to the program. */
-function open({ origin = SERVER.url, frame = false, selected = '', app = APP, colour, share } = {}) {
+function open({ origin = SERVER.url, frame = false, colour, share } = {}) {
   const window = Object.assign(new EventTarget(), { PublicKeyCredential: class {}, PushManager: class {} });
   window.top = frame ? {} : window;
   const visited = [];
@@ -28,11 +20,11 @@ function open({ origin = SERVER.url, frame = false, selected = '', app = APP, co
   const document = { querySelector: (what) => (colour && what === 'meta[name="theme-color"]' ? { content: colour } : null) };
   const said = [];
   const navigator = { mediaDevices: share && { getDisplayMedia: share } };
-  const names = ['window', 'document', 'location', 'history', 'getSelection', 'Element', 'PopStateEvent', 'navigator', 'alert'];
+  const names = ['window', 'document', 'location', 'history', 'PopStateEvent', 'navigator', 'alert'];
   const script = Function(...names, `return (${SCRIPT})`)(
-    window, document, { origin }, history, () => selected, Element, PopStateEvent, navigator, (text) => said.push(text),
+    window, document, { origin }, history, PopStateEvent, navigator, (text) => said.push(text),
   );
-  script(app, (text) => sent.push(JSON.parse(text)));
+  script(APP, (text) => sent.push(JSON.parse(text)));
   // As bridge.rs writes it.
   const hear = (word, value) =>
     window.dispatchEvent(new CustomEvent('zekktris-desktop', { detail: { word, value } }));
@@ -202,9 +194,19 @@ test('what the engine cannot do is gone', () => {
   assert.equal('PushManager' in window, true);
 });
 
-test("the engine's own menu is for text only", () => {
-  const menu = (at, more) => {
-    const { window } = open(more);
+/** Something in a page. `is`: the selectors it answers to, `inside`: those of what it lies in. */
+class Element {
+  constructor({ is = [], inside = [], isContentEditable = false } = {}) {
+    Object.assign(this, { is, inside, isContentEditable });
+  }
+  matches(selector) { return this.is.some((one) => selector.startsWith(one)); }
+  closest(selector) { return this.inside.some((one) => selector.includes(one)) ? this : null; }
+}
+
+test("Apple's menu for the right mouse button is for text only", () => {
+  const menu = (at, selected = '') => {
+    const window = new EventTarget();
+    Function('window', 'getSelection', 'Element', source('right_click.js'))(window, () => selected, Element);
     const event = new Event('contextmenu', { cancelable: true });
     Object.defineProperty(event, 'target', { value: at });
     window.dispatchEvent(event);
@@ -212,9 +214,8 @@ test("the engine's own menu is for text only", () => {
   };
   assert.equal(menu(new Element({ is: ['textarea'] })), true);
   assert.equal(menu(new Element({ isContentEditable: true })), true);
-  assert.equal(menu(new Element(), { selected: 'some words' }), true);
+  assert.equal(menu(new Element(), 'some words'), true);
   assert.equal(menu(new Element()), false);
-  assert.equal(menu(new Element({ inside: ['a[href]'] }), { selected: 'a link' }), false);
-  assert.equal(menu({}, { selected: 'some words' }), false);
-  assert.equal(menu(new Element(), { app: { ...APP, menuForTextOnly: false } }), true);
+  assert.equal(menu(new Element({ inside: ['a[href]'] }), 'a link'), false);
+  assert.equal(menu({}, 'some words'), false);
 });

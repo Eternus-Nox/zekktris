@@ -89,8 +89,11 @@ app('every other key is the page\'s, also those that a browser takes', async (ap
 
 // ── The right mouse button ──
 
+/** What the menu has shown since `app.orders` was empty. */
+const offers = (app) => app.orders.flatMap((order) => /^Menu\((.*): true\)$/.exec(order)?.[1] ?? []).sort();
+
 app('the right mouse button offers what belongs to text, and nothing else', async (app) => {
-  const offered = () => app.orders.flatMap((order) => /^Menu\((.*): true\)$/.exec(order)?.[1] ?? []).sort();
+  const offered = () => offers(app);
   const put = (html) => app.js(`void (document.body.innerHTML = ${JSON.stringify(html)})`);
   await put('<a href="/x" style="position:fixed;inset:0">a link</a>');
   await app.rightClick();
@@ -115,16 +118,33 @@ app('the right mouse button offers what belongs to text, and nothing else', asyn
   await app.key('Esc');
 });
 
+app('in the window for the server it offers no browser either', async (app) => {
+  await servers(app);
+  await wait(500);
+  const on = async (what) => {
+    app.orders.length = 0;
+    const [x, y] = await app.servers(`(({ x, y, width, height }) => [x + width / 2, y + height / 2])(document.querySelector('${what}').getBoundingClientRect())`);
+    await app.rightClick(x, y, 'servers');
+    await until(`a menu on ${what}`, () => app.saw(/^Menu/));
+    await wait(300);
+    return offers(app);
+  };
+  assert.deepEqual(await on('h1'), []);
+  assert.ok((await on('input')).includes('paste'));
+  await app.key('Esc');
+});
+
 // ── The system's own dialogs ──
 
+const small = (_, answer) =>
+  answer.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.bin"' }).end('new');
 /** The page saves a file by itself: nobody has really clicked. */
 const SAVE = `void Object.assign(document.createElement('a'), { href: '/file' }).click()`;
 /** The numbers of the files the page has heard of. */
 const files = (app) => [...new Set(app.orders.flatMap((order) => /^Tell\(Download \{ id: (\d+)/.exec(order)?.[1] ?? []))];
 
 app('the system asks where a file goes, and again before it replaces one', async (app) => {
-  home.pages['/file'] = (_, answer) =>
-    answer.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.bin"' }).end('new');
+  home.pages['/file'] = small;
   const place = join(scratch, 'chosen.bin');
   await app.js(SAVE);
   await question(app);
@@ -152,21 +172,15 @@ app('the system asks where a file goes, and again before it replaces one', async
 });
 
 app('the same file twice is two files', async (app) => {
-  // The second halves, held back: until then both files have the same bytes.
-  const halves = [];
-  home.pages['/file'] = (_, answer) => {
-    answer.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.bin"', 'content-length': 6, 'cache-control': 'no-store' });
-    answer.write('one');
-    halves.push(() => answer.end('two'));
-  };
-  const places = ['first.bin', 'second.bin'].map((name) => join(scratch, name));
-  for (const [n, place] of places.entries()) {
+  home.pages['/file'] = small;
+  for (const place of ['first.bin', 'second.bin'].map((name) => join(scratch, name))) {
     await app.place(place);
     await app.js(SAVE);
-    await until(`file ${n + 1}`, () => files(app).length === n + 1);
+    // Not a moment longer: the browser calls a file finished only when Windows has looked at it.
+    for (const end = Date.now() + 10_000; !existsSync(place) && Date.now() < end; ) await wait(5);
+    assert.equal(readFileSync(place, 'utf8'), 'new');
   }
-  for (const go of halves) go();
-  await until('both', () => places.every((place) => existsSync(place) && readFileSync(place, 'utf8') === 'onetwo'));
+  assert.deepEqual(files(app), ['1', '2']);
 });
 
 const SIZE = 3_000_000;

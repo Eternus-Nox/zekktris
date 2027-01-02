@@ -13,7 +13,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, ptr, thread};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -221,6 +221,17 @@ pub fn aside<A: Send + 'static>(work: impl FnOnce() -> A + Send + 'static, done:
     });
 }
 
+/// For a dialog. A second one waits until the first is closed: Windows would show both, and give the window back to the
+/// person while one of them still waits.
+fn in_turn<A: Send + 'static>(show: impl FnOnce() -> A + Send + 'static, done: impl FnOnce(A) + 'static) {
+    static TURN: Mutex<()> = Mutex::new(());
+    let show = move || {
+        let _turn = TURN.lock();
+        show()
+    };
+    aside(show, done);
+}
+
 const RING: u32 = WM_APP;
 
 /// A window that is never seen. Messages to it reach the main thread whatever it does, also while somebody moves the
@@ -283,7 +294,7 @@ fn question(window: HWND, text: &str, buttons: TASKDIALOG_COMMON_BUTTON_FLAGS, d
         let shown = unsafe { TaskDialogIndirect(&dialog, Some(&mut pressed), None, None) };
         shown.is_ok() && pressed == IDOK.0
     };
-    aside(show, done);
+    in_turn(show, done);
 }
 
 /// Takes away the question or the dialog that hangs on the window. Its answer is "no".
@@ -306,7 +317,7 @@ pub fn save_as(window: HWND, place: &Path, done: impl FnOnce(Option<PathBuf>) + 
         return done(place);
     }
     let (window, place) = (window.0 as isize, place.to_owned());
-    aside(move || with_com(|| chosen_place(HWND(window as *mut c_void), &place).ok()), done);
+    in_turn(move || with_com(|| chosen_place(HWND(window as *mut c_void), &place).ok()), done);
 }
 
 /// The system's own dialog. It asks before it takes the name of a file that is there.
@@ -792,6 +803,26 @@ mod tests {
         assert_eq!(get(&plain), Err(NoReply::NotHttps));
         assert_eq!(get("http://127.0.0.1:1"), Err(NoReply::Unreachable));
         assert_eq!(get("not an address"), Err(NoReply::Unreachable));
+    }
+
+    // ── Questions ──
+
+    #[test]
+    fn a_second_dialog_waits_for_the_first() {
+        static OPEN: AtomicUsize = AtomicUsize::new(0);
+        let (tell, told) = mpsc::channel();
+        for _ in 0..2 {
+            let tell = tell.clone();
+            let show = move || {
+                let others = OPEN.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(100));
+                OPEN.fetch_sub(1, Ordering::Relaxed);
+                let _ = tell.send(others);
+            };
+            in_turn(show, drop);
+        }
+        let next = || told.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!([next(), next()], [0, 0]);
     }
 
     // ── The window ──

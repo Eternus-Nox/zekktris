@@ -172,10 +172,8 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
         json!(system::stand_in::write(&main.window, what))
     } else if let Some([x, y]) = said["click"].as_array().map(Vec::as_slice) {
         let at = (x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0));
-        #[cfg(windows)]
-        system::stand_in::click(&main.window, at.0, at.1, said["right"] == true);
-        #[cfg(not(windows))]
-        system::stand_in::click(&main.window, at.0, at.1);
+        let which = servers.filter(|_| said["in"] == "servers").map_or(&main.window, |servers| &servers.window);
+        system::stand_in::click(which, at.0, at.1, said["right"] == true);
         json!(true)
     } else if let Some(letter) = text("key") {
         system::stand_in::key(&main.window, letter);

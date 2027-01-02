@@ -187,11 +187,12 @@ pub struct Engine {
     pub send: &'static str,
     /// Names it offers although they can't work in an app.
     pub missing: &'static [&'static str],
-    /// Its own menu for the right mouse button is only right for text.
-    pub menu_for_text_only: bool,
     /// Without https it allows no calls and no encryption.
     pub plain_http_for_text_only: bool,
 }
+
+/// For an engine whose own menu for the right mouse button can't be changed from outside the page.
+pub const RIGHT_CLICK: &str = include_str!("right_click.js");
 
 /// The script that runs before the website's own.
 pub fn start_script(server: &str, engine: &Engine) -> String {
@@ -199,7 +200,6 @@ pub fn start_script(server: &str, engine: &Engine) -> String {
         "origin": server,
         "server": { "url": server, "host": server::host(server), "isDefault": server == server::DEFAULT },
         "missing": engine.missing,
-        "menuForTextOnly": engine.menu_for_text_only,
     });
     format!("({})({app}, {});", include_str!("page.js"), engine.send)
 }
@@ -263,7 +263,6 @@ mod tests {
     const ENGINE: Engine = Engine {
         send: "(text) => window.send(text)",
         missing: &["PublicKeyCredential"],
-        menu_for_text_only: true,
         plain_http_for_text_only: true,
     };
 

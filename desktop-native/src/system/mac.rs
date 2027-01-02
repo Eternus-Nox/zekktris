@@ -13,7 +13,7 @@ use super::split;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{ClassType, MainThreadMarker, MainThreadOnly, class, msg_send};
+use objc2::{ClassType, MainThreadMarker, MainThreadOnly, Message, class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSColor, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSRequestUserAttentionType, NSSavePanel, NSTextField,
@@ -21,10 +21,10 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSActivityOptions, NSAppleEventManager, NSArray, NSBundle, NSData, NSError, NSFileManager, NSHTTPURLResponse, NSPoint,
-    NSProcessInfo, NSRect, NSSearchPathDirectory, NSSearchPathDomainMask, NSSize, NSString, NSURL, NSURLErrorDomain,
-    NSURLResponse, NSURLSession, NSURLSessionConfiguration, ns_string,
+    NSProcessInfo, NSRect, NSSearchPathDirectory, NSSearchPathDomainMask, NSSize, NSString, NSTimer, NSURL,
+    NSURLErrorDomain, NSURLResponse, NSURLSession, NSURLSessionConfiguration, ns_string,
 };
-use std::{cell::Cell, env, fs, io, mem, path::Path, path::PathBuf, process::Command, sync::mpsc};
+use std::{cell::Cell, env, fs, io, mem, path::Path, path::PathBuf, process::Command, ptr::NonNull, sync::mpsc};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoop;
 use tao::monitor::MonitorHandle;
@@ -340,6 +340,17 @@ pub fn end_question(window: &NSWindow) {
     }
 }
 
+/// Shows a panel for files as soon as nothing else hangs on the window. macOS drops one that comes before that, and whoever
+/// asked for it would wait forever. (A question waits for its turn by itself.)
+fn when_free(window: Retained<NSWindow>, show: impl FnOnce(&NSWindow) + 'static) {
+    if window.attachedSheet().is_none() {
+        return show(&window);
+    }
+    let again = once(move |_: NonNull<NSTimer>| when_free(window, show));
+    // SAFETY: the timer runs on the thread it was made on, so nothing in it changes threads.
+    unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.2, false, &RcBlock::new(again)) };
+}
+
 /// Lets somebody choose files. `None`: they didn't.
 pub fn choose_files(
     window: &NSWindow,
@@ -351,18 +362,20 @@ pub fn choose_files(
     if let Some(files) = crate::stand_in::next_files() {
         return done(files.map(|files| stand_in::urls(&files)));
     }
-    // SAFETY: openPanel takes nothing and gives a panel or nil. objc2 believes it never gives nil, but it does when
-    // the system's part of the panel can't start.
-    let panel: Option<Retained<NSOpenPanel>> = unsafe { msg_send![NSOpenPanel::class(), openPanel] };
-    let Some(panel) = panel else { return done(None) };
-    #[cfg(feature = "stand-in")]
-    stand_in::unseen(&panel);
-    panel.setAllowsMultipleSelection(many);
-    panel.setCanChooseDirectories(folders);
-    panel.setCanChooseFiles(true);
-    let chosen = panel.clone();
-    let done = once(move |answer| done((answer == NSModalResponseOK).then(|| chosen.URLs())));
-    panel.beginSheetModalForWindow_completionHandler(window, &RcBlock::new(done));
+    when_free(window.retain(), move |window| {
+        // SAFETY: openPanel takes nothing and gives a panel or nil. objc2 believes it never gives nil, but it does when
+        // the system's part of the panel can't start.
+        let panel: Option<Retained<NSOpenPanel>> = unsafe { msg_send![NSOpenPanel::class(), openPanel] };
+        let Some(panel) = panel else { return done(None) };
+        #[cfg(feature = "stand-in")]
+        stand_in::unseen(&panel);
+        panel.setAllowsMultipleSelection(many);
+        panel.setCanChooseDirectories(folders);
+        panel.setCanChooseFiles(true);
+        let chosen = panel.clone();
+        let done = once(move |answer| done((answer == NSModalResponseOK).then(|| chosen.URLs())));
+        panel.beginSheetModalForWindow_completionHandler(window, &RcBlock::new(done));
+    });
 }
 
 /// "Save as". `None`: they changed their mind.
@@ -371,20 +384,23 @@ pub fn save_as(window: &NSWindow, name: &str, done: impl FnOnce(Option<PathBuf>)
     if let Some(place) = crate::stand_in::next_place() {
         return done(place);
     }
-    // SAFETY: as for openPanel.
-    let panel: Option<Retained<NSSavePanel>> = unsafe { msg_send![NSSavePanel::class(), savePanel] };
-    let Some(panel) = panel else { return done(None) };
-    #[cfg(feature = "stand-in")]
-    stand_in::unseen(&panel);
-    panel.setNameFieldStringValue(&NSString::from_str(name));
-    panel.setCanCreateDirectories(true);
-    panel.setExtensionHidden(false);
-    let chosen = panel.clone();
-    let done = once(move |answer| {
-        let url = (answer == NSModalResponseOK).then(|| chosen.URL()).flatten();
-        done(url.and_then(|url| url.path()).map(|path| PathBuf::from(path.to_string())));
+    let name = NSString::from_str(name);
+    when_free(window.retain(), move |window| {
+        // SAFETY: as for openPanel.
+        let panel: Option<Retained<NSSavePanel>> = unsafe { msg_send![NSSavePanel::class(), savePanel] };
+        let Some(panel) = panel else { return done(None) };
+        #[cfg(feature = "stand-in")]
+        stand_in::unseen(&panel);
+        panel.setNameFieldStringValue(&name);
+        panel.setCanCreateDirectories(true);
+        panel.setExtensionHidden(false);
+        let chosen = panel.clone();
+        let done = once(move |answer| {
+            let url = (answer == NSModalResponseOK).then(|| chosen.URL()).flatten();
+            done(url.and_then(|url| url.path()).map(|path| PathBuf::from(path.to_string())));
+        });
+        panel.beginSheetModalForWindow_completionHandler(window, &RcBlock::new(done));
     });
-    panel.beginSheetModalForWindow_completionHandler(window, &RcBlock::new(done));
 }
 
 /// A new, empty folder on the same disk as `target`, for a file that isn't whole yet. The system clears such folders
@@ -449,8 +465,8 @@ fn no_reply(error: &NSError) -> NoReply {
 pub mod stand_in {
     use super::*;
     use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-    use objc2::{AnyThread, Message, ffi, sel};
-    use objc2_app_kit::{NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSView};
+    use objc2::{AnyThread, ffi, sel};
+    use objc2_app_kit::{NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSView};
     use objc2_foundation::{NSNotificationCenter, NSOperationQueue};
     use std::cell::RefCell;
     use tao::platform::macos::ActivationPolicy;
@@ -458,9 +474,10 @@ pub mod stand_in {
     pub use super::clipboard::copied;
     pub use super::dropped::{drag, let_go};
 
-    /// No icon in the Dock, no keyboard, and not the clipboard that is in use.
+    /// No icon in the Dock, no keyboard, not the clipboard that is in use, and no menu on the screen.
     pub fn stay_aside<T>(events: &mut EventLoop<T>) {
         super::clipboard::keep_apart();
+        write_menus_down();
         events.set_activation_policy(ActivationPolicy::Accessory);
         events.set_activate_ignoring_other_apps(false);
     }
@@ -563,14 +580,32 @@ pub mod stand_in {
         });
     }
 
+    /// The menu of the right mouse button would wait on the screen for somebody. The script hears what is in it instead, by
+    /// WebKit's own names: they are the same in every language.
+    fn write_menus_down() {
+        type Show = unsafe extern "C" fn(&AnyClass, Sel, &NSMenu, *const NSEvent, *const NSView);
+        unsafe extern "C" fn write_down(_: &AnyClass, _: Sel, menu: &NSMenu, _: *const NSEvent, _: *const NSView) {
+            for entry in menu.itemArray().iter().filter(|entry| !entry.isSeparatorItem()) {
+                // SAFETY: every entry has this method. It gives a text, or nothing.
+                let name: Option<Retained<NSString>> = unsafe { msg_send![&*entry, identifier] };
+                let name = name.unwrap_or_else(|| entry.title()).to_string();
+                crate::stand_in::note(format!("Menu({})", name.trim_start_matches("WKMenuItemIdentifier")));
+            }
+        }
+        let show = NSMenu::class().class_method(sel!(popUpContextMenu:withEvent:forView:)).expect("AppKit has it");
+        // SAFETY: the new function takes what the method takes, and neither gives anything.
+        unsafe { show.set_implementation(mem::transmute::<Show, objc2::runtime::Imp>(write_down)) };
+    }
+
     /// A real click into the page, `x` and `y` from its upper left corner.
-    pub fn click(window: &Window, x: f64, y: f64) {
+    pub fn click(window: &Window, x: f64, y: f64, right: bool) {
         let window = ns(window);
         let height = window.contentRectForFrameRect(window.frame()).size.height;
         let at = NSPoint::new(x, height - y);
         // Straight to the view: a window that isn't in front would keep the first click for itself.
         let Some(view) = window.contentView().and_then(|inside| inside.hitTest(at)) else { return };
-        for (kind, pressure) in [(NSEventType::LeftMouseDown, 1.0), (NSEventType::LeftMouseUp, 0.0)] {
+        let (down, up) = if right { (NSEventType::RightMouseDown, NSEventType::RightMouseUp) } else { (NSEventType::LeftMouseDown, NSEventType::LeftMouseUp) };
+        for (kind, pressure) in [(down, 1.0), (up, 0.0)] {
             let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
                 kind,
                 at,
@@ -583,7 +618,12 @@ pub mod stand_in {
                 pressure,
             );
             let event = event.expect("a click");
-            if kind == NSEventType::LeftMouseDown { view.mouseDown(&event) } else { view.mouseUp(&event) }
+            match kind {
+                NSEventType::LeftMouseDown => view.mouseDown(&event),
+                NSEventType::LeftMouseUp => view.mouseUp(&event),
+                NSEventType::RightMouseDown => view.rightMouseDown(&event),
+                _ => view.rightMouseUp(&event),
+            }
         }
     }
 

@@ -30,7 +30,6 @@ const ENGINE: Engine = Engine {
     send: "(text) => window.webkit.messageHandlers.zekktris.postMessage(text)",
     // A passkey belongs to a web address, and Apple lets only real browsers ask for those of every address.
     missing: &["PublicKeyCredential"],
-    menu_for_text_only: true,
     plain_http_for_text_only: true,
 };
 
@@ -59,6 +58,7 @@ impl Website {
         let view = WebViewBuilder::new()
             .with_webview_configuration(config)
             .with_initialization_script(bridge::start_script(server, &ENGINE))
+            .with_initialization_script_for_main_only(bridge::RIGHT_CLICK, false)
             .with_document_title_changed_handler(move |title| titled(FromPage::Title(title)))
             .with_background_color(BACKGROUND)
             .with_allow_link_preview(false)
@@ -658,6 +658,7 @@ impl ServerPage {
         let view = WebViewBuilder::new()
             .with_webview_configuration(config)
             .with_initialization_script(bridge::server_script(server, moved, &ENGINE))
+            .with_initialization_script(bridge::RIGHT_CLICK)
             .with_html(bridge::SERVER_PAGE)
             .with_navigation_handler(|address| address == "about:blank")
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
