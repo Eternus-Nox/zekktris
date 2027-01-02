@@ -3,7 +3,7 @@
 //   ZK_TODAY  the installer of the app that people have today      ZK_NEW  ours
 // Only for a computer that nobody needs afterwards, and as an administrator. They stop at once where somebody uses Zekktris.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -50,12 +50,26 @@ export function only(is, version, place = PLACE, whose = 'HKCU') {
   else assert.deepEqual(is.files, ['Uninstall Zekktris.exe', 'Zekktris.exe'], 'nothing of the other one is left');
 }
 
-/** Starts an installer, and `ended` gives its number. Word for word as it is given: it takes the name of a folder only
- *  without quotes around it. */
-export function begin(file, given, env = {}) {
-  const runs = spawn(file, given, { stdio: 'ignore', timeout: 300_000, argv0: `"${file}"`, windowsVerbatimArguments: true, env: { ...process.env, ...env } });
-  runs.ended = new Promise((done, failed) => runs.on('error', failed).on('exit', done));
+/** Starts an installer, and `ended` gives its number, or "never" when it was still there after this time. Word for word as it
+ *  is given: it takes the name of a folder only without quotes around it. */
+export function begin(file, given, { env = {}, within = 300_000 } = {}) {
+  const runs = spawn(file, given, { stdio: 'ignore', argv0: `"${file}"`, windowsVerbatimArguments: true, env: { ...process.env, ...env } });
+  let never;
+  const late = setTimeout(() => {
+    never = 'never';
+    screen(`it does not end ${given}`);
+    cut(runs);
+  }, within);
+  runs.ended = new Promise((done, failed) => runs.on('error', failed).on('exit', (code) => (clearTimeout(late), done(never ?? code))));
   return runs;
+}
+/** At once, with the programs that work for it. */
+export function cut(runs) {
+  try {
+    execFileSync('taskkill', ['/T', '/F', '/PID', `${runs.pid}`], { stdio: 'ignore' });
+  } catch {
+    // It was faster.
+  }
 }
 export const install = async (file, ...given) => assert.equal(await begin(file, given).ended, 0, `${file} ${given}`);
 /** Somebody opens it from a folder, so it comes to the front. What a test starts would stay behind the other windows. */

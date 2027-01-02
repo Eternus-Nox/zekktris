@@ -2,8 +2,9 @@
 //! somebody uses, that they are signed in there, and what the website has stored. Goes when nobody comes from there any more.
 //!
 //! Both browsers are Chromium, and ours reads the files of the other one. So they are copied before ours starts for the
-//! first time. The old folder stays as it was, for whoever goes back.
+//! first time. The old folder stays as it was for a month, for whoever goes back.
 
+use std::time::{Duration, SystemTime};
 use std::{fs, io, path::Path};
 
 const SETTINGS: &str = "zekktris-desktop.json";
@@ -14,6 +15,8 @@ const UNFINISHED: &str = "arriving";
 /// Who is signed in, and what the website remembers.
 const COOKIES: [&str; 2] = ["Network/Cookies", "Network/Cookies-journal"];
 const STORED: &str = "Local Storage/leveldb";
+/// For so long the old folder waits for somebody who goes back.
+const WAITS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// `from` is the folder of the other app, `to` that of this one. Gives what is to be written down, if anything was done.
 pub fn arrive(from: &Path, to: &Path) -> Option<String> {
@@ -51,6 +54,22 @@ fn copy(from: &Path, unfinished: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Takes the folder of the other app away when people left it a month ago and haven't used it since. Gives what is to be
+/// written down, if anything was done.
+pub fn clear_away(from: &Path, to: &Path, now: SystemTime) -> Option<String> {
+    let long_ago = |time: io::Result<SystemTime>| time.is_ok_and(|it| now.duration_since(it).is_ok_and(|since| since > WAITS));
+    let left = fs::metadata(to.join(BROWSER)).and_then(|browser| browser.created());
+    // Whenever that app runs it writes into some of the files that lie right there.
+    let mut files = fs::read_dir(from).ok()?.flatten().filter_map(|it| it.metadata().ok()).filter(fs::Metadata::is_file);
+    if !long_ago(left) || !files.all(|file| long_ago(file.modified())) {
+        return None;
+    }
+    Some(match fs::remove_dir_all(from) {
+        Ok(()) => "the folder of the app before this one is gone".to_owned(),
+        Err(error) => format!("the folder of the app before this one stays: {error}"),
+    })
 }
 
 #[cfg(test)]
@@ -140,6 +159,36 @@ mod tests {
         assert!(said.contains("sign-in no (") && said.ends_with("settings yes"), "{said}");
         assert!(!to.join(BROWSER).exists() && !to.join(UNFINISHED).exists());
         assert!(to.join(SETTINGS).exists());
+        forget(&from);
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    #[test]
+    fn a_month_later_nothing_is_left_of_the_other_app() {
+        let (from, to) = folders("month");
+        let now = SystemTime::now();
+        // They never came from there.
+        assert_eq!(clear_away(&from, &to, now + 31 * DAY), None);
+        arrive(&from, &to).unwrap();
+        assert_eq!(clear_away(&from, &to, now + 29 * DAY), None);
+        assert_eq!(read(from.join("Network/Cookies")), "who is signed in");
+        assert!(clear_away(&from, &to, now + 31 * DAY).unwrap().ends_with("is gone"));
+        assert!(!from.exists());
+        assert_eq!(read(to.join("EBWebView/Default/Network/Cookies")), "who is signed in");
+        assert_eq!(clear_away(&from, &to, now + 32 * DAY), None);
+        forget(&from);
+    }
+
+    #[test]
+    fn whoever_went_back_to_the_other_app_keeps_it() {
+        let (from, to) = folders("back");
+        let now = SystemTime::now();
+        arrive(&from, &to).unwrap();
+        fs::File::options().write(true).open(from.join(SETTINGS)).unwrap().set_modified(now + 10 * DAY).unwrap();
+        assert_eq!(clear_away(&from, &to, now + 39 * DAY), None);
+        assert!(from.join("Network/Cookies").exists());
+        assert!(clear_away(&from, &to, now + 41 * DAY).is_some());
         forget(&from);
     }
 }

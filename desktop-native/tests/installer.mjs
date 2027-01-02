@@ -26,17 +26,21 @@ async function clickOnNews() {
 /** Opens the menu of the icon beside the clock and gives its entries. Windows keeps a new icon behind its small arrow. */
 async function menu(name) {
   const ICON = '^Zekktris(?! -)';
-  let window = TASKBAR;
-  if (!(await there(window, ICON))) {
-    if (!(await there('Overflow', ICON))) await hand('click', window, 'Hidden Icons|Chevron');
-    window = 'Overflow';
+  let all = '';
+  // Windows moves these icons now and then. Another one may lie there by the time of the click.
+  for (let time = 1; time <= 3 && !/Open Zekktris/.test(all); time++) {
+    let window = TASKBAR;
+    if (!(await there(window, ICON))) {
+      if (!(await there('Overflow', ICON))) await hand('click', window, 'Hidden Icons|Chevron');
+      window = 'Overflow';
+    }
+    await wait(500);
+    await hand('click', window, ICON, 'right');
+    await wait(1_000);
+    screen(name);
+    all = await hand('list', '^#32768');
+    keys('{ESC}{ESC}');
   }
-  await wait(500);
-  await hand('click', window, ICON, 'right');
-  await wait(1_000);
-  screen(name);
-  const all = await hand('list', '^#32768');
-  keys('{ESC}{ESC}');
   console.log(`${name}:\n${all}`);
   return [...all.matchAll(/^MenuItem "(.*)" .*?( On)?\r?$/gm)].map(([, entry, ticked]) => entry + (ticked ?? ''));
 }
@@ -270,7 +274,7 @@ step('a month later the folder of the app before this one is gone', async () => 
   const next = opened();
   start();
   signedIn(await next, OURS);
-  assert.ok(!existsSync(OLD_DATA));
+  await until('the other folder is gone', () => !existsSync(OLD_DATA));
   await stop();
 });
 

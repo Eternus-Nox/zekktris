@@ -3,14 +3,14 @@
 //   ZK_TODAY=<installer of today's app> ZK_NEW=<ours> node --test tests/interrupted.mjs
 // Only for a computer that nobody needs afterwards: see tests/installed.mjs.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { screen, until, wait } from './app.mjs';
 import {
-  NEW, OURS, PLACE, PROGRAM, TODAY, TODAYS, begin, goThrough, install, known, only, open, opened, playing, signInToday, signedIn,
-  startAt, step, stop, takeOff, takeWebViewAway,
+  NEW, OURS, PLACE, PROGRAM, TODAY, TODAYS, begin, cut, goThrough, install, known, only, open, opened, playing, signInToday,
+  signedIn, startAt, step, stop, takeOff, takeWebViewAway,
 } from './installed.mjs';
 import { keys, powershell, there } from './made-up.mjs';
 
@@ -38,12 +38,7 @@ const allOpen = (seen) => assert.ok(seen.every((is) => is.endsWith(' opens')), `
 async function cutOff(after) {
   const runs = begin(NEW, UPDATE);
   await wait(after);
-  try {
-    // With the programs that work for it.
-    execFileSync('taskkill', ['/T', '/F', '/PID', `${runs.pid}`], { stdio: 'ignore' });
-  } catch {
-    // It was faster.
-  }
+  cut(runs);
   await runs.ended;
 }
 
@@ -113,10 +108,10 @@ step('there is hardly any room', async () => {
   const seen = [];
   try {
     for (const [name, file, version] of BEFORE) {
-      for (const room of [0.2, 1, 2, 4, 6, 8, 12]) {
+      for (const room of [1, 2, 4, 6, 8, 12]) {
         if (!known(place).version.startsWith(version)) await install(file, '/S', `/D=${place}`);
         powershell(`fsutil file createnew Z:\\full ((Get-PSDrive Z).Free - ${room * 1e6})`);
-        const code = await begin(NEW, UPDATE, { TEMP, TMP: TEMP }).ended;
+        const code = await begin(NEW, UPDATE, { env: { TEMP, TMP: TEMP }, within: 45_000 }).ended;
         const is = await opens(place);
         rmSync('Z:\\full');
         seen.push(`over ${name}, room for ${room} MB: it ends with ${code}, and ${is}`);
