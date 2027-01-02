@@ -183,7 +183,7 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   const [left, , width] = at(menu), mouse = x + wide / 2;
   assert.ok(left > mouse - 5 || left + width < mouse + 5, `the menu lies beside the mouse: ${left}, ${width}, ${mouse}`);
   const entries = [...menu.matchAll(/^MenuItem "(.*)" .*?( On)?\r?$/gm)].map(([, name, ticked]) => name + (ticked ?? ''));
-  assert.deepEqual(entries, ['Open Zekktris', 'Reload', `Change server… (127.0.0.1:${app.home.port})`, 'Start on login', 'Close to tray On', 'Quit']);
+  assert.deepEqual(entries, ['Open Zekktris', 'Reload', 'Check for updates…', `Change server… (127.0.0.1:${app.home.port})`, 'Start on login', 'Close to tray On', 'Quit']);
   // Whoever leaves it open stops nothing.
   assert.equal(await app.js('40 + 2'), 42);
   await hand('click', MENU, 'Quit');

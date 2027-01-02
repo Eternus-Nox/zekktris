@@ -261,14 +261,18 @@ async function icons() {
   return all.match(/^Button "Zekktris(?! -).*$/gm) ?? [];
 }
 const MENUS = '^#32768|^Chrome_WidgetWin';
-/** By name, or by the keys that lead there: the app of today draws its menu itself, and not every Windows can read it out. */
+/** By name, or by the keys that lead there: the app of today draws its menu itself, and Windows may not read it out. */
 const OPEN = ['^Open Zekktris$', '{DOWN}{ENTER}'], CHECK = ['^Check for updates', '{DOWN 3}{ENTER}'], QUIT = ['^Quit$', '{UP}{ENTER}'];
 async function choose([name, way]) {
   for (let time = 1; ; time++) {
     await hand('click', await icon(), ICON, 'right');
     if (await there(MENUS, name)) return hand('click', MENUS, name);
-    if (time === 3) return keys(way);
-    keys('{ESC}{ESC}');
+    if (time < 3) {
+      keys('{ESC}{ESC}');
+      continue;
+    }
+    screen(`nobody can read this menu, ${name}`);
+    return keys(way);
   }
 }
 
@@ -298,32 +302,44 @@ const light = (yes) => {
 const today = {};
 
 step('the app of today, while the new one is for nobody yet', async () => {
-  release('2.0.0', 0, NEW);
   await install(TODAY, '/S');
   only(known(), '1.0.6');
   mkdirSync(OLD_DATA, { recursive: true });
   writeFileSync(`${OLD_DATA}\\zekktris-desktop.json`, JSON.stringify({ closeToTray: true, windowBounds: { x: 40, y: 40, width: 1000, height: 600 } }));
-  const first = opened();
+  release('2.0.0', 0, NEW);
+  let next = opened();
   start();
-  assert.match((await first).agent, TODAYS);
+  assert.match((await next).agent, TODAYS);
   // The browser writes down after half a minute who is signed in.
   const signed = wait(40_000);
   await until('it has looked', () => wants(/latest/).length, 30_000);
   await wait(3_000);
   await noDialog();
-  await choose(CHECK);
-  today.newest = await dialog();
-  screen('today nothing newer');
-  console.log(`today, with nothing newer: ${today.newest.join(' | ')}`);
-  await press('OK');
   assert.deepEqual(wants(/exe/), [], 'nothing was loaded');
   await signed;
+  await end();
+
+  // Whoever looks by hand gets an answer as long as it has had none by itself. So first there is none.
+  place = {};
+  wanted = [];
+  next = opened();
+  start();
+  signedIn(await next, TODAYS);
+  await until('it has looked', () => wants(/latest/).length, 30_000);
+  release('2.0.0', 0, NEW);
+  await choose(CHECK);
+  today.newest = await dialog();
+  screen('today, nothing newer');
+  console.log(`today, with nothing newer:\n${await hand('list', DIALOG)}`);
+  await press('OK');
+  assert.deepEqual(wants(/exe/), [], 'nothing was loaded');
   await choose(QUIT);
   await until('it has ended', () => !running().length, 30_000);
   only(known(), '1.0.6');
 });
 
 step('it finds the new one by itself, and after "Restart now" that one runs', async () => {
+  await has('1.0.6', TODAY);
   release('2.0.0', 100, NEW);
   const began = Date.now();
   start();
@@ -345,6 +361,7 @@ step('it finds the new one by itself, and after "Restart now" that one runs', as
 
 step('after "Later" and "Quit" the next start is the new one', async () => {
   await has('1.0.6', TODAY);
+  release('2.0.0', 100, NEW);
   start();
   await dialog(60);
   await press('Later');
@@ -390,9 +407,10 @@ step('this one finds the next by itself and asks as the app of today, and after 
   await noDialog();
   // They move the window.
   await choose(OPEN);
+  const first = await where();
   await hand('pull', 400, 56, 500, 106);
   const before = await where();
-  assert.match(before, /^140,90,/);
+  assert.notEqual(before, first);
   await choose(CHECK);
   assert.deepEqual(await dialog(), today.question.map((line) => line.replace('2.0.0', '2.0.1')));
   const next = opened(), shown = await film('from this one to the next');

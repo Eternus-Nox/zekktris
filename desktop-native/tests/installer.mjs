@@ -258,7 +258,7 @@ step('it was closed, somebody writes, and a click on the notification leads back
 });
 
 step('the menu beside the clock', async () => {
-  const entries = ['Open Zekktris', 'Reload', 'Change server… (zekktris.com)', 'Start on login', 'Close to tray On', 'Quit'];
+  const entries = ['Open Zekktris', 'Reload', 'Check for updates…', 'Change server… (zekktris.com)', 'Start on login', 'Close to tray On', 'Quit'];
   try {
     for (const is of [true, false]) {
       await light(is);

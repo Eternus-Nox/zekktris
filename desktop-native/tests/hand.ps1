@@ -71,7 +71,9 @@ function Find {
     $parts = try { @(Parts) } catch { @() }
     foreach ($part in $parts) {
       try {
-        if ($part.Current.Name -cmatch $Name -and -not $part.Current.BoundingRectangle.IsEmpty) {
+        # The words that come up beside the mouse have the name of what lies under it.
+        $are_words = $part.Current.ControlType -eq [Windows.Automation.ControlType]::ToolTip
+        if (-not $are_words -and $part.Current.Name -cmatch $Name -and -not $part.Current.BoundingRectangle.IsEmpty) {
           $switch = $null
           if ($Button -ne 'toggle' -or $part.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$switch)) { return $part }
         }
