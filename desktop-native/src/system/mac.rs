@@ -530,6 +530,11 @@ pub mod stand_in {
         super::pictures::png(&*NSApplication::sharedApplication(ns(window).mtm()).applicationIconImage()?, 1.0)
     }
 
+    /// As "Hide Zekktris" in the menu bar does. That entry is grey here: it is only for the program in front.
+    pub fn hide_all(window: &Window) {
+        NSApplication::sharedApplication(ns(window).mtm()).hide(None);
+    }
+
     /// Has WebKit ask again.
     pub fn say_in_front(window: &Window) {
         let window = ns(window);

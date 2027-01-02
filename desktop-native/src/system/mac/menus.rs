@@ -196,8 +196,11 @@ impl Tray {
     fn draw(&self) {
         let button = self.item.as_ref().and_then(|item| item.button(MainThreadMarker::new()?));
         if let Some(button) = button {
-            button.setImage(Some(&self.picture()));
-            button.setToolTip(Some(&NSString::from_str(&menu::tip(self.unread.get()))));
+            let (picture, tip) = (self.picture(), NSString::from_str(&menu::tip(self.unread.get())));
+            // For whoever has the screen read out.
+            picture.setAccessibilityDescription(Some(&tip));
+            button.setImage(Some(&picture));
+            button.setToolTip(Some(&tip));
         }
     }
 

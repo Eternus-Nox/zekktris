@@ -16,10 +16,10 @@ the app does something odd.
 | `src/app.rs` | What the app does, and when |
 | `src/trust.rs` | Which address may be in the window, what goes to the browser, who may use the microphone |
 | `src/bridge.rs`, `src/page.js` | `window.zekktris`: what the website can ask of the app, and what it is told |
-| `src/server.rs`, `config.rs`, `downloads.rs`, `idle.rs`, `notice.rs`, `once.rs`, `title.rs` | The rules for one thing each |
+| `src/server.rs`, `config.rs`, `downloads.rs`, `idle.rs`, `log.rs`, `menu.rs`, `notice.rs`, `once.rs`, `title.rs` | The rules for one thing each |
 | `pages` | The app's own two pages: choosing a server, and no connection |
 | `src/engine` | The web view, one file for each. Nobody outside this folder knows which one it is |
-| `src/system` | What is asked of the system: questions, files, the browser. One file for each system |
+| `src/system` | What is asked of the system: questions, files, menus, the tray, notifications, whether somebody is there. One file for each system, and a folder beside it for its larger parts |
 | `pack` | What a finished app is put together from |
 
 `unsafe` stands in `src/engine` and `src/system` only, each time with a sentence that says why it is right.
@@ -43,12 +43,16 @@ cargo test                         # the rules
 node --test tests/page.test.mjs    # the script in the page
 bash tests/build.sh                # makes target/Test.app. On Windows: cargo build --features stand-in
 node --test tests/window.mjs       # the real window, with a made-up server behind it
+node --test tests/around.mjs       # Mac only: menus, tray, icons, notifications, copying, the log
 ```
+
+The last two use the same app, so one after the other.
 
 The tests drive the app through a door (`src/stand_in.rs`) that is in no other build. Microphone, camera and screen are
 made up, and what it would open in the browser is only written down. On the Mac nobody notices it: its window is as small
-as a stamp and nearly invisible, it makes no sound, and it can't reach the keychain. On Windows the window is real, and the
-tests move the mouse and press keys. They are meant for a computer that does nothing else.
+as a stamp and nearly invisible, it makes no sound, it has a clipboard of its own, and it can't reach the keychain. On
+Windows the window is real, and the tests move the mouse and press keys. They are meant for a computer that does nothing
+else. `ZK_SEEN=/path/of/a/folder` in front keeps pictures of what was seen: look at them when you change how something looks.
 
 `tests/windows.mjs` is for what only Windows has, and `tests/built.mjs` tries the app there as people get it.
 
@@ -78,6 +82,17 @@ many computers don't have.
 
 - **Nothing may wait** in an event or in an answer to the web view: the whole app would stand still. A question is a sheet
   or a dialog that answers later.
+- **Hidden is not asleep.** A browser slows down a page that nobody sees, and then messages come late and calls break off.
+  What keeps it going stands in `go_on_while_hidden` (`src/engine/webkit.rs`). Each line of it is needed, but without some
+  of them it takes a minute until anything goes wrong.
+- **WebKit forgets what a website has stored** when nobody clicked in it on thirty days of use. Who only reads would be
+  signed out. So the app says once a day that the website is in use (`still_used`).
+- **Notifications and starting at login** on the Mac need the packed app, and macOS talks to the person about both. So no
+  test goes that far: try them by hand when you change `src/system/mac/notes.rs` or `start_at_login` in
+  `src/system/mac.rs`.
+- **The log** (`log.txt` beside the settings, opened from the window for the server) says what the app did, and never an
+  address, a name or a text. `src/log.rs` decides what stands in it.
+- **The Mac's icons** are made from the website's with `bash pack/mac/icons.sh`, and the finished files are kept in git.
 - **Both pages need the same switches on Windows** (`environment` in `src/engine/webview2.rs`). They share one browser, and
   a second one with others doesn't start.
 - **The website must not store a `CryptoKey`** (IndexedDB can hold one). On the Mac WebKit wraps it with a key that is new at every

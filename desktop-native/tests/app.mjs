@@ -32,8 +32,11 @@ export function settings(of) {
 }
 export const written = () => JSON.parse(readFileSync(SETTINGS, 'utf8'));
 export const logged = () => readFileSync(`${FOLDER}/log.txt`, 'utf8');
-/** On Windows the browser lets go of its files a moment after the app has ended. */
-export const forget = (folder = FOLDER) => rmSync(folder, { recursive: true, force: true, maxRetries: 60, retryDelay: 100 });
+/**
+ * On Windows the browser lets go of its files a moment after the app has ended. Not with the retries of `rmSync`: they
+ * hold up everything here, also the made-up servers, and the browser kept its files for as long as they went on.
+ */
+export const forget = (folder = FOLDER) => until(`${folder} is gone`, () => (rmSync(folder, { recursive: true, force: true }), true));
 
 /** What is on the screen of a computer that runs tests only. `ZK_SEEN` is the folder for it. */
 export function screen(name) {

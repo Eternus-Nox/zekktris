@@ -202,7 +202,7 @@ mod tests {
         add("a line");
         assert!(thread::spawn(|| panic!("{SECRET}")).join().is_err());
         let text = fs::read_to_string(file(&folder)).unwrap();
-        assert!(text.contains(" a line\n") && text.contains("a fault in the program at src/log.rs:"), "{text}");
+        assert!(text.contains(" a line\n") && text.contains(concat!("a fault in the program at ", file!(), ":")), "{text}");
         assert!(!text.contains("secret"));
         fs::remove_dir_all(folder).unwrap();
     }

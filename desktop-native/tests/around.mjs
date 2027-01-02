@@ -237,11 +237,21 @@ app('the website hears when nobody can see the window', async (app) => {
     zekktris.onOnScreenChange((is) => heard.push('seen ' + is));
     zekktris.onIdleStateChange((is) => heard.push('alone ' + is));
   })()`);
+  const hears = async (what, ...changes) => {
+    await until(what, () => app.js(`heard.length >= ${changes.length}`));
+    assert.deepEqual(await app.js('heard.splice(0)'), changes);
+  };
   for (const what of ['locked', 'unlocked', 'asleep', 'awake']) await app.computer(what);
+  const locked = ['seen false', 'alone true', 'seen true', 'alone false'];
+  await hears('the computer', ...locked, ...locked);
   await app.do('close');
-  const changes = ['seen false', 'alone true', 'seen true', 'alone false', 'seen false', 'alone true', 'seen true', 'alone false', 'seen false'];
-  await until('the last change', () => app.js(`heard.length >= ${changes.length}`));
-  assert.deepEqual(await app.js('heard'), changes);
+  await hears('the window is closed', 'seen false');
+  await app.do('reopen');
+  await hears('it is back', 'seen true');
+  await app.do('hide all');
+  await hears('the whole app is hidden', 'seen false');
+  await app.do('reopen');
+  await hears('and back', 'seen true');
 });
 
 app('in a call this Mac doesn\'t fall asleep', async (app) => {

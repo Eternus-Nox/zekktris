@@ -157,6 +157,7 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
             _ if said["do"] == "tray" => Some(json!(tray.lines())),
             _ if said["do"] == "menu bar" => Some(json!(tray.bar())),
             _ if said["copied"].is_string() => Some(json!(fs::read(text("copied").unwrap_or("")).map(system::stand_in::copied).is_ok())),
+            _ if said["do"] == "hide all" => Some(json!(system::stand_in::hide_all(&main.window))),
             _ if said["do"] == "let go" => Some(json!(main.page.let_go())),
             _ if said["drag"].is_array() => Some(json!(main.page.drag(&paths(&said["drag"]).unwrap_or_default()))),
             _ => None,
