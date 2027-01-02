@@ -15,9 +15,13 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows
-    # Before people get a version, try windows-2022 once as well: it is close to Windows 10, and its web view is an old one.
-    runs-on: windows-2025
+    name: Windows (${{ matrix.system }})
+    # For now both.
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.system }}
     timeout-minutes: 45
     defaults:
       run:
@@ -134,14 +138,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: seen
+          name: seen-${{ matrix.system }}
           path: seen
           retention-days: 7
 
   call:
     name: An encrypted call
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 30
     env:
       RUST: 1.100.1
       LIVEKIT: 1.9.12
@@ -204,58 +208,15 @@ jobs:
           node tests/whole.mjs node --test --test-reporter=spec tests/call.mjs
 
       # For now.
-      - name: Find out who has the keyboard
+      - name: Open and close the list of what can be shared 250 times
         if: always()
-        timeout-minutes: 8
-        working-directory: desktop-native
-        run: node --test --test-reporter=spec tests/keys.mjs
-
-      # For now.
-      - name: See whether a page that nobody sees goes on for minutes
-        if: always()
-        timeout-minutes: 9
-        working-directory: desktop-native
-        run: node --test --test-reporter=spec tests/long.mjs
-
-      # For now: the app of today and this one in the same moments.
-      - name: Get the app of today
-        if: always()
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: master
-          path: old
-          sparse-checkout: desktop
-
-      - name: Build the app of today
-        if: always()
-        working-directory: old/desktop
-        run: |
-          New-Item -ItemType Directory -Force build | Out-Null
-          Copy-Item "$env:GITHUB_WORKSPACE\desktop-native\pack\icon.png" build\icon.png
-          Copy-Item "$env:GITHUB_WORKSPACE\desktop-native\pack\windows\icon.ico" build\icon.ico
-          Add-Type -AssemblyName System.Drawing
-          $large = [Drawing.Image]::FromFile("$PWD\build\icon.png")
-          foreach ($name in 'trayTemplate', 'trayUnread', 'overlay-dot') { (New-Object Drawing.Bitmap $large, 32, 32).Save("$PWD\build\$name.png") }
-          $large.Dispose()
-          npm ci
-          npm run build
-          npx electron-builder --win --dir --publish never
-          Remove-Item release\win-unpacked\resources\app-update.yml -ErrorAction SilentlyContinue
-          Get-ChildItem release\win-unpacked\*.exe
-
-      - name: Look at both beside each other
-        if: always()
-        timeout-minutes: 14
+        timeout-minutes: 18
         working-directory: desktop-native
         env:
-          DATABASE_URL: postgres://postgres:root@127.0.0.1:5432/zekktris_beside
-          ZK_LIVEKIT: ${{ runner.temp }}\livekit\livekit-server.exe
-          ZK_OLD: ${{ github.workspace }}\old\desktop\release\win-unpacked\Zekktris.exe
+          ZK_TIMES: 250
         run: |
-          (New-Object -ComObject Shell.Application).MinimizeAll()
-          & "$env:PGBIN\createdb" zekktris_beside
-          node tests/whole.mjs node tests/beside.mjs
+          cargo build --release --locked
+          node --test --test-reporter=spec --test-name-pattern 'closed at any time' tests/built.mjs
 
       - name: Keep what was seen
         if: always()

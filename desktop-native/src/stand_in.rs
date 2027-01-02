@@ -246,16 +246,6 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
                 program.step(Event::Called(None), target);
                 json!(true)
             }
-            // TEMPORARY
-            Some("focus") => {
-                main.page.focus();
-                json!(true)
-            }
-            #[cfg(windows)]
-            Some("focus parent") => {
-                main.page.focus_parent();
-                json!(true)
-            }
             _ => json!({ "bad": "nobody knows this order" }),
         }
     };

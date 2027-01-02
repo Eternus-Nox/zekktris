@@ -76,7 +76,7 @@ before(() => assert.ok(!existsSync(FOLDER), 'somebody uses Zekktris on this comp
 
 /** One start of the app. `run` gets its page (`js`), its program and its server. */
 function app(name, run, ...given) {
-  test(name, { timeout: 180_000 }, async () => {
+  test(name, { timeout: 180_000 + 4_000 * (process.env.ZK_TIMES ?? 0) }, async () => {
     const home = await server();
     const js = obedient(home);
     writes(home);
@@ -307,7 +307,7 @@ for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system aud
 app('the list of what can be shared can be closed at any time', async (app) => {
   await app.js(SHARES);
   await until('it is in front', () => inFront(app));
-  await hand('again', ...BUTTON, 60);
+  await hand('again', ...BUTTON, process.env.ZK_TIMES ?? 20);
   // Now and then the list comes up only after the key, and then the next click lands on it.
   await until('an answer each time', async () => {
     const [asked, answers] = await app.js('[asked, answers.length]');
