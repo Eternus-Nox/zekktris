@@ -3,18 +3,18 @@
 //   bash trial-linux/desk.sh x11 node tests/whole.mjs node --test trial-linux/call.mjs
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, before, test } from 'node:test';
-import { SEEN, WAYLAND, key, open, run, screen, somethingThatMoves, touch, traffic, until, wait, waylandKey, window } from './desktop.mjs';
+import { HANDS, SEEN, WAYLAND, open, screen, somethingThatMoves, touch, traffic, until, wait, window } from './desktop.mjs';
 import { click, encryptedChat, inside, loudness, press, seen, signIn } from './people.mjs';
 
-const { ZK_SERVER: SERVER, ZK_APP: IN_APP, ZK_CHROME: IN_CHROME, ZK_TRACKS, ZK_CHOICE } = process.env;
+const { ZK_SERVER: SERVER, ZK_APP: IN_APP, ZK_CHROME: IN_CHROME, ZK_TRACKS, ZK_DESK } = process.env;
 const password = readFileSync(process.env.ZK_PASSWORD, 'utf8').trim();
 const { chrome } = await import(process.env.ZK_CHROME_MODULE);
 const HIDDEN = 60_000;
-const name = (what) => `${WAYLAND ? 'wayland' : 'x11'}-${what}`;
+const name = (what) => `${ZK_DESK}-${what}`;
 const given = ['--use-fake-device-for-media-stream'];
 
 const folder = mkdtempSync(join(tmpdir(), 'zk-trial-'));
@@ -100,57 +100,62 @@ test('the screen of Chrome is seen in the window', { timeout: 60_000 }, async (t
 async function share(t, what, choose, like) {
   await click(app, '/^share screen/i');
   await wait(2_500);
-  screen(name(`list-for-${what}`));
-  await choose();
+  try {
+    await choose();
+  } catch (why) {
+    // The desktop's list may still be open, and Chromium's behind it. The next test wants neither.
+    for (let n = 0; n < 2; n++, await wait(1_000)) HANDS.escape();
+    throw why;
+  }
   await click(other, '/^view .*stream/i');
   const film = await seen(other, like);
-  t.diagnostic(`${what}: ${JSON.stringify(film)}`);
+  t.diagnostic(`Chrome sees ${JSON.stringify(film)}`);
   t.diagnostic(JSON.stringify((await traffic(app)).filter((it) => it.size)));
   t.diagnostic(await app.eval(`JSON.stringify([...document.querySelectorAll('video')].map((v) => v.srcObject?.getVideoTracks()[0]).filter((track) => track?.getSettings().displaySurface).map((track) => [track.label, track.getSettings()]))`));
-  await other.picture(join(SEEN, `${name(`screen-of-the-window-${what}`)}.png`));
+  await other.picture(join(SEEN, `${name(`shared-${what}`)}.png`));
   await over(app, other, '/^stop sharing/i');
 }
 const square = ({ width, height }) => Math.abs(width / height - 1) < 0.15;
 const wide = ({ width, height }) => Math.abs(width / height - 16 / 9) < 0.1;
 
-test('whoever says no to the list shares nothing', { timeout: 60_000, skip: WAYLAND }, async () => {
+/** What the desktop itself asks on Wayland, where a program can't look at the screen without it. The older kind asks nothing. */
+async function askedByTheDesktop(what, choice) {
+  if (!WAYLAND) return;
+  screen(name(`asked-for-${what}`));
+  await touch(choice);
+  screen(name(`asked-for-${what}-chosen`));
+  // Chromium's own list may stand behind this one, with a button of the same name further down.
+  await touch(/^Share$/, 0);
+  await wait(2_000);
+}
+
+/** Chooses in Chromium's own list: what stands there, or on Wayland what the desktop's list has, which then comes up first. */
+async function fromTheList(what, kind, choice) {
+  screen(name(`list-for-${what}`));
+  await touch(kind, 0);
+  await wait(1_500);
+  await askedByTheDesktop(what, choice);
+  // A window's name stands above the window, too, and that is further down.
+  if (!WAYLAND) await touch(choice, 0);
+  await wait(1_000);
+  screen(name(`list-for-${what}-chosen`));
+  await touch(/^Share$/);
+}
+
+test('whoever says no to the list shares nothing', { timeout: 60_000 }, async () => {
   await click(app, '/^share screen/i');
   await wait(2_500);
-  key('Escape');
+  HANDS.escape();
   await wait(1_500);
   assert.equal(await press(other, '/^view .*stream/i'), false);
   assert.ok((await loudness(other)) > 0.01, 'the call goes on');
 });
 
-test('one window is chosen from the list, and only that one is shared', { timeout: 90_000, skip: WAYLAND }, (t) =>
-  share(t, 'a-window', async () => {
-    await touch(/^Window$/);
-    await touch(/^Something that moves$/);
-    screen(name('list-with-a-window-chosen'));
-    await touch(/^Share$/);
-  }, square));
+test('one window is chosen from the list, and only that one is shared', { timeout: 150_000 }, (t) =>
+  share(t, 'a-window', () => fromTheList('a-window', /^Window$/, /Something that/), square));
 
-test('the whole screen is chosen from the list, and shared', { timeout: 90_000, skip: WAYLAND }, (t) =>
-  share(t, 'the-screen', async () => {
-    await touch(/^Entire Screen$/i);
-    await wait(1_000);
-    screen(name('list-with-the-screen'));
-    await touch(/^(Entire screen|Screen 1)$/i);
-    await touch(/^Share$/);
-  }, wide));
-
-test('what Chromium shows on a Wayland desktop', { timeout: 60_000, skip: !WAYLAND }, async (t) => {
-  writeFileSync(ZK_CHOICE, 'HEADLESS-2\n');
-  await click(app, '/^share screen/i');
-  for (const step of ['first', 'second', 'third']) {
-    await wait(3_000);
-    screen(name(`list-${step}`));
-    t.diagnostic(`${step}: the desktop was asked ${existsSync(`${ZK_CHOICE}.asked`) ? readFileSync(`${ZK_CHOICE}.asked`, 'utf8').length / 6 : 0} times`);
-    waylandKey('-M', 'ctrl', '-k', 'Tab', '-m', 'ctrl');
-  }
-  waylandKey('-k', 'Escape');
-  rmSync(`${ZK_CHOICE}.asked`, { force: true });
-});
+test('a whole screen is chosen from the list, and shared', { timeout: 150_000 }, (t) =>
+  share(t, 'a-screen', () => fromTheList('a-screen', /^Entire Screen$/i, WAYLAND ? /Meta|Unknown|Virtual/ : /Entire screen$/), WAYLAND ? undefined : wide));
 
 /** Instead of showing a list, Chromium takes what the page names. So the list could be one of ours, or the desktop's. */
 async function byName(id) {
@@ -159,16 +164,10 @@ async function byName(id) {
     navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: '${id}' } } }))`);
 }
 
-test('one window is named by the page, and only that one is shared', { timeout: 90_000, skip: WAYLAND }, async (t) => {
-  await byName(`window:${window(moves.pid)}:0`);
-  await share(t, 'a-window-by-its-name', () => {}, square);
-});
-
-test('the desktop shows its own list, and what was chosen there is shared', { timeout: 90_000, skip: !WAYLAND }, async (t) => {
-  writeFileSync(ZK_CHOICE, 'HEADLESS-2\n');
-  await byName('screen:0:0');
-  await share(t, 'a-screen-by-the-desktops-list', () => {}, square);
-  assert.equal(readFileSync(`${ZK_CHOICE}.asked`, 'utf8'), 'asked\n', 'the desktop asked once');
+test('one window is named by the page or by the desktop, and only that one is shared', { timeout: 120_000 }, async (t) => {
+  // On Wayland a program knows no windows: it can only say that it wants one.
+  await byName(WAYLAND ? 'window:0:0' : `window:${window(moves.pid)}:0`);
+  await share(t, 'a-window-by-name', () => askedByTheDesktop('a-window-by-name', /Something that/), square);
 });
 
 test('the call goes on while the window is hidden', { timeout: 90_000 + HIDDEN }, async (t) => {
@@ -176,8 +175,7 @@ test('the call goes on while the window is hidden', { timeout: 90_000 + HIDDEN }
   await click(other, '/^view .*webcam/i');
   await seen(other);
   await app.eval(`void (window.ticks = 0, setInterval(() => window.ticks++, 100))`);
-  if (WAYLAND) run('swaymsg', `[pid=${app.pid}] move scratchpad`);
-  else run('xdotool', 'windowminimize', window(app.pid));
+  HANDS.hide(app.pid);
   await wait(1_000);
   screen(name('hidden'));
   const before = await app.eval('window.ticks');

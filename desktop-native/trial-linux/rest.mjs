@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { SEEN, family, open, run, screen, until, wait, window } from './desktop.mjs';
+import { HANDS, SEEN, family, open, run, screen, until, wait } from './desktop.mjs';
 import { inside, signIn } from './people.mjs';
 
 const { ZK_SERVER: SERVER, ZK_APP: MAIL, ZK_CHROME_PROGRAM: CHROME } = process.env;
@@ -49,7 +49,7 @@ test('the window at rest', { timeout: 300_000 }, async (t) => {
   await wait(30_000);
   screen('rest');
   await measure(t, 'shown', app.pid);
-  run('xdotool', 'windowminimize', window(app.pid));
+  HANDS.hide(app.pid);
   await wait(5_000);
   await measure(t, 'hidden', app.pid);
   await app.close();

@@ -1,14 +1,15 @@
 // What the bare window says it can play and send, next to what Chrome says on the same computer, and whether it is true: a
-// film with H.264 and AAC, and a connection of a page with itself over H.264.
-//   node --test trial-linux/codecs.mjs
+// film with H.264 and AAC, a connection of a page with itself over H.264, and the computer's own loudspeaker and microphone.
+//   bash trial-linux/desk.sh x11 node --test trial-linux/codecs.mjs
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { chrome } from '../tests/chrome.mjs';
-import { open, run, until } from './desktop.mjs';
+import { open, run, until, wait } from './desktop.mjs';
 
 const SAYS = `(async () => {
   const names = (all) => [...new Set(all.codecs.map(({ mimeType, sdpFmtpLine }) => mimeType.replace(/^(audio|video)[/]/, '') + (/profile-level-id=(.{6})/.exec(sdpFmtpLine ?? '')?.[1] ?? '').replace(/^(.)/, ' $1')))].sort().join(', ');
@@ -64,6 +65,25 @@ const SENDS = `(async () => {
   return { encoded: out?.framesEncoded, by: out?.encoderImplementation, decoded: back?.framesDecoded, with: back?.decoderImplementation, size: back?.frameWidth + 'x' + back?.frameHeight };
 })()`;
 
+/** The microphone that the computer gives the page, and the loudest tone in it, in Hz. */
+const HEARS = `(async () => {
+  const sound = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  const context = new AudioContext(), ear = new AnalyserNode(context, { fftSize: 8192 }), tones = new Uint8Array(4096);
+  context.createMediaStreamSource(sound).connect(ear);
+  await new Promise((done) => setTimeout(done, 2000));
+  ear.getByteFrequencyData(tones);
+  const loudest = Math.max(...tones);
+  return { microphone: sound.getAudioTracks()[0].label, loud: loudest / 255, tone: loudest && Math.round((tones.indexOf(loudest) * context.sampleRate) / 8192) };
+})()`;
+
+/** The tone that comes out of the computer's loudspeaker, in Hz: how often the wave goes up through the middle in a second. */
+function played() {
+  const sound = execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'pulse', '-i', 'ears.monitor', '-t', '1', '-f', 's16le', '-ac', '1', '-ar', '48000', '-'], { maxBuffer: 1 << 24 });
+  let times = 0;
+  for (let at = 2; at < sound.length; at += 2) if (sound.readInt16LE(at - 2) < 0 && sound.readInt16LE(at) >= 0) times++;
+  return Math.round(times / (sound.length / 2 / 48000));
+}
+
 const folder = mkdtempSync(join(tmpdir(), 'zk-codecs-'));
 let server, address, window, browser, tab;
 before(async () => {
@@ -105,4 +125,16 @@ test('pictures are sent over H.264', { timeout: 30_000 }, async (t) => {
   const way = await window.eval(SENDS);
   t.diagnostic(JSON.stringify(way));
   assert.ok(way.encoded > 30 && way.decoded > 30);
+});
+
+test('the computer\'s own loudspeaker and microphone', { timeout: 30_000 }, async (t) => {
+  await window.eval(`void (() => { const context = new AudioContext(), tone = new OscillatorNode(context, { frequency: 1000 }); tone.connect(context.destination); tone.start(); })()`);
+  await wait(1_500);
+  const out = played();
+  t.diagnostic(`the page plays 1000 Hz, the loudspeaker ${out} Hz`);
+  const somebody = spawn('ffmpeg', ['-loglevel', 'error', '-re', '-f', 'lavfi', '-i', 'sine=frequency=700', '-f', 'pulse', '-device', 'mouth', 'somebody'], { stdio: 'inherit' });
+  await wait(1_500);
+  const heard = await window.eval(HEARS).finally(() => somebody.kill());
+  t.diagnostic(`700 Hz are in front of the microphone, the page hears ${JSON.stringify(heard)}`);
+  assert.ok(Math.abs(out - 1000) < 20 && Math.abs(heard.tone - 700) < 20);
 });

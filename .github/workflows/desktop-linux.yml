@@ -15,7 +15,12 @@ concurrency:
 
 jobs:
   trial:
-    name: The trial
+    name: The trial on ${{ matrix.desk }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The older kind of screen, and GNOME on the newer one (Wayland).
+        desk: [x11, gnome]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
@@ -32,6 +37,9 @@ jobs:
       ZK_TRIAL: ${{ github.workspace }}/../trial/zekktris-trial-linux
       ZK_PACKED: ${{ github.workspace }}/../Zekktris-Trial.AppImage
       ZK_CHROME_PROGRAM: /usr/bin/google-chrome
+      OF_ALL: dbus-daemon ffmpeg fuse3 imagemagick pipewire pipewire-pulse pulseaudio-utils tesseract-ocr wireplumber
+      OF_x11: openbox wmctrl x11-utils x11-xserver-utils xdotool xvfb
+      OF_gnome: dconf-gsettings-backend gnome-shell libgl1-mesa-dri libglib2.0-bin xdg-desktop-portal xdg-desktop-portal-gnome
     steps:
       - name: Get the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,10 +60,7 @@ jobs:
       - name: Get what a desktop needs
         run: |
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            xvfb openbox xdotool wmctrl x11-utils x11-xserver-utils imagemagick tesseract-ocr ffmpeg fuse3 \
-            pipewire pipewire-pulse wireplumber pulseaudio-utils sway swaybg grim wtype \
-            xdg-desktop-portal xdg-desktop-portal-wlr dbus-daemon > /dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $OF_ALL $OF_${{ matrix.desk }} > /dev/null
 
       - name: Get Rust
         run: |
@@ -78,11 +83,12 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Ask what it can play and send
+        if: matrix.desk == 'x11'
         timeout-minutes: 5
         run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/codecs.mjs | tee "$ZK_SEEN/codecs.txt"
 
       - name: Try the sandbox
-        if: always()
+        if: always() && matrix.desk == 'x11'
         timeout-minutes: 8
         run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/sandbox.mjs | tee "$ZK_SEEN/sandbox.txt"
 
@@ -109,33 +115,29 @@ jobs:
         run: |
           sudo systemctl start postgresql.service
           sudo -u postgres psql -c "CREATE ROLE whole SUPERUSER LOGIN PASSWORD 'whole'"
-          for name in x11 wayland rest; do sudo -u postgres createdb --owner whole "call_$name"; done
+          for name in call rest; do sudo -u postgres createdb --owner whole "$name"; done
 
-      - name: Try a call with Chrome on X11
+      - name: Try a call with Chrome
         if: always()
         timeout-minutes: 15
         env:
-          DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call_x11
-        run: bash trial-linux/desk.sh x11 node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs | tee "$ZK_SEEN/call-x11.txt"
-
-      - name: Try a call with Chrome on Wayland
-        if: always()
-        timeout-minutes: 12
-        env:
-          DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call_wayland
-        run: bash trial-linux/desk.sh wayland node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs | tee "$ZK_SEEN/call-wayland.txt"
+          DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call
+        # Once with the window in a folder, and once with the packed file, which is what people would get.
+        run: |
+          if [ ${{ matrix.desk }} = gnome ]; then export ZK_TRIAL=$ZK_PACKED; fi
+          bash trial-linux/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs | tee "$ZK_SEEN/call.txt"
 
       - name: Measure it at rest
-        if: always()
+        if: always() && matrix.desk == 'x11'
         timeout-minutes: 10
         env:
-          DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call_rest
+          DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/rest
         run: bash trial-linux/desk.sh x11 node tests/whole.mjs node --test --test-reporter=spec trial-linux/rest.mjs | tee "$ZK_SEEN/rest.txt"
 
       - name: Keep what was seen
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: seen
+          name: seen-${{ matrix.desk }}
           path: seen
           retention-days: 7

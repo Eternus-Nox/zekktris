@@ -88,8 +88,7 @@ export async function open(address, folder, { given = [], env = {}, program = pr
     },
     /** As a person does it, with the button of the window. */
     async close() {
-      if (WAYLAND) run('swaymsg', `[pid=${it.pid}] kill`);
-      else run('wmctrl', '-i', '-c', window(it.pid));
+      HANDS.close(it.pid);
       return Promise.race([gone, wait(20_000).then(() => 'still there after 20 s')]);
     },
     kill: () => (it.kill('SIGKILL'), gone),
@@ -118,64 +117,83 @@ export const traffic = (page) => page.eval(`(async () => {
   return all;
 })()`);
 
+// ── A person in front of the screen ──
+
 /** The window of a program on an old kind of screen: the one of its windows that has a name. */
 export const window = (pid) => run('xdotool', 'search', '--all', '--onlyvisible', '--pid', String(pid), '--name', '.').trim().split('\n').at(-1);
 
-// ── A person in front of the screen ──
+const onX11 = {
+  picture: (file) => run('import', '-window', 'root', file),
+  touch: (x, y) => run('xdotool', 'mousemove', String(x), String(y), 'sleep', '0.2', 'click', '1'),
+  escape: () => run('xdotool', 'key', 'Escape'),
+  close: (pid) => run('wmctrl', '-i', '-c', window(pid)),
+  hide: (pid) => run('xdotool', 'windowminimize', window(pid)),
+};
+
+/** GNOME does what a script says, if desk.sh has started it. */
+function gnome(script) {
+  const line = `(async () => { ${script} })()`.replace(/\s+/g, ' ');
+  const said = run('gdbus', 'call', '--session', '--dest', 'org.gnome.Shell', '--object-path', '/org/gnome/Shell', '--method', 'org.gnome.Shell.Eval', line);
+  if (!said.startsWith('(true')) throw new Error(`GNOME says ${said}`);
+}
+const DEVICES = `const { Clutter, GLib } = imports.gi, now = () => GLib.get_monotonic_time();
+  const rest = (ms) => new Promise((done) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => (done(), GLib.SOURCE_REMOVE)));
+  const device = (kind) => Clutter.get_default_backend().get_default_seat().create_virtual_device(Clutter.InputDeviceType[kind]);
+  const mouse = (global.zkMouse ??= device('POINTER_DEVICE')), keys = (global.zkKeys ??= device('KEYBOARD_DEVICE'));`;
+const windowOfGnome = (pid) => `const window = global.get_window_actors().map((it) => it.meta_window).find((it) => it.get_pid() === ${pid} && it.get_title());`;
+
+const onGnome = {
+  picture: (file) => run('gdbus', 'call', '--session', '--dest', 'org.gnome.Shell.Screenshot', '--object-path', '/org/gnome/Shell/Screenshot', '--method', 'org.gnome.Shell.Screenshot.Screenshot', 'false', 'false', file),
+  touch: (x, y) => gnome(`${DEVICES} mouse.notify_absolute_motion(now(), ${x}, ${y}); await rest(200);
+    mouse.notify_button(now(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.PRESSED); await rest(50);
+    mouse.notify_button(now(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);`),
+  escape: () => gnome(`${DEVICES} keys.notify_keyval(now(), Clutter.KEY_Escape, Clutter.KeyState.PRESSED); await rest(50);
+    keys.notify_keyval(now(), Clutter.KEY_Escape, Clutter.KeyState.RELEASED);`),
+  close: (pid) => gnome(`${windowOfGnome(pid)} window.delete(global.get_current_time());`),
+  hide: (pid) => gnome(`${windowOfGnome(pid)} window.minimize();`),
+  /** Puts a window onto the second screen, the square one. */
+  aside: (pid) => gnome(`${windowOfGnome(pid)} window.move_to_monitor(1);`),
+};
+export const HANDS = WAYLAND ? onGnome : onX11;
 
 /** What is on the screen, as a picture in `ZK_SEEN`. */
 export function screen(name) {
   const file = join(SEEN, `${name}.png`);
-  if (WAYLAND) run('grim', '-o', 'HEADLESS-1', file);
-  else run('import', '-window', 'root', file);
+  HANDS.picture(file);
   return file;
 }
 
-/** Every line of words on the screen, and where each word is. */
-export function read() {
-  const large = '/tmp/zk-large.png';
-  // Small letters are read better when they are larger.
-  run('convert', screen('now'), '-colorspace', 'Gray', '-resize', '200%', large);
+/** Every text on the first screen, and where its middle is. Words that stand close to each other are one text. */
+function read() {
+  const large = '/tmp/zk-large.png', [width, height] = [1600, 900];
+  // Small letters are read better when they are larger, and white ones on a dark button only if the picture is turned
+  // around. So there are two pictures, one below the other.
+  run('convert', screen('now'), '-crop', `${width}x${height}+0+0`, '+repage', '-colorspace', 'Gray', '-resize', '200%', '(', '+clone', '-negate', ')', '-append', large);
   const rows = run('tesseract', large, '-', '--psm', '11', 'tsv').split('\n').slice(1).map((row) => row.split('\t'));
-  const lines = new Map();
-  for (const [, page, block, part, line, , left, top, width, height, sure, text] of rows) {
-    if (!text?.trim() || sure < 20) continue;
-    const key = [page, block, part, line].join();
-    if (!lines.has(key)) lines.set(key, []);
-    lines.get(key).push({ text, left: left / 2, top: top / 2, right: (+left + +width) / 2, bottom: (+top + +height) / 2 });
+  const texts = [];
+  for (const [, page, block, part, row, , left, top, wide, tall, sure, word] of rows) {
+    if (!word?.trim() || sure < 20) continue;
+    const line = [page, block, part, row].join(), last = texts.at(-1), right = +left + +wide;
+    if (last?.line === line && left - last.right < tall) Object.assign(last, { right, text: `${last.text} ${word}` });
+    else texts.push({ line, left: +left, right, text: word, y: ((+top + tall / 2) / 2) % height });
   }
-  return [...lines.values()];
+  return texts.map(({ text, left, right, y }) => ({ text, x: (left + right) / 4, y }));
 }
 
-/** Where these words stand on the screen, one after the other in a line. The lowest place counts. */
-function find(words) {
-  const places = [];
-  for (const line of read()) {
-    for (let from = 0; from < line.length; from++) {
-      for (let to = from; to < line.length; to++) {
-        const these = line.slice(from, to + 1);
-        if (words.test(these.map((it) => it.text).join(' '))) places.push({ x: (these[0].left + these.at(-1).right) / 2, y: (these[0].top + these.at(-1).bottom) / 2 });
-      }
-    }
-  }
-  return places.sort((a, b) => a.y - b.y).at(-1);
-}
+/** Every place on the screen where a text like this stands, from the top down. */
+const find = (like) => read().filter(({ text }) => like.test(text)).sort((a, b) => a.y - b.y);
 
-/** Looks for the words until they are there, and clicks on them. */
-export async function touch(words) {
-  const { x, y } = await until(`${words} on the screen`, () => find(words), 20_000);
-  run('xdotool', 'mousemove', String(Math.round(x)), String(Math.round(y)), 'sleep', '0.2', 'click', '1');
+/** Looks for a text like this until it is there, and clicks on it: on the lowest one, or on the one `which` says. */
+export async function touch(like, which = -1) {
+  const { x, y } = await until(`${like} on the screen`, () => find(like).at(which), 25_000);
+  HANDS.touch(Math.round(x), Math.round(y));
 }
-
-export const key = (name) => run('xdotool', 'key', name);
-/** The same on a Wayland desktop, where a keyboard has to be there for a moment before anybody listens to it. */
-export const waylandKey = (...keys) => run('wtype', '-s', '700', ...keys, '-s', '700');
 
 /** Something that moves: of a screen on which nothing does no pictures are sent. It is square, and very colourful. */
 export async function somethingThatMoves() {
   const given = ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=400x400:rate=30', '-window_title', 'Something that moves', '-left', '1180', '-top', '460'];
   const it = spawn('ffplay', given, { stdio: 'ignore', env: { ...process.env, SDL_VIDEODRIVER: WAYLAND ? 'wayland' : 'x11' } });
-  if (!WAYLAND) await until('something that moves', () => window(it.pid));
+  await until('something that moves', () => (WAYLAND ? (onGnome.aside(it.pid), true) : window(it.pid)));
   return it;
 }
 
