@@ -1442,6 +1442,18 @@ final class APIClient {
             filename: picture.filename("avatar"), contentType: picture.format.mime, fileData: picture.data, UserWrap.self)
         return wrap.user
     }
+    /// Another picture for one of your bots, cut and shrunk like a person's.
+    func uploadBotAvatar(botId: String, _ picture: SpotPicture) async throws -> Bot {
+        let wrap: BotWrap = try await uploadMultipart(
+            "/users/@me/bots/\(botId)/avatar", fields: [:], fileField: "file",
+            filename: picture.filename("avatar"), contentType: picture.format.mime, fileData: picture.data, BotWrap.self)
+        return wrap.bot
+    }
+    /// Takes its picture away: its letters are shown again.
+    func removeBotAvatar(botId: String) async throws -> Bot {
+        let wrap: BotWrap = try await send("PATCH", "/users/@me/bots/\(botId)", bodyData: Data(#"{"avatarUrl":null}"#.utf8))
+        return wrap.bot
+    }
     /// Upload a new profile banner (multipart 'file'); returns the updated user.
     func uploadMyBanner(_ picture: SpotPicture) async throws -> SelfUser {
         let wrap: UserWrap = try await uploadMultipart(
