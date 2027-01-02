@@ -154,21 +154,17 @@ const NOTE = 'notification';
 /** The Windows of a server keeps back whatever could disturb. */
 async function beDisturbed() {
   const bell = await hand('find', TASKBAR, '^Notifications');
-  console.log(bell);
   if (!/disturb on/i.test(bell)) return;
   await hand('click', TASKBAR, '^Notifications');
   await wait(1_500);
-  console.log(await hand('windows'));
-  console.log(await hand('list', 'otification'));
-  await hand('click', 'otification', 'disturb', '-Seconds', '3').catch(async (error) => {
+  console.log(await hand('list', 'Experience Host'));
+  await hand('click', 'Experience Host', 'disturb', '-Seconds', '3').catch(async (error) => {
     console.log(String(error));
     await hand('press', 983, 389);
   });
   await wait(700);
-  screen('whoever wants may disturb');
   keys('{ESC}');
   await wait(700);
-  console.log(await hand('find', TASKBAR, '^Notifications'));
 }
 
 app('a notification comes up, and a click on it brings the window', async (app) => {
@@ -203,12 +199,10 @@ app('a notification comes up, and a click on it brings the window', async (app) 
 const SHARES = `void (() => {
   document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Show my screen</button><iframe style="position:fixed;width:1px;height:1px"></iframe>';
   Object.assign(window, { answers: [], through: navigator.mediaDevices });
-  document.querySelector('button').onclick = () => through.getDisplayMedia({ video: true, audio: true }).then(
-    (stream) => answers.push(stream.getTracks().map((track) => [track.kind, track.label, track.getSettings()])),
-    (error) => answers.push(String(error)));
+  document.querySelector('button').onclick = () => through.getDisplayMedia({ video: true, audio: true }).then((stream) => answers.push(stream), (error) => answers.push(String(error)));
 })()`;
 const BUTTON = [BOUNDS.x + 200, BOUNDS.y + 300];
-const answer = (app, count) => until('an answer', async () => (await app.js('answers.length')) >= count && app.js('answers.at(-1)'));
+const answer = (app, count) => until('an answer', async () => (await app.js('answers.length')) >= count && app.js('String(answers.at(-1))'));
 
 app('the browser asks what to share, and a change of mind is no fault', async (app) => {
   await app.js(SHARES);
@@ -233,26 +227,36 @@ app('the browser asks what to share, and a change of mind is no fault', async (a
   screen('after a change of mind');
 });
 
-for (const what of ['creen', 'indow']) {
-  app(`a ${what} is shared by the browser's own list`, async (app) => {
+/** What came of it, and how large the pictures are that arrive. */
+const SHOWN = `(async () => {
+  const is = answers.at(-1);
+  if (!(is instanceof MediaStream)) return String(is);
+  const video = Object.assign(document.createElement('video'), { srcObject: is, muted: true });
+  await video.play();
+  return [is.getTracks().map((track) => [track.kind, track.label, track.readyState, track.getSettings().displaySurface]), video.videoWidth, video.videoHeight];
+})()`;
+
+for (const [what, tab, name] of [['a screen', 'Entire Screen', '^Entire screen$'], ['a window', 'Window', 'Character Map'], ['a screen with its sound', 'Entire Screen', '^Entire screen$'], ['a window with its sound', 'Window', 'Character Map']]) {
+  app(`${what} is shared through the browser's own list`, async (app) => {
+    const other = spawn('charmap.exe');
     await app.js(SHARES);
     await until('it is in front', () => inFront(app));
-    await app.js(`void (through = document.querySelector('iframe').contentWindow.navigator.mediaDevices)`);
     await hand('press', ...BUTTON);
     await wait(2_500);
-    const step = async (...how) => {
-      console.log(how.join(' '), '->', await hand(...how).catch(String));
-      await wait(1_200);
-      screen(`${what} ${how.join(' ')}`);
-    };
-    const first = await hand('list', '.');
-    await step('click', '.', `^(Entire |Your )?${what.replace('creen', '(Entire )?[Ss]creen').replace('indow', '(A )?[Ww]indow')}s?$`, '-Seconds', '3');
-    const second = await hand('list', '.');
-    console.log(second.split(/\r?\n/).filter((line) => !first.includes(line)).join('\n'));
-    await step('press', BOUNDS.x + 300, BOUNDS.y + 320);
-    await step('click', '.', '^Share$', '-Seconds', '3');
-    console.log(JSON.stringify(await app.js('answers')));
-    keys('{ESC}');
+    console.log((await hand('list', 'At home')).split(/\r?\n/).filter((line) => !/""/.test(line)).join('\n'));
+    console.log(await hand('click', 'At home', `^${tab}$`).catch(String));
+    await wait(700);
+    console.log(await hand('click', 'At home', name).catch(String));
+    await wait(700);
+    if (/sound/.test(what)) console.log(await hand('click', 'At home', '(audio|sound)$', 'toggle').catch(String));
+    await wait(700);
+    console.log((await hand('list', 'At home')).split(/\r?\n/).filter((line) => /udio|Button/.test(line)).join('\n'));
+    console.log(await hand('click', 'At home', '^Share$').catch(String));
+    await answer(app, 1);
+    console.log(JSON.stringify(await app.js(SHOWN)));
+    await wait(1_000);
+    screen(`${what} is shared`);
+    other.kill();
   });
 }
 

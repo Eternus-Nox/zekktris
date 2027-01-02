@@ -3,7 +3,7 @@
 //   node --test tests/windows.mjs
 // The mouse and the keys are real: run it on a computer that nobody needs in the meantime.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -143,7 +143,7 @@ app('a name is right from now on', async (app) => {
   await app.key('Enter');
   await wait(1_000);
   console.log(powershell('Get-ChildItem "$env:APPDATA\\Microsoft\\Spelling" -Recurse -File | ForEach-Object { $_.FullName; Get-Content $_.FullName }'));
-  await write(app, 'a wrongg word ');
+  await write(app, 'I wrongg you ');
   screen('a name that is right');
   assert.doesNotMatch(await offered(app, 120, 30), /spellcheck/);
 });
@@ -263,7 +263,8 @@ app('the same file twice goes on twice when both lines break at once', async (ap
   for (const place of places) assert.ok(readFileSync(place).equals(WHOLE));
 });
 
-for (const [n, paths] of [['/file', '/file'], ['/file', '/other'], ['/file', '/file'], ['/file', '/other'], ['/file', '/file'], ['/file', '/other']].entries()) {
+const SAME = ['/file', '/file'], TWO = ['/file', '/other'];
+for (const [n, paths] of [TWO, SAME, TWO, TWO, SAME, TWO, TWO, SAME, TWO, TWO, SAME, TWO, TWO, SAME, TWO].entries()) {
   app(`two lines break at once ${n} ${paths.join(' ')}`, async (app) => {
     const ranges = [];
     let both;
@@ -278,10 +279,12 @@ for (const [n, paths] of [['/file', '/file'], ['/file', '/other'], ['/file', '/f
       }
       await wait(1_500);
       both();
-      for (const n of [1, 2]) await until(`all of ${n}`, () => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*Completed`)));
+      for (const n of [1, 2]) await until(`all of ${n}`, () => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*Completed`)), 22_000);
     } finally {
+      console.log(powershell(`Get-ChildItem '${scratch}' | ForEach-Object { '{0} {1}' -f $_.Name, $_.Length }; Get-ChildItem "$env:USERPROFILE\\Downloads" | ForEach-Object { 'in Downloads: {0} {1}' -f $_.Name, $_.Length }`));
+      for (const place of places) rmSync(place, { force: true });
       console.log(n, JSON.stringify(ranges));
-      console.log(app.orders.filter((order) => /^(Again|Tell.Download)/.test(order)).filter((order, at, all) => order !== all[at - 2]).map((order) => order.slice(0, 200)).join('\n'));
+      console.log(app.orders.filter((order) => /^(Again|Starting|Still|Changed|Tell.Download)/.test(order)).filter((order, at, all) => order !== all[at - 2]).map((order) => order.slice(0, 200)).join('\n'));
       app.orders.length = 0;
     }
   });

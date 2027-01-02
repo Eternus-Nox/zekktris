@@ -19,7 +19,7 @@ Add-Type -Namespace Hand -Name User -MemberDefinition @'
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint program);
   [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint what, int number, IntPtr nothing, uint how);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  [DllImport("user32.dll")] public static extern IntPtr FindWindowExW(IntPtr inside, IntPtr after, IntPtr kind, IntPtr name);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr inside, IntPtr after, string kind, IntPtr name);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, int what, out int value, int size);
 '@
@@ -29,13 +29,16 @@ $all = [Windows.Automation.Condition]::TrueCondition
 
 function See($part) {
   $is = $part.Current
-  '{0} "{1}" ({2}) at {3}' -f $is.ControlType.ProgrammaticName.Replace('ControlType.', ''), $is.Name, $is.ClassName, $is.BoundingRectangle
+  $switch = $null
+  if ($part.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$switch)) { $switch = " $($switch.Current.ToggleState)" }
+  '{0} "{1}" ({2}) at {3}{4}' -f $is.ControlType.ProgrammaticName.Replace('ControlType.', ''), $is.Name, $is.ClassName, $is.BoundingRectangle, $switch
 }
 
-# All windows that can be seen. UI Automation has a list of its own, but that leaves out those of Windows itself.
+# All windows that can be seen. UI Automation's own list leaves out those of Windows itself, such as notifications.
 function Seen {
+  [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $all)
   $window = [IntPtr]::Zero
-  while (($window = [Hand.User]::FindWindowExW(0, $window, 0, 0)) -ne 0) {
+  while (($window = [Hand.User]::FindWindowExW(0, $window, 'Windows.UI.Core.CoreWindow', 0)) -ne 0) {
     $put_away = 0
     [Hand.User]::DwmGetWindowAttribute($window, 14, [ref]$put_away, 4) | Out-Null
     if ([Hand.User]::IsWindowVisible($window) -and -not $put_away) {
@@ -57,7 +60,12 @@ function Find {
   $end = (Get-Date).AddSeconds($Seconds)
   do {
     foreach ($part in Parts) {
-      try { if ($part.Current.Name -match $Name -and -not $part.Current.BoundingRectangle.IsEmpty) { return $part } } catch { }
+      try {
+        if ($part.Current.Name -match $Name -and -not $part.Current.BoundingRectangle.IsEmpty) {
+          $switch = $null
+          if ($Button -ne 'toggle' -or $part.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$switch)) { return $part }
+        }
+      } catch { }
     }
     Start-Sleep -Milliseconds 200
   } while ((Get-Date) -lt $end)
