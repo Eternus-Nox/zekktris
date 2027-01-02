@@ -196,6 +196,11 @@ struct HiddenWords: View {
             guard let place = place(at: point) else { return }
             step?.cancel()
             isTouched(true)
+            // One that was just opening is open if somebody goes on with the next.
+            if let wipe, case .opens = wipe.move {
+                show(wipe.place)
+                if wipe.place == place { return }
+            }
             let before = wipe.flatMap { $0.place == place && $0.move == .rests ? $0.spots : nil } ?? []
             wipe = Wipe(place: place, spots: before + [point])
         case .moved:

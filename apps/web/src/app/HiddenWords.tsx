@@ -96,6 +96,7 @@ export function HiddenWords({ letters, children }: { letters: readonly number[];
   const frame = useRef(0);
   const glimpse = useRef(0);
   const closing = useRef(new Map<number, number>());
+  const opening = useRef<number | null>(null);
 
   useEffect(() => {
     const waiting = closing.current;
@@ -175,7 +176,7 @@ export function HiddenWords({ letters, children }: { letters: readonly number[];
     if (isInUse) return closesIn(n, 1_000);
     closing.current.delete(n);
     setClear((all) => new Set([...all].filter((x) => x !== n)));
-    if (hand.current) return;
+    if (hand.current || opening.current !== null) return;
     const first = boxesOf(n)[0];
     if (!first || !moves) return;
     const middle = { x: first.x + first.width / 2, y: first.y + first.height / 2 };
@@ -185,13 +186,24 @@ export function HiddenWords({ letters, children }: { letters: readonly number[];
 
   const open = (n: number, from: Spot, wiped: Spot[], reach: number) => {
     hand.current = null;
+    if (n === opening.current) return;
+    opened();
+    opening.current = n;
     const whole = wholeOf(n, from);
     animate(OPENS_MS, (part) => {
       if (part < 1) return setWipe({ n, spots: [...wiped, from], reach, last: reach + part * part * whole });
-      setClear((all) => new Set(all).add(n));
+      opened();
       setWipe(null);
-      closesIn(n, clearForMs(letters[n] ?? 0));
     });
+  };
+
+  /** The one that was opening is open: at its end, or if somebody goes on with the next. */
+  const opened = () => {
+    const n = opening.current;
+    if (n === null) return;
+    opening.current = null;
+    setClear((all) => new Set(all).add(n));
+    closesIn(n, clearForMs(letters[n] ?? 0));
   };
 
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
@@ -199,7 +211,8 @@ export function HiddenWords({ letters, children }: { letters: readonly number[];
     if (e.button !== 0 || hand.current) return;
     const from = spotOf(e);
     const n = placeAt(from, isMouse.current ? 1 : 8);
-    if (n === null) return;
+    if (n === null || n === opening.current) return;
+    opened();
     hand.current = { id: e.pointerId, from };
     quietUntil.current = Infinity;
     e.currentTarget.setPointerCapture(e.pointerId);
