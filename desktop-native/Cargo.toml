@@ -1,0 +1,53 @@
+# The desktop app. A workspace of its own: wry and tao need a newer Rust than
+# the server promises (rust/Cargo.toml).
+[package]
+name = "zekktris-desktop"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.92"
+license = "UNLICENSED"
+publish = false
+
+[workspace]
+
+[features]
+# For tests only, never for people: made-up microphone, camera and screen, a
+# window as small as a stamp, and a door through which a script drives the app
+# (src/stand_in.rs).
+stand-in = ["objc2-app-kit/NSPasteboard", "objc2-web-kit/WKContentWorld", "objc2-web-kit/WKSnapshotConfiguration"]
+
+# All versions are exact: an app that people install changes only on purpose.
+[dependencies]
+serde_json = "=1.0.157"
+sha2 = { version = "=0.11.3", default-features = false }
+# Reads addresses by the same rules as a browser. tao and wry bring it anyway.
+url = "=2.5.9"
+# The window, and the system's own web view in it.
+tao = { version = "=0.38.0", default-features = false, features = ["rwh_06"] }
+wry = { version = "=0.58.2", default-features = false, features = ["devtools"] }
+
+# What tao and wry don't reach on the Mac. They bring all of these anyway.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSAlert", "NSAppearance", "NSApplication", "NSBezierPath", "NSBitmapImageRep", "NSButton", "NSCell", "NSColor", "NSControl", "NSDockTile", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTextField", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSError", "NSFileManager", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSPathUtilities", "NSProcessInfo", "NSProgress", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSURLError", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUserDefaults", "NSValue"] }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKDownload", "WKDownloadDelegate", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKNavigationResponse", "WKOpenPanelParameters", "WKPreferences", "WKScriptMessage", "WKScriptMessageHandler", "WKSecurityOrigin", "WKUIDelegate", "WKUserContentController", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWindowFeatures"] }
+
+# The same on Windows.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1"
+# A part of `windows`. The classes that Windows itself calls are made with it (system/windows/notes.rs).
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Notifications", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false

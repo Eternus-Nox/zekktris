@@ -1,0 +1,233 @@
+# Tries how the desktop app for Windows keeps itself up to date. It packs the app twice, as 2.0.0 and as 2.0.1, and then goes
+# from the app that people have today to the first, and from there to the second, on two of GitHub's computers. One of them is
+# as old as Windows 10.
+#
+# An update that comes while nobody is there takes a real hour. That is only tried when the commit's message says "a real hour".
+name: Updates on Windows
+
+on:
+  push:
+    branches: [desktop-in-rust-updates]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-windows-updates
+  cancel-in-progress: true
+
+env:
+  RUST: 1.100.1
+
+jobs:
+  pack:
+    name: Pack both
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get Rust
+        run: |
+          New-Item -ItemType Directory -Force made | Out-Null
+          rustup toolchain install $env:RUST --profile minimal --no-self-update
+          rustup default $env:RUST
+
+      - name: Take out what an earlier run has built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~\.cargo\registry
+            desktop-native\target\release\deps
+            desktop-native\target\release\build
+            desktop-native\target\release\.fingerprint
+          key: desktop-updates-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}
+
+      - name: Get the packer
+        working-directory: desktop
+        env:
+          # Only the packer is used here, and nothing of Electron.
+          ELECTRON_SKIP_BINARY_DOWNLOAD: 1
+        run: npm ci --no-audit --no-fund
+
+      - name: Get Microsoft's installer for WebView2
+        run: |
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile made\web-view.exe
+          $by = Get-AuthenticodeSignature made\web-view.exe
+          if ($by.Status -ne 'Valid' -or $by.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation,*') { throw 'this is not from Microsoft' }
+
+      - name: Build and pack both, and build what writes the files for updates
+        shell: bash
+        run: |
+          cargo fetch --locked --manifest-path desktop-native/Cargo.toml
+          for version in 2.0.0 2.0.1; do
+            sed -i "s/^version = \"2\.0\.[01]\"$/version = \"$version\"/" desktop-native/Cargo.toml
+            grep -qx "version = \"$version\"" desktop-native/Cargo.toml
+            (cd desktop-native && cargo build --release --offline)
+            desktop-native/pack/windows/pack.sh desktop-native/target/release/zekktris-desktop.exe made/web-view.exe "made/Zekktris-$version.exe"
+          done
+          (cd desktop-native && cargo build --release --offline --example feed)
+          cp desktop-native/target/release/examples/feed.exe made/
+          rm made/web-view.exe
+          sha256sum made/*
+
+      - name: Hand them on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: made
+          path: made
+          retention-days: 2
+
+  parts:
+    name: Try the parts, and build the app for tests
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get Rust
+        run: |
+          New-Item -ItemType Directory -Force tested | Out-Null
+          rustup toolchain install $env:RUST --profile minimal --no-self-update
+          rustup default $env:RUST
+
+      - name: Take out what an earlier run has built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~\.cargo\registry
+            desktop-native\target\debug\deps
+            desktop-native\target\debug\build
+            desktop-native\target\debug\.fingerprint
+          key: desktop-updates-parts-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}
+
+      - name: Tests without a window
+        working-directory: desktop-native
+        run: cargo test --locked
+
+      - name: Build the app for tests, as both versions
+        shell: bash
+        run: |
+          for version in 2.0.0 2.0.1; do
+            sed -i "s/^version = \"2\.0\.[01]\"$/version = \"$version\"/" desktop-native/Cargo.toml
+            (cd desktop-native && cargo build --offline --features stand-in)
+            cp desktop-native/target/debug/zekktris-desktop.exe "tested/$version.exe"
+          done
+
+      - name: Hand it on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested
+          path: tested
+          retention-days: 2
+
+  try:
+    name: Try it (${{ matrix.system }})
+    needs: [pack, parts]
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 55
+    env:
+      ZK_SEEN: ${{ github.workspace }}\seen
+      ZK_TODAY: ${{ github.workspace }}\today\Zekktris.exe
+      ZK_NEW: ${{ github.workspace }}\made\Zekktris-2.0.0.exe
+      ZK_NEWER: ${{ github.workspace }}\made\Zekktris-2.0.1.exe
+      ZK_FEED: ${{ github.workspace }}\made\feed.exe
+      ZK_TESTED: ${{ github.workspace }}\tested
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get what was packed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: made
+          path: made
+
+      - name: Get the app for tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tested
+          path: tested
+
+      - name: Get the app that people have today
+        run: |
+          New-Item -ItemType Directory -Force $env:ZK_SEEN, today | Out-Null
+          $feed = 'https://zekktris.com/desktop/updates'
+          $says = (Invoke-WebRequest "$feed/latest.yml").Content
+          if ($says -is [byte[]]) { $says = [Text.Encoding]::UTF8.GetString($says) }
+          $says
+          Invoke-WebRequest "$feed/Zekktris.exe" -OutFile $env:ZK_TODAY
+          $is = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes($env:ZK_TODAY)))
+          if (-not $says.Contains($is)) { throw 'this is another file than the feed names' }
+
+      - name: Try the updates
+        timeout-minutes: 45
+        working-directory: desktop-native
+        # The older PowerShell, which the test uses, doesn't find all its parts when the newer one has started it.
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          # The window of the program that runs all this covers most of the screen.
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          node --test --test-force-exit --test-reporter=spec tests/update-windows.mjs | Tee-Object "$env:ZK_SEEN\words.txt"
+
+      - name: Keep what was seen
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seen-${{ matrix.system }}
+          path: seen
+          retention-days: 7
+
+  hour:
+    name: A real hour
+    if: contains(github.event.head_commit.message, 'a real hour')
+    needs: pack
+    runs-on: windows-2025
+    timeout-minutes: 110
+    env:
+      ZK_HOUR: 1
+      ZK_SEEN: ${{ github.workspace }}\seen
+      ZK_NEW: ${{ github.workspace }}\made\Zekktris-2.0.0.exe
+      ZK_NEWER: ${{ github.workspace }}\made\Zekktris-2.0.1.exe
+      ZK_FEED: ${{ github.workspace }}\made\feed.exe
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get what was packed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: made
+          path: made
+
+      - name: Close it, and wait
+        working-directory: desktop-native
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          New-Item -ItemType Directory -Force $env:ZK_SEEN | Out-Null
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          node --test --test-force-exit --test-reporter=spec tests/update-windows.mjs | Tee-Object "$env:ZK_SEEN\words.txt"
+
+      - name: Keep what was seen
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seen-an-hour-later
+          path: seen
+          retention-days: 7
