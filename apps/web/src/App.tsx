@@ -25,6 +25,7 @@ import { ErrorBoundary } from './lib/ErrorBoundary';
 import { UpdateNeeded } from './app/UpdateNeeded';
 import { PwaBanners } from './app/PwaBanners';
 import { DobBanner } from './app/DobBanner';
+import { NewMacAppBanner } from './app/NewMacAppBanner';
 import { TopStrips } from './app/TopStrips';
 import { PresenceActivity } from './lib/usePresenceActivity';
 
@@ -129,6 +130,7 @@ export function App() {
               <TopStrips>
                 <PwaBanners />
                 <DobBanner />
+                <NewMacAppBanner />
               </TopStrips>
               <UpdateNeeded />
               <Routes table={SCREENS} />
