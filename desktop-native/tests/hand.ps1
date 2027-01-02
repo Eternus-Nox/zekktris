@@ -8,6 +8,7 @@
 #   powershell -File tests/hand.ps1 pull <x> <y> <x> <y>           holds the button there, and lets go of it at the other place
 #   powershell -File tests/hand.ps1 again <x> <y> <times>          clicks there and presses Esc after a while, again and again
 #   powershell -File tests/hand.ps1 sweep <window> <name>          moves the mouse over everything with this name
+#   powershell -File tests/hand.ps1 news                           opens the list of notifications behind the clock
 #   powershell -File tests/hand.ps1 leave                          ends the app in peace
 #   powershell -File tests/hand.ps1 front                          prints the number of the program that is used right now
 #   powershell -File tests/hand.ps1 scale <step>                   makes everything larger, step by step. 0: as it was
@@ -22,6 +23,7 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.For
 Add-Type -Namespace Hand -Name User -MemberDefinition @'
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint what, int x, int y, int data, IntPtr more);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte code, uint how, IntPtr more);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint program);
   [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint what, int number, IntPtr nothing, uint how);
@@ -148,6 +150,12 @@ switch ($What) {
   }
   # A program that was stopped by force leaves its icon beside the clock until the mouse comes by.
   'sweep' { Parts | ForEach-Object { try { if ($_.Current.Name -cmatch $Name) { Point $_ } } catch { } } }
+  # The key with the sign of Windows and N. Before Windows 11 it was A.
+  'news' {
+    $letter = if ([Environment]::OSVersion.Version.Build -ge 22000) { 0x4e } else { 0x41 }
+    foreach ($key in 0x5b, $letter) { [Hand.User]::keybd_event($key, 0, 0, [IntPtr]::Zero) }
+    foreach ($key in $letter, 0x5b) { [Hand.User]::keybd_event($key, 0, 2, [IntPtr]::Zero) }
+  }
   # The installer does it in the same way. A program that ends like this takes its icon along.
   'leave' { [Hand.User]::SendMessageW([Hand.User]::FindWindowExW(0, 0, 'ZekktrisTray', 0), 0x10, 0, 0) | Out-Null }
   # The same as in the settings of the screen. Microsoft has no name for this number, but uses it there.

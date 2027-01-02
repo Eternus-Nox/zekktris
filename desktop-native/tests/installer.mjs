@@ -38,7 +38,8 @@ const known = () => JSON.parse(powershell(`
   $version = if (Test-Path '${PROGRAM}') { (Get-Item '${PROGRAM}').VersionInfo.ProductVersion } else { '' }
   $runs = @(Get-Process Zekktris -ErrorAction SilentlyContinue | Where-Object Path | ForEach-Object Path)
   $files = @(Get-ChildItem '${PLACE}' -ErrorAction SilentlyContinue | ForEach-Object Name)
-  @{ entries = $entries; links = $links; scheme = "$scheme"; login = "$login"; version = "$version"; runs = $runs; files = $files } | ConvertTo-Json -Compress`));
+  $notes = @('AppUserModelId\\com.zekktris.desktop', 'CLSID\\{3369E107-DF65-5012-8B34-87CBA3254D9A}' | Where-Object { Test-Path "HKCU:\\Software\\Classes\\$_" })
+  @{ entries = $entries; links = $links; scheme = "$scheme"; login = "$login"; version = "$version"; runs = $runs; files = $files; notes = $notes } | ConvertTo-Json -Compress`));
 
 /** One app called Zekktris, and it is this one. */
 function only(is, version) {
@@ -152,17 +153,24 @@ async function clickOnNews() {
   await until('the page hears it', () => went.slice(before).includes('/clicked'));
 }
 
-/** For now: what becomes of a notification that nobody has clicked when the app is quit? */
-async function leftOver(name) {
+const OTHER = '{5b1c6b7e-3f0e-4c55-9d52-6f3c1a0b7e11}';
+const link = (what, ...more) => powershell(`& '${import.meta.dirname}\\link.ps1' ${what} "$([Environment]::GetFolderPath('Programs'))\\Zekktris.lnk" ${more.map((one) => `'${one}'`).join(' ')}`);
+/** For now: what becomes of a notification of today's app that nobody has clicked when the app is quit? */
+async function leftOver() {
   const count = () => powershell(`[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
     try { @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('com.zekktris.desktop')).Count } catch { "no answer: $($_.Exception.Message)" }; exit 0`);
   const says = [`before ${count()}`];
   write();
-  await until('it is shown', () => there('notification', '^Sam$'));
+  await hand('find', 'notification', '^Sam$');
   says.push(`shown ${count()}`);
-  // By then it has gone into the list.
-  await wait(9_000);
-  says.push(`a while later ${count()}`);
+  await until('it is in the list', async () => !(await there('notification', '^Sam$')), 30_000);
+  says.push(`gone from the screen ${count()}`);
+  await hand('news');
+  await wait(2_500);
+  screen('left by the app of today while it runs');
+  says.push(`in the list while it runs: ${(await there('(ction|ification) [Cc]enter', '^Sam')) ?? 'nothing'}`);
+  keys('{ESC}');
+  await wait(1_000);
   const ICON = '^Zekktris(?! -)';
   let window = TASKBAR;
   if (!(await there(window, ICON))) {
@@ -171,29 +179,20 @@ async function leftOver(name) {
   }
   await wait(500);
   await hand('click', window, ICON, 'right');
-  await wait(1_000);
-  await hand('click', '^#32768', '^Quit$');
+  await wait(1_500);
+  keys('{UP}{ENTER}');
   await until('it has ended', () => !known().runs.length, 20_000);
+  await wait(2_000);
   says.push(`after "Quit" ${count()}`);
-  await wait(3_000);
-  says.push(`and three seconds later ${count()}`);
-  powershell(`Add-Type -Namespace Keys -Name User -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte code, uint how, IntPtr more);'
-    $letter = if ([Environment]::OSVersion.Version.Build -ge 22000) { 0x4e } else { 0x41 }
-    foreach ($key in @(0x5b, 0), @($letter, 0), @($letter, 2), @(0x5b, 2)) { [Keys.User]::keybd_event($key[0], 0, $key[1], [IntPtr]::Zero); Start-Sleep -Milliseconds 80 }`);
-  await wait(3_000);
-  screen(`left over ${name}`);
-  const clicked = await hand('click', 'otification|ction center', '^Sam', '-Seconds', '3').then(() => 'clicked', () => 'nothing to click');
+  await hand('news');
+  await wait(2_500);
+  screen('left by the app of today');
+  const clicked = await hand('click', '(ction|ification) [Cc]enter', '^Sam', '-Seconds', '3').then(() => 'clicked', () => 'nothing to click');
   await wait(7_000);
-  screen(`left over ${name} after a click`);
+  screen('left by the app of today after a click');
   says.push(`${clicked}: runs ${JSON.stringify(known().runs)}, in the list ${count()}`);
   keys('{ESC}');
-  console.log(`LEFT OVER, ${name}: ${says.join('; ')}`);
-  if (known().runs.length) return;
-  const next = opened();
-  start();
-  await next;
-  await wait(3_000);
-  console.log(`LEFT OVER, ${name}: after the next start ${count()}`);
+  console.log(`LEFT BY TODAY'S APP: ${says.join('; ')}`);
 }
 
 const step = (name, run) => test(name, { timeout: 400_000 }, async () => {
@@ -266,7 +265,16 @@ step('somebody has the app of today, and is signed in', async () => {
   assert.deepEqual(is.size, [1000, 600, 1]);
   await beDisturbed();
   await clickOnNews();
-  await leftOver('the app of today').catch((why) => console.log(`LEFT OVER failed: ${why.stack}`));
+  await leftOver().catch((why) => console.log(`LEFT failed: ${why.stack}`));
+  if (!known().runs.length) {
+    const next = opened();
+    start();
+    await next;
+    await wait(3_000);
+  }
+  console.log(`LINK of today's app: ${link('get')}`);
+  console.log(`LINK as of a newer Electron: ${link('set', OTHER)}`);
+  powershell(`New-Item 'HKCU:\\Software\\Classes\\CLSID\\${OTHER}\\LocalServer32' -Force -Value '${PROGRAM}' | Out-Null`);
 });
 
 step('they open the new installer while the old app runs', async () => {
@@ -283,6 +291,7 @@ step('they open the new installer while the old app runs', async () => {
   assert.equal(known().scheme, `"${PROGRAM}" "%1"`);
   assert.match(logged(), /sign-in yes, settings yes/);
   assert.equal(JSON.parse(readFileSync(`${DATA}\\zekktris-desktop.json`, 'utf8')).windowBounds.width, 1000);
+  console.log(`LINK after our installer: ${link('get')}`);
 });
 
 step('a link and a second start lead to the one that runs', async () => {
@@ -295,9 +304,9 @@ step('a link and a second start lead to the one that runs', async () => {
   assert.equal(known().runs.length, 1, 'still one');
 });
 
+const inFront = async () => (await hand('front')) === powershell('(Get-Process Zekktris).Id');
+
 step('it was closed, somebody writes, and a click on the notification leads back', async () => {
-  const program = powershell('(Get-Process Zekktris).Id');
-  const inFront = async () => (await hand('front')) === program;
   // Its button to close. Only the icon beside the clock is left then.
   await hand('press', 40 + 1000 - 23, 40 + 16);
   await until('it is closed', async () => !(await inFront()));
@@ -305,7 +314,23 @@ step('it was closed, somebody writes, and a click on the notification leads back
   await until('it is back', inFront);
   await wait(1_000);
   screen('after a click on a notification');
-  await leftOver('the new app').catch((why) => console.log(`LEFT OVER failed: ${why.stack}`));
+});
+
+step('somebody has written, the app was quit, and a click in the list of notifications starts it', async () => {
+  write();
+  await hand('find', 'notification', '^Sam$');
+  // It goes into the list after it was on the screen for a while.
+  await until('it is in the list', async () => !(await there('notification', '^Sam$')), 30_000);
+  await hand('leave');
+  await until('it has ended', () => !known().runs.length);
+  const next = opened();
+  next.catch(() => {});
+  await hand('news');
+  await hand('click', '(ction|ification) [Cc]enter', '^Sam');
+  signedIn(await next, OURS);
+  await until('it is in front', inFront);
+  await wait(1_000);
+  screen('started by a click on a notification');
 });
 
 step('the menu beside the clock', async () => {
@@ -379,6 +404,7 @@ step('the app of today takes its place again', async () => {
   signedIn(await next, TODAYS);
   await wait(1_500);
   screen('the app of today is back');
+  assert.deepEqual(known().notes, [], 'nothing of the new one is in its way');
   await clickOnNews();
 });
 
@@ -400,7 +426,7 @@ step('taken off, nothing is left but what somebody has stored', async () => {
   await install(`${PLACE}\\Uninstall Zekktris.exe`, '/S');
   await until('it is gone', () => !existsSync(PLACE), 60_000);
   const is = known();
-  assert.deepEqual([is.entries, is.links, is.scheme, is.login, is.runs], [[], [], '', '', []]);
+  assert.deepEqual([is.entries, is.links, is.scheme, is.login, is.runs, is.notes], [[], [], '', '', [], []]);
   assert.ok(existsSync(DATA) && existsSync(OLD_DATA));
 });
 

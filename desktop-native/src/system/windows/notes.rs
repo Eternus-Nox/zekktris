@@ -5,7 +5,7 @@ use super::{data_folder, id, registry};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::{ffi::c_void, fs, thread};
+use std::{env, ffi::c_void, fs, thread};
 use url::{Url, form_urlencoded};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
@@ -88,14 +88,18 @@ fn carry_out(orders: &mpsc::Receiver<Order>, clicked: &Clicked) {
     }
 }
 
-/// Windows shows none of a program it doesn't know. Name and picture stand above each of them.
+/// Windows shows none of a program it doesn't know. Name and picture stand above each of them. One that nobody has clicked
+/// is still in its list when the app has ended, and a click on it starts the app again.
 fn introduce() {
     let picture = data_folder().join("icon.png");
     let _ = fs::write(&picture, BUILT_IN);
-    let key = format!(r"Software\Classes\AppUserModelId\{}", id());
+    let (key, class) = (format!(r"Software\Classes\AppUserModelId\{}", id()), format!("{{{:?}}}", class()));
     registry::write(&key, "DisplayName", "Zekktris");
     registry::write(&key, "IconUri", &picture.to_string_lossy());
-    registry::write(&key, "CustomActivator", &format!("{{{:?}}}", class()));
+    registry::write(&key, "CustomActivator", &class);
+    if let Ok(program) = env::current_exe() {
+        registry::write(&format!(r"Software\Classes\CLSID\{class}\LocalServer32"), "", &format!("\"{}\"", program.display()));
+    }
 }
 
 // ── Clicks ──

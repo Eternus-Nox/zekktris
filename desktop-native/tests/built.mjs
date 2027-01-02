@@ -205,6 +205,16 @@ app('the button in the taskbar opens the window too', async (app) => {
   await until('it is back', () => inFront(app));
 });
 
+app('the log opens in the editor of Windows', async () => {
+  await hand('click', await icon(), ICON, 'right');
+  await hand('click', MENU, '^Change server');
+  await hand('click', OWN, '^Open the log$');
+  await hand('find', '^Notepad', 'log');
+  await wait(500);
+  screen('the log');
+  powershell('Stop-Process -Name notepad; exit 0');
+});
+
 // ── Notifications ──
 
 const NOTE = 'notification';
