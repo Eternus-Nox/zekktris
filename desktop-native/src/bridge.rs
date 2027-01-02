@@ -15,6 +15,8 @@ pub enum Ask {
     TakeBack(String),
     /// A call begins or ends.
     Call(bool),
+    /// Somebody begins to choose what to share, or has done so.
+    Picks(bool),
     /// The window in which somebody chooses a server.
     Servers,
     /// Whether the window can be seen right now.
@@ -85,6 +87,7 @@ pub fn asked(text: &str, from: &Sender, server: &str) -> Option<Ask> {
         }),
         "takeBack" => Ask::TakeBack(key(&message["key"])?),
         "call" => Ask::Call(message["on"].as_bool()?),
+        "picks" => Ask::Picks(message["on"].as_bool()?),
         "servers" => Ask::Servers,
         "onScreen" => Ask::OnScreen,
         "idle" => Ask::Idle,
@@ -189,6 +192,8 @@ pub struct Engine {
     pub missing: &'static [&'static str],
     /// Without https it allows no calls and no encryption.
     pub plain_http_for_text_only: bool,
+    /// With a screen or a window it can share what that one plays. In its own picker somebody chooses both.
+    pub shares_sound: bool,
 }
 
 /// For an engine whose own menu for the right mouse button can't be changed from outside the page.
@@ -200,6 +205,7 @@ pub fn start_script(server: &str, engine: &Engine) -> String {
         "origin": server,
         "server": { "url": server, "host": server::host(server), "isDefault": server == server::DEFAULT },
         "missing": engine.missing,
+        "sharesSound": engine.shares_sound,
     });
     format!("({})({app}, {});", include_str!("page.js"), engine.send)
 }
@@ -264,6 +270,7 @@ mod tests {
         send: "(text) => window.send(text)",
         missing: &["PublicKeyCredential"],
         plain_http_for_text_only: true,
+        shares_sound: false,
     };
 
     fn from_server(text: &str) -> Option<Ask> {
@@ -271,9 +278,10 @@ mod tests {
     }
 
     #[test]
-    fn the_website_can_ask_for_seven_things() {
+    fn the_website_can_ask_for_eight_things() {
         assert_eq!(from_server(r#"{"ask":"call","on":true}"#), Some(Ask::Call(true)));
         assert_eq!(from_server(r#"{"ask":"call","on":false}"#), Some(Ask::Call(false)));
+        assert_eq!(from_server(r#"{"ask":"picks","on":true}"#), Some(Ask::Picks(true)));
         assert_eq!(from_server(r#"{"ask":"servers"}"#), Some(Ask::Servers));
         assert_eq!(from_server(r#"{"ask":"onScreen"}"#), Some(Ask::OnScreen));
         assert_eq!(from_server(r#"{"ask":"idle"}"#), Some(Ask::Idle));
@@ -337,6 +345,7 @@ mod tests {
             r#"{"ask":"connect","address":"evil.test"}"#,
             r#"{"ask":"call"}"#,
             r#"{"ask":"call","on":"yes"}"#,
+            r#"{"ask":"picks"}"#,
             r#"{"ask":1}"#,
             r#"["call"]"#,
             r#"{"ask":"servers""#,

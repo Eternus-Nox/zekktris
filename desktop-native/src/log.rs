@@ -4,6 +4,7 @@
 use crate::app::{Computer, Do, Event, FromPage, Step};
 use crate::bridge::{ServerAsk, Word};
 use crate::downloads;
+use crate::update::when;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io, io::Write, panic, sync::Mutex};
@@ -110,6 +111,19 @@ pub fn event(event: &Event) -> Option<String> {
         Event::Computer(Computer::Asleep) => "the computer or its screen sleeps",
         Event::Computer(Computer::Awake(_)) => "the computer is awake",
         Event::Page(page) => return from_page(page),
+        Event::Update(update) => return from_update(update),
+        _ => return None,
+    };
+    Some(words.to_owned())
+}
+
+/// Why a newer version didn't come or couldn't take over, `program.rs` says itself: the event doesn't know it.
+fn from_update(event: &when::Event) -> Option<String> {
+    let words = match event {
+        when::Event::Found(Ok(Some(offer))) => return Some(format!("there is version {}", offer.version)),
+        when::Event::Found(Ok(None)) => "there is no newer version",
+        when::Event::Found(Err(why)) => return Some(format!("no word about a newer version: {why}")),
+        when::Event::Fetched(true) => "the newer version is here",
         _ => return None,
     };
     Some(words.to_owned())
@@ -123,6 +137,7 @@ fn from_page(page: &FromPage) -> Option<String> {
         FromPage::Silent(true) => "the page doesn't answer",
         FromPage::Silent(false) => "the page answers again",
         FromPage::Ended => "the page's process is gone",
+        FromPage::NewEngine => "there is a newer engine",
         FromPage::Download { step: Step::Ends(state), .. } if *state != downloads::State::Progressing => {
             return Some(format!("a download: {state:?}"));
         }
@@ -139,7 +154,8 @@ pub fn order(order: &Do) -> Option<&'static str> {
         Do::Tell(Word::OnScreen { is: true, now: false }) => "somebody can see the window",
         Do::Tell(Word::OnScreen { is: false, now: false }) => "nobody can see the window",
         Do::EndPage => "the page hangs and is loaded again",
-        Do::StartAgain => "starts again",
+        Do::Take(_) => "the newer version takes over",
+        Do::StartAgain { .. } => "starts again",
         Do::Quit => "ends",
         _ => return None,
     })

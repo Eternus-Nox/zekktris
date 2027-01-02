@@ -1,9 +1,17 @@
-//! Windows. Everything here belongs to the main thread, except `get` and `Door`.
+//! Windows. Everything here belongs to the main thread, except `get`, `fetch` and `Door`. What fills a file of its own
+//! lies in the folder with the same name.
 
-mod later;
+mod computer;
+mod login;
+mod notes;
+mod pictures;
+mod registry;
+mod taskbar;
+mod tray;
+mod update;
 
 use super::split;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, c_void};
 use std::fs::{self, File};
@@ -20,10 +28,12 @@ use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event_loop::EventLoop;
 use tao::monitor::MonitorHandle;
 use tao::platform::windows::{IconExtWindows, MonitorHandleExtWindows, WindowExtWindows};
-use tao::window::{Icon, Window};
+use tao::window::{Icon, Theme, Window};
 use url::Url;
+use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
 use webview2_com::take_pwstr;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, ReadFile, SECURITY_IDENTIFICATION};
@@ -43,12 +53,19 @@ use windows::Win32::UI::Shell::{
     SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
-pub use later::*;
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use zekktris_desktop::app::Start;
 use zekktris_desktop::config::{Colour, Point, Screen, Size};
+use zekktris_desktop::menu::Choice;
 use zekktris_desktop::once::{self, LONGEST, PATIENCE};
-use zekktris_desktop::server::{NoReply, Reply};
+use zekktris_desktop::server::{LONGEST_REPLY, NoReply, Reply};
+
+pub use computer::{read_computer, stay_awake, watch_computer};
+pub use login::{start_at_login, started_at_login, starts_at_login};
+pub use notes::Notes;
+pub use taskbar::{ask_for_a_look, show_icons, show_unread};
+pub use tray::Tray;
+pub use update::{fetch, take, tidy};
 
 /// The id Windows knows this program by. Everything that is stored lies under it. Only a finished build has the real
 /// one: nobody's real settings are touched by accident.
@@ -66,25 +83,56 @@ pub fn data_folder() -> PathBuf {
     folder
 }
 
+type Procedure = extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+/// A window that is never seen, for messages. They reach the main thread whatever it does, also while somebody moves the
+/// real window. One without a parent hears what Windows tells everybody, too.
+fn hidden_window(name: PCWSTR, parent: Option<HWND>, procedure: Procedure) -> HWND {
+    // SAFETY: `procedure` takes what every window's procedure takes, and both names live until the calls are over.
+    let window = unsafe {
+        let program = GetModuleHandleW(None).unwrap_or_default().into();
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: program, lpszClassName: name, ..Default::default() });
+        CreateWindowExW(WINDOW_EX_STYLE(0), name, None, WS_POPUP, 0, 0, 0, 0, parent, None, Some(program), None)
+    };
+    window.unwrap_or_default()
+}
+
 /// Hands an address to the browser or the mail program. `trust::outside` has looked at it.
 pub fn open_outside(address: &str) {
+    open(HSTRING::from(address));
+}
+
+/// In the program for files of this kind.
+pub fn open_file(file: &Path) {
+    open(HSTRING::from(file));
+}
+
+fn open(what: HSTRING) {
     if cfg!(feature = "stand-in") {
         return;
     }
-    let address = HSTRING::from(address);
-    // It waits for the browser, and that may take its time.
+    // It waits for the other program, and that may take its time.
     thread::spawn(move || {
         // SAFETY: both texts live until the call is over.
-        with_com(|| unsafe { ShellExecuteW(None, w!("open"), &address, None, None, SW_SHOWNORMAL) });
+        with_com(|| unsafe { ShellExecuteW(None, w!("open"), &what, None, None, SW_SHOWNORMAL) });
     });
 }
 
+/// The system and the engine, for the log. Windows 11 begins with the build 22000.
+pub fn about() -> String {
+    let build = registry::text(registry::HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber");
+    let mut engine = PWSTR::null();
+    // SAFETY: a text that is made there and given back by `take_pwstr`.
+    let engine = unsafe { GetAvailableCoreWebView2BrowserVersionString(None, &mut engine) }.map(|()| take_pwstr(engine));
+    format!("Windows build {}, WebView2 {}", build.unwrap_or_default(), engine.unwrap_or_default())
+}
+
 /// Starts the program once more. The new one waits until this one is gone (`once.rs`).
-pub fn start_again() -> io::Result<()> {
+pub fn start_again(given: &[&str]) -> io::Result<()> {
     if cfg!(feature = "stand-in") {
         return Ok(());
     }
-    Command::new(env::current_exe()?).arg(crate::AGAIN).spawn().map(drop)
+    Command::new(env::current_exe()?).args(given).spawn().map(drop)
 }
 
 /// Without one there is no way to show anything in the window either.
@@ -111,13 +159,32 @@ pub fn handle(window: &Window) -> HWND {
     HWND(window.hwnd() as *mut c_void)
 }
 
-/// The icon for the title bar and the one for the taskbar. Without them Windows shows a blank sheet.
-pub fn dress(window: &Window, _: Colour) {
+/// Windows has no menu bar for all programs. The window of this one has none either: its keys do what stands there.
+pub fn menu_bar(_: impl Fn(Choice) + 'static) {}
+
+/// The colour of its bar, and the icons: without them Windows shows a blank sheet. The website brings its own later.
+pub fn dress(window: &Window, bar: Colour) {
     let dots = |size: f64| (size * window.scale_factor()) as u32;
     // Number 1 in the exe: build.rs.
     let icon = |size| Icon::from_resource(1, Some(PhysicalSize::new(dots(size), dots(size)))).ok();
     window.set_window_icon(icon(16.0));
     window.set_taskbar_icon(icon(32.0));
+    colour_the_bar(window, bar);
+}
+
+/// Windows 11 takes any colour. Windows 10 doesn't know it, and its bar is at least dark, as all themes of the website are.
+pub fn colour_the_bar(window: &Window, Colour(red, green, blue): Colour) {
+    window.set_theme(Some(Theme::Dark));
+    let colour = COLORREF(u32::from_le_bytes([red, green, blue, 0]));
+    // SAFETY: hands over one number.
+    let _ = unsafe { DwmSetWindowAttribute(handle(window), DWMWA_CAPTION_COLOR, (&raw const colour).cast(), size_of_val(&colour) as u32) };
+}
+
+/// While somebody chooses what to share, the browser takes a picture of every window again and again, and closes that
+/// list only when the last one is done. A window of this program is done only when the browser helps to paint it, so
+/// both could wait for each other, for ever.
+pub fn leave_out(window: &Window, is: bool) {
+    window.set_content_protection(is);
 }
 
 /// Brings a window that is shown to the front, and the keyboard to it. Windows allows it to whoever was used last, and
@@ -188,9 +255,6 @@ pub fn inner_size(window: &Window) -> Size {
     Size { width: size.width, height: size.height }
 }
 
-/// Windows has no number for a program's button in the taskbar. It comes with the icon beside the clock.
-pub fn show_unread(_: &Window, _: u32) {}
-
 // ── Questions and files ──
 //
 // Each waits for a person, so each runs on a thread of its own. A dialog that waits inside tao's event handler, or
@@ -201,7 +265,8 @@ type Waiting = HashMap<usize, Box<dyn FnOnce()>>;
 
 thread_local! {
     static WAITING: RefCell<Waiting> = RefCell::default();
-    static BELL: OnceCell<isize> = const { OnceCell::new() };
+    /// Under it nothing of what Windows tells everybody arrives: nobody but `aside` rings.
+    static BELL: HWND = hidden_window(w!("ZekktrisBell"), Some(HWND_MESSAGE), ring);
 }
 
 /// Runs `work` on a thread of its own and hands the answer to `done` on this one, which has to be the main thread.
@@ -213,7 +278,7 @@ pub fn aside<A: Send + 'static>(work: impl FnOnce() -> A + Send + 'static, done:
         let _ = answer.try_recv().map(done);
     };
     WAITING.with_borrow_mut(|all| all.insert(id, Box::new(answered)));
-    let bell = BELL.with(|bell| *bell.get_or_init(new_bell));
+    let bell = BELL.with(|bell| bell.0 as isize);
     thread::spawn(move || {
         let _ = send.send(work());
         // SAFETY: the window lives as long as the program, and the message holds nothing but a number.
@@ -221,32 +286,22 @@ pub fn aside<A: Send + 'static>(work: impl FnOnce() -> A + Send + 'static, done:
     });
 }
 
+/// How often nobody waited for the questions of a page any more (`end_question`).
+static ENDED: AtomicUsize = AtomicUsize::new(0);
+
 /// For a dialog. A second one waits until the first is closed: Windows would show both, and give the window back to the
-/// person while one of them still waits.
-fn in_turn<A: Send + 'static>(show: impl FnOnce() -> A + Send + 'static, done: impl FnOnce(A) + 'static) {
+/// person while one of them still waits. If its page is gone by then it doesn't come at all, and the answer is "no".
+fn in_turn<A: Default + Send + 'static>(show: impl FnOnce() -> A + Send + 'static, done: impl FnOnce(A) + 'static) {
     static TURN: Mutex<()> = Mutex::new(());
+    let ended = ENDED.load(Ordering::SeqCst);
     let show = move || {
         let _turn = TURN.lock();
-        show()
+        if ENDED.load(Ordering::SeqCst) == ended { show() } else { A::default() }
     };
     aside(show, done);
 }
 
 const RING: u32 = WM_APP;
-
-/// A window that is never seen. Messages to it reach the main thread whatever it does, also while somebody moves the
-/// real window.
-fn new_bell() -> isize {
-    // SAFETY: `ring` takes what every window's procedure takes, and the names live forever.
-    let bell = unsafe {
-        let program = GetModuleHandleW(None).unwrap_or_default().into();
-        let class = WNDCLASSW { lpfnWndProc: Some(ring), hInstance: program, lpszClassName: w!("ZekktrisBell"), ..Default::default() };
-        RegisterClassW(&class);
-        let (none, at) = (WINDOW_STYLE(0), 0);
-        CreateWindowExW(WINDOW_EX_STYLE(0), class.lpszClassName, None, none, at, at, at, at, Some(HWND_MESSAGE), None, Some(program), None)
-    };
-    bell.map_or(0, |bell| bell.0 as isize)
-}
 
 extern "system" fn ring(window: HWND, message: u32, id: WPARAM, more: LPARAM) -> LRESULT {
     if message != RING {
@@ -297,12 +352,17 @@ fn question(window: HWND, text: &str, buttons: TASKDIALOG_COMMON_BUTTON_FLAGS, d
     in_turn(show, done);
 }
 
-/// Takes away the question or the dialog that hangs on the window. Its answer is "no".
+/// Takes away the question or the dialog that hangs on the window, and those that wait for it. The answer is "no".
 pub fn end_question(window: HWND) {
+    ENDED.fetch_add(1, Ordering::SeqCst);
     if let Some(dialog) = dialog_on(window) {
-        // SAFETY: as if somebody had closed it. If it is gone by now, nothing happens.
-        let _ = unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        close(dialog);
     }
+}
+
+fn close(dialog: HWND) -> bool {
+    // SAFETY: as if somebody had closed it. If it is gone by now, nothing happens.
+    unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
 fn dialog_on(window: HWND) -> Option<HWND> {
@@ -447,7 +507,10 @@ pub fn get(address: &str) -> Result<Reply, NoReply> {
     let address = address.to_owned();
     let (send, answer) = mpsc::channel();
     // WinHTTP has a limit for each step, and none for all of them together.
-    thread::spawn(move || drop(send.send(request(&address))));
+    thread::spawn(move || {
+        let reply = |request: &Web| Ok(Reply { address: last_address(request)?, status: status(request)?, body: body(request)? });
+        drop(send.send(asked(&address, reply)));
+    });
     answer.recv_timeout(Duration::from_secs(10)).unwrap_or(Err(NoReply::Unreachable))
 }
 
@@ -470,14 +533,15 @@ impl Drop for Web {
 /// WinHTTP has one error for everything that can be wrong with https. What exactly it is, it tells this during the call.
 unsafe extern "system" fn note_flaw(_: *mut c_void, flaw: usize, what: u32, about: *mut c_void, _: u32) {
     if what == WINHTTP_CALLBACK_STATUS_SECURE_FAILURE {
-        // SAFETY: the cell in `request`, which waits for this, and a number that is there during the call.
+        // SAFETY: the cell in `asked`, which waits for this, and a number that is there during the call.
         unsafe { (*(flaw as *const Cell<u32>)).set(*about.cast()) };
     }
 }
 
-fn request(address: &str) -> Result<Reply, NoReply> {
+/// Asks an address, and lets `read` take what it needs of the answer.
+fn asked<T>(address: &str, read: impl FnOnce(&Web) -> windows::core::Result<T>) -> Result<T, NoReply> {
     let flaw = Cell::new(0);
-    ask_web(address, &flaw).map_err(|_| match flaw.get() {
+    ask_web(address, &flaw, read).map_err(|_| match flaw.get() {
         0 => NoReply::Unreachable,
         // It doesn't get as far as a certificate.
         flaw if flaw & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR != 0 => NoReply::NotHttps,
@@ -485,10 +549,7 @@ fn request(address: &str) -> Result<Reply, NoReply> {
     })
 }
 
-/// More than this no server says about itself.
-const LONGEST_REPLY: usize = 100_000;
-
-fn ask_web(address: &str, flaw: &Cell<u32>) -> windows::core::Result<Reply> {
+fn ask_web<T>(address: &str, flaw: &Cell<u32>, read: impl FnOnce(&Web) -> windows::core::Result<T>) -> windows::core::Result<T> {
     let url = Url::parse(address).map_err(|_| E_INVALIDARG)?;
     let host = HSTRING::from(url.host_str().unwrap_or_default());
     let path = HSTRING::from(&url[url::Position::BeforePath..url::Position::AfterQuery]);
@@ -508,7 +569,7 @@ fn ask_web(address: &str, flaw: &Cell<u32>) -> windows::core::Result<Reply> {
         WinHttpSetStatusCallback(request.0, Some(note_flaw), WINHTTP_CALLBACK_FLAG_SECURE_FAILURE, 0);
         WinHttpSendRequest(request.0, None, None, 0, 0, ptr::from_ref(flaw) as usize)?;
         WinHttpReceiveResponse(request.0, ptr::null_mut())?;
-        Ok(Reply { address: last_address(&request)?, status: status(&request)?, body: body(&request)? })
+        read(&request)
     }
 }
 
@@ -531,17 +592,26 @@ fn status(request: &Web) -> windows::core::Result<u16> {
 
 fn body(request: &Web) -> windows::core::Result<String> {
     let mut all = vec![];
-    let mut part = [0_u8; 4_096];
-    while all.len() < LONGEST_REPLY {
+    parts(request, |part| {
+        all.extend_from_slice(part);
+        all.len() < LONGEST_REPLY
+    })?;
+    Ok(String::from_utf8_lossy(&all).into_owned())
+}
+
+/// Hands on what comes, piece by piece, for as long as `take` wants more. Whether it came to the end.
+fn parts(request: &Web, mut take: impl FnMut(&[u8]) -> bool) -> windows::core::Result<bool> {
+    let mut part = [0_u8; 16_384];
+    loop {
         let mut got = 0;
         // SAFETY: writes into `part`, which is as long as it says.
         unsafe { WinHttpReadData(request.0, part.as_mut_ptr().cast(), part.len() as u32, &mut got)? };
-        if got == 0 {
-            break;
+        match &part[..got as usize] {
+            [] => return Ok(true),
+            part if !take(part) => return Ok(false),
+            _ => {}
         }
-        all.extend_from_slice(&part[..got as usize]);
     }
-    Ok(String::from_utf8_lossy(&all).into_owned())
 }
 
 // ── For tests only ──
@@ -611,7 +681,10 @@ pub mod stand_in {
         match key {
             "Ctrl" => VK_CONTROL,
             "Alt" => VK_MENU,
+            "Shift" => VK_SHIFT,
             "Esc" => VK_ESCAPE,
+            "Enter" => VK_RETURN,
+            "Down" => VK_DOWN,
             "Plus" => VK_OEM_PLUS,
             "Minus" => VK_OEM_MINUS,
             letter if letter.len() == 1 => VIRTUAL_KEY(letter.to_ascii_uppercase().as_bytes()[0].into()),
@@ -667,9 +740,8 @@ pub mod stand_in {
 
     /// Takes back the dialog for files, as somebody who presses Esc.
     pub fn cancel_panel(window: &Window) -> bool {
-        let there = dialog_on(handle(window)).is_some();
-        end_question(handle(window));
-        there
+        let dialog = dialog_on(handle(window));
+        dialog.is_some_and(|dialog| close(dialog))
     }
 
     /// Waits for the browser's own dialog for files and fills it in. `None`: they close it again.
@@ -684,7 +756,7 @@ pub mod stand_in {
                 // The dialog fills itself in the first moments, and would take the name back.
                 thread::sleep(Duration::from_millis(500));
                 match &names {
-                    None => return end_question(window),
+                    None => drop(close(dialog)),
                     Some(names) => drop(write_in(dialog, names) && ["&Open", "Open"].iter().any(|title| press_in(dialog, title))),
                 }
                 return;

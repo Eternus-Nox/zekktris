@@ -1,7 +1,7 @@
 // The app, driven by a script: `const app = start()`. On the Mac it is the one from tests/build.sh, on Windows the one from
 // `cargo build --features stand-in`.
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 export const WINDOWS = process.platform === 'win32';
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 export const PROGRAM = here(WINDOWS ? '../target/debug/zekktris-desktop.exe' : '../target/Test.app/Contents/MacOS/zekktris-desktop');
-const FOLDER = `${WINDOWS ? process.env.LOCALAPPDATA : `${homedir()}/Library/Application Support`}/test.zekktris.desktop`;
+const ID = process.env.ZK_TEST_ID ?? 'test.zekktris.desktop';
+const FOLDER = `${WINDOWS ? process.env.LOCALAPPDATA : `${homedir()}/Library/Application Support`}/${ID}`;
 const SETTINGS = `${FOLDER}/zekktris-desktop.json`;
 // The app works without the keychain. If WebKit still wanted to use it, macOS would ask whoever sits at this Mac.
 const WITHOUT_KEYCHAIN = '(version 1)(allow default)(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))';
@@ -32,6 +33,8 @@ export function settings(of) {
 }
 export const written = () => JSON.parse(readFileSync(SETTINGS, 'utf8'));
 export const logged = () => readFileSync(`${FOLDER}/log.txt`, 'utf8');
+/** Whether the app has stored this. */
+export const stored = (name) => existsSync(`${FOLDER}/${name}`);
 /**
  * On Windows the browser lets go of its files a moment after the app has ended. Not with the retries of `rmSync`: they
  * hold up everything here, also the made-up servers, and the browser kept its files for as long as they went on.
@@ -45,9 +48,12 @@ export function screen(name) {
   execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('screen.ps1'), file]);
 }
 
-export function start(...given) {
-  const [command, ...before] = WINDOWS ? [PROGRAM] : ['/usr/bin/sandbox-exec', '-p', WITHOUT_KEYCHAIN, PROGRAM];
-  const program = spawn(command, [...before, ...given], { stdio: ['pipe', 'pipe', 'pipe'] });
+export const start = (...given) => startAt(PROGRAM, given);
+
+/** `free`: without the sandbox. Only for pages that store no keys, because then the keychain can be reached. */
+export function startAt(path, given, { env = {}, free = WINDOWS } = {}) {
+  const [command, ...before] = free ? [path] : ['/usr/bin/sandbox-exec', '-p', WITHOUT_KEYCHAIN, path];
+  const program = spawn(command, [...before, ...given], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } });
   const waiting = new Map();
   const app = { program, orders: [], complaints: '', ended: false };
   let last = 0;

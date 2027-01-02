@@ -1,8 +1,8 @@
 # The desktop app in Rust
 
 A window around the website of one Zekktris server. The system's own web view shows it: WebKit on the Mac, WebView2 on
-Windows. It is going to take the place of the Electron app in `desktop`. So far nobody has it, and Windows still lacks what
-stands in `src/system/windows/later.rs`.
+Windows. It is going to take the place of the Electron app in `desktop`. So far nobody has it, and for Windows there is no
+installer yet.
 
 ## How it works
 
@@ -46,10 +46,11 @@ cargo test                         # the rules
 node --test tests/page.test.mjs    # the script in the page
 bash tests/build.sh                # makes target/Test.app. On Windows: cargo build --features stand-in
 node --test tests/window.mjs       # the real window, with a made-up server behind it
-node --test tests/around.mjs       # Mac only: menus, tray, icons, notifications, copying, the log
+node --test tests/around.mjs       # menus, tray, icons, notifications, copying, the log
+node --test tests/update.mjs       # Mac only: a whole update. One version fetches the next, and that one runs
 ```
 
-The last two use the same app, so one after the other.
+The last three use the same app, so one after the other.
 
 The tests drive the app through a door (`src/stand_in.rs`) that is in no other build. Microphone, camera and screen are
 made up, and what it would open in the browser is only written down. On the Mac nobody notices it: its window is as small
@@ -57,7 +58,8 @@ as a stamp and nearly invisible, it makes no sound, it has a clipboard of its ow
 Windows the window is real, and the tests move the mouse and press keys. They are meant for a computer that does nothing
 else. `ZK_SEEN=/path/of/a/folder` in front keeps pictures of what was seen: look at them when you change how something looks.
 
-`tests/windows.mjs` is for what only Windows has, and `tests/built.mjs` tries the app there as people get it.
+`tests/windows.mjs` is for what only Windows has. `tests/built.mjs` tries the app there as people get it: with a mouse that
+looks for its icon beside the clock, clicks on a real notification, and locks the computer in the end.
 
 `tests/call.mjs` is an encrypted call between the app and Chrome. It needs a Zekktris server with calls and two people on
 it. Its first lines say what it wants to know. `tests/whole.mjs` sets up such a server for as long as the test runs.
@@ -70,16 +72,32 @@ Pictures of the screen are kept with the run.
 On the Mac:
 
 ```bash
-RUSTFLAGS="--remap-path-prefix=$HOME=home" cargo build --release
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+bash pack/mac/pack.sh
 ```
 
-Without the first part the program would hold the name of your home folder. `pack/mac/Info.plist` belongs to the real app.
-There is no script yet that makes an app for people of the two; `tests/build.sh` shows the steps. Never change the id
-`com.zekktris.desktop`: everybody's sign-in is stored under it.
+This makes `target/mac/Zekktris-<version>.dmg` for people and a zip for updates, one app for both kinds of Mac. It is
+for a try on the same Mac only: for anybody else it has to be signed with a "Developer ID" certificate and seen by
+Apple. The script does both when it is told the names; its first lines say how. Never change the id
+`com.zekktris.desktop` in `pack/mac/Info.plist`: everybody's sign-in is stored under it.
 
 On Windows `cargo build --release` is enough: `build.rs` puts the icon, the name and the version into the exe. Don't set
 `RUSTFLAGS` there. It would take the place of `.cargo/config.toml`, and then the exe asks for a part of Visual Studio that
 many computers don't have.
+
+## A newer version
+
+The app finds newer versions of itself beside its download (`src/update`). It asks a few seconds after its start and then
+every six hours, fetches what is new, and waits for a good moment: somebody agrees, the app has been out of use for an
+hour, or it starts anew. A newer version counts only if it is signed with a key of ours. Its public half stands in
+`Source::ours`. **There is none yet, so no app updates itself so far.** On the Mac the app also starts the newer one once
+with `--works`, to see that it can run there, before it lets it take its place.
+
+Windows brings a newer web view by itself, but a program that runs keeps the one it has. So the app starts again for that
+as well, after the same hour, and stays hidden.
+
+`examples/sign-feed.rs` makes the key and the signed file, `desktop.json`. The file says for how many of a hundred
+computers a version is, so that a fault meets a few people first, and `0` stops it for everybody.
 
 ## Good to know
 
@@ -89,7 +107,7 @@ many computers don't have.
   What keeps it going stands in `go_on_while_hidden` (`src/engine/webkit.rs`). Each line of it is needed, but without some
   of them it takes a minute until anything goes wrong.
 - **WebKit forgets what a website has stored** when nobody clicked in it on thirty days of use. Who only reads would be
-  signed out. So the app says once a day that the website is in use (`still_used`).
+  signed out. So the app says every hour that the website is in use (`still_used`).
 - **Notifications and starting at login** on the Mac need the packed app, and macOS talks to the person about both. So no
   test goes that far: try them by hand when you change `src/system/mac/notes.rs` or `start_at_login` in
   `src/system/mac.rs`.

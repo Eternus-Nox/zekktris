@@ -10,7 +10,7 @@ use tao::window::Window;
 use zekktris_desktop::bridge::{Icons, Png};
 
 /// The website's icon in its first colours, for as long as it hasn't drawn one.
-const BUILT_IN: &[u8] = include_bytes!("../../../pack/mac/tray.png");
+const BUILT_IN: &[u8] = include_bytes!("../../../pack/icon.png");
 
 /// As large as the others beside the clock.
 const TRAY: f64 = 18.0;

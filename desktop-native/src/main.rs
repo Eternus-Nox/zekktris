@@ -16,28 +16,40 @@ use tao::event::{Event as FromTao, StartCause, WindowEvent};
 use tao::event_loop::EventLoopBuilder;
 use zekktris_desktop::app::{Event, Start, State};
 use zekktris_desktop::config::Settings;
+use zekktris_desktop::update::{Version, kept::Kept};
 use zekktris_desktop::{log, once};
 
 const NAME: &str = "Zekktris";
 /// Given to a program that takes the place of another one: it waits until that one has ended.
 const AGAIN: &str = "--again";
+/// The same, when it is a newer version. Windows' installer gives this one alone.
+const UPDATED: &str = "--updated";
+/// Without showing the window, as at login.
+const HIDDEN: &str = "--hidden";
+/// The version before this one asks so whether it can run on this computer, before it makes room for it.
+const WORKS: &str = "--works";
 
 fn main() {
     #[cfg(feature = "stand-in")]
     stand_in::only_in_tests();
     let given: Vec<String> = env::args().skip(1).collect();
     let is_given = |what: &str| given.iter().any(|a| a == what);
+    if is_given(WORKS) {
+        return;
+    }
     let link = given.iter().find(|a| a.starts_with("zekktris:")).cloned();
-    let start = Start { hidden: is_given("--hidden"), link };
 
     let folder = system::data_folder();
-    let Some(mut place) = once::first::<system::Door>(&folder, is_given(AGAIN)) else {
+    let Some(mut place) = once::first::<system::Door>(&folder, is_given(AGAIN) || is_given(UPDATED)) else {
         // If the other one is just ending, nobody hears this any more.
-        let _ = once::hand_over::<system::Door>(&folder, start.link.as_deref());
+        let _ = once::hand_over::<system::Door>(&folder, link.as_deref());
         return;
     };
     log::begin(&folder);
     log::add(&format!("Zekktris {} starts: {}, {}", env!("CARGO_PKG_VERSION"), system::about(), env::consts::ARCH));
+    system::tidy();
+    let settings = Settings::load(&folder);
+    let start = if is_given(UPDATED) { settings.after_update.clone() } else { Start { hidden: is_given(HIDDEN), link } };
     let mut events = EventLoopBuilder::<Told>::with_user_event().build();
     system::prepare(&mut events, &start);
     let tell = events.create_proxy();
@@ -46,8 +58,16 @@ fn main() {
     #[cfg(feature = "stand-in")]
     stand_in::open_door(tell.clone());
 
-    let state = State::new(Settings::load(&folder), start);
-    let mut program = Program::new(state, folder, tell, is_given("--devtools"));
+    let mut state = State::new(settings, start);
+    #[cfg(not(feature = "stand-in"))]
+    let source = zekktris_desktop::update::Source::ours();
+    #[cfg(feature = "stand-in")]
+    let source = stand_in::source();
+    if !source.keys.is_empty() {
+        let own = Version::own();
+        state = state.with_updates(own, Kept::new(&folder).offer(&source, own));
+    }
+    let mut program = Program::new(state, folder, tell, source, is_given("--devtools"));
     events.run(move |event, target, flow| {
         // Nobody else may start for as long as this runs.
         let _ = &place;

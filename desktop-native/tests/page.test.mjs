@@ -6,12 +6,12 @@ import { readFileSync } from 'node:fs';
 const source = (name) => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8');
 const SCRIPT = source('page.js');
 const SERVER = { url: 'https://chat.example.com', host: 'chat.example.com', isDefault: false };
-const APP = { origin: SERVER.url, server: SERVER, missing: ['PublicKeyCredential'] };
+const APP = { origin: SERVER.url, server: SERVER, missing: ['PublicKeyCredential'], sharesSound: false };
 
 class PopStateEvent extends Event {}
 
 /** A page with the start script in it, and everything it sends to the program. */
-function open({ origin = SERVER.url, frame = false, colour, share } = {}) {
+function open({ origin = SERVER.url, frame = false, colour, share, app } = {}) {
   const window = Object.assign(new EventTarget(), { PublicKeyCredential: class {}, PushManager: class {} });
   window.top = frame ? {} : window;
   const visited = [];
@@ -24,7 +24,7 @@ function open({ origin = SERVER.url, frame = false, colour, share } = {}) {
   const script = Function(...names, `return (${SCRIPT})`)(
     window, document, { origin }, history, PopStateEvent, navigator, (text) => said.push(text),
   );
-  script(APP, (text) => sent.push(JSON.parse(text)));
+  script({ ...APP, ...app }, (text) => sent.push(JSON.parse(text)));
   // As bridge.rs writes it.
   const hear = (word, value) =>
     window.dispatchEvent(new CustomEvent('zekktris-desktop', { detail: { word, value } }));
@@ -186,6 +186,38 @@ test('a computer that lets nobody share says so, and a change of mind says nothi
   const { media, said } = open({ share: async (wishes) => ({ stream: wishes }) });
   assert.deepEqual([await media.getDisplayMedia({ video: true }), said], [{ stream: { video: true } }, []]);
   assert.equal(open().media, undefined);
+});
+
+test('the program knows for how long somebody chooses what to share', async () => {
+  const picks = (page) => page.sent.filter((it) => it.ask === 'picks').map((it) => it.on);
+  let choose;
+  const page = open({ share: () => new Promise((resolve, reject) => { choose = { resolve, reject }; }) });
+  for (const done of ['resolve', 'reject']) {
+    page.sent.length = 0;
+    const shares = page.media.getDisplayMedia({ video: true });
+    assert.deepEqual(picks(page), [true]);
+    choose[done](Object.assign(new Error('no'), { name: 'AbortError' }));
+    await shares.catch(() => {});
+    assert.deepEqual(picks(page), [true, false]);
+  }
+});
+
+test('the sound of a shared screen can be chosen, and the sound of the call stays out of it', async () => {
+  const wished = async (wishes, app = { sharesSound: true }) => {
+    let got;
+    await open({ app, share: async (wishes) => { got = wishes; } }).media.getDisplayMedia(wishes);
+    return got;
+  };
+  const sound = { systemAudio: 'include', windowAudio: 'window', audio: { restrictOwnAudio: true } };
+  // As the website asks: what it leaves open is there, without a value.
+  assert.deepEqual(await wished({ audio: true, video: { frameRate: 30 }, systemAudio: undefined }), { video: { frameRate: 30 }, ...sound });
+  // What it says itself counts.
+  const own = { audio: { restrictOwnAudio: false, channelCount: 1 }, systemAudio: 'exclude', windowAudio: 'system' };
+  assert.deepEqual(await wished(own), own);
+  // Nothing is added where nobody wants sound, or where the engine has none to share.
+  for (const silent of [{ video: true }, { video: true, audio: false }, undefined]) assert.equal(await wished(silent), silent);
+  const loud = { audio: true, video: true };
+  assert.equal(await wished(loud, { sharesSound: false }), loud);
 });
 
 test('what the engine cannot do is gone', () => {

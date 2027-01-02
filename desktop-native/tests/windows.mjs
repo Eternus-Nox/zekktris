@@ -8,7 +8,7 @@ import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PROGRAM, screen, settings, until, wait, written } from './app.mjs';
-import { app, at, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
+import { app, at, crash, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
 
 // ── Keys ──
 
@@ -89,48 +89,57 @@ app('every other key is the page\'s, also those that a browser takes', async (ap
 
 // ── The right mouse button ──
 
-/** What the menu has shown since `app.orders` was empty. */
-const offers = (app) => app.orders.flatMap((order) => /^Menu\((.*): true\)$/.exec(order)?.[1] ?? []).sort();
+/** What the menu at this place offers, by the browser's own names. */
+async function offered(app, x, y, where) {
+  app.orders.length = 0;
+  await app.rightClick(x, y, where);
+  await until('a menu', () => app.saw(/^Offers/));
+  // Until it can be seen.
+  await wait(500);
+  return app.orders.find((order) => /^Offers/.test(order)).slice('Offers('.length, -1);
+}
+const put = (app, html) => app.js(`void (document.body.innerHTML = ${JSON.stringify(html)})`);
 
 app('the right mouse button offers what belongs to text, and nothing else', async (app) => {
-  const offered = () => offers(app);
-  const put = (html) => app.js(`void (document.body.innerHTML = ${JSON.stringify(html)})`);
-  await put('<a href="/x" style="position:fixed;inset:0">a link</a>');
-  await app.rightClick();
-  await until('a menu', () => app.saw(/^Menu/));
-  assert.deepEqual(offered(), []);
-  await put('<textarea autofocus spellcheck="true" style="position:fixed;inset:0;width:100%">a wrod or two</textarea>');
+  await put(app, '<a href="/x" style="position:fixed;inset:0">a link</a>');
+  assert.equal(await offered(app), '');
+  await put(app, '<textarea autofocus spellcheck="true" style="position:fixed;inset:0;width:100%">a word or two</textarea>');
   await app.js(`void document.querySelector('textarea').select()`);
-  await app.rightClick(40, 12);
-  await until('a menu', () => offered().length);
-  await wait(500);
+  const names = async () => (await offered(app, 40, 12)).split(/[ -]+/).sort();
+  assert.deepEqual(await names(), ['copy', 'cut', 'paste', 'selectAll']);
   screen('the menu');
-  assert.deepEqual(offered(), ['copy', 'cut', 'paste', 'selectAll']);
   await app.key('Esc');
   // There is something to take back.
-  app.orders.length = 0;
   await app.click(40, 12);
   await app.key('x');
-  await app.rightClick(40, 12);
-  await until('a menu', () => offered().length);
-  await wait(500);
-  assert.ok(offered().includes('undo'), offered().join());
+  assert.ok((await names()).includes('undo'));
   await app.key('Esc');
+});
+
+app('a wrong word gets a red line, and the right mouse button knows a better one', async (app) => {
+  await app.size(760, 420);
+  await put(app, '<textarea style="position:fixed;inset:0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>');
+  await app.js(`document.querySelector('textarea').focus()`);
+  for (const key of 'a wrongg word ') await app.key(key);
+  // The browser looks the word up behind everything else.
+  await wait(3_000);
+  screen('a wrong word');
+  const all = await offered(app, 120, 30);
+  console.log(app.orders.filter((order) => /^(Menu|Offers)/.test(order)).join('\n'));
+  screen('the menu for a wrong word');
+  assert.match(all, /^spellCheck/);
+  await app.key('Down');
+  await app.key('Enter');
+  await until('the right word', () => app.js(`document.querySelector('textarea').value === 'a wrong word '`));
 });
 
 app('in the window for the server it offers no browser either', async (app) => {
   await servers(app);
   await wait(500);
-  const on = async (what) => {
-    app.orders.length = 0;
-    const [x, y] = await app.servers(`(({ x, y, width, height }) => [x + width / 2, y + height / 2])(document.querySelector('${what}').getBoundingClientRect())`);
-    await app.rightClick(x, y, 'servers');
-    await until(`a menu on ${what}`, () => app.saw(/^Menu/));
-    await wait(300);
-    return offers(app);
-  };
-  assert.deepEqual(await on('h1'), []);
-  assert.ok((await on('input')).includes('paste'));
+  const on = async (what) =>
+    offered(app, ...(await app.servers(`(({ x, y, width, height }) => [x + width / 2, y + height / 2])(document.querySelector('${what}').getBoundingClientRect())`)), 'servers');
+  assert.equal(await on('h1'), '');
+  assert.match(await on('input'), /paste/);
   await app.key('Esc');
 });
 
@@ -184,37 +193,72 @@ app('the same file twice is two files', async (app) => {
 });
 
 const SIZE = 3_000_000;
+const WHOLE = Buffer.from(Array.from({ length: SIZE }, (_, n) => n % 251));
+/** A server whose line breaks half way, once `ready` is over. Whoever asks for the rest gets it. */
+const breaks = (ranges, ready = () => {}) => async (request, answer) => {
+  ranges.push(request.headers.range);
+  const from = Number(/^bytes=(\d+)-/.exec(request.headers.range)?.[1] ?? 0);
+  answer.writeHead(from ? 206 : 200, {
+    'content-type': 'application/octet-stream',
+    'content-disposition': 'attachment; filename="report.bin"',
+    'content-length': SIZE - from,
+    'accept-ranges': 'bytes',
+    'cache-control': 'no-store',
+    etag: '"1"',
+    ...(from && { 'content-range': `bytes ${from}-${SIZE - 1}/${SIZE}` }),
+  });
+  if (from) return answer.end(WHOLE.subarray(from));
+  for (let n = 0; n < 5; n++) {
+    answer.write(WHOLE.subarray(n * 300_000, (n + 1) * 300_000));
+    await wait(120);
+  }
+  await ready();
+  answer.destroy();
+};
+
 app('a file goes on when the line breaks, and nobody is asked a second time', async (app) => {
-  const all = Buffer.from(Array.from({ length: SIZE }, (_, n) => n % 251));
   const ranges = [];
-  home.pages['/file'] = async (request, answer) => {
-    ranges.push(request.headers.range);
-    const from = Number(/^bytes=(\d+)-/.exec(request.headers.range)?.[1] ?? 0);
-    answer.writeHead(from ? 206 : 200, {
-      'content-type': 'application/octet-stream',
-      'content-disposition': 'attachment; filename="report.bin"',
-      'content-length': SIZE - from,
-      'accept-ranges': 'bytes',
-      etag: '"1"',
-      ...(from && { 'content-range': `bytes ${from}-${SIZE - 1}/${SIZE}` }),
-    });
-    if (from) return answer.end(all.subarray(from));
-    for (let n = 0; n < 5; n++) {
-      answer.write(all.subarray(n * 300_000, (n + 1) * 300_000));
-      await wait(120);
-    }
-    answer.destroy();
-  };
+  home.pages['/file'] = breaks(ranges);
   const place = join(scratch, 'goes on.bin');
   await app.place(place);
   await app.js(SAVE);
   await until('all of it', () => app.saw(/^Tell\(Download .*Completed/));
-  assert.ok(readFileSync(place).equals(all));
+  assert.ok(readFileSync(place).equals(WHOLE));
   console.log(`it was asked for ${ranges.length} times: ${ranges.join(', ')}`);
   assert.ok(ranges.length > 1);
   assert.deepEqual(files(app), ['1']);
   // Because of this mark Windows warns before it starts a program from the internet.
   assert.match(powershell(`Get-Content -LiteralPath '${place}' -Stream Zone.Identifier`), /ZoneId=3/);
+});
+
+app('the same file twice goes on twice when both lines break at once', async (app) => {
+  const ranges = [];
+  let both;
+  const ready = new Promise((done) => (both = done));
+  home.pages['/file'] = breaks(ranges, () => ready);
+  const places = ['this one.bin', 'that one.bin'].map((name) => join(scratch, name));
+  for (const [n, place] of places.entries()) {
+    await app.place(place);
+    await app.js(SAVE);
+    await until('the next', () => files(app).length === n + 1);
+  }
+  await wait(1_500);
+  both();
+  for (const n of [1, 2]) await until(`all of ${n}`, () => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*Completed`)));
+  for (const place of places) assert.ok(readFileSync(place).equals(WHOLE));
+});
+
+app('a question that waits for its turn goes with its page', async (app) => {
+  home.pages['/file'] = small;
+  await app.js(SAVE);
+  await question(app);
+  await app.js(`void setTimeout(() => confirm('Is anybody there?'), 50)`);
+  await wait(500);
+  await crash(app);
+  await until('the page again', () => app.saw('Reload'));
+  await at(app, '/');
+  await wait(1_500);
+  assert.equal((await app.look()).question, null);
 });
 
 // ── The browser behind the page ──

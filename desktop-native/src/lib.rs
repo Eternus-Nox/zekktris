@@ -16,3 +16,4 @@ pub mod once;
 pub mod server;
 pub mod title;
 pub mod trust;
+pub mod update;

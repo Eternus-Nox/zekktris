@@ -9,6 +9,8 @@
 	<string>Zekktris</string>
 	<key>CFBundleExecutable</key>
 	<string>zekktris-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>Zekktris</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

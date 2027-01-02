@@ -86,6 +86,11 @@ jobs:
         timeout-minutes: 6
         run: node --test --test-reporter=spec tests/windows.mjs
 
+      - name: Try what is around the window
+        if: always()
+        timeout-minutes: 6
+        run: node --test --test-reporter=spec tests/around.mjs
+
       - name: Build the app as people get it
         if: always()
         run: cargo build --release --locked
@@ -114,9 +119,10 @@ jobs:
           $lacks = $asks -match '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt|webview2)'
           if ($lacks) { throw "a fresh Windows has no $lacks" }
 
+      # It locks the computer in the end, so nothing that needs the screen can come after it.
       - name: Try the app as people get it
         if: always()
-        timeout-minutes: 3
+        timeout-minutes: 10
         run: node --test --test-reporter=spec tests/built.mjs
 
       - name: Keep what was seen

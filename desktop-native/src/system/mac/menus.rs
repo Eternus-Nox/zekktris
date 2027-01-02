@@ -89,6 +89,7 @@ pub fn menu_bar(tell: impl Fn(Choice) + 'static) {
 
     let program = [
         known("About Zekktris", "", sel!(orderFrontStandardAboutPanel:)),
+        own("Check for Updates…", "", Choice::Update),
         line(),
         own("Change Server…", "", Choice::Servers),
         line(),

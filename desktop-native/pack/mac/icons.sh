@@ -1,5 +1,6 @@
 #!/bin/bash
-# Makes the icons of the Mac app from the website's. They are in git: run this only when that one has changed.
+# Makes the icons of the Mac app from the website's, and the one both systems show beside the clock. They are in git: run
+# this only when that one has changed.
 set -euo pipefail
 cd "$(dirname "$0")"
 website=../../../apps/web/public/icon.svg
@@ -17,4 +18,4 @@ done > /dev/null
 iconutil --convert icns "$work/icon.iconset" --output icon.icns
 
 # Beside the clock until the website has drawn its own, as full as that one.
-sips -s format png -z 128 128 "$website" --out tray.png > /dev/null
+sips -s format png -z 128 128 "$website" --out ../icon.png > /dev/null

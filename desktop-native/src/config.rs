@@ -3,7 +3,9 @@
 //! Somebody may have edited the file, and a newer version may have written more into it. So every setting is read by
 //! itself: one that makes no sense is the built-in one, and names nobody knows here are kept.
 
+use crate::app::Start;
 use crate::server;
+use crate::update::when::Memory;
 use serde_json::{Map, Value, json};
 use std::{fs, io, io::Write, path::Path};
 
@@ -75,6 +77,9 @@ pub struct Settings {
     pub zoom: f64,
     /// Of the bar at the top of the window: the last one the website named, so that it is right from the start.
     pub bar: Colour,
+    pub update: Memory,
+    /// How the program starts when it comes back as a new version. Windows' installer can't tell it.
+    pub after_update: Start,
     /// `None`: zekktris.com.
     server: Option<String>,
     /// Everything the file says and this version doesn't know.
@@ -90,6 +95,8 @@ impl Default for Settings {
             open_at_login: false,
             zoom: 0.0,
             bar: BUILT_IN_BAR,
+            update: Memory::default(),
+            after_update: Start::default(),
             server: None,
             rest: Map::new(),
         }
@@ -123,6 +130,8 @@ impl Settings {
             open_at_login: take("openAtLogin").as_bool().unwrap_or(built_in.open_at_login),
             zoom: take("zoomLevel").as_f64().map_or(built_in.zoom, |z| z.clamp(*ZOOM.start(), *ZOOM.end())),
             bar: take("barColour").as_str().and_then(Colour::read).unwrap_or(built_in.bar),
+            update: Memory::read(&take("update")),
+            after_update: read_start(&take("afterUpdate")),
             server: take("serverUrl").as_str().and_then(|s| server::origin(s).ok()).filter(|s| s != server::DEFAULT),
             rest: all,
         }
@@ -140,6 +149,9 @@ impl Settings {
         all.insert("openAtLogin".into(), self.open_at_login.into());
         all.insert("zoomLevel".into(), self.zoom.into());
         all.insert("barColour".into(), self.bar.write().into());
+        all.insert("update".into(), self.update.write());
+        let Start { hidden, link } = &self.after_update;
+        all.insert("afterUpdate".into(), json!({ "hidden": hidden, "link": link }));
         if let Some(server) = &self.server {
             all.insert("serverUrl".into(), server.as_str().into());
         }
@@ -168,6 +180,10 @@ fn read_bounds(value: &Value) -> Option<Bounds> {
         at: number("x").zip(number("y")).map(|(x, y)| Point { x, y }),
         size: Size { width: width.max(SMALLEST.width), height: height.max(SMALLEST.height) },
     })
+}
+
+fn read_start(value: &Value) -> Start {
+    Start { hidden: value["hidden"] == true, link: value["link"].as_str().map(str::to_owned) }
 }
 
 /// How much of the window's upper edge has to be on a screen: enough to take it with the mouse.
@@ -226,6 +242,8 @@ mod tests {
         settings.choose_server("http://192.168.1.20:5550");
         assert_eq!(Settings::read(&settings.write()), settings);
         settings.bounds = bounds(-1200.0, 30.5, 800.0, 700.0);
+        settings.update.times = 2;
+        settings.after_update = Start { hidden: true, link: Some("zekktris://invite/aB3".into()) };
         settings.choose_server(server::DEFAULT);
         assert_eq!(Settings::read(&settings.write()), settings);
     }

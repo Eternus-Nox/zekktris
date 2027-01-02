@@ -3,7 +3,7 @@
 use crate::engine::{Page, ServerPage, Website};
 use crate::system::{self, Notes, Tray};
 use crate::NAME;
-use std::{path::PathBuf, thread, time::Duration, time::Instant};
+use std::{path::PathBuf, sync::Arc, thread, time::Duration, time::Instant};
 use tao::dpi::LogicalSize;
 use tao::event_loop::{ControlFlow, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Fullscreen, ProgressBarState, ProgressState, Window, WindowBuilder, WindowId};
@@ -11,6 +11,7 @@ use zekktris_desktop::app::{Computer, Do, Event, State, Window as Seen};
 use zekktris_desktop::bridge::{Moved, ServerAsk};
 use zekktris_desktop::config::{self, BUILT_IN_BAR, Bounds, SMALLEST};
 use zekktris_desktop::downloads::Bar;
+use zekktris_desktop::update::{Source, Version, kept::Kept, when};
 use zekktris_desktop::{Ms, log, server};
 
 /// What a window shows before its page does: the website's own background.
@@ -30,6 +31,7 @@ pub struct Program {
     state: State,
     folder: PathBuf,
     tell: EventLoopProxy<Told>,
+    source: Arc<Source>,
     devtools: bool,
     began: Instant,
     tray: Option<Tray>,
@@ -53,11 +55,10 @@ pub struct Servers {
 }
 
 impl Program {
-    pub fn new(state: State, folder: PathBuf, tell: EventLoopProxy<Told>, devtools: bool) -> Program {
-        let began = Instant::now();
-        Program {
-            state, folder, tell, devtools, began, tray: None, notes: None, main: None, servers: None, hides: false, ends: false,
-        }
+    pub fn new(state: State, folder: PathBuf, tell: EventLoopProxy<Told>, source: Source, devtools: bool) -> Program {
+        let (source, began) = (Arc::new(source), Instant::now());
+        let (tray, notes, main, servers) = (None, None, None, None);
+        Program { state, folder, tell, source, devtools, began, tray, notes, main, servers, hides: false, ends: false }
     }
 
     fn now(&self) -> Ms {
@@ -108,9 +109,17 @@ impl Program {
         }
     }
 
-    /// After everything that happened: where is the window, can it be seen, is anything due? `app.rs` leaves out what
-    /// hasn't changed, so nobody has to know which events of which system tell of it.
+    /// After everything that happened: has anything changed, is anything due? There may be no window yet.
     pub fn look(&mut self, target: &Target) {
+        self.look_at_the_window(target);
+        if self.state.wake_at() <= self.now() {
+            self.step(Event::Time, target);
+        }
+    }
+
+    /// Where is it, and can it be seen? `app.rs` leaves out what hasn't changed, so nobody has to know which events of
+    /// which system tell of it.
+    fn look_at_the_window(&mut self, target: &Target) {
         let Some(Main { window, .. }) = &self.main else { return };
         let fills_the_screen = window.fullscreen().is_some();
         if self.hides && !fills_the_screen {
@@ -118,15 +127,14 @@ impl Program {
             window.set_visible(false);
         }
         let shown = window.is_visible() && !window.is_minimized();
+        let closed = !window.is_visible() && !window.is_minimized();
         let in_front = window.is_focused();
         let placed = Seen::Placed { bounds: bounds(window), maximized: window.is_maximized() };
         self.step(Event::Window(Seen::Shown(shown)), target);
+        self.step(Event::Window(Seen::Closed(closed)), target);
         self.step(Event::Window(Seen::InFront(in_front)), target);
         if shown && !fills_the_screen {
             self.step(Event::Window(placed), target);
-        }
-        if self.state.wake_at() <= self.now() {
-            self.step(Event::Time, target);
         }
     }
 
@@ -160,8 +168,8 @@ impl Program {
                 }
             }
             Do::OpenLog => system::open_file(&log::file(&self.folder)),
-            Do::Find(typed) => self.ask_the_web(move || Event::Found(server::find(&typed, &system::get))),
-            Do::Check(origin) => self.ask_the_web(move || {
+            Do::Find(typed) => self.meanwhile(move || Event::Found(server::find(&typed, &system::get))),
+            Do::Check(origin) => self.meanwhile(move || {
                 Event::Checked(server::ask(&origin, &system::get).is_ok_and(|answered| answered == origin))
             }),
             Do::Bar(bar) => self.show_bar(bar),
@@ -180,21 +188,60 @@ impl Program {
                 self.tray(|tray| tray.show_icons(&icons));
             }
             Do::Colour(bar) => self.window(|window| system::colour_the_bar(window, bar)),
+            Do::LookForUpdate => {
+                let source = self.source.clone();
+                self.meanwhile(move || Event::Update(when::Event::Found(source.look(&system::get, Version::own()))));
+            }
+            Do::Fetch(offer) => {
+                let kept = Kept::new(&self.folder);
+                self.meanwhile(move || {
+                    let fetched = kept.fetch(&offer, system::fetch);
+                    Event::Update(when::Event::Fetched(fetched.inspect_err(|why| log::add(&format!("it didn't come: {why}"))).is_ok()))
+                });
+            }
+            Do::Take(offer) => {
+                let kept = Kept::new(&self.folder);
+                self.meanwhile(move || match kept.program(&offer).and_then(|program| system::take(&program, offer.version)) {
+                    Ok(()) => Event::Quit,
+                    Err(why) => {
+                        log::add(&format!("it couldn't take over: {why}"));
+                        kept.clear();
+                        Event::Update(when::Event::Failed)
+                    }
+                });
+            }
+            Do::AskToUpdate(text) => self.window(|window| {
+                let tell = self.tell.clone();
+                system::ask(system::handle(window), &text, move |yes| {
+                    if yes {
+                        let _ = tell.send_event(Told::App(Event::Update(when::Event::Agreed)));
+                    }
+                });
+            }),
+            Do::Say(text) => self.window(|window| system::say(system::handle(window), &text, || {})),
             Do::ReadComputer => self.step(Event::Computer(Computer::Is(system::read_computer())), target),
             Do::StayAwake(stays) => system::stay_awake(stays),
+            Do::LeaveOut(is) => self.window(|window| system::leave_out(window, is)),
             Do::Save => {
                 if let Err(error) = self.state.settings.save(&self.folder) {
                     log::add(&format!("the settings couldn't be written: {error}"));
                 }
             }
-            Do::StartAgain => {
-                if let Err(error) = system::start_again() {
+            Do::StartAgain { hidden } => {
+                let given: &[&str] = if hidden { &[crate::AGAIN, crate::HIDDEN] } else { &[crate::AGAIN] };
+                if let Err(error) = system::start_again(given) {
                     log::add(&format!("it couldn't start again: {error}"));
                 }
-                self.ends = true;
+                self.end();
             }
-            Do::Quit => self.ends = true,
+            Do::Quit => self.end(),
         }
+    }
+
+    /// tao ends the process after this, and drops nothing. Windows would leave the icon beside the clock.
+    fn end(&mut self) {
+        self.tray = None;
+        self.ends = true;
     }
 
     fn page(&self, f: impl FnOnce(&Website)) {
@@ -312,10 +359,10 @@ impl Program {
         window.set_progress_bar(ProgressBarState { state: Some(state), progress, desktop_filename: None });
     }
 
-    /// The window goes on while the web thinks about it.
-    fn ask_the_web(&self, ask: impl FnOnce() -> Event + Send + 'static) {
+    /// For what takes a while. The window goes on, and hears of the end.
+    fn meanwhile(&self, work: impl FnOnce() -> Event + Send + 'static) {
         let tell = self.tell.clone();
-        thread::spawn(move || drop(tell.send_event(Told::App(ask()))));
+        thread::spawn(move || drop(tell.send_event(Told::App(work()))));
     }
 
     /// What a test looks at and drives.
@@ -324,7 +371,7 @@ impl Program {
         (self.main.as_ref(), self.servers.as_ref())
     }
 
-    #[cfg(all(feature = "stand-in", not(windows)))]
+    #[cfg(feature = "stand-in")]
     pub fn the_tray(&self) -> Option<&Tray> {
         self.tray.as_ref()
     }

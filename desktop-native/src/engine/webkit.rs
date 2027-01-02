@@ -31,6 +31,7 @@ const ENGINE: Engine = Engine {
     // A passkey belongs to a web address, and Apple lets only real browsers ask for those of every address.
     missing: &["PublicKeyCredential"],
     plain_http_for_text_only: true,
+    shares_sound: false,
 };
 
 /// What is seen before the first picture: the website's own background.
@@ -262,6 +263,12 @@ fn is_main(frame: &WKFrameInfo) -> bool {
     unsafe { frame.isMainFrame() }
 }
 
+/// Whether a click of the person is behind it, also some steps behind. A WebKit that doesn't say so any more is trusted.
+fn is_clicked(action: &WKNavigationAction) -> bool {
+    // SAFETY: WebKit has the method. It takes nothing and gives a yes or no.
+    !action.respondsToSelector(sel!(_isUserInitiated)) || unsafe { msg_send![action, _isUserInitiated] }
+}
+
 // ── The guard ──
 
 struct Watch {
@@ -467,27 +474,29 @@ impl Guard {
 
     fn way_of(&self, action: &WKNavigationAction) -> WKNavigationActionPolicy {
         // SAFETY: reads what WebKit says about the wish.
-        let (request, save) = unsafe { (action.request(), action.shouldPerformDownload()) };
+        let (request, save, kind) = unsafe { (action.request(), action.shouldPerformDownload(), action.navigationType()) };
         let address = request.URL().and_then(|url| text(&url)).unwrap_or_default();
         // SAFETY: the same.
         let (by, place) = unsafe { (action.sourceFrame(), action.targetFrame()) };
         let place = match place {
-            None => Place::NewWindow,
-            // A frame moves only itself.
-            Some(frame) if is_main(&frame) && by.is_some_and(|by| !is_main(&by)) => return WKNavigationActionPolicy::Cancel,
-            Some(frame) if is_main(&frame) => Place::Window,
-            Some(_) => Place::Frame,
+            // What a frame wants to show in the whole window is no more ours than a new one.
+            Some(frame) if is_main(&frame) && by.is_none_or(|by| is_main(&by)) => Place::Window,
+            Some(frame) if !is_main(&frame) => Place::Frame,
+            _ => Place::NewWindow,
         };
         if place == Place::Window && address == "about:blank" && self.ivars().notice.get() {
             return WKNavigationActionPolicy::Allow;
         }
-        match trust::way(&address, place, save, &self.ivars().server, self.ivars().at_home.get()) {
+        // A page that is loaded again leads elsewhere only when the server has moved in the meantime.
+        let at_home = self.ivars().at_home.get() && kind != WKNavigationType::Reload;
+        match trust::way(&address, place, save, &self.ivars().server, at_home) {
             Way::Open => return WKNavigationActionPolicy::Allow,
             Way::Save => return WKNavigationActionPolicy::Download,
-            Way::Leave => self.tell(FromPage::Leaves(address)),
+            // Without a click a page could open one address after another.
+            Way::Leave if is_clicked(action) => self.tell(FromPage::Leaves(address)),
+            Way::Leave | Way::Nowhere => {}
             Way::Moved => self.tell(FromPage::Moved(address)),
             Way::Servers => self.tell(FromPage::Asks(Ask::Servers)),
-            Way::Nowhere => {}
         }
         WKNavigationActionPolicy::Cancel
     }

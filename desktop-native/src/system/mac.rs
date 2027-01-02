@@ -1,4 +1,6 @@
-//! macOS. Everything here belongs to the main thread, except `get`.
+//! macOS. Everything here belongs to the main thread, except `get`, `fetch` and `take`.
+
+mod update;
 
 #[cfg(feature = "stand-in")]
 mod clipboard;
@@ -22,9 +24,12 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSActivityOptions, NSAppleEventManager, NSArray, NSBundle, NSData, NSError, NSFileManager, NSHTTPURLResponse, NSPoint,
     NSProcessInfo, NSRect, NSSearchPathDirectory, NSSearchPathDomainMask, NSSize, NSString, NSTimer, NSURL,
-    NSURLErrorDomain, NSURLResponse, NSURLSession, NSURLSessionConfiguration, ns_string,
+    NSURLErrorDomain, NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURLSessionTask, ns_string,
 };
-use std::{cell::Cell, env, fs, io, mem, path::Path, path::PathBuf, process::Command, ptr::NonNull, sync::mpsc};
+use std::ffi::{OsStr, c_int, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::{cell::Cell, env, fs, io, mem, path::Path, path::PathBuf, process, process::Command, ptr::NonNull, time::Duration};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoop;
 use tao::monitor::MonitorHandle;
@@ -38,7 +43,8 @@ pub use menus::{Tray, menu_bar};
 pub use notes::Notes;
 pub use pictures::show_icons;
 pub use zekktris_desktop::once::Socket as Door;
-use zekktris_desktop::server::{NoReply, Reply};
+use zekktris_desktop::server::{LONGEST_REPLY, NoReply, Reply};
+pub use update::{fetch, take, tidy};
 
 /// The id macOS knows this program by. Everything that is stored lies under it. Outside a bundle there is none, and
 /// then it is the one of the tests: nobody's real settings are touched by accident.
@@ -52,6 +58,25 @@ pub fn data_folder() -> PathBuf {
     // Where this isn't allowed the program forgets its settings, but it runs.
     let _ = fs::create_dir_all(&folder);
     folder
+}
+
+unsafe extern "C" {
+    fn proc_pidpath(process: c_int, path: *mut c_void, length: u32) -> c_int;
+}
+
+/// Where the app lies now, or the program if it isn't in one. Somebody may have moved it since it started: Rust and
+/// `NSBundle` know only where it was then.
+fn place() -> io::Result<PathBuf> {
+    let mut path = [0_u8; 4_096];
+    // SAFETY: writes into `path`, which is as long as it says.
+    let length = unsafe { proc_pidpath(process::id() as c_int, path.as_mut_ptr().cast(), path.len() as u32) };
+    if length <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let program = Path::new(OsStr::from_bytes(&path[..length as usize]));
+    // In `Zekktris.app/Contents/MacOS`.
+    let app = program.ancestors().nth(3).filter(|app| app.extension().is_some_and(|e| e == "app"));
+    Ok(app.unwrap_or(program).to_owned())
 }
 
 pub fn version() -> isize {
@@ -86,21 +111,19 @@ pub fn open_file(file: &Path) {
 
 /// Starts the program once more. The new one waits until this one is gone (`once.rs`). macOS starts it, not this
 /// program: what a program starts itself counts as a part of it, also for the microphone and the camera.
-pub fn start_again() -> io::Result<()> {
+pub fn start_again(given: &[&str]) -> io::Result<()> {
     if cfg!(feature = "stand-in") {
         return Ok(());
     }
-    let bundle = NSBundle::mainBundle().bundlePath().to_string();
-    let mut start = if Path::new(&bundle).extension().is_some_and(|e| e == "app") {
+    let place = place()?;
+    let mut start = if place.extension().is_some_and(|e| e == "app") {
         let mut open = Command::new("/usr/bin/open");
-        open.args(["-n", &bundle, "--args", crate::AGAIN]);
+        open.arg("-n").arg(place).arg("--args");
         open
     } else {
-        let mut plain = Command::new(env::current_exe()?);
-        plain.arg(crate::AGAIN);
-        plain
+        Command::new(place)
     };
-    start.spawn().map(drop)
+    start.args(given).spawn().map(drop)
 }
 
 /// Every Mac has one, so this is a fault of ours.
@@ -206,6 +229,9 @@ pub fn show_unread(window: &Window, count: u32) {
     window.set_badge_label((count > 0).then(|| count.to_string()));
 }
 
+/// Here the system takes the pictures for whoever chooses what to share. It can show this window too.
+pub fn leave_out(_: &Window, _: bool) {}
+
 /// The icon in the Dock jumps once, unless the program is in front. There is nothing to take back.
 pub fn ask_for_a_look(window: &Window, asks: bool) {
     if asks {
@@ -213,9 +239,13 @@ pub fn ask_for_a_look(window: &Window, asks: bool) {
     }
 }
 
-fn ns(window: &Window) -> Retained<NSWindow> {
+pub fn handle(window: &Window) -> &NSWindow {
     // SAFETY: tao gives the address of its own NSWindow, which lives at least as long as `window`.
-    unsafe { Retained::retain(window.ns_window().cast::<NSWindow>()) }.expect("a window has an NSWindow")
+    unsafe { window.ns_window().cast::<NSWindow>().as_ref() }.expect("a window has an NSWindow")
+}
+
+fn ns(window: &Window) -> Retained<NSWindow> {
+    handle(window).retain()
 }
 
 // ── Start at login ──
@@ -429,14 +459,28 @@ pub fn get(address: &str) -> Result<Reply, NoReply> {
     let done = RcBlock::new(move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
         // SAFETY: each is nil or an object that lives for as long as this block runs.
         let (data, response, error) = unsafe { (data.as_ref(), response.as_ref(), error.as_ref()) };
-        let _ = send.send(reply(data, response).ok_or_else(|| error.map_or(NoReply::Unreachable, no_reply)));
+        // An answer that breaks off has both: a status and an error.
+        let _ = send.send(error.map_or_else(|| reply(data, response).ok_or(NoReply::Unreachable), |error| Err(no_reply(error))));
     });
     // SAFETY: the block takes the three things this method gives it. It may run on any thread: all it holds is the
     // channel, which may move between threads.
     let task = unsafe { session.dataTaskWithURL_completionHandler(&url, &done) };
     task.resume();
     session.finishTasksAndInvalidate();
-    answer.recv().unwrap_or(Err(NoReply::Unreachable))
+    wait_for(&task, &answer, LONGEST_REPLY as u64).unwrap_or(Err(NoReply::Unreachable))
+}
+
+/// Waits for what a request brings. One that brings more than `most` bytes is ended: it isn't what was asked for, it may
+/// never end, and it would fill the memory or the disk. Its block hears of it.
+fn wait_for<T>(task: &NSURLSessionTask, answer: &Receiver<T>, most: u64) -> Option<T> {
+    loop {
+        match answer.recv_timeout(Duration::from_millis(100)) {
+            Ok(it) => return Some(it),
+            Err(RecvTimeoutError::Timeout) if task.countOfBytesReceived() > most as i64 => task.cancel(),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
 }
 
 fn reply(data: Option<&NSData>, response: Option<&NSURLResponse>) -> Option<Reply> {

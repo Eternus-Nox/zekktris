@@ -35,6 +35,7 @@ const ENGINE: Engine = Engine {
     // The browser would take words from the server while the app is closed, but nobody passes them on.
     missing: &["PushManager"],
     plain_http_for_text_only: false,
+    shares_sound: true,
 };
 
 /// What is seen before the first picture: the website's own background.
@@ -306,6 +307,13 @@ fn value<T: Default>(read: impl FnOnce(*mut T) -> Result<()>) -> Result<T> {
     Ok(value)
 }
 
+/// Whether the page that is there is loaded again. It leads elsewhere then only when the server has moved in the meantime.
+fn is_again(wish: &ICoreWebView2NavigationStartingEventArgs) -> bool {
+    let wish = wish.cast::<ICoreWebView2NavigationStartingEventArgs3>();
+    // SAFETY: reads what the browser says about the wish.
+    wish.and_then(|wish| value(|it| unsafe { wish.NavigationKind(it) })).is_ok_and(|kind| kind == COREWEBVIEW2_NAVIGATION_KIND_RELOAD)
+}
+
 impl Guard {
     fn tell(&self, what: FromPage) {
         (self.tell)(what);
@@ -335,7 +343,7 @@ impl Guard {
     /// Before the first address is opened.
     fn watch(self: &Rc<Guard>, view: &WebView) -> Result<()> {
         let (web, controller) = (view.webview(), view.controller());
-        let (fills, closes, keys) = (self.clone(), self.clone(), self.clone());
+        let (fills, closes, keys, renews) = (self.clone(), self.clone(), self.clone(), self.clone());
         let token = &mut 0;
         // SAFETY: each handler takes what its event gives, and they all go with the view. The settings are plain values.
         unsafe {
@@ -381,6 +389,13 @@ impl Guard {
             controller.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, pressed| pressed.map_or(Ok(()), |pressed| keys.pressed(&pressed)))),
                 token,
+            )?;
+            view.environment().add_NewBrowserVersionAvailable(
+                &NewBrowserVersionAvailableEventHandler::create(Box::new(move |_, _| {
+                    renews.tell(FromPage::NewEngine);
+                    Ok(())
+                })),
+                token,
             )
         }
     }
@@ -394,7 +409,9 @@ impl Guard {
         if self.notice.borrow().is_some() && address.starts_with("data:text/html") {
             return Ok(());
         }
-        let way = trust::way(&address, Place::Window, false, &self.server, self.at_home.get());
+        // SAFETY: the same.
+        let clicked = value(|it| unsafe { wish.IsUserInitiated(it) })?;
+        let way = trust::way(&address, Place::Window, false, &self.server, self.at_home.get() && !is_again(wish));
         if way == Way::Open {
             self.refused.take();
             self.address.replace(address);
@@ -402,10 +419,11 @@ impl Guard {
         }
         self.refused.replace(address.clone());
         match way {
-            Way::Leave => self.tell(FromPage::Leaves(address)),
+            // Without a click a page could open one address after another.
+            Way::Leave if clicked.as_bool() => self.tell(FromPage::Leaves(address)),
             Way::Moved => self.tell(FromPage::Moved(address)),
             Way::Servers => self.tell(FromPage::Asks(Ask::Servers)),
-            Way::Open | Way::Save | Way::Nowhere => {}
+            Way::Leave | Way::Open | Way::Save | Way::Nowhere => {}
         }
         // SAFETY: the answer to the wish, given once.
         unsafe { wish.SetCancel(true) }
@@ -743,7 +761,9 @@ impl Guard {
             return None;
         }
         let mut files = self.files.borrow_mut();
-        let file = files.iter_mut().find(|file| file.address == address && received(file.newest()) == received(download))?;
+        let same = files.iter_mut().filter(|file| file.address == address && received(file.newest()) == received(download));
+        // The same file twice, and both lines broke at once: the one that has gone on already isn't meant again.
+        let file = same.min_by_key(|file| file.downloads.len())?;
         file.downloads.push(download.clone());
         Some((file.id, file.target.clone()))
     }
@@ -857,25 +877,46 @@ fn why(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Why> {
     })
 }
 
-/// The right mouse button offers only what somebody needs who writes or has selected something. The rest belongs to a
-/// browser: reload, open in a new window, save the picture.
+/// What the right mouse button offers, by the browser's own names: what somebody needs who writes or has selected
+/// something. The rest belongs to a browser: reload, open in a new window, save the picture.
+const FOR_TEXT: [&str; 8] = ["spellCheck", "addToDictionary", "undo", "redo", "cut", "copy", "paste", "selectAll"];
+
 fn leave_the_text_its_menu(menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
     // SAFETY: reads the menu and takes entries out before it is shown.
     unsafe {
         let all = menu.MenuItems()?;
-        let mut left = value(|it| all.Count(it))?;
-        for at in (0..left).rev() {
-            let name = text(|it| all.GetValueAtIndex(at)?.Name(it))?;
-            let stays = ["undo", "redo", "cut", "copy", "paste", "selectAll"].contains(&&*name);
+        let mut names = vec![];
+        for at in 0..value(|it| all.Count(it))? {
+            let entry = all.GetValueAtIndex(at)?;
+            let is_line = value(|it| entry.Kind(it))? == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR;
+            names.push(if is_line { None } else { Some(text(|it| entry.Name(it))?) });
             #[cfg(feature = "stand-in")]
-            crate::stand_in::note(format!("Menu({name}: {stays})"));
-            if !stays {
-                all.RemoveValueAtIndex(at)?;
-                left -= 1;
-            }
+            crate::stand_in::note(format!("Menu({:?} {:?})", names.last(), text(|it| entry.Label(it))?));
         }
-        menu.SetHandled(left == 0)
+        let stays = staying(&names);
+        for at in (0..names.len()).rev().filter(|at| !stays.contains(at)) {
+            all.RemoveValueAtIndex(at as u32)?;
+        }
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!("Offers({})", stays.iter().map(|at| names[*at].as_deref().unwrap_or("-")).collect::<Vec<_>>().join(" ")));
+        menu.SetHandled(stays.is_empty())
     }
+}
+
+/// The places of the entries that stay. `None` is a line: it stays where it parts two of them.
+fn staying(names: &[Option<String>]) -> Vec<usize> {
+    let (mut stays, mut line) = (vec![], None);
+    for (at, name) in names.iter().enumerate() {
+        match name {
+            None => line = Some(at),
+            Some(name) if FOR_TEXT.contains(&name.as_str()) => {
+                let parts = line.take().filter(|_| !stays.is_empty());
+                stays.extend(parts.into_iter().chain([at]));
+            }
+            Some(_) => {}
+        }
+    }
+    stays
 }
 
 /// What somebody wants who presses this key. `held`: Ctrl and Alt. Both together write letters on many keyboards.
@@ -1095,6 +1136,20 @@ mod tests {
             assert_eq!(why(certificate), Some(Why::Certificate), "{certificate}");
         }
         assert_eq!(why(16), Some(Why::Other(16)));
+    }
+
+    #[test]
+    fn of_the_browsers_menu_only_what_belongs_to_text_stays() {
+        let left = |all: &str| {
+            let names: Vec<_> = all.split(' ').map(|name| (name != "-").then(|| name.to_owned())).collect();
+            staying(&names).iter().map(|at| names[*at].as_deref().unwrap_or("-").to_owned()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(
+            left("emoji - spellCheck spellCheck - undo redo - cut copy paste - share - selectAll - inspectElement"),
+            "spellCheck spellCheck - undo redo - cut copy paste - selectAll",
+        );
+        assert_eq!(left("back reload - copy"), "copy");
+        assert_eq!(left("openLinkInNewWindow - saveLinkAs - copyLinkLocation"), "");
     }
 
     #[test]

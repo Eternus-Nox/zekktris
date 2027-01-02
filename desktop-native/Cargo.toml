@@ -18,7 +18,10 @@ stand-in = ["objc2-app-kit/NSPasteboard", "objc2-web-kit/WKContentWorld", "objc2
 
 # All versions are exact: an app that people install changes only on purpose.
 [dependencies]
+# Reads who has signed an update. The same that seals the chats, and it needs no C compiler.
+ed25519-dalek = { version = "=3.0.0", default-features = false }
 serde_json = "=1.0.157"
+sha2 = { version = "=0.11.3", default-features = false }
 # Reads addresses by the same rules as a browser. tao and wry bring it anyway.
 url = "=2.5.9"
 # The window, and the system's own web view in it.
@@ -36,7 +39,7 @@ objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std
 # The same on Windows.
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "=0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 lto = "thin"

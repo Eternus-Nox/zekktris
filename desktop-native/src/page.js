@@ -62,19 +62,32 @@
   };
   on('clicked')((key) => notes.get(key)?.onclick?.(new Event('click')));
 
+  // What the website leaves open when it wants the sound as well: whoever shares can choose it with a screen and with a
+  // window, and the sound of this app stays out of it. Otherwise everybody in the call would hear themselves.
+  const withSound = (wishes) => {
+    if (!app.sharesSound || !wishes?.audio) return wishes;
+    const { systemAudio = 'include', windowAudio = 'window' } = wishes;
+    return { ...wishes, systemAudio, windowAudio, audio: { restrictOwnAudio: true, ...wishes.audio } };
+  };
+
   // Who closes the picker for the screen has changed their mind, and the website says nothing then. It says nothing
   // either where the computer doesn't let the app share at all: that refusal comes before anybody has seen a picker.
   const media = navigator.mediaDevices;
   const share = media?.getDisplayMedia?.bind(media);
   if (share) {
-    media.getDisplayMedia = (wishes) => {
+    media.getDisplayMedia = async (wishes) => {
       const asked = performance.now();
-      return share(wishes).catch((error) => {
+      tell('picks', { on: true });
+      try {
+        return await share(withSound(wishes));
+      } catch (error) {
         if (error.name === 'NotAllowedError' && performance.now() - asked < 500) {
           alert("This computer doesn't let Zekktris share the screen. Its privacy settings have a place for that, under screen recording.");
         }
         throw error;
-      });
+      } finally {
+        tell('picks', { on: false });
+      }
     };
   }
 

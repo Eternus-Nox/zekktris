@@ -69,6 +69,9 @@ pub enum NoReply {
     Unreachable,
 }
 
+/// More than this no server says about itself.
+pub const LONGEST_REPLY: usize = 100_000;
+
 /// Asks an address once, for some seconds at most. The system does it: it knows the proxy and the certificates this
 /// computer trusts.
 pub type Get<'a> = &'a dyn Fn(&str) -> Result<Reply, NoReply>;

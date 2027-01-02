@@ -1,15 +1,41 @@
-// What is around the window on a Mac: the menu bar, the tray, the title bar and the icons. Nobody sees any of it while the
-// tests run. Build it first: bash tests/build.sh
+// What is around the window: the menus, the tray, the title bar, notifications and the icons. On a Mac nobody sees any of it
+// while the tests run. Build it first: bash tests/build.sh, or on Windows: cargo build --features stand-in
 //   node --test tests/around.mjs
 // `ZK_SEEN` is a folder for the pictures, for whoever wants to look at them.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { logged, settings, until, wait, written } from './app.mjs';
-import { app, at, home, html, scratch } from './made-up.mjs';
+import { fileURLToPath } from 'node:url';
+import { WINDOWS, logged, screen, settings, until, wait, written } from './app.mjs';
+import { app, at, home, html, powershell, scratch } from './made-up.mjs';
 
 const pictures = process.env.ZK_SEEN ?? scratch;
+/** For what only a Mac has. The rest of Windows is in windows.mjs. */
+const onAMac = WINDOWS ? () => {} : app;
+/** The key that goes with a letter in every program. */
+const MAIN = WINDOWS ? 'Ctrl' : 'Cmd';
+
+/** The colour of the window's bar on the screen of Windows. */
+async function barColour(app) {
+  const { at: [x, y], size: [width] } = await app.look();
+  return powershell(`Add-Type -AssemblyName System.Drawing
+    $dot = New-Object Drawing.Bitmap 1, 1
+    [Drawing.Graphics]::FromImage($dot).CopyFromScreen(${Math.round(x + width / 2)}, ${y + 12}, 0, 0, $dot.Size)
+    '#{0:x6}' -f ($dot.GetPixel(0, 0).ToArgb() -band 0xffffff)`);
+}
+
+/** Puts a picture on the clipboard, as another program does. */
+async function copyAPicture(app) {
+  if (WINDOWS) {
+    const icon = fileURLToPath(new URL('../pack/icon.png', import.meta.url));
+    return powershell(`Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+      [Windows.Forms.Clipboard]::SetImage([Drawing.Image]::FromFile('${icon}'))`);
+  }
+  const picture = join(scratch, 'copied.png');
+  await app.pictureOf('dock', picture);
+  assert.equal(await app.copied(picture), true);
+}
 
 /** How many dots of a picture are red. In the file one dot follows the other, with four bytes for each. */
 function reds(file) {
@@ -31,6 +57,9 @@ app('the tray has the entries people know, and ticks what is on', async (app) =>
   assert.equal(await app.choose('Start on login'), true);
   await until('the tick is there', async () => (await app.do('tray'))[4] === '✓ Start on login');
   assert.deepEqual([written().closeToTray, written().openAtLogin], [false, true]);
+  // On Windows this is real, and it would outlast the test.
+  await app.choose('Start on login');
+  await until('the tick is gone', async () => (await app.do('tray'))[4] === 'Start on login');
 
   assert.equal(await app.choose(`Change server… (${host})`), true);
   await until('the server window', async () => (await app.look()).servers);
@@ -42,7 +71,7 @@ app('"Quit" in the tray ends it', async (app) => {
   assert.equal(logged().match(/ ends$/gm).length, 1);
 });
 
-app('"Quit" in the menu bar ends it too, and what somebody has set is kept', async (app) => {
+onAMac('"Quit" in the menu bar ends it too, and what somebody has set is kept', async (app) => {
   await app.key('Cmd+=');
   await until('it is larger', () => app.saw(/^Zoom/));
   app.choose('Quit Zekktris').catch(() => {});
@@ -51,7 +80,7 @@ app('"Quit" in the menu bar ends it too, and what somebody has set is kept', asy
   assert.equal(logged().match(/ ends$/gm).length, 1);
 });
 
-app('the keys of the menu bar work, and each press counts once', async (app) => {
+onAMac('the keys of the menu bar work, and each press counts once', async (app) => {
   const zooms = () => app.orders.filter((order) => /^Zoom/.test(order)).length;
   // "+" alone, with Shift as on an American keyboard, and without it.
   let times = 0;
@@ -68,7 +97,7 @@ app('the keys of the menu bar work, and each press counts once', async (app) => 
   await until('it is loaded again', () => home.wanted('/') === loaded + 1);
 });
 
-app('a page hears a key first, and can keep it', async (app) => {
+onAMac('a page hears a key first, and can keep it', async (app) => {
   await app.js(`void addEventListener('keydown', (e) => { if (e.metaKey && e.key === 'r') { e.preventDefault(); window.kept = true; } })`);
   const loaded = home.wanted('/');
   await app.key('Cmd+r');
@@ -77,7 +106,7 @@ app('a page hears a key first, and can keep it', async (app) => {
   assert.equal(home.wanted('/'), loaded);
 });
 
-app('text can be selected, copied and written with the keys of every Mac program', async (app) => {
+app('text can be selected, copied and written with the keys of every other program', async (app) => {
   home.pages['/text'] = (_, answer) => html(answer, '<title>Text</title><input value="some words">');
   await app.js(`void (location.href = '/text')`);
   await at(app, '/text');
@@ -85,35 +114,34 @@ app('text can be selected, copied and written with the keys of every Mac program
   const selected = (count) => until(`${count} letters are selected`, () =>
     app.js(`(({ selectionStart: a, selectionEnd: b }) => b - a === ${count})(document.querySelector('input'))`));
   await app.js(`void (() => { const it = document.querySelector('input'); it.focus(); it.setSelectionRange(3, 3); })()`);
-  await app.key('Cmd+a');
+  await app.key(`${MAIN}+a`);
   await selected(10);
-  for (const entry of ['Cut', 'Copy', 'Paste', 'Paste and Match Style']) {
+  for (const entry of WINDOWS ? [] : ['Cut', 'Copy', 'Paste', 'Paste and Match Style']) {
     await until(`"${entry}" can be chosen`, () => app.canChoose(entry));
   }
-  await app.key('Cmd+c');
+  await app.key(`${MAIN}+c`);
   await app.key('x');
   await reads('the key has written', 'x');
   // macOS names in the menu what would be undone.
-  await until('there is something to undo', () => app.canChoose('Undo Typing'));
-  await app.key('Cmd+z');
+  if (!WINDOWS) await until('there is something to undo', () => app.canChoose('Undo Typing'));
+  await app.key(`${MAIN}+z`);
   await reads('it is undone', 'some words');
-  await app.key('Cmd+Shift+Z');
+  await app.key(`${MAIN}+Shift+Z`);
   await reads('and done again', 'x');
 
-  await app.key('Cmd+v');
+  await app.key(`${MAIN}+v`);
   await reads('what was copied is written', 'xsome words');
-  await app.key('Cmd+a');
+  await app.key(`${MAIN}+a`);
   await selected(11);
-  await app.key('Cmd+x');
+  await app.key(`${MAIN}+x`);
   await reads('it is cut out', '');
-  await app.choose('Paste');
-  await reads('and back by the menu', 'xsome words');
+  if (WINDOWS) await app.key('Ctrl+v');
+  else await app.choose('Paste');
+  await reads('and back again', 'xsome words');
 });
 
 app('what was copied elsewhere reaches the page when somebody pastes it, and not before', async (app) => {
-  const picture = join(scratch, 'copied.png');
-  await app.pictureOf('dock', picture);
-  assert.equal(await app.copied(picture), true);
+  await copyAPicture(app);
   await app.size(600, 400);
   await app.js(`void (() => {
     window.heard = [];
@@ -127,7 +155,7 @@ app('what was copied elsewhere reaches the page when somebody pastes it, and not
   await until('the page has tried', () => app.js('heard.length'));
   assert.deepEqual(await app.js('heard.splice(0)'), ['NotAllowedError']);
 
-  await app.key('Cmd+v');
+  await app.key(`${MAIN}+v`);
   await until('the picture', () => app.js('heard.length'));
   assert.deepEqual(await app.js('heard.splice(0)'), ['image/png']);
 
@@ -136,7 +164,7 @@ app('what was copied elsewhere reaches the page when somebody pastes it, and not
   await app.click(305, 205);
   await until('it is copied', () => app.saw('Title("copied")'));
   await app.js(`void document.querySelector('textarea').focus()`);
-  await app.key('Cmd+v');
+  await app.key(`${MAIN}+v`);
   await until('it is written', () => app.js(`document.querySelector('textarea').value === 'a link'`));
 });
 
@@ -152,7 +180,7 @@ async function offered(app, x, y, where) {
 const FILLS = 'style="position:fixed;inset:0;width:100%;height:100%;border:0"';
 const put = (app, html) => app.js(`void (document.body.innerHTML = ${JSON.stringify(html)})`);
 
-app('the right mouse button has a menu for text, and for nothing else', async (app) => {
+onAMac('the right mouse button has a menu for text, and for nothing else', async (app) => {
   home.pages['/frame'] = (_, answer) => html(answer, 'words in a frame');
   for (const thing of [`<div ${FILLS}></div>`, `<a href="/x" ${FILLS}>a link</a>`, `<img src="/icon.svg" ${FILLS}>`, `<iframe src="/frame" ${FILLS}></iframe>`]) {
     await put(app, thing);
@@ -169,7 +197,7 @@ app('the right mouse button has a menu for text, and for nothing else', async (a
   assert.deepEqual([...writing, ...reading].filter((one) => /Reload|Back|Open|Download|Inspect/.test(one)), []);
 });
 
-app('the app\'s own pages have no menu of a browser either', async (app) => {
+onAMac('the app\'s own pages have no menu of a browser either', async (app) => {
   await until('the notice', () => app.js(`/^Can't reach/.test(document.querySelector('h1')?.textContent)`));
   assert.deepEqual(await offered(app, 3, 3), []);
   await app.js(`[...document.querySelectorAll('a')].find((a) => a.textContent === 'Choose another server').click()`);
@@ -181,7 +209,7 @@ app('the app\'s own pages have no menu of a browser either', async (app) => {
   assert.ok((await offered(app, ...(await middle('#address')), 'servers')).includes('Paste'));
 }, { first: () => settings({ serverUrl: 'http://127.0.0.1:1111' }) });
 
-app('the developer tools are there for whoever asks for them at the start', async (app) => {
+onAMac('the developer tools are there for whoever asks for them at the start', async (app) => {
   await put(app, '<p style="margin:0">something</p>');
   assert.ok((await offered(app, 20, 8)).includes('InspectElement'));
 }, { given: ['--devtools'] });
@@ -190,15 +218,18 @@ app('the window has the title of the page, and the number of what is unread', as
   await app.js(`void (document.title = '(3) #general · Zekktris')`);
   await until('the title', async () => (await app.look()).title === '(3) #general · Zekktris');
   assert.ok(app.saw('Unread(3)'));
-  await app.pictureOf('tray', join(pictures, 'tray-unread.png'));
+  if (!WINDOWS) await app.pictureOf('tray', join(pictures, 'tray-unread.png'));
+  await wait(500);
+  screen('three unread');
   await app.js(`void (document.title = '#general · Zekktris')`);
   await until('nothing is unread', () => app.saw('Unread(0)'));
 });
 
-app('the menu bar has what every Mac program has', async (app) => {
+onAMac('the menu bar has what every Mac program has', async (app) => {
   const [program, edit, view, window] = await app.do('menu bar');
   assert.deepEqual(program, [
-    'About Zekktris', '-', 'Change Server…', '-', 'Hide Zekktris', 'Hide Others', 'Show All', '-', 'Quit Zekktris',
+    'About Zekktris', 'Check for Updates…', '-', 'Change Server…', '-', 'Hide Zekktris', 'Hide Others', 'Show All', '-',
+    'Quit Zekktris',
   ]);
   assert.deepEqual(edit.slice(0, 8), ['Undo', 'Redo', '-', 'Cut', 'Copy', 'Paste', 'Paste and Match Style', 'Select All']);
   assert.deepEqual(view, ['Reload', '-', 'Actual Size', 'Zoom In', 'Zoom Out', '-', 'Enter Full Screen']);
@@ -234,12 +265,12 @@ app('two files that come at once are asked for one after the other, and after a 
   bring();
   await wait(1_000);
   await app.press('OK');
-  // These panels are macOS's own. Nobody wants the files, but each panel has to come.
+  // These panels are the system's own. Nobody wants the files, but each panel has to come.
   await until('the end of both', async () => (await app.do('cancel'), (await app.js('window.over'))?.length === 2));
   assert.equal(new Set(await app.js('window.over')).size, 2);
 });
 
-app('files that somebody drops on the page reach it, and open nothing else', async (app) => {
+onAMac('files that somebody drops on the page reach it, and open nothing else', async (app) => {
   const files = ['a.txt', 'b.txt'].map((name) => join(scratch, name));
   for (const file of files) writeFileSync(file, `this is ${basename(file)}`);
   await app.size(600, 400);
@@ -275,18 +306,18 @@ app('the log says what happened, and names nobody', async (app) => {
   await app.js('location.reload()');
   await app.js('zekktris.openServerPicker()');
   await until('the server window', () => app.servers(`!!document.getElementById('log')`));
-  if (process.env.ZK_SEEN) await app.picture(join(pictures, 'servers.tiff'), 'servers');
+  if (process.env.ZK_SEEN && !WINDOWS) await app.picture(join(pictures, 'servers.tiff'), 'servers');
   await app.servers(`document.getElementById('log').click()`);
   await until('it opens', () => app.saw('OpenLog'));
   const log = logged();
   const lines = log.trim().split('\n');
   for (const line of lines) assert.match(line, /^20\d\d-\d\d-\d\d \d\d:\d\d:\d\d \S/);
-  assert.match(lines[0], /Zekktris \d+\.\d+\.\d+ starts: macOS .*, WebKit \d/);
+  assert.match(lines[0], /Zekktris \d+\.\d+\.\d+ starts: (macOS .*, WebKit \d|Windows build \d+, WebView2 \d)/);
   for (const step of ['the website is open', 'a call begins', 'opened with a link', 'the computer is locked']) assert.ok(log.includes(step), log);
   assert.doesNotMatch(log, /Sam|Hello|127\.0\.0\.1|channel|77/);
 });
 
-app('a wrong word gets a red line and stays as it is', async (app) => {
+onAMac('a wrong word gets a red line and stays as it is', async (app) => {
   await app.size(700, 500);
   await app.js(`void (document.body.innerHTML = '<textarea style="width: 600px; font-size: 40px; color: #000; background: #fff; caret-color: #000"></textarea>')`);
   await app.js(`document.querySelector('textarea').focus()`);
@@ -316,14 +347,17 @@ app('the website hears when nobody can see the window', async (app) => {
   await hears('the window is closed', 'seen false');
   await app.do('reopen');
   await hears('it is back', 'seen true');
-  await app.do('hide all');
-  await hears('the whole app is hidden', 'seen false');
+  if (WINDOWS) await app.key('Ctrl+M');
+  else await app.do('hide all');
+  await hears('the whole app is away', 'seen false');
   await app.do('reopen');
   await hears('and back', 'seen true');
 });
 
-app('in a call this Mac doesn\'t fall asleep', async (app) => {
-  const awake = () => execFileSync('pmset', ['-g', 'assertions'], { encoding: 'utf8' }).includes(`pid ${app.program.pid}(`);
+app('in a call this computer doesn\'t fall asleep', async (app) => {
+  const awake = WINDOWS
+    ? () => /zekktris-desktop\.exe\s+A call is on/.test(powershell('powercfg /requests'))
+    : () => execFileSync('pmset', ['-g', 'assertions'], { encoding: 'utf8' }).includes(`pid ${app.program.pid}(`);
   assert.equal(awake(), false);
   await app.js('zekktris.setCallActive(true)');
   await until('it stays awake', awake);
@@ -332,8 +366,8 @@ app('in a call this Mac doesn\'t fall asleep', async (app) => {
   await until('it may sleep again', () => !awake());
 });
 
-// Only a window that stays hidden has its bar in a test.
-app('the bar has the theme\'s colour, and the round buttons work', async (app) => {
+// On a Mac only a window that stays hidden has its bar in a test.
+app('the bar and the icons have the colours of the theme', async (app) => {
   // As the website does it: first the colour, then the icon in the same theme.
   const theme = (bar, accent) => app.js(`(() => {
     document.head.querySelector('meta')?.remove();
@@ -348,12 +382,22 @@ app('the bar has the theme\'s colour, and the round buttons work', async (app) =
     window.zekktris.setAppIcon({ window: canvas.toDataURL('image/png') });
     document.title = '(3) #general · Zekktris';
   })()`);
-  await app.pictureOf('bar', join(pictures, 'bar-first.png'));
+  if (!WINDOWS) await app.pictureOf('bar', join(pictures, 'bar-first.png'));
   await theme('#000000', '#ff8a3d');
   await until('the bar is black', () => app.saw('Colour(Colour(0, 0, 0))'));
-  for (const what of ['bar', 'dock', 'tray']) await app.pictureOf(what, join(pictures, `${what}-theme.png`));
   await until('the colour is kept for the next start', () => written().barColour === '#000000');
+  if (WINDOWS) {
+    await app.do('reopen');
+    for (const [bar, accent] of [['#000000', '#ff8a3d'], ['#40205a', '#7be0c3']]) {
+      await theme(bar, accent);
+      await until(`the bar has the colour ${bar}`, async () => (await barColour(app)) === bar);
+      screen(`a theme with ${bar}`);
+    }
+    return;
+  }
 
+  for (const what of ['bar', 'dock', 'tray']) await app.pictureOf(what, join(pictures, `${what}-theme.png`));
+  // And the round buttons work.
   await app.do('reopen');
   await until('it is shown', async () => (await app.look()).visible);
   for (const entry of ['Minimize', 'Enter Full Screen']) await until(entry, () => app.canChoose(entry));

@@ -299,7 +299,10 @@ app('a script opens the browser only after a click', async (app) => {
     <script>
       window.open('https://example.com/alone');
       setTimeout(() => window.open('https://example.com/later'), 200);
-      setTimeout(() => fetch('/opened'), 500);
+      // One after another: nobody could use the computer any more.
+      let times = 0;
+      const again = setInterval(() => (location.href = ++times % 2 ? 'https://example.com/' + times : 'mailto:sam@example.com'), 20);
+      setTimeout(() => (clearInterval(again), fetch('/opened')), 500);
     </script>`);
   await app.js(`void (location.href = '/opens')`);
   // Whoever asks the page something clicks in it, as far as the page can tell. So it says by itself how far it is.
@@ -328,8 +331,8 @@ app('a frame sends nobody anywhere, until somebody clicks in it', async (app) =>
   // On Windows the browser lets a frame move the window to another page of the same server, and doesn't say who it was.
   const away = ['https://example.com/location', ...(WINDOWS ? [] : [`${home.origin}/taken`])];
   elsewhere.pages['/sends'] = (_, answer) => html(answer, `
-    <a href="https://example.com/link" target="_blank" style="position:fixed;inset:0">x</a>
-    <a href="https://example.com/top" target="_top">x</a>
+    <a href="https://example.com/link" target="_blank" style="position:fixed;inset:0;right:50%">x</a>
+    <a href="https://example.com/top" target="_top" style="position:fixed;inset:0;left:50%">x</a>
     <script>
       for (const a of document.querySelectorAll('a')) a.click();
       window.open('https://example.com/open');
@@ -343,9 +346,12 @@ app('a frame sends nobody anywhere, until somebody clicks in it', async (app) =>
   await app.js(`void (location.href = '/framed')`);
   await until('the frame', () => app.js(`window.heard === 'done'`));
   assert.deepEqual(outside(app), []);
-  await app.click();
+  const { size: [width, height] } = await app.look();
+  await app.click(width / 4, height / 2);
   await until('the browser', () => outside(app).length);
-  assert.deepEqual(outside(app), ['https://example.com/link']);
+  await app.click(width * 3 / 4, height / 2);
+  await until('the browser again', () => outside(app).length > 1);
+  assert.deepEqual(outside(app), ['https://example.com/link', 'https://example.com/top']);
   assert.equal(await app.js('location.pathname'), '/framed');
 });
 
@@ -506,6 +512,15 @@ app('a server that has moved is followed, and the app starts again', async (app)
   assert.ok(app.saw('StartAgain'));
   assert.equal(written().serverUrl, elsewhere.origin);
 }, { first: moves(() => elsewhere.origin) });
+
+app('a server that moves while the app runs is followed when the page is loaded again', async (app) => {
+  moves(() => elsewhere.origin)();
+  await app.js('void location.reload()');
+  await until('a check', () => app.saw(`Check("${elsewhere.origin}")`));
+  await app.gone;
+  assert.ok(app.saw('StartAgain'));
+  assert.equal(written().serverUrl, elsewhere.origin);
+});
 
 app('a server that sends the app to another one asks first', async (app) => {
   const other = named(elsewhere);

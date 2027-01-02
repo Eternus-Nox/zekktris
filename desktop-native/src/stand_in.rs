@@ -7,16 +7,17 @@ use crate::program::{Program, Told};
 use crate::system;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::{env, fs, io, path::PathBuf, process, thread};
+use std::{env, fs, io, path::PathBuf, process, thread, time::Duration};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::window::Window;
 use zekktris_desktop::app::{Computer, Do, Event, Window as Seen};
 use zekktris_desktop::idle::Sample;
+use zekktris_desktop::update::{Source, from_hex};
 
 /// Under any other id it would write into what somebody's own Zekktris has stored.
 pub fn only_in_tests() {
-    if system::id() != "test.zekktris.desktop" {
+    if !system::id().starts_with("test.zekktris.") {
         eprintln!("this build is for tests only");
         process::exit(1);
     }
@@ -30,10 +31,21 @@ pub fn is_here(address: &str) -> bool {
     names.filter_map(|name| rest.strip_prefix(name)).any(|rest| rest.starts_with(':'))
 }
 
+/// `ZK_UPDATES` names the place of the newer version and the key that has signed it. Without it there is none.
+pub fn source() -> Source {
+    let said = env::var("ZK_UPDATES").unwrap_or_default();
+    let (place, key) = said.split_once(' ').filter(|(place, _)| is_here(place)).unwrap_or_default();
+    Source { place: place.to_owned(), keys: from_hex(key).into_iter().collect(), ..Source::ours() }
+}
+
 pub fn open_door(tell: EventLoopProxy<Told>) {
     thread::spawn(move || {
         for line in io::stdin().lines().map_while(Result::ok) {
             let _ = tell.send_event(Told::Door(line));
+        }
+        // A newer version comes without a script. It gets a moment to open its page, by which a test knows it.
+        if env::args().any(|a| a == crate::UPDATED) {
+            thread::sleep(Duration::from_secs(5));
         }
         // Whoever started this is gone.
         let _ = tell.send_event(Told::App(Event::Quit));
@@ -149,12 +161,20 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
     let paths = |it: &Value| -> Option<Vec<PathBuf>> {
         it.as_array().map(|all| all.iter().filter_map(Value::as_str).map(PathBuf::from).collect())
     };
+    if let Some(tray) = program.the_tray() {
+        let is = match text("choose") {
+            Some(title) => Some(json!(tray.choose(title))),
+            _ if said["do"] == "tray" => Some(json!(tray.lines())),
+            _ => None,
+        };
+        if let Some(is) = is {
+            return say(json!({ "id": id, "is": is }));
+        }
+    }
     #[cfg(not(windows))]
     if let Some(tray) = program.the_tray() {
-        let is = match (text("choose"), text("can choose")) {
-            (Some(title), _) => Some(json!(tray.choose(title))),
-            (_, Some(title)) => Some(json!(tray.can_choose(title))),
-            _ if said["do"] == "tray" => Some(json!(tray.lines())),
+        let is = match text("can choose") {
+            Some(title) => Some(json!(tray.can_choose(title))),
             _ if said["do"] == "menu bar" => Some(json!(tray.bar())),
             _ if said["copied"].is_string() => Some(json!(fs::read(text("copied").unwrap_or("")).map(system::stand_in::copied).is_ok())),
             _ if said["do"] == "hide all" => Some(json!(system::stand_in::hide_all(&main.window))),
