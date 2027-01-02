@@ -14,6 +14,8 @@
 # <window> and <name> are patterns. Small and large letters differ in a name. A window also goes by the name of its kind. What isn't there in time ends with 1.
 param([string]$What, [string]$Window, [string]$Name, [string]$Button, [string]$Y, [int]$Seconds = 10)
 $ErrorActionPreference = 'Stop'
+# What the tests read is UTF-8, whatever this console was set to before.
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 Add-Type -Namespace Hand -Name User -MemberDefinition @'
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);

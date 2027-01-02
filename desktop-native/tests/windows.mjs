@@ -151,6 +151,8 @@ app('whoever was typing goes on typing, whatever came in between', async (app) =
   await app.key('F11');
   await until('it fills the screen', async () => (await app.look())['fills the screen']);
   await goesOn('the full screen');
+  await app.click(300, 16);
+  await goesOn('a click on the bar');
 });
 
 async function write(app, text) {

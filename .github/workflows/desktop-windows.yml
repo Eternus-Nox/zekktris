@@ -141,7 +141,7 @@ jobs:
   call:
     name: An encrypted call
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       RUST: 1.100.1
       LIVEKIT: 1.9.12
@@ -209,6 +209,13 @@ jobs:
         timeout-minutes: 8
         working-directory: desktop-native
         run: node --test --test-reporter=spec tests/keys.mjs
+
+      # For now.
+      - name: See whether a page that nobody sees goes on for minutes
+        if: always()
+        timeout-minutes: 9
+        working-directory: desktop-native
+        run: node --test --test-reporter=spec tests/long.mjs
 
       # For now: the app of today and this one in the same moments.
       - name: Get the app of today

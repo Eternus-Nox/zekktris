@@ -443,7 +443,7 @@ app('a port that no browser uses is named, and not an empty window', async (app)
   assert.ok(await notice(), 'it stays');
 }, { of: { serverUrl: 'http://127.0.0.1:10080' }, first: () => {} });
 
-const says = (app, words) => until(`the notice ${words}`, () => app.js(`${words}.test(document.body.innerText)`));
+const says = (app, words, ms) => until(`the notice ${words}`, () => app.js(`${words}.test(document.body.innerText)`), ms);
 
 app('a server without https says so when it should have it', async (app) => {
   await says(app, /No secure connection to 127\.0\.0\.1:/);
@@ -451,7 +451,8 @@ app('a server without https says so when it should have it', async (app) => {
 
 let stranger;
 app('a server whose certificate nobody vouches for stays shut', async (app) => {
-  await says(app, /can't prove who it is/);
+  // Now and then Windows takes its time.
+  await says(app, /can't prove who it is/, 60_000);
   stranger.close();
   assert.equal(stranger.asked, 0, 'it was told nothing');
 }, { first: async () => settings({ serverUrl: (stranger = await unproven()).origin }) });

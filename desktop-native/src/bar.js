@@ -66,13 +66,11 @@
     bar.append(part);
     return part;
   };
+  // What somebody types goes on where it went before, also after they moved the window.
+  bar.onmousedown = (e) => e.preventDefault();
   add('span', 'title', { textContent: 'Zekktris' });
   add('span', 'spacer');
-  for (const name of look.buttons) {
-    // What somebody types goes on where it went before.
-    const keepsTheKeys = (e) => e.preventDefault();
-    show(add('button', `btn ${name}`, { tabIndex: -1, onclick: () => tell(name), onmousedown: keepsTheKeys }), name);
-  }
+  for (const name of look.buttons) show(add('button', `btn ${name}`, { tabIndex: -1, onclick: () => tell(name) }), name);
 
   // Without this button the window has only one size.
   const middle = bar.querySelector('.maximize');

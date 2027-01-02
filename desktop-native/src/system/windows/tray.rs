@@ -183,13 +183,15 @@ impl Menu {
 fn open_menu(window: HWND, at: POINT) {
     let entries = SHOWN.with_borrow(|shown| shown.as_ref().map(|shown| shown.entries.clone())).unwrap_or_default();
     let Ok(menu) = Menu::of(&entries) else { return };
-    // Above the mouse and to its left: beside the clock there is no room on the other side.
-    let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN;
+    let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_VERTICAL;
+    // It may not lie over this line above the mouse. So it opens to the right of it, and to the left where there is no room.
+    let line = RECT { left: at.x - 1, top: at.y - 2_000, right: at.x, bottom: at.y };
+    let beside = TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, rcExclude: line };
     // SAFETY: menu and window are there until the call is over, and that is when the menu is closed.
     let chosen = unsafe {
         // Otherwise a click elsewhere doesn't close it.
         let _ = SetForegroundWindow(window);
-        let chosen = TrackPopupMenuEx(menu.0, how.0, at.x, at.y, window, None).0;
+        let chosen = TrackPopupMenuEx(menu.0, how.0, at.x, at.y, window, Some(&beside)).0;
         // And the next time it would close at once. Microsoft asks for both.
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         chosen

@@ -38,6 +38,12 @@ async function everything(app) {
   const letters = [...'abcdefghijklmnopqrstuvwxyz0123456789'];
   const fresh = () => app.js(`void (document.body.innerHTML = '<textarea autofocus style="position:fixed;inset:32px 0 0;width:100%;height:80%;font-size:30px"></textarea>', document.querySelector('textarea').focus())`);
   await fresh();
+  await app.js(`void (() => {
+    window.felt = [];
+    const name = (it) => it?.id || it?.tagName || String(it);
+    for (const kind of ['pointerdown', 'mousedown', 'mouseup', 'click', 'focusin', 'focusout', 'blur', 'focus'])
+      window.addEventListener(kind, (e) => felt.push(kind + ':' + name(e.target)), true);
+  })()`);
   const goesOn = async (after, between) => {
     try {
       await between();
@@ -55,6 +61,7 @@ async function everything(app) {
       return [is.split(' ').at(-1).includes(letter), is];
     };
     const before = keyboard();
+    console.log('   the page felt:', await app.js(`(window.felt ?? []).splice(0).join(' ')`));
     let [ok, is] = await came();
     console.log(`${ok ? 'goes on ' : 'SILENT  '} ${after}: ${is} | ${before}`);
     if (ok) return;
@@ -82,7 +89,7 @@ async function everything(app) {
   const serverWindow = async () => (await servers(app), await wait(1_000));
   await goesOn('the server window, Esc', async () => (await serverWindow(), keys('{ESC}')));
   await goesOn('the server window, Alt+F4', async () => (await serverWindow(), keys('%{F4}')));
-  await goesOn('the server window, its button', async () => (await serverWindow(), await app.servers(`void [...document.querySelectorAll('button')].find((it) => it.textContent === 'Cancel').click()`)));
+  await goesOn('the server window, its button', async () => (await serverWindow(), await hand('click', '.', '^Cancel$')));
   await app.do('close servers').catch(() => {});
   await goesOn('F11 and back', async () => (keys('{F11}'), await wait(1_000), keys('{F11}')));
   await goesOn('a video and back', async () => (await app.js(`document.documentElement.requestFullscreen().then(() => true)`), await wait(1_000), keys('{ESC}'), await wait(700)));
@@ -90,7 +97,7 @@ async function everything(app) {
   await goesOn('the right mouse button, Esc', async () => (await press(300, 300, 'right'), await wait(800), keys('{ESC}')));
   await goesOn('the menu of the window, Esc', async () => (await press(450, 16, 'right'), await wait(800), keys('{ESC}')));
   await goesOn('Alt+Space, Esc', async () => (keys('% '), await wait(800), keys('{ESC}{ESC}')));
-  await goesOn('the button that puts it away, and the taskbar', async () => (await press(width - 115, 16), await wait(1_000), await hand('click', 'Shell_TrayWnd', '^At home.* - ')));
+  await goesOn('the button that puts it away, and the taskbar', async () => (await press(width - 115, 16), await wait(1_000), await hand('click', 'Shell_TrayWnd', '^(Zekktris|At home).* - ')));
   await goesOn('the cross, and a second start', async () => (await press(width - 23, 16), await wait(1_000), await app.do('reopen')));
   await goesOn('another window', async () => {
     const other = spawn('powershell', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Windows.Forms
@@ -119,7 +126,7 @@ async function everything(app) {
   });
 
   // What the browser says about a word without any better one.
-  for (const word of ['wrongg', 'zxqvkjw', 'Zekktris']) {
+  for (const word of ['qzxqzxqzxqzxqzxqzxqzxqzxqzx', 'jjjjjjjjjjjjjjjjjjjjjjjj', 'xkcdqzwvjxpfgh']) {
     await app.js(`void (document.body.innerHTML = '<textarea spellcheck="true" style="position:fixed;inset:32px 0 0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>', document.querySelector('textarea').focus())`);
     await wait(300);
     keys(`a ${word} word `);
