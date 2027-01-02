@@ -1373,7 +1373,8 @@ function VoiceDeviceSettings() {
         <select
           value={output}
           onChange={(e) => void changeOutput(e.target.value)}
-          className="mt-1 w-full px-3 py-2 bg-bg-1 border border-line rounded-md text-sm text-ink-1"
+          disabled={devices.outputs.length === 0}
+          className="mt-1 w-full px-3 py-2 bg-bg-1 border border-line rounded-md text-sm text-ink-1 disabled:opacity-60"
         >
           <option value="">System default</option>
           {devices.outputs.map((d) => (
