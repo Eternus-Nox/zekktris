@@ -364,9 +364,10 @@ final class AppStore: ObservableObject {
     private var risenPokes: Set<String> = []
     /// When somebody last poked in a DM, they or we: its pet shakes.
     @Published private(set) var petShakes: [String: Date] = [:]
-    /// A finger is on the chat's pet: dragging it isn't the swipe back. Read
-    /// by that gesture, so nothing has to be drawn anew for it.
-    var petIsTouched = false
+    /// A finger drags the chat's pet or wipes over hidden words: that isn't
+    /// the swipe back. Read by that gesture, so nothing has to be drawn anew
+    /// for it.
+    var fingerIsTaken = false
     /// Poke ids the open DM's history listed as unseen since it was opened:
     /// what the poke popover marks "New" (pokeHistory). Every GET …/pokes
     /// marks them all seen on the server, and opening the DM already sends one
@@ -10673,7 +10674,7 @@ final class AppStore: ObservableObject {
         // Never send a decrypted link to the server unless the user opted in.
         guard e2eeLinkPreviewsEnabled else { return }
         guard e2eeEmbeds[messageId] == nil, !e2eeEmbedResolving.contains(messageId) else { return }
-        let urls = Self.extractURLs(from: plaintext)
+        let urls = Self.extractURLs(from: HiddenText.without(plaintext))
         guard !urls.isEmpty else { return }
         e2eeEmbedResolving.insert(messageId)
         let targets = Array(urls.prefix(5))

@@ -4611,7 +4611,7 @@ struct MessageRow: View, Equatable {
         case .text(let t):
             // `t` (from repliedDisplay) is already profanity-masked upstream in
             // rowData when the viewer is a supervised child with the filter on.
-            if !t.isEmpty { return t }
+            if !t.isEmpty { return HiddenText.without(t) }
             if m.sticker != nil { return "🏷️ Sticker" }
             if m.attachments?.contains(where: { $0.isVoiceMessage == true }) == true { return "🎤 Voice message" }
             if m.attachments?.isEmpty == false { return "📎 Attachment" }
@@ -4845,7 +4845,7 @@ struct MessageRow: View, Equatable {
                 .padding(.vertical, 2)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(splitCodeBlocks(t).enumerated()), id: \.offset) { _, block in
+                    ForEach(Array(blocks(t).enumerated()), id: \.offset) { _, block in
                         blockView(block, color: color)
                     }
                 }
@@ -4857,8 +4857,20 @@ struct MessageRow: View, Equatable {
     // Mirrors the web's markdown pass 1: split ```fenced``` blocks out so they
     // render as monospace blocks while the rest goes through inline markdown.
     enum ContentBlock {
-        case text(String)
+        /// With a sign in the place of each of its hidden words (HiddenText).
+        case text(String, hidden: [String] = [])
         case code(String)
+    }
+
+    private func blocks(_ s: String) -> [ContentBlock] {
+        let (around, words) = HiddenText.apart(s)
+        var left = words[...]
+        return splitCodeBlocks(around).map { block in
+            guard case .text(let text, _) = block else { return block }
+            let here = text.unicodeScalars.filter { $0 == HiddenText.sign }.count
+            defer { left = left.dropFirst(here) }
+            return .text(text, hidden: Array(left.prefix(here)))
+        }
     }
 
     private func splitCodeBlocks(_ s: String) -> [ContentBlock] {
@@ -4891,13 +4903,21 @@ struct MessageRow: View, Equatable {
     @ViewBuilder
     private func blockView(_ block: ContentBlock, color: Color) -> some View {
         switch block {
-        case .text(let tt):
-            inlineText(tt)
-                .font(.zkSans(15))
-                .foregroundColor(color)
-                .tint(Theme.accent)
-                .fixedSize(horizontal: false, vertical: true)
-                .environment(\.openURL, linkOpenURL())
+        case .text(let tt, let hidden):
+            Group {
+                if hidden.isEmpty {
+                    inlineText(tt)
+                } else {
+                    HiddenWords(pieces: pieces(tt, hidden: hidden), color: color) { [store] in store.fingerIsTaken = $0 }
+                        // Edited, all of it is hidden again.
+                        .id([tt] + hidden)
+                }
+            }
+            .font(.zkSans(15))
+            .foregroundColor(color)
+            .tint(Theme.accent)
+            .fixedSize(horizontal: false, vertical: true)
+            .environment(\.openURL, linkOpenURL())
         case .code(let cc):
             codeBlockView(cc)
         }
@@ -4923,7 +4943,8 @@ struct MessageRow: View, Equatable {
     // Compiled once (was rebuilt on every row render): the fenced-code-block
     // splitter and the mention-token matcher. NSRegularExpression compilation
     // is the expensive part — matching against a short message body is cheap.
-    private static let codeBlockRegex = try! NSRegularExpression(pattern: "```[^\\n]*\\n?([\\s\\S]*?)```")
+    // (A first line of its own may name the language.)
+    private static let codeBlockRegex = try! NSRegularExpression(pattern: "```(?:[A-Za-z0-9+#._-]*\\n)?([\\s\\S]*?)```")
     private static let mentionRegex = try! NSRegularExpression(pattern: "<@!?\\d+>|<@&\\d+>|<#\\d+>|@everyone\\b|@here\\b")
 
     private func parseSegments(_ s: String) -> [ContentSeg] {
@@ -5055,6 +5076,50 @@ struct MessageRow: View, Equatable {
             }
         }
         return result
+    }
+
+    /// The same in pieces, for a text with hidden words in it: a style may
+    /// begin before them and end behind.
+    private func pieces(_ around: String, hidden: [String]) -> [TextPiece] {
+        var place = -1
+        return parseSegments(around).flatMap { seg -> [TextPiece] in
+            guard case .text(let t) = seg else { return [piece(seg)] }
+            return HiddenText.parts(of: richContent(t)).flatMap { part -> [TextPiece] in
+                switch part {
+                case .words(let words): return [TextPiece(kind: .words(words))]
+                case .hidden(let style):
+                    place += 1
+                    return hiddenPieces(hidden.indices.contains(place) ? hidden[place] : "", place, style)
+                }
+            }
+        }
+    }
+
+    /// On one line with the rest, also where code stands in it.
+    private func hiddenPieces(_ words: String, _ place: Int, _ style: AttributeContainer) -> [TextPiece] {
+        splitCodeBlocks(words).enumerated().flatMap { n, block -> [TextPiece] in
+            let lineEnd = n == 0 ? [] : [TextPiece(kind: .words(AttributedString("\n")), hidden: place)]
+            switch block {
+            case .code(let text):
+                var code = AttributedString(text)
+                code.font = .zkMono(13.5)
+                code.backgroundColor = Theme.bg3
+                return lineEnd + [TextPiece(kind: .words(code), hidden: place)]
+            case .text(let text, _):
+                return lineEnd + parseSegments(text).map { piece($0, place, style) }
+            }
+        }
+    }
+
+    private func piece(_ seg: ContentSeg, _ place: Int? = nil, _ style: AttributeContainer = .init()) -> TextPiece {
+        switch seg {
+        case .text(let text): return TextPiece(kind: .words(richContent(text).within(style)), hidden: place)
+        case .emoji(let emoji):
+            guard let image = store.emojiImage(for: emoji) else {
+                return TextPiece(kind: .words(AttributedString(":\(emoji.name):").within(style)), hidden: place)
+            }
+            return TextPiece(kind: .picture(image, emoji.name), hidden: place)
+        }
     }
 
     @ViewBuilder
@@ -6515,7 +6580,7 @@ private struct SearchResultRow: View {
     }
 
     private var previewText: String {
-        if !message.text.isEmpty { return message.text }
+        if !message.text.isEmpty { return HiddenText.without(message.text) }
         if message.poll != nil { return "📊 Poll" }
         if message.attachments?.isEmpty == false { return "📎 Attachment" }
         return "(no text)"
@@ -6621,7 +6686,7 @@ private struct DMSearchResultRow: View {
     }
 
     private var previewText: String {
-        if !message.text.isEmpty { return message.text }
+        if !message.text.isEmpty { return HiddenText.without(message.text) }
         if message.poll != nil { return "📊 Poll" }
         if message.attachments?.isEmpty == false { return "📎 Attachment" }
         return "(no text)"
@@ -7875,7 +7940,7 @@ struct PinPanelView: View {
     private func pinText(_ m: Message) -> String {
         switch store.display(for: m, in: channel) {
         case .text(let t):
-            if !t.isEmpty { return t }
+            if !t.isEmpty { return HiddenText.without(t) }
             if m.sticker != nil { return "🏷️ Sticker" }
             if m.attachments?.contains(where: { $0.isVoiceMessage == true }) == true { return "🎤 Voice message" }
             if m.attachments?.isEmpty == false { return "📎 Attachment" }
@@ -8438,10 +8503,10 @@ struct SavedView: View {
             if m.attachments?.contains(where: { $0.isVoiceMessage == true }) == true { return "🎤 Voice message" }
             if m.attachments?.isEmpty == false { return "📎 Attachment" }
             if m.poll != nil { return "📊 Poll" }
-            if let fwd = m.forwardedFrom { return "↪︎ \(fwd.content)" }
+            if let fwd = m.forwardedFrom { return "↪︎ \(HiddenText.without(fwd.content))" }
             return "Message"
         }
-        return m.text
+        return HiddenText.without(m.text)
     }
 }
 

@@ -287,6 +287,7 @@ targets:
       - path: Zekktris/E2EE.swift
       - path: Zekktris/AppGroupConfig.swift
       - path: Zekktris/ShownNotification.swift
+      - path: Zekktris/HiddenText.swift
     info:
       path: NotificationService/Info.plist
       properties:
@@ -373,6 +374,8 @@ targets:
       # The iPhone's theme palette (SwiftUI only), so the watch is drawn in
       # the theme the phone relays (WatchTheme.swift).
       - path: Zekktris/ThemePalette.swift
+      # Which words of a message are hidden: the watch leaves them out.
+      - path: Zekktris/HiddenText.swift
     dependencies:
       # Bundles + embeds the watchOS widget/complication extension into the
       # watch app.
@@ -791,6 +794,12 @@ targets:
       - path: Zekktris/AdminStorage.swift
       # "/" in a chat's text box.
       - path: Zekktris/SlashCommands.swift
+      # Hidden words: which ones they are, and the fog over them.
+      # (The cases are those of the website and the servers.)
+      - path: Zekktris/HiddenText.swift
+      - path: Zekktris/Fog.swift
+      - path: ../packages/shared/test/hidden-text.json
+        buildPhase: resources
       # Who finds "Copy Channel ID" in the menus.
       - path: Zekktris/CopyIds.swift
       # What a signed-in device is called. Foundation only.

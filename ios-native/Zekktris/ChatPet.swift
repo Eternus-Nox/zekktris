@@ -62,12 +62,12 @@ struct ChatPet: View {
         // A turn later: the swipe back asks about the same touch as it ends.
         .onChange(of: touched) { _, touched in
             DispatchQueue.main.async {
-                store.petIsTouched = touched
+                store.fingerIsTaken = touched
                 // The system took the touch away in the middle of a drag.
                 if !touched { held = nil }
             }
         }
-        .onDisappear { store.petIsTouched = false }
+        .onDisappear { store.fingerIsTaken = false }
     }
 
     /// What a message is called from the moment it is sent: its id changes
@@ -78,7 +78,7 @@ struct ChatPet: View {
         DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .updating($touched) { _, touched, _ in touched = true }
             .onChanged { value in
-                store.petIsTouched = true
+                store.fingerIsTaken = true
                 let by = value.translation
                 guard held != nil || hypot(by.width, by.height) >= PetSpot.dragFrom else { return }
                 let from = spot.centre(in: area)

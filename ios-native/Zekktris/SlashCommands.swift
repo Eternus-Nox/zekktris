@@ -103,7 +103,7 @@ enum SlashCommands {
         case "shrug": return after(Shrug.text)
         case "tableflip": return after("(╯°□°)╯︵ ┻━┻")
         case "unflip": return after("┬─┬ ノ( ゜-゜ノ)")
-        case "spoiler": return arg.isEmpty ? input : "||\(arg)||"
+        case "spoiler": return arg.isEmpty ? input : HiddenText.hiding(arg)
         default: return input
         }
     }
