@@ -187,6 +187,7 @@ import com.zekktris.AppState
 import com.zekktris.AppStore
 import com.zekktris.data.Config
 import com.zekktris.data.Disappearing
+import com.zekktris.data.HiddenText
 import com.zekktris.data.Motion
 import com.zekktris.data.Pokes
 import com.zekktris.data.ZekkPet
@@ -206,6 +207,7 @@ import com.zekktris.ui.components.ImageLightbox
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.MessageContent
 import com.zekktris.ui.components.PrimaryButton
+import com.zekktris.ui.components.AuthorMark
 import com.zekktris.ui.components.NameTag
 import com.zekktris.ui.components.StaffName
 import com.zekktris.ui.components.StreakPill
@@ -913,6 +915,7 @@ private fun DmSettingsSheet(
     var e2eeBusy by remember(channelId) { mutableStateOf(false) }
     var e2eeErr by remember(channelId) { mutableStateOf<String?>(null) }
     var confirmDisableE2EE by remember(channelId) { mutableStateOf(false) }
+    var confirmClose by remember(channelId) { mutableStateOf(false) }
     var showMediaGallery by remember(channelId) { mutableStateOf(false) }
     var showDisappearing by remember(channelId) { mutableStateOf(false) }
 
@@ -1122,10 +1125,7 @@ private fun DmSettingsSheet(
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable {
-                        store.closeDm(channelId)
-                        onDismiss()
-                    }
+                    .clickable { confirmClose = true }
                     .padding(vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1133,7 +1133,7 @@ private fun DmSettingsSheet(
                 Text("Close DM", color = ZkStatus.danger, fontFamily = ZkSans, fontSize = 15.sp, modifier = Modifier.padding(start = 8.dp))
             }
             Text(
-                "Removes this conversation from your list. The other person keeps their copy.",
+                "Deletes your copy of this chat. The other person keeps theirs.",
                 color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 11.sp,
             )
         }
@@ -1145,6 +1145,19 @@ private fun DmSettingsSheet(
 
     if (showDisappearing) {
         DisappearingMessagesDialog(store, state, channelId, onDismiss = { showDisappearing = false })
+    }
+
+    if (confirmClose) {
+        val other = channel?.recipients?.firstOrNull()
+        val name = store.dmNickname(other?.id) ?: other?.bestName ?: "this person"
+        ConfirmDialog(
+            title = "Close your chat with $name?",
+            body = "This deletes your copy, and nobody can bring it back. $name keeps theirs. If you write to each other again, a new, empty chat begins.",
+            confirm = "Close DM",
+            danger = true,
+            onDismiss = { confirmClose = false },
+            onConfirm = { confirmClose = false; store.closeDm(channelId); onDismiss() },
+        )
     }
 
     if (confirmDisableE2EE) {
@@ -1212,7 +1225,7 @@ private fun PinRow(m: Message, onUnpin: () -> Unit) {
 }
 
 private fun pinPreview(m: Message): String = when {
-    m.content.isNotBlank() -> m.content
+    m.content.isNotBlank() -> HiddenText.without(m.content)
     m.sticker != null -> "🏷️ Sticker"
     m.attachments.isNotEmpty() -> "📎 Attachment"
     else -> "Message"
@@ -2802,7 +2815,7 @@ private fun MessageRow(
             val refBody: String? = remember(ref?.channelId, ref?.content, refUnlocked, maskProfane) {
                 if (ref == null) null else {
                     val rendered = store.renderContent(ref.channelId, ref.content)
-                    (if (maskProfane) ProfanityFilter.mask(rendered) else rendered).ifBlank { "attachment" }
+                    HiddenText.without(if (maskProfane) ProfanityFilter.mask(rendered) else rendered).ifBlank { "attachment" }
                 }
             }
             Row(
@@ -2873,6 +2886,9 @@ private fun MessageRow(
                                 .weight(1f, fill = false)
                                 .clickable(enabled = profileTapEnabled) { msg.author?.let { store.openProfile(it) } },
                         )
+                        val mark = Modifier.align(Alignment.CenterVertically).padding(start = 5.dp)
+                        if (msg.webhookId != null) AuthorMark("WEBHOOK", p.accent2, mark)
+                        else if (realAuthor?.isBot == true) AuthorMark("BOT", p.accent, mark)
                         Text(
                             shortTime(msg.createdAt),
                             color = ZkInk.ink3,
@@ -2882,7 +2898,10 @@ private fun MessageRow(
                         if (disappears) DisappearingBadge(Modifier.align(Alignment.CenterVertically).padding(start = 4.dp))
                     }
                 }
-                msg.forwardedFrom?.let { ForwardedBlock(it) }
+                msg.forwardedFrom?.let { fwd ->
+                    val said = remember(fwd.content, maskProfane) { if (maskProfane) ProfanityFilter.mask(fwd.content) else fwd.content }
+                    ForwardedBlock(fwd, said, mentionResolve, emojiUrl)
+                }
                 if (msg.content.isNotBlank()) {
                     // E2EE: decrypt when unlocked, else a lock tombstone; plain
                     // content passes through unchanged. Memoized on (content, unlock)
@@ -3052,10 +3071,11 @@ private fun openLink(handler: UriHandler, url: String) {
     if (url.startsWith("http://") || url.startsWith("https://")) runCatching { handler.openUri(url) }
 }
 
-/** "Forwarded from X in #Y" snapshot block, above the message body. */
+/** "Forwarded from X in #Y" snapshot block, above the message body. [said]: its text, as this person may see it. */
 @Composable
-private fun ForwardedBlock(fwd: ForwardSource) {
+private fun ForwardedBlock(fwd: ForwardSource, said: String, resolve: (Char, String) -> String, emojiUrl: (String) -> String?) {
     val p = ZkTheme.palette
+    val links = LocalUriHandler.current
     val who = fwd.author?.bestName ?: "Unknown"
     val where = fwd.channel?.name?.let { "#$it" } ?: "a channel"
     Row(Modifier.padding(vertical = 2.dp).height(IntrinsicSize.Min)) {
@@ -3066,10 +3086,10 @@ private fun ForwardedBlock(fwd: ForwardSource) {
                 color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 11.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            if (fwd.content.isBlank()) {
+            if (said.isBlank()) {
                 Text("[unavailable]", color = ZkInk.ink4, fontFamily = ZkSans, fontStyle = FontStyle.Italic, fontSize = 14.sp, modifier = Modifier.padding(top = 1.dp))
             } else {
-                Text(fwd.content, color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 14.sp, modifier = Modifier.padding(top = 1.dp))
+                MessageContent(said, resolve, emojiUrl, onLink = { openLink(links, it) }, Modifier.padding(top = 1.dp), color = ZkInk.ink2)
             }
         }
     }
@@ -5101,7 +5121,7 @@ private fun ChannelSearchSheet(
                                     Text(shortTime(m.createdAt), color = ZkInk.ink4, fontFamily = ZkSans, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp))
                                 }
                                 val preview = when {
-                                    m.content.isNotBlank() -> store.renderContent(m.channelId, m.content)
+                                    m.content.isNotBlank() -> HiddenText.without(store.renderContent(m.channelId, m.content))
                                     m.poll != null -> "📊 Poll"
                                     m.attachments.isNotEmpty() -> "📎 Attachment"
                                     else -> "Message"

@@ -50,6 +50,7 @@
  * enforce the byte budget on the final payload (services/pushBudget.ts).
  */
 
+import { withoutHidden } from '@zekktris/shared/hiddenText';
 import type { PushPayload } from './push';
 import { E2EE_CIPHERTEXT_RE } from './messageGates';
 
@@ -194,7 +195,7 @@ export function buildMessagePush(input: MessagePushInput): (r: MessagePushRecipi
   // The body: the text (never ciphertext) or the media label.
   const suffix = input.isDM ? '' : `  ·  #${channelName}`;
   const room = Math.max(40, PUSH_BODY_MAX - suffix.length);
-  const plainText = contentEncrypted ? '' : truncate(input.content, room);
+  const plainText = contentEncrypted ? '' : truncate(withoutHidden(input.content), room);
   const messagePart = plainText || media.label;
   const contentBody = input.isDM ? messagePart : `${messagePart}${suffix}`;
 

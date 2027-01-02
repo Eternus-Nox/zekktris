@@ -82,7 +82,7 @@ final class NotificationService: UNNotificationServiceExtension {
 
         // 2. E2EE preview — decrypt with the channel key, if we have it.
         if let wire, let key, let plaintext = E2EE.decrypt(wire, key: key) {
-            draft.update { $0.body = plaintext }
+            draft.update { $0.body = HiddenText.without(plaintext) }
         }
 
         // 3 + 4. The photo — an unencrypted one's own URL, or the encrypted

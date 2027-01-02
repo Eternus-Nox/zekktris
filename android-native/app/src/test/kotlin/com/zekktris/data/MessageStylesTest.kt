@@ -19,9 +19,16 @@ class MessageStylesTest {
 
     @Test fun `a style ends at its second marker`() {
         assertEquals("<** bold> plain", read("**bold** plain"))
-        assertEquals("<* a> b <_ c> d <~~ e> f <|| g> h <__ i> j", read("*a* b _c_ d ~~e~~ f ||g|| h __i__ j"))
+        assertEquals("<* a> b <_ c> d <~~ e> f <__ g> h", read("*a* b _c_ d ~~e~~ f __g__ h"))
         assertEquals("<** a> and <** b>", read("**a** and **b**"))
         assertEquals("<** bold>", read("**bold**"))
+    }
+
+    @Test fun `a shrug keeps both arms`() {
+        assertEquals(SHRUG, read(SHRUG))
+        assertEquals("<** no idea $SHRUG> <_ at all>", read("**no idea $SHRUG** _at all_"))
+        assertEquals("_no end $SHRUG", read("_no end $SHRUG"))
+        assertEquals("<_ an end $SHRUG>", read("_an end ${SHRUG}_"))
     }
 
     @Test fun `styles in styles`() {
@@ -33,7 +40,7 @@ class MessageStylesTest {
     }
 
     @Test fun `signs that are only signs`() {
-        for (text in listOf("2 * 3 * 4", "**open", "*a **open", "a * b", "****", "||||", "~~", "my_file_name.txt", "a_b _c", "*", "_", "5 * 3 = 15*")) {
+        for (text in listOf("2 * 3 * 4", "**open", "*a **open", "a * b", "****", "||a||", "~~", "my_file_name.txt", "a_b _c", "*", "_", "5 * 3 = 15*")) {
             assertEquals(text, read(text))
         }
         assertEquals("*a <** b> plain", read("*a **b** plain"))

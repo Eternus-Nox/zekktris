@@ -121,6 +121,7 @@ import { MicLevelMeter } from '../lib/MicLevelMeter';
 import { useStepUpPassword } from '../lib/StepUpPassword';
 import { recordSelfUser, useSelfStatus } from '../lib/selfStatus';
 import { effectiveStatusOf } from '../lib/presenceActivity';
+import { BotPicture } from './BotPicture';
 import { TransferRing } from './UploadProgressViews';
 
 type Status = 'online' | 'idle' | 'dnd' | 'invisible';
@@ -1373,7 +1374,8 @@ function VoiceDeviceSettings() {
         <select
           value={output}
           onChange={(e) => void changeOutput(e.target.value)}
-          className="mt-1 w-full px-3 py-2 bg-bg-1 border border-line rounded-md text-sm text-ink-1"
+          disabled={devices.outputs.length === 0}
+          className="mt-1 w-full px-3 py-2 bg-bg-1 border border-line rounded-md text-sm text-ink-1 disabled:opacity-60"
         >
           <option value="">System default</option>
           {devices.outputs.map((d) => (
@@ -1384,7 +1386,7 @@ function VoiceDeviceSettings() {
         </select>
         {devices.outputs.length === 0 && (
           <span className="block text-xs text-ink-3 mt-1">
-            Output device selection isn't supported in this browser. Audio uses your system default.
+            Calls play through the speaker your device uses. You can change it in the system's sound settings.
           </span>
         )}
       </label>
@@ -1740,6 +1742,7 @@ function GainModeOption({
 function MotionToggles() {
   const pokes = useMotion('pokes');
   const pet = useMotion('pet');
+  const fog = useMotion('fog');
   return (
     <>
       <ToggleRow
@@ -1753,6 +1756,12 @@ function MotionToggles() {
         help="It breathes, blinks and hops in your chats."
         checked={pet}
         onChange={(on) => setMotion('pet', on)}
+      />
+      <ToggleRow
+        title="Fog drifts"
+        help="Over hidden words, until you wipe it away."
+        checked={fog}
+        onChange={(on) => setMotion('fog', on)}
       />
     </>
   );
@@ -3070,10 +3079,10 @@ function SessionsSection() {
               key={s.id}
               className="flex items-start gap-2 rounded-md border border-line bg-bg-1/60 px-3 py-2"
             >
-              <DeviceIcon ua={s.userAgent} className="text-accent shrink-0 mt-0.5" />
+              <DeviceIcon ua={s.userAgent} app={s.app} className="text-accent shrink-0 mt-0.5" />
               <div className="flex-1 min-w-0 space-y-0.5">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-sm text-ink-1 truncate">{deviceLabel(s.userAgent)}</span>
+                  <span className="text-sm text-ink-1 truncate">{deviceLabel(s.userAgent, s.app)}</span>
                   {s.current && (
                     <span className="shrink-0 rounded-full bg-accent/15 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-accent">
                       THIS DEVICE
@@ -4493,6 +4502,18 @@ function BotsSection() {
     }
   }
 
+  const showBot = (now: import('@zekktris/client').Bot) =>
+    setBots((prev) => (prev ?? []).map((b) => (b.id === now.id ? now : b)));
+
+  async function handleRemovePicture(botId: string) {
+    try {
+      showBot((await rest.updateBot(botId, { avatarUrl: null })).bot);
+      toasts.push('Picture removed', 'success');
+    } catch (e) {
+      toasts.push(e instanceof ApiError ? e.message : 'Could not remove the picture', 'error');
+    }
+  }
+
   async function handleAddToGuild(botId: string, guildId: string) {
     try {
       await rest.addBotToGuild(guildId, botId);
@@ -4641,16 +4662,11 @@ function BotsSection() {
               className="rounded-lg border border-line bg-bg-2 p-3 space-y-2"
             >
               <div className="flex items-center gap-2">
-                <span
-                  className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-semibold overflow-hidden ${avatarColor(bot.id)}`}
-                >
-                  <span className="zk-avatar-initials">{avatarInitials(bot.displayName)}</span>
-                  <AvatarImage src={bot.avatarUrl} />
-                </span>
+                <BotPicture bot={bot} onChange={showBot} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
                     <span className="text-sm text-ink-1 truncate">{bot.displayName}</span>
-                    <span className="shrink-0 inline-flex items-center px-1.5 rounded bg-violet-500/20 text-violet-300 text-[0.5rem] font-bold uppercase tracking-wider leading-4">
+                    <span className="shrink-0 inline-flex items-center px-1.5 rounded bg-accent/20 text-accent text-[0.5rem] font-bold uppercase tracking-wider leading-4">
                       Bot
                     </span>
                   </div>
@@ -4737,6 +4753,15 @@ function BotsSection() {
                   >
                     {bot.botEventUrl ? 'Events: on' : 'Events'}
                   </button>
+                  {bot.avatarUrl && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRemovePicture(bot.id)}
+                      className="px-2.5 py-1 rounded-md bg-bg-1 border border-line text-xs text-ink-1 hover:bg-bg-3"
+                    >
+                      Remove picture
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleRegen(bot.id)}

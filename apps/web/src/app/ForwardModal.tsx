@@ -29,6 +29,7 @@ import { ModalHeader } from '../lib/ModalHeader';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
 import { e2eeSupported } from '../lib/e2eeSupport';
+import { withoutHidden } from '@zekktris/client';
 
 interface Props {
   message: Message;
@@ -187,7 +188,7 @@ export function ForwardModal({ message, onClose }: Props) {
                 {message.author?.displayName ?? '(unknown)'}
               </div>
               <div className="line-clamp-2 break-words">
-                {message.content || '(attachment)'}
+                {withoutHidden(message.content) || '(attachment)'}
               </div>
             </div>
           </div>

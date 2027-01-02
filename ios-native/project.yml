@@ -21,7 +21,7 @@ settings:
     # pushing a watch app whose version and build it already has, which is
     # how months of watch-Siri tests ran against an old build (stuck at 6
     # since Sep 25).
-    CURRENT_PROJECT_VERSION: "18"
+    CURRENT_PROJECT_VERSION: "19"
     # Apple Developer Team — set here (not only in Xcode) so `xcodegen generate`
     # doesn't drop code signing and break the archive. Applies to all targets.
     DEVELOPMENT_TEAM: "4QF34MB8R3"
@@ -287,6 +287,7 @@ targets:
       - path: Zekktris/E2EE.swift
       - path: Zekktris/AppGroupConfig.swift
       - path: Zekktris/ShownNotification.swift
+      - path: Zekktris/HiddenText.swift
     info:
       path: NotificationService/Info.plist
       properties:
@@ -373,6 +374,8 @@ targets:
       # The iPhone's theme palette (SwiftUI only), so the watch is drawn in
       # the theme the phone relays (WatchTheme.swift).
       - path: Zekktris/ThemePalette.swift
+      # Which words of a message are hidden: the watch leaves them out.
+      - path: Zekktris/HiddenText.swift
     dependencies:
       # Bundles + embeds the watchOS widget/complication extension into the
       # watch app.
@@ -738,6 +741,7 @@ targets:
       # (MediaPrep.swift, below, is what it uses).
       - path: Zekktris/PendingAttachment.swift
       - path: Zekktris/ChatDrafts.swift
+      - path: Zekktris/AppVersion.swift
       # Whether, and how, something may be sent to a chat that is or isn't
       # encrypted.
       - path: Zekktris/Sealing.swift
@@ -790,6 +794,12 @@ targets:
       - path: Zekktris/AdminStorage.swift
       # "/" in a chat's text box.
       - path: Zekktris/SlashCommands.swift
+      # Hidden words: which ones they are, and the fog over them.
+      # (The cases are those of the website and the servers.)
+      - path: Zekktris/HiddenText.swift
+      - path: Zekktris/Fog.swift
+      - path: ../packages/shared/test/hidden-text.json
+        buildPhase: resources
       # Who finds "Copy Channel ID" in the menus.
       - path: Zekktris/CopyIds.swift
       # What a signed-in device is called. Foundation only.

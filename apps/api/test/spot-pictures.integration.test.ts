@@ -13,6 +13,7 @@ import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
 import { readImageHeader } from '../src/lib/imageHeader';
 import { canShrinkPictures } from '../src/lib/media';
+import { createBot } from '../src/services/bots';
 import * as uploads from '../src/services/uploads';
 import { nextSnowflake } from '../src/snowflake';
 import { asFile, fixture, gif, png, scene } from './helpers/pictures';
@@ -154,6 +155,42 @@ describe.runIf(ready)('pictures for a spot', () => {
     await stored(second.json.user.avatarUrl);
     const old = path.join(env.UPLOAD_DIR, first.json.user.avatarUrl.split('/')[2]);
     await expect.poll(() => fs.access(old).then(() => 'there', () => 'gone')).toBe('gone');
+  });
+
+  it('a bot gets one from whoever made it, and from nobody else', async () => {
+    const [maker, stranger] = [await someone(), await someone()];
+    const { bot } = await createBot({ ownerId: maker.id, username: `seen_${maker.id}`, displayName: 'Seen' });
+    const route = `/users/@me/bots/${bot.id}/avatar`;
+    const picture = (side: number) => asFile(png(side, 60, scene), 'a.png', 'image/png');
+
+    const saved = vi.spyOn(uploads, 'saveUploadedFile');
+    const refused = await send(route, stranger, picture(60));
+    expect([refused.status, refused.message]).toEqual([403, 'You do not own this bot.']);
+    expect((await send(`/users/@me/bots/${stranger.id}/avatar`, maker, picture(60))).status).toBe(404);
+    expect(saved).not.toHaveBeenCalled();
+    saved.mockRestore();
+
+    const first = await send(route, maker, picture(600));
+    expect(first.status).toBe(200);
+    expect(first.json.bot).toMatchObject({ id: String(bot.id), botOwnerId: String(maker.id), displayName: 'Seen' });
+    expect(await stored(first.json.bot.avatarUrl)).toMatchObject({ width: 60, height: 60 });
+    // The maker's own stays what it was.
+    const [own] = await db.select({ url: schema.users.avatarUrl }).from(schema.users).where(eq(schema.users.id, maker.id));
+    expect(own!.url).toBeNull();
+
+    const fileOf = (url: string) => path.join(env.UPLOAD_DIR, url.split('/')[2]!);
+    const gone = (url: string) => expect.poll(() => fs.access(fileOf(url)).then(() => 'there', () => 'gone')).toBe('gone');
+    const second = await send(route, maker, picture(80));
+    await stored(second.json.bot.avatarUrl);
+    await gone(first.json.bot.avatarUrl);
+
+    const taken = await app.request(`/api/v1/users/@me/bots/${bot.id}`, {
+      method: 'PATCH',
+      headers: { authorization: maker.authorization, 'content-type': 'application/json' },
+      body: JSON.stringify({ avatarUrl: null }),
+    });
+    expect(((await taken.json()) as any).bot.avatarUrl).toBeNull();
+    await gone(second.json.bot.avatarUrl);
   });
 
   it('is for those who may, and not without end', async () => {

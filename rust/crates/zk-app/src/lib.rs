@@ -38,6 +38,7 @@ pub mod gates;
 pub mod greeting;
 pub mod guardians;
 pub mod here;
+pub mod hidden;
 pub mod house_rules;
 pub mod ids;
 pub mod image;

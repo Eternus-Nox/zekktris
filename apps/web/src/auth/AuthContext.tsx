@@ -166,6 +166,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const { rest, owedSignOut } = useMemo(() => {
     const rest = new RestClient({
       baseUrl: '/api/v1',
+      app: `web/${__BUILT_AT__}`,
       getToken: () => tokenRef.current,
       oneTabAtATime: (renew) =>
         oneTabAtATime('zekktris.renew', () => {

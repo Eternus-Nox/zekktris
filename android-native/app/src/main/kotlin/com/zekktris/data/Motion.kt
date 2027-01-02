@@ -7,7 +7,10 @@ enum class Motion(val key: String) {
     Pokes("zk.motion.pokes"),
 
     /** The Zekk Pet breathes, blinks and hops. */
-    Pet("zk.motion.pet");
+    Pet("zk.motion.pet"),
+
+    /** The fog over hidden words drifts. */
+    Fog("zk.motion.fog");
 
     companion object {
         /** On unless switched off. Where the system asks for less motion it
@@ -26,6 +29,9 @@ class Dice(seed: Int) {
     constructor(seed: String) : this(
         seed.toByteArray().fold(0x811C9DC5.toInt()) { hash, byte -> (hash xor (byte.toInt() and 0xFF)) * 16_777_619 },
     )
+
+    /** From here on as if made anew from that seed. */
+    fun again(seed: Int) { state = seed }
 
     /** The next throw: 0 up to, but not, 1. */
     fun next(): Double {

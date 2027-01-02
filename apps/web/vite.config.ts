@@ -64,7 +64,11 @@ function stripCspInDevPlugin(): Plugin {
   };
 }
 
+/** When it was built, "20270102.0135" (UTC): the website's version. */
+const builtAt = new Date().toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '.');
+
 export default defineConfig({
+  define: { __BUILT_AT__: JSON.stringify(builtAt) },
   plugins: [react(), swVersionPlugin(), stripCspInDevPlugin()],
   server: {
     port: 5173,

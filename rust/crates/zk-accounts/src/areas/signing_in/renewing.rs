@@ -7,7 +7,7 @@
 use super::lost::{self, Next};
 use crate::active;
 use crate::cookies;
-use crate::device::Device;
+use crate::device::{self, Device};
 use crate::refusal::{Refusal, conflict, unauthenticated};
 use crate::request::{Answer, Cx, ok};
 use crate::sessions::{cancel_what_they_left, end};
@@ -31,7 +31,7 @@ async fn may_stay(cx: &Cx, who: Id) -> Result<bool, Failed> {
 const REPLACE: Query = Query {
     name: "renew a session",
     sql: "
-UPDATE sessions SET refresh_token_hash = $3, previous_refresh_token_hash = $2, last_used_at = $4, expires_at = $5
+UPDATE sessions SET refresh_token_hash = $3, previous_refresh_token_hash = $2, last_used_at = $4, expires_at = $5, app = coalesce($6, app)
 WHERE id = $1 AND refresh_token_hash = $2 AND revoked_at IS NULL AND expires_at > $4 RETURNING 1",
 };
 
@@ -52,9 +52,14 @@ pub async fn renew(cx: &Cx, (): ()) -> Answer {
         return Err(over(cx));
     }
     let (before, next, now, ends) = (cx.tokens.kept(&token), cx.tokens.refresh(), Millis::now(), cx.tokens.refresh_ends());
+    // It may have been updated since it signed in.
+    let app = device::app(&cx.head.headers);
     let replaced = cx.db.any(
         &REPLACE,
-        [(&session.id as _, Type::INT8), (&before, Type::TEXT), (&next.kept, Type::TEXT), (&now, Type::TIMESTAMPTZ), (&ends, Type::TIMESTAMPTZ)],
+        [
+            (&session.id as _, Type::INT8), (&before, Type::TEXT), (&next.kept, Type::TEXT), (&now, Type::TIMESTAMPTZ), (&ends, Type::TIMESTAMPTZ),
+            (&app, Type::TEXT),
+        ],
     );
     if !replaced.await? {
         return overtaken(cx, session.id, &token, &device).await;

@@ -134,6 +134,7 @@ import {
   type PreparedUpload,
   type SendInput,
 } from '../lib/sendPayload';
+import { withoutHidden } from '@zekktris/client';
 import { sealFor, sealOf } from '../lib/sealedSend';
 import { encryptedVoicePartType } from '../lib/voiceFormat';
 import {
@@ -5286,7 +5287,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           const body = isDM
             ? 'Sent you a message'
             : typeof m.content === 'string' && m.content.trim().length > 0
-              ? m.content.slice(0, 140)
+              ? withoutHidden(m.content).slice(0, 140)
               : 'New message';
           showDesktopNotification({
             title: isDM

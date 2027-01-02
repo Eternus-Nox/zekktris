@@ -19,6 +19,7 @@
  *   @everyone @here     mass mentions  → chip
  *   :emoji_name:        custom guild emoji → inline <img> if known
  *   https?://…          autolinked     → <a target="_blank">
+ *   ||hidden||          under a fog until it is wiped away (app/HiddenWords)
  *
  * Nested inline formatting (e.g. `**bold _italic_**`) is intentionally not
  * recursive for v1 — the regex is greedy-first within a single segment but
@@ -36,6 +37,9 @@
  */
 
 import type { MouseEvent, ReactNode } from 'react';
+import { HiddenRun, HiddenWords } from '../app/HiddenWords';
+import { hiddenPlaces, type HiddenPlace } from '@zekktris/client';
+import { SHRUG } from './slashCommands';
 import type { Channel, GuildEmoji, PublicUser } from '@zekktris/client';
 
 interface RenderContext {
@@ -61,6 +65,10 @@ interface RenderContext {
  *  hovered) on every background in every theme. */
 const PINGS_YOU_CHIP = 'bg-accent/30 text-ink-1 ring-1 ring-inset ring-accent/40';
 
+/** Stands for a hidden place while the marks around it are read. No message can
+ *  have it: it is no character (Unicode keeps it for a program's own use). */
+const PLACE = '\uFDD0';
+
 // Inline pattern. Order matters: longer/more-specific patterns first so
 // they win the "earliest start position" tie. Each capture group
 // corresponds to one token kind; we identify which one matched by the
@@ -77,15 +85,16 @@ const INLINE_PATTERN = new RegExp(
     '(<#\\d+>)',                     // 8: channel mention
     '(@everyone|@here)',             // 9: mass mention
     '(:[a-z0-9_]{2,32}:)',           // 10: :emoji:
-    '(https?:\\/\\/[^\\s<>"]+)',     // 11: url
+    `(https?:\\/\\/[^\\s<>"${PLACE}]+)`, // 11: url
+    SHRUG.replace(/\W/g, '\\$&'),     // what /shrug writes: its signs are no marks
   ].join('|'),
   'g',
 );
 
-// Fenced code block — pass 1. The optional language hint after the opening
-// fence is captured for future syntax-highlighter wiring; for v1 we just
-// ignore it. The DOTALL via [\s\S] means the body can span lines.
-const FENCED_PATTERN = /```([a-zA-Z0-9+\-_]*)\n?([\s\S]*?)```/g;
+// Fenced code block — pass 1. A first line of its own may name the language
+// (captured for a syntax highlighter later on). In ```code like this``` the
+// first word is code. The DOTALL via [\s\S] means the body can span lines.
+const FENCED_PATTERN = /```(?:([a-zA-Z0-9+#._-]*)\n)?([\s\S]*?)```/g;
 
 interface Segment {
   kind: 'text' | 'code';
@@ -152,7 +161,10 @@ function isEmojiOnly(content: string, lookupEmoji?: (n: string) => unknown): boo
   return true;
 }
 
-export function renderMessageContent(content: string, ctx: RenderContext): ReactNode {
+/** `after` stands behind the last word, on the same line. */
+export function renderMessageContent(content: string, ctx: RenderContext, after?: ReactNode): ReactNode {
+  const places = hiddenPlaces(content);
+  if (places.length > 0) return renderWithHidden(content, places, ctx, after);
   const segments = splitFencedBlocks(content);
   // Jumbo only applies when the entire message is one text segment
   // and it qualifies — code fences disqualify.
@@ -164,55 +176,150 @@ export function renderMessageContent(content: string, ctx: RenderContext): React
   let key = 0;
   for (const seg of segments) {
     if (seg.kind === 'code') {
-      nodes.push(
-        <pre
-          key={key++}
-          className="bg-bg-3 text-ink-1 rounded-md px-3 py-2 my-1 overflow-x-auto scrollbar-thin"
-        >
-          <code className="font-mono text-[0.9em] whitespace-pre">{seg.content}</code>
-        </pre>,
-      );
+      nodes.push(<CodeBlock key={key++}>{seg.content}</CodeBlock>);
     } else {
       nodes.push(<RenderInline key={key++} content={seg.content} ctx={ctx} jumbo={jumbo} />);
     }
   }
-  return <>{nodes}</>;
+  return (
+    <>
+      {nodes}
+      {after}
+    </>
+  );
+}
+
+/** A message with ||hidden words||: what stands around them is read with a
+ *  sign in their place, so that a style may begin before them and end behind. */
+function renderWithHidden(content: string, places: readonly HiddenPlace[], ctx: RenderContext, after?: ReactNode): ReactNode {
+  const blocks: ({ code: string } | { text: string; hidden: string[] })[] = [];
+  const text = (more: string, hidden: string[] = []) => {
+    const last = blocks.at(-1);
+    if (last && 'text' in last) {
+      last.text += more;
+      last.hidden.push(...hidden);
+    } else {
+      blocks.push({ text: more, hidden });
+    }
+  };
+  const open = (piece: string) => {
+    for (const seg of splitFencedBlocks(piece.replaceAll(PLACE, ''))) {
+      if (seg.kind === 'code') blocks.push({ code: seg.content });
+      else text(seg.content);
+    }
+  };
+  let at = 0;
+  for (const { from, to } of places) {
+    open(content.slice(at, from));
+    text(PLACE, [content.slice(from + 2, to - 2)]);
+    at = to;
+  }
+  open(content.slice(at));
+
+  const last = blocks.length - 1;
+  return (
+    <>
+      {blocks.map((b, i) => {
+        if ('code' in b) return <CodeBlock key={i}>{b.code}</CodeBlock>;
+        const behind = i === last ? after : null;
+        if (b.hidden.length === 0) return [<RenderInline key={i} content={b.text} ctx={ctx} />, behind];
+        return (
+          <HiddenWords key={i} letters={b.hidden.map((words) => words.length)}>
+            <RenderInline content={b.text} ctx={ctx} hidden={b.hidden.map((words) => hiddenWords(words, ctx))} />
+            {behind}
+          </HiddenWords>
+        );
+      })}
+      {last >= 0 && 'code' in blocks[last]! && after}
+    </>
+  );
+}
+
+/** On one line with the rest, also where code stands in it. */
+function hiddenWords(words: string, ctx: RenderContext): ReactNode {
+  return splitFencedBlocks(words).map((seg, i) =>
+    seg.kind === 'code' ? (
+      <code key={i} className={INLINE_CODE}>
+        {seg.content.trimEnd()}
+      </code>
+    ) : (
+      <RenderInline key={i} content={seg.content} ctx={ctx} />
+    ),
+  );
+}
+
+/** A link without the full stop or bracket of the sentence around it, as on the
+ *  phones. A bracket that was opened inside the link is part of it. */
+function linkOf(found: string): string {
+  let link = found;
+  while (/[.,;!?)]$/.test(link)) {
+    if (link.endsWith(')') && link.split(')').length <= link.split('(').length) break;
+    link = link.slice(0, -1);
+  }
+  return link;
+}
+
+const INLINE_CODE = 'font-mono text-[0.9em] bg-bg-3 text-ink-1 px-1 py-px rounded';
+
+function CodeBlock({ children }: { children: string }) {
+  return (
+    <pre className="bg-bg-3 text-ink-1 rounded-md px-3 py-2 my-1 overflow-x-auto scrollbar-thin">
+      <code className="font-mono text-[0.9em] whitespace-pre">{children}</code>
+    </pre>
+  );
 }
 
 function RenderInline({
   content,
   ctx,
   jumbo,
+  hidden = [],
 }: {
   content: string;
   ctx: RenderContext;
   /** When true, custom-emoji `<img>` render at jumbo size (the message
       is 1-12 resolvable custom emoji + whitespace — see isEmojiOnly). */
   jumbo?: boolean;
+  /** What belongs where a PLACE stands, in this order. */
+  hidden?: ReactNode[];
 }) {
   const out: ReactNode[] = [];
   let cursor = 0;
   let key = 0;
+  let place = 0;
+  const words = (text: string): ReactNode => {
+    if (!text.includes(PLACE)) return text;
+    return text.split(PLACE).flatMap((t, i) => {
+      if (i === 0) return [t];
+      const n = place++;
+      return [
+        <HiddenRun key={`hidden${n}`} n={n}>
+          {hidden[n]}
+        </HiddenRun>,
+        t,
+      ];
+    });
+  };
 
   INLINE_PATTERN.lastIndex = 0; // global regex state hygiene
   for (const m of content.matchAll(INLINE_PATTERN)) {
     const start = m.index ?? 0;
     if (start > cursor) {
-      out.push(content.slice(cursor, start));
+      out.push(words(content.slice(cursor, start)));
     }
     cursor = start + m[0].length;
 
     if (m[1]) {
-      out.push(<strong key={key++}>{m[1].slice(2, -2)}</strong>);
+      out.push(<strong key={key++}>{words(m[1].slice(2, -2))}</strong>);
     } else if (m[2]) {
-      out.push(<em key={key++}>{m[2].slice(1, -1)}</em>);
+      out.push(<em key={key++}>{words(m[2].slice(1, -1))}</em>);
     } else if (m[3]) {
-      out.push(<em key={key++}>{m[3].slice(1, -1)}</em>);
+      out.push(<em key={key++}>{words(m[3].slice(1, -1))}</em>);
     } else if (m[4]) {
-      out.push(<s key={key++}>{m[4].slice(2, -2)}</s>);
+      out.push(<s key={key++}>{words(m[4].slice(2, -2))}</s>);
     } else if (m[5]) {
       out.push(
-        <code key={key++} className="font-mono text-[0.9em] bg-bg-3 text-ink-1 px-1 py-px rounded">
+        <code key={key++} className={INLINE_CODE}>
           {m[5].slice(1, -1)}
         </code>,
       );
@@ -321,21 +428,25 @@ function RenderInline({
         out.push(m[10]);
       }
     } else if (m[11]) {
+      const link = linkOf(m[11]);
       out.push(
         <a
           key={key++}
-          href={m[11]}
+          href={link}
           target="_blank"
           rel="noopener noreferrer"
           className="text-accent hover:underline break-all"
         >
-          {m[11]}
+          {link}
         </a>,
+        m[11].slice(link.length),
       );
+    } else {
+      out.push(m[0]);
     }
   }
   if (cursor < content.length) {
-    out.push(content.slice(cursor));
+    out.push(words(content.slice(cursor)));
   }
   // For jumbo messages, wrap the inline run in a larger-font span so the
   // whitespace between the jumbo `<img>` emoji spaces them proportionally

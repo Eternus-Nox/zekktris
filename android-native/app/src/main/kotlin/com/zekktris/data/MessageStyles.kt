@@ -1,15 +1,18 @@
 package com.zekktris.data
 
+/** What /shrug writes. Its signs are no marks. */
+const val SHRUG = "¯\\_(ツ)_/¯"
+
 /** Bold, italic and the like in the text of a message: where one begins and where it ends. */
 object MessageStyles {
     /** The long ones first: `**` is not two `*`. */
-    private val markers = listOf("**", "__", "~~", "||", "*", "_")
+    private val markers = listOf("**", "__", "~~", "*", "_")
 
     /**
      * The marker at [at] that begins a style or ends one, or null: then the signs there are only text.
      * [open]: the styles it stands in. One begins only if it also ends, with something in between.
      */
-    fun at(text: String, at: Int, open: Set<String>): String? = markers.firstOrNull { marker ->
+    fun at(text: String, at: Int, open: Set<String>): String? = if (isShrugs(text, at)) null else markers.firstOrNull { marker ->
         text.startsWith(marker, at) && if (marker in open) canEnd(text, at, marker) else begins(text, at, marker)
     }
 
@@ -29,5 +32,9 @@ object MessageStyles {
 
     /** A _ inside a word is only a _, as in the name of a file. */
     private fun canEnd(text: String, at: Int, marker: String): Boolean =
-        marker != "_" || at + 1 >= text.length || !text[at + 1].isLetterOrDigit()
+        !isShrugs(text, at) && (marker != "_" || at + 1 >= text.length || !text[at + 1].isLetterOrDigit())
+
+    /** Whether the _ there is one of the two hands in [SHRUG]. */
+    private fun isShrugs(text: String, at: Int): Boolean =
+        text[at] == '_' && (text.startsWith(SHRUG, at - SHRUG.indexOf('_')) || text.startsWith(SHRUG, at - SHRUG.lastIndexOf('_')))
 }

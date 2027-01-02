@@ -179,6 +179,44 @@ const own: Story = {
   },
 };
 
+const ofBots: Story = {
+  name: 'pictures: those of bots, by whoever made them',
+  more(world, town) {
+    // One shows what its owner shows too, the other one a file of its own.
+    for (const who of [town.nick, town.nora]) row(world, 'users', who.id).avatar_url = world.picture();
+    town.bots.forEach((bot, n) => (row(world, 'users', bot.id).avatar_url = n ? world.picture() : row(world, 'users', row(world, 'users', bot.id).bot_owner_id as string).avatar_url));
+  },
+  async tell({ get, post, patch, delete: remove, again, town }) {
+    const { nick, nora, olga, bots } = town;
+    const mine = '/users/@me/bots';
+    for (const who of everyone(town)) {
+      for (const bot of bots) await post(who, `${mine}/${bot.id}/avatar`, undefined, picture());
+      // Not a bot, nobody at all, no number: before the picture is looked at.
+      for (const id of [nora.id, '7', 'x']) await post(who, `${mine}/${id}/avatar`, undefined, broken);
+      await post(who, `${mine}/${bots[0]!.id}/avatar`, undefined, broken);
+      await get(who, mine);
+    }
+    const own = (await post(nick, mine, { username: `seen_${nick.id.slice(-6)}`, displayName: 'Seen' })).json as { bot: { id: string } };
+    const its = `${mine}/${own.bot.id}`;
+    await every(async (options) => {
+      again('spot-picture');
+      await post(nick, `${its}/avatar`, undefined, options);
+    });
+    again('spot-picture');
+    // Somewhere it is seen, so that people are told.
+    await post(nick, `/guilds/${town.garden}/bots`, { botId: own.bot.id });
+    await post(olga, `/guilds/${town.garden}/bots`, { botId: own.bot.id });
+    for (let i = 0; i < 3; i++) await post(nick, `${its}/avatar`, undefined, picture(png(10 + i, 10)));
+    await patch(nick, its, { displayName: 'Seen by all' });
+    await patch(nick, its, { avatarUrl: null });
+    await patch(nick, its, {});
+    await post(nick, `${its}/avatar`, undefined, { ...picture(), shaken: true });
+    await get(olga, `/users/${own.bot.id}/profile`);
+    await remove(nick, its);
+    await post(nick, `${its}/avatar`, undefined, picture());
+  },
+};
+
 const sizes: Story = {
   name: 'pictures: large ones',
   async tell({ post, town }) {
@@ -389,4 +427,4 @@ const ofEvents: Story = {
   },
 };
 
-export default [forms, own, sizes, ofServers, ofOthers, madeUp, emojis, stickers, ofEvents];
+export default [forms, own, ofBots, sizes, ofServers, ofOthers, madeUp, emojis, stickers, ofEvents];

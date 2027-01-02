@@ -39,6 +39,7 @@ You need:
 3. Copy the **token**. It is shown only once.
 4. Press **Add to server** and choose your server.
 5. Should the bot do more than every member may? Give it a role in the server's settings.
+6. Should it have a face? Press the round picture in front of its name and choose one: PNG, JPEG, GIF or WebP.
 
 > **The token is the bot's password.** Whoever has it is your bot. Don't put it into a message, a screenshot or code that others can see. If it got out, press **Regenerate token**: the old one stops working at once.
 

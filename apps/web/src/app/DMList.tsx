@@ -24,6 +24,8 @@ import { AvatarImage } from '../lib/AvatarImage';
 import { StaffName, UserTag } from '../lib/UserTag';
 import { Search, X, Calendar, Clock, Users, Bookmark, Lock, Plus } from '../lib/icons';
 import { ChannelMenu } from './ChannelMenu';
+import { CloseChat } from './CloseChat';
+import { withoutHidden } from '@zekktris/client';
 import { useGoneMessages, withoutGone } from '../lib/useGoneMessages';
 import { isPetNotice, petNoticeLine, petNoticePeer } from '../lib/zekkPet';
 import { ZekkPetArt } from '../lib/ZekkPetArt';
@@ -288,7 +290,7 @@ function DMSearchResult({ message, onClick }: { message: Message; onClick: () =>
   const tone = avatarColor(authorId || message.id);
   // Truncate to a single-line preview. The full message renders
   // when the user clicks through.
-  const preview = (message.content ?? '').replace(/\s+/g, ' ').slice(0, 120);
+  const preview = withoutHidden(message.content ?? '').replace(/\s+/g, ' ').slice(0, 120);
   const ts = new Date(message.createdAt).toLocaleDateString();
   return (
     <li>
@@ -418,11 +420,11 @@ function DMRow({ channel, active }: { channel: Channel; active: boolean }) {
   const ackChannel = useAppStateSelector((v) => v.ackChannel);
   const setNotificationOverride = useAppStateSelector((v) => v.setNotificationOverride);
   const state = { notificationOverrides };
-  const { user, rest } = useAuth();
+  const { user } = useAuth();
   const selfId = user?.id;
   const toasts = useToasts();
   const [menuAnchor, setMenuAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const [askToClose, setAskToClose] = useState(false);
   // DMs don't have a guildId, so only per-channel mute applies. `muted`
   // drives ONLY the context-menu label — iOS parity: mute is a
   // notification setting with no row presentation (DMRow in
@@ -626,36 +628,19 @@ function DMRow({ channel, active }: { channel: Channel; active: boolean }) {
               },
             },
             {
-              label: deleting ? 'Deleting…' : 'Delete conversation',
+              label: 'Close DM',
               destructive: true,
-              disabled: deleting,
-              onClick: () => {
-                // One-tap browser confirm rather than a full modal —
-                // the action is recoverable (re-DM the person to get
-                // a fresh channel) but stickier than mute, so we want
-                // a deliberate gate. The other person is unaffected.
-                if (
-                  !confirm(
-                    `Delete this conversation with ${displayName}? It'll be removed from your DMs. They'll keep their copy.`,
-                  )
-                )
-                  return;
-                setDeleting(true);
-                void rest
-                  .closeDM(channel.id)
-                  .then(() => {
-                    // The gateway broadcast will remove the channel
-                    // from AppState (via CHANNEL_DELETE handler),
-                    // which automatically dismisses this row.
-                    toasts.push('Conversation deleted', 'success');
-                  })
-                  .catch(() => {
-                    toasts.push('Could not delete conversation', 'error');
-                    setDeleting(false);
-                  });
-              },
+              onClick: () => setAskToClose(true),
             },
           ]}
+        />
+      )}
+      {askToClose && (
+        <CloseChat
+          channel={channel}
+          name={displayName}
+          onClosed={() => toasts.push('Chat closed', 'success')}
+          onClose={() => setAskToClose(false)}
         />
       )}
     </li>

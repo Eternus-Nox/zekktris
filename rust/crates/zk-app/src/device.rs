@@ -28,6 +28,17 @@ impl Device {
     }
 }
 
+/// What the app says it is: its name and version, "iphone/6.0.18". Only its own
+/// word, so nothing may be allowed for it. A newer app may say more behind it;
+/// what doesn't begin like this counts as nothing.
+pub fn app(headers: &HeaderMap) -> Option<String> {
+    let said = header(headers, "x-zekktris-app")?;
+    let (name, version) = said.split_once('/')?;
+    let is_name = (2..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase());
+    let is_version = version.len() <= 80 && version.starts_with(|c: char| c.is_ascii_alphanumeric()) && version.bytes().all(|b| (b' '..=b'~').contains(&b));
+    (is_name && is_version).then_some(said)
+}
+
 /// Whoever has one address of the sixth version has a whole network of them
 /// (/64). One of the fourth is only itself, in whatever way it is written.
 fn counted_as(address: &str) -> String {
@@ -61,6 +72,25 @@ mod tests {
         assert_eq!(both, Device { agent: Some("a \u{e9}, \u{c3}\u{a9}".into()), address: Some("::1".into()) });
         let long = [b'\xe9'; 600];
         assert_eq!(of(&[("user-agent", &long)]).agent, Some("\u{e9}".repeat(512)));
+    }
+
+    #[test]
+    fn an_app_says_what_it_is() {
+        let of = |said: &[u8]| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-zekktris-app", HeaderValue::from_bytes(said).unwrap());
+            app(&headers)
+        };
+        assert_eq!(app(&HeaderMap::new()), None);
+        let longest = format!("web/{}", "1".repeat(80));
+        for said in ["ios/6.0.18", "web/20270101.2035", "android/5.0.8; more=1", "ab/1", &longest] {
+            assert_eq!(of(said.as_bytes()).as_deref(), Some(said));
+        }
+        for said in ["", "ios", "ios/", "/6.0", "a/1", "iOS/6.0", "ios/ 6", "ios/-1", "abcdefghijklmnopq/1", &format!("{longest}1")] {
+            assert_eq!(of(said.as_bytes()), None, "{said}");
+        }
+        assert_eq!(of(b"ios/6\xe9"), None);
+        assert_eq!(of(b"ios/6\t0"), None);
     }
 
     /// What `ipRateLimitKey` says, asked with these.

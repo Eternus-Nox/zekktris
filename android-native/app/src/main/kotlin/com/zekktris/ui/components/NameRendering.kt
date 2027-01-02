@@ -140,3 +140,11 @@ fun NameTag(label: String?, color: String?, modifier: Modifier = Modifier) {
         color = tint, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 10.sp,
     )
 }
+
+/** Behind the name in the chat when no person wrote it: "BOT" or "WEBHOOK", drawn as iOS and web do. */
+@Composable
+fun AuthorMark(text: String, tint: Color, modifier: Modifier = Modifier) = Text(
+    text,
+    modifier.clip(RoundedCornerShape(4.dp)).background(tint.copy(alpha = 0.2f)).padding(horizontal = 5.dp, vertical = 1.5.dp),
+    color = tint, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 8.5.sp, letterSpacing = 0.5.sp, lineHeight = 11.sp,
+)

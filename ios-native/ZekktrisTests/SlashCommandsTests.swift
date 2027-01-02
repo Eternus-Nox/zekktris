@@ -7,6 +7,18 @@ final class SlashCommandsTests: XCTestCase {
         GuildCommand(id: "\(botId)-\(name)", botId: botId, botName: "Bot \(botId)", name: name, description: name)
     }
 
+    func testAShrugKeepsBothArms() throws {
+        let read = { (text: String) in
+            (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))!
+        }
+        func seen(_ text: String) -> String { String(Shrug.kept(in: text, read).characters) }
+        XCTAssertEqual(seen(Shrug.text), Shrug.text)
+        XCTAssertEqual(seen("no **idea \(Shrug.text)** and `\(Shrug.text)`"), "no idea \(Shrug.text) and \(Shrug.text)")
+        XCTAssertEqual(seen("a\\_b"), "a_b")
+        let bold = Shrug.kept(in: "**\(Shrug.text)**", read)
+        XCTAssertEqual(bold.runs.map(\.inlinePresentationIntent), [.stronglyEmphasized])
+    }
+
     func testTheNameIsLookedForOnlyAtTheVeryStart() {
         XCTAssertEqual(SlashCommands.typedName("/"), "")
         XCTAssertEqual(SlashCommands.typedName("/Pi"), "pi")

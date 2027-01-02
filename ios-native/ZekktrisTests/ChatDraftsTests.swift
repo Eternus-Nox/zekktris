@@ -1,8 +1,55 @@
 import XCTest
 
 final class ChatDraftsTests: XCTestCase {
-    override func setUp() { ChatDrafts.forgetAll() }
-    override func tearDown() { ChatDrafts.forgetAll() }
+    private let real = ChatDrafts.folder
+
+    override func setUp() {
+        ChatDrafts.folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        ChatDrafts.forgetAll()
+    }
+
+    override func tearDown() {
+        ChatDrafts.forgetAll()
+        try? FileManager.default.removeItem(at: ChatDrafts.folder)
+        ChatDrafts.folder = real
+    }
+
+    /// As if the app had been closed and opened again.
+    private func startAgain() { let same = ChatDrafts.folder; ChatDrafts.folder = same }
+
+    func testTheyAreThereAfterAStart() {
+        ChatDrafts.save("half a thought", for: "1")
+        startAgain()
+        XCTAssertEqual(ChatDrafts.of("1"), "half a thought")
+    }
+
+    func testNoBackupTakesThemAlong() throws {
+        ChatDrafts.save("half a thought", for: "1")
+        XCTAssertEqual(try ChatDrafts.folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        XCTAssertNil(UserDefaults.standard.object(forKey: "zk.drafts.v1"))
+    }
+
+    func testThoseFromBeforeComeAlong() {
+        ChatDrafts.save("newer", for: "1")
+        UserDefaults.standard.set(["1": "older", "2": "another"], forKey: "zk.drafts.v1")
+        UserDefaults.standard.set(["3": "given back"], forKey: "zk.drafts.back.v1")
+        startAgain()
+        XCTAssertEqual(["1", "2"].map(ChatDrafts.of), ["newer", "another"])
+        XCTAssertNil(UserDefaults.standard.object(forKey: "zk.drafts.v1"))
+        XCTAssertNil(UserDefaults.standard.object(forKey: "zk.drafts.back.v1"))
+        startAgain()
+        XCTAssertEqual(ChatDrafts.takeBack("3"), "given back")
+    }
+
+    func testAFileThatCannotBeReadYetIsNotWrittenOver() throws {
+        ChatDrafts.save("half a thought", for: "1")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: ChatDrafts.file.path)
+        startAgain()
+        ChatDrafts.save("something else", for: "2")
+        XCTAssertEqual(ChatDrafts.of("1"), "")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ChatDrafts.file.path)
+        XCTAssertEqual(ChatDrafts.of("1"), "half a thought")
+    }
 
     func testEachChatHasItsOwn() {
         ChatDrafts.save("half a ", for: "1")
@@ -14,7 +61,7 @@ final class ChatDraftsTests: XCTestCase {
         ChatDrafts.save("hello", for: "1")
         ChatDrafts.save(" \n", for: "1")
         XCTAssertEqual(ChatDrafts.of("1"), "")
-        XCTAssertEqual(UserDefaults.standard.dictionary(forKey: "zk.drafts.v1")?.count, 0)
+        XCTAssertEqual(try String(contentsOf: ChatDrafts.file, encoding: .utf8), #"{"zk.drafts.v1":{}}"#)
     }
 
     func testWhoeverSignsInNextFindsNone() {

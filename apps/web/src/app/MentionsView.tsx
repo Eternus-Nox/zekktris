@@ -30,6 +30,7 @@ import { useToasts } from '../state/Toasts';
 import { AtSign, X } from '../lib/icons';
 import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
+import { withoutHidden } from '@zekktris/client';
 import { useGoneMessages, withoutGone } from '../lib/useGoneMessages';
 import { PokeInboxSection } from './Pokes';
 
@@ -328,7 +329,7 @@ function MentionRow({
 
   // Content preview — collapse newlines, trim, cap at ~140 chars so
   // the row stays one or two lines tall.
-  const preview = (message.content ?? '')
+  const preview = withoutHidden(message.content ?? '')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 140);

@@ -1807,6 +1807,8 @@ struct StaffNotesWrap: Codable { let notes: [StaffNote] }
 struct UserSession: Codable, Identifiable, Hashable {
     let id: String
     var userAgent: String?
+    /// What the app calls itself ("android/5.0.8"). Nil from an older server.
+    var app: String?
     var ipAddress: String?
     var createdAt: String
     var lastUsedAt: String

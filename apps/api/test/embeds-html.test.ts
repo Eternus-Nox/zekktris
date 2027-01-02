@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { embedFromHtml } from '../src/services/embeds';
+import { embedFromHtml, previewedUrls } from '../src/services/embeds';
 import { MAX_PARSE_CHARS, parseHtmlMeta } from '../src/services/htmlMeta';
 
 // Link-preview parsing is pure (no network, no DB), so these always run. The
@@ -14,6 +14,15 @@ const KEYS = new Set(['og:title', 'og:description', 'description', 'og:site_name
 function fill(unit: string, bytes: number): string {
   return unit.repeat(Math.ceil(bytes / unit.length)).slice(0, bytes);
 }
+
+describe('the links a message gets previews of', () => {
+  it('are none of the hidden ones', () => {
+    expect(previewedUrls('||https://site.example/the-end|| or https://site.example/a, `||` https://site.example/b||')).toEqual([
+      'https://site.example/a',
+      'https://site.example/b||',
+    ]);
+  });
+});
 
 describe('link preview fields', () => {
   it('reads Open Graph tags, resolving relative image and icon URLs', () => {

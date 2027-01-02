@@ -21,6 +21,7 @@ import com.zekktris.data.Disappearing
 import com.zekktris.data.EmailVerification
 import com.zekktris.data.FamilyOutcome
 import com.zekktris.data.Gateway
+import com.zekktris.data.HiddenText
 import com.zekktris.data.LoginResult
 import com.zekktris.data.PasswordChange
 import com.zekktris.data.Pokes
@@ -31,6 +32,7 @@ import com.zekktris.data.SlashCommands
 import com.zekktris.data.SendLine
 import com.zekktris.data.ServerBarSaver
 import com.zekktris.data.UnsavedServerBar
+import com.zekktris.data.UpdateNeeded
 import com.zekktris.data.ZekkPet
 import com.zekktris.data.changedBy
 import com.zekktris.data.isEmpty
@@ -170,9 +172,9 @@ data class PendingShare(
     val id: String = UUID.randomUUID().toString(),
 )
 
-/** Where a picture goes: to you, or to the server [guildId]; as the profile
- *  (server) picture, or as the banner. */
-data class PictureSpot(val guildId: String?, val banner: Boolean)
+/** Where a picture goes: to you, to the server [guildId] or to your bot [botId];
+ *  as the profile (server) picture, or as the banner, which bots don't have. */
+data class PictureSpot(val guildId: String?, val banner: Boolean, val botId: String? = null)
 
 // A single immutable snapshot the whole UI observes (Compose-friendly).
 data class AppState(
@@ -905,6 +907,10 @@ class AppStore(
         // The ONLY path that may end a session: /auth/refresh answered 401.
         api.onRefreshFatal = { forceSignOut() }
         api.onEncryptionNews = ::encryptionIsNews
+        api.onUpdateNeeded = { update ->
+            // Said once: everything that is refused for it says it again.
+            if (updateSaid.compareAndSet(false, true)) updateNeeded.value = update
+        }
         tellEnded()
         starting = scope.launch {
             _state.update { it.copy(phase = Phase.Loading, reconnecting = false) }
@@ -1078,6 +1084,10 @@ class AppStore(
         scope.launch { getMonetization() }
     }
 
+    /** The server is too new for this app. Whoever is signed in, or nobody. */
+    val updateNeeded = MutableStateFlow<UpdateNeeded?>(null)
+    private val updateSaid = java.util.concurrent.atomic.AtomicBoolean()
+
     /** Which chats are encrypted isn't what we have. */
     private fun encryptionIsNews() {
         dmsAge.forget()
@@ -1195,6 +1205,19 @@ class AppStore(
         Result.success(Unit)
     } catch (e: Exception) {
         Result.failure(e)
+    }
+
+    private fun replaceBot(now: com.zekktris.data.model.Bot) =
+        _state.update { it.copy(bots = it.bots.map { b -> if (b.id == now.id) now else b }) }
+
+    /** Its letters are shown again. Null once it is gone, else why it isn't. */
+    suspend fun removeBotPicture(botId: String): String? = try {
+        replaceBot(api.removeBotAvatar(botId))
+        null
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        uploadFailureReason(e)
     }
 
     suspend fun addBotToGuild(guildId: String, botId: String): Result<Unit> =
@@ -2741,7 +2764,9 @@ class AppStore(
         return try {
             val file = read()
             if (_state.value.me?.id != whose) return null // Nobody waits for it any more.
-            if (spot.guildId == null) {
+            if (spot.botId != null) {
+                replaceBot(api.uploadBotAvatar(spot.botId, file.filename, file.mime, file.bytes))
+            } else if (spot.guildId == null) {
                 val send = if (spot.banner) api::uploadMyBanner else api::uploadMyAvatar
                 val saved = send(file.filename, file.mime, file.bytes)
                 // One that moves can take a while. The other picture may have
@@ -5645,10 +5670,11 @@ class AppStore(
     /** Decrypt an E2EE push-preview ciphertext for [channelId] with the stored
      *  channel key, or null if we don't hold it (locked / not set up on this
      *  device). Lets a notification show the real preview instead of "Encrypted
-     *  message" without the server ever seeing plaintext. */
+     *  message" without the server ever seeing plaintext. Hidden words stay
+     *  hidden there, as in the text the server sends for other chats. */
     fun decryptPushPreview(channelId: String, wire: String): String? {
         val key = e2eeKeyFor(channelId) ?: return null
-        return runCatching { com.zekktris.crypto.E2EE.decrypt(wire, key) }.getOrNull()
+        return runCatching { com.zekktris.crypto.E2EE.decrypt(wire, key) }.getOrNull()?.let(HiddenText::without)
     }
 
     /**

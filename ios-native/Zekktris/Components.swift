@@ -1096,10 +1096,15 @@ enum EmojiCatalog {
 struct EmojiPickerSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    /// Not for what people outside the server see as well, like a status: to
+    /// them `:name:` is a word, not a picture.
+    var offersServerEmoji = true
+    var title = "Emoji"
     let onPick: (String) -> Void
 
     @State private var query = ""
     private let cols = [GridItem(.adaptive(minimum: 44), spacing: 6)]
+    private var serverEmojis: [GuildEmoji] { offersServerEmoji ? store.chatEmojis : [] }
 
     var body: some View {
         NavigationStack {
@@ -1111,8 +1116,8 @@ struct EmojiPickerSheet: View {
                                 grid(EmojiCatalog.recents().map { ($0, "") })
                             }
                         }
-                        if !store.guildEmojis.isEmpty {
-                            section("SERVER") { customGrid(store.guildEmojis) }
+                        if !serverEmojis.isEmpty {
+                            section("SERVER") { customGrid(serverEmojis) }
                         }
                         ForEach(EmojiCatalog.categories, id: \.name) { cat in
                             section(cat.name.uppercased()) { grid(cat.emoji) }
@@ -1121,7 +1126,7 @@ struct EmojiPickerSheet: View {
                         let q = query.lowercased()
                         let unicodeHits = EmojiCatalog.categories.flatMap(\.emoji)
                             .filter { $0.1.contains(q) }
-                        let customHits = store.guildEmojis.filter { $0.name.lowercased().contains(q) }
+                        let customHits = serverEmojis.filter { $0.name.lowercased().contains(q) }
                         if unicodeHits.isEmpty && customHits.isEmpty {
                             Text("No emoji found")
                                 .font(.zkSans(13)).foregroundColor(Theme.ink3)
@@ -1135,7 +1140,7 @@ struct EmojiPickerSheet: View {
             }
             .background(Theme.bg1.ignoresSafeArea())
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search emoji")
-            .navigationTitle("Add Reaction")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button { dismiss() } label: { Image(systemName: "chevron.left").font(.system(size: 20, weight: .semibold)).foregroundColor(Theme.ink2).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Close") } }
             .task { await store.loadEmojis() }

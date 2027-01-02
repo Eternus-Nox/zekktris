@@ -3,7 +3,7 @@
 
 use crate::active;
 use crate::app::App;
-use crate::device::Device;
+use crate::device::{self, Device};
 use crate::myself::Me;
 use crate::refusal::{Refusal, forbidden, invalid_credentials, too_often};
 use crate::request::{Cx, header};
@@ -73,7 +73,7 @@ pub async fn end_that_of_cookie(cx: &Cx) -> Result<bool, Failed> {
 
 const BEGIN: Query = Query {
     name: "begin a session",
-    sql: "INSERT INTO sessions (id, user_id, refresh_token_hash, user_agent, ip_address, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
+    sql: "INSERT INTO sessions (id, user_id, refresh_token_hash, user_agent, ip_address, expires_at, app) VALUES ($1, $2, $3, $4, $5, $6, $7)",
 };
 
 /// Whether nobody has shut them out, by another password or a ban.
@@ -101,9 +101,13 @@ pub async fn sign_in_by(cx: &Cx, who: Id, password_hash: &str, by: Option<Id>) -
     }
     let (id, next, ends) = (cx.ids.next(), cx.tokens.refresh(), cx.tokens.refresh_ends());
     let Device { agent, address } = Device::of(&cx.head.headers);
+    let app = device::app(&cx.head.headers);
     let begun = cx.db.run(
         &BEGIN,
-        [(&id as _, Type::INT8), (&who, Type::INT8), (&next.kept, Type::TEXT), (&agent, Type::TEXT), (&address, Type::TEXT), (&ends, Type::TIMESTAMPTZ)],
+        [
+            (&id as _, Type::INT8), (&who, Type::INT8), (&next.kept, Type::TEXT), (&agent, Type::TEXT), (&address, Type::TEXT),
+            (&ends, Type::TIMESTAMPTZ), (&app, Type::TEXT),
+        ],
     );
     begun.await?;
     // Whoever shuts them out ends all of their sessions, if need be after another

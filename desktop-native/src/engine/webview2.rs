@@ -729,13 +729,6 @@ impl Guard {
     // ── Files ──
 
     fn asks_where_to(self: &Rc<Guard>, _: &ICoreWebView2, file: &ICoreWebView2DownloadStartingEventArgs) -> Result<()> {
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!(
-            "Starting({:?} to {:?})",
-            // SAFETY: an experiment.
-            unsafe { file.DownloadOperation() }.and_then(|it| text(|to| unsafe { it.Uri(to) })),
-            text(|to| unsafe { file.ResultFilePath(to) }).map(|it| it.rsplit('\\').next().map(str::to_owned))
-        ));
         // SAFETY: reads what the browser says about the file. Its own list of files isn't shown.
         let (download, address, suggested, total) = unsafe {
             file.SetHandled(true)?;
@@ -748,8 +741,13 @@ impl Guard {
             // SAFETY: the answer, given once.
             return unsafe { file.SetCancel(true) };
         }
-        if let Some((id, target)) = self.goes_on(&address, &download) {
-            return self.take_care_of(id, &target, &download, file);
+        // SAFETY: reads a number.
+        if value(|it| unsafe { download.InterruptReason(it) })? != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
+            return match self.goes_on(&address, &download) {
+                Some((id, target)) => self.take_care_of(id, &target, &download, file),
+                // SAFETY: the answer, given once.
+                None => unsafe { file.SetCancel(true) },
+            };
         }
         let id = self.files_so_far.get() + 1;
         self.files_so_far.set(id);
@@ -777,16 +775,18 @@ impl Guard {
     /// When the line breaks the browser asks for the file again by itself, a few times, and each time that comes as a new
     /// one. It knows then why the line broke, and both tell of the same bytes. So nobody is asked again where it goes.
     fn goes_on(&self, address: &str, download: &ICoreWebView2DownloadOperation) -> Option<(u64, PathBuf)> {
-        // SAFETY: reads a number.
-        if value(|it| unsafe { download.InterruptReason(it) }).ok()? == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
+        let is_it = |file: &&Saving| file.address == address && received(file.newest()) == received(download);
+        let same: Vec<u64> = self.files.borrow().iter().filter(is_it).map(|file| file.id).collect();
+        let [id] = same[..] else {
+            // The same file twice, and both lines broke at once. Nobody can tell which one this is, and with the wrong name
+            // it would write over the other.
+            same.into_iter().for_each(|id| self.file_ends(id, downloads::State::Interrupted));
             return None;
-        }
+        };
         let mut files = self.files.borrow_mut();
-        let same = files.iter_mut().filter(|file| file.address == address && received(file.newest()) == received(download));
-        // The same file twice, and both lines broke at once: the one that has gone on already isn't meant again.
-        let file = same.min_by_key(|file| file.downloads.len())?;
+        let file = files.iter_mut().find(|file| file.id == id)?;
         file.downloads.push(download.clone());
-        Some((file.id, file.target.clone()))
+        Some((id, file.target.clone()))
     }
 
     /// The browser lets it grow under another name. A file with the same name isn't touched until it is whole.

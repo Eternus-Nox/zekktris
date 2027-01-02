@@ -364,9 +364,10 @@ final class AppStore: ObservableObject {
     private var risenPokes: Set<String> = []
     /// When somebody last poked in a DM, they or we: its pet shakes.
     @Published private(set) var petShakes: [String: Date] = [:]
-    /// A finger is on the chat's pet: dragging it isn't the swipe back. Read
-    /// by that gesture, so nothing has to be drawn anew for it.
-    var petIsTouched = false
+    /// A finger drags the chat's pet or wipes over hidden words: that isn't
+    /// the swipe back. Read by that gesture, so nothing has to be drawn anew
+    /// for it.
+    var fingerIsTaken = false
     /// Poke ids the open DM's history listed as unseen since it was opened:
     /// what the poke popover marks "New" (pokeHistory). Every GET …/pokes
     /// marks them all seen on the server, and opening the DM already sends one
@@ -465,6 +466,12 @@ final class AppStore: ObservableObject {
     /// (kept current by its didSet) rather than rebuilt on each access.
     @Published private(set) var emojiByName: [String: GuildEmoji] = [:]
 
+    /// What of it counts in the open chat: nothing in a direct one. The server
+    /// somebody came from stays `selectedGuild` there, and its list loaded.
+    var chatEmojis: [GuildEmoji] { isDirectChatOpen ? [] : guildEmojis }
+    var chatEmojiByName: [String: GuildEmoji] { isDirectChatOpen ? [:] : emojiByName }
+    private var isDirectChatOpen: Bool { selectedChannel.map { $0.guildId == nil } ?? false }
+
     /// Monotonic change signals for state that value-type message rows resolve
     /// at RENDER time (through a non-observing plain store ref) rather than
     /// snapshotting field-by-field. MessageRow reads the emoji catalog
@@ -501,6 +508,14 @@ final class AppStore: ObservableObject {
         wirePushRouting()
         api.onEncryptionNews = { [weak self] in
             Task { @MainActor in self?.encryptionIsNews() }
+        }
+        api.onUpdateNeeded = { [weak self] update in
+            Task { @MainActor in
+                // Said once: everything that is refused for it says it again.
+                guard let self, !self.updateSaid else { return }
+                self.updateSaid = true
+                self.updateNeeded = update
+            }
         }
         Self.shared = self
     }
@@ -1286,6 +1301,9 @@ final class AppStore: ObservableObject {
     @Published var sessions: [UserSession] = []
     @Published var sessionsLoading = false
     @Published var errorText: String?
+    /// The server is too new for this app. Asked once in a run of the app.
+    @Published var updateNeeded: UpdateNeeded?
+    private var updateSaid = false
     /// Why a picture that somebody picked wasn't saved, or a message with
     /// attachments not sent. Uploading takes a while, and people leave the app
     /// meanwhile: errorText is wiped when they come back (loadGuilds), this
@@ -2413,9 +2431,11 @@ final class AppStore: ObservableObject {
         selectedGuild = guild
         channels = []
         members = [:]
+        guildEmojis = []
         Task { await loadChannels(guild) }
         Task { await loadMembers(guild) }
         Task { await loadRoles(guild) }
+        Task { await loadEmojis() }
     }
 
     /// Switch the rail to DM mode.
@@ -6101,8 +6121,8 @@ final class AppStore: ObservableObject {
     /// Load the current guild's custom emoji (for the picker + inline render).
     func loadEmojis() async {
         guard let g = selectedGuild else { guildEmojis = []; return }
-        do { guildEmojis = try await api.listGuildEmojis(guildId: g.id) }
-        catch { guildEmojis = [] }
+        // (Not if another server was opened in the meantime.)
+        if let emojis = try? await api.listGuildEmojis(guildId: g.id), selectedGuild?.id == g.id { guildEmojis = emojis }
     }
 
     func uploadEmoji(name: String, filename: String, contentType: String, data: Data) async -> String? {
@@ -10660,7 +10680,7 @@ final class AppStore: ObservableObject {
         // Never send a decrypted link to the server unless the user opted in.
         guard e2eeLinkPreviewsEnabled else { return }
         guard e2eeEmbeds[messageId] == nil, !e2eeEmbedResolving.contains(messageId) else { return }
-        let urls = Self.extractURLs(from: plaintext)
+        let urls = Self.extractURLs(from: HiddenText.without(plaintext))
         guard !urls.isEmpty else { return }
         e2eeEmbedResolving.insert(messageId)
         let targets = Array(urls.prefix(5))

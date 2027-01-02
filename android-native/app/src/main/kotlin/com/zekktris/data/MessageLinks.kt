@@ -2,7 +2,7 @@ package com.zekktris.data
 
 /** Links in the text of a message: what belongs to one, and where it leads. */
 object MessageLinks {
-    private val address = Regex("https?://[^\\s<>\"]+")
+    private val address = Regex("https?://[^\\s<>\"${HiddenText.SIGN}]+")
     private val code = Regex("[A-Za-z0-9_-]+")
 
     /**

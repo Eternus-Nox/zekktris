@@ -28,6 +28,8 @@ import { botInOrder, botOwner, ownerMayAct } from './botOwner';
 import { isCurrentlyBanned } from './instanceBans';
 import { writeAudit } from './audit';
 import { holdMembership, settleIn } from './members';
+import { announceProfile } from './profileUpdates';
+import { deleteUnusedPictures } from './uploads';
 
 const TOKEN_PREFIX = 'zkbot_';
 const TOKEN_BYTES = 32;
@@ -138,7 +140,7 @@ export async function listBotsForOwner(
  * Load a bot the caller owns, or throw. Used to authorize
  * regenerate/delete/update operations.
  */
-async function loadOwnedBot(
+export async function loadOwnedBot(
   botId: bigint,
   ownerId: bigint,
 ): Promise<typeof schema.users.$inferSelect> {
@@ -187,18 +189,37 @@ export async function deleteBot(
   await db.delete(schema.users).where(eq(schema.users.id, botId));
 }
 
+/**
+ * Its name, its picture and what it says of itself. Everyone who may have it on
+ * their screen is told, as with a person's profile, and a picture that was
+ * replaced goes.
+ */
 export async function updateBotProfile(
   botId: bigint,
   ownerId: bigint,
   patch: { displayName?: string; avatarUrl?: string | null; bio?: string | null },
 ): Promise<typeof schema.users.$inferSelect> {
-  await loadOwnedBot(botId, ownerId);
-  const [updated] = await db
-    .update(schema.users)
-    .set({ ...patch, updatedAt: new Date() })
-    .where(eq(schema.users.id, botId))
-    .returning();
-  if (!updated) throw errors.internal('Bot update failed');
+  const { updated, replaced } = await db.transaction(async (tx) => {
+    // One after the other, or two new pictures at once would both replace the
+    // same old one, and one of their files would be left.
+    const [before] = await tx
+      .select({ isBot: schema.users.isBot, ownerId: schema.users.botOwnerId, avatarUrl: schema.users.avatarUrl })
+      .from(schema.users)
+      .where(eq(schema.users.id, botId))
+      .for('no key update')
+      .limit(1);
+    if (!before?.isBot) throw errors.notFound('Bot');
+    if (before.ownerId !== ownerId) throw errors.forbidden('You do not own this bot.');
+    const [bot] = await tx
+      .update(schema.users)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(eq(schema.users.id, botId))
+      .returning();
+    if (!bot) throw errors.internal('Bot update failed');
+    return { updated: bot, replaced: before.avatarUrl };
+  });
+  if (replaced !== updated.avatarUrl) void deleteUnusedPictures([replaced]);
+  await announceProfile(updated);
   return updated;
 }
 

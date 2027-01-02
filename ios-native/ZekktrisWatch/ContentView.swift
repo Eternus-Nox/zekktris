@@ -306,7 +306,7 @@ struct MessagesView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(m.author)
                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                        Text(m.content).font(.footnote)
+                        Text(HiddenText.without(m.content)).font(.footnote)
                     }
                     .padding(.vertical, 2)
                 }

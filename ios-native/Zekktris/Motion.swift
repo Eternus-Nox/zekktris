@@ -7,6 +7,8 @@ enum Motion: String {
     case pokes = "zk.motion.pokes"
     /// The Zekk Pet breathes, blinks and hops.
     case pet = "zk.motion.pet"
+    /// The fog over hidden words drifts.
+    case fog = "zk.motion.fog"
 
     /// On unless switched off. Where the system asks for less motion it
     /// begins switched off, and can be switched on.

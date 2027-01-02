@@ -17,7 +17,7 @@
  *   /shrug [text]        → text ¯\_(ツ)_/¯
  *   /tableflip [text]    → text (╯°□°)╯︵ ┻━┻
  *   /unflip [text]       → text ┬─┬ ノ( ゜-゜ノ)
- *   /spoiler <text>      → ||text||                (rendered hidden)
+ *   /spoiler <text>      → ||text||                (under a fog: app/HiddenWords.tsx)
  *
  * Unknown slashes (`/foo`, `/poll …` if no /poll handler) pass through
  * unchanged — the user sees their literal `/foo` in chat. Better than
@@ -27,7 +27,7 @@
 /** What a bot can't have: these turn into text here, whatever the bots of a server are called. */
 export const OWN_COMMANDS: ReadonlySet<string> = new Set(['me', 'shrug', 'tableflip', 'unflip', 'spoiler']);
 
-const SHRUG = '¯\\_(ツ)_/¯';
+export const SHRUG = '¯\\_(ツ)_/¯';
 const TABLEFLIP = '(╯°□°)╯︵ ┻━┻';
 const UNFLIP = '┬─┬ ノ( ゜-゜ノ)';
 
@@ -102,7 +102,8 @@ export function transformSlashCommand(
       // /spoiler wraps the argument in ||markdown||. With no argument
       // we leave it as-is — a bare /spoiler isn't useful.
       if (arg.length === 0) return { content: input, matched: false };
-      return { content: `||${arg}||`, matched: true };
+      // Bars in the words themselves would end the fog in the middle of them.
+      return { content: `||${arg.replace(/\|(?=\||$)/g, '|\u200b')}||`, matched: true };
 
     default:
       // Unknown command — pass through. The literal `/foo` appears

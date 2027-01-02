@@ -1037,6 +1037,48 @@ html.zk-vkb-open .zk-composer {
     animation: none;
   }
 }
+/* Hidden words (app/HiddenWords.tsx). Every layer is the same text on the same
+ * place: as much as it reaches beyond the edges, for the blur, it has as padding. */
+.zk-hidden {
+  position: relative;
+  /* A finger that wipes sideways is ours, one that scrolls stays the browser's. */
+  touch-action: pan-y pinch-zoom;
+}
+.zk-hidden-place {
+  cursor: pointer;
+  border-radius: 4px;
+}
+.zk-hidden-place:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.zk-hidden-gone {
+  visibility: hidden;
+}
+.zk-hidden-here {
+  visibility: visible;
+}
+.zk-hidden-layer {
+  position: absolute;
+  inset: -16px;
+  padding: 16px;
+  pointer-events: none;
+}
+.zk-hidden-blurred {
+  filter: blur(7px) grayscale(1);
+}
+/* No colour gives away that there is a link, or that it is about you. */
+.zk-hidden-blurred .zk-hidden-here * {
+  color: inherit;
+  background: none;
+  box-shadow: none;
+}
+.zk-hidden-fog {
+  position: absolute;
+  left: -16px;
+  top: -16px;
+  pointer-events: none;
+}
 /* Optional slight glow layered on the shimmer (opt-in per staff member) — a soft
  * text-shadow in the same --sc color. text-shadow paints from the glyph shapes,
  * so it glows even though the fill is transparent (background-clip:text). */

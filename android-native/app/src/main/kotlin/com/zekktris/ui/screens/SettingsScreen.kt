@@ -1061,6 +1061,7 @@ private fun ThemeBlock() {
 private fun AnimationsBlock() {
     val pokes = rememberMotion(Motion.Pokes)
     val pet = rememberMotion(Motion.Pet)
+    val fog = rememberMotion(Motion.Fog)
     Column(Modifier.fillMaxWidth()) {
         Spacer(Modifier.height(20.dp))
         SectionLabel("ANIMATIONS")
@@ -1068,6 +1069,8 @@ private fun AnimationsBlock() {
         DeviceSwitch("Pokes float up", "When somebody has poked you, the emoji rises through the chat.", pokes.on) { pokes.on = it }
         Spacer(Modifier.height(8.dp))
         DeviceSwitch("Zekk Pet moves", "It breathes, blinks and hops in your chats.", pet.on) { pet.on = it }
+        Spacer(Modifier.height(8.dp))
+        DeviceSwitch("Fog drifts", "Over hidden words, until you wipe it away.", fog.on) { fog.on = it }
     }
 }
 

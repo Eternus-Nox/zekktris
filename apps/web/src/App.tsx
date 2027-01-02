@@ -22,8 +22,10 @@ import { AppStateProvider } from './state/AppState';
 import { TypingProvider } from './state/Typing';
 import { ToastProvider } from './state/Toasts';
 import { ErrorBoundary } from './lib/ErrorBoundary';
+import { UpdateNeeded } from './app/UpdateNeeded';
 import { PwaBanners } from './app/PwaBanners';
 import { DobBanner } from './app/DobBanner';
+import { NewMacAppBanner } from './app/NewMacAppBanner';
 import { TopStrips } from './app/TopStrips';
 import { PresenceActivity } from './lib/usePresenceActivity';
 
@@ -128,7 +130,9 @@ export function App() {
               <TopStrips>
                 <PwaBanners />
                 <DobBanner />
+                <NewMacAppBanner />
               </TopStrips>
+              <UpdateNeeded />
               <Routes table={SCREENS} />
             </TypingProvider>
           </AppStateProvider>

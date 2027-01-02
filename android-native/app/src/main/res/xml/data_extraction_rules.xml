@@ -18,6 +18,9 @@
   silently no-ops). Exclude it so a restored device starts with a fresh file and
   the user simply re-enters the DM password.
 
+  zk_drafts holds what somebody typed and hasn't sent, also in encrypted chats,
+  and it is readable there.
+
   Both blocks must repeat every exclusion: declaring only <cloud-backup> leaves
   <device-transfer> fully permissive.
 -->
@@ -25,9 +28,11 @@
     <cloud-backup>
         <exclude domain="file" path="datastore" />
         <exclude domain="sharedpref" path="zk_e2ee_keys.xml" />
+        <exclude domain="sharedpref" path="zk_drafts.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="datastore" />
         <exclude domain="sharedpref" path="zk_e2ee_keys.xml" />
+        <exclude domain="sharedpref" path="zk_drafts.xml" />
     </device-transfer>
 </data-extraction-rules>

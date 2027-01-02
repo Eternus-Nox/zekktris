@@ -500,6 +500,8 @@ data class TwoFactorStatus(val enabled: Boolean = false, val verifiedAt: String?
 data class SessionInfo(
     val id: String,
     val userAgent: String? = null,
+    /** What the app calls itself ("iphone/6.0.18"). Null from an older server. */
+    val app: String? = null,
     val ipAddress: String? = null,
     val createdAt: String? = null,
     val lastUsedAt: String? = null,

@@ -198,7 +198,14 @@ enum class RefreshOutcome {
 // short-lived access JWT is held in memory and attached as `Authorization:
 // Bearer`; the refresh token rides in the persistent httpOnly cookie jar. On any
 // 401 from an authorized call we refresh once (serialized) and replay.
-class ApiClient(private val cookies: PersistentCookieStorage) {
+/** The server says that this version of the app is too old for it (the code
+ *  UPDATE_REQUIRED): in a sentence of its own, and where the next one is, if it
+ *  knows. */
+data class UpdateNeeded(val message: String, val page: String?)
+
+/** [app] is what this app says it is with each request to the server, its name,
+ *  version and build: "android/5.0.8". The list of signed-in devices shows it. */
+class ApiClient(private val cookies: PersistentCookieStorage, private val app: String? = null) {
 
     @Volatile
     var accessToken: String? = null
@@ -261,6 +268,9 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
      *  along now. */
     var onEncryptionNews: (() -> Unit)? = null
 
+    /** Called when the server says that this app is too old for it. */
+    var onUpdateNeeded: ((UpdateNeeded) -> Unit)? = null
+
     val json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false
@@ -284,6 +294,11 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
     }
 
     private fun url(path: String) = Config.API_BASE_URL + path
+
+    /** Only to our own server: [http] fetches pictures from anywhere. */
+    private fun HttpRequestBuilder.sayApp() {
+        app?.let { header("X-Zekktris-App", it) }
+    }
 
     // ---- session token management -------------------------------------------
 
@@ -468,6 +483,7 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
                     http.request(url("/auth/refresh")) {
                         method = HttpMethod.Post
                         accept(ContentType.Application.Json)
+                        sayApp()
                         // Tighter than the client-wide 30 s: up to four attempts run
                         // behind one caller, and the whole ladder has to stay inside
                         // the window in which the server still reads a superseded token
@@ -498,7 +514,10 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
         // whose response was lost and the server couldn't re-serve it); 5xx =
         // the api is restarting; 403 = something in between answered for it.
         // All are worth retrying; none is a logout.
-        if (!resp.status.isSuccess()) return RefreshOutcome.Transient
+        if (!resp.status.isSuccess()) {
+            resp.apiError() // An app that is too old hears of it here first.
+            return RefreshOutcome.Transient
+        }
         // A 2xx with an unreadable body means something interposed (proxy,
         // captive portal), not that the session died.
         val token = runCatching { resp.body<RefreshResponse>().accessToken }
@@ -548,6 +567,7 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
     ): HttpResponse = http.request(url(path)) {
         this.method = method
         accept(ContentType.Application.Json)
+        sayApp()
         bearer?.let { header(HttpHeaders.Authorization, "Bearer $it") }
         block()
     }
@@ -574,6 +594,14 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
         val details = envelope?.get("details") as? JsonObject
         val reason = details.field("reason") ?: if (details.field("supervisionRestricted") == "e2ee") "supervised" else null
         if (reason == "encrypted" || reason == "supervised") onEncryptionNews?.invoke()
+        if (envelope.field("code") == "UPDATE_REQUIRED") {
+            onUpdateNeeded?.invoke(
+                UpdateNeeded(
+                    envelope.field("message") ?: "This version of the app is too old for your server.",
+                    details.field("url")?.takeIf { it.startsWith("https://", ignoreCase = true) },
+                ),
+            )
+        }
         return ApiException(
             status.value, envelope.field("message") ?: fallback ?: "HTTP ${status.value}", envelope.field("code"), reason,
         )
@@ -745,6 +773,9 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
         }.decodeOrThrow<com.zekktris.data.model.GuildFoldersWrap>().folders
 
     private suspend fun uploadImage(path: String, filename: String, mime: String, bytes: ByteArray): SelfUser =
+        sendImage(path, filename, mime, bytes).decodeOrThrow<UserWrap>().user
+
+    private suspend fun sendImage(path: String, filename: String, mime: String, bytes: ByteArray): HttpResponse =
         authorized(HttpMethod.Post, path) {
             uploadTimeout()
             setBody(
@@ -760,7 +791,7 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
                     },
                 ),
             )
-        }.decodeOrThrow<UserWrap>().user
+        }
 
     suspend fun uploadMyAvatar(filename: String, mime: String, bytes: ByteArray): SelfUser =
         uploadImage("/users/@me/avatar", filename, mime, bytes)
@@ -1673,6 +1704,16 @@ class ApiClient(private val cookies: PersistentCookieStorage) {
     suspend fun regenerateBotToken(botId: String): String =
         authorized(HttpMethod.Post, "/users/@me/bots/$botId/token")
             .decodeOrThrow<com.zekktris.data.model.BotTokenResponse>().token
+
+    /** Another picture for one of your bots, cut and shrunk like a person's. */
+    suspend fun uploadBotAvatar(botId: String, filename: String, mime: String, bytes: ByteArray): com.zekktris.data.model.Bot =
+        sendImage("/users/@me/bots/$botId/avatar", filename, mime, bytes).decodeOrThrow<com.zekktris.data.model.BotWrap>().bot
+
+    suspend fun removeBotAvatar(botId: String): com.zekktris.data.model.Bot =
+        authorized(HttpMethod.Patch, "/users/@me/bots/$botId") {
+            contentType(ContentType.Application.Json)
+            setBody(buildJsonObject { put("avatarUrl", JsonNull) }.toString())
+        }.decodeOrThrow<com.zekktris.data.model.BotWrap>().bot
 
     suspend fun deleteBot(botId: String) {
         authorized(HttpMethod.Delete, "/users/@me/bots/$botId") {}

@@ -1405,6 +1405,9 @@ export interface AchievementsResponse {
 export interface SessionInfo {
   id: string;
   userAgent: string | null;
+  /** What the app calls itself ("iphone/6.0.18"). Not there from an older
+      server, null for an app that doesn't say it. */
+  app?: string | null;
   ipAddress: string | null;
   createdAt: string;
   lastUsedAt: string;

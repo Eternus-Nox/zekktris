@@ -443,9 +443,9 @@ struct MainView: View {
                 // open (the modal already blocks touches here; the guard is
                 // belt-and-suspenders). Not while the keyboard is up — a swipe
                 // to dismiss/type must not pop the conversation.
-                // And not while the chat's pet is being dragged.
+                // And not while the finger moves something in the chat.
                 guard !keyboardVisible,
-                      !store.showMembers, !store.petIsTouched,
+                      !store.showMembers, !store.fingerIsTaken,
                       isMessageRoute(store.stack.last),
                       value.translation.width > 0,
                       abs(value.translation.width) > abs(value.translation.height)
@@ -454,7 +454,7 @@ struct MainView: View {
             }
             .onEnded { value in
                 guard !keyboardVisible,
-                      !store.showMembers, !store.petIsTouched,
+                      !store.showMembers, !store.fingerIsTaken,
                       isMessageRoute(store.stack.last),
                       value.translation.width > 0,
                       abs(value.translation.width) > abs(value.translation.height)
@@ -2154,6 +2154,7 @@ struct SettingsView: View {
     @AppStorage("zk.hideClanTags") private var hideClanTags = false
     @MotionSetting(.pokes) private var pokesFloat
     @MotionSetting(.pet) private var petMoves
+    @MotionSetting(.fog) private var fogDrifts
     // Same key as AppStore.e2eeLinkPreviewsKey. Off unless the user opts in.
     @AppStorage("zk.e2eeLinkPreviews") private var e2eeLinkPreviews = false
     @AppStorage("zk.notifyMessages") private var notifyMessages = true
@@ -2739,7 +2740,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.plain)
                 .sheet(isPresented: $showStatusEmojiPicker) {
-                    EmojiPickerSheet { emoji in
+                    EmojiPickerSheet(offersServerEmoji: false) { emoji in
                         customStatusEmoji = emoji
                         showStatusEmojiPicker = false
                     }
@@ -2926,6 +2927,8 @@ struct SettingsView: View {
                          "When somebody has poked you, the emoji rises through the chat.", isOn: $pokesFloat)
             deviceSwitch("Zekk Pet moves",
                          "It breathes, blinks and hops in your chats.", isOn: $petMoves)
+            deviceSwitch("Fog drifts",
+                         "Over hidden words, until you wipe it away.", isOn: $fogDrifts)
         }
     }
 
@@ -3821,11 +3824,11 @@ struct SessionsSheet: View {
 
     private func sessionRow(_ s: UserSession) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: DeviceInfo.icon(s.userAgent))
+            Image(systemName: DeviceInfo.icon(s.userAgent, app: s.app))
                 .font(.system(size: 16)).foregroundColor(Theme.accent).frame(width: 22)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(DeviceInfo.label(s.userAgent))
+                    Text(DeviceInfo.label(s.userAgent, app: s.app))
                         .font(.zkSans(14, weight: .semibold)).foregroundColor(Theme.ink1)
                         .lineLimit(1)
                     if s.current {
@@ -4419,7 +4422,7 @@ private struct MentionRow: View {
                         .foregroundColor(Theme.ink3)
                         .lineLimit(1)
                 }
-                Text(mention.text.isEmpty ? "(no text)" : mention.text)
+                Text(mention.text.isEmpty ? "(no text)" : HiddenText.without(mention.text))
                     .font(.zkSans(14))
                     .foregroundColor(Theme.ink2)
                     .lineLimit(3)

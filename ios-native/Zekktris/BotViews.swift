@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 /// Bot account management (mirrors the web Settings → Bots section).
@@ -6,6 +7,7 @@ import SwiftUI
 ///   - Create a bot (username + display name)
 ///   - See the bot token ONCE on create / regenerate (copy-to-clipboard)
 ///   - List bots they own
+///   - Change a bot's picture (tap on it) or take it away
 ///   - Add a bot to one of their servers (requires MANAGE_GUILD there)
 ///   - Configure an event callback URL (signing secret shown once)
 ///   - Regenerate a bot's token (invalidates the old one)
@@ -61,7 +63,8 @@ struct BotsView: View {
                                 ownedGuilds: ownedGuilds,
                                 onToken: { freshToken = (bot.id, $0) },
                                 onDeleted: { removeBot(bot.id) },
-                                onEventUrl: { updateEventUrl(bot.id, $0) }
+                                onEventUrl: { url in change(bot.id) { $0.botEventUrl = url } },
+                                onPicture: { url in change(bot.id) { $0.avatarUrl = url } }
                             )
                         }
                     }
@@ -239,12 +242,9 @@ struct BotsView: View {
         if freshToken?.botId == id { freshToken = nil }
     }
 
-    private func updateEventUrl(_ id: String, _ url: String?) {
-        bots = (bots ?? []).map { b in
-            var b = b
-            if b.id == id { b.botEventUrl = url }
-            return b
-        }
+    private func change(_ id: String, _ what: (inout Bot) -> Void) {
+        guard let at = bots?.firstIndex(where: { $0.id == id }) else { return }
+        what(&bots![at])
     }
 
     private func friendly(_ error: Error) -> String {
@@ -262,6 +262,8 @@ private struct BotCard: View {
     let onDeleted: () -> Void
     /// Reports a saved/cleared event URL back to the parent's list.
     let onEventUrl: (String?) -> Void
+    /// The same for its picture.
+    let onPicture: (String?) -> Void
 
     @EnvironmentObject private var store: AppStore
 
@@ -272,12 +274,14 @@ private struct BotCard: View {
     @State private var busy = false
     @State private var errorText: String?
     @State private var confirmingDelete = false
+    @State private var pickedPicture: PhotosPickerItem?
+    @State private var changingPicture = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Identity row.
             HStack(spacing: 10) {
-                Avatar(url: bot.avatarUrl, name: bot.name, size: 36, toneId: bot.id)
+                picture
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(bot.name).font(.zkSans(15, weight: .semibold))
@@ -312,6 +316,47 @@ private struct BotCard: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
     }
 
+    // MARK: picture
+
+    /// It is its own button: a tap chooses another one.
+    private var picture: some View {
+        PhotosPicker(selection: $pickedPicture, matching: .images, preferredItemEncoding: .current) {
+            Avatar(url: bot.avatarUrl, name: bot.name, size: 44, toneId: bot.id)
+                .overlay {
+                    if changingPicture {
+                        ZStack {
+                            Circle().fill(.black.opacity(0.5))
+                            ProgressView().tint(.white)
+                        }
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    Image(systemName: "camera.fill")
+                        .font(.system(size: 8, weight: .semibold)).foregroundColor(.white)
+                        .frame(width: 18, height: 18)
+                        .background(Theme.accent).clipShape(Circle())
+                        .overlay(Circle().stroke(Theme.bg2, lineWidth: 2))
+                        .offset(x: 3, y: 3)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(changingPicture)
+        .accessibilityLabel("Change the picture of \(bot.name)")
+        .onChange(of: pickedPicture) { _, item in
+            guard let item else { return }
+            pickedPicture = nil
+            Task { await changePicture { try await store.api.uploadBotAvatar(botId: bot.id, SpotPicture.load(item)) } }
+        }
+    }
+
+    private func changePicture(_ change: () async throws -> Bot) async {
+        changingPicture = true; errorText = nil
+        do { onPicture(try await change().avatarUrl) }
+        catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
+        changingPicture = false
+    }
+
     // MARK: action chips
 
     private var actionButtons: some View {
@@ -322,6 +367,12 @@ private struct BotCard: View {
                     eventUrlDraft = bot.botEventUrl ?? ""
                     mode = .events
                 }
+            }
+            if bot.avatarUrl != nil {
+                chip("Remove picture", "person.crop.circle.badge.minus") {
+                    Task { await changePicture { try await store.api.removeBotAvatar(botId: bot.id) } }
+                }
+                .disabled(changingPicture)
             }
             HStack(spacing: 8) {
                 chip("Regenerate token", "arrow.triangle.2.circlepath") {

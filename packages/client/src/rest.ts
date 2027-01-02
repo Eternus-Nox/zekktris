@@ -64,6 +64,9 @@ import type {
 export interface RestClientOptions {
   /** Base URL of the API including /api/v1 (no trailing slash). */
   baseUrl: string;
+  /** What the app is, said with each request: its name and version,
+      "web/20270102.0135". */
+  app?: string;
   /** Token getter — called on each request. Returns null when unauthenticated. */
   getToken(): string | null;
   /** Optional fetch override — used in tests / Node environments. */
@@ -423,6 +426,14 @@ export class RestClient {
 
   /** One /auth/refresh round trip. Never throws — every failure mode is
       classified into the RefreshOutcome tri-state instead. */
+  private tellRefused(refusal: ApiError): void {
+    for (const listener of [...this.refusalListeners]) listener(refusal);
+  }
+
+  private says(): Record<string, string> {
+    return this.opts.app ? { 'X-Zekktris-App': this.opts.app } : {};
+  }
+
   private async refreshOnce(): Promise<RefreshOutcome> {
     const fetchImpl = this.opts.fetch ?? fetch;
     let res: Response;
@@ -430,7 +441,7 @@ export class RestClient {
       res = await fetchImpl(`${this.opts.baseUrl}/auth/refresh`, {
         method: 'POST',
         credentials: 'include',
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', ...this.says() },
       });
     } catch {
       // Network-level failure: offline, DNS, connection reset, the app opened
@@ -452,6 +463,12 @@ export class RestClient {
       // 409 here means the replay was outside the server's grace window, came
       // from a different client, or its recovery store was unavailable — all
       // still worth one more try with whatever token we end up holding.
+      //
+      // A page that is too old for the server hears of it here first.
+      const said = ((await res.json().catch(() => null)) as { error?: Partial<ApiError> } | null)?.error;
+      if (said?.code === 'UPDATE_REQUIRED') {
+        this.tellRefused(new ApiError(res.status, said.code, said.message ?? friendlyHttpMessage(res.status), said.details));
+      }
       return { accessToken: null, fatal: false };
     }
     let accessToken: string | undefined;
@@ -488,6 +505,7 @@ export class RestClient {
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      ...this.says(),
       ...((extraHeaders as Record<string, string>) ?? {}),
     };
     const token = this.opts.getToken();
@@ -633,7 +651,7 @@ export class RestClient {
         err?.message ?? friendlyHttpMessage(res.status),
         err?.details ?? topLevelDetails,
       );
-      for (const listener of [...this.refusalListeners]) listener(refusal);
+      this.tellRefused(refusal);
       throw refusal;
     }
     return parsed as T;
@@ -1046,6 +1064,14 @@ export class RestClient {
     patch: { displayName?: string; avatarUrl?: string | null; bio?: string | null },
   ): Promise<{ bot: Bot }> {
     return this.request('PATCH', `/users/@me/bots/${botId}`, patch);
+  }
+
+  /** Another picture for one of your bots: PNG, JPEG, GIF or WebP, cut and
+      shrunk like a person's. `updateBot` with `avatarUrl: null` takes it away. */
+  uploadBotAvatar(botId: string, file: File): Promise<{ bot: Bot }> {
+    const fd = new FormData();
+    fd.append('file', file);
+    return this.request('POST', `/users/@me/bots/${botId}/avatar`, fd);
   }
 
   /** Delete a bot permanently. */

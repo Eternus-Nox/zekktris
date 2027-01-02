@@ -309,6 +309,8 @@ export function toPublicUser(user: User): PublicUserDTO {
 export interface SessionDTO {
   id: string;
   userAgent: string | null;
+  /** What the app calls itself ("iphone/6.0.18"), if it says so. */
+  app: string | null;
   ipAddress: string | null;
   createdAt: string;
   lastUsedAt: string;
@@ -321,6 +323,7 @@ export function toSession(session: Session, currentSessionId: bigint): SessionDT
   return {
     id: bigintStr(session.id),
     userAgent: session.userAgent,
+    app: session.app,
     ipAddress: session.ipAddress,
     createdAt: isoDate(session.createdAt),
     lastUsedAt: isoDate(session.lastUsedAt),

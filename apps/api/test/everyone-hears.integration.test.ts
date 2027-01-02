@@ -19,6 +19,7 @@ import { voiceStateMoved } from '../src/gateway/dispatch';
 import { registry } from '../src/gateway/registry';
 import { listViewableGuildChannelIds } from '../src/services/permissions';
 import { approveRequest, createGuildApproval } from '../src/services/supervision';
+import { createBot } from '../src/services/bots';
 import * as push from '../src/services/push';
 import { sweepAfkMutedMembers } from '../src/services/voice';
 import { addMember, addOverride, cleanupAll, createChannel, createGuild, createUser } from './seed';
@@ -186,6 +187,19 @@ describe.runIf(dbReady)('everybody hears of it', () => {
       custom_status: null,
       custom_status_emoji: null,
     });
+  });
+
+  it('so does a bot that its maker changes', async () => {
+    const [maker, member] = [await createUser(), await createUser()];
+    const guildId = await createGuild(maker, DEFAULT_EVERYONE_PERMISSIONS);
+    const { bot } = await createBot({ ownerId: maker, username: `seen_${maker}`, displayName: 'Bot' });
+    for (const id of [maker, member, bot.id]) await addMember(guildId, id);
+    const seen = phone(member, guildId, []);
+    const change = { displayName: 'Better', avatarUrl: '/cdn/1/key/avatar.webp' };
+    expect((await request('PATCH', `/users/@me/bots/${bot.id}`, maker, change)).status).toBe(200);
+    expect(seen.got('USER_UPDATE')).toMatchObject([
+      { user: { id: String(bot.id), display_name: 'Better', avatar_url: '/cdn/1/key/avatar.webp' } },
+    ]);
   });
 
   it('and reaches a friend they share no server and no DM with, but no stranger', async () => {

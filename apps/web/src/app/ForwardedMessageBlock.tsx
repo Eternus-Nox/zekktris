@@ -19,6 +19,7 @@
  * `author` is null and `content` is empty — we render "[unavailable]".
  */
 
+import type { ReactNode } from 'react';
 import { Link } from '../lib/router';
 import type { ForwardSource } from '@zekktris/client';
 import { Forward } from '../lib/icons';
@@ -28,9 +29,11 @@ import { AvatarImage } from '../lib/AvatarImage';
 
 interface Props {
   source: ForwardSource;
+  /** Draws text like that of every other message: links, mentions, emoji, and masked for a child. */
+  render: (text: string) => ReactNode;
 }
 
-export function ForwardedMessageBlock({ source }: Props) {
+export function ForwardedMessageBlock({ source, render }: Props) {
   const author = source.author;
   // The channel may be null (deleted), in which case we omit the
   // navigate-to-channel link and just show plain text attribution.
@@ -109,19 +112,14 @@ export function ForwardedMessageBlock({ source }: Props) {
               </span>
             </div>
 
-            {/* Source content. Preserve newlines and whitespace, like
-                the host message. We don't run mention/emoji rendering
-                here for v1 — the source content is shown verbatim,
-                which is correct for plain-text forwards but doesn't
-                resolve role pings or :emoji: tokens. The host message
-                renderer does that for the forwarder's comment, which
-                is the right place. */}
+            {/* Source content. Newlines and whitespace stay, like in
+                the host message. A div: code blocks can't be in a <p>. */}
             {source.content.length > 0 && (
-              <p className={`mt-1 text-sm whitespace-pre-wrap break-words ${
+              <div className={`mt-1 text-sm whitespace-pre-wrap break-words ${
                 isSoftDeleted ? 'italic text-ink-3' : 'text-ink-1'
               }`}>
-                {isSoftDeleted ? '[deleted]' : source.content}
-              </p>
+                {isSoftDeleted ? '[deleted]' : render(source.content)}
+              </div>
             )}
 
             {/* Source attachments. Reuse the host Attachments

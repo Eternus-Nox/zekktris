@@ -3,18 +3,18 @@ import Foundation
 /// What is half-written in each chat. It is saved with every keystroke and
 /// there again when the chat is opened, also after the app has been closed.
 ///
-/// In UserDefaults, so what is typed in an encrypted chat is on the device
-/// readable, as in the keyboard's own autocorrect history. Whoever signs in
-/// next must not find it (`forgetAll`).
+/// In a file that no backup takes along: what is typed in an encrypted chat is
+/// readable in it, as in the keyboard's own autocorrect history. Whoever signs
+/// in next must not find it (`forgetAll`).
 enum ChatDrafts {
     private static let typed = "zk.drafts.v1", givenBack = "zk.drafts.back.v1", sent = "zk.drafts.sent.v1"
 
     private static subscript(key: String, channelId: String) -> String? {
-        get { UserDefaults.standard.dictionary(forKey: key)?[channelId] as? String }
+        get { load()?[key]?[channelId] }
         set {
-            var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
-            all[channelId] = newValue
-            UserDefaults.standard.set(all, forKey: key)
+            guard load() != nil else { return }
+            kept?[key, default: [:]][channelId] = newValue
+            write()
         }
     }
 
@@ -58,7 +58,45 @@ enum ChatDrafts {
     }
 
     static func forgetAll() {
+        kept = nil
+        try? FileManager.default.removeItem(at: file)
         for key in [typed, givenBack, sent] { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
+    // MARK: The file
+
+    /// Another one only in tests.
+    static var folder = URL.applicationSupportDirectory.appendingPathComponent("Drafts", isDirectory: true) {
+        didSet { kept = nil }
+    }
+    static var file: URL { folder.appendingPathComponent("drafts.json") }
+    private static var kept: [String: [String: String]]?
+
+    /// nil from switching the phone on until it is unlocked once: the file
+    /// can't be read then, and must not be written over.
+    private static func load() -> [String: [String: String]]? {
+        if let kept { return kept }
+        let data = try? Data(contentsOf: file)
+        guard data != nil || !FileManager.default.fileExists(atPath: file.path) else { return nil }
+        kept = data.flatMap { try? JSONDecoder().decode([String: [String: String]].self, from: $0) } ?? [:]
+        // Up to version 5 they lay in UserDefaults, which go into backups.
+        for key in [typed, givenBack, sent] {
+            guard let old = UserDefaults.standard.dictionary(forKey: key) as? [String: String] else { continue }
+            kept?[key, default: [:]].merge(old) { new, _ in new }
+            if write() { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        return kept
+    }
+
+    @discardableResult
+    private static func write() -> Bool {
+        do {
+            try ShareHandoff.makeFolder(folder) // stays out of backups, with all that is in it
+            try JSONEncoder().encode(kept ?? [:]).write(to: file, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private static func isBlank(_ text: String) -> Bool {

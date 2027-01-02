@@ -1,4 +1,4 @@
-import { device, from, leftBehind, signedIn, type Device } from '../browser';
+import { device, from, leftBehind, mail, PASSWORD, passwords, signedIn, type Device } from '../browser';
 import type { Story, Twin } from '../twin';
 import type { Person, Town, World } from '../world';
 
@@ -243,4 +243,26 @@ const inThisMoment: Story = {
   },
 };
 
-export default [again, lost, together, notAnyMore, inThisMoment] satisfies Story[];
+/** As of its last renewal: an app is updated and stays signed in. */
+const whatItIs: Story = {
+  name: 'renewing: an app says what it is',
+  more(world, { nick }) {
+    passwords(world);
+    put(world, { phone: device(world, nick) });
+  },
+  async tell(twin) {
+    const { get, post, town, world } = twin;
+    const app = (said: string) => ({ 'x-zekktris-app': said });
+    let at = devices.get(world)!.phone!;
+    for (const more of [{}, app('ios/6.0.18'), {}, app('ios/6.1.20; more'), app(''), app('ios'), app('iOS/7'), app('ios/é'), app('ios/7, ios/8')]) {
+      at = await renew(twin, at, more);
+      await get(at, SESSIONS);
+    }
+    for (const said of ['web/20270101.2035', 'x']) {
+      const { nick } = town;
+      await get(signedIn(nick, await post(null, '/auth/login', { email: mail(world, nick), password: PASSWORD }, { headers: app(said) })), SESSIONS);
+    }
+  },
+};
+
+export default [again, lost, together, notAnyMore, inThisMoment, whatItIs] satisfies Story[];

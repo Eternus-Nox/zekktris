@@ -39,7 +39,7 @@ const beside = (address) => E2EE_PUSH_MAX - (site.length + address.length + 24);
 const cipher = (length) => [['zkE2EE/3:', 1], ['Q', length - 9]];
 /** Pieces, and how often each. */
 const texts = {
-  nothing: [], hi: [['look at this', 1]], spaces: [[' \n', 1]], odd: [['"a"\\\t\u0001\u007f\u2028\ufeff', 1]], fits: [['x', 230]], tooLong: [['x', 231]], flowers: [['\u{1f337}', 130]], flowersAt: [['x', 1], ['\u{1f337}', 130]], short: [['long ', 9]],
+  nothing: [], hi: [['look at this', 1]], spaces: [[' \n', 1]], odd: [['"a"\\\t\u0001\u007f\u2028\ufeff', 1]], fits: [['x', 230]], tooLong: [['x', 231]], flowers: [['\u{1f337}', 130]], flowersAt: [['x', 1], ['\u{1f337}', 130]], short: [['long ', 9]], hidden: [['the end: ||the cook did it|| and ||more||', 1]], hiddenLater: [['x', 224], ['||the cook did it||', 1]], hiddenLong: [['||', 1], ['x', 300], ['||', 1]],
   sealed: cipher(129), looksSealed: [['zkE2EE/', 1]], sealedLater: [[' zkE2EE/3:AA', 1]], upper: [['ZKE2EE/3:AA', 1]], full: cipher(E2EE_PUSH_MAX), over: cipher(E2EE_PUSH_MAX + 1),
   besideOne: cipher(beside('/cdn/401/thumb.webp.zke')), overOne: cipher(beside('/cdn/401/thumb.webp.zke') + 1), besideFar: cipher(beside(long(150, '.webp.zke'))), overFar: cipher(beside(long(150, '.webp.zke')) + 1),
 };

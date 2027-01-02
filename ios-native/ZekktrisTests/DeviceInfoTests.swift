@@ -24,4 +24,19 @@ final class DeviceInfoTests: XCTestCase {
         XCTAssertEqual(DeviceInfo.label(nil), "Unknown device")
         XCTAssertEqual(DeviceInfo.icon(nil), "globe")
     }
+
+    func testAPhoneAppIsCalledWhatItSays() {
+        XCTAssertEqual(DeviceInfo.label("Zekktris/18 CFNetwork/1568.100.1", app: "iphone/6.0.18"), "iPhone app 6.0")
+        XCTAssertEqual(DeviceInfo.label(nil, app: "ipad/6.1.20; more=1"), "iPad app 6.1")
+        XCTAssertEqual(DeviceInfo.label("ktor-client", app: "android/5.0.8"), "Android app 5.0")
+        XCTAssertEqual(DeviceInfo.label("ktor-client", app: "android/12"), "Android app 12")
+        XCTAssertEqual(DeviceInfo.label("ktor-client", app: "android/beta"), "Android app")
+        XCTAssertEqual(DeviceInfo.icon("ktor-client", app: "android/5.0.8"), "candybarphone")
+        XCTAssertEqual(DeviceInfo.icon("Zekktris/18 CFNetwork/1568.100.1", app: "ipad/6.0.18"), "ipad")
+        // The website says it of every browser, and of the desktop app around it.
+        for app in ["web/20270102.0135", "", "iphone", "/"] {
+            XCTAssertEqual(DeviceInfo.label("\(windows) \(chrome) Edg/150.0.0.0", app: app), "Edge on Windows")
+            XCTAssertEqual(DeviceInfo.icon("\(windows) \(chrome)", app: app), "laptopcomputer")
+        }
+    }
 }

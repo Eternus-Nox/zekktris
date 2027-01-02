@@ -90,6 +90,14 @@ struct RootView: View {
                 }
             }
         }
+        .alert("Please update Zekktris", isPresented: Binding(get: { store.updateNeeded != nil }, set: { if !$0 { store.updateNeeded = nil } }), presenting: store.updateNeeded) { update in
+            if let page = update.page {
+                Button("Update") { UIApplication.shared.open(page) }
+                Button("Not now", role: .cancel) {}
+            } else {
+                Button("OK", role: .cancel) {}
+            }
+        } message: { Text($0.message) }
         .task { await session.bootstrap() }
         .onChange(of: scenePhase) { _, newPhase in
             // Re-arm the biometric lock across a WARM resume. It used to be set

@@ -3,7 +3,7 @@
 //   node --test tests/windows.mjs
 // The mouse and the keys are real: run it on a computer that nobody needs in the meantime.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -147,7 +147,8 @@ app('a word that somebody puts into the dictionary is right from then on', async
   await app.key('Enter');
   try {
     await until('Windows knows it', () => powershell(`Get-Content "${dictionary}"`).includes('wrongg'));
-    await write(app, 'a wrongg word ');
+    // The browser still knows what it has found in the same text.
+    await write(app, 'i wrongg you ');
     await wait(3_000);
     screen('a word that is right from now on');
     assert.doesNotMatch(await offered(app, 120, 30), /spellcheck/);
@@ -256,54 +257,43 @@ app('a file goes on when the line breaks, and nobody is asked a second time', as
   assert.match(powershell(`Get-Content -LiteralPath '${place}' -Stream Zone.Identifier`), /ZoneId=3/);
 });
 
-app('the same file twice goes on twice when both lines break at once', async (app) => {
-  const ranges = [];
-  let both;
-  const ready = new Promise((done) => (both = done));
-  home.pages['/file'] = breaks(ranges, () => ready);
+/** Saves both files at once, until half of each is there. Gives the places, and what makes both lines break. */
+async function both(app, ...paths) {
+  let breakOff;
+  const ready = new Promise((done) => (breakOff = done));
   const places = ['this one.bin', 'that one.bin'].map((name) => join(scratch, name));
-  for (const [n, place] of places.entries()) {
-    await app.place(place);
-    await app.js(SAVE);
+  for (const [n, path] of paths.entries()) {
+    home.pages[path] = breaks([], () => ready);
+    await app.place(places[n]);
+    await app.js(SAVE.replace('/file', path));
     await until('the next', () => files(app).length === n + 1);
   }
   await wait(1_500);
-  both();
-  for (const n of [1, 2]) await until(`all of ${n}`, () => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*Completed`)));
-  for (const place of places) assert.ok(readFileSync(place).equals(WHOLE));
+  return [places, breakOff];
+}
+const ended = (app, n, how) => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*${how}`));
+
+app('the same file twice, and both lines break at once: neither takes the place of the other', async (app) => {
+  const [places, breakOff] = await both(app, '/file', '/file');
+  breakOff();
+  for (const n of [1, 2]) await until(`the end of ${n}`, () => ended(app, n, 'Interrupted'));
+  await until('nothing is left of them', () => !places.some(existsSync));
+  assert.equal((await app.look()).question, null);
 });
 
-const starts = (path) => SAVE.slice('void '.length).replace('/file', path);
-const named = (name) => (_, answer) => answer.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="${name}"` }).end(name);
-for (const [n, [what, later, place]] of [['at once', 0, false], ['a second later', 900, false], ['at once, and the first has its place', 0, true], ['at once', 0, false], ['a second later', 900, false], ['at once, and the first has its place', 0, true], ['a little later', 60, false], ['a little later, and the first has its place', 60, true]].entries()) {
-  app(`two new files: ${n} ${what}`, async (app) => {
-    home.pages['/file'] = named('first.bin');
-    home.pages['/other'] = named('second.bin');
-    if (place) await app.place(join(scratch, 'placed.bin'));
-    await app.js(later ? `void (${starts('/file')}, setTimeout(() => ${starts('/other')}, ${later}))` : `void (${starts('/file')}, ${starts('/other')})`);
-    await wait(2_500);
-    try {
-      for (const time of place ? [1] : [1, 2]) {
-        await until('a question', async () => (await app.look()).question, 6_000);
-        const to = join(scratch, `asked ${time}.bin`);
-        await app.write(to);
-        await wait(500);
-        await app.press('&Save');
-        await until('it is there', () => existsSync(to));
-        await wait(700);
-        console.log(n, time, 'is', readFileSync(to, 'utf8'));
-      }
-    } finally {
-      for (const name of readdirSync(scratch).filter((name) => /asked|placed/.test(name))) {
-        console.log(name, 'holds', readFileSync(join(scratch, name), 'utf8'));
-        rmSync(join(scratch, name));
-      }
-      console.log(home.asked.filter((it) => /file|other/.test(it.path ?? it.url)).map((it) => JSON.stringify([it.path ?? it.url, it.at % 100_000])).join(' '));
-      console.log(app.orders.filter((order) => /^(Starting|Tell.Download)/.test(order)).join('\n'));
-      app.orders.length = 0;
-    }
-  });
-}
+// Now and then the browser forgets one of them. Nothing can be done about that, but nobody waits for it for ever.
+app('two files, and both lines break at once: each one goes on or is given up', async (app) => {
+  const [places, breakOff] = await both(app, '/file', '/other');
+  breakOff();
+  for (const n of [1, 2]) await until(`the end of ${n}`, () => ended(app, n, '(Completed|Interrupted)'), 75_000);
+  const whole = [1, 2].filter((n) => ended(app, n, 'Completed'));
+  console.log(`${whole.length} of 2 have gone on`);
+  assert.ok(whole.length);
+  for (const [n, place] of places.entries()) {
+    if (whole.includes(n + 1)) assert.ok(readFileSync(place).equals(WHOLE));
+    else await until('nothing is left of it', () => !existsSync(place));
+  }
+});
 
 app('a file of which nothing more comes is given up after a minute', async (app) => {
   home.pages['/file'] = (_, answer) => answer

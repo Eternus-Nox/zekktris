@@ -3,6 +3,7 @@
 
 use super::tell_how_it_looks;
 use crate::app::App;
+use crate::hidden::without_hidden;
 use crate::previews::links;
 use crate::rights::{EMBED_LINKS, Place};
 use crate::there;
@@ -16,6 +17,8 @@ const SHOW: Query =
 
 /// Instead of those it has. They take their time, and it may be gone by then.
 pub async fn show(app: Arc<App>, place: Place, message: Id, text: String) -> Result<(), Failed> {
+    // None of what is hidden: the page would give it away.
+    let text = without_hidden(&text);
     let links = if place.rights.may(EMBED_LINKS) { links(&text) } else { Vec::new() };
     if links.is_empty() {
         return app.db.run(&NONE, [(&message, Type::INT8)]).await;

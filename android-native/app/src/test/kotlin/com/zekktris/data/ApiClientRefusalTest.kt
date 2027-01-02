@@ -43,6 +43,7 @@ class ApiClientRefusalTest {
         val origin = "http://127.0.0.1:${socket.localPort}"
         val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val bodies: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        val apps: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
         init {
             val bytes = body.toByteArray(Charsets.UTF_8)
@@ -62,6 +63,7 @@ class ApiClientRefusalTest {
                             val name = line.substringBefore(':').trim()
                             val value = line.substringAfter(':').trim()
                             if (name.equals("Content-Length", ignoreCase = true)) length = value.toInt()
+                            if (name.equals("X-Zekktris-App", ignoreCase = true)) apps += value
                             if (name.equals("Transfer-Encoding", ignoreCase = true) && value.equals("chunked", ignoreCase = true)) chunked = true
                         }
                         // Take the whole body before answering, so closing the
@@ -105,7 +107,7 @@ class ApiClientRefusalTest {
 
     private fun clientFor(server: CannedServer): ApiClient {
         Config.setServerOrigin(server.origin)
-        return ApiClient(PersistentCookieStorage(MemoryDataStore())).also {
+        return ApiClient(PersistentCookieStorage(MemoryDataStore()), app = "android/5.0.8").also {
             it.setAccessToken("test-access-token")
             clients += it
         }
@@ -133,6 +135,39 @@ class ApiClientRefusalTest {
             assertEquals(FamilyOutcome.ConfirmEmailFirst, FamilyOutcome.of(e))
             assertEquals("POST /api/v1/family/child-requests/42/accept", server.requests.first())
         }
+    }
+
+    @Test fun theAppSaysWhatItIsToOurServerAlone() = runBlocking {
+        CannedServer(200, """{"ok":true}""").use { server ->
+            val api = clientFor(server)
+            api.familyAcceptChild("42")
+            assertEquals(listOf("android/5.0.8"), server.apps)
+            // A picture comes from wherever its address says.
+            api.fetchBytes(server.origin + "/picture.png")
+            assertEquals(2, server.requests.size)
+            assertEquals(1, server.apps.size)
+        }
+    }
+
+    @Test fun aServerThatIsTooNewIsHeardOfOnce() = runBlocking {
+        suspend fun said(body: String): List<UpdateNeeded> = CannedServer(426, body).use { server ->
+            val heard = mutableListOf<UpdateNeeded>()
+            val api = clientFor(server).also { it.onUpdateNeeded = { update -> heard += update } }
+            assertEquals(426, refusal { api.familyAcceptChild("42") }.status)
+            heard
+        }
+        assertEquals(
+            listOf(UpdateNeeded("Please update.", "https://chat.example/get")),
+            said("""{"error":{"code":"UPDATE_REQUIRED","message":"Please update.","details":{"url":"https://chat.example/get"}}}"""),
+        )
+        // A page is opened only if nobody on the way can exchange it.
+        for (page in listOf("http://chat.example", "intent://x", "file:///sdcard", "")) {
+            assertEquals(
+                listOf(UpdateNeeded("This version of the app is too old for your server.", null)),
+                said("""{"error":{"code":"UPDATE_REQUIRED","details":{"url":"$page"}}}"""),
+            )
+        }
+        assertEquals(emptyList<UpdateNeeded>(), said(envelope("FORBIDDEN", "No.")))
     }
 
     @Test fun anAcceptedAcceptReturns() = runBlocking {

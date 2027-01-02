@@ -148,7 +148,7 @@ When you are done, stop both servers and drop your own databases
 
 ## 5. The biggest trap: two servers
 
-In production the Rust server stands in front. It answers every kind of request (327 routes), also what
+In production the Rust server stands in front. It answers every kind of request (328 routes), also what
 bots ask, and does what the server does by itself, like sending what was written for later. Node stands
 behind it for safety, or isn't even started (`docs/RUST.md`). So **a change in `apps/api` alone has no
 effect for real people**, although all Node tests pass and it works in the local start from section 3,

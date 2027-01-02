@@ -15,7 +15,7 @@
  * as their own components below the text.
  */
 
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from '../lib/router';
 import { UserTag, staffShimmerColor } from '../lib/UserTag';
@@ -44,6 +44,7 @@ import { useE2eeLinkPreviews, resolveE2eeLinkPreviews, cachedUnfurl } from '../l
 import { e2eeSupported, E2EE_INSECURE_SHORT } from '../lib/e2eeSupport';
 import { decryptForDm, peekDecryptedText, encryptForDm, isEncryptedWireFormat, hasLocalKey, subscribeToKeyChanges, getKeyVersion } from '../lib/e2ee';
 import { POKE_VARIANTS, type PokeType } from '../lib/poke';
+import { withoutHidden } from '@zekktris/client';
 import { ForwardModal } from './ForwardModal';
 import { EmojiPicker } from './EmojiPicker';
 import { UploadStatusLine } from './UploadProgressViews';
@@ -122,7 +123,7 @@ export function replyPreviewText(m: Message, filterProfanity = false): string {
     text = cached;
   }
   if (filterProfanity && text) text = maskProfanity(text);
-  if (text) return text;
+  if (text) return withoutHidden(text);
   if (m.stickerId) return '🏷️ Sticker';
   if (m.attachments.some((a) => a.isVoiceMessage)) return '🎤 Voice message';
   if (m.attachments.length > 0) return '📎 Attachment';
@@ -499,9 +500,10 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
   // change anything we read. We memoise it behind a signature covering
   // exactly what a mentioned channel contributes to the render: its id, its
   // owning guild (for the click target) and its name (for the chip label).
+  const forwardedText = message.forwardedFrom?.content ?? '';
   const mentionedChannelIds = useMemo(
-    () => channelMentionIds(displayContent),
-    [displayContent],
+    () => channelMentionIds(`${displayContent}\n${forwardedText}`),
+    [displayContent, forwardedText],
   );
   const mentionedChannelsCache = useRef<{ sig: string; value: Record<string, MentionedChannel> }>({
     sig: '',
@@ -576,6 +578,14 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
     [usersById, mentionedChannels, emojisByGuild, selfId, nav, message.author, channel?.guildId, channel?.recipients, onAvatarClick],
   );
 
+  // The disappearing timer this message was sent with (null = it stays).
+  // Read off the message itself, so React.memo's message-identity check
+  // already covers it.
+  const timerSeconds =
+    typeof message.expireAfterSeconds === 'number' && message.expireAfterSeconds > 0
+      ? message.expireAfterSeconds
+      : null;
+
   // Memoize the rendered content so we don't re-run the inline-markdown
   // regex passes on every parent re-render. useAppState() makes
   // MessageItem re-render on every state change anywhere in the app,
@@ -584,13 +594,26 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
   // The deps are `displayContent` (decrypted text for E2EE messages
   // or raw content otherwise) and `renderCtx` (memoized just above),
   // so this memo bails on the common no-content-change render.
+  const render = (text: string, after?: ReactNode) =>
+    renderMessageContent(filterProfanity ? maskProfanity(text) : text, renderCtx, after);
   const renderedContent = useMemo(
     () =>
-      renderMessageContent(
-        filterProfanity ? maskProfanity(displayContent) : displayContent,
-        renderCtx,
+      render(
+        displayContent,
+        <>
+          {message.editedAt && (
+            <span className="text-ink-3 text-xs ml-1" title={`edited ${new Date(message.editedAt).toLocaleString()}`}>
+              (edited)
+            </span>
+          )}
+          {/* A continuation row has no timestamp, so its disappearing
+              marker sits at the end of the text instead. */}
+          {continuation && timerSeconds !== null && (
+            <DisappearingMarker seconds={timerSeconds} className="ml-1 align-[-1px]" />
+          )}
+        </>,
       ),
-    [displayContent, renderCtx, filterProfanity],
+    [displayContent, renderCtx, filterProfanity, message.editedAt, continuation, timerSeconds],
   );
 
   async function saveEdit() {
@@ -733,14 +756,6 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
           )
         : undefined) ?? null,
   );
-
-  // The disappearing timer this message was sent with (null = it stays).
-  // Read off the message itself, so React.memo's message-identity check
-  // already covers it.
-  const timerSeconds =
-    typeof message.expireAfterSeconds === 'number' && message.expireAfterSeconds > 0
-      ? message.expireAfterSeconds
-      : null;
 
   // Suppress unused-channel-prop warning. Future: thread permissions
   // through here so the standalone PinPanel/SearchPanel renders use
@@ -1157,16 +1172,6 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
         ) : (
           <div className="zk-select-text text-ink-1 whitespace-pre-wrap break-words">
             {renderedContent}
-            {message.editedAt && (
-              <span className="text-ink-3 text-xs ml-1" title={`edited ${new Date(message.editedAt).toLocaleString()}`}>
-                (edited)
-              </span>
-            )}
-            {/* A continuation row has no timestamp, so its disappearing
-                marker sits at the end of the text instead. */}
-            {continuation && timerSeconds !== null && (
-              <DisappearingMarker seconds={timerSeconds} className="ml-1 align-[-1px]" />
-            )}
           </div>
         )}
 
@@ -1199,7 +1204,7 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
           )
         )}
         <MessageEmbeds embeds={message.embeds && message.embeds.length > 0 ? message.embeds : e2eeEmbeds} />
-        {message.forwardedFrom && <ForwardedMessageBlock source={message.forwardedFrom} />}
+        {message.forwardedFrom && <ForwardedMessageBlock source={message.forwardedFrom} render={render} />}
         {message.poll && (
           <PollMessage
             channelId={message.channelId}

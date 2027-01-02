@@ -2,7 +2,18 @@ import Foundation
 
 /// What a signed-in device is called in the list, and its picture. The website has the same two (deviceInfo.tsx).
 enum DeviceInfo {
-    static func label(_ ua: String?) -> String {
+    /// The phone apps say themselves what they are (AppVersion). Everything else
+    /// is told by its User-Agent: the website doesn't say what it runs in.
+    private static func phoneApp(_ app: String?) -> String? {
+        let parts = (app ?? "").split(separator: "/", maxSplits: 1)
+        guard parts.count == 2,
+              let name = ["iphone": "iPhone app", "ipad": "iPad app", "android": "Android app"][String(parts[0])] else { return nil }
+        let version = parts[1].prefix { $0.isNumber || $0 == "." }.split(separator: ".").prefix(2).joined(separator: ".")
+        return version.isEmpty ? name : "\(name) \(version)"
+    }
+
+    static func label(_ ua: String?, app: String? = nil) -> String {
+        if let phone = phoneApp(app) { return phone }
         guard let ua = ua, !ua.isEmpty else { return "Unknown device" }
         let desktop = ua.contains("zekktris-desktop")
         if ua.contains("Zekktris") && !desktop { return "Zekktris (iOS app)" }
@@ -26,7 +37,10 @@ enum DeviceInfo {
         }
     }
 
-    static func icon(_ ua: String?) -> String {
+    static func icon(_ ua: String?, app: String? = nil) -> String {
+        if let phone = phoneApp(app) {
+            return phone.hasPrefix("iPhone") ? "iphone" : phone.hasPrefix("iPad") ? "ipad" : "candybarphone"
+        }
         guard let ua = ua else { return "globe" }
         let desktop = ua.contains("zekktris-desktop")
         if !desktop && (ua.contains("Zekktris") || ua.contains("iPhone")) { return "iphone" }

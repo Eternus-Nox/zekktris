@@ -3,6 +3,7 @@ package com.zekktris
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.os.Build
+import androidx.core.content.pm.PackageInfoCompat
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
@@ -57,7 +58,8 @@ class ZekApp : Application(), ImageLoaderFactory {
         // Which server to talk to — must be loaded before anything builds a URL.
         com.zekktris.data.Config.init(this)
         val cookies = PersistentCookieStorage(zekDataStore)
-        api = ApiClient(cookies)
+        val own = packageManager.getPackageInfo(packageName, 0)
+        api = ApiClient(cookies, app = "android/${own.versionName}.${PackageInfoCompat.getLongVersionCode(own)}")
         gateway = Gateway(api, appScope)
         push = PushManager(this, api, appScope)
         voice = VoiceManager(this, appScope)
