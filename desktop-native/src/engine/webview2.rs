@@ -729,6 +729,13 @@ impl Guard {
     // ── Files ──
 
     fn asks_where_to(self: &Rc<Guard>, _: &ICoreWebView2, file: &ICoreWebView2DownloadStartingEventArgs) -> Result<()> {
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!(
+            "Starting({:?} to {:?})",
+            // SAFETY: an experiment.
+            unsafe { file.DownloadOperation() }.and_then(|it| text(|to| unsafe { it.Uri(to) })),
+            text(|to| unsafe { file.ResultFilePath(to) }).map(|it| it.rsplit('\\').next().map(str::to_owned))
+        ));
         // SAFETY: reads what the browser says about the file. Its own list of files isn't shown.
         let (download, address, suggested, total) = unsafe {
             file.SetHandled(true)?;

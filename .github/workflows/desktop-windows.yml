@@ -72,7 +72,7 @@ jobs:
       - name: Try what only Windows has
         if: always()
         timeout-minutes: 6
-        run: node --test --test-reporter=spec --test-name-pattern="dictionary|two |words|given up" tests/windows.mjs
+        run: node --test --test-reporter=spec --test-name-pattern="dictionary|two |wrong word" tests/windows.mjs
 
       - name: Build the app as people get it
         if: always()

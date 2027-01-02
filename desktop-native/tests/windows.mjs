@@ -3,11 +3,11 @@
 //   node --test tests/windows.mjs
 // The mouse and the keys are real: run it on a computer that nobody needs in the meantime.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PROGRAM, hand, screen, settings, until, wait, written } from './app.mjs';
+import { PROGRAM, screen, settings, until, wait, written } from './app.mjs';
 import { app, at, crash, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
 
 // ── Keys ──
@@ -121,30 +121,41 @@ async function write(app, text) {
   await put(app, '<textarea style="position:fixed;inset:0;width:100%;font-size:40px;color:#000;background:#fff"></textarea>');
   await app.js(`document.querySelector('textarea').focus()`);
   for (const key of text) await app.key(key);
-  // The browser looks the words up behind everything else.
-  await wait(3_000);
 }
+/** Opens the menu of a word with a red line. The browser looks words up behind everything else, and is slow at first. */
+const wrong = (app) => until('a menu with better words', async () => {
+  await wait(1_000);
+  if (/^spellcheck/.test(await offered(app, 120, 30))) return true;
+  await app.key('Esc');
+});
 
 app('a wrong word gets a red line, and the right mouse button knows a better one', async (app) => {
   await write(app, 'a wrongg word ');
-  screen('a wrong word');
-  assert.match(await offered(app, 120, 30), /^spellcheck/);
+  await wrong(app);
   screen('the menu for a wrong word');
   // The first entry is chosen already.
   await app.key('Enter');
   await until('the right word', () => app.js(`document.querySelector('textarea').value === 'a wrong word '`));
 });
 
-app('a name that somebody puts into the dictionary is right from then on', async (app) => {
-  await write(app, 'hi zekktris ok ');
-  assert.match(await offered(app, 160, 30), /^spellcheck/);
-  screen('the menu for a name');
-  await hand('click', 'Chrome_WidgetWin', '^Add to dictionary$');
-  await wait(1_000);
-  await write(app, 'hi zekktris ok ');
-  screen('a name that is right');
-  assert.doesNotMatch(await offered(app, 160, 30), /spellcheck/);
-  await app.key('Esc');
+app('a word that somebody puts into the dictionary is right from then on', async (app) => {
+  const dictionary = '$env:APPDATA\\Microsoft\\Spelling\\neutral\\default.dic';
+  await write(app, 'a wrongg word ');
+  await wrong(app);
+  // Behind the only better word.
+  await app.key('Down');
+  await app.key('Enter');
+  try {
+    await until('Windows knows it', () => powershell(`Get-Content "${dictionary}"`).includes('wrongg'));
+    await write(app, 'a wrongg word ');
+    await wait(3_000);
+    screen('a word that is right from now on');
+    assert.doesNotMatch(await offered(app, 120, 30), /spellcheck/);
+    await app.key('Esc');
+  } finally {
+    // It belongs to whoever uses this computer.
+    powershell(`(Get-Content "${dictionary}") -ne 'wrongg' | Set-Content "${dictionary}" -Encoding Unicode`);
+  }
 });
 
 app('in the window for the server it offers no browser either', async (app) => {
@@ -262,54 +273,37 @@ app('the same file twice goes on twice when both lines break at once', async (ap
   for (const place of places) assert.ok(readFileSync(place).equals(WHOLE));
 });
 
-const sizes = () => readdirSync(scratch).map((name) => `${name} ${statSync(join(scratch, name)).size}`).join(', ');
-for (const n of [1, 2, 3, 4, 5, 6]) app(`two lines break at once, and then it is ended ${n}`, async (app) => {
-  let both;
-  const ready = new Promise((done) => (both = done));
-  home.pages['/file'] = breaks([], () => ready);
-  const places = ['this one.bin', 'that one.bin'].map((name) => join(scratch, name));
-  for (const [n, place] of places.entries()) {
-    await app.place(place);
-    await app.js(SAVE);
-    await until('the next', () => files(app).length === n + 1);
-  }
-  await wait(1_500);
-  console.log('while they wait:', sizes());
-  both();
-  await wait(2_500);
-  console.log('later:', sizes());
-  console.log(app.orders.filter((order) => /^Tell.Download.*(Compl|Interr)/.test(order)).join('\n'));
-  await app.quit('Quit');
-  console.log('at once after the end:', sizes());
-  await wait(2_500);
-  console.log('a while after the end:', sizes());
-  for (const place of places) rmSync(place, { force: true });
-});
-
-app('which words are wrong', async (app) => {
-  await write(app, 'hi zekktris qwxzkj wrongg ok ');
-  screen('which words are wrong');
-  for (const [word, x] of [['zekktris', 168], ['qwxzkj', 360], ['wrongg', 528]]) {
-    console.log(word, '->', await offered(app, x, 30));
-    screen(`the menu for ${word}`);
-    await app.key('Esc');
-    await wait(500);
-  }
-});
-
-app('two new files at once are both asked for', async (app) => {
-  home.pages['/file'] = home.pages['/other'] = small;
-  await app.js(`void (${SAVE.slice(5)}, ${SAVE.slice(5).replace('/file', '/other')})`);
-  for (const name of ['one', 'two']) {
-    await question(app);
-    await wait(1_000);
-    await app.write(join(scratch, `${name}.bin`));
-    await wait(500);
-    await app.press('&Save');
-    await until('it is there', () => existsSync(join(scratch, `${name}.bin`)));
-  }
-  console.log(app.orders.filter((order) => /^Tell.Download/.test(order)).join('\n'));
-});
+const starts = (path) => SAVE.slice('void '.length).replace('/file', path);
+const named = (name) => (_, answer) => answer.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="${name}"` }).end(name);
+for (const [n, [what, later, place]] of [['at once', 0, false], ['a second later', 900, false], ['at once, and the first has its place', 0, true], ['at once', 0, false], ['a second later', 900, false], ['at once, and the first has its place', 0, true], ['a little later', 60, false], ['a little later, and the first has its place', 60, true]].entries()) {
+  app(`two new files: ${n} ${what}`, async (app) => {
+    home.pages['/file'] = named('first.bin');
+    home.pages['/other'] = named('second.bin');
+    if (place) await app.place(join(scratch, 'placed.bin'));
+    await app.js(later ? `void (${starts('/file')}, setTimeout(() => ${starts('/other')}, ${later}))` : `void (${starts('/file')}, ${starts('/other')})`);
+    await wait(2_500);
+    try {
+      for (const time of place ? [1] : [1, 2]) {
+        await until('a question', async () => (await app.look()).question, 6_000);
+        const to = join(scratch, `asked ${time}.bin`);
+        await app.write(to);
+        await wait(500);
+        await app.press('&Save');
+        await until('it is there', () => existsSync(to));
+        await wait(700);
+        console.log(n, time, 'is', readFileSync(to, 'utf8'));
+      }
+    } finally {
+      for (const name of readdirSync(scratch).filter((name) => /asked|placed/.test(name))) {
+        console.log(name, 'holds', readFileSync(join(scratch, name), 'utf8'));
+        rmSync(join(scratch, name));
+      }
+      console.log(home.asked.filter((it) => /file|other/.test(it.path ?? it.url)).map((it) => JSON.stringify([it.path ?? it.url, it.at % 100_000])).join(' '));
+      console.log(app.orders.filter((order) => /^(Starting|Tell.Download)/.test(order)).join('\n'));
+      app.orders.length = 0;
+    }
+  });
+}
 
 app('a file of which nothing more comes is given up after a minute', async (app) => {
   home.pages['/file'] = (_, answer) => answer
