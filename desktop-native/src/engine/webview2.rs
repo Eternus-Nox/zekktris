@@ -25,7 +25,7 @@ use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win3
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 use zekktris_desktop::app::{FromPage, Key, Step};
 use zekktris_desktop::bridge::{self, Ask, Engine, Moved, Sender, ServerAsk, Word};
-use zekktris_desktop::downloads::{self, File};
+use zekktris_desktop::downloads::{self, File, Patience};
 use zekktris_desktop::notice::Why;
 use zekktris_desktop::server::NoReply;
 use zekktris_desktop::trust::{self, Place, Right, Way};
@@ -206,10 +206,7 @@ impl Page for Website {
 
     /// Half a file is no use to anybody, so it goes. The browser ends a moment after the app, and clears up until then.
     fn leave(&self) {
-        for download in self.guard.files.take().iter().flat_map(|file| &file.downloads) {
-            // SAFETY: nothing to hold.
-            let _ = unsafe { download.Cancel() };
-        }
+        self.guard.files.take().iter().for_each(Saving::clear);
     }
 }
 
@@ -287,7 +284,7 @@ struct Saving {
     target: PathBuf,
     /// The newest is the last one (`goes_on`). The browser falls silent about all of them when one is let go.
     downloads: Vec<ICoreWebView2DownloadOperation>,
-    still: Cell<(u64, Instant, u32)>,
+    patience: Patience,
 }
 
 impl Saving {
@@ -295,37 +292,12 @@ impl Saving {
         self.downloads.last().expect("it begins with one")
     }
 
-    #[cfg(feature = "stand-in")]
-    fn revive(&self) {
-        let at = received(self.newest());
-        let (before, since, tried) = self.still.get();
-        if at != before {
-            self.still.set((at, Instant::now(), 0));
-            return;
+    /// The browser takes away what has come so far.
+    fn clear(&self) {
+        for download in &self.downloads {
+            // SAFETY: nothing to hold.
+            let _ = unsafe { download.Cancel() };
         }
-        if since.elapsed() < Duration::from_secs(4) || tried > 2 {
-            return;
-        }
-        self.still.set((at, Instant::now(), tried + 1));
-        for (n, download) in self.downloads.iter().enumerate() {
-            crate::stand_in::note(format!("Still({} {n}: {} {:?})", self.id, described(download), unsafe { download.Cancel() }));
-        }
-    }
-}
-
-#[cfg(feature = "stand-in")]
-fn described(download: &ICoreWebView2DownloadOperation) -> String {
-    // SAFETY: an experiment.
-    unsafe {
-        format!(
-            "{:?}: state {:?} why {:?} at {} of {:?} in {:?}",
-            download.as_raw(),
-            value(|it| download.State(it)).map(|it| it.0),
-            value(|it| download.InterruptReason(it)).map(|it| it.0),
-            received(download),
-            value(|it| download.TotalBytesToReceive(it)),
-            text(|it| download.ResultFilePath(it)).map(|it| it.rsplit('\\').next().map(str::to_owned)),
-        )
     }
 }
 
@@ -757,8 +729,6 @@ impl Guard {
     // ── Files ──
 
     fn asks_where_to(self: &Rc<Guard>, _: &ICoreWebView2, file: &ICoreWebView2DownloadStartingEventArgs) -> Result<()> {
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("Starting({:?})", unsafe { file.DownloadOperation() }.map(|it| described(&it))));
         // SAFETY: reads what the browser says about the file. Its own list of files isn't shown.
         let (download, address, suggested, total) = unsafe {
             file.SetHandled(true)?;
@@ -772,8 +742,6 @@ impl Guard {
             return unsafe { file.SetCancel(true) };
         }
         if let Some((id, target)) = self.goes_on(&address, &download) {
-            #[cfg(feature = "stand-in")]
-            crate::stand_in::note(format!("Again({id} of {:?})", self.files.borrow().iter().map(|file| (file.id, file.downloads.iter().map(described).collect::<Vec<_>>())).collect::<Vec<_>>()));
             return self.take_care_of(id, &target, &download, file);
         }
         let id = self.files_so_far.get() + 1;
@@ -786,7 +754,7 @@ impl Guard {
         let chosen = self.waiting(move |target: Option<PathBuf>| {
             guard.tell(FromPage::Download { id, step: begins });
             if let Some(target) = target.filter(|target| guard.take_care_of(id, target, &download, &file).is_ok()) {
-                guard.files.borrow_mut().push(Saving { id, address, target, downloads: vec![download], still: Cell::new((0, Instant::now(), 0)) });
+                guard.files.borrow_mut().push(Saving { id, address, target, downloads: vec![download], patience: Patience::default() });
             } else {
                 // SAFETY: the answer, given once.
                 let _ = unsafe { file.SetCancel(true) };
@@ -832,20 +800,24 @@ impl Guard {
     }
 
     fn look_at_files(&self) {
-        for file in self.files.borrow().iter() {
-            #[cfg(feature = "stand-in")]
-            file.revive();
+        let mut given_up = vec![];
+        for file in self.files.borrow_mut().iter_mut() {
             let download = file.newest();
             // SAFETY: reads a number. A size that nobody knows is below zero.
-            let total = value(|it| unsafe { download.TotalBytesToReceive(it) }).unwrap_or(0);
-            let step = Step::Grew { received: received(download), total: total.try_into().unwrap_or(0) };
-            self.tell(FromPage::Download { id: file.id, step });
+            let total = value(|it| unsafe { download.TotalBytesToReceive(it) }).unwrap_or(0).try_into().unwrap_or(0);
+            let received = received(download);
+            self.tell(FromPage::Download { id: file.id, step: Step::Grew { received, total } });
+            if file.patience.is_over(received, total) {
+                given_up.push(file.id);
+            }
+        }
+        // When two lines break at once, the browser now and then goes on with one of the files and forgets the other.
+        for id in given_up {
+            self.file_ends(id, downloads::State::Interrupted);
         }
     }
 
     fn file_changed(&self, id: u64, download: &ICoreWebView2DownloadOperation) -> Result<()> {
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("Changed({id} {})", described(download)));
         // SAFETY: reads how it goes.
         let how = match value(|it| unsafe { download.State(it) })? {
             COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => downloads::State::Completed,
@@ -854,16 +826,17 @@ impl Guard {
         };
         // How much has come in the end.
         self.look_at_files();
-        let before = self.files.borrow().len();
-        self.files.borrow_mut().retain(|file| file.id != id);
-        // An interrupted one changes once more when it is cancelled.
-        if self.files.borrow().len() == before {
-            return Ok(());
-        }
+        self.file_ends(id, how);
+        Ok(())
+    }
+
+    /// Told once: an interrupted one changes again when it is cleared away. Nobody can go on with it later.
+    fn file_ends(&self, id: u64, how: downloads::State) {
+        let Some(file) = self.files.borrow_mut().extract_if(.., |file| file.id == id).next() else { return };
         self.tell(FromPage::Download { id, step: Step::Ends(how) });
-        // Nobody can go on with it later, so its part goes too.
-        // SAFETY: nothing to hold.
-        if how == downloads::State::Interrupted { unsafe { download.Cancel() } } else { Ok(()) }
+        if how == downloads::State::Interrupted {
+            file.clear();
+        }
     }
 }
 

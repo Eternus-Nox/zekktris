@@ -262,40 +262,44 @@ app('the same file twice goes on twice when both lines break at once', async (ap
   for (const place of places) assert.ok(readFileSync(place).equals(WHOLE));
 });
 
-const SAME = ['/file', '/file'], TWO = ['/file', '/other'];
-for (const [n, paths] of [TWO, SAME, TWO, SAME, TWO, SAME, TWO].entries()) {
-  app(`two lines break at once ${n} ${paths.join(' ')}`, async (app) => {
-    const ranges = [];
-    let both;
-    const ready = new Promise((done) => (both = done));
-    for (const path of paths) home.pages[path] = breaks({ push: (range) => ranges.push([path, range, Date.now() % 100_000]) }, () => ready);
-    const places = ['this one.bin', 'that one.bin'].map((name) => join(scratch, name));
-    try {
-      for (const [n, place] of places.entries()) {
-        await app.place(place);
-        await app.js(SAVE.replace('/file', paths[n]));
-        await until('the next', () => files(app).length === n + 1);
-      }
-      await wait(1_500);
-      console.log('while they wait', readdirSync(scratch).join(', '));
-      both();
-      await wait(1_000);
-      console.log('a second later', readdirSync(scratch).join(', '));
-      for (const n of [1, 2]) await until(`all of ${n}`, () => app.saw(new RegExp(`^Tell\\(Download \\{ id: ${n}, .*(Completed|Interrupted)`)), 22_000);
-    } finally {
-      await wait(1_000);
-      console.log('at the end', readdirSync(scratch).map((name) => `${name} ${statSync(join(scratch, name)).size}`).join(', '));
-      for (const place of places) rmSync(place, { force: true });
-      console.log(n, JSON.stringify(ranges));
-      console.log(app.orders.filter((order) => /^(Again|Starting|Still|Changed|Tell.Download)/.test(order)).map((order) => order.slice(0, 700)).join('\n'));
-      app.orders.length = 0;
-    }
-  });
-}
+const sizes = () => readdirSync(scratch).map((name) => `${name} ${statSync(join(scratch, name)).size}`).join(', ');
+for (const n of [1, 2, 3, 4, 5, 6]) app(`two lines break at once, and then it is ended ${n}`, async (app) => {
+  let both;
+  const ready = new Promise((done) => (both = done));
+  home.pages['/file'] = breaks([], () => ready);
+  const places = ['this one.bin', 'that one.bin'].map((name) => join(scratch, name));
+  for (const [n, place] of places.entries()) {
+    await app.place(place);
+    await app.js(SAVE);
+    await until('the next', () => files(app).length === n + 1);
+  }
+  await wait(1_500);
+  console.log('while they wait:', sizes());
+  both();
+  await wait(2_500);
+  console.log('later:', sizes());
+  console.log(app.orders.filter((order) => /^Tell.Download.*(Compl|Interr)/.test(order)).join('\n'));
+  await app.quit('Quit');
+  console.log('at once after the end:', sizes());
+  await wait(2_500);
+  console.log('a while after the end:', sizes());
+  for (const place of places) rmSync(place, { force: true });
+});
+
+app('which words are wrong', async (app) => {
+  await write(app, 'hi zekktris qwxzkj wrongg ok ');
+  screen('which words are wrong');
+  for (const [word, x] of [['zekktris', 168], ['qwxzkj', 360], ['wrongg', 528]]) {
+    console.log(word, '->', await offered(app, x, 30));
+    screen(`the menu for ${word}`);
+    await app.key('Esc');
+    await wait(500);
+  }
+});
 
 app('two new files at once are both asked for', async (app) => {
   home.pages['/file'] = home.pages['/other'] = small;
-  await app.js(SAVE + ';' + SAVE.replace('/file', '/other'));
+  await app.js(`void (${SAVE.slice(5)}, ${SAVE.slice(5).replace('/file', '/other')})`);
   for (const name of ['one', 'two']) {
     await question(app);
     await wait(1_000);
@@ -304,7 +308,21 @@ app('two new files at once are both asked for', async (app) => {
     await app.press('&Save');
     await until('it is there', () => existsSync(join(scratch, `${name}.bin`)));
   }
-  console.log(app.orders.filter((order) => /^(Again|Starting|Changed|Tell.Download)/.test(order)).join('\n'));
+  console.log(app.orders.filter((order) => /^Tell.Download/.test(order)).join('\n'));
+});
+
+app('a file of which nothing more comes is given up after a minute', async (app) => {
+  home.pages['/file'] = (_, answer) => answer
+    .writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.bin"', 'content-length': SIZE })
+    .write(WHOLE.subarray(0, 300_000));
+  const place = join(scratch, 'never whole.bin');
+  await app.place(place);
+  await app.js(SAVE);
+  await until('the first bytes', () => app.saw(/received: 300000,.*Progressing/));
+  const since = Date.now();
+  await until('the end', () => app.saw(/^Tell\(Download .*Interrupted/), 80_000);
+  assert.ok(Date.now() - since > 55_000);
+  await until('nothing is left of it', () => !existsSync(place));
 });
 
 app('a question that waits for its turn goes with its page', async (app) => {

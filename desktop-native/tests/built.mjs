@@ -240,10 +240,11 @@ for (const [what, name, sound] of [['a screen', '^Entire screen$'], ['a window',
   app(`${what} is shared through the browser's own list`, async (app) => {
     const other = spawn('charmap.exe');
     try {
-      await hand('find', 'Character Map$', '^Character Map$');
+      await hand('find', '^Character Map|Character Map$', 'Character Map');
       await hand('click', await icon(), ICON);
       await until('it is in front', () => inFront(app));
       await app.js(SHARES);
+      if (sound) await app.js(`void (through = document.querySelector('iframe').contentWindow.navigator.mediaDevices)`);
       await hand('press', ...BUTTON);
       await hand('find', 'At home', '^Cancel$');
       await wait(1_500);
@@ -251,7 +252,8 @@ for (const [what, name, sound] of [['a screen', '^Entire screen$'], ['a window',
       await wait(1_000);
       console.log(await hand('click', 'At home', name));
       if (sound) console.log(await hand('click', 'At home', sound, 'toggle'));
-      await wait(700);
+      await wait(1_500);
+      if (sound) console.log(await hand('windows'), '\n', (await hand('list', 'At home')).split(/\r?\n/).filter((line) => !/^(Pane|Image) ""/.test(line)).join('\n'));
       screen(`${what} is chosen`);
       await hand('click', 'At home', '^Share$');
       await answer(app, 1);

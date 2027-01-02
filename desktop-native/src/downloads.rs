@@ -67,6 +67,27 @@ pub fn is_attachment(disposition: &str) -> bool {
 /// The least time between two words to the page about the same file.
 pub const TELL_EVERY: Ms = 250;
 
+/// How long a file may stand still before nobody waits for it any longer. A browser would wait for ever.
+pub const PATIENCE: Ms = 60_000;
+
+/// Notices when nothing more comes of a file. It counts how often somebody has looked, four times a second: while the
+/// computer sleeps nobody does.
+#[derive(Debug, Default)]
+pub struct Patience {
+    received: u64,
+    looks: Ms,
+}
+
+impl Patience {
+    /// `total` as in `File`. Of a file that is all there the system may still take a long look.
+    pub fn is_over(&mut self, received: u64, total: u64) -> bool {
+        let stands = received == self.received && received < total;
+        self.looks = if stands { self.looks + 1 } else { 0 };
+        self.received = received;
+        self.looks * TELL_EVERY >= PATIENCE
+    }
+}
+
 /// Whether the page is told now: at the first word, at the end, and otherwise four times a second at most.
 pub fn worth_telling(last: Option<Ms>, now: Ms, state: State) -> bool {
     state != State::Progressing || last.is_none_or(|last| now - last >= TELL_EVERY)
@@ -128,5 +149,19 @@ mod tests {
         for end in [State::Completed, State::Cancelled, State::Interrupted] {
             assert!(worth_telling(Some(1_000), 1_001, end));
         }
+    }
+
+    #[test]
+    fn nobody_waits_for_ever_for_a_file_that_stands_still() {
+        let over = |patience: &mut Patience, looks: Ms, received, total| (0..looks).any(|_| patience.is_over(received, total));
+        let minute = PATIENCE / TELL_EVERY;
+        let mut patience = Patience::default();
+        assert!(!over(&mut patience, minute - 1, 0, 9), "the first byte takes its time");
+        // One more byte, and everybody waits again.
+        assert!(!over(&mut patience, minute, 5, 9));
+        assert!(over(&mut patience, 1, 5, 9));
+        // Nobody knows how much is missing, or nothing is.
+        assert!(!over(&mut Patience::default(), 2 * minute, 5, 0));
+        assert!(!over(&mut Patience::default(), 2 * minute, 9, 9));
     }
 }
