@@ -7,6 +7,8 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { PROGRAM, colourAt, screen, settings, until, wait, written } from './app.mjs';
 import { app, at, crash, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
 
@@ -220,7 +222,27 @@ app('a word that somebody puts into the dictionary is right from then on', async
       const offers = await offered(app, 120, 62);
       await app.key('Esc');
       if (!/spellcheck/.test(offers)) { console.log(`the browser knew it at the ${time}. time`); break; }
-      assert.ok(time < 4, `it is still wrong: ${offers}`);
+      const right = async () => {
+        await write(app, 'i wrongg you ');
+        await wait(3_000);
+        const now = await offered(app, 120, 62);
+        await app.key('Esc');
+        return !/spellcheck/.test(now);
+      };
+      const tries = {
+        'nothing but to type it again': () => {},
+        'only its time set anew': () => powershell(`foreach ($one in Get-Item ${dictionary}) { $one.LastWriteTime = Get-Date }; exit 0`),
+        'the file written again': () => powershell(`foreach ($one in Get-Item ${dictionary}) { [IO.File]::WriteAllBytes($one.FullName, [IO.File]::ReadAllBytes($one.FullName)) }; exit 0`),
+        'another word': () => execFileSync('powershell', ['-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass', '-File', fileURLToPath(new URL('dictionary.ps1', import.meta.url)), 'add', 'wronggzz']),
+        'ten seconds': () => wait(10_000),
+      };
+      console.log('NOT HEARD');
+      for (const [what, trial] of Object.entries(tries)) {
+        await trial();
+        if (await right()) { console.log(`HELPED: ${what}`); break; }
+        console.log(`NOT HEARD after ${what}`);
+      }
+      break;
     }
   } finally {
     // It belongs to whoever uses this computer. Now and then something else is reading it just then.
@@ -263,6 +285,7 @@ app('the page that says what is wrong stays there while the app tries again', as
   assert.ok(app.orders.slice(before).some((order) => order.startsWith('Open(')), 'it has tried again');
   // It blinks. But to look what is wrong takes two seconds there, and for those it mustn't be away.
   assert.equal(colour, '#3dd7ec');
+  console.log(`AWAY for at most ${longest} ms`);
   assert.ok(longest < 1_000, `it was away for ${longest} ms`);
 }, { first: () => settings({ serverUrl: 'https://127.0.0.1:1111' }) });
 

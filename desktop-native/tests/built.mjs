@@ -205,6 +205,16 @@ app('the button in the taskbar opens the window too', async (app) => {
   await until('it is back', () => inFront(app));
 });
 
+app('the log opens in the editor of Windows', async () => {
+  await hand('click', await icon(), ICON, 'right');
+  await hand('click', MENU, '^Change server');
+  await hand('click', OWN, '^Open the log$');
+  await hand('find', '^Notepad', 'log');
+  await wait(500);
+  screen('the log');
+  powershell('Stop-Process -Name notepad; exit 0');
+});
+
 // ── Notifications ──
 
 const NOTE = 'notification';
@@ -413,6 +423,31 @@ app('the icon comes back when the taskbar is new', async () => {
   await until('the icon', icon, 20_000);
   screen('the icon in a new taskbar');
   keys('{ESC}');
+});
+
+app('for now: the label in the taskbar while the list is open', async (app) => {
+  const labels = (is) => powershell(`Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced' TaskbarGlomLevel ${is}; Stop-Process -Name explorer -Force; Start-Sleep 4; if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer }`);
+  const bar = async () => (await hand('list', TASKBAR)).split(/\r?\n/).filter((line) => /^Button/.test(line)).join('\n');
+  for (const is of [2, 0]) {
+    labels(is);
+    await until('the taskbar', () => there(TASKBAR, ARROW), 60_000);
+    await wait(3_000);
+    await hand('press', BOUNDS.x + 300, BOUNDS.y + 16);
+    await wait(1_500);
+    screen(`label ${is} before`);
+    await app.js(SHARES);
+    await wait(500);
+    await hand('press', ...BUTTON);
+    await hand('find', OWN, '^Cancel$');
+    await wait(1_500);
+    console.log(`LABEL ${is}, the list is open:\n${await bar()}`);
+    await hand('sweep', TASKBAR, '^(Zekktris|At home|zekktris)');
+    await wait(1_500);
+    screen(`label ${is} while the list is open`);
+    await hand('click', OWN, '^Cancel$');
+    await wait(1_500);
+    screen(`label ${is} after`);
+  }
 });
 
 // ── The engine ──

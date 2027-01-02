@@ -1,6 +1,6 @@
 // For now: does a program that has a spell checker already hear of a word that another program adds?
 import { execFileSync, spawn } from 'node:child_process';
-import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -16,6 +16,7 @@ async function listener() {
   const program = spawn('powershell', given('listen'), { stdio: ['pipe', 'pipe', 'inherit'] });
   const waiting = [];
   createInterface({ input: program.stdout }).on('line', (line) => waiting.shift()?.(line));
+  program.on('exit', () => waiting.splice(0).forEach((done) => done('GONE')));
   await new Promise((done) => waiting.push(done));
   return {
     is: (word) => new Promise((done) => (waiting.push(done), program.stdin.write(`${word}\n`))),
@@ -44,18 +45,17 @@ for (let round = 1; round <= 24; round++) {
   else {
     count.never++;
     says += 'NEVER in 5 s';
-    add(word);
-    let is = await heard(who, word, 3_000);
-    says += `; the same word again: ${is ?? 'no'}`;
-    if (is === null) {
-      for (const file of files()) writeFileSync(file, readFileSync(file));
-      is = await heard(who, word, 3_000);
-      says += `; the file written again: ${is ?? 'no'}`;
-    }
-    if (is === null) {
-      add(`${word}z`);
-      is = await heard(who, word, 3_000);
-      says += `; another word: ${is ?? 'no'}`;
+    const tries = {
+      'the same word again': () => add(word),
+      'only its time set anew': () => { for (const file of files()) utimesSync(file, new Date(), new Date()); },
+      'the file written again': () => { for (const file of files()) writeFileSync(file, readFileSync(file)); },
+      'another word': () => add(`${word}z`),
+    };
+    for (const [what, trial] of Object.entries(tries)) {
+      trial();
+      const is = await heard(who, word, 3_000);
+      says += `; ${what}: ${is === null ? 'no' : `heard after ${is} ms`}`;
+      if (is !== null) break;
     }
     const fresh = await listener();
     says += `; somebody new says ${await fresh.is(word)}`;

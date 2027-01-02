@@ -23,21 +23,24 @@ public interface IFactory {
   int IsSupported([MarshalAs(UnmanagedType.LPWStr)] string language);
   IChecker Create([MarshalAs(UnmanagedType.LPWStr)] string language);
 }
+// PowerShell itself can't hold such a thing.
 public static class Speller {
-  public static IChecker Make() {
-    return ((IFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC")))).Create("en-US");
+  static IChecker checker;
+  public static void Make() {
+    checker = ((IFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC")))).Create("en-US");
   }
-  public static string Is(IChecker checker, string word) {
+  public static void Add(string word) { checker.Add(word); }
+  public static string Is(string word) {
     IWrong one;
     return checker.Check("a " + word + " word").Next(out one) == 0 ? "wrong" : "right";
   }
 }
 '@
-$checker = [Speller]::Make()
-if ($What -eq 'add') { $checker.Add($Word); exit 0 }
+[Speller]::Make()
+if ($What -eq 'add') { [Speller]::Add($Word); exit 0 }
 [Console]::Out.WriteLine('ready')
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   [Windows.Forms.Application]::DoEvents()
-  [Console]::Out.WriteLine([Speller]::Is($checker, $line))
+  [Console]::Out.WriteLine([Speller]::Is($line))
   [Console]::Out.Flush()
 }
