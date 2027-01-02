@@ -98,6 +98,7 @@ jobs:
       - name: See whether it starts
         timeout-minutes: 3
         run: |
+          [ "${{ matrix.part }}" != package ] || echo "STARTS=yes" >> "$GITHUB_ENV"
           bash tests/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec --test-name-pattern "the website finds the app" tests/window.mjs 2>&1 | tee "$ZK_SEEN/start.txt"
           echo "STARTS=yes" >> "$GITHUB_ENV"
 

@@ -35,20 +35,31 @@ wrap_render_process_handler! {
         /// Comes again in every new process. A page that goes elsewhere comes before the one from before has gone, under the
         /// same number, so nothing is taken away when one goes.
         fn on_browser_created(&self, browser: Option<&mut Browser>, extra_info: Option<&mut DictionaryValue>) {
+            eprintln!("page: browser {:?} begins, knows more: {}", browser.as_ref().map(|it| it.identifier()), extra_info.is_some());
             let (Some(browser), Some(known)) = (browser, extra_info) else { return };
             let before = CefString::from(&known.string(Some(&BEFORE.into()))).to_string();
+            eprintln!("page: has the key {}, {} letters, starts with {:?}", known.has_key(Some(&BEFORE.into())), before.len(), before.get(..20));
             self.pages.borrow_mut().insert(browser.identifier(), Page { before, shares: None });
         }
 
         /// Before any script of the page, and of every frame in it.
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
+            eprintln!("page: a context, {} {} {}", browser.is_some(), frame.is_some(), context.is_some());
             let (Some(browser), Some(frame), Some(context)) = (browser, frame, context) else { return };
             let number = browser.identifier();
+            eprintln!("page: in browser {number}, main {}, at {}, known {}", frame.is_main(), CefString::from(&frame.url()), self.pages.borrow().contains_key(&number));
             let Some(before) = self.pages.borrow().get(&number).map(|page| page.before.clone()) else { return };
             let mut function = None;
-            context.eval(Some(&before.as_str().into()), None, 0, Some(&mut function), Some(&mut None));
+            let mut wrong = None;
+            let ran = context.eval(Some(&before.as_str().into()), None, 0, Some(&mut function), Some(&mut wrong));
+            eprintln!("page: it ran {ran}, a function {:?}, wrong {:?}", function.as_ref().map(|it| it.is_function()), wrong.map(|it| CefString::from(&it.message()).to_string()));
             let says = |name: &str| v8_value_create_function(Some(&name.into()), Some(&mut Says::new(frame.clone())));
-            let shares = function.and_then(|it| it.execute_function(None, Some(&[says(SAID), says(SHARE)])));
+            let given = [says(SAID), says(SHARE)];
+            eprintln!("page: gives {} {}", given[0].is_some(), given[1].is_some());
+            let called = function.clone();
+            let shares = function.and_then(|it| it.execute_function(None, Some(&given)));
+            let wrong = called.and_then(|it| it.exception()).map(|it| CefString::from(&it.message()).to_string());
+            eprintln!("page: it gave {:?}, wrong {wrong:?}", shares.as_ref().map(|it| (it.is_function(), it.is_undefined())));
             if frame.is_main() != 0 && let Some(page) = self.pages.borrow_mut().get_mut(&number) {
                 page.shares = shares.filter(|it| it.is_function() != 0).map(|it| (context.clone(), it));
             }
