@@ -358,6 +358,23 @@ impl Guard {
             web.add_PermissionRequested(&PermissionRequestedEventHandler::create(on(self, Guard::wants_a_right)), token)?;
             web.add_ScriptDialogOpening(&ScriptDialogOpeningEventHandler::create(on(self, Guard::asks)), token)?;
             web.add_ProcessFailed(&ProcessFailedEventHandler::create(on(self, Guard::has_failed)), token)?;
+            // One file after another, also without a click in between. Where each of them goes is asked all the same.
+            #[cfg(feature = "stand-in")]
+            let ahead = std::env::var_os("ZK_NOT_AHEAD").is_none();
+            #[cfg(not(feature = "stand-in"))]
+            let ahead = true;
+            if ahead {
+                web.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile4>()?.SetPermissionState(
+                    COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+                    &HSTRING::from(&*self.server),
+                    COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                    &SetPermissionStateCompletedHandler::create(Box::new(|_done| {
+                        #[cfg(feature = "stand-in")]
+                        crate::stand_in::note(format!("Ahead({_done:?})"));
+                        Ok(())
+                    })),
+                )?;
+            }
             let web = web.cast::<ICoreWebView2_18>()?;
             web.add_DownloadStarting(&DownloadStartingEventHandler::create(on(self, Guard::asks_where_to)), token)?;
             web.add_ContextMenuRequested(&ContextMenuRequestedEventHandler::create(on(self, Guard::opens_a_menu)), token)?;
@@ -614,6 +631,8 @@ impl Guard {
         // SAFETY: reads what the browser says about the wish.
         let (asking, kind) = unsafe { (text(|it| wish.Uri(it))?, value(|it| wish.PermissionKind(it))?) };
         let allowed = trust::allowed(right(kind), &asking, &self.server);
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!("Right({} {asking}: {allowed})", kind.0));
         let answer = if allowed { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY };
         // SAFETY: the answer to the wish, given once.
         unsafe {
@@ -727,6 +746,8 @@ impl Guard {
             // SAFETY: the answer, given once.
             return unsafe { file.SetCancel(true) };
         }
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!("File({address} {} of {total})", received(&download)));
         if let Some((id, target)) = self.goes_on(&address, &download) {
             return self.take_care_of(id, &target, &download, file);
         }

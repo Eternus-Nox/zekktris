@@ -85,6 +85,11 @@ jobs:
         timeout-minutes: 6
         run: node --test --test-reporter=spec tests/windows.mjs
 
+      - name: Find out what the browser does
+        if: always()
+        timeout-minutes: 5
+        run: node tests/probe.mjs
+
       - name: Build the app as people get it
         if: always()
         run: cargo build --release --locked

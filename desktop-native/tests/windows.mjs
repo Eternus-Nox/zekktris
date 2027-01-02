@@ -255,9 +255,9 @@ app('without the web view it says what is missing', async (app) => {
   delete process.env[INSTEAD];
   await wait(4_000);
   screen('no web view');
-  console.log(powershell(`Get-Process | Where-Object MainWindowTitle | ForEach-Object { $_.ProcessName + ': ' + $_.MainWindowTitle }`));
   assert.equal(app.ended, false, 'somebody has to read it first');
-  app.program.kill();
+  powershell(`(Get-Process -Id ${app.program.pid}).CloseMainWindow()`);
+  assert.deepEqual(await until('its end', () => app.ended), { code: 1, signal: null });
 }, {
   first: () => void (process.env[INSTEAD] = join(scratch, 'nothing')),
 });
