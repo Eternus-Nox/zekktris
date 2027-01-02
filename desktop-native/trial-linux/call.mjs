@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, before, test } from 'node:test';
-import { HANDS, SEEN, WAYLAND, open, screen, somethingThatMoves, touch, traffic, until, wait, window } from './desktop.mjs';
+import { HANDS, SEEN, WAYLAND, find, open, run, screen, somethingThatMoves, touch, traffic, until, wait, window } from './desktop.mjs';
 import { click, encryptedChat, inside, loudness, press, seen, signIn } from './people.mjs';
 
 const { ZK_SERVER: SERVER, ZK_APP: IN_APP, ZK_CHROME: IN_CHROME, ZK_TRACKS, ZK_DESK } = process.env;
@@ -15,12 +15,19 @@ const password = readFileSync(process.env.ZK_PASSWORD, 'utf8').trim();
 const { chrome } = await import(process.env.ZK_CHROME_MODULE);
 const HIDDEN = 60_000;
 const name = (what) => `${ZK_DESK}-${what}`;
-const given = ['--use-fake-device-for-media-stream'];
 
 const folder = mkdtempSync(join(tmpdir(), 'zk-trial-'));
+/** A made-up camera and a made-up microphone. Somebody counts into that, without an end, each time another person: two
+ *  microphones with the same sound would be an echo to each other, and the page takes echoes away. */
+const devices = (who) => {
+  const file = join(folder, `${who}.wav`);
+  run('ffmpeg', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', `flite=text='one two three four five six seven eight nine ten':voice=${who}`, '-ar', 48000, '-ac', 1, file);
+  return ['--use-fake-device-for-media-stream', `--use-file-for-fake-audio-capture=${file}`];
+};
+
 let app, browser, other, chat, moves;
 const start = async () => {
-  app = await open(SERVER, folder, { given });
+  app = await open(SERVER, folder, { given: devices('slt') });
   assert.ok(!app.ended, `it ended at once: ${JSON.stringify(app.ended)}`);
   await until('the website', () => app.eval(`document.readyState === 'complete'`));
   await wait(3_000);
@@ -29,7 +36,7 @@ const start = async () => {
 before(async () => {
   chat = await encryptedChat(SERVER, IN_APP, password);
   moves = await somethingThatMoves();
-  browser = await chrome([...given, '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--window-size=1200,800']);
+  browser = await chrome([...devices('rms'), '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--window-size=1200,800']);
   other = await browser.tab(`${SERVER}/login`, { context: await browser.context(), newWindow: true });
 });
 after(async () => {
@@ -104,7 +111,7 @@ async function share(t, what, choose, like) {
     await choose();
   } catch (why) {
     // The desktop's list may still be open, and Chromium's behind it. The next test wants neither.
-    for (let n = 0; n < 2; n++, await wait(1_000)) HANDS.escape();
+    for (let n = 0; n < 2; n++, await wait(1_000)) HANDS.press('Escape');
     throw why;
   }
   await click(other, '/^view .*stream/i');
@@ -121,11 +128,12 @@ const wide = ({ width, height }) => Math.abs(width / height - 16 / 9) < 0.1;
 /** What the desktop itself asks on Wayland, where a program can't look at the screen without it. The older kind asks nothing. */
 async function askedByTheDesktop(what, choice) {
   if (!WAYLAND) return;
-  screen(name(`asked-for-${what}`));
   await touch(choice);
-  screen(name(`asked-for-${what}-chosen`));
-  // Chromium's own list may stand behind this one, with a button of the same name further down.
-  await touch(/^Share$/, 0);
+  await wait(1_000);
+  screen(name(`asked-for-${what}`));
+  // Its button "Share" stands as far from the title on the right as "Cancel" does on the left.
+  const [[cancel], [title]] = [find(/^Cancel$/), find(/^Share Screen$/)];
+  HANDS.touch(2 * title.x - cancel.x, title.y);
   await wait(2_000);
 }
 
@@ -139,13 +147,13 @@ async function fromTheList(what, kind, choice) {
   if (!WAYLAND) await touch(choice, 0);
   await wait(1_000);
   screen(name(`list-for-${what}-chosen`));
-  await touch(/^Share$/);
+  HANDS.press('Return'); // the blue button "Share"
 }
 
 test('whoever says no to the list shares nothing', { timeout: 60_000 }, async () => {
   await click(app, '/^share screen/i');
   await wait(2_500);
-  HANDS.escape();
+  HANDS.press('Escape');
   await wait(1_500);
   assert.equal(await press(other, '/^view .*stream/i'), false);
   assert.ok((await loudness(other)) > 0.01, 'the call goes on');
@@ -155,7 +163,7 @@ test('one window is chosen from the list, and only that one is shared', { timeou
   share(t, 'a-window', () => fromTheList('a-window', /^Window$/, /Something that/), square));
 
 test('a whole screen is chosen from the list, and shared', { timeout: 150_000 }, (t) =>
-  share(t, 'a-screen', () => fromTheList('a-screen', /^Entire Screen$/i, WAYLAND ? /Meta|Unknown|Virtual/ : /Entire screen$/), WAYLAND ? undefined : wide));
+  share(t, 'a-screen', () => fromTheList('a-screen', /^Entire Screen$/i, WAYLAND ? /MetaVendor/ : /Entire screen$/), wide));
 
 /** Instead of showing a list, Chromium takes what the page names. So the list could be one of ours, or the desktop's. */
 async function byName(id) {
@@ -173,7 +181,8 @@ test('one window is named by the page or by the desktop, and only that one is sh
 test('the call goes on while the window is hidden', { timeout: 90_000 + HIDDEN }, async (t) => {
   await click(app, '/^turn on camera/i');
   await click(other, '/^view .*webcam/i');
-  await seen(other);
+  const film = await seen(other);
+  t.diagnostic(`shown: sound ${(await loudness(other)).toFixed(2)}, pictures in 1.5 s: ${film.pictures}`);
   await app.eval(`void (window.ticks = 0, setInterval(() => window.ticks++, 100))`);
   HANDS.hide(app.pid);
   await wait(1_000);
@@ -183,7 +192,7 @@ test('the call goes on while the window is hidden', { timeout: 90_000 + HIDDEN }
   for (const end = Date.now() + HIDDEN; Date.now() < end; await wait(10_000)) {
     const [loud, film] = [await loudness(other), await seen(other)];
     assert.ok(loud > 0.01);
-    t.diagnostic(`sound ${loud.toFixed(2)}, pictures in 1.5 s: ${film.pictures}`);
+    t.diagnostic(`hidden: sound ${loud.toFixed(2)}, pictures in 1.5 s: ${film.pictures}`);
   }
   t.diagnostic(`a clock of ten a second made ${(await app.eval('window.ticks')) - before} ticks in about ${HIDDEN / 1000} s`);
   assert.ok((await loudness(app)) > 0.01);

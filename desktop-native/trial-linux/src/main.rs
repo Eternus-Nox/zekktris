@@ -89,6 +89,24 @@ wrap_window_delegate! {
             self.page.take();
         }
 
+        /// An app that draws its own bar has no frame of the system's around it. `--no-frame` tries that.
+        fn is_frameless(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int {
+            env::args().any(|it| it == "--no-frame").into()
+        }
+
+        // Whatever isn't answered here counts as a no.
+        fn can_resize(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn can_maximize(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn can_minimize(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int {
+            1
+        }
+
         /// The page goes first, in case it wants to ask something. It takes the window with it.
         fn can_close(&self, _window: Option<&mut Window>) -> ::std::os::raw::c_int {
             let host = self.page.borrow().as_ref().and_then(|page| page.browser()?.host());

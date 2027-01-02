@@ -127,6 +127,11 @@ jobs:
           if [ ${{ matrix.desk }} = gnome ]; then export ZK_TRIAL=$ZK_PACKED; fi
           bash trial-linux/desk.sh ${{ matrix.desk }} node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs | tee "$ZK_SEEN/call.txt"
 
+      - name: See what the window looks like
+        if: always()
+        timeout-minutes: 4
+        run: bash trial-linux/desk.sh ${{ matrix.desk }} node --test --test-reporter=spec trial-linux/looks.mjs | tee "$ZK_SEEN/looks.txt"
+
       - name: Measure it at rest
         if: always() && matrix.desk == 'x11'
         timeout-minutes: 10

@@ -10,7 +10,7 @@ import { until, wait } from '../tests/app.mjs';
 export { until, wait };
 export const WAYLAND = !!process.env.WAYLAND_DISPLAY;
 export const SEEN = process.env.ZK_SEEN;
-export const run = (command, ...given) => execFileSync(command, given, { encoding: 'utf8', maxBuffer: 1 << 26 });
+export const run = (command, ...given) => execFileSync(command, given.map(String), { encoding: 'utf8', maxBuffer: 1 << 26 });
 
 const freePort = () =>
   new Promise((done) => {
@@ -119,41 +119,50 @@ export const traffic = (page) => page.eval(`(async () => {
 
 // ── A person in front of the screen ──
 
-/** The window of a program on an old kind of screen: the one of its windows that has a name. */
-export const window = (pid) => run('xdotool', 'search', '--all', '--onlyvisible', '--pid', String(pid), '--name', '.').trim().split('\n').at(-1);
+/** The window of a program on the older kind of screen, also while it is hidden. */
+export const window = (pid) => parseInt(run('wmctrl', '-l', '-p').split('\n').map((row) => row.split(/\s+/)).find(([, , owner]) => +owner === pid)[0], 16);
 
 const onX11 = {
   picture: (file) => run('import', '-window', 'root', file),
-  touch: (x, y) => run('xdotool', 'mousemove', String(x), String(y), 'sleep', '0.2', 'click', '1'),
-  escape: () => run('xdotool', 'key', 'Escape'),
+  touch: (x, y) => run('xdotool', 'mousemove', x, y, 'sleep', '0.2', 'click', '1'),
+  pull: (x, y, by) => run('xdotool', 'mousemove', x, y, 'sleep', '0.3', 'mousedown', '1', 'sleep', '0.3', ...Array(10).fill(['mousemove_relative', '--', by / 10, '0', 'sleep', '0.05']).flat(), 'mouseup', '1'),
+  press: (...keys) => run('xdotool', 'key', keys.join('+')),
   close: (pid) => run('wmctrl', '-i', '-c', window(pid)),
   hide: (pid) => run('xdotool', 'windowminimize', window(pid)),
+  where: (pid) => run('xdotool', 'getwindowgeometry', '--shell', window(pid)).match(/(?<==)-?\d+/g).slice(1, 5).map(Number),
 };
 
-/** GNOME does what a script says, if desk.sh has started it. */
+/** GNOME does what a script says and gives back what it answers, if desk.sh has started it. */
 function gnome(script) {
   const line = `(async () => { ${script} })()`.replace(/\s+/g, ' ');
   const said = run('gdbus', 'call', '--session', '--dest', 'org.gnome.Shell', '--object-path', '/org/gnome/Shell', '--method', 'org.gnome.Shell.Eval', line);
   if (!said.startsWith('(true')) throw new Error(`GNOME says ${said}`);
+  return JSON.parse(/'(.*)'/.exec(said)[1] || 'null');
 }
-const DEVICES = `const { Clutter, GLib } = imports.gi, now = () => GLib.get_monotonic_time();
+const BY_HAND = `const { Clutter, GLib } = imports.gi, now = () => GLib.get_monotonic_time();
   const rest = (ms) => new Promise((done) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => (done(), GLib.SOURCE_REMOVE)));
   const device = (kind) => Clutter.get_default_backend().get_default_seat().create_virtual_device(Clutter.InputDeviceType[kind]);
-  const mouse = (global.zkMouse ??= device('POINTER_DEVICE')), keys = (global.zkKeys ??= device('KEYBOARD_DEVICE'));`;
-const windowOfGnome = (pid) => `const window = global.get_window_actors().map((it) => it.meta_window).find((it) => it.get_pid() === ${pid} && it.get_title());`;
+  const mouse = (global.zkMouse ??= device('POINTER_DEVICE')), board = (global.zkBoard ??= device('KEYBOARD_DEVICE'));
+  const move = (x, y) => mouse.notify_absolute_motion(now(), x, y);
+  const button = (state) => mouse.notify_button(now(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState[state]);`;
+const ITS_WINDOW = (pid) => `const window = global.get_window_actors().map((it) => it.meta_window).find((it) => it.get_pid() === ${pid} && it.get_title());`;
 
 const onGnome = {
   picture: (file) => run('gdbus', 'call', '--session', '--dest', 'org.gnome.Shell.Screenshot', '--object-path', '/org/gnome/Shell/Screenshot', '--method', 'org.gnome.Shell.Screenshot.Screenshot', 'false', 'false', file),
-  touch: (x, y) => gnome(`${DEVICES} mouse.notify_absolute_motion(now(), ${x}, ${y}); await rest(200);
-    mouse.notify_button(now(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.PRESSED); await rest(50);
-    mouse.notify_button(now(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);`),
-  escape: () => gnome(`${DEVICES} keys.notify_keyval(now(), Clutter.KEY_Escape, Clutter.KeyState.PRESSED); await rest(50);
-    keys.notify_keyval(now(), Clutter.KEY_Escape, Clutter.KeyState.RELEASED);`),
-  close: (pid) => gnome(`${windowOfGnome(pid)} window.delete(global.get_current_time());`),
-  hide: (pid) => gnome(`${windowOfGnome(pid)} window.minimize();`),
+  touch: (x, y) => gnome(`${BY_HAND} move(${x}, ${y}); await rest(200); button('PRESSED'); await rest(50); button('RELEASED');`),
+  pull: (x, y, by) => gnome(`${BY_HAND} move(${x}, ${y}); await rest(300); button('PRESSED'); await rest(300);
+    for (let n = 1; n <= 10; n++) { move(${x} + (${by} * n) / 10, ${y}); await rest(50); }
+    button('RELEASED');`),
+  press: (...keys) => gnome(`${BY_HAND} const keys = '${keys}'.split(',').map((name) => Clutter['KEY_' + name]);
+    for (const key of keys) { board.notify_keyval(now(), key, Clutter.KeyState.PRESSED); await rest(50); }
+    for (const key of keys.reverse()) board.notify_keyval(now(), key, Clutter.KeyState.RELEASED);`),
+  close: (pid) => gnome(`${ITS_WINDOW(pid)} window.delete(global.get_current_time());`),
+  hide: (pid) => gnome(`${ITS_WINDOW(pid)} window.minimize();`),
+  where: (pid) => gnome(`${ITS_WINDOW(pid)} const { x, y, width, height } = window.get_frame_rect(); return [x, y, width, height];`),
   /** Puts a window onto the second screen, the square one. */
-  aside: (pid) => gnome(`${windowOfGnome(pid)} window.move_to_monitor(1);`),
+  aside: (pid) => gnome(`${ITS_WINDOW(pid)} window.move_to_monitor(1);`),
 };
+/** What a person does with the mouse and the keys, the same on both: where a window is, and how to move, hide and close it. */
 export const HANDS = WAYLAND ? onGnome : onX11;
 
 /** What is on the screen, as a picture in `ZK_SEEN`. */
@@ -163,30 +172,30 @@ export function screen(name) {
   return file;
 }
 
-/** Every text on the first screen, and where its middle is. Words that stand close to each other are one text. */
+/** Every text on the first screen, and where its middle is. Words that stand close to each other are one text. White ones on
+ *  a small button aren't read. */
 function read() {
-  const large = '/tmp/zk-large.png', [width, height] = [1600, 900];
-  // Small letters are read better when they are larger, and white ones on a dark button only if the picture is turned
-  // around. So there are two pictures, one below the other.
-  run('convert', screen('now'), '-crop', `${width}x${height}+0+0`, '+repage', '-colorspace', 'Gray', '-resize', '200%', '(', '+clone', '-negate', ')', '-append', large);
+  const large = '/tmp/zk-large.png';
+  // Small letters are read better when they are larger.
+  run('convert', screen('now'), '-crop', '1600x900+0+0', '+repage', '-colorspace', 'Gray', '-resize', '200%', large);
   const rows = run('tesseract', large, '-', '--psm', '11', 'tsv').split('\n').slice(1).map((row) => row.split('\t'));
   const texts = [];
   for (const [, page, block, part, row, , left, top, wide, tall, sure, word] of rows) {
     if (!word?.trim() || sure < 20) continue;
     const line = [page, block, part, row].join(), last = texts.at(-1), right = +left + +wide;
     if (last?.line === line && left - last.right < tall) Object.assign(last, { right, text: `${last.text} ${word}` });
-    else texts.push({ line, left: +left, right, text: word, y: ((+top + tall / 2) / 2) % height });
+    else texts.push({ line, left: +left, right, text: word, y: (+top + tall / 2) / 2 });
   }
-  return texts.map(({ text, left, right, y }) => ({ text, x: (left + right) / 4, y }));
+  return texts.map(({ text, left, right, y }) => ({ text, x: Math.round((left + right) / 4), y: Math.round(y) }));
 }
 
 /** Every place on the screen where a text like this stands, from the top down. */
-const find = (like) => read().filter(({ text }) => like.test(text)).sort((a, b) => a.y - b.y);
+export const find = (like) => read().filter(({ text }) => like.test(text)).sort((a, b) => a.y - b.y);
 
 /** Looks for a text like this until it is there, and clicks on it: on the lowest one, or on the one `which` says. */
 export async function touch(like, which = -1) {
   const { x, y } = await until(`${like} on the screen`, () => find(like).at(which), 25_000);
-  HANDS.touch(Math.round(x), Math.round(y));
+  HANDS.touch(x, y);
 }
 
 /** Something that moves: of a screen on which nothing does no pictures are sent. It is square, and very colourful. */
