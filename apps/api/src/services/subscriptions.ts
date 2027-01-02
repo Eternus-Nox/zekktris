@@ -123,39 +123,43 @@ export async function giftSubscription(
   tier: Tier,
   duration: GiftDuration,
 ) {
-  const [target] = await db
-    .select({ id: schema.users.id, isBot: schema.users.isBot })
-    .from(schema.users)
-    .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt)))
-    .limit(1);
-  if (!target) throw errors.notFound('User');
-  if (target.isBot) throw errors.badRequest('Bots cannot hold memberships');
+  return db.transaction(async (tx) => {
+    // Held until the end, or somebody who is deleted meanwhile would have a tier.
+    const [target] = await tx
+      .select({ id: schema.users.id, isBot: schema.users.isBot })
+      .from(schema.users)
+      .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt)))
+      .limit(1)
+      .for('share');
+    if (!target) throw errors.notFound('User');
+    if (target.isBot) throw errors.badRequest('Bots cannot hold memberships');
 
-  const expiresAt =
-    duration === 'forever'
-      ? null
-      : new Date(Date.now() + DURATION_MONTHS[duration] * 30 * 86_400_000);
-  const [row] = await db
-    .insert(schema.subscriptions)
-    .values({
-      userId,
-      tier,
-      source: 'gift',
-      giftedBy: adminId,
-      expiresAt,
-    })
-    .onConflictDoUpdate({
-      target: schema.subscriptions.userId,
-      set: {
+    const expiresAt =
+      duration === 'forever'
+        ? null
+        : new Date(Date.now() + DURATION_MONTHS[duration] * 30 * 86_400_000);
+    const [row] = await tx
+      .insert(schema.subscriptions)
+      .values({
+        userId,
         tier,
         source: 'gift',
         giftedBy: adminId,
         expiresAt,
-        updatedAt: new Date(),
-      },
-    })
-    .returning();
-  return row!;
+      })
+      .onConflictDoUpdate({
+        target: schema.subscriptions.userId,
+        set: {
+          tier,
+          source: 'gift',
+          giftedBy: adminId,
+          expiresAt,
+          updatedAt: new Date(),
+        },
+      })
+      .returning();
+    return row!;
+  });
 }
 
 /**

@@ -9,6 +9,28 @@
 # /health is the API's territory. Everything else is the SPA — Caddy
 # serves the static bundle from /srv/web with a try_files fallback to
 # index.html so client-side routes resolve on hard refresh.
+
+# What never stands in a log line, wherever an address is written down. Anyone who
+# can read the logs could use it otherwise.
+#
+#   - The key of a webhook, which is part of its address (/api/webhooks/<id>/<token>).
+#   - The key and the name of a file.
+#   - The code of an invite, the push address of a phone, a word that an admin typed.
+#   - ?token= in the links to reset a password (60 minutes long that is the whole
+#     account) and to confirm an address, ?access_token= of LiveKit's connection.
+#
+# They stand in the address itself, in the Referer (the page to reset a password keeps
+# the token in its address, so each request that it makes repeats it), and in Location:
+# the automatic step from http to https gives the whole address back. Caddy leaves out
+# the headers Authorization and Cookie by itself.
+(secrets) {
+	regexp (?i)(/+api/+webhooks/+([0-9]+/+)?)[^?]+ ${1}REDACTED
+	regexp (?i)(/webhooks/+[^/?]+/+)[^/?]{20,} ${1}REDACTED
+	regexp (?i)(/+cdn/+[0-9]+/+)[^?]+ ${1}REDACTED
+	regexp (?i)(/+(invite|api/+v1/+(invites|users/+@me/+device-tokens|admin/+security/+words))/+)[^/?]+ ${1}REDACTED
+	regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+}
+
 {
 	# Per-install TLS mode (TLS_MODE in .env: none | ip). See
 	# ops/caddy-modes/README. "none" changes nothing.
@@ -37,15 +59,14 @@
 			wrap json
 			fields {
 				request>uri multi_regexp {
-					regexp ^(/api/webhooks/[^/?]+/)[^/?]+ ${1}REDACTED
-					regexp ^(/cdn/[0-9]+/)[A-Za-z0-9_-]{22}/ ${1}REDACTED/
-					regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+					import secrets
 				}
 				request>headers>Referer multi_regexp {
-					regexp (/cdn/[0-9]+/)[A-Za-z0-9_-]{22}/ ${1}REDACTED/
-					regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+					import secrets
 				}
-				resp_headers>Location regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+				resp_headers>Location multi_regexp {
+					import secrets
+				}
 			}
 		}
 	}
@@ -356,33 +377,21 @@
 	# Compact log line — one per request — written to stdout for
 	# `docker compose logs proxy` visibility on unraid.
 	#
-	# The webhook execute URL (/api/webhooks/<id>/<token>) carries its secret
-	# in the path, Discord-style, so the token segment is masked before the
-	# line is written: anyone who can read the logs could otherwise post as
-	# that webhook. (Caddy already redacts Authorization and Cookie headers.)
-	#
-	# Reset-password, verify-email and confirm-email links carry theirs as
-	# ?token= (a reset token is a 60-minute account takeover), and LiveKit's
-	# signaling socket as ?access_token=. Those are masked in the URI, in the
-	# Referer header (the reset page keeps the token in its address, so every
-	# same-origin request it makes repeats it as the Referer; a photo opened in
-	# its own tab does the same with the key in its address) and in Location
-	# (the automatic http->https redirect echoes the whole URI back).
+	# What is secret in an address is left out, see (secrets) at the top.
 	log {
 		output stdout
 		format filter {
 			wrap console
 			fields {
 				request>uri multi_regexp {
-					regexp ^(/api/webhooks/[^/?]+/)[^/?]+ ${1}REDACTED
-					regexp ^(/cdn/[0-9]+/)[A-Za-z0-9_-]{22}/ ${1}REDACTED/
-					regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+					import secrets
 				}
 				request>headers>Referer multi_regexp {
-					regexp (/cdn/[0-9]+/)[A-Za-z0-9_-]{22}/ ${1}REDACTED/
-					regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+					import secrets
 				}
-				resp_headers>Location regexp ([?&](?:access_)?token=)[^&]+ ${1}REDACTED
+				resp_headers>Location multi_regexp {
+					import secrets
+				}
 			}
 		}
 	}

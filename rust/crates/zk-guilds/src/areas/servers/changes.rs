@@ -6,13 +6,17 @@ use crate::audit::Deed;
 use crate::changes::Changes;
 use crate::family::limits;
 use crate::files;
+use crate::guardians::is_kept_out;
+use crate::joining::leave_with_bots;
 use crate::lists::unless_none;
+use crate::locks::lock_membership;
 use crate::names::{about, long_text, name};
+use crate::people::must_still_be_there;
 use crate::refusal::{Refusal, bad_request, by_guardian, forbidden, not_found, too_often};
 use crate::request::{Answer, Cx, created, just_ok, ok_with};
 use crate::rights::{AT_FIRST, MANAGE_GUILD, in_server, must};
 use crate::rules::{Fields, flag, id, or_null, uploaded, whole};
-use crate::servers::{calls_follow, came, member, members, rights_changed, server};
+use crate::servers::{LONGEST_DESCRIPTION, all_left, calls_follow, came, member, members, rights_changed, server};
 use crate::spots::{AVATAR, BANNER, Spot};
 use crate::store::Stored;
 use serde_json::{Value, json};
@@ -25,7 +29,6 @@ use zk_core::limits::Limit;
 use zk_core::{js, row};
 
 pub const NAME: RangeInclusive<usize> = 2..=100;
-pub const LONGEST_DESCRIPTION: usize = 1024;
 
 /// Nobody makes that many who isn't up to something.
 const NEW_SERVERS: Limit = Limit { name: "guild-create", most: 20, within: Duration::from_secs(3600) };
@@ -71,6 +74,7 @@ pub async fn create(cx: &Cx, me: Id) -> Answer {
     ];
     let tx = cx.db.begin().await?;
     tx.run(&CREATE, new).await?;
+    must_still_be_there(&tx, &[me]).await?;
     Deed { guild, by: Some(me), what: "guild.create", to: ("guild", Some(guild)), changes: Value::Null }.note(cx, &tx).await?;
     tx.commit().await?;
     let db = cx.db.connection().await?;
@@ -304,6 +308,8 @@ pub async fn hand_over(cx: &Cx, me: Id) -> Answer {
     let to = body.id("newOwnerId");
     body.done()?;
     let tx = cx.db.begin().await?;
+    // They may have to go, see below.
+    lock_membership(&tx, guild, me).await?;
     must_be_theirs(tx.one(&HOLD, [(&guild, Type::INT8)]).await?, me, "Only the current owner can transfer the guild")?;
     if to == me {
         return Err(bad_request("You already own this guild"));
@@ -317,7 +323,10 @@ pub async fn hand_over(cx: &Cx, me: Id) -> Answer {
         tx.run(&LET_SPEAK, [(&guild, Type::INT8), (&to, Type::INT8)]).await?;
     }
     tx.run(&HAND_OVER, [(&guild, Type::INT8), (&to, Type::INT8), (&Millis::now(), Type::TIMESTAMPTZ)]).await?;
+    must_still_be_there(&tx, &[to]).await?;
     Deed { guild, by: Some(me), what: "guild.transfer", to: ("member", Some(to)), changes: Value::Null }.note(cx, &tx).await?;
+    // Only as its owner were they in a server that a guardian keeps them out of.
+    let gone = if is_kept_out(&tx, me, guild).await? { leave_with_bots(cx, &tx, guild, to, me).await? } else { Vec::new() };
     tx.commit().await?;
 
     // One of them may do everything now, and the other what their roles allow.
@@ -331,5 +340,56 @@ pub async fn hand_over(cx: &Cx, me: Id) -> Answer {
     {
         cx.publish("GUILD_MEMBER_UPDATE", &everyone, &member);
     }
+    all_left(&cx.app(), &db, guild, &gone).await?;
     just_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::join;
+    use zk_app::scene::Scene;
+
+    /// 8905 is the child of 8906. It owns 8908, and hands it to 8907.
+    #[tokio::test]
+    async fn a_child_stays_behind_only_where_no_guardian_blocks_it() {
+        const GONE: [&str; 2] = ["DELETE FROM guilds WHERE id = 8908", "DELETE FROM users WHERE id BETWEEN 8905 AND 8907"];
+        const THERE: [&str; 4] = [
+            "INSERT INTO users (id, email, username, display_name, password_hash) SELECT n, n || '@x', 'u' || n, 'u', 'x' FROM generate_series(8905, 8907) n",
+            "INSERT INTO parent_child_links (parent_id, child_id, status) VALUES (8906, 8905, 'active')",
+            "INSERT INTO guilds (id, name, owner_id) VALUES (8908, 'g', 8905)",
+            "INSERT INTO guild_members (guild_id, user_id) VALUES (8908, 8905), (8908, 8907)",
+        ];
+        const HOLD: &str = "SELECT pg_advisory_xact_lock(hashtextextended('member:8908:8905', 0))";
+        const BLOCK: &str = "INSERT INTO child_blocked_guilds (guild_id, child_id) VALUES (8908, 8905)";
+        for (before, meanwhile, stays) in [("SELECT 1", BLOCK, false), (BLOCK, "DELETE FROM child_blocked_guilds WHERE child_id = 8905", true)] {
+            let Some(scene) = Scene::with(&GONE, &THERE).await else { return };
+            scene.run(&[before]).await;
+            let cx = scene.asked(&[("guildId", Id(8908))], &json!({ "newOwnerId": "8907" }));
+            assert!(scene.meanwhile(&[HOLD, meanwhile], hand_over(&cx, Id(8905))).await.is_ok());
+            let is_in = Query { name: "test", sql: "SELECT 1 FROM guild_members WHERE guild_id = 8908 AND user_id = 8905" };
+            assert_eq!(scene.other.any(&is_in, []).await.unwrap(), stays);
+            scene.ends().await;
+        }
+    }
+
+    /// 8915 is deleted in this moment. Nobody could look after the server.
+    #[tokio::test]
+    async fn nobody_who_is_gone_gets_a_server() {
+        const GONE: [&str; 2] = ["DELETE FROM guilds WHERE owner_id IN (8914, 8915)", "DELETE FROM users WHERE id IN (8914, 8915)"];
+        const THERE: [&str; 3] = [
+            "INSERT INTO users (id, email, username, display_name, password_hash) SELECT n, n || '@x', 'u' || n, 'u', 'x' FROM generate_series(8914, 8915) n",
+            "INSERT INTO guilds (id, name, owner_id) VALUES (8916, 'g', 8914)",
+            "INSERT INTO guild_members (guild_id, user_id) VALUES (8916, 8914), (8916, 8915)",
+        ];
+        const GOES: [&str; 2] = ["SELECT 1 FROM users WHERE id = 8915 FOR UPDATE", "UPDATE users SET deleted_at = now() WHERE id = 8915"];
+        let Some(scene) = Scene::with(&GONE, &THERE).await else { return };
+        let (new, old) = (scene.asked(&[], &json!({ "name": "New" })), scene.asked(&[("guildId", Id(8916))], &json!({ "newOwnerId": "8915" })));
+        let both = async { join!(create(&new, Id(8915)), hand_over(&old, Id(8914))) };
+        let (made, handed) = scene.meanwhile(&GOES, both).await;
+        assert_eq!([made, handed].map(|answer| answer.map_or_else(|no| no.status.as_u16(), |_| 200)), [404, 404]);
+        let owns = Query { name: "test", sql: "SELECT 1 FROM guilds WHERE owner_id = 8915" };
+        assert!(!scene.other.any(&owns, []).await.unwrap());
+        scene.ends().await;
+    }
 }

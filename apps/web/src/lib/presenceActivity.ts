@@ -1,34 +1,41 @@
 /**
- * Device activity — is the person using THIS device right now?
- * -------------------------------------------------------------
+ * Device activity: is the person using THIS device right now?
+ * -----------------------------------------------------------
  * On a server with multi-device presence (READY `features.presence_activity`)
- * the user's status follows the device actually in use: each connection
- * reports active / idle and the server shows chosen 'online' as Online while
- * ANY device is active, and as Away ('idle') while Zekktris is open somewhere
- * but nobody is using it. This module decides the "active" half for the web
- * app; usePresenceActivity wires it to the DOM, the desktop shell and the
- * gateway (which sends only the transitions).
+ * somebody's status follows the devices they really use. Each device says one
+ * of three things, and the server makes the status out of them:
  *
- *   - browser: active = tab visible AND input (pointer / key / wheel / touch,
- *     or showing the tab) within IDLE_AFTER_MS. Hidden → idle at once.
- *   - desktop shell: active = the shell's system-wide signal (not idle past
- *     its threshold, not locked / suspended) — using another app on the
- *     computer still counts as being at it, like Discord.
- *   - either: talking in a voice call counts as input for as long as it lasts
- *     (in the browser only while the tab is visible — hidden is idle).
+ *   - active: Zekktris is in front and was touched within five minutes, or
+ *     this tab is in a call, a voice channel or a stage (also in the
+ *     background: the end of the call counts as a touch);
+ *   - away: in front, untouched for five to thirty minutes;
+ *   - gone: everything else, at once. The server waits a moment before others
+ *     see that somebody has gone, so nothing waits here.
  *
- * Pure apart from the injected clock, so the transitions are unit-tested.
+ * "In front" is a visible tab, or in the desktop app a window that is on the
+ * screen of an unlocked computer (lib/onScreen). A desktop app from before
+ * that can't say so: there the window counts as in front while it has the
+ * focus, and for five minutes after it has lost it (watchFocus).
+ *
+ * usePresenceActivity wires this to the page and the gateway. Pure apart from
+ * the injected clock, so the transitions are unit-tested.
  */
 
-/** No input for this long → idle (browser). Same threshold as iOS/Android. */
-export const IDLE_AFTER_MS = 5 * 60_000;
+/** In front but not touched for this long: away. The same on every app. */
+export const AWAY_AFTER_MS = 5 * 60_000;
+
+/** In front but not touched for this long: gone. */
+export const GONE_AFTER_MS = 30 * 60_000;
+
+/** How long a window that only tells its focus counts as in front without it. */
+export const UNFOCUSED_MS = 5 * 60_000;
 
 /** Input closer than this to the last one isn't re-recorded while active:
  *  pointermove and friends fire at frame rate, and second precision is
  *  plenty against a five-minute window. */
 export const INPUT_THROTTLE_MS = 1_000;
 
-export type ActivityMode = 'browser' | 'desktop';
+export type DeviceState = 'active' | 'away' | 'gone';
 
 export interface ActivityClock {
   now(): number;
@@ -43,76 +50,82 @@ const realClock: ActivityClock = {
 };
 
 export interface DeviceActivityOptions {
-  mode: ActivityMode;
-  /** Whether the page is visible right now (browser mode). */
-  visible: boolean;
-  /** Called on every active↔idle transition, never with a repeat. */
-  onChange: (active: boolean) => void;
+  /** Whether Zekktris is in front right now. */
+  inFront: boolean;
+  /** Called each time the state changes, never with a repeat. */
+  onChange: (state: DeviceState) => void;
   clock?: ActivityClock;
-  idleAfterMs?: number;
 }
 
 export class DeviceActivity {
-  private readonly mode: ActivityMode;
   private readonly clock: ActivityClock;
-  private readonly idleAfterMs: number;
-  private readonly onChange: (active: boolean) => void;
-  private visible: boolean;
-  private systemIdle = false;
-  private speaking = false;
-  /** Opening the app is an interaction: the window starts fresh. */
+  private readonly onChange: (state: DeviceState) => void;
+  private inFront: boolean;
+  private inCall = false;
+  /** Since when the window has been without the focus, where that is all we
+   *  know of it (watchFocus); null while it has it. */
+  private unfocusedAt: number | null = null;
+  /** Opening the app is a touch: the time starts fresh. */
   private lastInput: number;
-  private active: boolean;
-  /** One pending expiry check at most; input never re-arms it (cheap). */
+  private current: DeviceState;
   private timer: unknown = null;
   private disposed = false;
 
   constructor(opts: DeviceActivityOptions) {
-    this.mode = opts.mode;
     this.clock = opts.clock ?? realClock;
-    this.idleAfterMs = opts.idleAfterMs ?? IDLE_AFTER_MS;
     this.onChange = opts.onChange;
-    this.visible = opts.visible;
+    this.inFront = opts.inFront;
     this.lastInput = this.clock.now();
-    this.active = this.compute();
-    this.arm();
+    this.current = this.compute();
+    this.arm(this.current);
   }
 
-  isActive(): boolean {
-    return this.active;
+  state(): DeviceState {
+    return this.current;
   }
 
-  /** A user input event on this page. */
+  /** Somebody touched this page: pointer, key, wheel or finger. */
   input(): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.inFront) return;
     const now = this.clock.now();
-    if (this.active && now - this.lastInput < INPUT_THROTTLE_MS) return;
+    if (this.current === 'active' && now - this.lastInput < INPUT_THROTTLE_MS) return;
     this.lastInput = now;
+    // The mouse over a window without the focus: it is on the screen.
+    if (this.unfocusedAt !== null) this.unfocusedAt = now;
+    // Still in use: the timer that runs looks again when it is due, so a
+    // moving mouse doesn't set one each second.
+    if (this.current !== 'active') this.update();
+  }
+
+  /** The tab or the window came in front, or went. Coming is a touch. */
+  setInFront(inFront: boolean): void {
+    if (this.disposed || inFront === this.inFront) return;
+    this.inFront = inFront;
+    if (inFront) this.lastInput = this.clock.now();
     this.update();
   }
 
-  /** Page visibility changed. Showing the tab is itself an interaction. */
-  setVisible(visible: boolean): void {
-    if (this.disposed || visible === this.visible) return;
-    this.visible = visible;
-    if (visible) this.lastInput = this.clock.now();
+  /** For a window that can't say whether it is on the screen. Getting the
+   *  focus is a touch. */
+  setFocused(focused: boolean): void {
+    if (this.disposed || focused === (this.unfocusedAt === null)) return;
+    const now = this.clock.now();
+    this.unfocusedAt = focused ? null : now;
+    if (focused) this.lastInput = now;
     this.update();
   }
 
-  /** The desktop shell's system idle / locked signal (desktop mode). */
-  setSystemIdle(idle: boolean): void {
-    if (this.disposed || idle === this.systemIdle) return;
-    this.systemIdle = idle;
+  /** Whether this tab is in a call, a voice channel or a stage. */
+  setInCall(inCall: boolean): void {
+    if (this.disposed || inCall === this.inCall) return;
+    this.inCall = inCall;
+    if (!inCall) this.lastInput = this.clock.now();
     this.update();
   }
 
-  /** Whether this user is talking in a voice call on this device. The end of
-   *  a stretch of talking counts as an input at that moment. */
-  setSpeaking(speaking: boolean): void {
-    if (this.disposed || speaking === this.speaking) return;
-    this.speaking = speaking;
-    if (!speaking) this.lastInput = this.clock.now();
-    this.update();
+  /** Looks at the clock now. The timers of a computer that slept are late. */
+  check(): void {
+    if (!this.disposed) this.update();
   }
 
   dispose(): void {
@@ -120,36 +133,32 @@ export class DeviceActivity {
     this.disarm();
   }
 
-  private compute(): boolean {
-    if (this.mode === 'desktop') return this.speaking || !this.systemIdle;
-    if (!this.visible) return false;
-    return this.speaking || this.clock.now() - this.lastInput < this.idleAfterMs;
+  private compute(): DeviceState {
+    if (this.inCall) return 'active';
+    const now = this.clock.now();
+    if (!this.inFront || (this.unfocusedAt !== null && now - this.unfocusedAt >= UNFOCUSED_MS)) return 'gone';
+    const untouched = now - this.lastInput;
+    return untouched < AWAY_AFTER_MS ? 'active' : untouched < GONE_AFTER_MS ? 'away' : 'gone';
   }
 
   private update(): void {
     const next = this.compute();
-    this.arm();
-    if (next === this.active) return;
-    this.active = next;
+    this.disarm();
+    this.arm(next);
+    if (next === this.current) return;
+    this.current = next;
     this.onChange(next);
   }
 
-  /** Browser mode: while activity rests on the input window alone, keep one
-   *  timer pending for when it would lapse. When it fires it re-checks — an
-   *  input since then simply pushes the next check out. */
-  private arm(): void {
-    const needed =
-      this.mode === 'browser' && this.visible && !this.speaking && this.compute();
-    if (!needed) {
-      this.disarm();
-      return;
-    }
-    if (this.timer !== null) return;
-    const remaining = this.lastInput + this.idleAfterMs - this.clock.now();
-    this.timer = this.clock.setTimeout(() => {
-      this.timer = null;
-      if (!this.disposed) this.update();
-    }, Math.max(0, remaining));
+  /** While the state can change by the clock alone, one timer for the next
+   *  moment it might. Then it looks again. */
+  private arm(state: DeviceState): void {
+    if (this.inCall || state === 'gone') return;
+    const next = Math.min(
+      this.lastInput + (state === 'active' ? AWAY_AFTER_MS : GONE_AFTER_MS),
+      this.unfocusedAt === null ? Infinity : this.unfocusedAt + UNFOCUSED_MS,
+    );
+    this.timer = this.clock.setTimeout(() => this.update(), Math.max(0, next - this.clock.now()));
   }
 
   private disarm(): void {

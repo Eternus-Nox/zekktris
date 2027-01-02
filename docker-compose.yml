@@ -1,10 +1,13 @@
 # Zekktris — docker compose orchestration
 # ---------------------------------------
-# Four services:
-#   proxy   — Caddy with the SPA baked in; the only public-facing container
-#   api     — Node.js; runs migrations + startup checks before serving
-#   db      — Postgres 16-alpine with persistent data
-#   cache   — Redis 7-alpine, optional gateway pubsub backend
+# Six services:
+#   proxy    — Caddy with the SPA baked in; the web comes in here
+#   api      — the server: Rust in front, Node behind it; runs migrations +
+#              startup checks before serving
+#   gateway  — the apps' live connections, in Rust
+#   db       — Postgres 16-alpine with persistent data
+#   cache    — Redis 7-alpine: what the api and the gateway tell each other
+#   livekit  — calls. On the host's network, with ports of its own
 #
 # Data persistence uses bind mounts under ${APPDATA_PATH}. The default —
 # /mnt/user/appdata/zekktris — is the unraid appdata path, so a fresh
@@ -142,6 +145,7 @@ services:
       GATEWAY: ${COMPOSE_PROFILES:-}
       # What the Rust server answers instead of Node. See .env.example.
       RUST_AREAS: ${RUST_AREAS:-}
+      RUST_JOBS: ${RUST_JOBS:-}
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:5550}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env (>=32 chars)}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set in .env (>=32 chars, different from JWT_SECRET)}

@@ -15,7 +15,7 @@ import { messagesRouter } from '../src/routes/messages';
 import { errorHandler } from '../src/middleware';
 import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
-import { enableE2ee } from '../src/services/dms';
+import { closeDMForUser, enableE2ee } from '../src/services/dms';
 import { fireScheduled } from '../src/services/scheduledMessages';
 import { sweepStreakWarnings } from '../src/services/streaks';
 import type { PushPayload } from '../src/services/push';
@@ -236,22 +236,22 @@ describe.runIf(dbReady)('the streak reminder (integration)', () => {
     await db.delete(schema.dmStreaks).where(inArray(schema.dmStreaks.channelId, channels.splice(0)));
   });
 
+  async function endsToday({ a, b, dm }: { a: bigint; b: bigint; dm: bigint }) {
+    channels.push(dm);
+    const [userAId, userBId] = a < b ? [a, b] : [b, a];
+    const lastCountedDay = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    await db.insert(schema.dmStreaks).values({ channelId: dm, userAId, userBId, streak: 3, lastCountedDay });
+  }
+
   it('tells the Reply action of both people whether the DM is encrypted', async () => {
     const done = await holdAlone('streak warnings');
     try {
-      const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
       const cases = [
         { ...(await chat()), isE2EE: true },
         { ...(await chat({ encrypted: false })), isE2EE: false },
         { ...(await chat({ supervised: true })), isE2EE: false },
       ];
-      for (const { a, b, dm } of cases) {
-        channels.push(dm);
-        const [userAId, userBId] = a < b ? [a, b] : [b, a];
-        await db
-          .insert(schema.dmStreaks)
-          .values({ channelId: dm, userAId, userBId, streak: 3, lastCountedDay: yesterday });
-      }
+      for (const one of cases) await endsToday(one);
       await sweepStreakWarnings();
       for (const { a, b, dm, isE2EE } of cases) {
         for (const person of [a, b]) {
@@ -265,6 +265,37 @@ describe.runIf(dbReady)('the streak reminder (integration)', () => {
           ]);
         }
       }
+    } finally {
+      await done();
+    }
+  });
+
+  it('asks nobody to keep one with somebody whose account is gone', async () => {
+    const done = await holdAlone('streak warnings');
+    try {
+      const { a, b, dm } = await chat({ encrypted: false });
+      await endsToday({ a, b, dm });
+      await db.update(schema.users).set({ deletedAt: new Date() }).where(eq(schema.users.id, b));
+      await sweepStreakWarnings();
+      expect(await textsIn(dm)).toEqual([]);
+      expect(pushed.filter((one) => one.userId === a)).toEqual([]);
+    } finally {
+      await done();
+    }
+  });
+
+  it.each([
+    ['in a chat that one of them has closed', ({ b, dm }: { a: bigint; b: bigint; dm: bigint }) => closeDMForUser({ channelId: dm, userId: b })],
+    ['across a block', ({ a, b }: { a: bigint; b: bigint; dm: bigint }) => addRelationship(b, a, 'blocked')],
+  ])('asks nobody to keep one %s', async (_where, happens) => {
+    const done = await holdAlone('streak warnings');
+    try {
+      const { a, b, dm } = await chat({ encrypted: false });
+      await endsToday({ a, b, dm });
+      await happens({ a, b, dm });
+      await sweepStreakWarnings();
+      expect(await textsIn(dm)).toEqual([]);
+      expect(pushed.filter((one) => one.userId === a || one.userId === b)).toEqual([]);
     } finally {
       await done();
     }

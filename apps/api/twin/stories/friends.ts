@@ -106,8 +106,6 @@ const often: Story = {
   },
 };
 
-/** By itself: Node answers a bot on either side, and each program looks once a
- *  minute by its own clock whether somebody has earned a badge. */
 const bot: Story = {
   name: 'friends: a bot that wants some',
   async tell({ get, post, put, delete: remove, again, town }) {

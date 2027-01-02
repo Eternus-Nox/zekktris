@@ -13,6 +13,7 @@
  *   ▓▓▓▓░░ 20/35 to level 4
  *   Today's care: ✓ Both say hi +10 · ○ 10 messages each 4/10 · 7/10 +10 …
  *   Egg → Baby → Kid → Teen → Adult → Legendary
+ *   Show in chat (this chat, this device)
  *
  * While the invite is open it shows the egg and the banner's actions
  * instead. Everything comes from the server (state.dmPets, live through
@@ -28,6 +29,9 @@ import { PET_NAME_MAX_LENGTH, normalizePetName, type PetDTO } from '@zekktris/cl
 import { Portal } from '../lib/Portal';
 import { ModalHeader } from '../lib/ModalHeader';
 import { Check, ChevronRight, Edit, X } from '../lib/icons';
+import { PetMover } from '../lib/petMotion';
+import { setPetShownInChat, usePetShownInChat } from '../lib/petPlace';
+import { ToggleRow } from '../lib/ToggleRow';
 import { ZekkPetArt } from '../lib/ZekkPetArt';
 import {
   petArtProgress,
@@ -138,6 +142,7 @@ export function ZekkPetModal({
   }, [editing, onClose]);
 
   const banner = petBanner(petState, selfId, peerName);
+  const inChat = usePetShownInChat(channelId);
 
   return (
     <Portal>
@@ -185,6 +190,16 @@ export function ZekkPetModal({
                 onRename={(name) => run({ kind: 'rename', name })}
               />
             )}
+            {pet && (
+              <div className="mt-5">
+                <ToggleRow
+                  title="Show in chat"
+                  help="Off: it waits next to the name instead."
+                  checked={inChat}
+                  onChange={(shown) => setPetShownInChat(channelId, shown)}
+                />
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -198,6 +213,7 @@ export function ZekkPetModal({
     this size would cut (the top Z reaches past its rim and border). */
 function PetStageArt({ pet }: { pet: PetDTO }) {
   const name = usePetDisplayName(pet.name);
+  const [mover] = useState(() => new PetMover());
   const [squash, setSquash] = useState(0);
   const [hearts, setHearts] = useState<number[]>([]);
   const nextId = useRef(1);
@@ -226,6 +242,7 @@ function PetStageArt({ pet }: { pet: PetDTO }) {
         mood={pet.mood}
         progress={petArtProgress(pet)}
         size={140}
+        mover={mover}
         squash={squash}
         hearts={hearts}
       />

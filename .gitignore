@@ -44,6 +44,8 @@ Pods/
 /.livekit-guard.lock
 # Build / release artifacts served by the host
 /desktop-updates/
+# A server started from the source (AGENTS.md, section 3).
+/apps/api/.dev/
 /download/
 desktop/updates/
 # Host-local deploy scaffolding (not part of the monorepo)

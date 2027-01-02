@@ -84,7 +84,7 @@ export function InvitePage() {
       if (restricted) {
         try {
           await rest.familyRequestGuild(code);
-          setError('This server is restricted. We asked your parent to approve it.');
+          setError('This server is restricted. We asked your parent to approve it; the request runs out after 30 days.');
         } catch {
           setError('This server is restricted by your parent.');
         }

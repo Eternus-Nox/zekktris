@@ -1966,12 +1966,14 @@ dependencies = [
 name = "zk-accounts"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "hyper",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "url",
  "zk-app",
  "zk-core",
 ]
@@ -2018,7 +2020,6 @@ dependencies = [
 name = "zk-chat"
 version = "0.1.0"
 dependencies = [
- "aws-lc-rs",
  "hyper",
  "serde",
  "serde_json",
@@ -2037,6 +2038,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -2056,7 +2058,6 @@ dependencies = [
  "itoa",
  "mimalloc",
  "proptest",
- "rustix",
  "serde",
  "serde_json",
  "sha1",
@@ -2072,7 +2073,6 @@ dependencies = [
 name = "zk-guilds"
 version = "0.1.0"
 dependencies = [
- "base64",
  "serde",
  "serde_json",
  "sha2",

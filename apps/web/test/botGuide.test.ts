@@ -1,17 +1,15 @@
-/** The bot that people copy from the guide (/bots) really runs, and listens only to Zekktris. */
+/** The bot that people copy from docs/BOTS.md really runs, and listens only to Zekktris. */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const SECRET = 'zkbsec_test';
 const said: Array<{ to: string; as: string | undefined; body: unknown }> = [];
-let folder: string, zekktris: Server, bot: ChildProcess, address: string;
+let zekktris: Server, bot: ChildProcess, address: string;
 
 const opened = async (server: Server) => {
   server.listen(0, '127.0.0.1');
@@ -23,7 +21,7 @@ const tell = (event: unknown, secret = SECRET) => {
   const signature = createHmac('sha256', secret).update(body).digest('hex');
   return fetch(address, { method: 'POST', body, headers: { 'x-zekktris-signature': signature } });
 };
-const written = (content: string) => ({ type: 'message.create', message: { id: '7', channelId: '5', content } });
+const written = (content: string, isBot = false) => ({ type: 'message.create', message: { id: '7', channelId: '5', content, author: { isBot } } });
 const heard = async (count: number) => {
   for (let i = 0; i < 100 && said.length < count; i++) await new Promise((next) => setTimeout(next, 20));
   return said;
@@ -43,20 +41,15 @@ beforeAll(async () => {
   await once(free, 'close');
   address = `http://127.0.0.1:${own}/`;
 
-  const source = await readFile(new URL('../src/app/bot-example.mjs', import.meta.url), 'utf8');
-  expect(source).toContain("'https://zekktris.com'");
-  folder = await mkdtemp(join(tmpdir(), 'zk-bot-guide-'));
-  await writeFile(join(folder, 'bot.mjs'), source.replace('https://zekktris.com', `http://127.0.0.1:${port}`));
-  bot = spawn(process.execPath, [join(folder, 'bot.mjs')], {
-    env: { BOT_TOKEN: 'zkbot_test', BOT_SECRET: SECRET, PORT: String(own) },
+  bot = spawn(process.execPath, [fileURLToPath(new URL('../../../docs/examples/bot.mjs', import.meta.url))], {
+    env: { ZEKKTRIS: `http://127.0.0.1:${port}`, BOT_TOKEN: 'zkbot_test', BOT_SECRET: SECRET, PORT: String(own) },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await once(bot.stdout!, 'data');
 });
-afterAll(async () => {
+afterAll(() => {
   bot?.kill();
   zekktris?.close();
-  if (folder) await rm(folder, { recursive: true, force: true });
 });
 
 describe('the bot of the guide', () => {
@@ -76,6 +69,15 @@ describe('the bot of the guide', () => {
     expect((await heard(before + 1)).slice(before)).toEqual([
       { to: 'POST /api/v1/channels/6/messages', as: 'Bot zkbot_test', body: { content: 'Pong!' } },
     ]);
+  });
+
+  it('does not answer another bot', async () => {
+    const before = said.length;
+    expect((await tell(written('!ping', true))).status).toBe(204);
+    expect((await tell(written('!ping'))).status).toBe(204);
+    await heard(before + 1);
+    await new Promise((next) => setTimeout(next, 100));
+    expect(said.length).toBe(before + 1);
   });
 
   it('turns away what Zekktris did not sign', async () => {

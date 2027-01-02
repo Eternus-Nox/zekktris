@@ -1,3 +1,4 @@
+import type { Json } from '../json';
 import type { Row } from '../side';
 import type { Story } from '../twin';
 import type { Person, Town, World } from '../world';
@@ -6,6 +7,7 @@ import { someone } from './small-changes-of-servers';
 import { everybody } from './what-guardians-see';
 
 const [MINUTE, HOUR] = [60_000, 3_600_000];
+const MONTH = 30 * 24 * HOUR;
 const [friend, server] = ['/family/requests/friend', '/family/requests/guild'];
 
 /** What a child has asked their guardians for. */
@@ -151,6 +153,57 @@ const letting: Story = {
   },
 };
 
+/** What a guardian or the child itself has blocked for it, and one that has
+ *  blocked the child. */
+const blocked: Story = {
+  name: 'family: a guardian says yes to what is blocked',
+  more(world, town) {
+    open(world, town);
+    const { adam, mona, timo, olga, pam, stan, garden, meadow, lost, family } = town;
+    const { kim, unsaid } = family;
+    const { hall, half, gate, warm } = servers(world);
+    for (const [one, other] of [[kim, adam], [mona, kim], [kim, timo], [timo, kim], [unsaid, pam]] as const) world.add('relationships', { user_id: one.id, target_id: other.id, type: 'blocked', created_at: world.at(-MINUTE) });
+    for (const guild_id of [hall, half, gate, garden, lost]) for (const child of [kim, unsaid]) world.add('child_blocked_guilds', { child_id: child.id, guild_id });
+    world.add('bans', { guild_id: half, user_id: kim.id, moderator_id: stan.id, created_at: world.at(-MINUTE) });
+    world.member(garden, kim);
+    world.add('invites', { code: codeOf(world, 'too late'), guild_id: gate, channel_id: gate, expires_at: world.at(-MINUTE), created_at: world.at(-MINUTE) });
+    for (const child of [kim, unsaid]) {
+      for (const { id } of [adam, mona, timo, olga, pam]) asks(world, child, 'friend', { target_user_id: id });
+      for (const guild_id of [hall, half, garden, meadow, lost, warm]) asks(world, child, 'guild', { guild_id, invite_code: 'gone' });
+      for (const name of ['hall', 'gate', 'too late', 'nowhere']) asks(world, child, 'guild', { invite_code: codeOf(world, name) });
+    }
+    asks(world, kim, 'guild', {});
+  },
+  async tell({ get, post, again, town, world }) {
+    const { pam, stan, family } = town;
+    const { gina, gil, gus, kim, unsaid } = family;
+    const { hall, warm } = servers(world);
+    const all = [...requests(world, kim), ...requests(world, unsaid)];
+    for (const who of [gina, gus]) await get(who, '/family/requests');
+    // The apps from before that send no body. Whatever isn't `true` lifts nothing.
+    const bodies: Json[] = [{}, [], 'x', { unblock: false }, { unblock: null }, { unblock: 'true' }, { unblock: 1 }];
+    for (const body of [undefined, ...bodies]) {
+      for (const id of [requests(world, kim)[0], requests(world, kim)[5]]) await post(gina, `/family/requests/${id}/approve`, body);
+    }
+    for (const who of [stan, pam, gina]) for (const id of all) await post(who, `/family/requests/${id}/approve`);
+    for (const who of [gina, gus, gil]) for (const id of all) {
+      again('friend-request', 'guild-join');
+      await post(who, `/family/requests/${id}/approve`, { unblock: true });
+    }
+    for (const [child, guardian] of [[kim, gil], [unsaid, pam]] as const) {
+      for (const what of ['/guilds', '/users/@me/relationships', '/family/me']) await get(child, what);
+      await get(guardian, '/family/requests');
+      for (const what of ['guilds', 'friends', 'restrictions']) await get(guardian, `/family/children/${child.id}/${what}`);
+    }
+    for (const what of ['/members', '/audit-log']) await get(stan, `/guilds/${hall}${what}`);
+    // Blocked again by the other one: out again.
+    await post(gil, `/family/children/${kim.id}/blocked-guilds`, { guildId: warm! });
+    await get(gina, `/family/children/${kim.id}/guilds`);
+    const [first] = requests(world, kim);
+    await post(gil, `/family/requests/${first}/approve`, { unblock: true }, { shaken: true, fresh: ['friend-request', 'guild-join'] });
+  },
+};
+
 const tooMuch: Story = {
   name: 'family: a child asks for too much',
   more(world, town) {
@@ -173,6 +226,29 @@ const tooMuch: Story = {
     await post(pam, `/family/requests/${second}/approve`);
     for (let n = 0; n < 3; n++) await post(family.unsaid, server, { inviteCode: 'x' });
     await get(someone(world, 'patient'), '/family/requests');
+  },
+};
+
+const tooLate: Story = {
+  name: 'family: what a child asked for more than 30 days ago',
+  more(world, { mona, olga, meadow, family: { unsaid } }) {
+    for (const created_at of [world.at(HOUR - MONTH), world.at(-HOUR - MONTH)]) {
+      asks(world, unsaid, 'friend', { target_user_id: mona.id, created_at });
+      asks(world, unsaid, 'guild', { guild_id: meadow, created_at });
+      for (let n = 0; n < 47; n++) asks(world, unsaid, 'friend', { target_user_id: olga.id, created_at });
+    }
+  },
+  async tell({ get, post, town, world }) {
+    const { pam, mona, family: { unsaid } } = town;
+    const all = requests(world, unsaid);
+    const [toMona, toMeadow] = all;
+    await get(pam, '/family/requests');
+    for (const late of all.slice(49, 51)) for (const answer of ['deny', 'approve']) await post(pam, `/family/requests/${late}/${answer}`);
+    // 49 still wait for an answer.
+    for (let n = 0; n < 2; n++) await post(unsaid, friend, { targetId: mona.id });
+    await post(pam, `/family/requests/${toMona}/approve`);
+    await post(pam, `/family/requests/${toMeadow}/deny`);
+    await get(pam, '/family/requests');
   },
 };
 
@@ -283,4 +359,4 @@ const punished: Story = {
   },
 };
 
-export default [asking, answering, befriending, letting, tooMuch, tooManyYeses, gone, punished] satisfies Story[];
+export default [asking, answering, befriending, letting, blocked, tooMuch, tooLate, tooManyYeses, gone, punished] satisfies Story[];

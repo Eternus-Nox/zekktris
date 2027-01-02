@@ -3,9 +3,10 @@
 
 use crate::app::App;
 use crate::changes::Changes;
-use crate::lists::unless_none;
-use crate::request::LARGEST_BODY;
+use crate::request::{LARGEST_BACKUP, LARGEST_BODY};
 use crate::store::MB;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hyper::Method;
 use hyper::header::CONTENT_TYPE;
 use hyper::http::request::Parts;
@@ -15,9 +16,9 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::task::spawn_blocking;
-use zk_core::db::{Failed, Query, Type};
+use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
-use zk_core::{js, row};
+use zk_core::{js, random, row};
 
 pub struct Uploads {
     pub folder: PathBuf,
@@ -31,6 +32,9 @@ pub struct Uploads {
 impl Uploads {
     /// So many bytes may come with a request (apps/api/src/server.ts).
     pub fn most_in(&self, head: &Parts) -> u64 {
+        if head.uri.path() == "/api/v1/admin/backup/restore" {
+            return LARGEST_BACKUP;
+        }
         let is_form = head.headers.get(CONTENT_TYPE).is_some_and(|kind| kind.as_bytes().starts_with(b"multipart/form-data"));
         if head.method != Method::POST || !is_form {
             return LARGEST_BODY;
@@ -45,15 +49,52 @@ impl Uploads {
     }
 }
 
+/// Nobody can guess it, and that is all it is for.
+pub fn new_key() -> String {
+    URL_SAFE_NO_PAD.encode(random::bytes::<16>())
+}
+
 pub fn is_key(text: &str) -> bool {
     text.len() == 22 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Which file an address of ours leads to, and what stands behind its id.
+pub fn file_in(address: &str) -> Option<(Id, &str)> {
+    let (id, rest) = address.strip_prefix("/cdn/")?.split_once('/')?;
+    Some((Id::parse(id)?, rest))
+}
+
 /// The key in an address: `/cdn/<id>/<key>/<name>`. Older ones have none.
 pub fn key_in(address: &str) -> Option<&str> {
-    let (id, rest) = address.strip_prefix("/cdn/")?.split_once('/')?;
-    let (key, name) = rest.split_once('/')?;
-    (Id::parse(id).is_some() && is_key(key) && !name.is_empty() && !name.contains('/')).then_some(key)
+    let (key, name) = file_in(address)?.1.split_once('/')?;
+    (is_key(key) && !name.is_empty() && !name.contains('/')).then_some(key)
+}
+
+/// A name that leads nowhere else.
+fn is_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains('/') && !is_key(name)
+}
+
+/// Where what is at an address lies, below the folder for uploads.
+pub fn path_at(address: &str) -> Option<(Id, PathBuf)> {
+    let (id, rest) = file_in(address)?;
+    let folder = PathBuf::from(id.to_string());
+    let (folder, name) = match key_in(address) {
+        Some(key) => (folder.join(key), &rest[key.len() + 1..]),
+        None => (folder, rest),
+    };
+    Some((id, folder.join(js::decode_component(name).filter(|name| is_name(name))?)))
+}
+
+pub fn kind_of_picture(name: &str) -> &'static str {
+    let name = name.to_ascii_lowercase();
+    match name.rsplit_once('.').map_or("", |(_, kind)| kind) {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
 }
 
 /// A picture that nobody may need any more.
@@ -67,13 +108,11 @@ struct Picture {
 /// Only what the whole address leads to, so that nobody can have a file deleted
 /// whose number they guess.
 fn picture_at(address: &str) -> Option<Picture> {
-    let (id, rest) = address.strip_prefix("/cdn/")?.split_once('/')?;
-    let id = Id::parse(id)?;
-    let is_name = |name: &String| !matches!(name.as_str(), "" | "." | "..") && !name.contains('/') && !is_key(name);
+    let (id, rest) = file_in(address)?;
     let last = match key_in(address) {
         Some(key) => key.to_owned(),
         None if rest.contains('/') => return None,
-        None => js::decode_component(rest).filter(is_name)?,
+        None => js::decode_component(rest).filter(|name| is_name(name))?,
     };
     Some(Picture { id, place: PathBuf::from(id.to_string()).join(last) })
 }
@@ -127,9 +166,27 @@ pub fn remove(app: &Arc<App>, files: Vec<Id>, pictures: Vec<String>) {
     });
 }
 
-pub async fn delete(app: &App, files: Vec<Id>) {
-    let folder = app.uploads.folder.clone();
-    spawn_blocking(move || files.into_iter().for_each(|id| remove_one(&folder.join(id.to_string())))).await.ok();
+/// Says how many are gone.
+pub async fn delete(app: &App, files: Vec<Id>) -> usize {
+    delete_each(app, files).await.len()
+}
+
+/// Says which are gone.
+pub async fn delete_each(app: &App, files: Vec<Id>) -> Vec<Id> {
+    let (folder, mut all) = (app.uploads.folder.clone(), files.clone());
+    let gone = spawn_blocking(move || {
+        all.retain(|id| remove_one(&folder.join(id.to_string())));
+        all
+    });
+    let gone = gone.await.unwrap_or_default();
+    app.storage.changed(&files).await;
+    gone
+}
+
+/// Which of them something shows.
+pub async fn shown(db: &Connection, files: &[Id]) -> Result<Vec<Id>, Failed> {
+    let shown: Vec<Shown> = db.all(&SHOWN, [(&files, Type::INT8_ARRAY)]).await?;
+    Ok(shown.into_iter().map(|one| one.id).collect())
 }
 
 async fn delete_unused(app: &App, mut pictures: Vec<Picture>) -> Result<(), Failed> {
@@ -142,11 +199,15 @@ async fn delete_unused(app: &App, mut pictures: Vec<Picture>) -> Result<(), Fail
         pictures
     });
     let mut pictures = there.await.unwrap_or_default();
+    if pictures.is_empty() {
+        return Ok(());
+    }
     let ids: Vec<Id> = pictures.iter().map(|p| p.id).collect();
-    let shown: Vec<Shown> = unless_none(&ids, app.searches.all(&SHOWN, [(&ids, Type::INT8_ARRAY)])).await?;
-    pictures.retain(|p| !shown.iter().any(|s| s.id == p.id));
+    let shown = shown(&app.searches.connection().await?, &ids).await?;
+    pictures.retain(|p| !shown.contains(&p.id));
     let remove = move || pictures.iter().for_each(|p| remove_picture(&p.place));
     spawn_blocking(remove).await.ok();
+    app.storage.changed(&ids).await;
     Ok(())
 }
 
@@ -169,14 +230,14 @@ pub fn replaced<const N: usize>(app: &Arc<App>, changes: &Changes, before: [(&st
     }
 }
 
-/// With all that is in it: each file has a folder to itself.
-pub fn remove_one(place: &Path) {
+/// With all that is in it: each file has a folder to itself. Whether it is gone.
+pub fn remove_one(place: &Path) -> bool {
     let removed = if place.is_dir() { fs::remove_dir_all(place) } else { fs::remove_file(place) };
-    if let Err(why) = removed
-        && why.kind() != ErrorKind::NotFound
-    {
+    let left = removed.err().filter(|why| why.kind() != ErrorKind::NotFound);
+    if let Some(why) = &left {
         log!(Warn, "a file was left for the sweep", err = why.kind().to_string());
     }
+    left.is_none()
 }
 
 #[cfg(test)]
@@ -210,6 +271,12 @@ mod tests {
             assert_eq!(most(Method::POST, path, "application/json"), 8, "{path}");
             assert_eq!(most(Method::PATCH, path, FORM), 8, "{path}");
         }
+        for kind in [FORM, "application/json"] {
+            assert_eq!(most(Method::POST, "/admin/backup/restore", kind), 100);
+        }
+        for path in ["/admin/backup", "/admin/backup/restore/", "/admin/backup/restored"] {
+            assert_eq!(most(Method::POST, path, "application/json"), 8, "{path}");
+        }
     }
 
     const KEY: &str = "Aa0_-Aa0_-Aa0_-Aa0_-Aa";
@@ -231,6 +298,16 @@ mod tests {
         let other = ["/cdn/x/a", "/cdn/-1/a", "/cdn/../a", "/cdn/ 1/a", "/CDN/1/a", "https://a.test/cdn/1/a", "/cdn/99999999999999999999/a"];
         for address in odd.iter().map(String::as_str).chain(none).chain(other) {
             assert_eq!(place(address), None, "{address}");
+            assert_eq!(path_at(address), None, "{address}");
+        }
+        for (address, path) in [
+            (format!("/cdn/12/{KEY}/a%20b.png"), format!("12/{KEY}/a b.png")),
+            ("/cdn/012/%C3%BC.png".into(), "12/ü.png".into()),
+        ] {
+            assert_eq!(path_at(&address), Some((Id(12), path.into())), "{address}");
+        }
+        for name in ["..", "%2e%2e", "..%2F..%2Fa", "%zz"] {
+            assert_eq!(path_at(&format!("/cdn/12/{KEY}/{name}")), None, "{name}");
         }
     }
 

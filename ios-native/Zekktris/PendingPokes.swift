@@ -218,7 +218,7 @@ enum PendingPokes {
         return x > y
     }
 
-    /// "just now", "4m", "2h", "3d" — how long ago, for the strip, the bar
+    /// "just now", "4m", "2h", "3d" — how long ago, for Mentions, the bar
     /// and the poke history. Empty when the time can't be read.
     static func ago(_ iso: String, now: Date) -> String {
         guard let then = date(iso) else { return "" }

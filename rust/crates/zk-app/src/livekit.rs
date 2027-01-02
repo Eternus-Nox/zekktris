@@ -4,15 +4,19 @@
 //! Twirp: one POST for each call, JSON both ways
 //! (https://twitchtv.github.io/twirp/docs/spec_v7.html). The messages are those
 //! of livekit_room.proto and livekit_models.proto in
-//! github.com/livekit/protocol, by the rules of
-//! protobuf.dev/programming-guides/json.
+//! github.com/livekit/protocol.
 
+mod said;
+
+pub use said::{Person, Room, Track};
+
+use self::said::{message, read, read_all};
 use crate::keys::Key;
-use crate::outside::{LONGEST_ANSWER, Outside};
+use crate::outside::{LONGEST_ANSWER, Outside, Why};
+use bytes::Bytes;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+use std::fmt;
 use std::ops::Sub;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +28,7 @@ use zk_core::id::Id;
 use zk_core::time::unix_ms;
 
 /// For one call. A healthy one answers in milliseconds, and people wait for it.
-const PATIENCE: Duration = Duration::from_secs(3);
+pub const PATIENCE: Duration = Duration::from_secs(3);
 /// In seconds.
 const TOKEN_GOOD_FOR: u64 = 10 * 60;
 /// 4,000 people in a room, with everything switched on.
@@ -50,6 +54,58 @@ impl Settings {
         let address = s.text("LIVEKIT_HTTP_URL").or_else(|| s.text("LIVEKIT_WS_URL"))?;
         Some(Settings { address, key: s.text("LIVEKIT_API_KEY")?, secret: s.text("LIVEKIT_API_SECRET")? })
     }
+
+    /// Somebody could find it out by trying.
+    pub fn has_a_short_secret(&self) -> bool {
+        self.secret.len() < 32
+    }
+}
+
+/// What is set here, for whoever runs the server to look at.
+pub struct Setup {
+    pub has_key: bool,
+    /// Where the apps connect to.
+    pub for_apps: Option<String>,
+    /// Where we do.
+    pub for_us: Option<ForUs>,
+}
+
+pub struct ForUs {
+    /// Without a password. `None`: it can't be read.
+    pub address: Option<String>,
+    /// Why nobody can be asked there.
+    pub problem: Option<&'static str>,
+}
+
+impl Setup {
+    pub fn read(s: &zk_core::settings::Settings<impl Fn(&str) -> Option<String>>, public_url: &str) -> Setup {
+        let address = s.text("LIVEKIT_HTTP_URL").or_else(|| s.text("LIVEKIT_WS_URL").map(|address| as_http(&address)));
+        Setup {
+            has_key: s.text("LIVEKIT_API_KEY").is_some() && s.text("LIVEKIT_API_SECRET").is_some(),
+            for_apps: for_apps(s, public_url),
+            for_us: address.map(|address| ForUs { address: without_secrets(&address), problem: calls_at(&address).err() }),
+        }
+    }
+}
+
+fn without_secrets(address: &str) -> Option<String> {
+    let mut url = Url::parse(address).ok()?;
+    // An error: there can't be any.
+    url.set_username("").ok();
+    url.set_password(None).ok();
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.as_str().strip_suffix('/').unwrap_or(url.as_str()).to_owned())
+}
+
+/// Without an address of its own LiveKit is behind ours.
+fn for_apps(s: &zk_core::settings::Settings<impl Fn(&str) -> Option<String>>, public_url: &str) -> Option<String> {
+    let behind_ours = || {
+        let ours = Url::parse(public_url).ok()?;
+        let scheme = if ours.scheme() == "https" { "wss" } else { "ws" };
+        Some(format!("{scheme}://{}/livekit", &ours[Position::BeforeHost..Position::AfterPort]))
+    };
+    s.text("LIVEKIT_WS_URL").or_else(behind_ours)
 }
 
 /// What lets the apps into its rooms.
@@ -62,15 +118,9 @@ pub struct Passes {
 
 impl Passes {
     /// `None` where voice isn't set up: then one is seen in a call, and nothing
-    /// is heard. Without an address of its own LiveKit is behind ours.
+    /// is heard.
     pub fn read(s: &zk_core::settings::Settings<impl Fn(&str) -> Option<String>>, public_url: &str) -> Option<Passes> {
-        let behind_ours = || {
-            let ours = Url::parse(public_url).ok()?;
-            let scheme = if ours.scheme() == "https" { "wss" } else { "ws" };
-            Some(format!("{scheme}://{}/livekit", &ours[Position::BeforeHost..Position::AfterPort]))
-        };
-        let address = s.text("LIVEKIT_WS_URL").or_else(behind_ours)?;
-        Some(Passes { address, issuer: s.text("LIVEKIT_API_KEY")?, key: Key::hs256(&s.text("LIVEKIT_API_SECRET")?) })
+        Some(Passes { address: for_apps(s, public_url)?, issuer: s.text("LIVEKIT_API_KEY")?, key: Key::hs256(&s.text("LIVEKIT_API_SECRET")?) })
     }
 
     /// For whoever is to come in. Good for [`PASS`], and nobody can take it back.
@@ -134,111 +184,101 @@ impl Sub for Sources {
     }
 }
 
-/// What is zero or empty may be missing. LiveKit writes the names of the .proto
-/// files; the JSON rules have others, and want a reader to take both.
-#[derive(Deserialize)]
-struct Rooms {
-    #[serde(default)]
-    rooms: Option<Vec<Named>>,
+/// Why it didn't do that, or what it said is of no use.
+#[derive(Debug, PartialEq)]
+pub enum Failed {
+    /// It said no, or whatever is in front of it. Only LiveKit itself has codes.
+    Refused { status: u16, code: String, why: String },
+    NoAnswer(Why),
+    /// Something else is there.
+    NotLiveKit,
+    /// One of its fields.
+    Unreadable(&'static str),
 }
 
-#[derive(Deserialize)]
-struct Named {
-    #[serde(default)]
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct Room {
-    #[serde(default)]
-    participants: Option<Vec<Participant>>,
-}
-
-#[derive(Deserialize)]
-struct Participant {
-    #[serde(default)]
-    identity: String,
-    #[serde(default)]
-    permission: Option<May>,
-}
-
-#[derive(Deserialize)]
-struct May {
-    #[serde(default, alias = "canPublish")]
-    can_publish: Option<bool>,
-    #[serde(default, alias = "canPublishSources")]
-    can_publish_sources: Option<Vec<Value>>,
-}
-
-impl May {
-    fn sources(&self) -> Sources {
-        let named = self.can_publish_sources.as_deref().unwrap_or_default();
-        match self.can_publish {
-            Some(true) if named.is_empty() => Sources::ALL,
-            Some(true) => named.iter().fold(Sources::NONE, |all, name| {
-                let known = NAMES.iter().position(|n| name == n).map(|i| Sources(1 << i));
-                all.and(known.unwrap_or(Sources::OTHER))
-            }),
-            _ => Sources::NONE,
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Failed::Refused { why, .. } => f.write_str(why),
+            Failed::NoAnswer(why) => f.write_str(why.as_str()),
+            Failed::NotLiveKit => f.write_str("what answered there isn't LiveKit's API"),
+            Failed::Unreadable(field) => write!(f, "LiveKit sent an unreadable {field}"),
         }
     }
 }
 
+// ── Asking ──────────────────────────────────────────────────────────────────
+
 impl LiveKit {
     pub fn new(settings: Settings, outside: Arc<Outside>) -> Option<LiveKit> {
-        let Some(calls) = calls_at(&settings.address) else {
-            log!(Warn, "LiveKit's address isn't one: nobody can be taken out of a call");
-            return None;
-        };
-        Some(LiveKit { calls, key: Key::hs256(&settings.secret), issuer: settings.key, outside })
+        match calls_at(&settings.address) {
+            Ok(calls) => Some(LiveKit { calls, key: Key::hs256(&settings.secret), issuer: settings.key, outside }),
+            Err(why) => {
+                log!(Warn, "LiveKit's address isn't one: nobody can be taken out of a call", err = why);
+                None
+            }
+        }
     }
 
     /// An error too if they weren't in it any more.
-    pub async fn remove(&self, room: &str, who: Id) -> Result<(), String> {
+    pub async fn remove(&self, room: &str, who: Id) -> Result<(), Failed> {
         self.tell("RemoveParticipant", room, &json!({ "room": room, "identity": who })).await
     }
 
-    /// Those with somebody in them. An empty one stays for a moment.
-    pub async fn rooms(&self) -> Result<Vec<String>, String> {
-        let there: Rooms = self.call("ListRooms", json!({ "roomList": true }), &json!({}), LONGEST_LIST).await?;
-        Ok(there.rooms.unwrap_or_default().into_iter().map(|room| room.name).collect())
+    pub async fn rooms(&self, patience: Duration) -> Result<Vec<Room>, Failed> {
+        let answer = self.call("ListRooms", json!({ "roomList": true }), &json!({}), LONGEST_LIST, patience).await?;
+        read_all(&message(&answer)?, "rooms", Room::read)
+    }
+
+    pub async fn people(&self, room: &str) -> Result<Vec<Person>, Failed> {
+        let answer = self.call("ListParticipants", running(room), &json!({ "room": room }), LONGEST_LIST, PATIENCE).await?;
+        read_all(&message(&answer)?, "participants", Person::read)
     }
 
     /// Who is in a room, and what they may send.
-    pub async fn who_is_in(&self, room: &str) -> Result<Vec<(Id, Sources)>, String> {
-        let there: Room = self.call("ListParticipants", running(room), &json!({ "room": room }), LONGEST_LIST).await?;
-        let there = there.participants.unwrap_or_default();
-        Ok(there.iter().filter_map(|p| Some((Id::parse(&p.identity)?, p.permission.as_ref().map_or(Sources::NONE, May::sources)))).collect())
+    pub async fn who_is_in(&self, room: &str) -> Result<Vec<(Id, Sources)>, Failed> {
+        Ok(self.people(room).await?.iter().filter_map(|p| Some((Id::parse(&p.identity)?, p.sources))).collect())
+    }
+
+    /// Whether somebody is in a room, or in none. That they aren't has to come
+    /// from LiveKit itself: a 404 can be from anyone.
+    pub async fn has(&self, room: &str, who: Id) -> Result<bool, Failed> {
+        match self.tell("GetParticipant", room, &json!({ "room": room, "identity": who })).await {
+            Ok(()) => Ok(true),
+            Err(Failed::Refused { code, .. }) if code == "not_found" => Ok(false),
+            Err(why) => Err(why),
+        }
     }
 
     /// From now on that is all they may send.
-    pub async fn may_send(&self, room: &str, who: Id, sources: Sources) -> Result<(), String> {
+    pub async fn may_send(&self, room: &str, who: Id, sources: Sources) -> Result<(), Failed> {
         self.tell("UpdateParticipant", room, &json!({ "room": room, "identity": who, "permission": sources.as_permission(str::to_owned) })).await
     }
 
-    async fn tell(&self, method: &str, room: &str, request: &Value) -> Result<(), String> {
-        self.call::<Map<String, Value>>(method, running(room), request, LONGEST_ANSWER).await.map(|_| ())
+    async fn tell(&self, method: &str, room: &str, request: &Value) -> Result<(), Failed> {
+        let answer = self.call(method, running(room), request, LONGEST_ANSWER, PATIENCE).await?;
+        message(&answer).map(|_| ())
     }
 
-    async fn call<T: DeserializeOwned>(&self, method: &str, grant: Value, request: &Value, longest: usize) -> Result<T, String> {
-        let to = self.calls.join(method).map_err(|e| e.to_string())?;
+    async fn call(&self, method: &str, grant: Value, request: &Value, longest: usize, patience: Duration) -> Result<Bytes, Failed> {
+        let to = self.calls.join(method).expect("a name");
         let now = unix_ms() / 1000;
         let claims = json!({ "video": grant, "iss": self.issuer, "nbf": now, "exp": now + TOKEN_GOOD_FOR });
         let token = self.key.sign(json!({ "typ": "JWT" }), &claims);
         let headers = [(AUTHORIZATION, &*format!("Bearer {token}")), (CONTENT_TYPE, "application/json")];
-        let answer = self.outside.post_to_ours(&to, &headers, request.to_string().into(), longest, PATIENCE).await.map_err(|why| why.as_str())?;
+        let answer = self.outside.post_to_ours(&to, &headers, request.to_string().into(), longest, patience).await.map_err(Failed::NoAnswer)?;
         if answer.status.is_success() {
-            return serde_json::from_slice(&answer.body).map_err(|_| "what answered there isn't LiveKit's API".into());
+            return answer.body.map_err(Failed::NoAnswer);
         }
         // Plain text comes from LiveKit when it refuses a token, which it
         // quotes, and from a proxy that can't reach it.
-        let said: Option<Map<String, Value>> = serde_json::from_slice(&answer.body).ok();
-        let why = match &said {
-            Some(said) => said.get("msg").and_then(Value::as_str).unwrap_or_default().to_owned(),
-            None => String::from_utf8_lossy(&answer.body).into_owned(),
+        let (status, body) = (answer.status.as_u16(), answer.body.unwrap_or_default());
+        let (code, why) = match message(&body) {
+            Ok(said) => ["code", "msg"].map(|field| read(&said, field).ok().flatten().unwrap_or_default()).into(),
+            Err(_) => (String::new(), String::from_utf8_lossy(&body).into_owned()),
         };
         let why: String = why.replace(&token, "<token>").trim().chars().take(200).collect();
-        Err(if why.is_empty() { format!("HTTP {}", answer.status.as_u16()) } else { why })
+        Err(Failed::Refused { status, code, why: if why.is_empty() { format!("HTTP {status}") } else { why } })
     }
 }
 
@@ -246,13 +286,24 @@ fn running(room: &str) -> Value {
     json!({ "roomAdmin": true, "room": room })
 }
 
-fn calls_at(address: &str) -> Option<Url> {
-    let http = match address.get(..2) {
+/// Where its API is. An error says what is wrong with the address, like Node.
+fn calls_at(address: &str) -> Result<Url, &'static str> {
+    let calls = Url::parse(&as_http(address)).and_then(|url| url.join("/twirp/livekit.RoomService/")).map_err(|_| "Invalid URL")?;
+    if !calls.username().is_empty() || calls.password().is_some() {
+        return Err("LiveKit's address must not contain a user name or password");
+    }
+    if !["http", "https"].contains(&calls.scheme()) {
+        return Err("fetch failed (unknown scheme)");
+    }
+    Ok(calls)
+}
+
+/// Where the apps connect to will do as well.
+fn as_http(address: &str) -> String {
+    match address.get(..2) {
         Some(ws) if ws.eq_ignore_ascii_case("ws") => format!("http{}", &address[2..]),
         _ => address.to_owned(),
-    };
-    let calls = Url::parse(&http).ok()?.join("/twirp/livekit.RoomService/").ok()?;
-    ["http", "https"].contains(&calls.scheme()).then_some(calls)
+    }
 }
 
 /// The same with each of these, several at a time.
@@ -295,8 +346,12 @@ mod tests {
         ] {
             assert_eq!(calls_at(address).unwrap().as_str(), calls, "{address}");
         }
-        for address in ["livekit:7880", "livekit", "", "ws", "ftp://livekit", "é"] {
-            assert!(calls_at(address).is_none(), "{address}");
+        for address in ["livekit:7880", "livekit", "", "ws", "é", "http://livekit:port"] {
+            assert_eq!(calls_at(address), Err("Invalid URL"), "{address}");
+        }
+        assert_eq!(calls_at("ftp://livekit"), Err("fetch failed (unknown scheme)"));
+        for address in ["http://a@livekit", "wss://:b@livekit"] {
+            assert!(calls_at(address).unwrap_err().ends_with("a user name or password"), "{address}");
         }
         assert_eq!((room(Some(Id(1)), Id(2)), room(None, Id(2))), ("g1-c2".into(), "dm-c2".into()));
     }
@@ -331,7 +386,7 @@ mod tests {
 
     /// What someone says who is asked, and what we make of it.
     async fn told(says: &str) -> (String, Result<(), String>) {
-        asked(says, async |livekit| livekit.remove("g1-c2", Id(7)).await).await
+        asked(says, async |livekit| livekit.remove("g1-c2", Id(7)).await.map_err(|why| why.to_string())).await
     }
 
     async fn asked<T>(says: &str, ask: impl AsyncFnOnce(LiveKit) -> T) -> (String, T) {
@@ -371,6 +426,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn says_that_somebody_is_not_there_only_when_livekit_does() {
+        let has = async |says: &str| asked(says, async |livekit| livekit.has("g1-c2", Id(7)).await).await;
+        let (request, there) = has(r#"200 {"sid":"PA_x","identity":"7"}"#).await;
+        assert_eq!(there, Ok(true));
+        assert!(request.starts_with("POST /twirp/livekit.RoomService/GetParticipant HTTP/1.1\r\n"), "{request}");
+        assert!(request.ends_with("\r\n\r\n{\"identity\":\"7\",\"room\":\"g1-c2\"}"), "{request}");
+        assert_eq!(has(r#"404 {"code":"not_found","msg":"no such person"}"#).await.1, Ok(false));
+        for other in ["404 not found", r#"404 {"code":"bad_route","msg":"not_found"}"#, r#"503 {"code":"unavailable"}"#, "200 <html>"] {
+            assert!(has(other).await.1.is_err(), "{other}");
+        }
+    }
+
+    #[tokio::test]
     async fn asks_who_is_there() {
         let who = async |says: &str| asked(says, async |livekit| livekit.who_is_in("g1-c2").await).await;
         let (request, there) = who(r#"200 {"participants":[{"sid":"PA_x","identity":"7","state":"ACTIVE","joined_at":"17",
@@ -379,8 +447,11 @@ mod tests {
         assert!(request.starts_with("POST /twirp/livekit.RoomService/ListParticipants HTTP/1.1\r\n"), "{request}");
         assert!(request.ends_with("\r\n\r\n{\"room\":\"g1-c2\"}"), "{request}");
         assert_eq!(who("200 {}").await.1, Ok(vec![]));
-        assert!(who("200 nonsense").await.1.is_err());
-        let rooms = async |says: &str| asked(says, async |livekit| livekit.rooms().await).await;
+        assert_eq!(who("200 nonsense").await.1, Err(Failed::NotLiveKit));
+        let rooms = async |says: &str| {
+            let (request, there) = asked(says, async |livekit| livekit.rooms(PATIENCE).await).await;
+            (request, there.map(|there| there.into_iter().map(|room| room.name).collect::<Vec<_>>()))
+        };
         let (request, there) = rooms(r#"200 {"rooms":[{"sid":"RM_x","name":"g1-c2","num_participants":2},{"name":"dm-c3"}]}"#).await;
         assert_eq!(there, Ok(vec!["g1-c2".to_owned(), "dm-c3".to_owned()]));
         assert!(request.starts_with("POST /twirp/livekit.RoomService/ListRooms HTTP/1.1\r\n"), "{request}");
@@ -392,22 +463,6 @@ mod tests {
         let many: Vec<String> = (1..=2000).map(|id| format!(r#"{{"identity":"{id}"}}"#)).collect();
         let (_, there) = who(&format!(r#"200 {{"participants":[{}]}}"#, many.join(","))).await;
         assert_eq!(there.unwrap().len(), 2000);
-    }
-
-    /// LiveKit leaves out what is zero or empty, and one that is newer than we
-    /// may know more sources.
-    #[test]
-    fn reads_who_may_send_what() {
-        let sources = |json: &str| serde_json::from_str::<May>(json).unwrap().sources();
-        assert_eq!(sources("{}"), Sources::NONE);
-        assert_eq!(sources(r#"{"can_subscribe":true,"can_publish":true}"#), Sources::ALL);
-        assert_eq!(sources(r#"{"canPublish":true,"canPublishSources":["MICROPHONE"]}"#), Sources::MICROPHONE);
-        assert_eq!(sources(r#"{"can_publish":false,"can_publish_sources":["CAMERA"]}"#), Sources::NONE);
-        assert_eq!(sources(r#"{"can_publish":true,"can_publish_sources":null}"#), Sources::ALL);
-        let all = r#"{"can_publish":true,"can_publish_sources":["SCREEN_SHARE_AUDIO","CAMERA","SCREEN_SHARE","MICROPHONE"]}"#;
-        assert_eq!(sources(all), Sources::ALL);
-        let more = sources(r#"{"can_publish":true,"can_publish_sources":["MICROPHONE",7]}"#);
-        assert!(Sources::MICROPHONE.within(more) && !more.within(Sources::ALL));
     }
 
     #[test]
@@ -425,8 +480,8 @@ mod tests {
         let outside = Arc::new(Outside::new(None));
         assert!(LiveKit::new(settings("livekit:7880"), outside.clone()).is_none());
         let gone = LiveKit::new(settings("http://127.0.0.1:9"), outside.clone()).unwrap();
-        assert_eq!(gone.remove("x", Id(1)).await, Err("not an address to ask".into()));
+        assert_eq!(gone.remove("x", Id(1)).await, Err(Failed::NoAnswer(Why::NotAllowed)));
         let gone = LiveKit::new(settings("http://127.0.0.1:2"), outside).unwrap();
-        assert_eq!(gone.remove("x", Id(1)).await, Err("unreachable".into()));
+        assert_eq!(gone.remove("x", Id(1)).await, Err(Failed::NoAnswer(Why::Refused)));
     }
 }

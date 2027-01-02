@@ -24,6 +24,7 @@ const rules = {
   choice,
   null_choice: choice.nullable(),
   whole: z.number().int().min(1).max(100),
+  as_whole: z.coerce.number().int().min(2).max(100),
   hours: z.number().min(1).max(168),
   positive: z.number().int().positive().max(100),
   int: z.number().int().min(-0x80000000).max(0x7fffffff).positive().nullable().optional(),
@@ -52,6 +53,7 @@ const rules = {
     })
     .pipe(z.array(choice).min(1).max(2)),
   object: z.object({ a: z.string().max(1), b: z.array(z.object({ c: choice })).max(3).optional() }),
+  only: z.object({ a: choice, b: z.object({ c: choice.optional() }).strict().optional() }).strict().refine((v) => v.a !== 'y', 'not y'),
   record: z.record(z.string(), z.unknown()).refine((v) => JSON.stringify(v).length <= 30, 'too large'),
 };
 const any = [
@@ -78,9 +80,11 @@ const more = {
   some: [['x', 'y'], ['x', 'z'], ['x', 'y', 'x']],
   list: [['xx', 'xx'], ['x', 5], ['x', 'x', 5], [null], [['xx']]],
   answers: [['xx', 'xx'], ['xx'], ['x', 5], ['x', 'xx', 5], [null]],
+  as_whole: ['7', ' 7 ', '0x10', '1e2', '101', '7.5', 'x', [7], ['7'], [[[7]]], [true], [null], [7, 7], [{}]],
   hours: [168, 168.5, 0.999, 1.0001],
   list_or: [['x', 'y'], ['x', 'z'], ['x', 'y', 'x']],
   object: [{ a: 'x' }, { a: 'xx', b: [{ c: 'x' }, { c: 'z' }, 5] }, { a: 'x', b: [{}, {}, {}, {}] }, { b: null }, { a: 'x', z: 1 }],
+  only: [{ a: 'x', b: { c: 'y' } }, { a: 'x', b: {} }, { a: 'y', b: null }, { a: 'z', q: 1, b: { c: 5, 2: 1, 1: 2, 'r"': 3 } }, { q: 1, a: 'x', p: 2, b: {}, o: 3 }, { a: 'y' }, { a: 'y', q: 1 }, JSON.parse('{"a":"x","__proto__":1}')],
   record: [{ b: 1, a: { z: 1 }, 5: 1, 3: 1 }, { a: 'x'.repeat(50) }, JSON.parse('{"__proto__":{"a":1},"b":2}'), { '': null }],
 };
 const say = (schema, value) => {

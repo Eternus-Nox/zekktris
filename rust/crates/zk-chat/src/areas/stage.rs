@@ -13,7 +13,7 @@ use crate::request::{Answer, Cx, With, nothing, ok};
 use crate::rights::{CONNECT, MANAGE_CHANNELS, Place, Rights, VIEW_CHANNEL, any_place, must_be_free_to_join};
 use crate::routes::{Route, routes};
 use crate::rules::{flag, or_null, text};
-use crate::signin::{SignIn, must_still_be, person, sign_in};
+use crate::signin::{Caller, account, caller};
 use crate::speaking::left_to_one;
 use serde::Serialize;
 use tokio::try_join;
@@ -21,14 +21,14 @@ use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
 use zk_core::js::{len16, trim};
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/channels/:channelId/stage" => person(show),
-    POST "/api/v1/channels/:channelId/stage/join" => sign_in(join),
-    POST "/api/v1/channels/:channelId/stage/leave" => person(leave),
-    POST "/api/v1/channels/:channelId/stage/hand" => person(raise_hand),
-    DELETE "/api/v1/channels/:channelId/stage/hand" => person(lower_hand),
-    POST "/api/v1/channels/:channelId/stage/speakers" => person(let_speak),
-    PATCH "/api/v1/channels/:channelId/stage/topic" => person(set_topic),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/channels/:channelId/stage" => account(show),
+    POST "/api/v1/channels/:channelId/stage/join" => caller(join),
+    POST "/api/v1/channels/:channelId/stage/leave" => account(leave),
+    POST "/api/v1/channels/:channelId/stage/hand" => account(raise_hand),
+    DELETE "/api/v1/channels/:channelId/stage/hand" => account(lower_hand),
+    POST "/api/v1/channels/:channelId/stage/speakers" => account(let_speak),
+    PATCH "/api/v1/channels/:channelId/stage/topic" => account(set_topic),
 ];
 
 #[derive(Serialize)]
@@ -74,8 +74,8 @@ struct Joined<'a> {
 
 /// The apps come in again to get a pass that fits, when somebody has let them
 /// speak or listen: they are where they were, and only the pass is new.
-pub async fn join(cx: &Cx, sign_in: SignIn) -> Answer {
-    let (id, me) = (cx.path_id("channelId")?, sign_in.who);
+pub async fn join(cx: &Cx, caller: Caller) -> Answer {
+    let (id, me) = (cx.path_id("channelId")?, caller.who);
     let (app, db) = (cx.app(), cx.db.connection().await?);
     let (rights, guild) = must_be_let_in(&db, id, me).await?;
     must_not_be_kept_out(&db, me).await?;
@@ -84,7 +84,7 @@ pub async fn join(cx: &Cx, sign_in: SignIn) -> Answer {
     let hosts = rights.may(MANAGE_CHANNELS) && left_to_one(&db, me, Sources::ALL).await? != Sources::NONE;
     let participant = sit_down(&db, id, me, hosts).await?;
     show_stage(cx, &db, id, Some(guild)).await?;
-    stays_only_if(&app, &db, (id, Some(guild)), me, may_be_there(&db, id, &sign_in).await).await?;
+    stays_only_if(&app, &db, (id, Some(guild)), me, may_be_there(&db, id, &caller).await).await?;
     let sources = if participant.is_speaker { left_to_one(&db, me, Sources::ALL).await? } else { Sources::NONE };
     ok(&Joined { participant: &participant, pass: pass(cx, Some(guild), id, me, sources) })
 }
@@ -99,8 +99,8 @@ async fn must_be_let_in(db: &Connection, id: Id, me: Id) -> Result<(Rights, Id),
     Ok((rights, guild))
 }
 
-async fn may_be_there(db: &Connection, id: Id, me: &SignIn) -> Result<(), Refusal> {
-    must_still_be(db, me).await?;
+async fn may_be_there(db: &Connection, id: Id, me: &Caller) -> Result<(), Refusal> {
+    me.must_still_be(db).await?;
     must_be_let_in(db, id, me.who).await.map(|_| ())
 }
 
@@ -208,7 +208,7 @@ pub(super) async fn let_speak(cx: &Cx, me: Id) -> Answer {
     if let Some(livekit) = &cx.livekit
         && let Err(why) = livekit.may_send(&room(Some(guild), id), who, sources).await
     {
-        log!(Warn, "telling LiveKit who speaks on a stage failed", userId = who, channelId = id, err = why);
+        log!(Warn, "telling LiveKit who speaks on a stage failed", userId = who, channelId = id, err = why.to_string());
     }
     show_stage(cx, &cx.db.connection().await?, id, Some(guild)).await?;
     ok(&With("participant", &there))

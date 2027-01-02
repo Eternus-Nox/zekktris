@@ -17,10 +17,10 @@ import { errors, AppError } from '../errors';
 import { log } from '../log';
 import { requireAuth, requireUserId } from '../auth/middleware';
 import { validate } from '../lib/validate';
-import { isSnowflake } from '@zekktris/shared/snowflake';
 import { parseFormBody } from '../middleware/multipartCompat';
 import { RateLimiter } from '../lib/rateLimit';
 import { boundedArray } from '../lib/boundedArray';
+import { storedImageUrl } from '../lib/mediaProxyUrl';
 import {
   snowflakeSchema,
   guildNameSchema,
@@ -33,6 +33,7 @@ import {
   bioSchema,
   cdnPathOrNullSchema,
   timeSchema,
+  int32,
 } from '../lib/validation';
 import {
   toGuild,
@@ -222,99 +223,6 @@ guildsRouter.get(
   },
 );
 
-const backupImageSchema = z.object({
-  // ~20 MB decoded ceiling; icons/banners are far smaller in practice.
-  dataBase64: z.string().max(28_000_000),
-  contentType: z.string().max(100),
-  filename: z.string().max(300),
-});
-const numericBigintString = z.string().refine(isSnowflake, 'expected a numeric string');
-/** What an integer column holds. */
-const int32 = () => z.number().int().min(-0x80000000).max(0x7fffffff);
-const keyString = z.string().min(1).max(40);
-
-const guildBackupSchema = z.object({
-  format: z.literal('zekktris.guild-backup'),
-  version: z.literal(1),
-  exportedAt: z.string().max(64).optional(),
-  sourceGuildId: keyString.optional(),
-  guild: z.object({
-    name: guildNameSchema,
-    description: z.string().max(4000).nullable(),
-    afkTimeoutSeconds: z.number().int().min(0).max(86_400),
-    welcomeMessageEnabled: z.boolean(),
-    welcomeMessageTemplate: z.string().max(4000).nullable(),
-    rulesContent: z.string().max(20_000).nullable(),
-    systemChannelKey: keyString.nullable(),
-    afkChannelKey: keyString.nullable(),
-    welcomeChannelKey: keyString.nullable(),
-  }),
-  roles: z
-    .array(
-      z.object({
-        key: keyString,
-        isEveryone: z.boolean(),
-        name: z.string().min(1).max(100),
-        color: colorSchema,
-        position: int32(),
-        permissions: numericBigintString,
-        hoist: z.boolean(),
-        mentionable: z.boolean(),
-        selfAssignable: z.boolean(),
-        description: z.string().max(4000).nullable(),
-      }),
-    )
-    .max(1000),
-  channels: z
-    .array(
-      z.object({
-        key: keyString,
-        type: z.enum([
-          'guild_text',
-          'guild_category',
-          'guild_voice',
-          'guild_stage',
-          'guild_forum',
-          'guild_link',
-        ]),
-        name: z.string().max(200).nullable(),
-        topic: z.string().max(4000).nullable(),
-        position: int32(),
-        nsfw: z.boolean(),
-        rateLimitPerUser: z.number().int().min(0).max(86_400),
-        // Mirror the http(s)-scheme validation the normal channel
-        // create/patch routes enforce (channels.ts) so an imported backup
-        // can't persist an arbitrary-scheme linkUrl (e.g. javascript:/data:)
-        // that later reaches the web client's window.open navigation sink.
-        linkUrl: z
-          .string()
-          .trim()
-          .max(2048)
-          .url()
-          .refine((u) => /^https?:\/\//i.test(u), {
-            message: 'Link URL must use http or https',
-          })
-          .nullable(),
-        parentKey: keyString.nullable(),
-      }),
-    )
-    .max(2000),
-  overrides: z
-    .array(
-      z.object({
-        channelKey: keyString,
-        roleKey: keyString,
-        allow: numericBigintString,
-        deny: numericBigintString,
-      }),
-    )
-    .max(20_000),
-  images: z.object({
-    icon: backupImageSchema.nullable(),
-    banner: backupImageSchema.nullable(),
-  }),
-});
-
 /** The create-server flow sends the name the user typed, so that it wins over
  *  the one in the template or backup. */
 const importQuerySchema = z.object({
@@ -325,7 +233,7 @@ const importQuerySchema = z.object({
     .optional(),
 });
 
-guildsRouter.post('/import', validate('query', importQuerySchema), validate('json', guildBackupSchema), async (c) => {
+guildsRouter.post('/import', validate('query', importQuerySchema), validate('json', guildBackup.guildBackupSchema), async (c) => {
   const userId = requireUserId(c);
   const body = c.req.valid('json');
 
@@ -831,7 +739,7 @@ guildsRouter.post(
     const userId = requireUserId(c);
     const guildId = BigInt(c.req.valid('param').guildId);
     const newOwnerId = BigInt(c.req.valid('json').newOwnerId);
-    const { wasTimedOut } = await guilds.transferGuildOwnership(guildId, userId, newOwnerId);
+    const { wasTimedOut, gone } = await guilds.transferGuildOwnership(guildId, userId, newOwnerId);
     // Refresh permission caches. Old owner loses ADMINISTRATOR (derived
     // from ownerId); new owner gains it. Both their cached viewable-
     // channel sets are stale until the gateway refreshes them. The
@@ -842,6 +750,7 @@ guildsRouter.post(
     if (guild) dispatch.guildUpdate(toGuild(guild), guildId);
     const now = wasTimedOut ? await members.getMemberDetailed(guildId, newOwnerId) : null;
     if (now) dispatch.guildMemberUpdate(toGuildMember(now.member, now.user, now.roleIds), guildId);
+    for (const id of gone) await announceLeave(guildId, id);
     return c.json({ ok: true });
   },
 );
@@ -2398,6 +2307,7 @@ const eventImageSchema = z
   .string()
   .max(2048)
   .refine((url) => url.startsWith('/cdn/') || z.url().safeParse(url).success, 'Invalid URL')
+  .transform(storedImageUrl)
   .nullable();
 
 const createEventSchema = z.object({

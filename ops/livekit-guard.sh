@@ -1237,7 +1237,7 @@ if [[ $MODE == dry ]]; then
     if [[ $OCC_KNOWN == true ]]; then
         say "  calls:      $PARTICIPANTS participant(s) in ${ROOMS:-?} room(s), $RECENT_JOINS join(s) in 10 min; quiet since $( (( S_IDLE_SINCE > 0 )) && date -d "@$S_IDLE_SINCE" +%H:%M || echo '—')"
     else
-        say "  calls:      unknown (needs apps/api/scripts/voice-health.ts answering in the api container)"
+        say "  calls:      unknown (the api's voice-health check did not answer)"
     fi
     say "  WAN:        $WAN${WAN_ADVERTISED:+ (advertised $WAN_ADVERTISED${WAN_CURRENT:+, WAN $WAN_CURRENT})}"
     say "  strikes:    down $S_HARD/$HARD_CHECKS · not-ready $S_SOFT/$SOFT_CHECKS-$SOFT_CHECKS_MAX · path $S_PATH/$PATH_CHECKS (counted as if this were a real check)"

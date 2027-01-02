@@ -6,7 +6,8 @@
 //! same whatever comes of it, and there are limits for the child and for the
 //! address.
 
-use super::links::ASKING;
+use super::link_ran_out;
+use super::links::{ASKING, LINKED};
 use crate::addresses::{Unsent, confirming, kept};
 use crate::app::App;
 use crate::locks::lock;
@@ -94,19 +95,18 @@ pub async fn invite(cx: &Cx, me: Id) -> Answer {
     created(&With("status", &"pending"))
 }
 
-const LINKED: Query = Query {
-    name: "whether a child has asked, or was asked",
-    sql: "SELECT 1 FROM parent_child_links WHERE (parent_id, child_id) IN (($1, $2), ($2, $1)) AND status <> 'revoked'",
-};
 const HOLD: Query = Query { name: "hold an account with this address", sql: "SELECT 1 FROM users WHERE id = $1 AND email = $2 FOR UPDATE" };
 /// One that is over begins anew. One that has begun since we looked is no wish
 /// any more.
 const ASK: Query = Query {
     name: "ask somebody to be a guardian",
-    sql: "
+    sql: concat!(
+        "
 INSERT INTO parent_child_links (parent_id, child_id, status, initiated_by) VALUES ($1, $2, 'pending', 'child')
-ON CONFLICT (parent_id, child_id) DO UPDATE SET status = 'pending', initiated_by = 'child', created_at = $3, accepted_at = NULL, revoked_at = NULL
-WHERE parent_child_links.status = 'revoked'",
+ON CONFLICT (parent_id, child_id) DO UPDATE SET status = 'pending', initiated_by = 'child', created_at = $3, agreed_at = NULL, accepted_at = NULL, revoked_at = NULL
+WHERE parent_child_links.status = 'revoked' OR ",
+        link_ran_out!("parent_child_links")
+    ),
 };
 
 /// It waits for them in their app.

@@ -24,7 +24,7 @@ import { errors, AppError } from '../errors';
 import { writeAudit } from './audit';
 import { assertNotBanned } from './bans';
 import { assertJoinAllowed, refuseOneTooMany } from './raidProtection';
-import { settleIn } from './members';
+import { holdMembership, settleIn } from './members';
 import { seedGuildReadOnJoin } from './readStates';
 import { Permissions, assertGuildPermission } from './permissions';
 import { likeLiteral } from '../lib/text';
@@ -319,7 +319,8 @@ export async function joinPublic(args: {
 
     // Supervision: an unlinked minor (or a guardian-restricted child) can't
     // join servers, and a guardian's per-server block applies here too —
-    // same gates as invite-accept.
+    // same gates as invite-accept, and the same lock.
+    await holdMembership(tx, args.guildId, args.userId);
     const { getEffectiveRestrictions, isGuildBlockedForChild } = await import('./supervision');
     const restr = await getEffectiveRestrictions(args.userId, tx);
     if (restr && !restr.allowJoinGuilds) {

@@ -140,26 +140,40 @@ impl Previews {
         let (fetches, wanted) = (self.0.clone(), link.to_owned());
         self.0.under_way.get(link, || async move { fetches.fetch(wanted, key, until).await }).await.flatten()
     }
+
+    /// As the page is now, whatever was kept of it. For whoever runs this.
+    pub async fn anew(&self, link: &str) -> Option<Preview> {
+        self.0.look(link.to_owned(), Instant::now() + PATIENCE).await.flatten()
+    }
 }
 
 impl Fetches {
     async fn fetch(&self, link: String, key: String, until: Instant) -> Option<Preview> {
-        let Ok(_place) = self.places.try_acquire() else {
-            log!(Warn, "no preview of a link, too many are being fetched");
-            return None;
-        };
-        let host = Url::parse(&link).ok().and_then(|url| url.host_str().map(str::to_owned));
-        let preview = self.read(link, until).await.unwrap_or_else(|why| {
-            // Not the whole link: that may be a secret.
-            log!(Info, "no preview of a link", host = host, err = why);
-            None
-        });
+        let preview = self.look(link, until).await?;
         if let Ok(kept) = serde_json::to_string(&preview) {
             let how_long = if preview.is_some() { KEPT } else { KEPT_WITHOUT };
             // It is on its way with that, and nobody has to wait for the answer.
             drop(self.redis.ask(&["SET", &key, &kept, "EX", how_long], PATIENCE_WITH_REDIS));
         }
         preview
+    }
+
+    /// `None`: too many are being fetched, so nobody can say. Why there is no
+    /// preview is only in the log.
+    async fn look(&self, link: String, until: Instant) -> Option<Option<Preview>> {
+        let Ok(_place) = self.places.try_acquire() else {
+            log!(Warn, "embed: no preview of a link, too many are being fetched");
+            return None;
+        };
+        let host = Url::parse(&link).ok().and_then(|url| url.host_str().map(str::to_owned));
+        let why = match self.read(link, until).await {
+            Ok(Some(preview)) => return Some(Some(preview)),
+            Ok(None) => "it says nothing about itself",
+            Err(why) => why,
+        };
+        // Not the whole link: that may be a secret.
+        log!(Info, "embed: no preview of a link", host = host, err = why);
+        Some(None)
     }
 
     async fn read(&self, link: String, until: Instant) -> Result<Option<Preview>, &'static str> {
@@ -217,6 +231,7 @@ mod tests {
         }
         assert!(under_way(0).await, "it waits with the first one");
         assert!(!under_way(AT_ONCE).await);
+        assert_eq!(timeout(Duration::from_millis(1), previews.anew("http://1-1-1-1.test/0")).await, Ok(None), "nor for whoever runs this");
         let began = Instant::now();
         assert_eq!(previews.of("http://1-1-1-1.test/0", false).await, None);
         assert!(began.elapsed() < PATIENCE, "{:?}", began.elapsed());

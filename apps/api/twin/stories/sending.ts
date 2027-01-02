@@ -1,9 +1,10 @@
 /** Sending a message: who may send what where, and who hears of it. */
 import { Permissions as P } from '@zekktris/shared/permissions';
+import { form } from '../form';
 import type { Json } from '../json';
 import { SECRET_OF_BOTS } from '../post-office';
 import type { Answer } from '../side';
-import type { Story, Twin } from '../twin';
+import type { Options, Story, Twin } from '../twin';
 import type { Person, Town, World } from '../world';
 import { inside } from './conversations';
 import { SITE, places, texts, writers } from './writing';
@@ -82,7 +83,9 @@ const previews: Story = {
 
 const wrong: Story = {
   name: 'sending: with something wrong',
-  async tell({ post, again, town: { nick, bea, dms, channels, messages, sticker } }) {
+  async tell(twin) {
+    const { post, again, town: { nick, bea, dms, channels, messages, sticker } } = twin;
+    await decorate(twin);
     const open = to(dms.open);
     const sizes: Json = [null, { width: 3, height: 4, hasThumbnail: true }, {}];
     const [shaken, fresh] = [true, ['dm-send']];
@@ -251,6 +254,51 @@ const slowly: Story = {
   },
 };
 
+/** Files can be on their way for minutes. */
+const late: Story = {
+  name: 'sending: something happens before all of it is there',
+  async tell({ get, post, change, town, world }) {
+    const { nick, nora, mona, otto, bob, stan, channels, dms, garden } = town;
+    const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+    /** One half, what happens then, and the other half. */
+    const slowly = async (who: Person, path: string, { headers, raw }: Options, happens: string) => {
+      const [half, length] = [raw!.length >> 1, raw!.length];
+      const parts = async function* () {
+        yield raw!.subarray(0, half);
+        await pause(1500);
+        yield raw!.subarray(half);
+      };
+      await Promise.all([post(who, path, undefined, { headers, upload: { length, parts } }), pause(700).then(() => change(happens))]);
+    };
+    const json = (body: Json): Options => ({ headers: { 'content-type': 'application/json' }, raw: Buffer.from(JSON.stringify(body)) });
+    const withFile = form({ name: 'payload_json', is: '{"content":"with a file"}' }, { name: 'files[0]', file: 'a.txt', type: 'text/plain', is: 'hello' });
+    const byHand = json({ content: 'a while' });
+    for (const [who, channel, message] of [[nick, channels.general, byHand], [nora, dms.open, withFile], [world.siri(nora), dms.open, withFile]] as const) {
+      await slowly(who, to(channel), message, 'SELECT 1');
+      for (const [table, what] of [['users', 'banned_at'], ['users', 'deleted_at'], ['users', 'muted_at'], ['sessions', 'revoked_at']] as const) {
+        const theirs = `WHERE id = ${table === 'users' ? who.id : who.session}`;
+        await slowly(who, to(channel), message, `UPDATE ${table} SET ${what} = '2026-01-01T00:00:00Z' ${theirs}`);
+        await change(`UPDATE ${table} SET ${what} = NULL ${theirs}`);
+      }
+    }
+    // Still there, but no longer free to write, or to send a file. And not there any more.
+    const without = (right: bigint) => `INSERT INTO permission_overrides (channel_id, target_type, target_id, allow, deny) VALUES (${channels.general}, 'member', ${nick.id}, 0, ${right})
+      ON CONFLICT (channel_id, target_type, target_id) DO UPDATE SET deny = excluded.deny`;
+    await slowly(nick, to(channels.general), withFile, without(P.ATTACH_FILES));
+    await slowly(nick, to(channels.general), byHand, without(P.SEND_MESSAGES));
+    await slowly(otto, to(dms.group), byHand, `DELETE FROM dm_recipients WHERE channel_id = ${dms.group} AND user_id = ${otto.id}`);
+    for (const message of [byHand, withFile]) await slowly(otto, to(channels.general), message, `DELETE FROM guild_members WHERE guild_id = ${garden} AND user_id = ${otto.id}`);
+    await slowly(bob, to(channels.general), byHand, 'SELECT 1');
+    const anotherToken = `UPDATE users SET bot_token_hash = reverse(bot_token_hash) WHERE id = ${bob.id}`;
+    await slowly(bob, to(channels.general), byHand, anotherToken);
+    await change(anotherToken); // and back
+    await slowly(bob, to(channels.general), withFile, `UPDATE users SET banned_at = '2026-01-01T00:00:00Z' WHERE id = (SELECT bot_owner_id FROM users WHERE id = ${bob.id})`);
+    await slowly(stan, '/admin/backup/restore', json({ format: 'zekktris.instance-backup', version: 1, guilds: [] }), `UPDATE sessions SET revoked_at = '2026-01-01T00:00:00Z' WHERE id = ${stan.session}`);
+    await slowly(mona, '/guilds', json({ name: 'A while' }), `UPDATE users SET banned_at = '2026-01-01T00:00:00Z' WHERE id = ${mona.id}`);
+    await get(nora, to(channels.general));
+  },
+};
+
 const read: Story = {
   name: 'sending: timers and read marks',
   more(world, { dms, channels, nick, nora, otto, bea }) {
@@ -401,9 +449,11 @@ export const botsHere = (world: World, { garden, meadow, olga, nick, ban, bob, c
   return bots;
 };
 
+const listening = new WeakMap<World, { [name: string]: Person }>();
+
 const bots: Story = {
   name: 'sending: bots hear of it',
-  more: (world, town) => void botsHere(world, town),
+  more: (world, town) => void listening.set(world, botsHere(world, town)),
   async tell({ post, page, world, town }) {
     const { nick, mona, olga, channels, dms, messages, sticker, thread } = town;
     page(`${SITE}/card`, html('<title>A card</title>'));
@@ -413,7 +463,10 @@ const bots: Story = {
     }
     const others: Body[] = [{ content: `see ${SITE}/card` }, { stickerId: sticker }, { forwardFromMessageId: messages.hello! }, { content: 'yes', replyToId: messages.hello! }, { poll: { question: 'Which "one"?', options: ['a', 'b'], durationHours: 1 } }];
     for (const body of others) await post(nick, to(channels.general), body);
+    // Two that answer each other would never stop: no bot hears of another one.
+    const { first, both, silent } = listening.get(world)!;
+    for (const bot of [first!, both!, silent!]) await post(bot, to(channels.general), { content: `hello <@${nick.id}>, says a bot` });
   },
 };
 
-export default [everywhere, previews, wrong, together, twice, slowly, read, heard, days, bots] satisfies Story[];
+export default [everywhere, previews, wrong, together, twice, slowly, late, read, heard, days, bots] satisfies Story[];

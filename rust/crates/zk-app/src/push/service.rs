@@ -44,7 +44,7 @@ impl Service {
         let request = request.body(Full::new(Bytes::from(body))).map_err(|_| Why::NotAllowed)?;
         let asked = async {
             let answer = self.line(outside).await?.send_request(request).await.map_err(|_| Why::Broken)?;
-            Ok(Answered { status: answer.status(), body: body_of(answer, LONGEST_ANSWER).await.unwrap_or_default() })
+            Ok(Answered { status: answer.status(), body: body_of(answer, LONGEST_ANSWER).await })
         };
         match timeout(PATIENCE, asked).await {
             Ok(answered) => answered,

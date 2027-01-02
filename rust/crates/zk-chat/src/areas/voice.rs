@@ -8,7 +8,7 @@
 mod declining;
 pub mod joining;
 pub mod leaving;
-mod moving;
+pub mod moving;
 mod ringing;
 #[cfg(test)]
 mod tests;
@@ -20,7 +20,7 @@ use crate::request::{Answer, Cx, Reply, just_ok, ok, ok_with};
 use crate::rights::{VIEW_CHANNEL, must_belong, place, places};
 use crate::routes::{Route, routes};
 use crate::rules::flag;
-use crate::signin::{anyone, person, sign_in};
+use crate::signin::{account, anyone, caller};
 use hyper::StatusCode;
 use leaving::{has_hung_up, leave};
 use serde::Serialize;
@@ -30,21 +30,21 @@ use zk_core::db::{Connection, Failed, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/channels/:channelId/voice/states" => person(of_channel),
-    GET "/api/v1/guilds/:guildId/voice/states" => person(of_guild),
-    POST "/api/v1/channels/:channelId/voice/join" => sign_in(joining::join),
-    POST "/api/v1/channels/:channelId/voice/state" => person(set_flags),
-    DELETE "/api/v1/channels/:channelId/voice" => person(hang_up),
-    POST "/api/v1/channels/:channelId/voice/decline" => person(declining::decline),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/channels/:channelId/voice/states" => account(of_channel),
+    GET "/api/v1/guilds/:guildId/voice/states" => account(of_guild),
+    POST "/api/v1/channels/:channelId/voice/join" => caller(joining::join),
+    POST "/api/v1/channels/:channelId/voice/state" => account(set_flags),
+    DELETE "/api/v1/channels/:channelId/voice" => account(hang_up),
+    POST "/api/v1/channels/:channelId/voice/decline" => account(declining::decline),
     POST "/api/v1/call-decline" => anyone(declining::decline_from_a_notification),
-    POST "/api/v1/channels/move" => person(moving::move_somebody),
+    POST "/api/v1/channels/move" => account(moving::move_somebody),
 ];
 
 row! {
     #[derive(Debug, Clone, Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct VoiceState {
+    pub struct VoiceState {
         user_id: Id,
         channel_id: Id,
         guild_id: Option<Id>,

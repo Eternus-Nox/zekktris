@@ -38,6 +38,34 @@ it('a process that has just started holds a worker number, and leads the backgro
   await vi.waitFor(() => expect(cluster.isLeader()).toBe(true));
 });
 
+it('leaves a job to Rust if it is told to, and for as long as somebody there does them', async () => {
+  const left = (...names: string[]) => Promise.all(names.map((name) => cluster.isLeftToRust(name)));
+  redis.call('SET', 'zekktris:cluster:jobs', 'a zk-server');
+  expect(await left('polls', 'pets')).toEqual([false, false]);
+  const { env } = await import('../src/env');
+  env.RUST_JOBS = ['polls', 'events'];
+  expect(await left('polls', 'pets', 'poll')).toEqual([true, false, false]);
+  env.RUST_JOBS = ['all'];
+  expect(await left('polls', 'pets')).toEqual([true, true]);
+  redis.call('DEL', 'zekktris:cluster:jobs');
+  expect(await left('polls', 'pets')).toEqual([false, false]);
+  env.RUST_JOBS = [];
+});
+
+it('leaves all jobs to a Rust that answers everything, unless something else is said', async () => {
+  const named = async (RUST_AREAS: string, RUST_JOBS: string) => {
+    vi.stubEnv('RUST_AREAS', RUST_AREAS);
+    vi.stubEnv('RUST_JOBS', RUST_JOBS);
+    vi.resetModules();
+    return (await import('../src/env')).env.RUST_JOBS;
+  };
+  expect(await named('all', '')).toEqual(['all']);
+  expect(await named('all', 'none')).toEqual(['none']);
+  expect(await named('all', 'polls, pets')).toEqual(['polls', 'pets']);
+  expect(await named('messages', '')).toEqual([]);
+  expect(await named('', '')).toEqual([]);
+});
+
 it('takes its number again when Redis has come back empty', async () => {
   const key = slots()[0]![0]!;
   redis.call('DEL', key);

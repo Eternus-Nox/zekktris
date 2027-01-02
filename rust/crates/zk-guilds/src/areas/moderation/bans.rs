@@ -3,14 +3,15 @@
 use super::server_for;
 use crate::areas::servers::members::whom;
 use crate::audit::Deed;
+use crate::joining::bots_in;
 use crate::lists::distinct;
-use crate::locks::lock;
+use crate::locks::lock_membership;
 use crate::people::{PublicUser, must_exist, people};
 use crate::refusal::{Refusal, bad_request, not_found};
 use crate::request::{Answer, Cx, just_ok, ok_with};
 use crate::rights::{BAN_MEMBERS, in_server, must_outrank_even_outside};
 use crate::rules::text;
-use crate::servers::{left, remove};
+use crate::servers::{all_left, remove};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -72,15 +73,6 @@ INSERT INTO bans (guild_id, user_id, moderator_id, reason) VALUES ($1, $2, $3, $
 ON CONFLICT (guild_id, user_id) DO UPDATE SET moderator_id = excluded.moderator_id, reason = excluded.reason, created_at = $5",
 };
 
-row! {
-    struct Bot { id: Id }
-}
-
-const THEIR_BOTS: Query = Query {
-    name: "their bots in a server",
-    sql: "SELECT u.id FROM guild_members m JOIN users u ON u.id = m.user_id WHERE m.guild_id = $1 AND u.bot_owner_id = $2 ORDER BY u.id",
-};
-
 /// With the bots that belong to them: what those hear in here goes to them.
 /// Whoever has left can be banned, too, or was never here.
 pub async fn ban_them(cx: &Cx, db: &Connection, me: Id, guild: Id, who: Id, reason: Option<&str>) -> Result<(), Refusal> {
@@ -90,13 +82,14 @@ pub async fn ban_them(cx: &Cx, db: &Connection, me: Id, guild: Id, who: Id, reas
 
     let tx = cx.db.begin().await?;
     // Whoever lets them in at this moment would miss the ban.
-    lock(&tx, &format!("member:{guild}"), who).await?;
+    lock_membership(&tx, guild, who).await?;
     remove(&tx, guild, who).await?;
-    let bots: Vec<Bot> = tx.all(&THEIR_BOTS, [(&guild, Type::INT8), (&who, Type::INT8)]).await?;
-    for Bot { id } in &bots {
-        remove(&tx, guild, *id).await?;
-        let kick = Deed { guild, by: Some(me), what: "member.kick", to: ("member", Some(*id)), changes: Value::Null };
+    let mut gone = vec![who];
+    for bot in bots_in(&tx, guild, who).await? {
+        remove(&tx, guild, bot).await?;
+        let kick = Deed { guild, by: Some(me), what: "member.kick", to: ("member", Some(bot)), changes: Value::Null };
         kick.because(cx, &tx, Some("Its owner was banned")).await?;
+        gone.push(bot);
     }
     let ban = [
         (&guild as _, Type::INT8),
@@ -108,11 +101,7 @@ pub async fn ban_them(cx: &Cx, db: &Connection, me: Id, guild: Id, who: Id, reas
     tx.run(&BAN, ban).await?;
     Deed { guild, by: Some(me), what: "ban.add", to: ("member", Some(who)), changes: Value::Null }.because(cx, &tx, reason).await?;
     tx.commit().await?;
-    let mut told = left(&cx.app(), db, guild, who).await;
-    for Bot { id } in bots {
-        told = told.and(left(&cx.app(), db, guild, id).await);
-    }
-    Ok(told?)
+    Ok(all_left(&cx.app(), db, guild, &gone).await?)
 }
 
 const UNBAN: Query = Query { name: "lift a ban", sql: "DELETE FROM bans WHERE guild_id = $1 AND user_id = $2 RETURNING 1" };

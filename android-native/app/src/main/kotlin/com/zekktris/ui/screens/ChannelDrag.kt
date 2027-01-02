@@ -96,6 +96,9 @@ internal class ChannelDrag(val scroll: ScrollState, density: Density) {
     // What the list shows and allows at the moment.
     var moves = ChannelMoves(emptyList())
     var mayMove = false
+
+    /** Whether holding a category's heading opens a menu also for those who may not move it. */
+    var hasCategoryMenu = false
     var mirrored = false
     var onDrop: (List<ChannelOrderEntry>) -> Unit = {}
 
@@ -251,7 +254,7 @@ internal class ChannelDrag(val scroll: ScrollState, density: Density) {
         val point = Offset(at.x, at.y + scroll.value)
         val id = rows.entries.firstOrNull { it.value.place()?.contains(point) == true }?.key ?: return null
         val onButtons = buttons[id]?.place()?.let { if (mirrored) point.x <= it.right else point.x >= it.left } == true
-        return moves[id]?.takeIf { !onButtons && (mayMove || !it.isCategory) }
+        return moves[id]?.takeIf { !onButtons && (mayMove || hasCategoryMenu || !it.isCategory) }
     }
 
     /** The row's own long press: a screen reader's, or that of a finger not followed here because of another one. */
@@ -298,6 +301,7 @@ internal fun rememberChannelDrag(
     guildId: String,
     moves: ChannelMoves,
     mayMove: Boolean,
+    hasCategoryMenu: Boolean,
     onDrop: (List<ChannelOrderEntry>) -> Unit,
 ): ChannelDrag {
     val scroll = rememberScrollState()
@@ -307,6 +311,7 @@ internal fun rememberChannelDrag(
     SideEffect {
         drag.moves = moves
         drag.mayMove = mayMove
+        drag.hasCategoryMenu = hasCategoryMenu
         drag.mirrored = mirrored
         drag.onDrop = onDrop
     }

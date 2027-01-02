@@ -137,36 +137,6 @@ data class AdminGuild(
 )
 @Serializable data class AdminGuildsWrap(val guilds: List<AdminGuild> = emptyList())
 
-@Serializable data class AdminStorageCategory(val count: Int = 0, val totalBytes: Long? = null)
-@Serializable data class AdminStorageOnDisk(
-    val totalBytes: Long = 0, val totalCount: Int = 0,
-    val unusedBytes: Long = 0, val unusedCount: Int = 0,
-)
-@Serializable
-data class AdminStorage(
-    val attachments: AdminStorageCategory = AdminStorageCategory(),
-    val avatars: AdminStorageCategory = AdminStorageCategory(),
-    val banners: AdminStorageCategory = AdminStorageCategory(),
-    val emojis: AdminStorageCategory = AdminStorageCategory(),
-    val stickers: AdminStorageCategory = AdminStorageCategory(),
-    val onDisk: AdminStorageOnDisk = AdminStorageOnDisk(),
-)
-@Serializable data class AdminStorageWrap(val storage: AdminStorage)
-@Serializable data class StorageGcResult(val scanned: Int = 0, val deleted: Int = 0)
-
-// One on-disk file, as listed by GET /admin/storage/items?page=&sort=
-@Serializable data class StorageItem(
-    val id: String,
-    val filename: String? = null,
-    val format: String? = null,
-    val compressed: Boolean? = null,
-    val category: String = "",
-    val sizeBytes: Long = 0,
-    val referenced: Boolean = true,
-    val guildId: String? = null,
-)
-@Serializable data class StorageListing(val items: List<StorageItem> = emptyList(), val total: Int? = null)
-
 // Ghost-mode observe: read a guild's channel tree without joining.
 // GET /admin/guilds/:id/peek → { guild, channels }
 @Serializable data class PeekGuild(

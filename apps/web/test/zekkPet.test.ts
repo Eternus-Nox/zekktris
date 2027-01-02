@@ -798,7 +798,7 @@ describe('art: stages', () => {
       for (const mood of MOODS) {
         const ps = parts(petShapes({ stage, mood }));
         // The thriving sparkles belong to its face; everything else is in order.
-        const ranks = ps.filter((p) => !(mood === 'thriving' && p === 'sparkle')).map((p) => ORDER.indexOf(p));
+        const ranks = ps.filter((p) => !(mood === 'thriving' && p === 'sparkle')).map((p) => ORDER.indexOf(p === 'eye' ? 'face' : p));
         expect(ranks.every((r) => r >= 0)).toBe(true);
         expect([...ranks].sort((a, b) => a - b)).toEqual(ranks);
       }
@@ -984,10 +984,6 @@ describe('art: colours follow the theme', () => {
     expect(tip.attrs).toMatchObject({ cx: 35, cy: 14, r: 4, fill: PET_COLORS.accent });
   });
 
-  it('turns motion off for reduced-motion users', () => {
-    expect(css).toMatch(/prefers-reduced-motion: reduce\)\s*\{\s*\.zk-pet-bob,\s*\.zk-pet-breathe,\s*\.zk-pet-wobble/);
-  });
-
   it("draws every pet in the viewer's own theme, with no egg to pick", () => {
     // Owner decision 2026-12-08, undoing the per-pet colours of Nov 13: the
     // svg sets none of the --zk-pet-* properties itself, so the :root values
@@ -1078,14 +1074,18 @@ describe('art: motion and the rendered SVG', () => {
         // and the colours aside).
         const geometry = html.replace(/xmlns="[^"]*"/, '').replace(/style="[^"]*"/g, '');
         for (const n of geometry.match(/-?\d+(\.\d+)?/g)!.map(Number)) expect(Math.abs(n)).toBeLessThanOrEqual(100);
-        expect(html).toContain(`zk-pet-${petMotion(stage, mood)}`);
+        // What moves by itself (usePetMotion finds it by this): open eyes,
+        // and each Z on its own.
+        const open = stage !== 'egg' && mood !== 'asleep' && mood !== 'thriving';
+        expect((html.match(/data-pet="eye"/g) ?? []).length).toBe(open ? 1 : 0);
+        expect((html.match(/data-pet="zzz"/g) ?? []).length).toBe(stage !== 'egg' && mood === 'asleep' ? 3 : 0);
       }
     }
   });
 
-  it('sits still when asked, and draws the tap hearts', () => {
+  it('draws the tap hearts', () => {
     const still = renderToStaticMarkup(createElement(ZekkPetArt, { stage: 'adult', mood: 'happy', size: 16, animated: false }));
-    expect(still).not.toContain('zk-pet-bob');
+    expect(still).not.toContain('zk-pet-squash');
     expect(still).toContain('aria-hidden="true"');
     const tapped = renderToStaticMarkup(
       createElement(ZekkPetArt, { stage: 'adult', mood: 'happy', size: 140, squash: 2, hearts: [1, 2], title: 'Pet Zekk' }),

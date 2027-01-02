@@ -5,7 +5,6 @@ import com.zekktris.data.ZekkPet.Mood
 import com.zekktris.data.ZekkPet.Stage
 import com.zekktris.data.ZekkPetArt.Ellipse
 import com.zekktris.data.ZekkPetArt.Ink
-import com.zekktris.data.ZekkPetArt.Motion
 import com.zekktris.data.ZekkPetArt.Part
 import com.zekktris.data.ZekkPetArt.PetShape
 import com.zekktris.data.ZekkPetArt.Point
@@ -204,15 +203,11 @@ class ZekkPetArtTest {
 
     @Test fun drawnBackToFront() {
         fun parts(s: Stage, m: Mood) = ZekkPetArt.shapes(s, m).map { it.part }.distinct()
-        assertEquals(listOf(Part.Body, Part.Belly, Part.Antenna, Part.Face), parts(Stage.Baby, Mood.Happy))
-        assertEquals(listOf(Part.Foot, Part.Body, Part.Belly, Part.Antenna, Part.Face), parts(Stage.Kid, Mood.Hungry))
-        assertEquals(listOf(Part.Arm, Part.Foot, Part.Body, Part.Belly, Part.Antenna, Part.Face), parts(Stage.Teen, Mood.Lonely))
-        assertEquals(listOf(Part.Wing, Part.Arm, Part.Foot, Part.Body, Part.Belly, Part.Antenna, Part.Face), parts(Stage.Adult, Mood.Grumpy))
+        assertEquals(listOf(Part.Body, Part.Belly, Part.Face, Part.Antenna), parts(Stage.Baby, Mood.Happy))
+        assertEquals(listOf(Part.Foot, Part.Body, Part.Belly, Part.Face, Part.Antenna), parts(Stage.Kid, Mood.Hungry))
+        assertEquals(listOf(Part.Arm, Part.Foot, Part.Body, Part.Belly, Part.Face, Part.Antenna), parts(Stage.Teen, Mood.Lonely))
+        assertEquals(listOf(Part.Wing, Part.Arm, Part.Foot, Part.Body, Part.Belly, Part.Face, Part.Antenna), parts(Stage.Adult, Mood.Grumpy))
         assertEquals(listOf(Part.Wing, Part.Arm, Part.Foot, Part.Body, Part.Belly, Part.Face, Part.Crown, Part.Sparkle), parts(Stage.Legendary, Mood.Happy))
-        assertEquals(
-            listOf(Part.Wing, Part.Arm, Part.Foot, Part.Body, Part.Belly, Part.Face, Part.Crown, Part.Sparkle, Part.Zzz),
-            parts(Stage.Legendary, Mood.Asleep),
-        )
         // Fills and outlines: wings belly-coloured, arms body-coloured, both
         // outlined; feet solid outline colour; the belly unstroked.
         val adult = ZekkPetArt.shapes(Stage.Adult, Mood.Happy)
@@ -238,17 +233,23 @@ class ZekkPetArtTest {
         for (s in Stage.entries) for (m in Mood.entries) {
             val shapes = ZekkPetArt.shapes(s, m, 1f)
             assertTrue("$s $m", shapes.isNotEmpty())
-            val zs = shapes.filter { it.part == Part.Zzz }.map { it as PetShape.Lines }
-            if (m == Mood.Asleep && s != Stage.Egg) {
-                // Three Z's, each as wide as it is tall: 6, 8, 10.
-                assertEquals(listOf(6f, 8f, 10f), zs.map { it.points[1].x - it.points[0].x })
-                assertEquals(listOf(6f, 8f, 10f), zs.map { it.points[3].y - it.points[0].y })
-                assertEquals(listOf(Point(74f, 26f), Point(80f, 14f), Point(88f, 2f)), zs.map { it.points[0] })
-                zs.forEach { assertEquals(Ink.Belly, it.stroke); near(2f, it.width) }
-            } else {
-                assertTrue("$s $m", zs.isEmpty())
-            }
         }
+    }
+
+    @Test fun theZsOverASleeperRiseOneAfterTheOtherAndGrow() {
+        for (t in listOf(0.0, 1.0, 2.7, 1_800_000_001.3)) {
+            val zs = ZekkPetArt.zzz(t).sortedByDescending { it.points[0].y }
+            assertEquals(3, zs.size)
+            zs.zipWithNext { below, above ->
+                near(12f, below.points[0].y - above.points[0].y)
+                assertTrue(above.points[1].x - above.points[0].x > below.points[1].x - below.points[0].x)
+            }
+            assertTrue(zs.all { it.alpha in 0f..1f })
+        }
+        // They come and go without a jump.
+        val first = ZekkPetArt.zzz(4.5 * 0.9 + 1e-5)[0]
+        assertTrue(first.alpha < 0.01f)
+        near(29f, first.points[0].y)
     }
 
     // ── Faces ───────────────────────────────────────────────────────────────
@@ -277,7 +278,8 @@ class ZekkPetArtTest {
         val mouth = f.single { it is PetShape.HalfOval } as PetShape.HalfOval
         near(50f, mouth.cx); near(66.8f, mouth.cy); near(8.1f, mouth.rx); near(6.3f, mouth.ry)
         assertEquals(Ink.Mouth, mouth.fill)
-        val sparkles = f.filter { it.part == Part.Sparkle }.map { it as PetShape.Polygon }
+        // Beside it, not on its face: they stay as it turns.
+        val sparkles = ZekkPetArt.shapes(Stage.Baby, Mood.Thriving).filter { it.part == Part.Sparkle }.map { it as PetShape.Polygon }
         assertEquals(2, sparkles.size)
         near(Point(20f, 37f), sparkles[0].points[0]) // (20, 40) r3, point up
         near(Point(80f, 41.5f), sparkles[1].points[0]) // (80, 44) r2.5
@@ -342,39 +344,6 @@ class ZekkPetArtTest {
         near(Point(43.7f, 27.5f), tip.points[0]); near(Point(56.3f, 27.5f), tip.points[1]); near(Point(50f, 35f), tip.points[2])
         assertTrue(heart.all { ((it as? PetShape.Circle)?.fill ?: (it as PetShape.Polygon).fill) == Ink.Heart })
         assertEquals(20f, ZekkPetArt.HEART_RISE, 0f)
-        assertEquals(800, ZekkPetArt.HEART_MS)
-    }
-
-    // ── Motion ──────────────────────────────────────────────────────────────
-
-    @Test fun motionPerStageAndMood() {
-        for (s in Stage.entries) assertEquals(Motion.Breathe, ZekkPetArt.motion(s, Mood.Asleep))
-        assertEquals(Motion.Wobble, ZekkPetArt.motion(Stage.Egg, Mood.Happy))
-        for (s in Stage.entries.drop(1)) for (m in Mood.entries.filter { it != Mood.Asleep }) assertEquals(Motion.Bob, ZekkPetArt.motion(s, m))
-        // Bob ±2 over 2.4 s; breathe to 1.03 over 3.2 s; wobble every 3 s.
-        assertEquals(2f, ZekkPetArt.BOB_UNITS, 0f)
-        assertEquals(2_400, 2 * ZekkPetArt.BOB_HALF_MS)
-        assertEquals(1.03f, ZekkPetArt.BREATHE_SCALE, 0f)
-        assertEquals(3_200, 2 * ZekkPetArt.BREATHE_HALF_MS)
-        assertEquals(3_000, ZekkPetArt.WOBBLE_PERIOD_MS)
-        assertEquals(150, ZekkPetArt.SQUASH_MS)
-    }
-
-    @Test fun wobbleTiltsThenRests() {
-        mapOf(0f to 0f, 90f to -2f, 180f to -4f, 270f to 0f, 360f to 4f, 540f to -4f, 630f to -2f, 720f to 0f, 1_500f to 0f, 2_999f to 0f, 3_180f to -4f)
-            .forEach { (ms, deg) -> near(deg, ZekkPetArt.wobbleAngle(ms), "$ms ms") }
-        // The easing shapes each leg, keeping its ends.
-        near(-4f, ZekkPetArt.wobbleAngle(180f) { it * it })
-        near(-1f, ZekkPetArt.wobbleAngle(90f) { it * it })
-    }
-
-    @Test fun squashOutAndBack() {
-        assertEquals(1f to 1f, ZekkPetArt.squashScale(0f))
-        val (sx, sy) = ZekkPetArt.squashScale(0.5f)
-        near(1.04f, sx); near(0.94f, sy)
-        assertEquals(1f to 1f, ZekkPetArt.squashScale(1f))
-        assertFalse(ZekkPetArt.squashScale(0.25f).first == 1f)
-        // The ground point everything turns about.
-        assertEquals(50f to 88f, ZekkPetArt.GROUND_X to ZekkPetArt.GROUND_Y)
+        assertEquals(0.8, ZekkPetArt.HEART_SECONDS, 0.0)
     }
 }

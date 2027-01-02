@@ -57,6 +57,8 @@ final class PasskeyManager: NSObject {
         let request = provider.createCredentialRegistrationRequest(
             challenge: challenge, name: userName, userID: userID,
         )
+        // As the server asks of everybody: face, finger or code, already now.
+        request.userVerificationPreference = .required
         let auth = try await run([request])
         guard
             let reg = auth.credential as? ASAuthorizationPlatformPublicKeyCredentialRegistration,
@@ -80,6 +82,7 @@ final class PasskeyManager: NSObject {
     func performAssertion(challenge: Data) async throws -> [String: Any] {
         let provider = ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier: Self.rpID)
         let request = provider.createCredentialAssertionRequest(challenge: challenge)
+        request.userVerificationPreference = .required
         let auth = try await run([request])
         guard let a = auth.credential as? ASAuthorizationPlatformPublicKeyCredentialAssertion else {
             throw PasskeyError.unexpected

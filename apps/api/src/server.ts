@@ -36,7 +36,7 @@ import { voiceRouter } from './routes/voice';
 import { callDeclineRouter } from './routes/callDecline';
 import { requestId, accessLog, errorHandler, underWay } from './middleware';
 import { multipartCompat } from './middleware/multipartCompat';
-import { limitBody, bodyOverflowed, bodyTooLarge } from './middleware/bodyLimit';
+import { limitBody, whyRefused } from './middleware/bodyLimit';
 import { noStoreByDefault } from './middleware/noStore';
 import { env, isDev } from './env';
 
@@ -78,19 +78,20 @@ export function createApp() {
   app.use('*', accessLog);
   app.use('*', secureHeaders());
   // Keep API responses out of client disk caches unless the route says
-  // otherwise. See middleware/noStore.ts.
-  app.use('/api/*', noStoreByDefault);
-  // A file that isn't there: nobody on the way is to remember that.
-  app.use('/cdn/*', noStoreByDefault);
+  // otherwise. See middleware/noStore.ts. Nobody on the way is to remember
+  // either that a file isn't there, or how the server was a while ago.
+  app.use('*', noStoreByDefault);
 
   // ── Request body size limit ────────────────────────────────────────────
   // Bound how many bytes any single request body may carry, so a malicious
-  // or buggy client can't exhaust memory with an unbounded body. Two
-  // ceilings, because file uploads legitimately dwarf JSON:
+  // or buggy client can't exhaust memory with an unbounded body. Three
+  // ceilings, because files legitimately dwarf JSON:
   //   • a multipart POST to one of UPLOAD_ROUTES → the upload ceiling
   //     (per-file cap × max files, plus framing overhead). Per-file /
   //     per-message caps are still enforced downstream in the upload
   //     service; this is the outer bound.
+  //   • all servers in one file, with their pictures → 100 MB, which is what
+  //     a proxy before us lets through at most (Cloudflare's).
   //   • everything else, multipart or not → 8 MB, comfortably above the
   //     largest legit JSON body (a guild-backup import: ≤1000 roles +
   //     channels, low single-digit MB) while rejecting bombs.
@@ -99,12 +100,14 @@ export function createApp() {
   // auth and permission checks pass, and a body nobody reads costs nothing.
   // A spoofed or absent Content-Length can't slip past it.
   const JSON_BODY_LIMIT = 8 * 1024 * 1024;
+  const BACKUP_BODY_LIMIT = 100 * 1024 * 1024;
   const UPLOAD_BODY_LIMIT =
     env.MAX_UPLOAD_SIZE_MB * 1024 * 1024 * env.MAX_FILES_PER_MESSAGE +
     4 * 1024 * 1024; // multipart framing + payload_json overhead
   // Above what the picture itself may have, so that the route can say so.
   const PICTURE_BODY_LIMIT = Math.min(64 * 1024 * 1024, UPLOAD_BODY_LIMIT);
   app.use('*', limitBody((c) => {
+    if (c.req.path === '/api/v1/admin/backup/restore') return BACKUP_BODY_LIMIT;
     if (!isUpload(c)) return JSON_BODY_LIMIT;
     return ONE_PICTURE.test(c.req.path) ? PICTURE_BODY_LIMIT : UPLOAD_BODY_LIMIT;
   }));
@@ -212,10 +215,10 @@ export function createApp() {
   app.notFound((c) => c.json({ error: { code: 'NOT_FOUND', message: 'Not found' } }, 404));
 
   // ── Error handler — must be last ───────────────────────────────────────
-  // A route that read past its body cap fails however its body reader
-  // reports that (Hono's JSON validator throws a generic error, a 500 here),
-  // so any error on such a request is answered as the 413 it is.
-  app.onError((err, c) => errorHandler(bodyOverflowed(c) ? bodyTooLarge() : err, c));
+  // A route whose body was refused while it read it fails however its body
+  // reader reports that (Hono's JSON validator throws a generic error, a 500
+  // here), so any error on such a request is answered as what it is.
+  app.onError((err, c) => errorHandler(whyRefused(c) ?? err, c));
 
   return app;
 }

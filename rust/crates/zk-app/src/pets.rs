@@ -113,8 +113,11 @@ const PET: Query = Query { name: "pet", sql: concat!("SELECT ", columns!(), " FR
 
 /// `None` also for an invitation that nobody has answered in time.
 pub async fn pet(db: &Connection, dm: Id, now: Millis) -> Result<Option<Pet>, Failed> {
-    let pet: Option<Pet> = db.one(&PET, [(&dm, Type::INT8)]).await?;
-    Ok(pet.filter(|p| p.status != "invited" || now.0 - p.created_at.0 < WAITS * 24 * 60 * 60 * 1000))
+    Ok(stored(db, dm).await?.filter(|pet| !pet.has_run_out(now)))
+}
+
+async fn stored(db: &Connection, dm: Id) -> Result<Option<Pet>, Failed> {
+    db.one(&PET, [(&dm, Type::INT8)]).await
 }
 
 const INVITE: Query = Query {
@@ -223,8 +226,7 @@ impl Pet {
     fn mood(&self, now: Millis) -> &'static str {
         let today = Day::of(now);
         let (a, b, done) = self.done_on(today);
-        // The streak ends at midnight.
-        let late = now.0 - today.begins().0 >= 18 * 60 * 60 * 1000;
+        let late = is_late(now);
         match self.status.as_str() {
             "asleep" => "asleep",
             "invited" => "happy",
@@ -265,6 +267,39 @@ impl Pet {
             today,
             day_ends_at: today.later(1).begins(),
         }
+    }
+
+    /// An invitation.
+    fn has_run_out(&self, now: Millis) -> bool {
+        self.status == "invited" && self.created_at <= Millis(now.0 - WAITS * DAY)
+    }
+
+    /// Nothing brings it back then.
+    fn runs_away(&self, today: Day) -> bool {
+        self.status != "invited" && self.last_fed_day.is_some_and(|fed| fed <= today.later(-RUNS_AWAY))
+    }
+
+    /// What becomes of it when nobody does anything, if there is none any more
+    /// or the apps have something to show, and the notice about that. `before`:
+    /// when they were told last, if the clock has changed something since.
+    fn left_alone(&self, before: Option<Millis>, now: Millis) -> Option<(Option<Pet>, Option<News<'static>>)> {
+        let today = Day::of(now);
+        if self.has_run_out(now) {
+            return Some((None, None));
+        }
+        if self.runs_away(today) {
+            return Some((None, Some(News::RanAway)));
+        }
+        if self.status == "active" && self.last_fed_day.is_some_and(|fed| fed < today.later(-1)) {
+            return Some((Some(Pet { status: "asleep".into(), ..self.clone() }), Some(News::Asleep)));
+        }
+        before.filter(|before| self.looks_different(*before, now)).map(|_| (Some(self.clone()), None))
+    }
+
+    /// Whether the apps would show it differently now, and not only its clock.
+    fn looks_different(&self, before: Millis, now: Millis) -> bool {
+        let shown = self.shown(now);
+        self.status != "invited" && Shown { today: shown.today, day_ends_at: shown.day_ends_at, ..self.shown(before) } != shown
     }
 
     /// After both have said hi to each other on the day it was adopted, they
@@ -333,6 +368,20 @@ impl Pet {
     }
 }
 
+const DAY: i64 = 24 * 60 * 60 * 1000;
+
+/// The streak ends at midnight, UTC.
+fn is_late(now: Millis) -> bool {
+    now.0.rem_euclid(DAY) >= 18 * 60 * 60 * 1000
+}
+
+/// Whether the clock alone may have changed a mood: it was midnight since, or
+/// it has become late.
+fn is_another_part_of_the_day(before: Millis, now: Millis) -> bool {
+    let part = |at| (Day::of(at), is_late(at));
+    part(before) != part(now)
+}
+
 /// As both will read it. `None` if nothing is left of it, or too much.
 pub fn pet_name(raw: &str) -> Option<String> {
     // What nobody sees, and what turns the text around it.
@@ -352,6 +401,8 @@ pub enum News<'a> {
     Adopted { by: &'a str, with: &'a str },
     Renamed { by: &'a str },
     Awake,
+    Asleep,
+    RanAway,
     Hatched,
     Evolved,
 }
@@ -375,6 +426,8 @@ impl News<'_> {
             News::Adopted { .. } => "adopted",
             News::Renamed { .. } => "renamed",
             News::Awake => "awake",
+            News::Asleep => "asleep",
+            News::RanAway => "ran_away",
             News::Hatched => "hatched",
             News::Evolved => "evolved",
         }
@@ -387,6 +440,8 @@ impl News<'_> {
             News::Adopted { by, with } => format!("{} and {} adopted a Zekk Pet! 🥚", plain(by), plain(with)),
             News::Renamed { by } => format!("{} renamed the pet to {name}.", plain(by)),
             News::Awake => format!("{name} woke up! 🎉"),
+            News::Asleep => format!("{name} fell asleep. 😴 Say hi to each other within 2 days to wake it up."),
+            News::RanAway => format!("{name} ran away. Keep a {STREAK}-day streak to adopt a new one."),
             News::Hatched => format!("{name} hatched! 🐣"),
             News::Evolved => {
                 let label = pet.stage().label;
@@ -396,8 +451,9 @@ impl News<'_> {
         }
     }
 
-    /// It moves nobody's mark, and no notification goes out.
-    pub async fn write(self, app: &App, tx: &Connection, pet: &Pet, who: Id) -> Result<Stored, Failed> {
+    /// It moves nobody's mark, and no notification goes out. `who`: whose doing
+    /// it is, if it is anyone's.
+    pub async fn write(self, app: &App, tx: &Connection, pet: &Pet, who: Option<Id>) -> Result<Stored, Failed> {
         let about = json!({
             "kind": "pet",
             "event": self.event(),
@@ -406,7 +462,8 @@ impl News<'_> {
             "actorId": who,
             "petColor": pet.colour(),
         });
-        write(app, tx, &Notice { channel: pet.channel_id, author: who, kind: "system_pet", text: &self.text(pet), about: Some(Json::of(&about)) }).await
+        let author = who.unwrap_or(pet.user_a_id);
+        write(app, tx, &Notice { channel: pet.channel_id, author, kind: "system_pet", text: &self.text(pet), about: Some(Json::of(&about)) }).await
     }
 }
 
@@ -484,10 +541,8 @@ pub async fn care(app: &Arc<App>, dm: Id, who: Id, what: Care, at: Millis) -> Re
     let (now, today) = (Millis::now(), Day::of(at));
     let tx = begin(app, dm).await?;
     let Some(before) = pet(&tx, dm, now).await? else { return Ok(()) };
-    // It is about to run away, and nothing brings it back.
-    let is_gone = before.last_fed_day.is_some_and(|fed| fed <= today.later(-RUNS_AWAY));
     let is_theirs = [before.user_a_id, before.user_b_id].contains(&who);
-    if before.status == "invited" || is_gone || !is_theirs {
+    if before.status == "invited" || before.runs_away(today) || !is_theirs {
         return Ok(());
     }
     let (after, news) = match what {
@@ -509,7 +564,7 @@ pub async fn care(app: &Arc<App>, dm: Id, who: Id, what: Care, at: Millis) -> Re
     save(&tx, &after, now).await?;
     let mut notices = Vec::new();
     for news in &news {
-        notices.push(news.write(app, &tx, &after, who).await?);
+        notices.push(news.write(app, &tx, &after, Some(who)).await?);
     }
     let everyone = everyone_in(&tx, dm).await?;
     tx.commit().await?;
@@ -529,9 +584,73 @@ pub async fn care(app: &Arc<App>, dm: Id, who: Id, what: Care, at: Millis) -> Re
     told
 }
 
+// ── What only the clock does ────────────────────────────────────────────────
+
+/// Those whom a day without food, or nobody's answer, has something to do with.
+/// `$4`: all that there are.
+const LEFT_ALONE: Query = Query {
+    name: "pets left alone",
+    sql: "
+SELECT channel_id AS id FROM dm_pets
+WHERE CASE status WHEN 'invited' THEN created_at <= $1 WHEN 'active' THEN last_fed_day < $2 OR $4 ELSE last_fed_day <= $3 OR $4 END
+ORDER BY channel_id",
+};
+
+async fn left_alone(db: &Connection, all: bool, now: Millis) -> Result<Vec<Id>, Failed> {
+    let today = Day::of(now);
+    let asked = [
+        (&Millis(now.0 - WAITS * DAY) as _, Type::TIMESTAMPTZ),
+        (&today.later(-1) as _, Type::TEXT),
+        (&today.later(-RUNS_AWAY) as _, Type::TEXT),
+        (&all as _, Type::BOOL),
+    ];
+    db.all(&LEFT_ALONE, asked).await
+}
+
+/// Invitations run out, one that wasn't fed for a whole day falls asleep, and
+/// two days later it runs away. `before`: when this was done last. At midnight
+/// and in the evening some have another mood than before, and the apps that show
+/// one are told.
+pub async fn look_after_all(app: &Arc<App>, before: Option<Millis>, now: Millis) -> Result<(), Failed> {
+    let before = before.filter(|before| is_another_part_of_the_day(*before, now));
+    for dm in left_alone(&app.db.connection().await?, before.is_some(), now).await? {
+        if let Err(why) = look_after(app, dm, before, now).await {
+            log!(Warn, "cannot look after a pet", channelId = dm, err = why.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// It is looked at again under its lock: somebody may be feeding it right now.
+async fn look_after(app: &App, dm: Id, before: Option<Millis>, now: Millis) -> Result<(), Failed> {
+    let tx = begin(app, dm).await?;
+    let Some(pet) = stored(&tx, dm).await? else { return Ok(()) };
+    let Some((after, news)) = pet.left_alone(before, now) else { return Ok(()) };
+    match &after {
+        None => tx.run(&CLEAR_AWAY, [(&dm, Type::INT8)]).await?,
+        Some(after) if *after != pet => save(&tx, after, now).await?,
+        Some(_) => {}
+    }
+    let mut notices = Vec::new();
+    if let Some(news) = news {
+        notices.push(news.write(app, &tx, after.as_ref().unwrap_or(&pet), None).await?);
+    }
+    let everyone = everyone_in(&tx, dm).await?;
+    tx.commit().await?;
+    tell(app, dm, &everyone, after.map(|pet| pet.shown(now)).as_ref());
+    tell_news(app, dm, &everyone, pet.user_a_id, notices).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Scene;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpListener;
+    use tokio::task::yield_now;
+    use zk_core::bus::Publisher;
+    use zk_core::db::{Db, for_tests};
+    use zk_core::redis::{Address, Redis};
 
     const HOUR: i64 = 60 * 60 * 1000;
 
@@ -573,5 +692,129 @@ mod tests {
         // What was written yesterday doesn't count.
         assert_eq!(at(&Pet { task_day: Some(today.later(-1)), ..one_has_written }, 20, 0), "grumpy");
         assert_eq!(at(&Pet { last_fed_day: Some(today), ..pet(today) }, 20, 0), "happy");
+    }
+
+    #[test]
+    fn what_becomes_of_it_when_nobody_looks_after_it() {
+        let today = Day(20_000);
+        let now = Millis(today.begins().0 + 5 * HOUR);
+        let left = |status: &str, fed: Option<i32>, more: fn(Pet) -> Pet| {
+            let before = more(Pet { status: status.into(), last_fed_day: fed.map(|ago| today.later(-ago as i64)), ..pet(today) });
+            let (after, news) = before.left_alone(None, now)?;
+            Some((after.map(|after| after.status.to_string()), news.map(|news| news.event())))
+        };
+        for fed in [None, Some(0), Some(1)] {
+            assert_eq!(left("active", fed, |pet| pet), None, "{fed:?}");
+        }
+        for fed in [2, 3] {
+            assert_eq!(left("active", Some(fed), |pet| pet), Some((Some("asleep".into()), Some("asleep"))), "{fed}");
+            assert_eq!(left("asleep", Some(fed), |pet| pet), None, "{fed}");
+        }
+        for (status, fed) in [("active", 4), ("asleep", 4), ("active", 400)] {
+            assert_eq!(left(status, Some(fed), |pet| pet), Some((None, Some("ran_away"))), "{status} {fed}");
+        }
+        let waits = |pet| Pet { created_at: Millis(Day(19_993).begins().0 + 5 * HOUR + 1), ..pet };
+        let has_waited = |pet| Pet { created_at: Millis(Day(19_993).begins().0 + 5 * HOUR), ..pet };
+        assert_eq!(left("invited", None, waits), None);
+        assert_eq!(left("invited", None, has_waited), Some((None, None)));
+        // It is hungry since midnight, and the apps don't know yet.
+        let was_fed = pet(today);
+        let (after, news) = was_fed.left_alone(Some(Millis(now.0 - 6 * HOUR)), now).unwrap();
+        assert!(after == Some(was_fed.clone()) && news.is_none());
+        assert!(was_fed.left_alone(Some(Millis(now.0 - HOUR)), now).is_none());
+    }
+
+    #[test]
+    fn moods_change_at_midnight_and_in_the_evening() {
+        let at = |hour: i64| Millis(Day(20_000).begins().0 + hour * HOUR);
+        for (before, now, changes) in [(0, 17, false), (17, 18, true), (18, 23, false), (23, 24, true), (17, 41, true), (19, 43, true)] {
+            assert_eq!(is_another_part_of_the_day(at(before), at(now)), changes, "{before} {now}");
+        }
+    }
+
+    #[tokio::test]
+    async fn which_are_looked_at() {
+        let Some(url) = for_tests() else { return };
+        let db = Db::start(&url, 1);
+        let run = async |sql: String| db.rows(&Query { name: "test", sql: sql.leak() }, &[]).await.unwrap();
+        // Only this connection has it.
+        run("CREATE TEMP TABLE dm_pets (LIKE public.dm_pets INCLUDING DEFAULTS)".into()).await;
+        let now = Millis(Day(20_000).begins().0 + 5 * HOUR);
+        let fed = |ago: i64| format!("'{}'", Day(20_000).later(-ago));
+        for (n, (status, fed, waits)) in [
+            ("invited", "NULL".into(), 7),
+            ("invited", "NULL".into(), 6),
+            ("active", fed(1), 9),
+            ("active", fed(2), 9),
+            ("asleep", fed(3), 9),
+            ("asleep", fed(4), 9),
+            ("active", "NULL".into(), 9),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let created = now.0 - waits * DAY;
+            run(format!("INSERT INTO dm_pets (channel_id, user_a_id, user_b_id, status, last_fed_day, created_at) VALUES ({}, 1, 2, '{status}', {fed}, to_timestamp({created} / 1000.0))", n + 1)).await;
+        }
+        let connection = db.connection().await.unwrap();
+        assert_eq!(left_alone(&connection, false, now).await.unwrap(), [1, 4, 6].map(Id));
+        assert_eq!(left_alone(&connection, true, now).await.unwrap(), [1, 3, 4, 5, 6, 7].map(Id));
+    }
+
+    #[test]
+    fn the_apps_hear_of_it_when_the_clock_changes_how_it_looks() {
+        let today = Day(20_000);
+        let at = |hour: i64| Millis(today.begins().0 + hour * HOUR);
+        let hungry = pet(today);
+        assert!(hungry.looks_different(at(17), at(18)), "grumpy in the evening");
+        assert!(!hungry.looks_different(at(3), at(17)) && !hungry.looks_different(at(19), at(23)));
+        let fed = Pet { last_fed_day: Some(today), ..pet(today) };
+        assert!(!fed.looks_different(at(17), at(18)), "happy all day long");
+        assert!(fed.looks_different(at(23), at(24)), "hungry on the next");
+        let asleep = Pet { status: "asleep".into(), last_fed_day: Some(today.later(-2)), ..pet(today) };
+        assert!(!asleep.looks_different(at(17), at(25)), "it sleeps, and nobody has done anything");
+        let was_visited = Pet { task_day: Some(today), count_a: 1, ..asleep };
+        assert!(was_visited.looks_different(at(23), at(24)), "what was done today is to do again tomorrow");
+        let invited = Pet { status: "invited".into(), last_fed_day: None, ..pet(today) };
+        assert!(!invited.looks_different(at(23), at(24)));
+    }
+
+    const GONE: [&str; 2] = ["DELETE FROM channels WHERE id = 7431", "DELETE FROM users WHERE id IN (7432, 7433)"];
+    /// It was fed on the day before `Day(20_000)`.
+    const THERE: [&str; 4] = [
+        "INSERT INTO users (id, email, username, display_name, password_hash) SELECT n, n || '@x', 'u' || n, 'u', 'x' FROM unnest('{7432,7433}'::int8[]) n",
+        "INSERT INTO channels (id, type) VALUES (7431, 'dm')",
+        "INSERT INTO dm_recipients (channel_id, user_id) VALUES (7431, 7432), (7431, 7433)",
+        "INSERT INTO dm_pets (channel_id, user_a_id, user_b_id, status, last_fed_day) VALUES (7431, 7432, 7433, 'active', '2024-10-03')",
+    ];
+
+    #[tokio::test]
+    async fn both_are_told_when_only_the_clock_has_changed_its_mood() {
+        let Some(scene) = Scene::with(&GONE, &THERE).await else { return };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redis = Redis::start(Address::parse(&format!("redis://{}", listener.local_addr().unwrap())).unwrap());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        while !redis.is_up() {
+            yield_now().await;
+        }
+        let mut app = Arc::into_inner(App::for_tests().unwrap()).unwrap();
+        app.bus = Publisher::start(redis, "me".into());
+        let app = Arc::new(app);
+        let at = |hour: i64| Millis(Day(20_000).begins().0 + hour * HOUR);
+        // After a start nobody knows, and until the evening it only waits.
+        for (before, now) in [(None, 18), (Some(3), 17), (Some(17), 18)] {
+            app.bus.publish("NEXT", &Audience::User { user_id: Id(0) }, "0");
+            look_after_all(&app, before.map(at), at(now)).await.unwrap();
+        }
+        app.bus.publish("END", &Audience::User { user_id: Id(0) }, "0");
+        let mut heard = String::new();
+        while !heard.contains(r#""t":"END""#) {
+            let mut some = [0; 4096];
+            let n = stream.read(&mut some).await.unwrap();
+            heard.push_str(std::str::from_utf8(&some[..n]).unwrap());
+        }
+        let told: Vec<bool> = heard.split(r#""t":"NEXT""#).skip(1).map(|part| part.contains(r#""channelId":"7431""#)).collect();
+        assert_eq!(told, [false, false, true]);
+        scene.ends().await;
     }
 }

@@ -1,12 +1,13 @@
 //! A server is gone for everyone in one short step, and what was in it goes
 //! after that in many small ones: a big server takes minutes, and nobody else
-//! is to wait for it. If this program has to stop in between, Node finishes
-//! what is left.
+//! is to wait for it. If the program has to stop in between, a job finishes what
+//! is left.
 
 use super::{AT_ONCE, take_some};
 use crate::app::App;
 use crate::calls::{end_all_in_server, has_left};
 use crate::files;
+use crate::refusal::Refusal;
 use crate::servers::deleted;
 use std::sync::Arc;
 use std::time::Duration;
@@ -104,6 +105,24 @@ pub async fn empty_soon(app: &Arc<App>, closed: Vec<Closed>) {
         }
     });
     timeout(SOON, emptied).await.ok();
+}
+
+const LEFT: Query = Query {
+    name: "servers that should be empty by now",
+    sql: "SELECT guild_id AS id FROM guild_removals WHERE begun_at < now() - interval '1 hour' ORDER BY begun_at, guild_id",
+};
+
+/// Those whose program ended before they were.
+pub async fn empty_all(app: &Arc<App>) -> Result<(), Refusal> {
+    let left: Vec<Id> = app.db.all(&LEFT, []).await?;
+    for guild in left {
+        let _turn = IN_LINE.lock().await;
+        // None is in the way of the others.
+        if let Err(why) = take_out(app, guild, Vec::new()).await {
+            log!(Warn, "a deleted server is still not empty", guildId = guild, err = why.to_string());
+        }
+    }
+    Ok(())
 }
 
 const PICTURES: Query = Query {

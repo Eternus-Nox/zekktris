@@ -196,6 +196,10 @@ export async function sweepStreakWarnings(): Promise<number> {
         gt(schema.dmStreaks.streak, 0),
         eq(schema.dmStreaks.lastCountedDay, yesterday),
         sql`${schema.dmStreaks.streakWarnedForDay} IS DISTINCT FROM ${today}`,
+        // Nobody can keep one with an account that is gone, across a block, or in a chat
+        // that one of them has closed: if they write to each other again, it is in a new one.
+        sql`2 = (SELECT count(*) FROM ${schema.dmRecipients} JOIN ${schema.users} ON ${schema.users.id} = ${schema.dmRecipients.userId} WHERE ${schema.dmRecipients.channelId} = ${schema.dmStreaks.channelId} AND ${schema.users.deletedAt} IS NULL)`,
+        sql`NOT EXISTS (SELECT 1 FROM ${schema.relationships} WHERE ${schema.relationships.type} = 'blocked' AND (${schema.relationships.userId}, ${schema.relationships.targetId}) IN ((${schema.dmStreaks.userAId}, ${schema.dmStreaks.userBId}), (${schema.dmStreaks.userBId}, ${schema.dmStreaks.userAId})))`,
       ),
     )
     .returning({
@@ -205,6 +209,7 @@ export async function sweepStreakWarnings(): Promise<number> {
       streak: schema.dmStreaks.streak,
     });
 
+  claimed.sort((a, b) => (a.channelId < b.channelId ? -1 : 1));
   let sent = 0;
   for (const row of claimed) {
     try {

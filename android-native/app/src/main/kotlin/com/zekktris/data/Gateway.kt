@@ -44,9 +44,9 @@ import kotlin.random.Random
  *  - Distinguish resume-rejected vs identify-rejected off our own `resuming` flag,
  *    not the (always-false) server `resumable` boolean.
  *
- * Presence: AppStore reports this device's activity with [setPresenceActive].
- * It rides in every IDENTIFY/RESUME (harmless to an older server) and goes out
- * as PRESENCE_UPDATE (op 3) on a change only when the last READY carried
+ * Presence: AppStore reports the use of this device with [setDeviceUse]. It
+ * rides in every IDENTIFY/RESUME (harmless to an older server) and goes out as
+ * PRESENCE_UPDATE (op 3) on a change only when the last READY carried
  * `features.presence_activity` (see DevicePresence.kt).
  */
 class Gateway(
@@ -90,7 +90,7 @@ class Gateway(
     @Volatile private var intentionallyClosed = false
     private var runJob: Job? = null
 
-    /** Whether the server derives presence from device activity (the last
+    /** Whether the server derives presence from the use of devices (the last
      *  READY's `features.presence_activity`). A RESUMED carries no features and
      *  keeps the last READY's — also across [stop], which keeps the resume
      *  state, so a sign-in that RESUMEs still sends op 3. Set before READY
@@ -98,13 +98,13 @@ class Gateway(
     @Volatile var supportsPresenceActivity = false
         private set
 
-    // This device's activity as AppStore last reported it, and what the
+    // The use of this device as AppStore last reported it, and what the
     // server's session holds, so each change is sent once. Guarded by
     // [presenceLock]; [presenceSignal] wakes the live session's sender, and
     // [presenceMutex] keeps a handshake and an op 3 send in order.
     private val presence = PresenceReport()
     private val presenceLock = Any()
-    private val presenceSignal = MutableStateFlow<Boolean?>(null)
+    private val presenceSignal = MutableStateFlow<DeviceUse?>(null)
     private val presenceMutex = Mutex()
 
     /** The socket that has completed READY/RESUMED, null in between. Op 3 is
@@ -131,15 +131,14 @@ class Gateway(
     }
 
     /**
-     * Report this device's activity: true while the person is using it, false
-     * once they stop (5 min without input, or the app went to the background).
+     * Report whether the person is there, on this device ([DevicePresence.use]).
      * Call it on every evaluation; repeats are dropped here. Sent as
      * PRESENCE_UPDATE only to a server that supports it, and always included in
      * the next IDENTIFY/RESUME.
      */
-    fun setPresenceActive(active: Boolean) {
-        synchronized(presenceLock) { presence.report(active) }
-        presenceSignal.value = active
+    fun setDeviceUse(use: DeviceUse) {
+        synchronized(presenceLock) { presence.report(use) }
+        presenceSignal.value = use
     }
 
     /** Drop the current socket so the run loop reconnects (e.g. on app foreground). */
@@ -195,7 +194,7 @@ class Gateway(
                         if (canResume()) sendResume(token) else sendIdentify(token)
                         lastAckAt = System.currentTimeMillis()
                         heartbeatJob = launch { heartbeatLoop(interval) }
-                        // Sends each activity change once this socket is live
+                        // Sends each change once this socket is live
                         // (no-op until READY/RESUMED, which flush on their own).
                         presenceJob = launch { presenceSignal.collect { flushPresence() } }
                     }
@@ -274,7 +273,7 @@ class Gateway(
                 }
                 supportsPresenceActivity = features?.presenceActivity == true
                 liveSession = this
-                // An activity change reported while we were (re)connecting.
+                // A change reported while we were (re)connecting.
                 flushPresence()
                 connection += 1
                 _state.value = ConnState.Connected
@@ -292,19 +291,21 @@ class Gateway(
         _events.emit(Dispatch(t, d))
     }
 
-    /** Send this device's activity as PRESENCE_UPDATE (op 3) if a change is
+    /** Send the use of this device as PRESENCE_UPDATE (op 3) if a change is
      *  due on this live socket (see [PresenceReport.takeUpdate]). */
     private suspend fun DefaultClientWebSocketSession.flushPresence() {
         presenceMutex.withLock {
-            val active = synchronized(presenceLock) {
+            val use = synchronized(presenceLock) {
                 presence.takeUpdate(live = liveSession === this, supported = supportsPresenceActivity)
             } ?: return
             send(Frame.Text(buildJsonObject {
                 put("op", OP_PRESENCE_UPDATE)
-                putJsonObject("d") { put("active", active) }
+                put("d", use.json())
             }.toString()))
         }
     }
+
+    private fun DeviceUse.json() = buildJsonObject { wire.forEach { (key, value) -> put(key, value) } }
 
     private fun resetBackoff() {
         backoffMs = BASE_BACKOFF
@@ -316,9 +317,9 @@ class Gateway(
 
     private suspend fun DefaultClientWebSocketSession.sendIdentify(token: String) {
         resuming = false
-        // This device's activity at connect. Omitted until AppStore reports
-        // one, which the server reads as active (a legacy client).
-        val active = presenceMutex.withLock { synchronized(presenceLock) { presence.identifyValue() } }
+        // Whether anybody is here as we connect. Omitted until AppStore
+        // reports, which the server reads as in use (a legacy client).
+        val use = presenceMutex.withLock { synchronized(presenceLock) { presence.identifyValue() } }
         val frame = buildJsonObject {
             put("op", OP_IDENTIFY)
             putJsonObject("d") {
@@ -328,7 +329,7 @@ class Gateway(
                     put("browser", "Zekktris-Android")
                     put("device", "android")
                 }
-                if (active != null) putJsonObject("presence") { put("active", active) }
+                if (use != null) put("presence", use.json())
             }
         }
         send(Frame.Text(frame.toString()))
@@ -337,14 +338,14 @@ class Gateway(
     private suspend fun DefaultClientWebSocketSession.sendResume(token: String) {
         resuming = true
         // Omitted keeps the resumed session's value (the one we last sent).
-        val active = presenceMutex.withLock { synchronized(presenceLock) { presence.resumeValue() } }
+        val use = presenceMutex.withLock { synchronized(presenceLock) { presence.resumeValue() } }
         val frame = buildJsonObject {
             put("op", OP_RESUME)
             putJsonObject("d") {
                 put("token", token)
                 put("session_id", sessionId)
                 put("seq", lastSeq)
-                if (active != null) putJsonObject("presence") { put("active", active) }
+                if (use != null) put("presence", use.json())
             }
         }
         send(Frame.Text(frame.toString()))

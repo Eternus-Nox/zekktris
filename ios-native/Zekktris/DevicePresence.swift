@@ -1,28 +1,65 @@
 import Foundation
 
+/// Whether the person is there, on this device.
+enum DeviceUse: Equatable {
+    /// On the screen and touched lately, or in a call.
+    case inUse
+    /// On the screen, but nobody has touched it for a while.
+    case away
+    /// Closed, in the background, locked, or lying there forgotten.
+    case notThere
+
+    /// `presence` in IDENTIFY and RESUME, and the body of PRESENCE_UPDATE
+    /// (op 3). A server that doesn't know `away` ignores it.
+    var wire: [String: Bool] {
+        switch self {
+        case .inUse: return ["active": true]
+        case .away: return ["active": false, "away": true]
+        case .notThere: return ["active": false]
+        }
+    }
+}
+
 /// Multi-device presence: the user's status follows the device in use.
 ///
 /// A server whose READY carries `features.presence_activity` derives the
 /// EFFECTIVE status everyone sees from the status the user picked
-/// (`SelfUser.chosenStatus`) and the activity each connected device reports:
-/// chosen "online" reads "online" while ANY device is in use and "idle" once
-/// none is (Zekktris open somewhere, nobody using it). This device reports its
-/// activity in IDENTIFY/RESUME and with PRESENCE_UPDATE (op 3) on each change,
-/// and never PATCHes /users/@me {status} on its own. Older servers keep the
-/// legacy auto-away PATCHes (AppStore.desiredAutoStatus).
+/// (`SelfUser.chosenStatus`) and what each connected device says of itself
+/// (DeviceUse): with one in use it is as picked, with one on the screen but
+/// untouched Online reads Away, and with none there everybody reads offline.
+/// This device says it in IDENTIFY/RESUME and with PRESENCE_UPDATE (op 3) on
+/// each change, and never PATCHes /users/@me {status} on its own. Older
+/// servers keep the legacy auto-away PATCHes (AppStore.desiredAutoStatus).
 ///
 /// Pure logic, compiled into the test bundle too (DevicePresenceTests).
 enum DevicePresence {
-    /// Seconds without input before this device counts as not in use.
-    /// Same 5 minutes as the web client and the legacy auto-away.
-    static let idleThresholdSeconds: TimeInterval = 300
+    /// Seconds without a touch before a device on the screen is away: the
+    /// same 5 minutes as on the website and in the legacy auto-away.
+    static let awayAfter: TimeInterval = 300
+    /// Seconds without a touch before it counts as forgotten.
+    static let goneAfter: TimeInterval = 1_800
 
-    /// Whether the person is using this device: the app is in the foreground
-    /// AND they touched it within the threshold or are talking in voice. A
-    /// backgrounded app is idle at once, even with the socket still up (a
-    /// background voice call, or the seconds before iOS suspends it).
-    static func isActive(foreground: Bool, secondsSinceInteraction: TimeInterval, talking: Bool) -> Bool {
-        foreground && (talking || secondsSinceInteraction < idleThresholdSeconds)
+    /// `inCall`: this device is in a call, a voice channel or a stage. That
+    /// is using it, with the phone locked and in a pocket as well. Otherwise
+    /// an app that isn't in front isn't there, at once: the server waits a
+    /// moment before others see it, so this never does.
+    static func use(foreground: Bool, secondsSinceTouch: TimeInterval, inCall: Bool) -> DeviceUse {
+        if inCall { return .inUse }
+        guard foreground else { return .notThere }
+        if secondsSinceTouch < awayAfter { return .inUse }
+        return secondsSinceTouch < goneAfter ? .away : .notThere
+    }
+
+    /// One that couldn't connect, or was lost, is none: its page can stay open
+    /// with nobody there.
+    static func isInCall(voice: String?, stage: String?, hasFailed: Bool) -> Bool {
+        (voice != nil || stage != nil) && !hasFailed
+    }
+
+    /// Seconds until `use` changes by the clock alone; nil while it doesn't.
+    static func nextChange(foreground: Bool, secondsSinceTouch: TimeInterval, inCall: Bool) -> TimeInterval? {
+        guard foreground, !inCall else { return nil }
+        return [awayAfter, goneAfter].first { $0 > secondsSinceTouch }.map { $0 - secondsSinceTouch }
     }
 
     /// The status the picker shows as selected: what the user CHOSE. An older
@@ -87,21 +124,20 @@ enum DevicePresence {
     }
 }
 
-/// What this device has told the gateway about its activity, so a change is
-/// sent once and never repeated. Owned by `Gateway`; mirrors the web client's
-/// presenceActive / presenceSent pair (packages/client/src/gateway.ts).
+/// What this device has told the gateway about its use, so a change is sent
+/// once and never repeated. Owned by `Gateway`.
 struct PresenceReport: Equatable {
-    /// The activity the app last reported. nil until it reports: IDENTIFY
-    /// then omits `presence`, which the server reads as active.
-    private(set) var reported: Bool?
+    /// What the app last reported. nil until it reports: IDENTIFY then omits
+    /// `presence`, which the server reads as in use.
+    private(set) var reported: DeviceUse?
     /// The value the server's session holds for this connection (sent in
     /// IDENTIFY/RESUME or as op 3). nil = nothing sent on this session.
-    private(set) var sent: Bool?
+    private(set) var sent: DeviceUse?
 
-    mutating func report(_ active: Bool) { reported = active }
+    mutating func report(_ use: DeviceUse) { reported = use }
 
     /// `presence` for an IDENTIFY/RESUME. Records it as what the server holds.
-    mutating func handshakeValue() -> Bool? {
+    mutating func handshakeValue() -> DeviceUse? {
         sent = reported
         return reported
     }
@@ -109,13 +145,13 @@ struct PresenceReport: Equatable {
     /// The value to send as PRESENCE_UPDATE (op 3), or nil when nothing is
     /// due: not live yet, an older server, nothing reported, or no change
     /// since the server last heard from us. Records a returned value as sent.
-    mutating func takeUpdate(live: Bool, supported: Bool) -> Bool? {
+    mutating func takeUpdate(live: Bool, supported: Bool) -> DeviceUse? {
         guard live, supported, let reported, reported != sent else { return nil }
         sent = reported
         return reported
     }
 
     /// The logical session ended (sign-out / fresh connect): the next
-    /// handshake starts over. The reported activity itself is kept.
+    /// handshake starts over. What was reported is kept.
     mutating func sessionEnded() { sent = nil }
 }

@@ -1,11 +1,13 @@
 /** The two servers as a story sees them: one, that is asked once. */
 import { createHash } from 'node:crypto';
+import { chmod } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { Comparison } from './compare';
 import type { Json } from './json';
 import type { Page, PostOffice } from './post-office';
 import { shake } from './shake';
-import type { Answer, Request, Side, Upload } from './side';
-import type { Person, Town, World } from './world';
+import type { Answer, ByHand, Request, Side, Upload } from './side';
+import type { Person, Stored, Town, World } from './world';
 
 export interface Story {
   name: string;
@@ -29,13 +31,31 @@ export interface Options {
   shaken?: boolean;
   /** Limits that begin anew each time while it is. */
   fresh?: string[];
+  /** Puts something new into each of them, or of those at one instant, in place of
+   *  what is good only once. */
+  anew?: (body: string) => string;
   /** Sent in place of a body. */
   upload?: Upload;
   /** The same, for one that is there already: see form.ts. */
   raw?: Buffer;
   /** B's body, where A's can't be translated: something worked out from a
-   *  secret of its own. */
+   *  secret of its own. Or each of them gets what the other has made. */
   bodyForB?: Json;
+  /** B may send its answer before it knows how long it gets. */
+  inPieces?: boolean;
+}
+
+/** A word where a number belongs, half a letter: Node looks into some of these, and
+ *  refuses them all the same. Rust alone says that there is no such address. */
+function leadsNowhere(path: string, a: Answer, b: Answer): boolean {
+  const error = (b.json as { error?: { code: string; message: string } } | undefined)?.error;
+  if (b.status !== 404 || error?.message !== 'Not found' || error.code !== 'NOT_FOUND') return false;
+  try {
+    decodeURIComponent(path);
+    return a.status >= 400;
+  } catch {
+    return true;
+  }
 }
 
 export class Twin {
@@ -47,6 +67,8 @@ export class Twin {
   readonly town: Town;
   private readonly first: boolean;
   private readonly mixed: string | undefined;
+  /** No Node behind B. */
+  readonly alone: boolean;
   private readonly sides: { a: Side; b: Side };
   private readonly comparison: Comparison;
 
@@ -55,7 +77,7 @@ export class Twin {
     comparison: Comparison,
     world: World,
     town: Town,
-    { first = false, mixed }: { first?: boolean; mixed?: string } = {},
+    { first = false, mixed, alone = false }: { first?: boolean; mixed?: string; alone?: boolean } = {},
   ) {
     this.sides = sides;
     this.comparison = comparison;
@@ -63,6 +85,7 @@ export class Twin {
     this.town = town;
     this.first = first;
     this.mixed = mixed;
+    this.alone = alone;
   }
 
   get = (who: Person | null, path: string, options?: Options) => this.call(who, 'GET', path, undefined, options);
@@ -79,6 +102,13 @@ export class Twin {
     for (const side of Object.values(this.sides)) side.forget(names);
   };
 
+  /** What somebody else does there, the gateway for example. Both have to give
+   *  the same answer. */
+  inRedis = (...command: string[]): void => {
+    const [a, b] = [this.sides.a, this.sides.b].map((side) => JSON.stringify(side.inRedis(command)));
+    if (a !== b) this.found.push(`${command.join(' ')}, after request ${this.requests}\n    A ${a}, B ${b}`);
+  };
+
   /** From now on Redis has only an error for commands with such a name in them. */
   redisRefuses = (names: RegExp | null): void => {
     for (const side of Object.values(this.sides)) side.redisRefuses(names);
@@ -91,12 +121,13 @@ export class Twin {
   };
 
   /** From now on the database refuses such a change: `INSERT ON sessions`. For
-   *  ever, or for a reason that passes: 53100, its disk is full. */
-  databaseRefuses = async (what: string | null, why = 'P0001'): Promise<void> => {
+   *  ever, or for a reason that passes: 53100, its disk is full. At once, or
+   *  only when it is to be saved. */
+  databaseRefuses = async (what: string | null, why = 'P0001', whenSaved = false): Promise<void> => {
     await this.change('DROP FUNCTION IF EXISTS refuse CASCADE');
     if (what) {
       await this.change(`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no, for a try' USING ERRCODE = '${why}'; END $$;
-        CREATE TRIGGER refuse BEFORE ${what} FOR EACH ROW EXECUTE FUNCTION refuse()`);
+        CREATE ${whenSaved ? `CONSTRAINT TRIGGER refuse AFTER ${what} DEFERRABLE INITIALLY DEFERRED` : `TRIGGER refuse BEFORE ${what}`} FOR EACH ROW EXECUTE FUNCTION refuse()`);
     }
   };
 
@@ -114,12 +145,54 @@ export class Twin {
     await Promise.all([a.unseen((tx) => tx.unsafe(sql)), b.unseen((tx) => tx.unsafe(this.forB(sql)))]);
   };
 
+  /** From now on somebody else has this: `LOCK TABLE …`, or an advisory lock. Whoever
+   *  wants it waits, until what comes back is called. */
+  holds = async (sql: string): Promise<() => Promise<void>> => {
+    const ends = await Promise.all(Object.values(this.sides).map((side) => side.holds(sql)));
+    return async () => void (await Promise.all(ends.map((end) => end())));
+  };
+
+  /** Until both wait for it. */
+  waits = async (): Promise<void> => void (await Promise.all(Object.values(this.sides).map((side) => side.waits())));
+
+  /** Lies in the folder for uploads from now on. */
+  stores = async (...files: Stored[]): Promise<void> => {
+    for (const side of Object.values(this.sides)) await side.store(this.world.now, files);
+  };
+
+  /** Meanwhile nothing can be taken out of this folder, which is one of those for
+   *  uploads. Or, with no rights at all, it can't even be read. */
+  whileLocked = async (path: string, tell: () => Promise<unknown>, rights = 0o555): Promise<void> => {
+    const become = (mode: number) => Promise.all(Object.values(this.sides).map((side) => chmod(join(side.uploads, path), mode)));
+    await become(rights);
+    await tell().finally(() => become(0o755));
+  };
+
+  /** From now on there is no folder for uploads, or a file where it was. */
+  loseUploads = async ({ isFile = false } = {}): Promise<void> => {
+    for (const side of Object.values(this.sides)) await side.loseUploads(isFile);
+  };
+
+  /** What the machine has put there for the server to read, so long ago, below
+   *  `control/` or `backups/`. Null: it is gone. Or it only leads to another
+   *  place. */
+  hostHas = async (name: string, is: string | null, { ago = 0, ...more }: { ago?: number; mode?: number; leadsTo?: string } = {}): Promise<void> => {
+    const at = new Date(Date.now() - ago);
+    for (const side of Object.values(this.sides)) await side.hostHas(name, is, { at, ...more });
+  };
+
   /** What B has in place of something that A said. */
   forB = (text: string): string => this.comparison.forB(text);
 
   /** What LiveKit says from now on. */
   livekitSays = (what: PostOffice['livekitSays']): void => {
     for (const { office } of Object.values(this.sides)) office.livekitSays = what;
+  };
+
+  /** What it says from now on when it is asked that, in this story:
+   *  `ListRooms`, or `ListParticipants g1-c2`. */
+  livekitAnswers = (what: string, page: Page): void => {
+    for (const { office } of Object.values(this.sides)) office.livekitPages.set(what, page);
   };
 
   /** What there is at an address from now on. */
@@ -149,26 +222,58 @@ export class Twin {
     if (options.shaken) {
       for (const wrong of shake(request)) {
         if (options.fresh) this.again(...options.fresh);
-        await this.send([wrong.request], `${name} (${wrong.what})`);
+        await this.send([this.renewed(wrong.request, options)], `${name} (${wrong.what})`);
       }
       if (options.fresh) this.again(...options.fresh);
     }
-    const [answer] = await this.send([request], name, options.bodyForB);
+    const [answer] = await this.send([request], name, options.bodyForB, options.inPieces);
     return answer!;
   }
+
+  /** Has both do what the server does by itself when it is time (src/jobs.ts),
+   *  and compares all that comes of it. What is due a story puts into the past,
+   *  with `change`. Whether it fails has to be said: one that both of them fail
+   *  with would look all right. */
+  job = async (name: string, { fails = false } = {}): Promise<void> => {
+    const { a, b } = this.sides;
+    this.requests++;
+    const behind = this.goesBehind();
+    const [as, bs] = await Promise.all([a.job(name), b.job(name, behind)]);
+    this.count(`job ${name} ${as ? 'done' : 'failed'}`);
+    await this.compare(`job ${name}, step ${this.requests}${behind ? ' (Node)' : ''}`, as !== fails && bs !== fails ? [] : [`worked: A ${as}, B ${bs}`], { wrote: true, refused: !as });
+  };
+
+  /** Has both do what whoever runs the server can ask of it in its container
+   *  (scripts/), and compares what they say and all that comes of it. Each line
+   *  stands in `said` or `complained`. */
+  command = async (words: string[], more: ByHand = {}): Promise<Answer> => {
+    const { a, b } = this.sides;
+    this.requests++;
+    const behind = this.goesBehind();
+    const now = Date.now();
+    const [as, bs] = await Promise.all([a.command(words, more), b.command(words.map(this.forB), more, behind)]);
+    this.count(`zekktris ${words[0]} ${as.status} ${as.body.toString().trim().split('\n')[0]!.slice(0, 100)}`);
+    await this.compare(`zekktris ${words.join(' ')}, step ${this.requests}${behind ? ' (Node)' : ''}`, this.comparison.answers(as, bs, { a: now, b: now }), { wrote: true, refused: as.status !== 0 });
+    return as;
+  };
 
   /** The same `times` over, all at one instant. Which of them is the first to
    *  get something, nobody can tell: the answers are in the order of their
    *  status, and whoever is told more comes first. */
   atOnce = (times: number, who: Person | null, method: string, path: string, body?: Json, options: Options = {}): Promise<Answer[]> => {
     const request = this.request(who, method, path, body, options);
-    return this.send(Array<Request>(times).fill(request), `${who?.name ?? 'nobody'}: ${times} x ${method} ${path}`);
+    const all = Array.from({ length: times }, () => this.renewed(request, options));
+    return this.send(all, `${who?.name ?? 'nobody'}: ${times} x ${method} ${path}`);
   };
+
+  private renewed(request: Request, { anew }: Options): Request {
+    return anew && Buffer.isBuffer(request.body) ? { ...request, body: Buffer.from(anew(request.body.toString('latin1')), 'latin1') } : request;
+  }
 
   private request(who: Person | null, method: string, path: string, body: Json | undefined, options: Options): Request {
     return {
       method,
-      path: /^\/(cdn|api)\//.test(path) ? path : `/api/v1${path}`,
+      path: /^\/(cdn|api|health|metrics)\b/.test(path) ? path : `/api/v1${path}`,
       headers: {
         // Each world its own address, so that limits start anew.
         'x-forwarded-for': `10.9.${this.world.number >> 8}.${this.world.number & 255}`,
@@ -195,7 +300,7 @@ export class Twin {
     };
   }
 
-  private async send(requests: Request[], name: string, bodyForB?: Json): Promise<Answer[]> {
+  private async send(requests: Request[], name: string, bodyForB?: Json, inPieces = false): Promise<Answer[]> {
     const { a: sideA, b: sideB } = this.sides;
     const now = Date.now();
     const asked = requests.map((request) => {
@@ -212,17 +317,26 @@ export class Twin {
       const b = bs[i]!;
       const why = (a.json as { error?: { message: string } } | undefined)?.error?.message ?? '';
       this.count(`${method} ${path.replace(/\?.*/, '').replace(/\d{15,20}/g, ':id')} ${a.status} ${why.slice(0, 100)}${b.headers['x-answered-here'] ? ' (Rust)' : ''}`);
-      return this.comparison.answers(a, b, { a: now, b: now });
+      a.other = b;
+      return this.alone && leadsNowhere(path, a, b) ? [] : this.comparison.answers(a, b, { a: now, b: now }, inPieces);
     });
-    const wrote = method !== 'GET' && as[0]!.status < 300;
-    await Promise.all([sideA.settle(wrote), sideB.settle(wrote)]);
-    const [effectsA, effectsB] = await Promise.all([sideA.takeEffects(), sideB.takeEffects()]);
-    for (const { to, path } of effectsA.letters) this.count(`a letter to ${to}${to === 'livekit' ? `: ${String(path).split('/').at(-1)}` : ''}`);
-    differences.push(...this.comparison.effects(effectsA, effectsB, as.every(({ status }) => status >= 400)));
     const whose = asked.some(({ behind }) => behind) ? ` (${asked.map(({ behind }) => (behind ? 'Node' : 'Rust')).join(', ')})` : '';
-    for (const difference of differences) this.found.push(`${name}, request ${this.requests}${whose}\n    ${difference}`);
-    if (this.first && differences.length) throw new Enough();
+    await this.compare(`${name}, request ${this.requests}${whose}`, differences, {
+      wrote: method !== 'GET' && as[0]!.status < 300,
+      refused: as.every(({ status }) => status >= 400),
+    });
     return as;
+  }
+
+  /** What came of it beside the answers, and then all that was different. */
+  private async compare(name: string, differences: string[], { wrote, refused }: { wrote: boolean; refused: boolean }): Promise<void> {
+    const { a, b } = this.sides;
+    await Promise.all([a.settle(wrote), b.settle(wrote)]);
+    const [effectsA, effectsB] = await Promise.all([a.takeEffects(), b.takeEffects()]);
+    for (const { to, path } of effectsA.letters) this.count(`a letter to ${to}${to === 'livekit' ? `: ${String(path).split('/').at(-1)}` : ''}`);
+    differences.push(...this.comparison.effects(effectsA, effectsB, refused));
+    for (const difference of differences) this.found.push(`${name}\n    ${difference}`);
+    if (this.first && differences.length) throw new Enough();
   }
 
   /** By chance, but with the same seed the same ones every time. */

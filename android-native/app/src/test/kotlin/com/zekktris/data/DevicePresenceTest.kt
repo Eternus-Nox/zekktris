@@ -6,32 +6,45 @@ import org.junit.Test
 
 /** Multi-device presence logic (DevicePresence.kt). Mirrors iOS DevicePresenceTests. */
 class DevicePresenceTest {
-    private val threshold = DevicePresence.IDLE_THRESHOLD_MS
+    private fun use(seconds: Long, foreground: Boolean = true, inCall: Boolean = false) =
+        DevicePresence.use(foreground, seconds * 1_000, inCall)
 
-    @Test fun activeOnlyInForegroundWithRecentInputOrTalking() {
-        assertEquals(true, DevicePresence.isActive(foreground = true, msSinceInteraction = 0, talking = false))
-        assertEquals(true, DevicePresence.isActive(true, threshold - 1, false))
-        assertEquals(false, DevicePresence.isActive(true, threshold, false))
-        assertEquals(false, DevicePresence.isActive(true, null, false))
-        // Talking in voice counts as using the device.
-        assertEquals(true, DevicePresence.isActive(true, threshold * 3, true))
-        // Backgrounded is idle at once, whatever else is going on.
-        assertEquals(false, DevicePresence.isActive(false, 0, false))
-        assertEquals(false, DevicePresence.isActive(false, 0, true))
+    @Test fun onTheScreenItIsInUseThenAwayThenForgotten() {
+        assertEquals(DeviceUse.InUse, use(0))
+        assertEquals(DeviceUse.InUse, use(299))
+        assertEquals(DeviceUse.Away, use(300))
+        assertEquals(DeviceUse.Away, use(1_799))
+        assertEquals(DeviceUse.NotThere, use(1_800))
     }
 
-    @Test fun startingAndStoppingTalkingAreInteractions() {
-        val me = "me"
-        assertEquals(true, DevicePresence.talkingChanged(me, prev = emptySet(), next = setOf(me)))
-        assertEquals(true, DevicePresence.talkingChanged(me, setOf("bob"), setOf("bob", me)))
-        // Stopping counts too: after a 6-minute monologue the idle window
-        // runs from the last word, not the first.
-        assertEquals(true, DevicePresence.talkingChanged(me, setOf(me), emptySet()))
-        assertEquals(true, DevicePresence.talkingChanged(me, setOf(me, "bob"), setOf("bob")))
-        // Only other people talking is not us using the device.
-        assertEquals(false, DevicePresence.talkingChanged(me, setOf("bob"), setOf("bob", "eve")))
-        assertEquals(false, DevicePresence.talkingChanged(me, emptySet(), emptySet()))
-        assertEquals(false, DevicePresence.talkingChanged(null, setOf(me), setOf(me)))
+    /** Closed, another app in front, or locked: at once, even a second after
+     *  a touch. Also in a process that a push has started. */
+    @Test fun notInFrontIsNotThereAtOnce() {
+        assertEquals(DeviceUse.NotThere, use(0, foreground = false))
+        assertEquals(DeviceUse.NotThere, use(1_000, foreground = false))
+    }
+
+    @Test fun aCallIsUseAlsoWithThePhoneLocked() {
+        assertEquals(DeviceUse.InUse, use(3_600, inCall = true))
+        assertEquals(DeviceUse.InUse, use(3_600, foreground = false, inCall = true))
+    }
+
+    @Test fun theClockIsAskedAgainWhenTheAnswerChanges() {
+        fun next(seconds: Long, foreground: Boolean = true, inCall: Boolean = false) =
+            DevicePresence.nextChange(foreground, seconds * 1_000, inCall)?.div(1_000)
+        assertEquals(300L, next(0))
+        assertEquals(1L, next(299))
+        assertEquals(1_500L, next(300))
+        assertNull(next(1_800))
+        assertNull(next(0, foreground = false))
+        assertNull(next(0, inCall = true))
+    }
+
+    /** The words all apps and the server share. */
+    @Test fun whatTheServerIsTold() {
+        assertEquals(mapOf("active" to true), DeviceUse.InUse.wire)
+        assertEquals(mapOf("active" to false, "away" to true), DeviceUse.Away.wire)
+        assertEquals(mapOf("active" to false), DeviceUse.NotThere.wire)
     }
 
     @Test fun pickerShowsTheChosenStatus() {
@@ -88,25 +101,30 @@ class DevicePresenceTest {
 
     @Test fun reportSendsEachChangeOnceAndOnlyWhereSupported() {
         val r = PresenceReport()
-        // Nothing reported yet: IDENTIFY omits `presence` (server reads active).
+        // Nothing reported yet: IDENTIFY omits `presence` (server reads in use).
         assertNull(r.identifyValue())
-        r.report(false)
+        r.report(DeviceUse.NotThere)
         assertNull(r.takeUpdate(live = false, supported = true)) // before READY
         assertNull(r.takeUpdate(live = true, supported = false)) // older server
-        assertEquals(false, r.takeUpdate(live = true, supported = true))
+        assertEquals(DeviceUse.NotThere, r.takeUpdate(live = true, supported = true))
         assertNull(r.takeUpdate(live = true, supported = true)) // never repeated
-        r.report(false)
+        r.report(DeviceUse.NotThere)
         assertNull(r.takeUpdate(live = true, supported = true))
-        r.report(true)
+        r.report(DeviceUse.InUse)
         // A handshake carries it, so no op 3 follows for the same value.
-        assertEquals(true, r.identifyValue())
+        assertEquals(DeviceUse.InUse, r.identifyValue())
         assertNull(r.takeUpdate(live = true, supported = true))
-        r.report(false)
-        assertEquals(false, r.resumeValue())
+        r.report(DeviceUse.NotThere)
+        assertEquals(DeviceUse.NotThere, r.resumeValue())
         assertNull(r.takeUpdate(live = true, supported = true))
         // A change after the handshake goes out once.
-        r.report(true)
-        assertEquals(true, r.takeUpdate(live = true, supported = true))
+        r.report(DeviceUse.InUse)
+        assertEquals(DeviceUse.InUse, r.takeUpdate(live = true, supported = true))
+        // "Away" and "not there" are two things.
+        r.report(DeviceUse.Away)
+        assertEquals(DeviceUse.Away, r.takeUpdate(live = true, supported = true))
+        r.report(DeviceUse.NotThere)
+        assertEquals(DeviceUse.NotThere, r.takeUpdate(live = true, supported = true))
     }
 
     @Test fun resumeWithoutAReportKeepsWhatTheServerHolds() {

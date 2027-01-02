@@ -169,7 +169,32 @@ describe.runIf(dbReady)('cdn: re-key of older message attachments', () => {
     return { owner, channel, message };
   }
 
-  // Shared by the first two tests.
+  it('leaves every address as it is while none of the files is there', async () => {
+    const { message } = await newMessage();
+    const id = nextId();
+    const url = `/cdn/${id}/photo.webp`;
+    await insertRow(message, { id, filename: 'photo.webp', url });
+    // A disk of its own may have this from the start.
+    const other = path.join(uploads.dir, 'lost+found');
+    await fs.mkdir(other);
+    await runCdnRekey();
+    expect((await row(id)).url).toBe(url);
+    await fs.rmdir(other);
+    await fs.rmdir(uploads.dir);
+    await runCdnRekey();
+    expect((await row(id)).url).toBe(url);
+    // Somebody has sent something since.
+    await legacyFile(nextId(), 'new.webp', 'n');
+    await runCdnRekey();
+    expect((await row(id)).url).toBe(url);
+
+    // And once it is there.
+    await legacyFile(id, 'photo.webp', 'p');
+    expect(await runCdnRekey()).toMatchObject({ status: 'done', moved: 1 });
+    expect(storageKeyOfCdnUrl((await row(id)).url)).not.toBeNull();
+  });
+
+  // Shared by the next two tests.
   const ids = {} as Record<'a' | 't' | 'd' | 'x' | 'e' | 'c' | 'v' | 'k', bigint>;
   let owner = 0n;
   let forward = 0n;

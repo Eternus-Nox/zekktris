@@ -102,7 +102,8 @@ async function answers(withinMs: number): Promise<boolean> {
     const answer = await fetch(address, { signal: AbortSignal.timeout(withinMs) });
     await answer.arrayBuffer();
     return answer.ok;
-  } catch {
-    return false;
+  } catch (err) {
+    // Where no port is free to ask from, nothing is known about it.
+    return (err as { cause?: { code?: string } }).cause?.code === 'EADDRNOTAVAIL';
   }
 }

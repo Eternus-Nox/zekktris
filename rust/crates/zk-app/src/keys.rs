@@ -1,5 +1,7 @@
 //! Keys, and the tokens they sign (apps/api/src/lib/jwt.ts).
 
+use aws_lc_rs::agreement::{ECDH_P256, PrivateKey};
+use aws_lc_rs::encoding::{AsBigEndian as _, EcPrivateKeyBin};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::Engine as _;
@@ -36,6 +38,13 @@ impl Key {
     pub fn of_number(secret: &[u8], point: &[u8]) -> Result<Key, String> {
         let key = EcdsaKeyPair::from_private_key_and_public_key(&ECDSA_P256_SHA256_FIXED_SIGNING, secret, point);
         key.map(Key::Es256).map_err(|e| e.to_string())
+    }
+
+    /// A new one, as [`Key::of_number`] takes it: the number, and the point.
+    pub fn new_number() -> (Vec<u8>, Vec<u8>) {
+        let key = PrivateKey::generate(&ECDH_P256).expect("the system's random source");
+        let number: EcPrivateKeyBin = key.as_be_bytes().expect("a number of this curve");
+        (number.as_ref().to_vec(), key.compute_public_key().expect("its point").as_ref().to_vec())
     }
 
     /// A JSON Web Token (RFC 7515). `head` says what it has besides the kind
@@ -130,6 +139,9 @@ mod tests {
                 UnparsedPublicKey::new(algorithm, public).verify(signed.as_bytes(), &URL_SAFE_NO_PAD.decode(signature).unwrap()).unwrap();
             }
         }
+        let (number, point) = Key::new_number();
+        assert_eq!((number.len(), point.len(), point[0]), (32, 65, 4));
+        assert!(Key::of_number(&number, &point).is_ok() && Key::of_number(&number, &Key::new_number().1).is_err());
         for text in ["", "BEGIN", "not a key", "-----BEGIN PRIVATE KEY-----AAAA-----END PRIVATE KEY-----"] {
             assert!(Key::es256(text).is_err() && Key::rs256(text).is_err(), "{text}");
         }

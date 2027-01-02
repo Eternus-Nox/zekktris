@@ -22,21 +22,24 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -51,12 +54,13 @@ import com.zekktris.ui.theme.ZkTheme
 import kotlinx.coroutines.delay
 
 // The surfaces a PENDING poke shows on (AppState.pendingPokes; the rules are in
-// com.zekktris.data.Pokes): the strip pinned above the DM list, the same rows
-// in the Mentions pane, the DM row's pill, the bar under a DM's header and the
-// rail's DM tile badge. iOS draws the same set (PokesStrip, PokePendingBar…).
+// com.zekktris.data.Pokes): the rows in the Mentions pane, the DM row's badge,
+// the bar under a DM's header and the rail's DM tile badge. In the DM list a
+// poke is only its emoji on the person's picture, and nothing stands above the
+// list (the owner's wish). iOS draws the same set (PokeRow, PokePendingBar…).
 
 /** A DM whose notifications are off: its pokes stay off the loud surfaces
- *  (strip, Mentions rows, rail badge, banner); its row keeps the quiet pill. */
+ *  (Mentions rows, rail badge, banner); its row keeps a quiet badge. */
 fun AppState.pokeMuted(channelId: String): Boolean = notificationOverrides["channel:$channelId"] == "nothing"
 
 /** Who poked: the viewer's nickname for them, their name on the DM, or — for
@@ -111,8 +115,8 @@ private fun DismissX(onClick: () -> Unit) {
 
 /**
  * One pending poke: emoji · name · verb · age, then a poke-back chip and the
- * ×. Tapping the row opens the DM. The strip above the DM list and the
- * Mentions pane's Pokes section are made of these.
+ * ×. Tapping the row opens the DM. The Mentions pane's Pokes section is made
+ * of these.
  */
 @Composable
 fun PokeRow(store: AppStore, state: AppState, row: Pokes.Row, now: Long) {
@@ -144,66 +148,6 @@ fun PokeRow(store: AppStore, state: AppState, row: Pokes.Row, now: Long) {
         }
         DismissX { store.dismissPoke(row.channelId) }
     }
-}
-
-/**
- * The pokes waiting for an answer, pinned above the DM list (iOS: the slot
- * the share banner uses): one row per DM, newest first, muted DMs left out.
- * More than [Pokes.STRIP_ROWS] fold into "+N more". Nothing when nothing is
- * pending.
- */
-@Composable
-fun PokesStrip(store: AppStore, state: AppState) {
-    val rows = Pokes.rows(state.pendingPokes) { state.pokeMuted(it) }
-    if (rows.isEmpty()) return
-    val p = ZkTheme.palette
-    val now = rememberMinuteClock()
-    var expanded by remember { mutableStateOf(false) }
-    val shown = if (expanded) rows else rows.take(Pokes.STRIP_ROWS)
-    Column(Modifier.fillMaxWidth().background(p.accent.copy(alpha = 0.10f))) {
-        Column(Modifier.padding(vertical = 4.dp)) {
-            shown.forEach { PokeRow(store, state, it, now) }
-            val more = rows.size - Pokes.STRIP_ROWS
-            if (more > 0) {
-                Text(
-                    if (expanded) "Show less" else "+$more more",
-                    color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
-                    modifier = Modifier
-                        .padding(start = 8.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { expanded = !expanded }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                )
-            }
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(p.lineSoft))
-    }
-}
-
-/**
- * The DM row's pill: the waiting poke's emoji, accent-tinted (the E2EE lock
- * idiom). It pops in while unseen — again for each new poke — and sits still,
- * quieter, once seen.
- */
-@Composable
-fun PokePill(poke: PendingPoke, modifier: Modifier = Modifier) {
-    val p = ZkTheme.palette
-    val scale = remember(poke.id) { Animatable(if (poke.seen) 1f else 0.3f) }
-    LaunchedEffect(poke.id) {
-        if (scale.value < 1f) {
-            scale.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow))
-        }
-    }
-    Text(
-        poke.emoji,
-        fontSize = 13.sp,
-        modifier = modifier
-            .graphicsLayer { scaleX = scale.value; scaleY = scale.value }
-            .clip(CircleShape)
-            .background(p.accent.copy(alpha = if (poke.seen) 0.10f else 0.15f))
-            .border(1.dp, p.accent.copy(alpha = if (poke.seen) 0.25f else 0.45f), CircleShape)
-            .padding(horizontal = 6.dp, vertical = 3.dp),
-    )
 }
 
 /**
@@ -256,21 +200,48 @@ fun PokePendingBar(store: AppStore, state: AppState, channelId: String, poke: Pe
     }
 }
 
-/** The rail DM tile's badge while a poke nobody has looked at waits: its
- *  emoji on an accent disc, ringed in the rail's colour. */
+/**
+ * A waiting poke on a corner, of the rail's DM tile and of the picture in the
+ * DM list: its emoji on a disc with an accent ring, ringed again in the colour
+ * it stands on ([ground]) so it reads as a badge. [quiet] (looked at already,
+ * or a muted DM): without the accent. 24dp with the outer ring.
+ */
 @Composable
-fun RailPokeBadge(emoji: String, modifier: Modifier = Modifier) {
+fun PokeBadge(emoji: String, ground: Color, modifier: Modifier = Modifier, quiet: Boolean = false) {
     val p = ZkTheme.palette
     Box(
         modifier
-            .size(20.dp)
-            .clip(CircleShape)
-            .background(p.bg0)
+            .size(24.dp)
+            .background(ground, CircleShape)
             .padding(2.dp)
-            .clip(CircleShape)
-            .background(p.accent.copy(alpha = 0.30f))
-            .border(1.dp, p.accent.copy(alpha = 0.7f), CircleShape)
-            .semantics { contentDescription = "New poke" },
+            .background(p.bg2, CircleShape)
+            .background(if (quiet) p.bg3 else p.accent.copy(alpha = 0.22f), CircleShape)
+            .border(1.5.dp, if (quiet) ZkInk.ink4 else p.accent, CircleShape)
+            .semantics { contentDescription = if (quiet) "Poked you" else "New poke" },
         contentAlignment = Alignment.Center,
-    ) { Text(emoji, fontSize = 9.sp, lineHeight = 9.sp) }
+    ) {
+        // As large as the disc allows, whatever size of text is chosen.
+        val size = with(LocalDensity.current) { 10.dp.toSp() }
+        Text(
+            emoji, fontSize = size, lineHeight = size,
+            style = TextStyle(
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+            ),
+            // The badge says it in words.
+            modifier = Modifier.clearAndSetSemantics {},
+        )
+    }
+}
+
+/** A new poke's badge pops in, again for each one. */
+@Composable
+fun Modifier.popIn(poke: PendingPoke): Modifier {
+    val scale = remember(poke.id) { Animatable(if (poke.seen) 1f else 0.3f) }
+    LaunchedEffect(poke.id) {
+        if (scale.value < 1f) {
+            scale.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow))
+        }
+    }
+    return graphicsLayer { scaleX = scale.value; scaleY = scale.value }
 }

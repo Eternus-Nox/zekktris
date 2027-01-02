@@ -23,8 +23,7 @@ export const calling = ({ post, delete: remove }: Twin) => ({
   decline: (who: Person | null, channel: string) => post(who, `/channels/${channel}/voice/decline`),
 });
 
-/** A bot has a story of its own: it is asked of Node. */
-const people = (town: Town) => [null, ...everyone(town).filter((who) => who !== town.bob)];
+const people = (town: Town) => [null, ...everyone(town)];
 
 const everywhere: Story = {
   name: 'voice: everyone joins everywhere',

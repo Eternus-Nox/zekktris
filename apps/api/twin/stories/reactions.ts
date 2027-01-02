@@ -5,8 +5,8 @@ import { EMOJI, places, said } from './small-changes-in-channels';
 import { someone } from './small-changes-of-servers';
 
 const own = (channel: string, message: string, emoji: string) => `/channels/${channel}/messages/${message}/reactions/${encodeURIComponent(emoji)}/@me`;
-/** Those who may the least go first. A bot has a story of its own: see README.md. */
-const everyone = (town: Town) => [null, ...Object.values(town.family), ...town.everyone].filter((who) => who !== town.bob);
+/** Those who may the least go first. */
+const everyone = (town: Town) => [null, ...Object.values(town.family), ...town.everyone];
 
 /** Nobody hears of their badges, which would come together with what these
  *  stories are about. What a reaction could earn them is there already: the two

@@ -21,10 +21,13 @@ import { startRegistration } from '../lib/webauthn';
 import { UserTag, StaffName } from '../lib/UserTag';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
+import { UnlessGuarded } from './FamilyParts';
 import { AchievementsShelf } from './AchievementsShelf';
 import { Banner } from './Banner';
 import { useParentalControlsEnabled, setParentalControlsEnabled } from '../lib/familyPrefs';
 import { useHideClanTags, setHideClanTags } from '../lib/displayPrefs';
+import { setMotion, useMotion } from '../lib/motionPrefs';
+import { ToggleRow } from '../lib/ToggleRow';
 import { E2eeLinkPreviewsToggle } from './E2eeLinkPreviewsToggle';
 import { findOwnPushDevice } from '../lib/pushEndpoint';
 import { detectDeviceLabel, forgetWebPush, registerPushAgain, rememberWebPush } from '../lib/pushResync';
@@ -51,6 +54,7 @@ import {
 import { DeviceIcon, deviceLabel } from '../lib/deviceInfo';
 import { DeviceApprovalSection } from './DeviceApproval';
 import { useNavigate } from '../lib/router';
+import { GUIDES } from '../lib/sourceCode';
 import { copyText } from '../lib/clipboard';
 import { qrEncode, qrToSvg } from '../lib/qr';
 import { THEMES, applyTheme, getStoredTheme, type ThemeId } from '../lib/theme';
@@ -1076,6 +1080,14 @@ export function SettingsView() {
             ))}
           </div>
 
+          {/* What moves by itself, on this device (lib/motionPrefs). */}
+          <div className="mt-4 pt-3 border-t border-line">
+            <h3 className="text-sm font-medium text-ink-1">Animations</h3>
+            <div className="mt-2 space-y-2">
+              <MotionToggles />
+            </div>
+          </div>
+
           {/* Avatar Decoration — a cosmetic ring/glow others see on your
               avatar. Saves immediately; previews render the live overlay. */}
           <div className="mt-4 pt-3 border-t border-line">
@@ -1725,47 +1737,24 @@ function GainModeOption({
   );
 }
 
-function ToggleRow({
-  title,
-  help,
-  checked,
-  onChange,
-}: {
-  title: string;
-  help: string;
-  checked: boolean;
-  onChange: (next: boolean) => void;
-}) {
-  // The control is the same pill switch every other boolean on this page
-  // uses (iOS/Android use one Toggle style throughout — a raw checkbox
-  // among eight pills read as a different app). The real <input> stays
-  // for keyboard + screen-reader semantics; it's visually hidden and the
-  // pill is painted next to it, with the focus ring driven off `peer`.
+function MotionToggles() {
+  const pokes = useMotion('pokes');
+  const pet = useMotion('pet');
   return (
-    <label className="flex items-center justify-between gap-3 px-3 py-2 rounded-md bg-bg-1 border border-line cursor-pointer hover:bg-bg-3/40 transition-colors">
-      <div className="min-w-0 flex-1">
-        <div className="text-sm text-ink-1 font-medium">{title}</div>
-        <div className="text-xs text-ink-3 mt-0.5 leading-snug">{help}</div>
-      </div>
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-        className="sr-only peer"
+    <>
+      <ToggleRow
+        title="Pokes float up"
+        help="When somebody has poked you, the emoji rises through the chat."
+        checked={pokes}
+        onChange={(on) => setMotion('pokes', on)}
       />
-      <span
-        className={`relative shrink-0 w-10 h-6 rounded-full transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-accent ${
-          checked ? 'bg-accent/70' : 'bg-bg-3'
-        }`}
-        aria-hidden
-      >
-        <span
-          className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${
-            checked ? 'left-[1.125rem]' : 'left-0.5'
-          }`}
-        />
-      </span>
-    </label>
+      <ToggleRow
+        title="Zekk Pet moves"
+        help="It breathes, blinks and hops in your chats."
+        checked={pet}
+        onChange={(on) => setMotion('pet', on)}
+      />
+    </>
   );
 }
 
@@ -2753,6 +2742,7 @@ function MediaRetentionNotice() {
 
 function BlockedSettings() {
   const { rest } = useAuth();
+  const { state } = useAppState();
   const toasts = useToasts();
   const [blocked, setBlocked] = useState<
     Array<{ id: string; displayName: string; username: string; avatarUrl: string | null }>
@@ -2830,14 +2820,16 @@ function BlockedSettings() {
             <div className="text-sm text-ink-1 truncate">{u.displayName}</div>
             <div className="text-xs text-ink-3 truncate">@{u.username}</div>
           </div>
-          <button
-            type="button"
-            disabled={busy === u.id}
-            onClick={() => void unblock(u.id)}
-            className="text-xs px-2 py-1 rounded text-ink-2 hover:text-ink-1 hover:bg-bg-3 disabled:opacity-60"
-          >
-            {busy === u.id ? 'Unblocking…' : 'Unblock'}
-          </button>
+          <UnlessGuarded supervision={state.supervision}>
+            <button
+              type="button"
+              disabled={busy === u.id}
+              onClick={() => void unblock(u.id)}
+              className="text-xs px-2 py-1 rounded text-ink-2 hover:text-ink-1 hover:bg-bg-3 disabled:opacity-60"
+            >
+              {busy === u.id ? 'Unblocking…' : 'Unblock'}
+            </button>
+          </UnlessGuarded>
         </li>
       ))}
     </ul>
@@ -4543,7 +4535,7 @@ function BotsSection() {
           <p className="text-sm text-ink-3 mt-1 max-w-md">
             Bot accounts authenticate with a token and act through the API.
             Create one, copy its token, and add it to your servers.{' '}
-            <a href="/bots" target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">
+            <a href={GUIDES.bots} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">
               How to make a bot
             </a>
           </p>
@@ -4771,7 +4763,7 @@ function BotsSection() {
                   </div>
                   <p className="text-[0.7rem] text-ink-3">
                     Verify the <code>X-Zekktris-Signature</code> header:
-                    it's <code>sha256(secret + "." + rawBody)</code> as hex.
+                    it's the HMAC-SHA256 of the raw body with this secret, as hex.
                   </p>
                   <div className="flex items-center gap-2">
                     <code className="zk-select-text flex-1 min-w-0 truncate text-xs bg-bg-1 border border-line rounded px-2 py-1 font-mono text-ink-1">

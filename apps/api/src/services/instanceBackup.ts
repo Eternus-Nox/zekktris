@@ -20,16 +20,15 @@
  * returning a per-guild result the admin can review.
  */
 
+import { GUILD_NAME_MAX_LENGTH } from '@zekktris/shared/constants';
 import { asc, isNull } from 'drizzle-orm';
-import { db, schema } from '../db';
-import { errors } from '../errors';
-import {
-  BACKUP_FORMAT,
-  BACKUP_VERSION,
-  exportGuild,
-  importGuild,
-  type GuildBackup,
-} from './guildBackup';
+import { z } from 'zod';
+import { db, refusalFor, schema } from '../db';
+import { AppError, errors } from '../errors';
+import { mended } from '../lib/validate';
+import { nameFromFile } from '../lib/validation';
+import { log } from '../log';
+import { exportGuild, guildBackupSchema, importGuild, type GuildBackup } from './guildBackup';
 
 export const INSTANCE_BACKUP_FORMAT = 'zekktris.instance-backup' as const;
 export const INSTANCE_BACKUP_VERSION = 1 as const;
@@ -44,7 +43,7 @@ export interface InstanceBackup {
   exportedAt: string;
   /** Number of guild backups included. */
   guildCount: number;
-  /** True when the instance has more guilds than MAX_GUILDS (older ones omitted). */
+  /** True when the instance has more guilds than MAX_GUILDS (the newest are left out). */
   truncated: boolean;
   /** Whether branding images were embedded. */
   includeImages: boolean;
@@ -83,9 +82,10 @@ export async function exportInstance(
   for (const r of ids) {
     try {
       guilds.push(await exportGuild(r.id, { includeImages }));
-    } catch {
-      // A guild that was deleted mid-export (or is unreadable) is skipped
-      // rather than failing the whole backup.
+    } catch (err) {
+      // Deleted meanwhile. Whatever else it is: with a server missing nobody
+      // would know, until the day they need it.
+      if (!(err instanceof AppError && err.code === 'NOT_FOUND')) throw err;
     }
   }
 
@@ -116,36 +116,54 @@ export async function importInstance(
   }
   const b = backup as Partial<InstanceBackup>;
   if (b.version !== INSTANCE_BACKUP_VERSION) {
+    const version: unknown = b.version;
     throw errors.badRequest(
-      `Unsupported instance backup version ${String(b.version)} (expected ${INSTANCE_BACKUP_VERSION})`,
+      `Unsupported instance backup version ${typeof version === 'number' ? version : '?'} (expected ${INSTANCE_BACKUP_VERSION})`,
     );
   }
   if (!Array.isArray(b.guilds)) {
     throw errors.badRequest('Instance backup is missing its guilds array');
   }
+  // None that we made has more. Each gets a line in the answer, whatever it is.
+  if (b.guilds.length > MAX_GUILDS) {
+    throw errors.badRequest(`An instance backup holds at most ${MAX_GUILDS} servers`);
+  }
 
   const created: RestoreResult[] = [];
-  for (const g of b.guilds) {
-    const guild = g as Partial<GuildBackup> | undefined;
-    const sourceGuildId = guild?.sourceGuildId ?? '?';
-    const name = guild?.guild?.name ?? '(unknown)';
-    // Quick shape guard so importGuild gets something plausible; importGuild
-    // itself does the deep validation (format/version/@everyone role).
-    if (!guild || guild.format !== BACKUP_FORMAT || guild.version !== BACKUP_VERSION) {
-      created.push({ sourceGuildId, name, ok: false, error: 'invalid or wrong-version guild backup' });
-      continue;
-    }
-    try {
-      const { guildId } = await importGuild(ownerId, guild as GuildBackup);
-      created.push({ sourceGuildId, name, ok: true, guildId: guildId.toString() });
-    } catch (e) {
-      created.push({
-        sourceGuildId,
-        name,
-        ok: false,
-        error: e instanceof Error ? e.message.slice(0, 200) : String(e),
-      });
-    }
-  }
+  for (const guild of b.guilds) created.push(await restoreOne(ownerId, guild));
   return { created };
+}
+
+/** Nobody can be asked for a better name here, and a server isn't to be lost for
+ *  one that was allowed when it was made. */
+const guildSchema = guildBackupSchema.extend({
+  guild: guildBackupSchema.shape.guild.extend({
+    name: z.string().transform((name) => nameFromFile(name, GUILD_NAME_MAX_LENGTH, 'Server')),
+  }),
+});
+
+/** One server of a backup as a new one. Whatever is wrong with it, the others
+ *  come back all the same. */
+async function restoreOne(ownerId: bigint, sent: unknown): Promise<RestoreResult> {
+  let file: unknown;
+  try {
+    file = mended(sent);
+  } catch {
+    // Nested deeper than anything of ours.
+  }
+  const said = (file ?? {}) as { sourceGuildId?: unknown; guild?: { name?: unknown } | null };
+  const which = {
+    sourceGuildId: typeof said.sourceGuildId === 'string' ? said.sourceGuildId : '?',
+    name: typeof said.guild?.name === 'string' ? said.guild.name : '(unknown)',
+  };
+  const read = guildSchema.safeParse(file);
+  if (!read.success) return { ...which, ok: false, error: 'invalid or wrong-version guild backup' };
+  try {
+    const { guildId } = await importGuild(ownerId, read.data as GuildBackup);
+    return { ...which, ok: true, guildId: guildId.toString() };
+  } catch (err) {
+    const refusal = err instanceof AppError ? err : refusalFor(err);
+    if (!refusal) log.error('could not restore a server', { sourceGuildId: which.sourceGuildId, err });
+    return { ...which, ok: false, error: refusal?.message ?? 'Internal server error' };
+  }
 }

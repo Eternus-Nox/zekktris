@@ -464,7 +464,7 @@ pub async fn is_last(tx: &Connection, channel: Id, message: Id, author: Id) -> R
 }
 
 /// Never back: of two who write at once, the later one may be here first.
-async fn is_newest(tx: &Connection, channel: Id, message: Id) -> Result<(), Failed> {
+pub async fn is_newest(tx: &Connection, channel: Id, message: Id) -> Result<(), Failed> {
     tx.run(&LAST, [(&channel, Type::INT8), (&message, Type::INT8)]).await
 }
 

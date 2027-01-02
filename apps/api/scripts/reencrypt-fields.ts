@@ -27,6 +27,8 @@ import { fileURLToPath } from 'node:url';
 import { db, schema, closeDb } from '../src/db';
 import { reencryptToPrimary, isFieldEncryptionEnabled } from '../src/lib/fieldCrypto';
 
+const LOST = 'it was sealed with a key that this server no longer has';
+
 export interface ReencryptStats {
   scanned: number;
   updated: number;
@@ -48,7 +50,8 @@ export async function reencryptAllFields(): Promise<ReencryptStats> {
       botEventSecret: schema.users.botEventSecret,
     })
     .from(schema.users)
-    .where(or(isNotNull(schema.users.totpSecret), isNotNull(schema.users.botEventSecret)));
+    .where(or(isNotNull(schema.users.totpSecret), isNotNull(schema.users.botEventSecret)))
+    .orderBy(schema.users.id);
 
   const stats: ReencryptStats = { scanned: 0, updated: 0, totp: 0, bot: 0, recovery: 0, failures: [] };
 
@@ -56,45 +59,44 @@ export async function reencryptAllFields(): Promise<ReencryptStats> {
     stats.scanned++;
     const patch: { totpSecret?: string; botEventSecret?: string } = {};
     try {
-      if (row.totpSecret) {
-        const next = reencryptToPrimary(row.totpSecret);
-        if (next !== null) {
-          patch.totpSecret = next;
-          stats.totp++;
-        }
-      }
-      if (row.botEventSecret) {
-        const next = reencryptToPrimary(row.botEventSecret);
-        if (next !== null) {
-          patch.botEventSecret = next;
-          stats.bot++;
-        }
-      }
-    } catch (err) {
+      if (row.totpSecret) patch.totpSecret = reencryptToPrimary(row.totpSecret) ?? undefined;
+      if (row.botEventSecret) patch.botEventSecret = reencryptToPrimary(row.botEventSecret) ?? undefined;
+    } catch {
       // Decryptable with no configured key — leave the row alone so no data is
       // lost; report it so the operator can add the missing old key and re-run.
-      stats.failures.push({ id: row.id.toString(), error: (err as Error).message });
+      stats.failures.push({ id: row.id.toString(), error: LOST });
       continue;
     }
-    if (Object.keys(patch).length > 0) {
-      await db.update(schema.users).set(patch).where(eq(schema.users.id, row.id));
-      stats.updated++;
-    }
+    if (!patch.totpSecret && !patch.botEventSecret) continue;
+    // Whoever has set up a new one since keeps it: it has the new key already.
+    const { id, totpSecret, botEventSecret } = schema.users;
+    const asRead = and(
+      eq(id, row.id),
+      patch.totpSecret ? eq(totpSecret, row.totpSecret!) : undefined,
+      patch.botEventSecret ? eq(botEventSecret, row.botEventSecret!) : undefined,
+    );
+    const written = await db.update(schema.users).set(patch).where(asRead).returning({ id });
+    if (written.length === 0) continue;
+    stats.updated++;
+    if (patch.totpSecret) stats.totp++;
+    if (patch.botEventSecret) stats.bot++;
   }
 
   const codes = schema.userRecoveryCodes;
-  for (const { userId, codeHash } of await db.select().from(codes)) {
+  for (const { userId, codeHash } of await db.select().from(codes).orderBy(codes.userId)) {
+    let next: string | null;
     try {
-      const next = reencryptToPrimary(codeHash);
-      if (next === null) continue;
-      await db
-        .update(codes)
-        .set({ codeHash: next })
-        .where(and(eq(codes.userId, userId), eq(codes.codeHash, codeHash)));
-      stats.recovery++;
-    } catch (err) {
-      stats.failures.push({ id: userId.toString(), error: `a recovery code: ${(err as Error).message}` });
+      next = reencryptToPrimary(codeHash);
+    } catch {
+      stats.failures.push({ id: userId.toString(), error: `a recovery code: ${LOST}` });
+      continue;
     }
+    if (next === null) continue;
+    await db
+      .update(codes)
+      .set({ codeHash: next })
+      .where(and(eq(codes.userId, userId), eq(codes.codeHash, codeHash)));
+    stats.recovery++;
   }
 
   return stats;

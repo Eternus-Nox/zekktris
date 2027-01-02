@@ -41,7 +41,10 @@ const SENT: Json[] = [
   { content: 'see https://93-184-216-34.test/' }, { content: 'x', embeds: [], more: 'of it' },
   { content: 'x', username: 'Builder' }, { content: 'x', username: null }, { content: 'x', username: ' \u200b ' }, { content: 'x', username: 'a\u202eb\nc' }, { content: 'x', username: 'n'.repeat(81) }, { content: 'x', username: '' },
   { content: 'x', avatar_url: 'https://ci.test/a.png' }, { content: 'x', avatarUrl: 'https://ci.test/b.png' }, { content: 'x', avatar_url: null, avatarUrl: 'https://ci.test/b.png' }, { content: 'x', avatar_url: 'https://ci.test/a.png', avatarUrl: 7 },
-  { content: 'x', avatar_url: '' }, { content: 'x', avatar_url: 'javascript:alert(1)' }, { content: 'x', avatar_url: '/cdn/1/a.png' }, { content: 'x', avatar_url: `https://ci.test/${'a'.repeat(1010)}` },
+  { content: 'x', avatar_url: '' }, { content: 'x', avatar_url: 'javascript:alert(1)' }, { content: 'x', avatar_url: '/cdn/1/a.png' },
+  // The same with this server's name in front of it, and what only looks like it.
+  ...['https://twin.test/cdn/1/a.png?w=1#x', ' https://TWIN.test:443//cdn/1/a.png ', 'https://twin.test/cdn/../x', 'https://twin.test/x/cdn/1/a.png', 'http://twin.test/cdn/1/a.png', 'https://twin.test.evil.test/cdn/1/a.png'].map((avatar_url) => ({ content: 'x', avatar_url })),
+  { content: 'x', avatar_url: `https://ci.test/${'a'.repeat(1010)}` },
   // Cards.
   { embeds: [CARD] }, { content: 'with one', embeds: [CARD, {}, { title: ' ' }, { description: 'Second' }] }, { embeds: [{}] }, { embeds: [{ color: 5, url: 'https://ci.test' }], text: 'instead' }, { embeds: null, text: 'none' }, { content: ' ', embeds: [{ title: 'only' }] },
   ...['title', 'description', 'author', 'footer', 'image', 'thumbnail', 'fields'].map((only) => ({ embeds: [{ [only]: CARD[only]!, color: 0 }] })),
@@ -76,14 +79,16 @@ const payloads: Story = {
 const whose: Story = {
   name: 'webhooks: whose they are, and where',
   more(world, town) {
-    const { garden, area, channels, thread, threads, adam, nick, ban, dan, hush, mute, bob } = town;
+    const { garden, area, channels, thread, threads, adam, nick, ban, dan, hush, mute, bob, kid, family } = town;
     const by = (who: Person | null, name: string, channel = channels.general) => hook(world, garden, channel, who, name);
     for (const who of everyone(town)) by(who, `of ${who.name}`);
-    for (const [name, owner] of Object.entries({ ban, dan, hush, mute, nick, bob })) by(world.person(`bot of ${name}`, { is_bot: true, bot_owner_id: owner.id }), `of a bot of ${name}`);
+    for (const [name, owner] of Object.entries({ ban, dan, hush, mute, nick, bob, kid, unsaid: family.unsaid })) by(world.person(`bot of ${name}`, { is_bot: true, bot_owner_id: owner.id }), `of a bot of ${name}`);
     // Thrown out of this server alone.
     const out = world.person('out');
     for (const who of [out, world.person('bot of out', { is_bot: true, bot_owner_id: out.id })]) by(who, `of ${who.name}`);
     world.add('bans', { guild_id: garden, user_id: out.id, created_at: world.at(-HOUR) });
+    // A guardian keeps them out, but for one who is in all the same, and one who is 18.
+    for (const who of [kid, family.unsaid, family.grown, nick]) world.add('child_blocked_guilds', { child_id: who.id, guild_id: garden });
     by(null, 'of nobody');
     for (const [name, channel] of Object.entries({ area, thread, ...threads, ...channels })) by(adam, `in ${name}`, channel);
   },
@@ -91,6 +96,8 @@ const whose: Story = {
     for (const { id } of world.tables.get('webhooks')!) for (const _ of [1, 2]) await post(null, address(world, { id }), { content: 'hello' });
     const [, id, token] = /webhooks\/(\d+)\/(.*)/.exec(address(world, { name: 'of olga' }))!;
     for (const to of [`${id}/${token}x`, `${id}/${token!.slice(1)}`, `${id}/short`, `${id}/${'x'.repeat(64)}`, `${id}/${'x'.repeat(65)}`, `7/${token}`, `x/${token}`, `${id}/${token}/x`, `${id}`, `${id}/`, `${'9'.repeat(20)}/${token}`]) await post(null, `/api/webhooks/${to}`, { content: 'hello' });
+    // As some libraries put it together. That leads nowhere, and the key is a right one.
+    for (const version of ['v1', 'v10']) await post(null, `/api/${version}/webhooks/${id}/${token}`, { content: 'hello' });
     // First what is wrong with it, and then whether it exists.
     await post(null, `/api/webhooks/${id}/unknown-token`, {});
     await post(null, `/api/webhooks/${id}/unknown-token`, { content: 'x', username: ' ' });

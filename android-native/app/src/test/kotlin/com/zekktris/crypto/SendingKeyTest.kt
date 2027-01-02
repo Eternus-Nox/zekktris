@@ -1,6 +1,7 @@
 package com.zekktris.crypto
 
 import com.zekktris.data.model.Channel
+import com.zekktris.data.model.PublicUser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -71,6 +72,31 @@ class SendingKeyTest {
         assertThrows(CancellationException::class.java) {
             runBlocking { sendingKey({ null }, { key }) { throw CancellationException("stopped") } }
         }
+    }
+
+    @Test
+    fun `a notification names the chat it is from, or it doesn't`() {
+        val bob = Channel(id = "1", type = "dm", recipients = listOf(PublicUser(id = "5", username = "bob", displayName = "Bob")))
+        val family = Channel(id = "2", type = "group_dm", name = "Family", recipients = bob.recipients)
+        val unnamed = Channel(id = "3", type = "group_dm", recipients = bob.recipients)
+        val general = Channel(id = "4", type = "guild_text", guildId = "9", name = "general")
+        for ((shown, chat, isNamed) in listOf(
+            Triple(Shown("Bob", null), bob, true),
+            Triple(Shown("Anna", null), bob, false),
+            Triple(Shown("New message", null), bob, false),
+            Triple(Shown(null, null), bob, false), // from before this version
+            Triple(Shown("Bob", null), bob.copy(recipients = null), false),
+            Triple(Shown(null, null), bob.copy(recipients = null), false),
+            Triple(Shown("Bob", "Family"), family, true),
+            Triple(Shown("Bob", null), family, false),
+            Triple(Shown("Bob", "Friends"), family, false),
+            Triple(Shown("Bob", "Group"), unnamed, true),
+            Triple(Shown("Bob", "#general"), general, true),
+            Triple(Shown("Bob", null), general, false),
+            Triple(Shown("Bob", "#general"), null, true), // its server was never opened here
+            Triple(Shown("Bob", "Family"), null, false),
+            Triple(Shown("Bob", null), null, false),
+        )) assertEquals("$shown ${chat?.type}", isNamed, shown.names(chat))
     }
 
     @Test

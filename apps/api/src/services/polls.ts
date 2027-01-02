@@ -530,7 +530,7 @@ export async function runPollExpirySweep(): Promise<
   // hard-cascade) but skipping the broadcast saves wire traffic for
   // a message no client is rendering.
   const out: Array<{ pollId: bigint; channelId: bigint; messageId: bigint }> = [];
-  for (const u of updated) {
+  for (const u of updated.sort((a, b) => (a.pollId < b.pollId ? -1 : 1))) {
     const m = messageChannelById.get(u.messageId);
     if (!m || m.deletedAt) continue;
     out.push({ pollId: u.pollId, channelId: m.channelId, messageId: u.messageId });

@@ -6,13 +6,13 @@ mod confirming;
 mod forgotten;
 
 use crate::routes::{Route, routes};
-use crate::signin::{anyone, anyone_signed_in, person, sign_in};
+use crate::signin::{account, anyone, anyone_signed_in, person, sign_in};
 
-pub const ROUTES: &[Route] = routes![
+pub static ROUTES: &[Route] = routes![
     GET "/api/v1/auth/email-verification-required" => anyone(confirming::is_needed),
     POST "/api/v1/auth/verify-email" => anyone_signed_in(confirming::confirm),
     POST "/api/v1/auth/resend-verification" => person(confirming::send_again),
-    POST "/api/v1/auth/change-unverified-email" => person(confirming::send_elsewhere),
+    POST "/api/v1/auth/change-unverified-email" => account(confirming::send_elsewhere),
     POST "/api/v1/auth/forgot-password" => anyone(forgotten::send),
     POST "/api/v1/auth/reset-password" => anyone(forgotten::reset),
     POST "/api/v1/users/@me/email/change-request" => sign_in(another_address::ask),

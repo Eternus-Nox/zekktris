@@ -232,6 +232,16 @@ pub async fn mine(db: &Connection, dm: Id, me: Id) -> Result<Mine, Refusal> {
     mine.ok_or_else(|| not_found("Channel"))
 }
 
+const IS_SILENT: Query = Query {
+    name: "is a dm silent for them",
+    sql: "SELECT 1 FROM notification_overrides WHERE user_id = $1 AND target_type = 'channel' AND target_id = $2 AND level = 'nothing'",
+};
+
+/// They want to hear nothing from there.
+pub async fn is_silent(db: &Connection, dm: Id, who: Id) -> Result<bool, Failed> {
+    db.any(&IS_SILENT, [(&who, Type::INT8), (&dm, Type::INT8)]).await
+}
+
 /// Begins as what the apps encrypt does.
 pub fn is_encrypted(text: &str) -> bool {
     let version = text.strip_prefix("zkE2EE/").and_then(|rest| rest.split_once(':')).map_or("", |(version, _)| version);

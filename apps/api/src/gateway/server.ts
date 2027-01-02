@@ -21,7 +21,7 @@
  *   - IDENTIFY: validates token, loads membership snapshot, sends READY
  *   - HEARTBEAT: bumps the watchdog, replies HEARTBEAT_ACK
  *   - RESUME: replays a retained session's missed events (see handleResume)
- *   - PRESENCE_UPDATE: this device's activity {active} — feeds the user's
+ *   - PRESENCE_UPDATE: what is done with this device — feeds the user's
  *     effective presence (gateway/presence.ts)
  */
 
@@ -41,6 +41,7 @@ import { verifyAccessToken } from '../auth/tokens';
 import { db, schema } from '../db';
 import { eq } from 'drizzle-orm';
 import { log } from '../log';
+import { type Activity, activityOf } from './activity';
 import { Connection } from './connection';
 import { FrameBudget, rawFrameBytes } from './frameBudget';
 import { initInternalDispatchBus } from './dispatch';
@@ -73,11 +74,11 @@ import {
 
 const GATEWAY_PATH = '/gateway';
 
-/** Grace after one of several live connections closes before the user's
- *  presence is recomputed, so a reconnect blip (tab reload, network handoff)
- *  doesn't flap their dot. The LAST connection closing waits for the longer
- *  voice-eviction grace instead (VOICE_EVICT_GRACE_MS). */
-export const PRESENCE_CLOSE_GRACE_MS = 5_000;
+/** For how long a device counts on as it was once it has closed, or says that
+ *  it is used less: a reload, a change of network or a glance at another app
+ *  doesn't flap anyone's dot. */
+export const PRESENCE_CLOSE_GRACE_MS = 10_000;
+let presenceCloseGraceMs = PRESENCE_CLOSE_GRACE_MS;
 
 /** Test seams; production passes none and gets the defaults. */
 export interface GatewayOptions {
@@ -97,11 +98,11 @@ export interface GatewayOptions {
 let wss: WebSocketServer | null = null;
 /** Timers owned by the attached gateway, cleared by detachGateway. */
 let gatewayTimers: Array<ReturnType<typeof setInterval>> = [];
-let pendingPresenceRecomputes = new Map<bigint, ReturnType<typeof setTimeout>>();
 
-/** A valid `presence` from IDENTIFY/RESUME, or null if absent/malformed. */
-function presenceActivity(p: PresenceActivity | undefined): boolean | null {
-  return p && typeof p === 'object' && typeof p.active === 'boolean' ? p.active : null;
+/** A device of theirs has closed, or its session goes on on another socket. */
+function countOn(userId: bigint, conn: Connection): void {
+  const reported = conn.reportsActivity || !conn.legacyAutoAway;
+  presence().countOn(userId, { activity: conn.activity, reported }, conn.countsFor(presenceCloseGraceMs));
 }
 
 /** Attach the gateway to a running http.Server. Idempotent. */
@@ -156,27 +157,8 @@ export function attachGateway(httpServer: HttpServer, opts: GatewayOptions = {})
     gatewayTimers.push(beat, sweep);
   }
 
-  // A live connection closed: recompute after a short grace (the device that
-  // left may have been the one in use). Debounced per user. For the user's
-  // last socket on this replica the device is held through the voice grace
-  // (below); the close grace then only SETTLES the hold — it keeps them from
-  // reading offline but no longer counts as in use while another device,
-  // e.g. on another replica, is connected (gateway/presence.ts).
-  const presenceCloseGraceMs = opts.presenceCloseGraceMs ?? PRESENCE_CLOSE_GRACE_MS;
-  function scheduleCloseGraceRecompute(userId: bigint): void {
-    const prior = pendingPresenceRecomputes.get(userId);
-    if (prior) clearTimeout(prior);
-    const t = setTimeout(() => {
-      pendingPresenceRecomputes.delete(userId);
-      presenceEngine.settleHold(userId);
-      void presenceEngine.recompute(userId);
-    }, presenceCloseGraceMs);
-    (t as { unref?: () => void }).unref?.();
-    pendingPresenceRecomputes.set(userId, t);
-  }
-  registry.onUserConnectionClosed = (userId: bigint) => {
-    scheduleCloseGraceRecompute(userId);
-  };
+  presenceCloseGraceMs = opts.presenceCloseGraceMs ?? PRESENCE_CLOSE_GRACE_MS;
+  registry.onUserConnectionClosed = countOn;
   // A pre-update device gone for good (its resume window ran out) can end
   // an automatic away it set.
   registry.onLegacyGhostEvicted = (userId: bigint) => {
@@ -201,25 +183,21 @@ export function attachGateway(httpServer: HttpServer, opts: GatewayOptions = {})
   //      broadcast a leave so the channel's voice list updates.
   //   2. Presence: their `users.status` row stays at whatever it was
   //      (online/idle/dnd), so other users would forever see them as
-  //      online. Recompute it (→ 'offline' unless they're connected to
-  //      another replica) and broadcast PRESENCE_UPDATE.
+  //      online. It is recomputed after the close grace (→ 'offline' unless
+  //      they're connected to another replica), which broadcasts
+  //      PRESENCE_UPDATE.
   // Fire-and-forget — the hook signature is sync to keep registry.ts
   // free of async machinery.
   registry.onUserFullyDisconnected = (userId: bigint, conn: Connection) => {
-    // Until the grace below ends the user still counts as connected (with
-    // the last device's activity until the close grace settles it), so no
-    // other recompute flips them offline early — the offline flip keeps the
-    // voice grace's timing.
-    presenceEngine.hold(userId, conn.presenceActive, conn.reportsActivity || !conn.legacyAutoAway);
-    scheduleCloseGraceRecompute(userId);
+    presenceEngine.left(userId);
+    countOn(userId, conn);
     // GRACE PERIOD before evicting from voice. A gateway WebSocket blip
     // (WiFi->LTE handoff, brief network loss — likelier under the load
     // of video/screen share) is NOT the same as leaving the call: the
     // LiveKit media connection usually survives or reconnects on its
     // own. Evicting instantly told the peer "they left", which made the
     // 1:1 auto-hangup kill perfectly good calls. We wait, and cancel if
-    // the user re-identifies in time. Presence offline-flip waits with
-    // it (harmless either way).
+    // the user re-identifies in time.
     armVoiceEviction(userId, 0);
   };
   registry.onUserConnected = (userId: bigint) => {
@@ -277,12 +255,8 @@ export function attachGateway(httpServer: HttpServer, opts: GatewayOptions = {})
       await leaveVoiceAndStages(userId, opts);
 
       try {
-        // The grace is over: drop the hold and recompute. With no live
-        // connection anywhere this writes 'offline' (an 'invisible' user stays
-        // 'invisible' — it already reads as offline to others and is their
-        // choice), stamps "last online" and broadcasts to every guild, DM
-        // peer and friend. If they reconnected — here or on another replica —
-        // the recompute simply reflects that.
+        // That is decided, so their entry in Redis goes. If they reconnected
+        // — here or on another replica — the recompute simply reflects that.
         presenceEngine.release(userId);
         await presenceEngine.recompute(userId);
       } catch (err) {
@@ -415,8 +389,7 @@ export function detachGateway(): void {
   if (!wss) return;
   for (const t of gatewayTimers) clearInterval(t);
   gatewayTimers = [];
-  for (const t of pendingPresenceRecomputes.values()) clearTimeout(t);
-  pendingPresenceRecomputes = new Map();
+  presence().forgetClosed();
   registry.onUserConnectionClosed = null;
   registry.onLegacyGhostEvicted = null;
   registry.resumeWindowMs = RESUME_WINDOW_MS;
@@ -609,9 +582,10 @@ async function handleIdentify(conn: Connection, payload: IdentifyPayload | undef
     viewableChannels,
   );
   conn.authSessionId = sessionId;
-  // This device's activity at connect. Absent (legacy client) = active.
-  conn.presenceActive = presenceActivity(payload.presence) ?? true;
-  conn.reportsActivity = presenceActivity(payload.presence) !== null;
+  // What is done with this device. Unsaid (legacy client) = in use.
+  const activity = activityOf(payload.presence);
+  conn.activity = activity ?? 'active';
+  conn.reportsActivity = activity !== null;
   // NOTE: indexing for live fan-out is deferred until AFTER the READY frame is
   // sent (below) — see the comment there. Indexing here would let an event
   // fanned out during the awaited voice-states read reach this socket with a
@@ -768,7 +742,8 @@ async function handleIdentify(conn: Connection, payload: IdentifyPayload | undef
   // connected for three days would read as "last seen 3 days ago" the
   // instant the server crashed. No-ops (in SQL) while they're invisible.
   // Runs after READY is already on the wire, so it adds no login latency.
-  await touchLastSeen(userId);
+  // A phone that a push has woken hasn't seen anybody.
+  if (conn.activity !== 'absent') await touchLastSeen(userId);
 
   log.info('gateway: identified', { sessionId: conn.id, userId: userId.toString() });
 }
@@ -884,6 +859,7 @@ async function handleResume(conn: Connection, payload: ResumePayload | undefined
       live.resumeBuffer.canResume(payload.seq, live.currentSeq)
     ) {
       registry.takeoverLiveSession(live);
+      countOn(userId, live);
       prev = live;
     }
   }
@@ -902,10 +878,11 @@ async function handleResume(conn: Connection, payload: ResumePayload | undefined
   const missed = prev.resumeBuffer.framesAfter(payload.seq);
   conn.adoptResumedSession(prev);
   conn.authSessionId = sessionId;
-  // The client's current activity, if it sent one (else the session's).
-  const resumedActivity = presenceActivity(payload.presence);
-  if (resumedActivity !== null) {
-    conn.presenceActive = resumedActivity;
+  // What is done with the device now, if the client says it (else what it said
+  // last).
+  const activity = activityOf(payload.presence);
+  if (activity !== null) {
+    conn.activity = activity;
     conn.reportsActivity = true;
   }
   for (const json of missed) conn.sendRaw(json);
@@ -931,7 +908,7 @@ async function handleResume(conn: Connection, payload: ResumePayload | undefined
     },
   });
   // Same session-start bound as IDENTIFY — a RESUME is a connect too.
-  await touchLastSeen(userId);
+  if (conn.activity !== 'absent') await touchLastSeen(userId);
 
   log.info('gateway: resumed', {
     sessionId: conn.sessionId,
@@ -943,19 +920,18 @@ async function handleResume(conn: Connection, payload: ResumePayload | undefined
 // ── PRESENCE_UPDATE ────────────────────────────────────────────────────────
 
 /**
- * Op 3 `{ active }`: this device's activity changed. Ignored before IDENTIFY
- * and when malformed; a repeat of the current value is ignored and changes
- * are rate-limited per connection (Connection.reportPresenceActivity) — never
- * a reason to close the socket. Each applied change recomputes the user's
- * effective presence.
+ * Op 3: something else is done with this device than before. Ignored before
+ * IDENTIFY and when malformed — never a reason to close the socket. Each change
+ * that counts (Connection.reportActivity) recomputes the user's effective
+ * presence.
  */
 function handlePresenceUpdate(conn: Connection, payload: PresenceUpdatePayload | undefined): void {
   if (!conn.isAuthenticated() || conn.userId === null || conn.detached) return;
-  const active = presenceActivity(payload);
-  if (active === null) return;
+  const activity = activityOf(payload);
+  if (activity === null) return;
   conn.reportsActivity = true;
   const userId = conn.userId;
-  conn.reportPresenceActivity(active, () => {
+  conn.reportActivity(activity, presenceCloseGraceMs, () => {
     void presence().recompute(userId);
   });
 }

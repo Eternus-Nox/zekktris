@@ -35,7 +35,9 @@
  *     the row still keyless. The next run finds that key and reuses it. A
  *     database error inside the transaction moves the files back first.
  *   - A row whose file is gone still gets a keyed url, so no row is left at a
- *     guessable URL and the job has nothing to come back for.
+ *     guessable URL and the job has nothing to come back for. Unless not one
+ *     of the files is there: then the upload folder isn't yet, or is another
+ *     one, and nothing would find them again at their new addresses.
  *   - One runner across replicas (a Postgres advisory lock, see runCdnRekey),
  *     batches by id, progress logged as counts only, stops between rows on
  *     shutdown and resumes on the next start. Each pass records how far it got
@@ -146,7 +148,7 @@ async function readFolder(idDir: string): Promise<{ files: string[]; keyDirs: st
   }
   return {
     // Everything that isn't a folder belongs to the row and moves with it:
-    // the file itself, a pre-compression original or a ".<name>.compress.tmp"
+    // the file itself, a pre-compression original or a ".compress.tmp"
     // a crash left behind. A dotfile at a guessable path is served by Caddy
     // as readily as the file.
     files: entries.filter((e) => !e.isDirectory()).map((e) => e.name),
@@ -308,6 +310,17 @@ async function rekeyRow(id: bigint): Promise<RowOutcome> {
   });
 }
 
+/** Whether one of those rows has its folder in the upload folder. */
+async function isOneThere(rows: Array<{ id: bigint }>): Promise<boolean> {
+  try {
+    const names = new Set(await fs.readdir(env.UPLOAD_DIR));
+    return rows.some(({ id }) => names.has(id.toString()));
+  } catch (err) {
+    if (errorCode(err) === 'ENOENT') return false;
+    throw err;
+  }
+}
+
 /** The mark the last pass left (CDN_REKEY_COVERED_SETTING), 0 if none. */
 async function coveredBelow(): Promise<bigint> {
   const v = await getSetting(CDN_REKEY_COVERED_SETTING);
@@ -340,6 +353,8 @@ export async function runCdnRekey(
     gte(schema.attachments.id, from),
     sql`${schema.attachments.url} ~ ${KEYLESS_URL_SQL}`,
   );
+  const old = await db.select({ id: schema.attachments.id }).from(schema.attachments).where(keyless);
+  if (old.length > 0 && !(await isOneThere(old))) return result;
 
   const errorCodes: Record<string, number> = {};
   let started = false;

@@ -15,18 +15,21 @@ use crate::{json, time};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
+use std::error::Error as _;
+use std::io;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, duplex};
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
-use tokio_postgres::config::SslMode;
+use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{FromSql, IsNull, ToSql};
-use tokio_postgres::{Client, NoTls, Statement};
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage, Statement};
 
 pub use tokio_postgres::{Config, Error, Row, types::Type};
 
@@ -377,6 +380,15 @@ pub fn address(url: &str, name: &str) -> Result<Config, &'static str> {
     Ok(config)
 }
 
+/// Without the password.
+pub fn place(config: &Config) -> String {
+    let host = config.get_hosts().first().map_or_else(String::new, |host| match host {
+        Host::Tcp(name) => format!("{name}:{}", config.get_ports().first().unwrap_or(&5432)),
+        Host::Unix(folder) => folder.display().to_string(),
+    });
+    format!("{host}/{}", config.get_dbname().unwrap_or_default())
+}
+
 impl Db {
     /// Keeps `size` connections open from here on, on the current runtime.
     pub fn start(config: &Config, size: usize) -> Db {
@@ -640,14 +652,42 @@ fn reason(e: &tokio_postgres::Error) -> String {
         Some(code) => code.code().to_owned(),
         // Not from the server: about the connection, or a column's type.
         None if e.is_closed() || e.to_string().starts_with("error communicating with the server") => LOST.into(),
-        None => e.to_string(),
+        None => match e.source().and_then(|why| why.downcast_ref::<io::Error>()) {
+            Some(why) => why.to_string(),
+            None => e.to_string(),
+        },
     }
+}
+
+/// The same for whoever runs the server, when they have asked for something: it
+/// may quote a value, so it isn't for the log.
+pub fn in_words(e: &Error) -> String {
+    let said = e.as_db_error().map(|why| why.message().to_owned());
+    said.or_else(|| e.source().map(ToString::to_string)).unwrap_or_else(|| e.to_string())
+}
+
+/// A connection of its own. It ends some time after the client is dropped. An error
+/// is for whoever runs the server.
+pub async fn connect(config: &Config) -> Result<(Client, JoinHandle<Result<(), Error>>), String> {
+    let connected = timeout(CONNECT, config.connect(NoTls)).await.map_err(|_| NO_ANSWER)?;
+    let (client, line) = connected.map_err(|e| in_words(&e))?;
+    Ok((client, tokio::spawn(line)))
+}
+
+/// The first value of each row, on a connection of its own. An error is for
+/// whoever runs the server.
+pub async fn ask(config: &Config, sql: &str) -> Result<Vec<String>, String> {
+    let (client, line) = connect(config).await?;
+    let said = client.simple_query(sql).await.map_err(|e| in_words(&e));
+    drop(client);
+    line.await.ok();
+    Ok(said?.iter().filter_map(|part| if let SimpleQueryMessage::Row(row) = part { row.get(0).map(str::to_owned) } else { None }).collect())
 }
 
 /// A `timestamptz`, in milliseconds since 1970: cut, not rounded, as the API
 /// does. Nothing finer goes into the database either: Node could never find
 /// such a row again by its time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Millis(pub i64);
 
 const FROM_1970_TO_2000: i64 = 946_684_800_000;
@@ -809,6 +849,22 @@ mod tests {
             assert_eq!(config.get_password(), Some(password.as_bytes()));
             assert_eq!(config.get_hosts(), [tokio_postgres::config::Host::Tcp("db".into())]);
         }
+    }
+
+    #[tokio::test]
+    async fn says_why_there_is_no_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = address(&format!("postgres://u:secret@{}/d", listener.local_addr().unwrap()), "x").unwrap();
+        tokio::time::pause(); // or this takes ten seconds
+        // On a busy machine the clock jumps before the connection stands. Then that took too long.
+        let why = ask(&config, "SELECT 1").await.unwrap_err();
+        assert!(["no answer", "connection timed out"].contains(&&*why), "{why}");
+        tokio::time::resume();
+        drop(listener);
+        let why = ask(&config, "SELECT 1").await.unwrap_err();
+        assert!(why.starts_with("Connection refused"), "{why}");
+        let why = config.connect(NoTls).await.err().unwrap();
+        assert!(reason(&why).starts_with("Connection refused"), "{why}");
     }
 
     #[tokio::test]

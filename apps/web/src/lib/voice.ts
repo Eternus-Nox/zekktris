@@ -1041,6 +1041,8 @@ export type VoiceErrorCode =
   // distinct from `mic_denied_browser` so the screen-share UI (which
   // suppresses that code to swallow picker-cancel) still surfaces it.
   | 'screenshare_ended'
+  // The media server wanted our microphone or camera on. It stays off.
+  | 'switched_on'
   // The user hung up ([hangUpVoice]) while this join was still in flight.
   // Not a failure: join sites still roll their server-side join back, but
   // show no error for it.
@@ -1171,6 +1173,9 @@ const EVERYTHING: CallRights = { microphone: true, camera: true, screen: true };
 let callRights = EVERYTHING;
 let selfMuted = false;
 let deafenedFlag = false;
+let cameraWanted = false;
+/** How many of our own switches of microphone and camera are under way. */
+let switching = 0;
 /** What was pressed since the last claim. The buttons are there before the call
     is, and the server, which forgets both at a join, has heard of it. */
 let pressed: { muted?: boolean; deafened?: boolean } = {};
@@ -1255,8 +1260,25 @@ let openMicrophone: (() => Promise<void>) | null = null;
 /** Opens or closes it, after any of what isMicOpen() goes by has changed. */
 async function applyMicrophone(): Promise<void> {
   if (!room) return;
-  if (isMicOpen() && openMicrophone && !findMicrophone(room.localParticipant)) await openMicrophone();
-  else await room.localParticipant.setMicrophoneEnabled(isMicOpen());
+  switching += 1;
+  try {
+    if (isMicOpen() && openMicrophone && !findMicrophone(room.localParticipant)) await openMicrophone();
+    else await room.localParticipant.setMicrophoneEnabled(isMicOpen());
+  } finally {
+    switching -= 1;
+  }
+}
+
+/** What we have muted is switched on by us and by nobody else. The library
+    obeys a media server that says so, too. An honest one never does. */
+function keepOff(publication: { source: string; unmute(): Promise<unknown> }): void {
+  const { source } = publication;
+  const unmute = publication.unmute.bind(publication);
+  publication.unmute = async () => {
+    if (source === 'microphone' ? isMicOpen() : source !== 'camera' || cameraWanted) return unmute();
+    // Otherwise it's a press of our own that the next press has overtaken.
+    if (!switching) publishVoiceError(new VoiceError('switched_on', `The call server tried to switch on your ${source}. It stays off.`));
+  };
 }
 
 const applyMicrophoneOrSayWhy = (): void => {
@@ -2163,6 +2185,7 @@ async function performConnect(args: ConnectArgs, gen: number): Promise<void> {
   // whichever fires first triggers the rebuild.
   r.on(RoomEvent.TrackUnpublished, rebuildTracks as never);
   r.on(RoomEvent.LocalTrackPublished, rebuildTracks as never);
+  r.on(RoomEvent.LocalTrackPublished, keepOff as never);
   r.on(RoomEvent.LocalTrackUnpublished, rebuildTracks as never);
   // TrackMuted on a REMOTE track means the publisher disabled the
   // track without unpublishing. The <video> element keeps the last
@@ -3150,6 +3173,8 @@ function reconcileCameraCapture(
  */
 export async function setCameraEnabled(on: boolean): Promise<void> {
   if (!room) return;
+  cameraWanted = on;
+  switching += 1;
   try {
     if (on) {
       // Resolve the user's saved quality preference and translate it
@@ -3332,6 +3357,8 @@ export async function setCameraEnabled(on: boolean): Promise<void> {
     }
   } catch (err) {
     throw mediaErrorToVoiceError(err);
+  } finally {
+    switching -= 1;
   }
 }
 

@@ -44,7 +44,7 @@ describe('noStoreByDefault', () => {
 });
 
 describe('createApp() Cache-Control', () => {
-  it('API responses default to no-store; other paths are left alone', async () => {
+  it('everything defaults to no-store, also how the server is', async () => {
     const app = createApp();
     const missing = await app.request('/api/v1/no-such-route');
     expect(missing.status).toBe(404);
@@ -52,6 +52,6 @@ describe('createApp() Cache-Control', () => {
 
     const health = await app.request('/health');
     expect(health.status).toBe(200);
-    expect(health.headers.get('cache-control')).toBeNull();
+    expect(health.headers.get('cache-control')).toBe('no-store');
   });
 });

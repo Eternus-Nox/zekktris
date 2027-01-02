@@ -1,5 +1,5 @@
 /** Asks before something that can't be taken back, or that leads out of the app. */
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Portal } from '../lib/Portal';
 
 export function ConfirmDialog({
@@ -20,8 +20,25 @@ export function ConfirmDialog({
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const [opener] = useState(() => document.activeElement);
+  useEffect(
+    () => () => {
+      if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
+    },
+    [opener],
+  );
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      if (e.key === 'Tab') {
+        // Round and round in here, also when the focus got lost on a button
+        // that was switched off.
+        const buttons = [...(box.current?.querySelectorAll<HTMLElement>('button:enabled') ?? [])];
+        const at = buttons.indexOf(document.activeElement as HTMLElement);
+        const next = at < 0 ? 0 : at + (e.shiftKey ? -1 : 1);
+        buttons.at(next % buttons.length)?.focus();
+        e.preventDefault();
+      }
       if (e.key !== 'Escape') return;
       // Not also what the question came from.
       e.stopPropagation();
@@ -44,7 +61,9 @@ export function ConfirmDialog({
         onClick={onClose}
       >
         <div
+          ref={box}
           role="alertdialog"
+          aria-modal="true"
           aria-label={title}
           className="bg-bg-2 border border-line rounded-lg shadow-2xl max-w-sm w-full p-5"
           onClick={(e) => e.stopPropagation()}
@@ -54,6 +73,7 @@ export function ConfirmDialog({
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              autoFocus
               onClick={onClose}
               className="px-3 py-1.5 rounded text-sm text-ink-2 hover:text-ink-1 hover:bg-bg-3"
             >

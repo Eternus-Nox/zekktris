@@ -25,6 +25,7 @@ import { errorHandler } from '../src/middleware';
 import { createSession } from '../src/auth/sessions';
 import { signAccessToken } from '../src/auth/tokens';
 import { enableE2ee } from '../src/services/dms';
+import { canShrinkPictures } from '../src/lib/media';
 import type { PushPayload } from '../src/services/push';
 import * as push from '../src/services/push';
 import { createUser, createDmChannel, createMessage, addRelationship, cleanupAll } from './seed';
@@ -112,7 +113,7 @@ describe.runIf(dbReady)('message push payloads through the send route (integrati
     await closeDb();
   });
 
-  it('a plaintext photo with a caption: the caption, and imageUrl = the server thumbnail', async () => {
+  it.runIf(canShrinkPictures())('a plaintext photo with a caption: the caption, and imageUrl = the server thumbnail', async () => {
     const { a, b, dm } = await pair();
     const r = await sendForm(a, dm, form({ content: 'look' }, { 'files[0]': new File([PNG], 'dot.png', { type: 'image/png' }) }));
     expect(r.status).toBe(201);

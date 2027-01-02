@@ -21,7 +21,8 @@ import { errors } from '../errors';
 import { log } from '../log';
 import { writeAudit } from './audit';
 import { isCurrentlyBanned } from './instanceBans';
-import { endMembership } from './members';
+import { botsIn, endMembership, holdMembership } from './members';
+import { mustStillBeThere } from './tombstones';
 import { DEFAULT_EVERYONE_PERMISSIONS } from '@zekktris/shared/permissions';
 import { EVERYONE_ROLE_NAME } from '@zekktris/shared/constants';
 
@@ -62,6 +63,7 @@ export async function createGuild(input: CreateGuildInput): Promise<CreateGuildR
       ownerId: input.ownerId,
       systemChannelId: defaultChannelId,
     });
+    await mustStillBeThere(tx, input.ownerId);
 
     await tx.insert(schema.roles).values({
       id: everyoneRoleId,
@@ -381,14 +383,16 @@ export async function deleteGuild(guildId: bigint): Promise<void> {
 /**
  * Transfer ownership to another existing member of the guild. The new owner
  * must already be a member; this prevents a typo from handing your guild to
- * a stranger.
+ * a stranger. `gone`: who left with that, for `announceLeave`.
  */
 export async function transferGuildOwnership(
   guildId: bigint,
   currentOwnerId: bigint,
   newOwnerId: bigint,
-): Promise<{ wasTimedOut: boolean }> {
+): Promise<{ wasTimedOut: boolean; gone: bigint[] }> {
   return db.transaction(async (tx) => {
+    // They may have to go, see below.
+    await holdMembership(tx, guildId, currentOwnerId);
     const guildRow = await tx
       .select({ ownerId: schema.guilds.ownerId })
       .from(schema.guilds)
@@ -426,6 +430,7 @@ export async function transferGuildOwnership(
       .update(schema.guilds)
       .set({ ownerId: newOwnerId, updatedAt: new Date() })
       .where(eq(schema.guilds.id, guildId));
+    await mustStillBeThere(tx, newOwnerId);
     // Nobody but the owner could lift it, and nobody does it for themselves.
     if (newOwner.until) await tx.update(m).set({ communicationDisabledUntil: null }).where(membership);
 
@@ -437,7 +442,11 @@ export async function transferGuildOwnership(
       targetType: 'member',
       targetId: newOwnerId,
     });
-    return { wasTimedOut: newOwner.until !== null };
+    // Only as its owner were they in a server that a guardian keeps them out of.
+    const { isGuildBlockedForChild } = await import('./supervision');
+    const isBlocked = await isGuildBlockedForChild(currentOwnerId, guildId, tx);
+    const gone = isBlocked ? await leaveWithBots(tx, { id: guildId, ownerId: newOwnerId }, currentOwnerId) : [];
+    return { wasTimedOut: newOwner.until !== null, gone };
   });
 }
 
@@ -455,15 +464,38 @@ export async function leaveGuild(guildId: bigint, userId: bigint): Promise<void>
   }
 
   await db.transaction(async (tx) => {
-    if (!(await endMembership(tx, guildId, userId))) throw errors.notFound('Membership');
-
-    await writeAudit({
-      tx,
-      guildId,
-      actorId: userId,
-      action: 'member.leave',
-      targetType: 'member',
-      targetId: userId,
-    });
+    if (!(await leave(tx, guildId, userId))) throw errors.notFound('Membership');
   });
+}
+
+/** They go by themselves, or for everybody there it looks like that.
+ *  `announceLeave` comes after it. `false`: they weren't in. */
+export async function leave(tx: Tx, guildId: bigint, userId: bigint): Promise<boolean> {
+  if (!(await endMembership(tx, guildId, userId))) return false;
+  await writeAudit({
+    tx,
+    guildId,
+    actorId: userId,
+    action: 'member.leave',
+    targetType: 'member',
+    targetId: userId,
+  });
+  return true;
+}
+
+/**
+ * Out of a server that a guardian keeps them out of, with their bots. Nobody
+ * goes out of a server of their own, nor does a bot. Returns who went, for
+ * `announceLeave`.
+ */
+export async function leaveWithBots(tx: Tx, guild: { id: bigint; ownerId: bigint }, userId: bigint): Promise<bigint[]> {
+  if (guild.ownerId === userId) return [];
+  // What they have asked for stays where they aren't in: whoever lifts the block
+  // can still say yes to it.
+  const isIn = (await tx.$count(schema.guildMembers, and(eq(schema.guildMembers.guildId, guild.id), eq(schema.guildMembers.userId, userId)))) > 0;
+  const gone = isIn && (await leave(tx, guild.id, userId)) ? [userId] : [];
+  for (const bot of await botsIn(tx, guild.id, userId)) {
+    if (bot !== guild.ownerId && (await leave(tx, guild.id, bot))) gone.push(bot);
+  }
+  return gone;
 }

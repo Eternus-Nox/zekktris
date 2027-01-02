@@ -41,6 +41,22 @@ pub async fn kept_out_of(db: &Connection, child: Id) -> Result<Vec<Id>, Failed> 
     db.all(&KEPT_OUT, [(&child, Type::INT8)]).await
 }
 
+const KEPT_OUT_OF_ONE: Query = Query {
+    name: "whether a child is kept out of a server",
+    sql: concat!(
+        "
+SELECT 1 FROM child_blocked_guilds b JOIN parent_child_links l ON l.child_id = b.child_id JOIN users u ON u.id = b.child_id
+WHERE b.child_id = $1 AND b.guild_id = $2 AND ",
+        guarded!("l", "u"),
+        " LIMIT 1"
+    ),
+};
+
+/// Of whoever has no guardian any more, no block counts.
+pub async fn is_kept_out(db: &Connection, child: Id, server: Id) -> Result<bool, Failed> {
+    db.any(&KEPT_OUT_OF_ONE, [(&child, Type::INT8), (&server, Type::INT8)]).await
+}
+
 const MINOR: Query = Query { name: "whether someone is a minor", sql: concat!("SELECT 1 FROM users u WHERE id = $1 AND ", minor!("u")) };
 
 pub async fn is_minor(db: &Connection, who: Id) -> Result<bool, Failed> {
@@ -68,19 +84,30 @@ pub async fn tell_child(app: &App, child: Id) {
     }
 }
 
-/// Somebody new watches over a child. Its guardians hear of that too, those it
-/// had before and the new one: their apps then ask again who belongs to the
-/// family. Each gets their own state, which says nothing of the others.
+const WAITED: Query = Query {
+    name: "who has waited for a guardian's yes",
+    sql: "SELECT parent_id AS id FROM parent_child_links WHERE child_id = $1 AND status = 'pending' AND agreed_at > now() - interval '30 days' ORDER BY id",
+};
+
+/// Somebody else watches over a child, or wants to. Its guardians hear of that
+/// too, also a new one: their apps then ask again who belongs to the family. When
+/// the last one is gone, it is those who have waited for their yes. Each gets
+/// their own state, which says nothing of the others.
 pub async fn tell_family(app: &App, child: Id) {
     tell_child(app, child).await;
-    match app.db.all(&GUARDIANS, [(&child, Type::INT8)]).await {
-        Ok(guardians) => {
-            for guardian in guardians {
-                tell_child(app, guardian).await;
+    match others(app, child).await {
+        Ok(others) => {
+            for other in others {
+                tell_child(app, other).await;
             }
         }
         Err(why) => log!(Warn, "family: cannot tell the guardians of a new one", err = why.to_string()),
     }
+}
+
+async fn others(app: &App, child: Id) -> Result<Vec<Id>, Failed> {
+    let guardians: Vec<Id> = app.db.all(&GUARDIANS, [(&child, Type::INT8)]).await?;
+    if guardians.is_empty() { app.db.all(&WAITED, [(&child, Type::INT8)]).await } else { Ok(guardians) }
 }
 
 async fn state(app: &App, child: Id) -> Result<State, Failed> {

@@ -509,7 +509,7 @@ const moves = (to) => () => {
 app('a server that has moved is followed, and the app starts again', async (app) => {
   await until('a check', () => app.saw(`Check("${elsewhere.origin}")`));
   await app.gone;
-  assert.ok(app.saw('StartAgain'));
+  assert.ok(app.saw('StartAgain { hidden: false }'));
   assert.equal(written().serverUrl, elsewhere.origin);
 }, { first: moves(() => elsewhere.origin) });
 
@@ -518,7 +518,7 @@ app('a server that moves while the app runs is followed when the page is loaded 
   await app.js('void location.reload()');
   await until('a check', () => app.saw(`Check("${elsewhere.origin}")`));
   await app.gone;
-  assert.ok(app.saw('StartAgain'));
+  assert.ok(app.saw('StartAgain { hidden: false }'));
   assert.equal(written().serverUrl, elsewhere.origin);
 });
 
@@ -542,7 +542,7 @@ app('another server can be chosen', async (app) => {
   await connect(elsewhere.origin);
   await app.gone;
   assert.equal(written().serverUrl, elsewhere.origin);
-  assert.ok(app.saw('StartAgain'));
+  assert.ok(app.saw('StartAgain { hidden: false }'));
 });
 
 // ── The window ──

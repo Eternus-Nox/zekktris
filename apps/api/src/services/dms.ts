@@ -1467,46 +1467,36 @@ const SWEEP_MAX_BATCHES = 10;
 export async function sweepExpiredDmMessages(): Promise<number> {
   let total = 0;
   for (let batch = 0; batch < SWEEP_MAX_BATCHES; batch++) {
+    const due = await db.execute<{ id: string; channel_id: string }>(sql`
+      SELECT id, channel_id FROM messages
+       WHERE expires_at IS NOT NULL AND expires_at <= now() AND deleted_at IS NULL
+       ORDER BY expires_at
+       LIMIT ${SWEEP_BATCH}
+    `);
+    if (due.length === 0) break;
+    const ids = due.map((r) => BigInt(r.id));
+    const channelIds = [...new Set(due.map((r) => r.channel_id))].map((c) => BigInt(c));
+    // The delete comes last: whoever is cut off before it finds these rows
+    // again on the next tick, with everything that hangs on them. The other way
+    // round the DM stayed unread until the next message.
+    await rollbackChannelWatermarks(channelIds, ids);
+    const cleared = await readStates.clearMentionsAtTail(channelIds);
     // SKIP LOCKED: a row some other writer holds right now (an edit, a manual
     // delete) is simply taken next tick instead of stalling the sweep.
-    const rows = await db.execute<{ id: string; channel_id: string }>(sql`
+    const affected = await db.execute<{ id: string; channel_id: string }>(sql`
       UPDATE messages
          SET deleted_at = now()
        WHERE id IN (
                SELECT id FROM messages
-                WHERE expires_at IS NOT NULL
-                  AND expires_at <= now()
-                  AND deleted_at IS NULL
-                ORDER BY expires_at
-                LIMIT ${SWEEP_BATCH}
+                WHERE id IN (${sql.join(ids, sql`, `)}) AND deleted_at IS NULL
                 FOR UPDATE SKIP LOCKED
              )
          AND deleted_at IS NULL
       RETURNING id, channel_id
     `);
-    // The drizzle execute() shape varies by adapter — node-postgres
-    // returns an object with a `rows` array, postgres-js the array
-    // directly. Normalize both.
-    const affected = Array.isArray(rows)
-      ? rows
-      : (rows as { rows?: { id: string; channel_id: string }[] }).rows ?? [];
-    if (affected.length === 0) break;
+    affected.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
     total += affected.length;
 
-    const deletedIds = affected.map((r) => BigInt(r.id));
-    const channelIds = [...new Set(affected.map((r) => r.channel_id))].map((c) => BigInt(c));
-    try {
-      await rollbackChannelWatermarks(channelIds, deletedIds);
-    } catch {
-      // Best-effort: the rows are already gone; a stale watermark only
-      // leaves an unread dot until the next message.
-    }
-    let cleared: Awaited<ReturnType<typeof readStates.clearMentionsAtTail>> = [];
-    try {
-      cleared = await readStates.clearMentionsAtTail(channelIds);
-    } catch {
-      // Best-effort, like the rollback: a stale badge until the next message.
-    }
     for (const r of affected) {
       // DMs have no guild, so the audience is the channel's dm_recipients.
       // Per-row try/catch: one failed publish must not skip the rest — those

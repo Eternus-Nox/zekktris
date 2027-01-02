@@ -13,7 +13,7 @@ import { isIP } from 'node:net';
 import { Hono } from 'hono';
 import { requireAuth } from '../auth/middleware';
 import { env } from '../env';
-import { getConfig } from '../services/monetization';
+import { readConfig } from '../services/monetization';
 
 export const instanceRouter = new Hono();
 
@@ -40,6 +40,6 @@ instanceRouter.get('/info', (c) => {
 // number|null — null means "no override configured; the env cap applies"
 // (clients treat it as "no special limit to display").
 instanceRouter.get('/monetization', requireAuth, async (c) => {
-  const config = await getConfig();
+  const config = await readConfig();
   return c.json({ config });
 });

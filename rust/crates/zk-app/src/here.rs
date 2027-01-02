@@ -1,18 +1,23 @@
 //! Answering a request here.
 
+use crate::device::Device;
 use crate::download::Download;
 use crate::pictures::Picture;
 use crate::proof::Answer;
-use crate::refusal::{Fault, Refusal};
-use crate::request::{Cx, Reply};
+use crate::refusal::{Fault, Refusal, too_often};
+use crate::request::{Cx, Reply, UNTIL_NEXT, UNTIL_NEXT_READ};
 use crate::routes::{Place, Route};
+use crate::turns::in_place;
 use crate::upload::Upload;
+use bytes::Bytes;
 use http_body_util::{Either, Full};
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::Response;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
 use zk_core::db::counting_changes;
 use zk_core::limits::Counted;
@@ -20,6 +25,13 @@ use zk_core::log::{self, Level};
 
 /// Longer than reading ever takes, and short enough to ask Node still.
 const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What is longer waits in memory until it was read, and so much of it, in KB,
+/// for one person or one address at a time: nobody can ask for more and more of it
+/// and read nothing. One alone may be of any length. Pictures from elsewhere count
+/// for themselves (pictures/elsewhere.rs).
+const SHORT: usize = 64 * 1024;
+pub const MOST_UNREAD: usize = 64 * 1024;
 
 /// What every answer of Node's says (Hono's secureHeaders, and
 /// apps/api/src/middleware/noStore.ts).
@@ -45,7 +57,15 @@ pub async fn read(place: &Place, cx: Cx, counted: &Counted) -> Result<Answer, St
     let (started, cx) = (Instant::now(), Arc::new(cx));
     // If it takes too long it runs on: a query that hangs comes to its own
     // limit (zk-core's db.rs), and counts as work for its connection until then.
-    let done = timeout(PATIENCE, run(place.route, &cx, Arc::default(), counted)).await;
+    let mut work = pin!(run(place.route, &cx, Arc::default(), counted));
+    let mut done = timeout(PATIENCE, &mut work).await;
+    // For their turn, and that says nothing about us.
+    if done.is_err() && cx.had_to_wait() {
+        done = timeout(UNTIL_NEXT_READ, &mut work).await;
+    }
+    if done.is_err() && !cx.leave_to_node() {
+        done = Ok(work.await);
+    }
     let why = match done {
         Ok(Ok(reply)) => return Ok(finished(&cx, started, reply)),
         Ok(Err(fault)) => fault.why,
@@ -80,6 +100,25 @@ pub async fn change(place: &Place, cx: Cx, counted: &Counted) -> Result<Answer, 
     Ok(finished(&cx, started, Refusal::from(fault).into()))
 }
 
+/// Where there is no Node, for any route: an answer in any case.
+pub async fn at_last(place: &Place, cx: Cx) -> Answer {
+    let (started, cx) = (Instant::now(), Arc::new(cx));
+    let done = run(place.route, &cx, Arc::default(), &Counted::default()).await;
+    let reply = done.unwrap_or_else(|fault| {
+        log!(Error, "unhandled error", requestId = cx.id(), route = place.route.path, err = fault.why);
+        if !fault.passes {
+            place.standing.wrong(&fault.why);
+        }
+        Refusal::from(fault).into()
+    });
+    finished(&cx, started, reply)
+}
+
+/// For what no route gets to see.
+pub fn refused(cx: &Cx, why: Refusal) -> Answer {
+    finished(cx, Instant::now(), why.into())
+}
+
 /// What there is to say. An error if something went wrong.
 async fn run(route: &Route, cx: &Arc<Cx>, changes: Arc<AtomicUsize>, counted: &Counted) -> Result<Reply, Fault> {
     let ours = |why: &str| Fault { why: why.to_owned(), passes: false };
@@ -96,16 +135,52 @@ async fn run(route: &Route, cx: &Arc<Cx>, changes: Arc<AtomicUsize>, counted: &C
 }
 
 /// The code of an invite lets anyone in, with the address of a phone go its
-/// notifications, and whoever knows where a file is can load it.
-const WITH_A_SECRET: [&str; 3] = ["/api/v1/invites/", "/api/v1/users/@me/device-tokens/", "/cdn/"];
+/// notifications, whoever has the key of a webhook can write with it, and whoever
+/// knows where a file is can load it. Of the last two the id may be told. What
+/// somebody typed doesn't belong into it either: a word that nobody may write.
+const NOT_FOR_THE_LOG: [(&str, bool); 5] =
+    [("/api/v1/invites/", false), ("/api/v1/users/@me/device-tokens/", false), ("/api/v1/admin/security/words/", false), ("/api/webhooks/", true), ("/cdn/", true)];
 
 /// A path for the log.
 fn without_secrets(path: &str) -> String {
-    let start = WITH_A_SECRET.into_iter().find(|start| path.len() > start.len() && path.starts_with(start));
-    start.map_or_else(|| path.into(), |start| format!("{start}[redacted]"))
+    for (start, has_id) in NOT_FOR_THE_LOG {
+        let Some(rest) = after(start, path).filter(|rest| !rest.is_empty()) else { continue };
+        let begins = &path[..path.len() - rest.len()];
+        let id = rest.split_once('/').map(|(id, _)| id).filter(|id| has_id && id.bytes().all(|b| b.is_ascii_digit()));
+        return format!("{begins}{}[redacted]", id.map(|id| format!("{id}/")).unwrap_or_default());
+    }
+    // In an address that a library made in its own way the key is still a right one.
+    let mut words = path.split('/').filter(|word| !word.is_empty()).skip_while(|word| !word.eq_ignore_ascii_case("webhooks"));
+    match words.nth(2).filter(|key| key.len() >= 20) {
+        Some(key) => path.replace(key, "[redacted]"),
+        None => path.into(),
+    }
 }
 
-fn finished(cx: &Cx, started: Instant, Reply { status, body, wait, file, picture, kept }: Reply) -> Answer {
+/// What comes after `start`. In capitals or with a slash too many it leads nowhere,
+/// and is still what somebody has.
+fn after<'a>(start: &str, path: &'a str) -> Option<&'a str> {
+    start.split_terminator('/').try_fold(path, |rest, word| {
+        let (theirs, rest) = rest.split_once('/')?;
+        theirs.eq_ignore_ascii_case(word).then(|| rest.trim_start_matches('/'))
+    })
+}
+
+fn finished(cx: &Cx, started: Instant, reply: Reply) -> Answer {
+    let length = reply.body.len();
+    // That something is done has to be said.
+    if length <= SHORT || !cx.head.method.is_safe() {
+        return sent(cx, started, reply, None);
+    }
+    let person = cx.caller.get().map(|me| me.who.to_string());
+    let whose = person.or_else(|| Device::of(&cx.head.headers).counted_as()).unwrap_or_default();
+    match cx.unread.many_now(whose, length / 1024) {
+        None => sent(cx, started, too_often(UNTIL_NEXT).into(), None),
+        place => sent(cx, started, reply, place),
+    }
+}
+
+fn sent(cx: &Cx, started: Instant, Reply { status, body, kind, made, wait, file, picture, kept }: Reply, place: Option<OwnedSemaphorePermit>) -> Answer {
     let mut answer = Response::new(Either::Left(Full::default()));
     *answer.status_mut() = status;
     let headers = answer.headers_mut();
@@ -128,11 +203,19 @@ fn finished(cx: &Cx, started: Instant, Reply { status, body, wait, file, picture
         // to do nothing but show it.
         headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox; frame-ancestors 'none'"));
         Either::Left(Full::new(file))
+    } else if let Some(pieces) = made {
+        Either::Right(pieces)
     } else {
         if body.is_empty() {
             headers.remove(header::CONTENT_TYPE);
+        } else if let Some(kind) = kind {
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
         }
-        Either::Left(Full::new(body.into()))
+        let body = Bytes::from(body);
+        Either::Left(Full::new(match place {
+            Some(place) => in_place(body, place),
+            None => body,
+        }))
     };
     if let Some(seconds) = kept {
         headers.insert(header::CACHE_CONTROL, HeaderValue::try_from(format!("public, max-age={seconds}")).expect("letters and digits"));
@@ -157,7 +240,7 @@ fn finished(cx: &Cx, started: Instant, Reply { status, body, wait, file, picture
             ("path", &without_secrets(cx.head.uri.path())),
             ("status", &status.as_u16()),
             ("durationMs", &ms),
-            ("userId", &cx.signed_in.get().map(|me| me.who)),
+            ("userId", &cx.caller.get().map(|me| me.who)),
         ]);
         log::write(level, &line);
     }
@@ -170,9 +253,9 @@ mod tests {
     use crate::app::App;
     use crate::proof::Standing;
     use crate::refusal::{Refusal, token_invalid};
-    use crate::request::{self, nothing};
+    use crate::request::{self, MOST_READS, nothing};
     use crate::routes::routes;
-    use crate::signin::SignIn;
+    use crate::signin::{Caller, Known};
     use http_body_util::BodyExt as _;
     use std::sync::atomic::AtomicBool;
     use tokio::join;
@@ -195,7 +278,14 @@ mod tests {
         POST "/ben" => ben(takes_a_moment),
         POST "/ann/form" => ann(reads_a_form),
         GET "/ann" => ann(takes_a_moment),
+        GET "/ben" => ben(takes_a_moment),
         POST "/cat" => cat(takes_a_moment),
+        GET "/line" => nobody(leaves_a_line),
+        GET "/much" => nobody(says_much),
+        GET "/ann/much" => ann(says_much_to_them),
+        GET "/ann/slow" => ann(takes_a_minute),
+        POST "/ann/much" => ann(says_much_to_them),
+        GET "/ben/much" => ben(says_much_to_them),
     ];
 
     async fn nobody(_: &Cx) -> Result<(), Refusal> {
@@ -231,19 +321,46 @@ mod tests {
     async fn fine(_: &Cx, (): ()) -> request::Answer {
         nothing()
     }
+    fn known(cx: &Cx, who: i64) -> Id {
+        cx.caller.get_or_init(|| Caller { who: Id(who), by: Known::SignIn(Id(who)) }).who
+    }
     async fn ann(cx: &Cx) -> Result<Id, Refusal> {
-        Ok(cx.signed_in.get_or_init(|| SignIn { who: Id(1), id: Id(1) }).who)
+        Ok(known(cx, 1))
     }
     async fn ben(cx: &Cx) -> Result<Id, Refusal> {
-        Ok(cx.signed_in.get_or_init(|| SignIn { who: Id(2), id: Id(2) }).who)
+        Ok(known(cx, 2))
     }
     static CAT_IS_BANNED: AtomicBool = AtomicBool::new(false);
     async fn cat(cx: &Cx) -> Result<Id, Refusal> {
-        cx.signed_in.set(SignIn { who: Id(3), id: Id(3) }).ok();
-        if CAT_IS_BANNED.load(Ordering::Relaxed) { Err(token_invalid("Session revoked")) } else { Ok(Id(3)) }
+        let cat = known(cx, 3);
+        if CAT_IS_BANNED.load(Ordering::Relaxed) { Err(token_invalid("Session revoked")) } else { Ok(cat) }
+    }
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    async fn leaves_a_line(cx: &Cx, (): ()) -> request::Answer {
+        let mut query = cx.query();
+        let mut seconds = |name| Duration::from_secs(query.maybe_number(name, 0..=60).unwrap_or_default() as u64);
+        let (before, after) = (seconds("before"), seconds("after"));
+        sleep(before).await;
+        if cx.stays_ours() {
+            LINES.fetch_add(1, Ordering::Relaxed);
+        }
+        sleep(after).await;
+        nothing()
+    }
+    /// Two of these are too much.
+    const MUCH: usize = MOST_UNREAD * 1024 / 2 + 1024;
+    async fn says_much(_: &Cx, (): ()) -> request::Answer {
+        request::text(200, "text/plain", "x".repeat(MUCH))
+    }
+    async fn says_much_to_them(cx: &Cx, _: Id) -> request::Answer {
+        says_much(cx, ()).await
     }
     async fn takes_a_moment(_: &Cx, _: Id) -> request::Answer {
         sleep(Duration::from_millis(200)).await;
+        nothing()
+    }
+    async fn takes_a_minute(_: &Cx, _: Id) -> request::Answer {
+        sleep(Duration::from_secs(60)).await;
         nothing()
     }
     async fn reads_a_form(cx: &Cx, _: Id) -> request::Answer {
@@ -284,6 +401,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_node_there_is_an_answer_and_what_went_wrong_is_noted() {
+        let Some(app) = App::for_tests() else { return };
+        for (path, status, trouble) in
+            [("/early", 500, Some("1x reading a row: ")), ("/panics", 500, Some("1x panicked")), ("/busy", 500, None), ("/fine", 204, None)]
+        {
+            let place = Place { route: ROUTES.iter().find(|r| r.path == path).unwrap(), standing: Standing::new(false) };
+            let head = hyper::Request::post(path).header("content-type", "application/json").body(()).unwrap().into_parts().0;
+            let answer = at_last(&place, Cx::new(app.clone(), head, Vec::new(), Upload::read("{}".into()))).await;
+            assert_eq!(answer.status(), status, "{path}");
+            let said = place.standing.trouble();
+            assert_eq!(said.as_deref().map(|said| trouble.is_some_and(|begins| said.starts_with(begins))), trouble.map(|_| true), "{path} {said:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_request_that_hangs_holds_up_nobody_else() {
         let Some(app) = App::for_tests() else { return };
         let head = hyper::Request::get("/slow").body(()).unwrap().into_parts().0;
@@ -292,6 +424,48 @@ mod tests {
         sleep(Duration::from_millis(20)).await;
         let next = timeout(Duration::from_secs(1), app.db.rows(&QUICK, &[])).await;
         assert!(next.expect("on another connection").is_ok());
+    }
+
+    /// Whoever of the two answers leaves the line.
+    #[tokio::test(start_paused = true)]
+    async fn what_leaves_a_line_leaves_one() {
+        let Some(app) = App::for_tests() else { return };
+        for (before, after, is_ours) in [(1, 1, true), (4, 9, true), (6, 0, false)] {
+            let place = Place { route: ROUTES.iter().find(|r| r.path == "/line").unwrap(), standing: Standing::new(false) };
+            let head = hyper::Request::get(format!("/line?before={before}&after={after}")).body(()).unwrap().into_parts().0;
+            let answer = read(&place, Cx::new(app.clone(), head, Vec::new(), Upload::none()), &Counted::default()).await;
+            assert_eq!(answer.is_ok(), is_ours, "{before} {after}");
+            // Ours goes on to its end all the same.
+            sleep(Duration::from_secs(60)).await;
+            assert_eq!(LINES.swap(0, Ordering::Relaxed), usize::from(is_ours), "{before} {after}");
+        }
+    }
+
+    /// Ann asks for much and reads nothing of it, and so does somebody unknown.
+    #[tokio::test]
+    async fn so_much_waits_at_a_time_for_whoever_does_not_read_it() {
+        let Some(app) = App::for_tests() else { return };
+        let ask = async |method: &str, path: &str, address: &str| {
+            let place = Place { route: ROUTES.iter().find(|r| r.path == path && r.method == method).unwrap(), standing: Standing::new(false) };
+            let head = hyper::Request::builder().method(method).uri(path).header("x-real-ip", address).body(()).unwrap().into_parts().0;
+            at_last(&place, Cx::new(app.clone(), head, Vec::new(), Upload::none())).await
+        };
+        let (here, there) = ("2001:db8::1", "10.0.0.7");
+        for (path, others) in [("/ann/much", "/ben/much"), ("/much", "/ann/much")] {
+            let unread = ask("GET", path, here).await;
+            assert_eq!(unread.status(), 200, "{path}");
+            assert_eq!(ask("GET", path, here).await.status(), 429, "{path}");
+            assert_eq!(ask("GET", others, here).await.status(), 200, "{others}");
+            drop(unread);
+            assert_eq!(ask("GET", path, here).await.status(), 200, "{path}");
+        }
+        let _unread = [ask("GET", "/ann/much", here).await, ask("GET", "/much", here).await];
+        // What is short is always said, and so is that something is done.
+        for (method, path, address, status) in
+            [("GET", "/ann", here, 204), ("POST", "/ann/much", here, 200), ("GET", "/much", there, 200), ("GET", "/ann/much", there, 429)]
+        {
+            assert_eq!(ask(method, path, address).await.status(), status, "{method} {path} {address}");
+        }
     }
 
     /// Ann does ten things at once, and Ben one: he doesn't wait for her.
@@ -315,10 +489,36 @@ mod tests {
             .await;
             (started.elapsed().as_millis() / 200) as usize
         };
-        let (anns, bens) = join!(after("POST", "/ann", 10), after("POST", "/ben", 1));
-        assert_eq!((anns, bens), (3, 1), "times that somebody waited for a moment");
-        // Reading has no turns, and neither has a form that is on its way.
-        assert_eq!((after("GET", "/ann", 10).await, after("POST", "/ann/form", 10).await), (1, 1));
+        for (method, many) in [("POST", 10), ("GET", 20)] {
+            let (anns, bens) = join!(after(method, "/ann", many), after(method, "/ben", 1));
+            assert_eq!((anns, bens), (3, 1), "times that somebody waited for a moment: {method}");
+        }
+        // A form that is on its way has none, and who only reads doesn't wait for who changes something.
+        assert_eq!(after("POST", "/ann/form", 10).await, 1);
+        let (changing, reading) = join!(after("POST", "/ann", 10), after("GET", "/ann", 1));
+        assert_eq!((changing, reading), (3, 1));
+    }
+
+    /// Ann reads eight things already. When one of them is done it is her turn, as
+    /// late as that may be, and Node isn't asked for her. It is if what she asked
+    /// for takes long, but that keeps its turn until it is done.
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_for_a_turn_is_not_left_to_node() {
+        let Some(app) = App::for_tests() else { return };
+        let ask = async |path: &str| {
+            let place = Place { route: ROUTES.iter().find(|r| r.path == path && r.only_reads()).unwrap(), standing: Standing::new(true) };
+            let head = hyper::Request::get(path).body(()).unwrap().into_parts().0;
+            read(&place, Cx::new(app.clone(), head, Vec::new(), Upload::none()), &Counted::default()).await.map(|answer| answer.status().as_u16())
+        };
+        let mut eight: Vec<_> = (0..MOST_READS).map(|_| app.reads.now(Id(1)).unwrap()).collect();
+        assert_eq!(ask("/ann").await, Ok(429));
+        let (told, ()) = join!(ask("/ann"), async {
+            sleep(UNTIL_NEXT_READ - Duration::from_millis(100)).await;
+            eight.pop();
+        });
+        assert_eq!(told, Ok(204));
+        assert_eq!(ask("/ann/slow").await, Err("took too long".into()));
+        assert_eq!(ask("/ann").await, Ok(429));
     }
 
     /// Cat does six things at once, and is banned while two of them wait.
@@ -365,8 +565,24 @@ mod tests {
             ("/api/v1/invites/aBcD1234", "/api/v1/invites/[redacted]"),
             ("/api/v1/users/@me/device-tokens/a1b2c3", "/api/v1/users/@me/device-tokens/[redacted]"),
             ("/api/v1/users/@me/device-tokens", "/api/v1/users/@me/device-tokens"),
-            ("/cdn/5/AbCdEfGhIjKlMnOpQrSt-_/a.png", "/cdn/[redacted]"),
+            ("/api/v1/invites/12345678/x", "/api/v1/invites/[redacted]"),
+            ("/api/v1/admin/security/words/some%20word", "/api/v1/admin/security/words/[redacted]"),
+            ("/api/v1/admin/security/words", "/api/v1/admin/security/words"),
+            ("/api/webhooks/5/aBcD1234", "/api/webhooks/5/[redacted]"),
+            ("/api/webhooks/aBcD1234", "/api/webhooks/[redacted]"),
+            ("/api/webhooks/aBcD/1234", "/api/webhooks/[redacted]"),
+            ("/API/Webhooks/5/aBcD1234", "/API/Webhooks/5/[redacted]"),
+            ("//api/webhooks/5/aBcD1234", "//api/webhooks/5/[redacted]"),
+            ("/api//webhooks//5//aBcD1234", "/api//webhooks//5/[redacted]"),
+            ("//cdn/5/AbCdEfGhIjKlMnOpQrSt-_/a.png", "//cdn/5/[redacted]"),
+            ("/api/v1//invites/aBcD1234", "/api/v1//invites/[redacted]"),
+            ("/cdn/5/AbCdEfGhIjKlMnOpQrSt-_/a.png", "/cdn/5/[redacted]"),
             ("/api/v1/channels/5/invites", "/api/v1/channels/5/invites"),
+            ("/api/v10/webhooks/5/aBcD-_0123456789aBcD0123456789aB", "/api/v10/webhooks/5/[redacted]"),
+            ("/api/v1//Webhooks//5//aBcD-_0123456789aBcD0123456789aB", "/api/v1//Webhooks//5//[redacted]"),
+            ("/webhooks/5/aBcD-_0123456789aBcD0123456789aB", "/webhooks/5/[redacted]"),
+            ("/api/v1/webhooks/5/avatar", "/api/v1/webhooks/5/avatar"),
+            ("/api/v1/webhooks/123", "/api/v1/webhooks/123"),
         ] {
             assert_eq!(without_secrets(path), logged);
         }

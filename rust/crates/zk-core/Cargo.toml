@@ -11,10 +11,11 @@ base64 = "0.23.1"
 bytes = "1.12.2"
 getrandom = "0.4.4"
 hmac = "0.13.0"
+rustix = { version = "1.1.7", features = ["process"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip", "raw_value"] }
 sha2 = "0.11.3"
-tokio = { version = "1.55.0", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+tokio = { version = "1.55.0", features = ["rt", "net", "time", "sync", "macros", "io-util", "fs"] }
 tokio-postgres = "0.7.19"
 
 [dev-dependencies]

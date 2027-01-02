@@ -317,7 +317,7 @@ final class AppStore: ObservableObject {
     @Published var pokeBanner: PokeBanner?
 
     /// The poke waiting for an answer in each 1:1 DM, by channel id: what the
-    /// DM row's pill, the pokes strip atop the DM list, the bar under the DM
+    /// DM row's badge, the pokes strip atop the DM list, the bar under the DM
     /// header, the poke button's dot, the rail's DM-tile badge and Mentions'
     /// Pokes section show.
     ///
@@ -358,6 +358,15 @@ final class AppStore: ObservableObject {
     @Published private(set) var pokeBackInFlight: Set<String> = []
     /// DMs whose poke is being marked seen (notePokeDMOpened).
     private var pokeSeenInFlight: Set<String> = []
+    /// The poke whose emoji rises through the open chat (PokeBalloons.swift).
+    @Published private(set) var risingPoke: RisingPoke?
+    /// The pokes whose emoji has risen: once for each.
+    private var risenPokes: Set<String> = []
+    /// When somebody last poked in a DM, they or we: its pet shakes.
+    @Published private(set) var petShakes: [String: Date] = [:]
+    /// A finger is on the chat's pet: dragging it isn't the swipe back. Read
+    /// by that gesture, so nothing has to be drawn anew for it.
+    var petIsTouched = false
     /// Poke ids the open DM's history listed as unseen since it was opened:
     /// what the poke popover marks "New" (pokeHistory). Every GET …/pokes
     /// marks them all seen on the server, and opening the DM already sends one
@@ -412,9 +421,6 @@ final class AppStore: ObservableObject {
     @Published var loadingAdminUsers = false
     @Published var adminGuilds: [AdminGuild] = []
     @Published var loadingAdminGuilds = false
-    @Published var adminStorage: AdminStorage?
-    @Published var loadingAdminStorage = false
-    @Published var storageGcResult: String?
     @Published var guildStickers: [Sticker] = []
     @Published var guildEmojis: [GuildEmoji] = [] {
         // Keep the name→emoji lookup in sync here (cheap, only when the emoji
@@ -521,25 +527,11 @@ final class AppStore: ObservableObject {
             // the key (keychain, AfterFirstUnlock — readable here) at connect
             // time, exactly like the in-app path.
             if let call = self.incomingCall, call.channelId == channelId {
-                // Locked E2EE with NO key on this device (never unlocked): openVoice
-                // would just set e2eeError and return, leaving the CallKit call
-                // "answered" but connected to nothing while the caller keeps
-                // ringing. End the CallKit call + decline server-side instead so
-                // the caller stops. Uses the SAME keychain-backed e2eeKey check
-                // openVoice uses at connect time, so a key that IS present (just
-                // not in memory yet) still answers normally — no regression to the
-                // old "E2EE calls unanswerable" guard.
-                if call.channel.isE2EE && self.e2eeKey(for: call.channel) == nil {
-                    self.e2eeError = "Unlock this conversation to answer the encrypted call."
-                    CallManager.shared.endFromApp(channelId: channelId)
-                    return
-                }
-                self.incomingCall = nil
-                self.openVoice(call.channel)
+                self.answer(call.channel)
             } else if let dm = self.dms.first(where: { $0.id == channelId }) {
                 // Answered from a notification before the gateway ring
                 // arrived — join directly.
-                self.openVoice(dm)
+                self.answer(dm)
             } else {
                 // Cold start: a VoIP push relaunched the app and the user
                 // answered from the lock screen before the gateway ring
@@ -547,11 +539,13 @@ final class AppStore: ObservableObject {
                 // this the CallKit UI dismissed and nothing joined — the
                 // caller kept ringing into a dead end. Load DMs once and
                 // join. Mirrors handleIncomingCall's loadDMs-and-retry.
+                self.rings.answering = channelId
                 Task { [weak self] in
                     guard let self else { return }
                     await self.loadDMs()
+                    guard self.rings.answering == channelId else { return }
                     if let dm = self.dms.first(where: { $0.id == channelId }) {
-                        self.openVoice(dm)
+                        self.answer(dm)
                     } else {
                         // We answered system-side but cannot resolve the DM (the
                         // loadDMs failed on a waking radio, or the channel is
@@ -567,23 +561,19 @@ final class AppStore: ObservableObject {
         }
         CallManager.shared.onEnd = { [weak self] channelId in
             guard let self else { return }
-            if let call = self.incomingCall, call.channelId == channelId {
-                self.incomingCall = nil
-                Task { await self.api.declineCall(channelId: channelId) }
-            } else if self.voiceChannelId == channelId {
-                Task { await self.leaveCurrentVoice() }
-            }
+            // Also one the store knows nothing of yet: declined on the lock
+            // screen before the app was connected.
+            let token = CallManager.shared.declineToken(for: channelId)
+            Task { await self.decline(channelId, token: token) }
         }
         CallManager.shared.onRingTimeout = { [weak self] channelId in
-            guard let self else { return }
+            guard let self, self.voiceChannelId != channelId else { return }
             // The ring expired unanswered. CallKit has already dismissed its own
             // call; clear OUR ringing UI (which otherwise kept the overlay and
             // ringtone going indefinitely) and decline server-side so the caller
             // stops ringing into a dead end.
-            if let call = self.incomingCall, call.channelId == channelId {
-                self.incomingCall = nil
-            }
-            Task { await self.api.declineCall(channelId: channelId) }
+            let token = CallManager.shared.declineToken(for: channelId)
+            Task { await self.decline(channelId, token: token) }
         }
         CallManager.shared.onSetMuted = { [weak self] muted in
             guard let self else { return }
@@ -678,7 +668,10 @@ final class AppStore: ObservableObject {
         }
         // The caller's ringback follows the Room (rings only once it is up,
         // stops on a failure) and deafen.
-        voice.onStateChange = { [weak self] in self?.updateRingback() }
+        voice.onStateChange = { [weak self] in
+            self?.updateRingback()
+            self?.callChanged()
+        }
         // LiveKit's word that the callee is in the Room: the backup stop for a
         // ringback whose "answered" VOICE_STATE_UPDATE was lost.
         voice.onRemoteParticipantSeen = { [weak self] userId in
@@ -731,21 +724,10 @@ final class AppStore: ObservableObject {
             }
         }
         NotificationCenter.default.addObserver(
-            forName: .zkCallAction, object: nil, queue: .main
-        ) { [weak self] note in
-            guard let dict = note.object as? [String: Any],
-                  let channelId = dict["channelId"] as? String,
-                  let action = dict["action"] as? String else { return }
-            Task { @MainActor in
-                guard let self else { return }
-                if action == "accept" {
-                    CallManager.shared.answerFromApp(channelId: channelId)
-                } else {
-                    self.incomingCall = nil
-                    CallManager.shared.callEnded(channelId: channelId, remoteEnded: false)
-                    await self.api.declineCall(channelId: channelId)
-                }
-            }
+            forName: .zkAnswerCall, object: nil, queue: .main
+        ) { note in
+            guard let channelId = note.object as? String else { return }
+            Task { @MainActor in CallManager.shared.answerFromApp(channelId: channelId) }
         }
     }
 
@@ -959,6 +941,8 @@ final class AppStore: ObservableObject {
     }
 
     @Published var family: FamilySummary?
+    /// Whoever has a guardian can't take a block back; the server refuses it too.
+    var mayUnblock: Bool { family?.supervisedBy.isEmpty ?? true }
     @Published var loadingFamily = false
     /// Per-child restriction settings (childId → restrictions), loaded when a
     /// parent opens a child's controls.
@@ -1052,6 +1036,7 @@ final class AppStore: ObservableObject {
             // to the one before.
             if voiceChannelId != oldValue { ringOutPeerSeenChannelId = nil }
             updateRingback()
+            callChanged()
         }
     }
     @Published var voiceStates: [VoiceState] = []
@@ -1084,11 +1069,16 @@ final class AppStore: ObservableObject {
         didSet { if ownLeftChannelId != oldValue { updateRingback() } }
     }
     @Published var stageParticipants: [StageParticipant] = []
-    @Published var stageChannelId: String?
+    @Published var stageChannelId: String? {
+        didSet { callChanged() }
+    }
     @Published var stageConnecting = false
     @Published var stageTokenMissing = false
     @Published var myStageSpeaker = false
     @Published var incomingCall: IncomingCall?
+    private var rings = CallRings()
+    /// Tells the server that a join came to nothing.
+    private var takingBack: Task<Void, Never>?
     let voice = VoiceManager()
 
     @Published var loadingGuilds = false
@@ -1306,6 +1296,10 @@ final class AppStore: ObservableObject {
         didSet { if pictureProblem != nil { errorText = nil } }
     }
 
+    /// Something small that went well and that the screen doesn't show by
+    /// itself: "Channel ID copied". Gone again after two seconds.
+    @Published var notice: String?
+
     // ── E2EE (DMs) ──────────────────────────────────────────────────────────
     /// Decrypted plaintext by message id (only populated for encrypted ones).
     @Published var decrypted: [String: String] = [:]
@@ -1424,20 +1418,21 @@ final class AppStore: ObservableObject {
 
     // MARK: Automatic presence (online ↔ idle)
     //
-    // This device is "in use" while the app is in the foreground and was
-    // touched within 5 minutes (or we're talking in voice); backgrounded is
-    // idle at once (DevicePresence.isActive). Every evaluation reports that to
-    // the gateway (Gateway.setPresenceActive), which sends it only on a change.
+    // This device is "in use" while the app is in front and was touched within
+    // 5 minutes, or is in a call; then "away" up to 30 minutes; otherwise, and
+    // at once in the background, nobody is there (DevicePresence.use). Every
+    // evaluation reports that to the gateway (Gateway.setDeviceUse), which
+    // sends it only on a change.
     //
     // A server with multi-device presence (READY features.presence_activity,
     // or a self user carrying chosenStatus) derives the status everyone sees
-    // from the chosen status plus EVERY device's activity: the phone in use
-    // reads online even while the idle Mac would say away. The app then never
+    // from the chosen status plus the use of EVERY device: the phone in use
+    // reads online even while the Mac would say away. The app then never
     // writes the status itself — only the status picker does.
     //
     // Older servers keep the legacy auto-away below: "Online" is an AUTOMATIC
     // mode there — while the chosen status is online the app flips to idle (5+
-    // min without UI interaction and not talking) and back to online on
+    // min without UI interaction and not in a call) and back to online on
     // activity. A MANUALLY chosen idle, dnd, and invisible are all manual and
     // untouched (tracked via `autoSetIdle` so a user-set idle is never
     // auto-bounced to online). Offline is handled by the gateway disconnect
@@ -1445,7 +1440,6 @@ final class AppStore: ObservableObject {
     // Session.setStatus) so it reuses the normal status path; the chosen
     // status is read via `currentChosenStatus`. AFK voice-channel relocation
     // is a separate, already-built server sweep (guilds.afkChannelId).
-    static let autoIdleThresholdSeconds: TimeInterval = DevicePresence.idleThresholdSeconds
     /// Pushes an automatic status to the server (set by the app to
     /// Session.setStatus with `manual: false`, so no `statusSource: "manual"`
     /// marker). Legacy servers only; never called when `serverDerivesPresence`.
@@ -1474,21 +1468,23 @@ final class AppStore: ObservableObject {
     var isAppLocked: (() -> Bool)?
     private var lastInteractionAt = Date()
     private var appActive = true
-    /// True while the app is in the background (scenePhase .background) —
-    /// this device then reports idle at once. `.inactive` (Control Center,
-    /// the app switcher, a notification pulled down) is still foreground, so
-    /// a glance at a banner doesn't flap the user's dot.
+    /// True from scenePhase .background until the app is .active again: nobody
+    /// is there then. `.inactive` changes nothing. From the front (Control
+    /// Center, the app switcher, a notification pulled down) the app is still
+    /// on the screen, so a glance at a banner doesn't flap the user's dot; on
+    /// the way back from the background the last touch is an old one.
     private var appInBackground = false
-    /// The activity last reported to the gateway (nil before the first
-    /// evaluation). Lets a touch after an idle report re-evaluate at once
-    /// instead of on the next 60s tick.
-    private var lastReportedActive: Bool?
+    /// What was last reported to the gateway (nil before the first
+    /// evaluation). Lets a touch after "away" re-evaluate at once.
+    private var reportedUse: DeviceUse?
     /// True only when the auto-presence machine itself moved the user to
     /// "idle" (online → idle on inactivity). Mirrors the web client's
     /// `autoSetRef`: it lets us restore idle → online when the user becomes
     /// active again WITHOUT ever stomping a manually-chosen "idle" (or dnd /
     /// invisible). Cleared on any manual status pick (noteManualStatusChange).
     private var autoSetIdle = false
+    private var autoPresenceRuns = false
+    /// Fires when this device turns "away", and "not there", by the clock.
     private var autoPresenceTimer: Timer?
     /// Safety-net poll for the OPEN conversation (see startOpenChannelPolling).
     private var openChannelPollTimer: Timer?
@@ -1564,13 +1560,8 @@ final class AppStore: ObservableObject {
         gateway.onEvent = { [weak self] name, data in
             self?.handleEvent(name, data)
         }
-        // Talking in voice counts as using the device (auto-presence).
-        voice.onSpeakingChanged = { [weak self] ids in
-            guard let self, let uid = self.currentUserId, ids.contains(uid) else { return }
-            self.noteInteraction(evaluate: false)
-        }
-        // Decide this device's activity BEFORE the socket opens, so the first
-        // IDENTIFY carries it (a background VoIP launch must not read active).
+        // Decide whether anybody is here BEFORE the socket opens, so the first
+        // IDENTIFY carries it (a background VoIP launch must not read in use).
         startAutoPresence()
         gateway.connect(token: token)
         Task { await loadGuilds() }
@@ -1706,10 +1697,10 @@ final class AppStore: ObservableObject {
         autoSetIdle: Bool,
         appActive: Bool,
         secondsSinceInteraction: TimeInterval,
-        talking: Bool
+        inCall: Bool
     ) -> String? {
         guard appActive else { return nil }
-        let active = talking || secondsSinceInteraction < autoIdleThresholdSeconds
+        let active = inCall || secondsSinceInteraction < DevicePresence.awayAfter
         if chosen == "online" {
             return active ? nil : "idle"
         }
@@ -1727,23 +1718,36 @@ final class AppStore: ObservableObject {
 
     /// Record a user interaction (resets the idle clock). `evaluate: false` is
     /// the cheap hot path for app-wide touch/scroll — it ONLY bumps the
-    /// timestamp (this fires constantly during scroll), letting the 60s tick
-    /// handle transitions. Discrete actions (send, open channel) use the
-    /// default `true` for a prompt re-evaluate (e.g. idle→online immediately).
-    /// Exception: after this device reported idle, the first touch
-    /// re-evaluates at once so the user's dot turns active without waiting
-    /// for the tick (one evaluation — it reports active and the guard closes).
+    /// timestamp (this fires constantly during scroll), and the timer finds
+    /// it there. Discrete actions (send, open channel) use the default `true`.
+    /// Exception: the first touch after this device reported anything but "in
+    /// use" re-evaluates at once, so the user's dot turns (one evaluation —
+    /// it reports "in use" and the guard closes).
     func noteInteraction(evaluate: Bool = true) {
         lastInteractionAt = Date()
-        if evaluate || lastReportedActive == false { evaluateAutoPresence() }
+        if evaluate || reportedUse != .inUse { evaluateAutoPresence() }
+    }
+
+    /// This device is in a call, a voice channel or a stage (or is joining).
+    private var inCall: Bool {
+        DevicePresence.isInCall(voice: voiceChannelId, stage: stageChannelId, hasFailed: voice.state == .failed)
+    }
+    private var wasInCall = false
+
+    /// A call began, ended or failed here, possibly with the phone locked. Its
+    /// end counts as a touch. Not while signing out, which drops the call too.
+    private func callChanged() {
+        guard inCall != wasInCall else { return }
+        wasInCall = inCall
+        if autoPresenceRuns { noteInteraction() }
     }
 
     /// Foreground/background transitions feed the state machine. `active` is
     /// scenePhase .active (open-channel polling, legacy auto-away);
-    /// `background` is scenePhase .background (device activity → idle).
+    /// `background` is scenePhase .background (nobody is there).
     func setAppActive(_ active: Bool, background: Bool) {
         appActive = active
-        appInBackground = background
+        if active || background { appInBackground = background }
         if active { lastInteractionAt = Date() }
         if active { startOpenChannelPolling() } else { stopOpenChannelPolling() }
         if active {
@@ -1776,18 +1780,12 @@ final class AppStore: ObservableObject {
         // a ring must not mark the user as using this phone.
         appInBackground = UIApplication.shared.applicationState == .background
         lastInteractionAt = Date()
-        autoPresenceTimer?.invalidate()
-        // Re-check periodically so the idle transition fires without a UI event
-        // (and talking/idle changes are caught within the interval).
-        let presence = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.evaluateAutoPresence() }
-        }
-        RunLoop.main.add(presence, forMode: .common)
-        autoPresenceTimer = presence
+        autoPresenceRuns = true
         evaluateAutoPresence()
     }
 
     private func stopAutoPresence() {
+        autoPresenceRuns = false
         autoPresenceTimer?.invalidate()
         autoPresenceTimer = nil
     }
@@ -1813,7 +1811,7 @@ final class AppStore: ObservableObject {
         // main run loop switches to .eventTracking while a scroll drag or
         // deceleration is in flight, which suspends a .default timer. That is
         // precisely when the user is reading the chat and most likely to notice a
-        // missing message. Same for `autoPresenceTimer`.
+        // missing message.
         let poll = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.appActive else { return }
@@ -2161,7 +2159,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Whether the server derives the user's status from device activity, so
+    /// Whether the server derives the user's status from the devices' use, so
     /// this app must never write it automatically. The READY flag is the
     /// signal; a self user carrying `chosenStatus` (only such servers send
     /// it) also counts — this store's or the one Session holds, refreshed by
@@ -2174,27 +2172,34 @@ final class AppStore: ObservableObject {
             || sessionUserCarriesChosenStatus?() == true
     }
 
-    /// Report this device's activity to the gateway and, on an older server
+    /// Report the use of this device to the gateway and, on an older server
     /// only, compute the legacy auto status and push it if it differs from the
     /// current chosen status.
     func evaluateAutoPresence() {
         // Report even without a self id: a cold background VoIP launch starts
         // with `user: nil`, and its IDENTIFY must still carry `active:false`
-        // (a connection that never reports counts as active server-side).
-        let talking = currentUserId.map { voice.speakingUserIds.contains($0) } ?? false
+        // (a connection that never reports counts as in use server-side).
         let secs = Date().timeIntervalSince(lastInteractionAt)
-        let active = DevicePresence.isActive(
-            foreground: !appInBackground, secondsSinceInteraction: secs, talking: talking
-        )
-        lastReportedActive = active
+        let use = DevicePresence.use(foreground: !appInBackground, secondsSinceTouch: secs, inCall: inCall)
+        reportedUse = use
         // Always: it rides in IDENTIFY/RESUME (ignored by older servers) and
         // goes out as op 3 only on a change, only where it's supported.
-        gateway.setPresenceActive(active)
+        gateway.setDeviceUse(use)
+        autoPresenceTimer?.invalidate()
+        autoPresenceTimer = nil
+        if autoPresenceRuns, let wait = DevicePresence.nextChange(
+            foreground: !appInBackground, secondsSinceTouch: secs, inCall: inCall) {
+            let timer = Timer(timeInterval: wait, repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.evaluateAutoPresence() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            autoPresenceTimer = timer
+        }
         guard currentUserId != nil, !serverDerivesPresence else { return }
         let chosen = currentChosenStatus?() ?? "online"
         guard let desired = Self.desiredAutoStatus(
             chosen: chosen, autoSetIdle: autoSetIdle, appActive: appActive,
-            secondsSinceInteraction: secs, talking: talking
+            secondsSinceInteraction: secs, inCall: inCall
         ) else { return }
         guard desired != chosen else { return }
         // Track which side of the auto-away transition we drove so a manual
@@ -2252,8 +2257,7 @@ final class AppStore: ObservableObject {
         discardPendingShare()
         currentUserId = nil
         currentUser = nil
-        voice.onSpeakingChanged = nil
-        lastReportedActive = nil
+        reportedUse = nil
         didInitialReady = false
         didLandInitialScreen = false
         readStates = [:]
@@ -2295,8 +2299,13 @@ final class AppStore: ObservableObject {
         pokeBackInFlight = []
         pokeSeenInFlight = []
         pokesUnseenAtOpen = [:]
+        risingPoke = nil
+        risenPokes = []
+        petShakes = [:]
         pokeBanner = nil
         pictureProblem = nil
+        notice = nil
+        guildRights = [:]
         dms = []
         watchLists.signOut()
         // A DM fetch still in flight belongs to the session that ended: the
@@ -2347,6 +2356,7 @@ final class AppStore: ObservableObject {
         voiceStatesByUser = [:]
         voiceTokenMissing = false
         incomingCall = nil
+        rings = CallRings()
         // Hangups waiting for the DM list belong to this account's calls.
         pendingCallerCancels = []
         stageChannelId = nil
@@ -2559,6 +2569,7 @@ final class AppStore: ObservableObject {
         selectedChannel = nil
         openSpot = nil
         pokesUnseenAtOpen = [:]
+        risingPoke = nil
         typing = [:]
         replyingTo = nil
         pins = []
@@ -2579,6 +2590,13 @@ final class AppStore: ObservableObject {
         return c.id == channelId
     }
 
+    /// The list of direct messages is the page on screen. A poke shows there by
+    /// itself, as its emoji on the person's picture, and nothing may lie over
+    /// the list (the owner's wish): no poke banner then.
+    var isShowingDMList: Bool {
+        inDMs && railContent == .normal && railPage == nil && stack.isEmpty
+    }
+
     /// Opening a DM shows its poke (the bar under the header says who poked
     /// and offers Poke back). Separate from the read path: a poke creates no
     /// message, so a DM with nothing unread is never marked read. On a server
@@ -2587,6 +2605,9 @@ final class AppStore: ObservableObject {
     /// until it's answered. An older server keeps nothing to mark: the poke
     /// clears on open, as the pill always did.
     private func notePokeDMOpened(_ channelId: String) {
+        raisePoke(channelId)
+        // "Tap to open" is done, and it would cover the bar.
+        if pokeBanner?.channelId == channelId { pokeBanner = nil }
         guard let pending = pendingPokes[channelId] else { return }
         guard serverKeeps(pending) else {
             setPendingPoke(channelId, nil)
@@ -2599,6 +2620,22 @@ final class AppStore: ObservableObject {
         Task {
             _ = await fetchPokeHistory(channelId)
             pokeSeenInFlight.remove(channelId)
+        }
+    }
+
+    /// Their poke, unseen until now, in the chat that is on the screen: its
+    /// emoji rises through it, once.
+    private func raisePoke(_ channelId: String) {
+        guard isShowingMessages(ofChannelId: channelId), readsCountAsSeen,
+              let poke = pendingPoke(for: channelId), !poke.seen,
+              risenPokes.insert(poke.id).inserted else { return }
+        let rising = RisingPoke(channelId: channelId, pokeId: poke.id, emoji: poke.emoji,
+                                count: poke.count, start: Date())
+        risingPoke = rising
+        petShakes[channelId] = rising.start
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(PokeBalloon.longest * 1_000_000_000))
+            if self?.risingPoke == rising { self?.risingPoke = nil }
         }
     }
 
@@ -2625,6 +2662,7 @@ final class AppStore: ObservableObject {
     private func markOnScreenPokeSeenIfNeeded(waitingForStore: Bool = true) {
         guard let c = selectedChannel, c.type == "dm", isShowingMessages(ofChannelId: c.id),
               readsCountAsSeen, let poke = pendingPokes[c.id], !poke.seen, serverKeeps(poke) else { return }
+        raisePoke(c.id)
         if waitingForStore, PendingPokes.isJustSent(poke, now: Date()) {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(PendingPokes.storeGraceSeconds * 1_000_000_000))
@@ -2640,8 +2678,12 @@ final class AppStore: ObservableObject {
     func openChannel(_ channel: Channel) {
         // Another conversation opening: what its poke history calls new is
         // what is unseen as of now (pokesUnseenAtOpen, filled by the fetch
-        // notePokeDMOpened sends).
-        if selectedChannel?.id != channel.id { pokesUnseenAtOpen = [:] }
+        // notePokeDMOpened sends). Its rising emojis end with it, also where
+        // one chat takes the other's place (iPad) instead of being left.
+        if selectedChannel?.id != channel.id {
+            pokesUnseenAtOpen = [:]
+            risingPoke = nil
+        }
         notePokeDMOpened(channel.id)
         guard selectedChannel?.id != channel.id else {
             // The view remounted for the channel that's ALREADY selected — e.g.
@@ -3025,8 +3067,7 @@ final class AppStore: ObservableObject {
                     if let cid = dms.first(where: {
                         $0.type == "dm" && ($0.recipients?.contains(where: { $0.id == callerId }) ?? false)
                     })?.id {
-                        CallManager.shared.remoteCancelled(channelId: cid)
-                        if incomingCall?.channelId == cid { incomingCall = nil }
+                        stopRinging(cid)
                     }
                 }
                 pendingCallerCancels.removeAll()
@@ -3345,7 +3386,10 @@ final class AppStore: ObservableObject {
         // The server names only the rows it moved, and the page for this sends all.
         let moves = zip(before, channels).filter { $0 != $1 }.map(\.0.id)
         do {
-            let moved = Set(try await channelList(g).save({ $0.with(changes) }, of: before) { [api] in
+            let list = ChannelsWrap(channels: before, permissions: guildRights[g.id])
+            let moved = Set(try await channelList(g).save({ saved in
+                ChannelsWrap(channels: saved.channels.with(changes), permissions: saved.permissions)
+            }, of: list) { [api] in
                 try await api.reorderChannels(guildId: g.id, channels: changes.map(\.json))
             }.map(\.id))
             guard selectedGuild?.id == g.id else { return nil }
@@ -3376,17 +3420,33 @@ final class AppStore: ObservableObject {
     }
 
     /// The channel list of each server that was looked at.
-    private var channelLists: [String: Reloads<[Channel]>] = [:]
+    private var channelLists: [String: Reloads<ChannelsWrap>] = [:]
 
-    private func channelList(_ guild: Guild) -> Reloads<[Channel]> {
+    /// What one may do in each server that was looked at, as the server says
+    /// (see CopyIds). It comes with the channels.
+    @Published private(set) var guildRights: [String: String] = [:]
+
+    func mayCopyIds(of guild: Guild) -> Bool {
+        CopyIds.may(ownerId: guild.ownerId, userId: currentUserId, isInstanceAdmin: currentUser?.isAdmin == true,
+                    rights: guildRights[guild.id])
+    }
+
+    func copyId(_ id: String, of what: String) {
+        UIPasteboard.general.string = id
+        notice = "\(what) ID copied"
+    }
+
+    private func channelList(_ guild: Guild) -> Reloads<ChannelsWrap> {
         if let list = channelLists[guild.id] { return list }
         let list = Reloads { [api] in
             try await api.channels(guildId: guild.id)
         } show: { [weak self] all in
+            guard let self else { return }
+            if guildRights[guild.id] != all.permissions { guildRights[guild.id] = all.permissions }
             // (Another server was chosen meanwhile.)
-            guard let self, guild.id == selectedGuild?.id else { return }
+            guard guild.id == selectedGuild?.id else { return }
             // Only this guild, sorted by the server-provided position.
-            channels = all.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+            channels = all.channels.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
         }
         channelLists[guild.id] = list
         return list
@@ -4752,6 +4812,10 @@ final class AppStore: ObservableObject {
         voiceConnecting = true
         voiceTokenMissing = false
         defer { voiceConnecting = false }
+        // In it on another device: then it is that one's seat, and a join that
+        // fails here leaves it alone. (A move is for this device to follow.)
+        let mine = currentUserId.flatMap { voiceStatesByUser[$0] }
+        let isThere = mine?.channelId == channel.id && mine?.moved != true
         do {
             // One room at a time: properly leave a stage (server + SFU) before
             // joining voice — otherwise the server keeps us in the stage roster
@@ -4763,10 +4827,15 @@ final class AppStore: ObservableObject {
             // pressed mid-join saw voiceChannelId == nil and failed to hang up.
             voiceChannelId = channel.id
             ownLeftChannelId = nil
+            await takingBack?.value // Or the server might hear of it after this join.
             let res = try await api.joinVoice(channelId: channel.id)
             // Abort if a leave/hangup raced the in-flight join (voiceChannelId
             // was cleared/changed) — otherwise we'd connect a room nobody's in.
-            guard voiceChannelId == channel.id else { return }
+            guard voiceChannelId == channel.id else {
+                // That leave may have reached the server before the join did.
+                if voiceChannelId == nil, !isThere { takeBack(channel.id) }
+                return
+            }
             voiceStates = res.channelVoiceStates
             // Merge the authoritative snapshot into the sidebar presence map.
             for vs in res.channelVoiceStates { voiceStatesByUser[vs.userId] = vs }
@@ -4786,20 +4855,47 @@ final class AppStore: ObservableObject {
                 // before they can try again. Production showed exactly that:
                 // seven failed joins spread over ten hours, each needing a manual
                 // hangup first. Surrender the slot when the join didn't take.
-                if !voice.isConnected { voiceChannelId = nil }
+                if !voice.isConnected {
+                    await joinFailed(channel.id, voice.lastError ?? "Couldn't connect to the call.", isThere: isThere)
+                }
             } else {
                 voiceTokenMissing = true
             }
         } catch {
-            errorText = (error as? APIError)?.message ?? error.localizedDescription
+            let why = (error as? APIError)?.message ?? error.localizedDescription
+            errorText = why
             // Only surrender the slot if it's still OURS. A slow join that fails
             // AFTER the user has already started (and connected) a different
             // call would otherwise nil the newer call's voiceChannelId — leaving
             // a live LiveKit room with no call UI anywhere and the mic still
             // publishing ("people can still hear me but there's no call
             // screen"). Mirrors the success path's guard at :2236.
-            if voiceChannelId == channel.id { voiceChannelId = nil }
+            if voiceChannelId == channel.id { await joinFailed(channel.id, why, isThere: isThere) }
         }
+    }
+
+    /// The server may have let us in, and nobody is to wait for somebody who
+    /// isn't there.
+    private func joinFailed(_ channelId: String, _ why: String, isThere: Bool) async {
+        guard CallManager.shared.hasAnswered(channelId) else {
+            voiceChannelId = nil
+            if !isThere { takeBack(channelId) }
+            return
+        }
+        // Answered on the system's call screen: that would stand there for good
+        // with nothing behind it. So the call ends, for whoever calls too.
+        let token = CallManager.shared.declineToken(for: channelId)
+        CallManager.shared.callFailed(channelId: channelId)
+        errorText = why
+        await leaveCurrentVoice(notifyServer: !isThere, hangupCue: false)
+        if !isThere { await decline(channelId, token: token) }
+    }
+
+    private func takeBack(_ channelId: String) {
+        if let me = currentUserId, voiceStatesByUser[me]?.channelId == channelId {
+            voiceStatesByUser.removeValue(forKey: me)
+        }
+        takingBack = Task { await api.leaveVoice(channelId: channelId) }
     }
 
     /// `notifyServer` is false only when another of our devices took the call
@@ -5326,8 +5422,10 @@ final class AppStore: ObservableObject {
               connected != newId,
               vs.moved == true
                 || (voice.removedByServerTag == connected && ownLeftChannelId != connected),
+              // Moderators move people within their server. Nobody is taken out
+              // of a private call, or put into one.
+              !dms.contains(where: { $0.id == connected }),
               let target = channels.first(where: { $0.id == newId })
-                ?? dms.first(where: { $0.id == newId })
         else { return }
         Task {
             await voice.disconnect()
@@ -5396,10 +5494,11 @@ final class AppStore: ObservableObject {
         // this snapshot (the live VOICE_STATE_UPDATE arrived on our dead
         // socket). Gate on the local DM list so guild-voice rows don't trigger
         // a wasted loadDMs; handleIncomingCall re-applies the self/dup guards.
-        for vs in states where vs.userId != currentUserId {
-            if let ch = dms.first(where: { $0.id == vs.channelId }), ch.type == "dm" {
-                handleIncomingCall(vs)
-            }
+        // Our own row says that a call was answered on another device meanwhile,
+        // and ends a ring that still goes on here.
+        for vs in states where vs.userId == currentUserId
+            || dms.contains(where: { $0.id == vs.channelId && $0.type == "dm" }) {
+            handleIncomingCall(vs)
         }
         // NOTE: a "cancel stale rings absent from the READY snapshot" pass used
         // to live here (to clear a ghost ring after a missed hangup). It was
@@ -5425,8 +5524,7 @@ final class AppStore: ObservableObject {
                     $0.type == "dm" && ($0.recipients?.contains(where: { $0.id == vs.userId }) ?? false)
                 })?.id
             if let cid {
-                CallManager.shared.remoteCancelled(channelId: cid)
-                if incomingCall?.channelId == cid { incomingCall = nil }
+                stopRinging(cid)
             } else {
                 // dms not loaded yet (cold VoIP launch) — remember the caller and
                 // dismiss once loadDMs resolves the channel.
@@ -5445,16 +5543,13 @@ final class AppStore: ObservableObject {
         // the ANSWERING device (voiceChannelId == channelId) never misfires.
         if vs.userId == currentUserId {
             if incomingCall?.channelId == channelId || voiceChannelId != channelId {
-                if incomingCall?.channelId == channelId { incomingCall = nil }
-                CallManager.shared.remoteCancelled(channelId: channelId)
+                stopRinging(channelId)
                 callLog.info("ring dismissed: answered elsewhere ch=\(channelId, privacy: .public)")
             }
             return
         }
-        guard vs.userId != currentUserId,
-              voiceChannelId != channelId,
-              incomingCall?.channelId != channelId else {
-            callLog.info("ring dropped by guard (self/already-in-channel/dup)")
+        guard isNewRing(channelId) else {
+            callLog.info("ring dropped by guard (already-in-channel/dup/declined)")
             return
         }
         // The DM may not be cached yet (first-ever call from this person,
@@ -5465,9 +5560,7 @@ final class AppStore: ObservableObject {
             callLog.info("DM \(channelId, privacy: .public) not cached (\(self.dms.count) DMs); loadDMs + retry")
             Task { [weak self] in
                 await self?.loadDMs()
-                guard let self,
-                      self.voiceChannelId != channelId,
-                      self.incomingCall?.channelId != channelId,
+                guard let self, self.isNewRing(channelId),
                       let dm = self.dms.first(where: { $0.id == channelId })
                 else {
                     callLog.error("ring dropped: DM \(channelId, privacy: .public) still not found after loadDMs (\(self?.dms.count ?? -1) DMs)")
@@ -5480,6 +5573,18 @@ final class AppStore: ObservableObject {
         presentIncomingCall(dm: dm, callerId: vs.userId)
     }
 
+    private func isNewRing(_ channelId: String) -> Bool {
+        rings.isNew(channelId, here: voiceChannelId, ringing: incomingCall?.channelId,
+                    mine: currentUserId.flatMap { voiceStatesByUser[$0]?.channelId })
+    }
+
+    /// Whoever calls has hung up, or it was answered or declined.
+    private func stopRinging(_ channelId: String) {
+        CallManager.shared.remoteCancelled(channelId: channelId)
+        if incomingCall?.channelId == channelId { incomingCall = nil }
+        if rings.answering == channelId { rings.answering = nil }
+    }
+
     private func presentIncomingCall(dm: Channel, callerId: String) {
         let channelId = dm.id
         let callerName = dm.recipients?.first(where: { $0.id == callerId })?.name ?? dm.dmTitle
@@ -5490,7 +5595,7 @@ final class AppStore: ObservableObject {
         // can turn the system ring off entirely.
         let ringEnabled = UserDefaults.standard.object(forKey: "zk.notifyCalls") == nil
             || UserDefaults.standard.bool(forKey: "zk.notifyCalls")
-        callLog.info("presenting ring from \(callerName, privacy: .public) (ch \(channelId, privacy: .public), ringEnabled=\(ringEnabled), fg=\(UIApplication.shared.applicationState == .active))")
+        callLog.info("presenting ring (ch \(channelId, privacy: .public), ringEnabled=\(ringEnabled), fg=\(UIApplication.shared.applicationState == .active))")
         if ringEnabled && UIApplication.shared.applicationState != .active {
             CallManager.shared.reportIncoming(channelId: channelId, callerName: callerName)
         }
@@ -5512,6 +5617,43 @@ final class AppStore: ObservableObject {
     func declineCall() {
         guard let call = incomingCall else { return }
         CallManager.shared.endFromApp(channelId: call.channelId)
+    }
+
+    /// Take a call that rings here, however it was answered.
+    private func answer(_ channel: Channel) {
+        // Locked, with NO key on this device: openVoice would only say so, and
+        // leave the system's call screen "answered" with nothing behind it
+        // while whoever calls goes on waiting. The SAME keychain-backed check
+        // openVoice makes, so a key that IS there (just not in memory yet)
+        // still answers normally.
+        guard !channel.isE2EE || e2eeKey(for: channel) != nil else {
+            e2eeError = "Unlock this conversation to answer the encrypted call."
+            CallManager.shared.endFromApp(channelId: channel.id) // onEnd declines it.
+            return
+        }
+        if incomingCall?.channelId == channel.id { incomingCall = nil }
+        guard voiceChannelId != channel.id else { return push(.voice(channel)) }
+        rings.answering = channel.id
+        Task {
+            if stageChannelId != nil { await leaveStage() } // Closes every such screen.
+            // Over meanwhile, whoever hung up: joining now would call them back.
+            guard rings.answering == channel.id else { return }
+            rings.answering = nil
+            push(.voice(channel))
+            await joinVoice(channel)
+        }
+    }
+
+    /// Say no to a call, or hang up if this device is in it. `token`: what came
+    /// with the ring, if anything did (APIClient.declineCall).
+    func decline(_ channelId: String, token: String?) async {
+        if voiceChannelId == channelId { return await leaveCurrentVoice() }
+        let hold = BackgroundHold("decline")
+        stopRinging(channelId)
+        rings.declining.insert(channelId)
+        await api.declineCall(channelId: channelId, token: token)
+        rings.declining.remove(channelId)
+        hold.end()
     }
 
     // MARK: Channel updates
@@ -5754,7 +5896,10 @@ final class AppStore: ObservableObject {
         leaveGappedWindow(toSendIn: channel)
 
         let sender = currentUserId
-        let reply = replyingTo, replyId = reply?.id
+        // (Whether it is a bot's command was asked first: another chat can be
+        // open by now.)
+        let isOpen = selectedChannel == nil || selectedChannel?.id == channel.id
+        let reply = isOpen ? replyingTo : nil, replyId = reply?.id
 
         // Optimistic placeholder: shows instantly, keyed by the nonce so the
         // confirmed message replaces it. Plaintext is mapped so E2EE renders.
@@ -5767,8 +5912,12 @@ final class AppStore: ObservableObject {
         // before the echo (the server's snapshot replaces it).
         if channel.isDM { placeholder.expireAfterSeconds = dmTimer(channel.id) }
         decrypted[nonce] = content
-        messages.append(placeholder)
-        replyingTo = nil
+        if isOpen {
+            messages.append(placeholder)
+            replyingTo = nil
+        } else {
+            unsentTexts.append(placeholder)
+        }
 
         let place = placeIfWaiting(channel)
         defer { if let place { waitingTexts.leave(place) } }
@@ -7609,7 +7758,7 @@ final class AppStore: ObservableObject {
     /// Pokes in this DM are muted: its notifications are set to Nothing. Its
     /// poke then stays off the loud surfaces — the banner, the haptic, the
     /// watch flash, the pokes strip, Mentions, the rail badge — as its push
-    /// does; the row's pill and the bar inside the DM stay, quietly.
+    /// does; the row's badge and the bar inside the DM stay, quietly.
     func isPokeMuted(_ channelId: String) -> Bool {
         channelLevel(channelId, guildId: nil) == "nothing"
     }
@@ -7620,9 +7769,8 @@ final class AppStore: ObservableObject {
         return poke
     }
 
-    /// What the pokes strip and Mentions' Pokes section list: one row per
-    /// 1:1 DM in the DM list with a poke waiting, newest first, muted DMs
-    /// left out.
+    /// What Mentions' Pokes section lists: one row per 1:1 DM in the DM list
+    /// with a poke waiting, newest first, muted DMs left out.
     var visiblePendingPokes: [(dm: Channel, poke: PendingPoke)] {
         guard !pendingPokes.isEmpty else { return [] }
         let now = Date()
@@ -7898,60 +8046,6 @@ final class AppStore: ObservableObject {
         do { try await api.adminDeleteGuild(guildId: g.id); adminGuilds.removeAll { $0.id == g.id } }
         catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
     }
-    func loadAdminStorage() async {
-        loadingAdminStorage = true
-        defer { loadingAdminStorage = false }
-        do { adminStorage = try await api.adminStorage() }
-        catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
-    }
-    func runStorageGc() async {
-        do {
-            let r = try await api.adminStorageGc()
-            storageGcResult = "Scanned \(r.scanned) files, deleted \(r.deleted)."
-            await loadAdminStorage()
-        } catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
-    }
-
-    // MARK: Per-file storage browser
-
-    @Published var storageItems: [StorageItem] = []
-    @Published var loadingStorageItems = false
-    @Published var storageSort = "size"
-    @Published var storageHasMore = false
-    private var storagePage = 1
-
-    func loadStorageItems(reset: Bool) async {
-        if reset { storagePage = 1 }
-        loadingStorageItems = true
-        defer { loadingStorageItems = false }
-        do {
-            let listing = try await api.adminStorageItems(page: storagePage, sort: storageSort)
-            if reset { storageItems = listing.items }
-            else { storageItems.append(contentsOf: listing.items) }
-            storageHasMore = listing.items.count >= 50
-            storagePage += 1
-        } catch {
-            if reset { storageItems = [] }
-            errorText = (error as? APIError)?.message ?? error.localizedDescription
-        }
-    }
-    func setStorageSort(_ sort: String) async {
-        guard sort != storageSort else { return }
-        storageSort = sort
-        await loadStorageItems(reset: true)
-    }
-    func deleteStorageItem(_ item: StorageItem) async {
-        do {
-            try await api.adminDeleteStorageItem(id: item.id)
-            storageItems.removeAll { $0.id == item.id }
-        } catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
-    }
-    func compressStorageItem(_ item: StorageItem) async {
-        do {
-            try await api.adminCompressStorageItem(id: item.id)
-            await loadStorageItems(reset: true)
-        } catch { errorText = (error as? APIError)?.message ?? error.localizedDescription }
-    }
 
     // MARK: Family / parental controls
 
@@ -8025,6 +8119,19 @@ final class AppStore: ObservableObject {
             return .needsEmailConfirmation
         } catch {
             return .failed((error as? APIError)?.message ?? error.localizedDescription)
+        }
+    }
+
+    /// A guardian's yes or no to another one. Nil when it went through, else the
+    /// server's reason, for the page to show (its toast would sit under it).
+    func familyAnswerGuardian(_ adult: FamilyUser, for child: FamilyUser, allow: Bool) async -> String? {
+        do {
+            try await api.familyAnswerGuardian(childId: child.id, userId: adult.id, allow: allow)
+            await loadFamily()
+            return nil
+        } catch {
+            await loadFamily()
+            return (error as? APIError)?.message ?? error.localizedDescription
         }
     }
 
@@ -8824,7 +8931,7 @@ final class AppStore: ObservableObject {
             for g in guilds where g.id != current {
                 let gid = g.id
                 group.addTask {
-                    (gid, (try? await api.channels(guildId: gid)) ?? [])
+                    (gid, (try? await api.channels(guildId: gid))?.channels ?? [])
                 }
             }
             var out: [String: [Channel]] = [:]
@@ -9473,7 +9580,10 @@ final class AppStore: ObservableObject {
             if let d = jsonDict(data), let initiator = d["initiator_id"] as? String {
                 let channelId = (d["channel_id"] as? String) ?? ""
                 if initiator == currentUserId {
-                    if !channelId.isEmpty { setPendingPoke(channelId, nil) }
+                    if !channelId.isEmpty {
+                        setPendingPoke(channelId, nil)
+                        petShakes[channelId] = Date()
+                    }
                 } else {
                     let emoji = (d["emoji"] as? String) ?? "👉"
                     let name = (d["initiator_name"] as? String) ?? "Someone"
@@ -9484,6 +9594,7 @@ final class AppStore: ObservableObject {
                             id: d["id"] as? String, pokeType: pokeType, emoji: emoji,
                             initiatorId: initiator, createdAt: d["created_at"] as? String, now: now)
                         setPendingPoke(channelId, PendingPokes.receiving(pendingPokes[channelId], poke, now: now))
+                        raisePoke(channelId)
                         // Both follow-ups wait a second: the server sends POKE
                         // just BEFORE it stores the poke, and a read in between
                         // wouldn't see it yet.
@@ -9512,7 +9623,8 @@ final class AppStore: ObservableObject {
                     }
                     if channelId.isEmpty || !isPokeMuted(channelId) {
                         WatchSync.shared.sendPoke(emoji: emoji, name: name)
-                        if !isShowingMessages(ofChannelId: channelId) {
+                        // (The list can't show a poke that names no chat.)
+                        if !isShowingMessages(ofChannelId: channelId), channelId.isEmpty || !isShowingDMList {
                             showPokeBanner(channelId: channelId, emoji: emoji, name: name, pokeType: pokeType)
                         }
                         Haptics.poke()
@@ -9773,7 +9885,11 @@ final class AppStore: ObservableObject {
             // Full member DTO: nickname / role changes, live.
             if let m = try? JSONDecoder().decode(GuildMember.self, from: data),
                m.guildId == nil || m.guildId == selectedGuild?.id {
-                members[m.userId] = m
+                let before = members.updateValue(m, forKey: m.userId)
+                // With other roles one may do something else here.
+                if m.userId == currentUserId, before?.roleIds != m.roleIds, let guild = selectedGuild {
+                    Task { try? await channelList(guild).reload() }
+                }
             }
         case "GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE":
             // Full role DTO. Only the selected guild's roles are held locally.

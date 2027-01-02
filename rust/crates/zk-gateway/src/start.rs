@@ -7,7 +7,7 @@ use zk_core::db::{self, Db, Query};
 use crate::feed::Feed;
 use crate::guilds::{Guilds, Position};
 use crate::health::Step;
-use zk_core::{log, random};
+use zk_core::{log, open_files, random};
 use zk_core::redis::{self, Address, Commands, Redis};
 use crate::{person, presence, receipts, refresh};
 use crate::shard::Shard;
@@ -50,7 +50,7 @@ pub fn run() -> i32 {
         }
     };
     log::set_level(config.log_level);
-    let files = raise_open_files();
+    let files = open_files::raise();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     runtime.block_on(serve(config, timing, files))
 }
@@ -82,16 +82,6 @@ fn test_timing(get: impl Fn(&str) -> Option<String>) -> Result<Timing, Vec<Strin
         }
     }
     Ok(t)
-}
-
-/// One client is one open file, and Docker starts programs with a limit of
-/// about a thousand that they may raise themselves.
-fn raise_open_files() -> usize {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-    let limit = getrlimit(Resource::Nofile);
-    let most = limit.maximum.unwrap_or(1 << 20).min(1 << 20);
-    let _ = setrlimit(Resource::Nofile, Rlimit { current: Some(most), maximum: limit.maximum });
-    getrlimit(Resource::Nofile).current.unwrap_or(1 << 20) as usize
 }
 
 async fn serve(config: Config, timing: Timing, files: usize) -> i32 {

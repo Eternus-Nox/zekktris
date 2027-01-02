@@ -141,7 +141,7 @@ const whoAsks: Story = {
       'Pixel 9', '', ' ', '  My \t Mac\n ', 'é', 'Jörgs Büro ✓ PC', '\u202Egnp.exe', '<b>"\\\'&', 'x'.repeat(64), `${'x'.repeat(47)}  y`, ` ${'xy '.repeat(20)}`, '\u0000a', '~\u007f', '😀'.repeat(32), '😀'.repeat(33),
     ]) await seen({ deviceName }, {});
     for (const agent of [
-      'Zekktris/17 CFNetwork/1568.100.1 Darwin/24.0.0', 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari', 'IPAD', 'iPod', 'Mozilla/5.0 (Linux; Android 15) Chrome/130', 'okhttp/4 ANDROID', 'Mozilla/5.0 (X11) Chrome/130 Electron/33',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 zekktris-desktop/2.0.0', 'Zekktris/17 CFNetwork/1568.100.1 Darwin/24.0.0', 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari', 'IPAD', 'iPod', 'Mozilla/5.0 (Linux; Android 15) Chrome/130', 'okhttp/4 ANDROID', 'Mozilla/5.0 (X11) Chrome/130 Electron/33',
       'Mozilla/5.0', 'chrome', 'Safari', 'x firefox x', 'curl/8.7.1', '', ' ', 'é', `${'x'.repeat(508)}iPad`, `${'x'.repeat(509)}iPad`, '"\\/\u0009',
     ]) await seen({}, { 'user-agent': agent });
     for (const language of ['de-DE,de;q=0.9', 'en', 'en_US', '*', '', ' en-GB ;q=1', 'x'.repeat(36), 'abcdefghi', 'de-DE-1996', `${'a-'.repeat(17)}a`, `${'a-'.repeat(17)}ab`, ', en', ';en', 'zh-Hant-TW', 'é', 'de-', '-de']) await seen({}, { 'accept-language': language });
@@ -256,7 +256,7 @@ const answers: Story = {
     await meanwhile(...asItEnds(mona), () => poll(fetched.deviceCode));
     const expired = await start(twin);
     await approve(tablet, expired.userCode);
-    await change(`UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = ${tablet.session}`);
+    await change(`UPDATE sessions SET expires_at = '${world.at(-1000)}' WHERE id = ${tablet.session}`);
     await poll(expired.deviceCode);
     // In a browser where somebody has signed out.
     const here = await start(twin);

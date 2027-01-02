@@ -13,7 +13,7 @@ use zk_core::{redis, time};
 pub struct Refusal {
     pub status: StatusCode,
     code: &'static str,
-    message: String,
+    pub message: String,
     /// JSON.
     details: Option<String>,
     /// Seconds until it is worth trying again.
@@ -44,6 +44,16 @@ impl Refusal {
         Refusal { message: message.into(), ..self }
     }
 
+    /// What people read.
+    pub fn said(&self) -> &str {
+        &self.message
+    }
+
+    /// For the log: nobody's words or names.
+    pub fn why(&self) -> String {
+        self.fault.as_ref().map_or_else(|| self.code.into(), |fault| fault.why.clone())
+    }
+
     pub fn body(&self) -> String {
         let mut out = String::new();
         let mut whole = Object::new(&mut out);
@@ -66,8 +76,8 @@ pub fn unauthenticated(message: &str) -> Refusal {
     Refusal::new(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", message)
 }
 
-pub fn token_expired() -> Refusal {
-    Refusal::new(StatusCode::UNAUTHORIZED, "TOKEN_EXPIRED", "Access token has expired")
+pub fn token_expired(message: &str) -> Refusal {
+    Refusal::new(StatusCode::UNAUTHORIZED, "TOKEN_EXPIRED", message)
 }
 
 pub fn token_invalid(message: &str) -> Refusal {
@@ -154,6 +164,11 @@ pub fn taken(message: String) -> impl FnOnce(Failed) -> Refusal {
 /// Whoever runs this server has to set it up first.
 pub fn unavailable(message: &str) -> Refusal {
     Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", message)
+}
+
+/// There is nothing at such an address, whoever asks.
+pub fn nowhere() -> Refusal {
+    Refusal::new(StatusCode::NOT_FOUND, "NOT_FOUND", "Not found")
 }
 
 /// `Channel` becomes "Channel not found".

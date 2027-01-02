@@ -126,7 +126,7 @@ struct BotsView: View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Username (handle)").font(.zkSans(12)).foregroundColor(Theme.ink3)
-                TextField("my-cool-bot", text: $newUsername)
+                TextField("my_cool_bot", text: $newUsername)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.zkSans(15)).foregroundColor(Theme.ink1)
@@ -406,7 +406,7 @@ private struct BotCard: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Signing secret (shown once)")
                 .font(.zkSans(12, weight: .semibold)).foregroundColor(Theme.accent)
-            Text("Verify the X-Zekktris-Signature header: it's sha256(secret + \".\" + rawBody) as hex.")
+            Text("Verify the X-Zekktris-Signature header: it's the HMAC-SHA256 of the raw body with this secret, as hex.")
                 .font(.zkSans(11)).foregroundColor(Theme.ink3)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {

@@ -4,34 +4,68 @@ import Foundation
 // Host-less logic test: `Zekktris/DevicePresence.swift` is compiled into this
 // bundle directly (project.yml › targets › ZekktrisTests).
 
-/// Multi-device presence on the phone: what this device reports, what it
-/// sends to the gateway, and what the user's own dot and status picker show.
+/// Multi-device presence on the phone: what this device says of itself, when
+/// it says it, and what the user's own dot and status picker show.
 ///
-/// The owner's rule: the status follows the device actually being used. The
-/// phone in use reads Online even while the idle Mac would say Away; once the
-/// phone goes to the background the user reads Away (Zekktris is still open
-/// on the Mac, nobody is using it).
+/// The owner's rule: people aren't seen online when they aren't there. The
+/// app on the screen of an unlocked phone is online; closed, in the
+/// background or locked it is offline, except during a call.
 final class DevicePresenceTests: XCTestCase {
 
-    // MARK: Device activity
+    // MARK: The use of this device
 
-    func testForegroundWithRecentTouchIsActive() {
-        XCTAssertTrue(DevicePresence.isActive(foreground: true, secondsSinceInteraction: 10, talking: false))
+    private func use(_ seconds: TimeInterval, foreground: Bool = true, inCall: Bool = false) -> DeviceUse {
+        DevicePresence.use(foreground: foreground, secondsSinceTouch: seconds, inCall: inCall)
     }
 
-    func testFiveMinutesWithoutInputIsIdle() {
-        XCTAssertTrue(DevicePresence.isActive(foreground: true, secondsSinceInteraction: 299, talking: false))
-        XCTAssertFalse(DevicePresence.isActive(foreground: true, secondsSinceInteraction: 300, talking: false))
+    func testOnTheScreenAndTouchedIsInUse() {
+        XCTAssertEqual(use(0), .inUse)
+        XCTAssertEqual(use(299), .inUse)
     }
 
-    func testTalkingInVoiceKeepsTheDeviceActive() {
-        XCTAssertTrue(DevicePresence.isActive(foreground: true, secondsSinceInteraction: 3_600, talking: true))
+    func testOnTheScreenButUntouchedIsAwayAndThenForgotten() {
+        XCTAssertEqual(use(300), .away)
+        XCTAssertEqual(use(1_799), .away)
+        XCTAssertEqual(use(1_800), .notThere)
     }
 
-    /// Background → idle at once, even mid-call or a second after a touch.
-    func testBackgroundIsIdleAtOnce() {
-        XCTAssertFalse(DevicePresence.isActive(foreground: false, secondsSinceInteraction: 1, talking: false))
-        XCTAssertFalse(DevicePresence.isActive(foreground: false, secondsSinceInteraction: 1, talking: true))
+    /// Closed, another app in front, or locked: at once, even a second after
+    /// a touch.
+    func testNotInFrontIsNotThereAtOnce() {
+        XCTAssertEqual(use(0, foreground: false), .notThere)
+        XCTAssertEqual(use(1_000, foreground: false), .notThere)
+    }
+
+    func testACallIsUseAlsoWithThePhoneLocked() {
+        XCTAssertEqual(use(3_600, inCall: true), .inUse)
+        XCTAssertEqual(use(3_600, foreground: false, inCall: true), .inUse)
+    }
+
+    func testACallThatCouldNotConnectIsNone() {
+        XCTAssertTrue(DevicePresence.isInCall(voice: "1", stage: nil, hasFailed: false))
+        XCTAssertTrue(DevicePresence.isInCall(voice: nil, stage: "1", hasFailed: false))
+        XCTAssertFalse(DevicePresence.isInCall(voice: "1", stage: nil, hasFailed: true))
+        XCTAssertFalse(DevicePresence.isInCall(voice: nil, stage: "1", hasFailed: true))
+        XCTAssertFalse(DevicePresence.isInCall(voice: nil, stage: nil, hasFailed: false))
+    }
+
+    func testTheClockIsAskedAgainWhenTheAnswerChanges() {
+        func next(_ seconds: TimeInterval, foreground: Bool = true, inCall: Bool = false) -> TimeInterval? {
+            DevicePresence.nextChange(foreground: foreground, secondsSinceTouch: seconds, inCall: inCall)
+        }
+        XCTAssertEqual(next(0), 300)
+        XCTAssertEqual(next(299), 1)
+        XCTAssertEqual(next(300), 1_500)
+        XCTAssertNil(next(1_800))
+        XCTAssertNil(next(0, foreground: false))
+        XCTAssertNil(next(0, inCall: true))
+    }
+
+    /// The words all apps and the server share.
+    func testWhatTheServerIsTold() {
+        XCTAssertEqual(DeviceUse.inUse.wire, ["active": true])
+        XCTAssertEqual(DeviceUse.away.wire, ["active": false, "away": true])
+        XCTAssertEqual(DeviceUse.notThere.wire, ["active": false])
     }
 
     // MARK: Gateway reporting
@@ -42,32 +76,42 @@ final class DevicePresenceTests: XCTestCase {
         XCTAssertNil(r.takeUpdate(live: true, supported: true))
     }
 
-    func testHandshakeCarriesTheReportedActivityAndNoUpdateFollows() {
+    func testHandshakeCarriesWhatWasReportedAndNoUpdateFollows() {
         var r = PresenceReport()
-        r.report(false)
-        XCTAssertEqual(r.handshakeValue(), false)
+        r.report(.notThere)
+        XCTAssertEqual(r.handshakeValue(), .notThere)
         // The server already holds it: READY must not repeat it as op 3.
         XCTAssertNil(r.takeUpdate(live: true, supported: true))
     }
 
     func testAChangeIsSentOnceAndNeverRepeated() {
         var r = PresenceReport()
-        r.report(true)
+        r.report(.inUse)
         _ = r.handshakeValue()
-        r.report(false)
-        XCTAssertEqual(r.takeUpdate(live: true, supported: true), false)
-        r.report(false)
+        r.report(.notThere)
+        XCTAssertEqual(r.takeUpdate(live: true, supported: true), .notThere)
+        r.report(.notThere)
         XCTAssertNil(r.takeUpdate(live: true, supported: true))
-        r.report(true)
-        XCTAssertEqual(r.takeUpdate(live: true, supported: true), true)
+        r.report(.inUse)
+        XCTAssertEqual(r.takeUpdate(live: true, supported: true), .inUse)
+    }
+
+    func testAwayAndNotThereAreTwoThings() {
+        var r = PresenceReport()
+        r.report(.away)
+        XCTAssertEqual(r.handshakeValue(), .away)
+        r.report(.notThere)
+        XCTAssertEqual(r.takeUpdate(live: true, supported: true), .notThere)
+        r.report(.away)
+        XCTAssertEqual(r.takeUpdate(live: true, supported: true), .away)
     }
 
     /// An older server gets no op 3 at all (its READY had no flag).
     func testNoUpdateToAServerWithoutTheFeature() {
         var r = PresenceReport()
-        r.report(true)
+        r.report(.inUse)
         _ = r.handshakeValue()
-        r.report(false)
+        r.report(.notThere)
         XCTAssertNil(r.takeUpdate(live: true, supported: false))
     }
 
@@ -75,22 +119,22 @@ final class DevicePresenceTests: XCTestCase {
     /// (or rides in the handshake) instead of going into a dead socket.
     func testAChangeWhileNotLiveIsSentOnceLive() {
         var r = PresenceReport()
-        r.report(true)
+        r.report(.inUse)
         _ = r.handshakeValue()
-        r.report(false)
+        r.report(.notThere)
         XCTAssertNil(r.takeUpdate(live: false, supported: true))
-        XCTAssertEqual(r.takeUpdate(live: true, supported: true), false)
+        XCTAssertEqual(r.takeUpdate(live: true, supported: true), .notThere)
     }
 
     func testAReconnectHandshakeCarriesTheCurrentValue() {
         var r = PresenceReport()
-        r.report(true)
+        r.report(.inUse)
         _ = r.handshakeValue()
-        r.report(false)
-        XCTAssertEqual(r.takeUpdate(live: true, supported: true), false)
+        r.report(.notThere)
+        XCTAssertEqual(r.takeUpdate(live: true, supported: true), .notThere)
         r.sessionEnded()
-        r.report(true)
-        XCTAssertEqual(r.handshakeValue(), true)
+        r.report(.inUse)
+        XCTAssertEqual(r.handshakeValue(), .inUse)
         XCTAssertNil(r.takeUpdate(live: true, supported: true))
     }
 

@@ -87,12 +87,23 @@ export const envSchema = z.object({
    * its own (rust/docs/server.md). Empty, the default, or `off`: it isn't
    * started. It needs the Rust gateway (GATEWAY) and is left out without it: this
    * process, holding the connections, would miss what follows a change made by
-   * another. scripts/rust.sh sets both.
+   * another. scripts/rust.sh sets both. With `alone` this process isn't even
+   * started, unless the gateway is missing (ops/api-entrypoint.sh).
    */
   RUST_AREAS: z
     .string()
     .default('')
     .transform((v) => v.trim().replace(/^off$/, '')),
+  /**
+   * The background jobs that zk-server does in place of this process: `all`, `none`,
+   * or names (src/jobs.ts) with commas between them. Empty, the default: all of them
+   * if it answers everything (RUST_AREAS=all), else none. While no zk-server is
+   * there, they are done here all the same.
+   */
+  RUST_JOBS: z
+    .string()
+    .default('')
+    .transform((v) => v.split(',').map((name) => name.trim()).filter(Boolean)),
 
   // ── Observability ──────────────────────────────────────────────────────
   /**
@@ -628,7 +639,8 @@ function loadEnv(): Env {
     console.error('✗ GATEWAY=gateway needs REDIS_URL: that is how events reach the gateway.');
     process.exit(1);
   }
-  return parsed.data;
+  const { RUST_AREAS, RUST_JOBS } = parsed.data;
+  return { ...parsed.data, RUST_JOBS: RUST_JOBS.length === 0 && RUST_AREAS === 'all' ? ['all'] : RUST_JOBS };
 }
 
 export const env: Env = loadEnv();

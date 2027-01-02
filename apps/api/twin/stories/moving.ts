@@ -15,7 +15,6 @@ const movers: Story = {
     const { olga, mona, nora, nick, mute, kid, otto, channels, dms, garden, meadow } = town;
     const move = (who: Person | null, whom: Person, channelId: string) => post(who, '/channels/move', { userId: whom.id, channelId });
     for (const who of [null, ...everyone(town)]) {
-      if (who === town.bob) continue;
       // To where few may go, and back.
       for (const channel of [channels.clubVoice, channels.voice]) await move(who, mona, channel);
       await move(who, nick, channels.voice);

@@ -18,6 +18,7 @@ import { z } from 'zod';
 import { errors, AppError } from '../errors';
 import { requireAuth, requireUserId } from '../auth/middleware';
 import { mended, parseJson, validate } from '../lib/validate';
+import { tookItsTime } from '../middleware/bodyLimit';
 import { parseFormBody } from '../middleware/multipartCompat';
 import {
   snowflakeSchema,
@@ -650,7 +651,7 @@ messagesRouter.post(
     // Instance mute (staff action): no send while muted. See services/instanceMutes.
     await assertNotInstanceMuted(userId);
     const channelId = BigInt(c.req.valid('param').channelId);
-    const ctx = await loadChannelContext(channelId, userId);
+    let ctx = await loadChannelContext(channelId, userId);
     // An intent token (Siri / widget / watch / share extension, see
     // auth/middleware.ts) sends into DMs and group DMs only. Files only on a
     // token minted with the upload claim (the share extension's): requireAuth
@@ -716,6 +717,10 @@ messagesRouter.post(
     } else {
       const json = await c.req.text().then((text) => mended(parseJson(text))).catch(() => ({}));
       payload = sendMessageSchema.parse(json);
+    }
+    if (tookItsTime(c)) {
+      await assertNotInstanceMuted(userId);
+      ctx = await loadChannelContext(channelId, userId);
     }
     // An intent token can't forward: a forward copies a message from any
     // channel the user can read into this DM, and the token is meant to read

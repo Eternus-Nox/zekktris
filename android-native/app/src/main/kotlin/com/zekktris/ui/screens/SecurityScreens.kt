@@ -455,8 +455,11 @@ fun SessionsScreen(store: AppStore, onBack: () -> Unit) {
     }
 }
 
-private fun sessionLabel(ua: String?): String = when {
+internal fun sessionLabel(ua: String?): String = when {
     ua == null -> "Unknown device"
+    // Our own desktop app calls itself Chrome or Safari, after its engine.
+    ua.contains("zekktris-desktop") -> listOf("Mac" to "macOS", "Windows" to "Windows", "Linux" to "Linux")
+        .firstOrNull { (token, _) -> ua.contains(token) }?.let { (_, system) -> "Zekktris on $system" } ?: "Zekktris (desktop app)"
     ua.contains("Zekktris", ignoreCase = true) -> "Zekktris app"
     ua.contains("Android", ignoreCase = true) -> "Android"
     ua.contains("iPhone") || ua.contains("iOS") -> "iPhone"

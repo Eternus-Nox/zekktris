@@ -15,13 +15,13 @@ import UIKit
 /// running, so there's no optimistic UI to manage here.
 enum QuickReply {
     /// Post `text` to `channelId` (`deliver`).
-    static func send(channelId: String, text: String, isE2EE: Bool) async {
+    static func send(channelId: String, text: String, isE2EE: Bool, shown: ShownNotification) async {
         // The notification reply field has no success/failure channel of its
         // own, so a failure becomes a local notification, and what was typed
         // is in the chat's text box. Siri, which calls `deliver` directly,
         // speaks the reason instead.
         let nonce = UUID().uuidString
-        switch await deliver(channelId: channelId, text: text, isE2EE: isE2EE, nonce: nonce) {
+        switch await deliver(channelId: channelId, text: text, isE2EE: isE2EE, shown: shown, nonce: nonce) {
         case .sent, .empty:
             break
         case .signedOut:
@@ -65,12 +65,14 @@ enum QuickReply {
     /// has heard (nil: nothing), counts where the chat isn't in that list: a
     /// server's channel.
     ///
+    /// `shown`: what stood on the notification that is answered (nil: none was).
+    ///
     /// `notARead`: Siri / Shortcuts pass true — nothing of the conversation
     /// was on screen, so the send must not start the countdown of a
     /// disappearing message the user hasn't seen. The notification reply
     /// leaves it false: the notification showed the message being answered.
     static func deliver(
-        channelId: String, text: String, isE2EE: Bool?,
+        channelId: String, text: String, isE2EE: Bool?, shown: ShownNotification? = nil,
         nonce: String = UUID().uuidString, notARead: Bool = false
     ) async -> Outcome {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -78,13 +80,17 @@ enum QuickReply {
         guard let api = restoredAPI() else { return .signedOut }
         let before = api.signOuts
         do {
-            let dm = try await api.listDMs().first { $0.id == channelId }
+            let dms = try await api.listDMs()
+            let dm = dms.first { $0.id == channelId }
             var key: Data?
             if dm?.isE2EE ?? isE2EE ?? true {
                 key = E2EE.pickKey(from: storedKeys(), channelId: channelId, verifier: dm?.e2eeVerifier)
                 if key == nil { throw NotSent("Unlock this conversation in Zekktris first.") }
             } else if isE2EE == true {
                 throw NotSent("This conversation isn't encrypted any more, so your message wasn't sent.")
+            } else if let shown, !shown.names(dm), dms.contains(where: \.isE2EE) {
+                // (Without an encrypted chat there is none to take it for.)
+                throw NotSent("This chat isn't encrypted, and the notification didn't name it.")
             }
             let wire = try Sealing.seal(trimmed, with: key)
             guard api.signOuts == before else { return .signedOut }
@@ -117,6 +123,17 @@ enum QuickReply {
             AppStore.shared?.noteAnsweredPoke(channelId)
         } catch {
             await notify(channelId: channelId, "Couldn't poke back — tap to open Zekktris.", kind: "poke")
+        }
+    }
+
+    /// Decline a call from its notification.
+    @MainActor
+    static func decline(channelId: String, token: String?) async {
+        let api = restoredAPI() ?? .shared // With the token nobody has to be signed in.
+        if let store = AppStore.shared {
+            await store.decline(channelId, token: token)
+        } else {
+            await api.declineCall(channelId: channelId, token: token)
         }
     }
 
@@ -154,6 +171,14 @@ enum QuickReply {
         let request = UNNotificationRequest(
             identifier: "\(kind)-failed-\(channelId)", content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)
+    }
+}
+
+private extension ShownNotification {
+    /// `dm`: nil for a server's channel.
+    func names(_ dm: Channel?) -> Bool {
+        guard let dm else { return names(.channel) }
+        return names(dm.type == "group_dm" ? .group(dm.name ?? "Group") : .with(dm.dmAvatarUser?.name ?? "Direct Message"))
     }
 }
 

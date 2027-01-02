@@ -14,7 +14,7 @@ import org.junit.Test
 
 /** Pending pokes (Pokes.kt): the gateway payloads, the merge rules AppStore
  *  runs POKE / POKE_STATE / the DM list / our own messages through, and what
- *  the strip, the pill, the bar and the rail badge show. */
+ *  the Mentions rows, the DM row's badge, the bar and the rail badge show. */
 class PokesTest {
     private fun parse(s: String) = Json.parseToJsonElement(s)
 
@@ -246,10 +246,11 @@ class PokesTest {
         assertNull(Pokes.railBadge(mapOf("2" to pending("20", seen = true))) { false })
     }
 
-    @Test fun theBannerSkipsTheOpenDmAndMutedOnes() {
-        assertTrue(Pokes.showsBanner(openOnScreen = false, muted = false))
-        assertFalse(Pokes.showsBanner(openOnScreen = true, muted = false))
-        assertFalse(Pokes.showsBanner(openOnScreen = false, muted = true))
+    @Test fun theBannerSkipsTheOpenDmTheListAndMutedOnes() {
+        assertTrue(Pokes.showsBanner(openOnScreen = false, listOnScreen = false, muted = false))
+        assertFalse(Pokes.showsBanner(openOnScreen = true, listOnScreen = false, muted = false))
+        assertFalse(Pokes.showsBanner(openOnScreen = false, listOnScreen = true, muted = false))
+        assertFalse(Pokes.showsBanner(openOnScreen = false, listOnScreen = false, muted = true))
     }
 
     @Test fun ages() {

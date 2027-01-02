@@ -1,6 +1,6 @@
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, vi } from 'vitest';
 import { Hono } from 'hono';
-import { eq } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { db, schema } from '../src/db';
 import { adminRouter } from '../src/routes/admin';
 import { messagesRouter } from '../src/routes/messages';
@@ -10,6 +10,7 @@ import { signAccessToken } from '../src/auth/tokens';
 import { getInstanceMute } from '../src/services/instanceMutes';
 import { createUser, createDmChannel, addRelationship, cleanupAll } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { meanwhile } from './helpers/meanwhile';
 
 const dbReady = await probeDb();
 if (!dbReady) {
@@ -43,15 +44,110 @@ const admin = (m: string, p: string, t: string, b?: unknown) => req(m, `/api/v1/
 async function setFlags(userId: bigint, flags: Partial<typeof schema.users.$inferInsert>) {
   await db.update(schema.users).set(flags).where(eq(schema.users.id, userId));
 }
+/** Ask for all of it while somebody else holds the rows of `held`, let everyone
+ *  come as far as that, and do `then` before they go on. */
+async function atOnce(held: bigint[], ask: Array<() => Promise<Response>>, then?: (tx: Tx) => Promise<unknown>): Promise<Response[]> {
+  const { asked } = await db.transaction(async (tx) => {
+    const [me] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+    for (const id of held) await tx.select().from(schema.users).where(eq(schema.users.id, id)).for('update');
+    const asked = ask.map((one) => one());
+    await vi.waitFor(async () => {
+      const [waiting] = await db.execute<{ n: number }>(sql`
+        WITH RECURSIVE waiting AS (
+          SELECT pid FROM pg_stat_activity WHERE ${me!.pid}::int = ANY(pg_blocking_pids(pid))
+          UNION SELECT a.pid FROM pg_stat_activity a JOIN waiting w ON w.pid = ANY(pg_blocking_pids(a.pid))
+        ) SELECT count(*)::int AS n FROM waiting`);
+      expect(waiting!.n).toBe(ask.length);
+    }, 5000);
+    await then?.(tx);
+    return { asked };
+  });
+  return Promise.all(asked);
+}
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 async function userRow(userId: bigint) {
   const [u] = await db.select().from(schema.users).where(eq(schema.users.id, userId));
   return u!;
 }
 
 describe.runIf(dbReady)('admin account info', () => {
+  // Both got through, and nobody was left to run the instance.
+  it('of two admins who take each other\'s rights at the same moment, one keeps theirs', async () => {
+    for (const [method, path, body] of [
+      ['POST', '/role', { role: 'none' }],
+      ['POST', '/ban', {}],
+      ['DELETE', ''],
+    ] as const) {
+      const both = [await createUser(), await createUser()];
+      for (const id of both) await setFlags(id, { isAdmin: true });
+      const tokens = [await tokenFor(both[0]!), await tokenFor(both[1]!)];
+      const answers = await atOnce(both, [
+        () => admin(method, `/users/${both[1]}${path}`, tokens[0]!, body),
+        () => admin(method, `/users/${both[0]}${path}`, tokens[1]!, body),
+      ]);
+      expect(answers.map((a) => a.status).sort(), method + path).toEqual([200, 403]);
+      const rows = [await userRow(both[0]!), await userRow(both[1]!)];
+      expect(rows.filter((u) => u.isAdmin && !u.bannedAt && !u.deletedAt), method + path).toHaveLength(1);
+    }
+  });
+
+  // Each waited for the other, and one of them got an error.
+  it('a message that names both of them is in nobody\'s way', async () => {
+    const [adminId, target] = [await createUser(), await createUser()];
+    await setFlags(adminId, { isAdmin: true });
+    const token = await tokenFor(adminId);
+    await db.transaction(async (tx) => {
+      await tx.select().from(schema.users).where(inArray(schema.users.id, [adminId, target])).for('key share');
+      const answer = await Promise.race([
+        admin('POST', `/users/${target}/role`, token, { role: 'moderator' }),
+        tx.execute(sql`SELECT pg_sleep(4)`),
+      ]);
+      expect(answer).toMatchObject({ status: 200 });
+    });
+  });
+
   afterAll(async () => {
     await cleanupAll();
     await closeDb();
+  });
+
+  // What had been checked before was then written to what is left of them.
+  it('nothing is changed of an account that is deleted at the same moment', async () => {
+    const adminId = await createUser();
+    await setFlags(adminId, { isAdmin: true });
+    const token = await tokenFor(adminId);
+    for (const [method, path, body] of [
+      ['PATCH', 'username', { username: 'after_all' }],
+      ['PATCH', 'date-of-birth', { dateOfBirth: '1990-01-01' }],
+      ['POST', 'mute', { duration: '1h' }],
+      ['POST', 'subscription', { tier: 'scout', duration: '1m' }],
+    ] as const) {
+      const target = await createUser();
+      const before = await userRow(target);
+      const deletedAt = new Date();
+      const [answer] = await atOnce([target], [() => admin(method, `/users/${target}/${path}`, token, body)], (tx) =>
+        tx.update(schema.users).set({ deletedAt }).where(eq(schema.users.id, target)),
+      );
+      expect(answer!.status, path).toBe(404);
+      expect(await userRow(target), path).toEqual({ ...before, deletedAt });
+      expect(await db.select().from(schema.subscriptions).where(eq(schema.subscriptions.userId, target))).toEqual([]);
+    }
+  });
+
+  // And not only when all the rest is done.
+  it('whoever is deleted is out at once', async () => {
+    const [adminId, target] = [await createUser(), await createUser()];
+    await setFlags(adminId, { isAdmin: true });
+    const token = await tokenFor(adminId);
+    await tokenFor(target);
+    const answer = await meanwhile(
+      (tx) => tx.select().from(schema.sessions).where(eq(schema.sessions.userId, target)).for('update'),
+      () => admin('DELETE', `/users/${target}`, token),
+      async () => expect(await userRow(target)).toMatchObject({ bannedAt: expect.any(Date), bannedUntil: null, deletedAt: null }),
+    );
+    expect(answer.status).toBe(200);
+    expect(await userRow(target)).toMatchObject({ bannedAt: null, deletedAt: expect.any(Date) });
   });
 
   it('account info + contacts are admin-only; moderators get 403', async () => {
@@ -181,6 +277,35 @@ describe.runIf(dbReady)('admin account info', () => {
     expect(c.incomingRequests!.map((p) => p.id)).toEqual([requester.toString()]);
     expect(c.outgoingRequests).toEqual([]);
     expect(c.dmPartners!.map((p) => p.id)).toEqual([dmPeer.toString()]);
+  });
+
+  it('what is from the same moment comes in the same order each time', async () => {
+    const adminId = await createUser();
+    await setFlags(adminId, { isAdmin: true });
+    const target = await createUser();
+    const others: bigint[] = [];
+    for (let n = 0; n < 6; n++) others.push(await createUser());
+    const newestFirst = others.toReversed().map(String);
+    const since = new Date(Date.now() - 60_000);
+    // Written down in another order than the one they are to come in.
+    for (const n of [3, 0, 5, 1, 4, 2]) {
+      await addRelationship(target, others[n]!, 'friend');
+      const id = BigInt(n + 1);
+      await db.insert(schema.staffNotes).values({ id: target + id, userId: target, authorId: adminId, body: `${n}`, createdAt: since });
+    }
+    const chats: bigint[] = [];
+    for (const other of others) chats.push(await createDmChannel([target, other]));
+    await db.update(schema.relationships).set({ createdAt: since }).where(eq(schema.relationships.userId, target));
+    await db.update(schema.dmRecipients).set({ joinedAt: since }).where(eq(schema.dmRecipients.userId, target));
+
+    const t = await tokenFor(adminId);
+    const contacts = (await (await admin('GET', `/users/${target}/contacts`, t)).json()) as Record<string, Array<{ id: string }>>;
+    expect(contacts.friends!.map((p) => p.id)).toEqual(newestFirst);
+    expect(contacts.dmPartners!.map((p) => p.id)).toEqual(newestFirst);
+    const { peers } = (await (await admin('GET', `/users/${target}/dm-peers`, t)).json()) as { peers: Array<{ channelId: string }> };
+    expect(peers.map((p) => p.channelId)).toEqual(chats.toSorted((a, b) => (a < b ? 1 : -1)).map(String));
+    const { notes } = (await (await admin('GET', `/users/${target}/notes`, t)).json()) as { notes: Array<{ body: string }> };
+    expect(notes.map((n) => n.body)).toEqual(['5', '4', '3', '2', '1', '0']);
   });
 
   it('admin edits: username (taken → 400), email (verified), DOB (13+ only, re-locks)', async () => {

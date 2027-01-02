@@ -36,6 +36,24 @@ suspend fun sendingKey(chat: () -> Channel?, key: () -> ByteArray?, isUpToDate: 
     throw NotSent("Couldn't reach the server. Check your connection and try again.")
 }
 
+/**
+ * What stood on a notification that somebody answers: who wrote ([title]), and
+ * in which channel or group ([place]), if it said so.
+ *
+ * Both come from the server, and so does the number of the chat. One that lies
+ * could put "Anna" over the number of an open channel, and what was meant for an
+ * encrypted chat would go there for all to read. So an answer goes out readable
+ * only to a chat that was named.
+ */
+data class Shown(val title: String?, val place: String?) {
+    /** [chat]: null if it is on none of our lists, so a server's channel. */
+    fun names(chat: Channel?): Boolean = when (chat?.type) {
+        "dm" -> title != null && title == chat.recipients?.firstOrNull()?.bestName
+        "group_dm" -> place == (chat.name ?: "Group")
+        else -> place?.startsWith("#") == true
+    }
+}
+
 /** [text] as it goes up. */
 fun seal(text: String, key: ByteArray?): String {
     if (key == null || text.isEmpty()) return text

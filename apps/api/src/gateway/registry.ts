@@ -476,7 +476,7 @@ export class Registry {
 
   /**
    * The user's live (non-detached) connections on THIS replica and how many
-   * of them report their device in use; how many of those count while a
+   * of them are in use or away; how many of those in use count while a
    * pre-update client's automatic away stands (`reported`: updated clients,
    * and pre-update ones that never set Away by themselves); and how many
    * pre-update clients that may have set one are here (`legacy`). Input to
@@ -487,12 +487,14 @@ export class Registry {
   presenceSummary(userId: bigint): {
     live: number;
     active: number;
+    away: number;
     reported: number;
     legacy: number;
   } {
     const set = this.byUser.get(userId);
     let live = 0;
     let active = 0;
+    let away = 0;
     let reported = 0;
     let legacy = 0;
     if (set) {
@@ -501,13 +503,14 @@ export class Registry {
         if (mayAutoAway) legacy++;
         if (c.detached) continue;
         live++;
-        if (c.presenceActive) {
+        if (c.activity === 'away') away++;
+        if (c.activity === 'active') {
           active++;
           if (!mayAutoAway) reported++;
         }
       }
     }
-    return { live, active, reported, legacy };
+    return { live, active, away, reported, legacy };
   }
 
   /** Users with at least one live connection on this replica (the presence

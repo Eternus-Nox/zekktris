@@ -19,6 +19,7 @@ import {
   TARGET,
   to,
   useWorld,
+  type World,
 } from './rig';
 
 const VOICE_GRACE_MS = 500;
@@ -27,6 +28,12 @@ const seams = { closeGraceMs: 50, voiceGraceMs: VOICE_GRACE_MS };
 /** Who has left while in a call or on a stage, and when (Unix ms). Rust keeps
  *  this list, and the API ends their calls: src/services/gatewayJobs.ts. */
 const GONE = 'zekktris:gateway:gone';
+
+const entries = (world: World, userId: bigint) =>
+  Object.values(world.redis.hash(`zekktris:presence:u:${userId}`));
+/** Resolves when nothing is open any more about somebody who has gone. */
+const isOver = (world: World, userId: bigint) =>
+  eventually('the end of it', () => entries(world, userId).length === 0, 10_000);
 
 const isInVoice = async (userId: bigint) =>
   (await sql`SELECT 1 FROM voice_states WHERE user_id = ${userId}`).length > 0;
@@ -58,12 +65,12 @@ const notInVoice = (userId: bigint, guildId: bigint | null) => ({
 
 describe('somebody in a call loses the connection for a moment', () => {
   // Enough to be back in time, on a busy machine too.
-  const world = useWorld({ seams: { closeGraceMs: 50, voiceGraceMs: 2_000 } });
+  const world = useWorld({ seams: { closeGraceMs: 1_500, voiceGraceMs: 2_000 } });
 
   /** Resolves when it's over for somebody who doesn't come back. */
   const timeIsUp = (userId: bigint, watcher: Client) =>
     TARGET === 'node'
-      ? watcher.event('PRESENCE_UPDATE', { user_id: userId, status: 'offline' }, 10_000)
+      ? watcher.event('VOICE_STATE_UPDATE', { userId, channelId: null }, 10_000)
       : eventually('an entry in the list', () => world.redis.hash(GONE)[String(userId)], 10_000);
 
   it('K1 and stays in it when they are back in time', async () => {
@@ -115,7 +122,7 @@ describe.runIf(TARGET === 'node')('somebody in a call is gone: Node ends it', ()
     expect(left.d).toEqual(notInVoice(A, G1));
     expect(await isInVoice(A)).toBe(false);
     const offline = await o.event('PRESENCE_UPDATE', { user_id: A, status: 'offline' });
-    expect(offline.s).toBeGreaterThan(left.s!);
+    expect(offline.s).toBeLessThan(left.s!);
 
     // B can't see that channel, and hears only that A is offline.
     await b.event('PRESENCE_UPDATE', { user_id: A, status: 'offline' });
@@ -148,9 +155,9 @@ describe.runIf(TARGET === 'node')('somebody in a call is gone: Node ends it', ()
       ...Array(41).fill({ method: 'GetParticipant', ...about }),
       { method: 'RemoveParticipant', ...about },
     ]);
-    // Until then they read as online.
+    // They have long been offline by then.
     const offline = await o.event('PRESENCE_UPDATE', { user_id: A, status: 'offline' });
-    expect(offline.s).toBeGreaterThan(left.s!);
+    expect(offline.s).toBeLessThan(left.s!);
   });
 
   it('K4 with a record in the DM if it was a 1:1 call', async () => {
@@ -168,8 +175,10 @@ describe.runIf(TARGET === 'node')('somebody in a call is gone: Node ends it', ()
     const before = a.frames.length;
     e.drop();
 
-    await a.event('PRESENCE_UPDATE', { user_id: E, status: 'offline' });
-    const [left, record, marker, offline, ...more] = a.frames.slice(before);
+    await isOver(world, E);
+    await world.fence(a);
+    const [offline, left, record, marker, ...more] = a.frames.slice(before, -1);
+    expect(offline).toMatchObject({ t: 'PRESENCE_UPDATE' });
     expect(left).toMatchObject({ t: 'VOICE_STATE_UPDATE', d: notInVoice(E, null) });
     const metadata = { kind: 'call', missed: false, initiatorId: String(A) };
     expect(record).toMatchObject({
@@ -188,7 +197,6 @@ describe.runIf(TARGET === 'node')('somebody in a call is gone: Node ends it', ()
       t: 'CHANNEL_ACK',
       d: { channelId: String(dmAE), lastMessageId: String(read), mentionCount: 0 },
     });
-    expect(offline).toMatchObject({ t: 'PRESENCE_UPDATE' });
     expect(more).toEqual([]);
     expect(await callRecords(dmAE)).toHaveLength(1);
   });
@@ -209,15 +217,14 @@ describe.runIf(TARGET === 'node')('somebody in a call is gone: Node ends it', ()
   });
 
   it('K4 with one record if both are gone', async () => {
-    const { A, B, E, dmAE } = await createCast();
+    const { A, E, dmAE } = await createCast();
     await startCall(dmAE, A, 60);
     for (const person of [A, E]) await joinVoice(person, dmAE, null);
-    const b = await world.connect(B); // sees both of them, in the group DM
     const [a, e] = [await world.connect(A), await world.connect(E)];
     a.drop();
     e.drop();
-    await b.event('PRESENCE_UPDATE', { user_id: A, status: 'offline' });
-    await b.event('PRESENCE_UPDATE', { user_id: E, status: 'offline' });
+    await isOver(world, A);
+    await isOver(world, E);
     expect(await callRecords(dmAE)).toHaveLength(1);
   });
 
@@ -237,7 +244,7 @@ describe.runIf(TARGET === 'node')('somebody in a call is gone: Node ends it', ()
         { ...listener, isSpeaker: false, handRaised: false, joinedAt: expect.any(String) },
       ],
     });
-    await o.event('PRESENCE_UPDATE', { user_id: A, status: 'offline' });
+    await isOver(world, A);
     await world.fence(o);
     expect(o.events('STAGE_PARTICIPANTS_UPDATE')).toHaveLength(1);
     expect(o.events('VOICE_STATE_UPDATE')).toEqual([]);
@@ -252,9 +259,7 @@ describe.runIf(TARGET === 'node')('somebody in a call is gone: Node ends it', ()
     await world.startApi();
     const a = await world.connect(A);
     for (const person of [B, C, E]) (await world.connect(person)).drop();
-    for (const person of [B, C, E]) {
-      await a.event('PRESENCE_UPDATE', { user_id: person, status: 'offline' });
-    }
+    for (const person of [B, C, E]) await isOver(world, person);
     await world.fence(a);
     const left = a.events('VOICE_STATE_UPDATE').map(({ d }) => d.userId);
     expect(left.sort()).toEqual([String(B), String(E)].sort());
@@ -282,7 +287,7 @@ describe.runIf(TARGET === 'rust')('somebody in a call is gone: Rust lists them',
     'K5 from a stage': ({ A, stage }) => goOnStage(A, stage, true),
   };
 
-  it.each(Object.keys(PLACES))('%s, and they read as online until it is over', async (place) => {
+  it.each(Object.keys(PLACES))('%s, and by then they have long been offline', async (place) => {
     const cast = await createCast();
     const { A, B, E } = cast;
     await PLACES[place]!(cast);
@@ -296,28 +301,24 @@ describe.runIf(TARGET === 'rust')('somebody in a call is gone: Rust lists them',
     expect(since).toBeGreaterThanOrEqual(leftAt);
     expect(since).toBeLessThanOrEqual(Date.now() - VOICE_GRACE_MS);
     // Not connected any more, says this to the API, and since when.
-    const [entry] = Object.values(world.redis.hash(`zekktris:presence:u:${A}`));
-    expect(JSON.parse(entry!)).toMatchObject({ l: 1, a: 0, h: 1, ha: 1, c: since });
-    // B wasn't in a call, and is simply offline.
-    await e.event('PRESENCE_UPDATE', { user_id: B, status: 'offline' });
+    expect(JSON.parse(entries(world, A)[0]!)).toMatchObject({ l: 1, a: 0, h: 1, c: since });
+    await e.event('PRESENCE_UPDATE', { user_id: A, status: 'offline' });
+    // B wasn't in a call.
+    await isOver(world, B);
     expect(listed(B)).toBeUndefined();
-    expect(e.events('PRESENCE_UPDATE', { user_id: A, status: 'offline' })).toEqual([]);
 
     await takeOut(A);
-    await e.event('PRESENCE_UPDATE', { user_id: A, status: 'offline' });
     await beingTakenOff(A);
+    await isOver(world, A);
   });
 
   it('K3 again and again until it is over, as Redis may lose the list', async () => {
-    const { A, E, G1, voice } = await createCast();
+    const { A, G1, voice } = await createCast();
     await joinVoice(A, voice, G1);
-    const e = await world.connect(E);
     (await world.connect(A)).drop();
     const since = await beingListed(A);
     world.redis.flush();
     expect(await beingListed(A)).toBe(since);
-    await world.fence(e);
-    expect(e.events('PRESENCE_UPDATE', { user_id: A, status: 'offline' })).toEqual([]);
   });
 
   it.each(['RESUME', 'IDENTIFY'])('K1 until they are back after all, with %s', async (way) => {

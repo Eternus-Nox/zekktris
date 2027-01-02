@@ -8,20 +8,20 @@ mod saved;
 mod scheduled;
 
 use crate::routes::{Route, routes};
-use crate::signin::person;
+use crate::signin::account;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/users/@me/mentions" => person(mentions::mentions),
-    POST "/api/v1/users/@me/mentions/clear" => person(mentions::clear),
-    DELETE "/api/v1/users/@me/mentions/:messageId" => person(mentions::dismiss),
-    GET "/api/v1/users/@me/read-states" => person(read_marks::read_states),
-    POST "/api/v1/channels/:channelId/messages/:messageId/ack" => person(read_marks::read),
-    POST "/api/v1/guilds/:guildId/read" => person(read_marks::read_server),
-    GET "/api/v1/users/@me/saved" => person(saved::saved),
-    GET "/api/v1/users/@me/saved/members" => person(saved::saved_among),
-    POST "/api/v1/users/@me/saved/:messageId" => person(saved::save),
-    DELETE "/api/v1/users/@me/saved/:messageId" => person(saved::unsave),
-    GET "/api/v1/users/@me/scheduled-messages" => person(scheduled::scheduled),
-    POST "/api/v1/channels/:channelId/scheduled-messages" => person(scheduled::schedule),
-    DELETE "/api/v1/users/@me/scheduled-messages/:id" => person(scheduled::cancel),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/users/@me/mentions" => account(mentions::mentions),
+    POST "/api/v1/users/@me/mentions/clear" => account(mentions::clear),
+    DELETE "/api/v1/users/@me/mentions/:messageId" => account(mentions::dismiss),
+    GET "/api/v1/users/@me/read-states" => account(read_marks::read_states),
+    POST "/api/v1/channels/:channelId/messages/:messageId/ack" => account(read_marks::read),
+    POST "/api/v1/guilds/:guildId/read" => account(read_marks::read_server),
+    GET "/api/v1/users/@me/saved" => account(saved::saved),
+    GET "/api/v1/users/@me/saved/members" => account(saved::saved_among),
+    POST "/api/v1/users/@me/saved/:messageId" => account(saved::save),
+    DELETE "/api/v1/users/@me/saved/:messageId" => account(saved::unsave),
+    GET "/api/v1/users/@me/scheduled-messages" => account(scheduled::scheduled),
+    POST "/api/v1/channels/:channelId/scheduled-messages" => account(scheduled::schedule),
+    DELETE "/api/v1/users/@me/scheduled-messages/:id" => account(scheduled::cancel),
 ];

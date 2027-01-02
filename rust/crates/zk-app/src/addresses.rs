@@ -217,7 +217,8 @@ mod tests {
         assert!(!link.is_in_use && link.minutes == 1440);
         let token = link.link.strip_prefix("https://chat.example/verify-email?token=").unwrap();
         let there_is = async |sql: &'static str, token: &str| scene.other.any(&Query { name: "test", sql }, [(&token, Type::TEXT)]).await.unwrap();
-        assert!(there_is("SELECT 1 FROM email_verifications WHERE user_id = 7811 AND token_hash = $1 AND expires_at BETWEEN now() + interval '23 hours' AND now() + interval '24 hours'", &kept(token)).await);
+        // The database's clock can be a little behind.
+        assert!(there_is("SELECT 1 FROM email_verifications WHERE user_id = 7811 AND token_hash = $1 AND expires_at BETWEEN now() + interval '23 hours' AND now() + interval '25 hours'", &kept(token)).await);
         // Whoever confirms it in this moment needs no other one.
         assert!(scene.meanwhile(&["UPDATE users SET email_proven_at = now() WHERE id = 7811"], confirming(app, who, "new@example.test")).await.unwrap().is_none());
         assert!(!there_is("SELECT 1 FROM email_verifications WHERE user_id = 7811 AND token_hash <> $1", &kept(token)).await);

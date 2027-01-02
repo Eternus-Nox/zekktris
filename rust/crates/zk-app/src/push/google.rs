@@ -25,6 +25,10 @@ impl Settings {
     pub fn read(s: &zk_core::settings::Settings<impl Fn(&str) -> Option<String>>) -> Option<Settings> {
         Some(Settings { project: s.text("FCM_PROJECT_ID")?, email: s.text("FCM_CLIENT_EMAIL")?, key: s.text("FCM_PRIVATE_KEY")? })
     }
+
+    pub fn signer(&self) -> Result<Key, String> {
+        Key::rs256(&self.key)
+    }
 }
 
 pub struct Google {
@@ -40,8 +44,10 @@ pub struct Google {
 }
 
 impl Google {
-    pub fn new(Settings { project, email, key }: Settings) -> Option<Google> {
-        match Key::rs256(&key) {
+    pub fn new(settings: Settings) -> Option<Google> {
+        let key = settings.signer();
+        let Settings { project, email, .. } = settings;
+        match key {
             Ok(key) => Some(Google {
                 email,
                 key,
@@ -69,7 +75,7 @@ impl Google {
         let (status, why, gone) = match self.messages.post(outside, &self.path, &headers, message(what, device)).await {
             Ok(answer) if answer.status.is_success() => return Outcome::Arrived,
             Ok(answer) => {
-                let refused = serde_json::from_slice::<Refused>(&answer.body).unwrap_or_default().error;
+                let refused = serde_json::from_slice::<Refused>(&answer.body.unwrap_or_default()).unwrap_or_default().error;
                 (answer.status.as_u16(), refused.status.clone(), refused.is_about_the_device(answer.status))
             }
             Err(why) => (0, why.as_str().to_owned(), false),
@@ -111,7 +117,7 @@ impl Google {
         if !answer.status.is_success() {
             return Err(format!("status {}", answer.status.as_u16()));
         }
-        let access: Access = serde_json::from_slice(&answer.body).map_err(|_| "no token in the answer")?;
+        let access: Access = serde_json::from_slice(&answer.body.unwrap_or_default()).map_err(|_| "no token in the answer")?;
         // A minute less: it has to be good when it gets there.
         Ok((access.access_token, access.expires_in.saturating_sub(60).saturating_mul(1000)))
     }

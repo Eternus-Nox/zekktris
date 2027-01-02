@@ -45,9 +45,9 @@ pub enum ToShard {
 /// How long people are given before something is concluded from their absence.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
-    /// One of someone's devices closed.
+    /// A device closed, or isn't used any more.
     pub close_grace_ms: u64,
-    /// Their last one did.
+    /// Someone's last one closed, and they may be in a call.
     pub voice_grace_ms: u64,
     /// A session waits this long for its client.
     pub resume_window_ms: u64,
@@ -59,7 +59,7 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Timing {
-            close_grace_ms: 5_000,
+            close_grace_ms: 10_000,
             voice_grace_ms: 45_000,
             resume_window_ms: 60_000,
             boot_grace_ms: 60_000,

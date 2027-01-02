@@ -127,7 +127,7 @@ app('a wrong word gets a red line, and the right mouse button knows a better one
   const all = await offered(app, 120, 30);
   console.log(app.orders.filter((order) => /^(Menu|Offers)/.test(order)).join('\n'));
   screen('the menu for a wrong word');
-  assert.match(all, /^spellCheck/);
+  assert.match(all, /^spellcheck/);
   await app.key('Down');
   await app.key('Enter');
   await until('the right word', () => app.js(`document.querySelector('textarea').value === 'a wrong word '`));

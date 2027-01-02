@@ -14,7 +14,7 @@ mod unpack;
 pub use get::{Fetched, Wanted};
 
 use self::look_up::look_up;
-use crate::upload::all_of;
+use crate::upload::{Incomplete, all_of};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -25,6 +25,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,10 +62,13 @@ const OTHER_PROTOCOLS: [u16; 82] = [
 pub enum Why {
     NotAllowed,
     NoAddress,
+    /// The computer is there, and nobody listens.
+    Refused,
     Unreachable,
     NotTrusted,
     Broken,
     TooSlow,
+    TooLong,
     /// It answers, but not with what was asked for.
     Other,
 }
@@ -74,10 +78,12 @@ impl Why {
         match self {
             Why::NotAllowed => "not an address to ask",
             Why::NoAddress => "no address",
+            Why::Refused => "nobody listens there",
             Why::Unreachable => "unreachable",
             Why::NotTrusted => "no secure connection",
             Why::Broken => "broke off",
             Why::TooSlow => "took too long",
+            Why::TooLong => "says too much",
             Why::Other => "not what was asked for",
         }
     }
@@ -86,8 +92,8 @@ impl Why {
 #[derive(Debug)]
 pub struct Answered {
     pub status: StatusCode,
-    /// Empty if it was too long, or didn't end.
-    pub body: Bytes,
+    /// An error: it was too long, or didn't end.
+    pub body: Result<Bytes, Why>,
 }
 
 pub type Many = http2::SendRequest<Full<Bytes>>;
@@ -188,10 +194,8 @@ impl Outside {
         let (line, answer) = timeout_at(until, self.ask(whose, to, &origin, request)).await.map_err(|_| Why::TooSlow)??;
         let status = answer.status();
         let stays = stays_open(answer.headers());
-        let Ok(Some(body)) = timeout_at(until, body_of(answer, longest)).await else {
-            return Ok(Answered { status, body: Bytes::new() });
-        };
-        if stays {
+        let body = timeout_at(until, body_of(answer, longest)).await.unwrap_or(Err(Why::TooSlow));
+        if stays && body.is_ok() {
             self.keep(Kept { whose, origin, line, since: Instant::now() });
         }
         Ok(Answered { status, body })
@@ -328,23 +332,29 @@ pub async fn find(name: &str) -> Result<Vec<IpAddr>, Why> {
 }
 
 pub async fn reach(mut found: Vec<IpAddr>, port: u16) -> Result<TcpStream, Why> {
-    if found.is_empty() {
-        return Err(Why::NoAddress);
-    }
-    // Many containers only seem to have IPv6.
+    // Many containers only seem to have IPv6. So what the first one says counts.
     found.sort_by_key(IpAddr::is_ipv6);
+    let mut first = None;
     for ip in found {
-        if let Ok(Ok(stream)) = timeout(ONE_ADDRESS, TcpStream::connect((ip, port))).await {
-            stream.set_nodelay(true).map_err(|_| Why::Unreachable)?;
-            return Ok(stream);
-        }
+        let why = match timeout(ONE_ADDRESS, TcpStream::connect((ip, port))).await {
+            Ok(Ok(stream)) => {
+                stream.set_nodelay(true).map_err(|_| Why::Unreachable)?;
+                return Ok(stream);
+            }
+            Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => Why::Refused,
+            Ok(Err(_)) => Why::Unreachable,
+            Err(_) => Why::TooSlow,
+        };
+        first.get_or_insert(why);
     }
-    Err(Why::Unreachable)
+    Err(first.unwrap_or(Why::NoAddress))
 }
 
-/// `None` if it was too long, or didn't end.
-pub async fn body_of(answer: Response<Incoming>, longest: usize) -> Option<Bytes> {
-    all_of(answer.into_body(), longest).await.ok()
+pub async fn body_of(answer: Response<Incoming>, longest: usize) -> Result<Bytes, Why> {
+    all_of(answer.into_body(), longest).await.map_err(|why| match why {
+        Incomplete::TooLong => Why::TooLong,
+        Incomplete::BrokenOff => Why::Broken,
+    })
 }
 
 /// `None`: not one to send.
@@ -455,7 +465,7 @@ mod tests {
     async fn asks_again_on_the_same_connection_if_that_is_all_right() {
         let (outside, counts) = server(b"HTTP/1.1 201 Created\r\ncontent-length: 2\r\n\r\nok").await;
         let answer = outside.post(&Url::parse(PUBLIC).unwrap(), &[], Bytes::new(), PATIENCE).await.unwrap();
-        assert_eq!((answer.status.as_u16(), &answer.body[..]), (201, &b"ok"[..]));
+        assert_eq!((answer.status.as_u16(), answer.body), (201, Ok("ok".into())));
         assert_eq!((status(&outside, PUBLIC).await, so_many(&counts)), (Ok(201), [1, 2]));
         // Not on one that has waited too long.
         sleep(KEPT_FOR + Duration::from_millis(100)).await;
@@ -476,13 +486,13 @@ mod tests {
         let long = format!("HTTP/1.1 200 OK\r\ncontent-length: 20000\r\n\r\n{}", "x".repeat(20_000)).leak().as_bytes();
         let (outside, _) = server(long).await;
         let answer = outside.post(&Url::parse(PUBLIC).unwrap(), &[], Bytes::new(), PATIENCE).await.unwrap();
-        assert_eq!((answer.status.as_u16(), answer.body.len()), (200, 0));
+        assert_eq!((answer.status.as_u16(), answer.body), (200, Err(Why::TooLong)));
         let head = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "x".repeat(20_000)).leak().as_bytes();
         assert_eq!(status(&server(head).await.0, PUBLIC).await, Err(Why::Broken));
         // Without end.
         let began = Instant::now();
         let answer = server(b"").await.0.post(&Url::parse(PUBLIC).unwrap(), &[], Bytes::new(), Duration::from_millis(300)).await.unwrap();
-        assert_eq!((answer.status.as_u16(), answer.body.len()), (200, 0));
+        assert_eq!((answer.status.as_u16(), answer.body), (200, Err(Why::TooSlow)));
         assert!(began.elapsed() < Duration::from_secs(1));
     }
 

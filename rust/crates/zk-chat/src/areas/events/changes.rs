@@ -3,7 +3,7 @@
 use super::{in_path, seen, seen_by_member};
 use crate::audit::Deed;
 use crate::changes::Changes;
-use crate::events::{StoredEvent, events};
+use crate::events::{StoredEvent, audience, events};
 use crate::files;
 use crate::names::long_text;
 use crate::refusal::{Refusal, bad_request, not_found};
@@ -14,7 +14,6 @@ use crate::store::{MB, Sent};
 use crate::stored_events;
 use serde::Serialize;
 use serde_json::{Value, json};
-use zk_core::bus::Audience;
 use zk_core::db::{Connection, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::js;
@@ -45,8 +44,8 @@ fn location(body: &mut Fields) -> Location {
     }
 }
 
-fn image(body: &mut Fields) -> Maybe<String> {
-    body.maybe("imageUrl", or_null(picture(2048)))
+fn image(cx: &Cx, body: &mut Fields) -> Maybe<String> {
+    body.maybe("imageUrl", or_null(picture(2048))).map(|url| url.map(|url| cx.pictures.stored(&url).into_owned()))
 }
 
 // ── What has to be true of every event ──────────────────────────────────────
@@ -81,11 +80,6 @@ async fn must_fit(db: &Connection, guild: Id, channel: Id, me: Id, is_there: boo
     }
 }
 
-/// Whoever sees the channel, or all of the server.
-fn audience(guild: Id, channel: Option<Id>) -> Audience {
-    channel.map_or(Audience::Guild { guild_id: guild }, |channel| Audience::Channel { channel_id: channel, guild_id: Some(guild), but_not: None })
-}
-
 fn tell_gone(cx: &Cx, guild: Id, event: Id, channel: Option<Id>) {
     #[derive(Serialize)]
     struct Gone {
@@ -116,7 +110,7 @@ pub async fn plan(cx: &Cx, me: Id) -> Answer {
     let kind = body.must("locationKind", one_of(KINDS));
     let Location { channel, text } = location(&mut body);
     let (channel, text) = (channel.flatten(), text.flatten());
-    let image = image(&mut body).flatten();
+    let image = image(cx, &mut body).flatten();
     body.done()?;
 
     let db = cx.db.connection().await?;
@@ -182,7 +176,7 @@ pub async fn change(cx: &Cx, me: Id) -> Answer {
     let kind = body.maybe("locationKind", one_of(KINDS));
     let Location { channel, text } = location(&mut body);
     let status = body.maybe("status", one_of(&["scheduled", "active", "completed", "canceled"]));
-    let image = image(&mut body);
+    let image = image(cx, &mut body);
     if body.nothing_given() {
         body.refuse("At least one field is required");
     }

@@ -26,8 +26,8 @@ import kotlinx.serialization.json.intOrNull
  *
  * Pure logic, no Android types: the variants (worded like the server's
  * POKE_VARIANTS, iOS and web), the gateway payloads, the merge rules AppStore
- * runs them through, and what the strip, the row pill, the pending bar and the
- * rail badge show.
+ * runs them through, and what the Mentions rows, the DM row's badge, the
+ * pending bar and the rail badge show.
  */
 object Pokes {
     class Variant(val type: String, val emoji: String, val verb: String, val sentVerb: String)
@@ -50,9 +50,6 @@ object Pokes {
     /** The most pokes one pending poke stands for: the server keeps each
      *  DM's newest 6. */
     const val MAX_COUNT = 6
-
-    /** Rows the DM list's strip shows before the rest fold into "+N more". */
-    const val STRIP_ROWS = 2
 
     // ── Gateway payloads ────────────────────────────────────────────────────
 
@@ -235,9 +232,8 @@ object Pokes {
 
     data class Row(val channelId: String, val poke: PendingPoke)
 
-    /** The DM list's strip and the Mentions pane's Pokes section: one row per
-     *  DM, newest first. A muted DM's poke stays out of these loud surfaces;
-     *  its row keeps the quiet pill. */
+    /** The Mentions pane's Pokes section: one row per DM, newest first. A muted
+     *  DM's poke stays out of it; its row keeps a quiet badge. */
     fun rows(pending: Map<String, PendingPoke>, muted: (String) -> Boolean): List<Row> =
         pending.asSequence()
             .filter { (cid, _) -> !muted(cid) }
@@ -256,10 +252,12 @@ object Pokes {
         rows(pending.filterValues { !it.seen }, muted).firstOrNull()?.poke?.emoji
 
     /** Whether a poke in a DM gets the in-app banner: not while that DM is on
-     *  screen (its pending bar says it there) and not in a muted DM. */
-    fun showsBanner(openOnScreen: Boolean, muted: Boolean): Boolean = !openOnScreen && !muted
+     *  screen (its pending bar says it there), not over the list of direct
+     *  messages (its emoji says it there), and not in a muted DM. */
+    fun showsBanner(openOnScreen: Boolean, listOnScreen: Boolean, muted: Boolean): Boolean =
+        !openOnScreen && !listOnScreen && !muted
 
-    /** "now", "5m", "2h", "3d" — the strip's and the pending bar's age. */
+    /** "now", "5m", "2h", "3d" — the Mentions rows' and the pending bar's age. */
     fun age(createdAt: String, nowMs: Long): String {
         val then = epochMs(createdAt).takeIf { it > 0 } ?: return ""
         val s = ((nowMs - then) / 1000).coerceAtLeast(0)

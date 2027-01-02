@@ -2,6 +2,7 @@
 //! by itself when it hears of it (apps/api/src/services/voice.ts).
 
 use super::VoiceState;
+use crate::app::App;
 use crate::calls::{Seat, has_left, put_out};
 use crate::refusal::{bad_request, conflict, not_found};
 use crate::request::{Answer, Cx, With, ok, ok_with};
@@ -9,7 +10,7 @@ use crate::rights::{CONNECT, MOVE_MEMBERS, VIEW_CHANNEL, any_place, place};
 use serde::Serialize;
 use tokio::try_join;
 use zk_core::bus::Audience;
-use zk_core::db::{Query, Type};
+use zk_core::db::{Connection, Failed, Query, Type};
 use zk_core::id::Id;
 
 const STATE: Query = Query {
@@ -17,20 +18,51 @@ const STATE: Query = Query {
     sql: "SELECT user_id, channel_id, guild_id, session_id, self_mute, self_deaf FROM voice_states WHERE user_id = $1",
 };
 
-/// Not if they have left since, or are in another call. Where they were first is
-/// kept: an app that doesn't follow hangs up there (leaving.rs).
+/// Where they were first is kept: an app that doesn't follow hangs up there
+/// (leaving.rs).
 const MOVE: Query = Query {
     name: "move somebody",
     sql: "
-UPDATE voice_states SET channel_id = $3, session_id = $4, moved_from_channel_id = coalesce(moved_from_channel_id, channel_id)
+UPDATE voice_states SET channel_id = $3, session_id = $4, moved_from_channel_id = coalesce(moved_from_channel_id, channel_id),
+  self_mute_at = CASE WHEN NOT $5 THEN self_mute_at END
 WHERE user_id = $1 AND channel_id = $2 RETURNING user_id, channel_id, guild_id, session_id, self_mute, self_deaf",
 };
 
-#[derive(Serialize)]
-struct Moved<'a> {
-    #[serde(flatten)]
-    state: &'a VoiceState,
-    moved: bool,
+/// Somebody who is in another channel now. Nobody knows yet.
+pub struct Moved {
+    pub from: Seat,
+    state: VoiceState,
+}
+
+/// `None` if they have left since, or are in another call. `anew`: how long they
+/// have been muted is counted from the beginning.
+pub async fn take(app: &App, db: &Connection, from: Seat, to: Id, anew: bool) -> Result<Option<Moved>, Failed> {
+    let moved = [
+        (&from.user_id as _, Type::INT8),
+        (&from.channel_id as _, Type::INT8),
+        (&to as _, Type::INT8),
+        (&app.ids.next().to_string() as _, Type::TEXT),
+        (&anew as _, Type::BOOL),
+    ];
+    Ok(db.one(&MOVE, moved).await?.map(|state| Moved { from, state }))
+}
+
+impl Moved {
+    /// When LiveKit has put them out. Whoever sees both channels only gets to
+    /// know where they are now: their own app would hang up when it hears that
+    /// they have left.
+    pub fn tell(&self, app: &App) {
+        #[derive(Serialize)]
+        struct Now<'a> {
+            #[serde(flatten)]
+            state: &'a VoiceState,
+            moved: bool,
+        }
+        let Moved { from, state } = self;
+        let only_the_old = Audience::Channel { channel_id: from.channel_id, guild_id: from.guild_id, but_not: Some(state.channel_id) };
+        app.publish("VOICE_STATE_UPDATE", &only_the_old, &has_left(*from));
+        app.publish("VOICE_STATE_UPDATE", &state.audience(), &Now { state, moved: true });
+    }
 }
 
 pub async fn move_somebody(cx: &Cx, me: Id) -> Answer {
@@ -61,16 +93,10 @@ pub async fn move_somebody(cx: &Cx, me: Id) -> Answer {
     if !theirs.rights.may(VIEW_CHANNEL) || !theirs.rights.may(CONNECT) {
         return Err(bad_request("That member cannot access the destination channel"));
     }
-    let moved = [(&who as _, Type::INT8), (&from.id as _, Type::INT8), (&to as _, Type::INT8), (&cx.ids.next().to_string() as _, Type::TEXT)];
-    let state: Option<VoiceState> = db.one(&MOVE, moved).await?;
-    let state = state.ok_or_else(|| conflict("That member left or changed voice channels"))?;
-    drop(db);
     let seat = Seat { user_id: who, channel_id: from.id, guild_id: Some(guild) };
-    put_out(&cx.app(), seat).await;
-    // Whoever sees both channels only gets to know where they are now: their own
-    // app would hang up when it hears that they have left.
-    let only_the_old = Audience::Channel { channel_id: from.id, guild_id: Some(guild), but_not: Some(to) };
-    cx.publish("VOICE_STATE_UPDATE", &only_the_old, &has_left(seat));
-    cx.publish("VOICE_STATE_UPDATE", &state.audience(), &Moved { state: &state, moved: true });
-    ok(&With("voiceState", &state))
+    let moved = take(cx, &db, seat, to, false).await?.ok_or_else(|| conflict("That member left or changed voice channels"))?;
+    drop(db);
+    put_out(&cx.app(), &[seat]).await;
+    moved.tell(cx);
+    ok(&With("voiceState", &moved.state))
 }

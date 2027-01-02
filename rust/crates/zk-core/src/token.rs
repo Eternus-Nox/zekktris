@@ -2,8 +2,8 @@
 //!
 //! The API signs them (apps/api/src/auth/tokens.ts): HS256 over the bytes of
 //! `JWT_SECRET`, good for fifteen minutes. The same secret signs the 30-day
-//! tokens of widgets and Siri, which must not open a connection here. Only the
-//! audience tells them apart, so it has to be there and right.
+//! tokens of widgets and Siri, which open next to nothing. Only the audience
+//! tells them apart, so it has to be there and right.
 
 use crate::id::Id;
 use crate::json;
@@ -13,8 +13,24 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde_json::value::RawValue;
 use sha2::Sha256;
 
-const ISSUER: &str = "zekktris";
-const AUDIENCE: &str = "zekktris-web";
+pub const ISSUER: &str = "zekktris";
+
+/// What a token is good for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum For {
+    Apps,
+    /// Widgets, the watch, the share sheet and Siri.
+    Siri,
+}
+
+impl For {
+    pub fn audience(self) -> &'static str {
+        match self {
+            For::Apps => "zekktris-web",
+            For::Siri => "zekktris-intents",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Claims {
@@ -54,22 +70,28 @@ impl Verifier {
         Verifier { keyed: keyed(secret.as_bytes()) }
     }
 
-    /// Whose token this is. `None` for anything the API didn't sign for this
-    /// use, or that has run out; there is no leeway.
+    /// Whose token this is, of those for apps. `None` for anything the API didn't
+    /// sign for this use, or that has run out; there is no leeway.
     pub fn verify(&self, token: &str, now_ms: u64) -> Option<Claims> {
         self.read(token, now_ms).ok()
     }
 
     pub fn read(&self, token: &str, now_ms: u64) -> Result<Claims, Refused> {
-        let (claims, expires) = self.signed_for_us(token, now_ms).ok_or(Refused::Invalid)?;
+        self.read_for(For::Apps, token, now_ms).map(|(claims, _)| claims)
+    }
+
+    /// Also whether files may be sent with it. Siri's from before that was possible
+    /// don't say so.
+    pub fn read_for(&self, what: For, token: &str, now_ms: u64) -> Result<(Claims, bool), Refused> {
+        let (claims, sends_files, expires) = self.signed_for(what, token, now_ms).ok_or(Refused::Invalid)?;
         if expires <= (now_ms / 1000) as f64 {
             return Err(Refused::Expired);
         }
-        claims.ok_or(Refused::Malformed)
+        claims.map(|claims| (claims, sends_files)).ok_or(Refused::Malformed)
     }
 
     /// Whose it is, if it says so, and until when (in seconds).
-    fn signed_for_us(&self, token: &str, now_ms: u64) -> Option<(Option<Claims>, f64)> {
+    fn signed_for(&self, what: For, token: &str, now_ms: u64) -> Option<(Option<Claims>, bool, f64)> {
         let (signed, signature) = token.rsplit_once('.')?;
         let (header, claims) = signed.split_once('.')?;
         if claims.contains('.') {
@@ -86,19 +108,19 @@ impl Verifier {
         mac.verify_slice(&signature).ok()?; // in constant time
 
         let claims = decode(claims)?;
-        let [iss, aud, exp, nbf, iat, sub, sid] =
-            json::fields(&claims, ["iss", "aud", "exp", "nbf", "iat", "sub", "sid"])?;
+        let [iss, aud, exp, nbf, iat, sub, sid, upl] =
+            json::fields(&claims, ["iss", "aud", "exp", "nbf", "iat", "sub", "sid", "upl"])?;
         let aud = aud?.get();
-        let for_us = serde_json::from_str::<String>(aud).is_ok_and(|a| a == AUDIENCE)
-            || serde_json::from_str::<Vec<String>>(aud).is_ok_and(|a| a.iter().any(|a| a == AUDIENCE));
+        let for_this = serde_json::from_str::<String>(aud).is_ok_and(|a| a == what.audience())
+            || serde_json::from_str::<Vec<String>>(aud).is_ok_and(|a| a.iter().any(|a| a == what.audience()));
         let begun = nbf.is_none_or(|v| json::number(v).is_some_and(|nbf| nbf <= (now_ms / 1000) as f64))
             && iat.is_none_or(|v| json::number(v).is_some());
-        if json::string(iss?)? != ISSUER || !for_us || !begun {
+        if json::string(iss?)? != ISSUER || !for_this || !begun {
             return None;
         }
         let id = |v: Option<&RawValue>| Some(Id::parse(&json::string(v?)?)?.0);
         let whose = id(sub).zip(id(sid)).map(|(user, sign_in)| Claims { user, sign_in });
-        Some((whose, json::number(exp?)?))
+        Some((whose, upl.is_some_and(|v| v.get() == "true"), json::number(exp?)?))
     }
 }
 
@@ -152,6 +174,19 @@ mod tests {
             }
         }
         assert_eq!(stricter, STRICTER.len());
+    }
+
+    #[test]
+    fn siri_sends_files_only_if_the_token_says_so() {
+        let sends_files = |more: &str| {
+            let claims = format!(r#"{{"iss":"{ISSUER}","aud":"{}","exp":2,"sub":"1","sid":"2"{more}}}"#, For::Siri.audience());
+            let signed = [r#"{"alg":"HS256"}"#, &claims].map(|part| URL_SAFE_NO_PAD.encode(part)).join(".");
+            let signature = keyed(b"secret").chain_update(&signed).finalize().into_bytes();
+            let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature));
+            Verifier::new("secret").read_for(For::Siri, &token, 1000).expect("it is good").1
+        };
+        let said = ["", r#","upl":true"#, r#","upl":false"#, r#","upl":"true""#, r#","upl":1"#, r#","upl":null"#];
+        assert_eq!(said.map(sends_files), [false, true, false, false, false, false]);
     }
 
     #[test]

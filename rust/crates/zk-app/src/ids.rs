@@ -4,9 +4,11 @@
 //! Two programs with the same number would make the same ids, so ours is
 //! leased, in Redis. Those below 512 are Node's (apps/api/src/cluster.ts).
 
+use crate::lease::{self, LASTS, RENEW};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
+use zk_core::db::Millis;
 use zk_core::id::Id;
 use zk_core::random;
 use zk_core::redis::{Failed, Redis};
@@ -16,20 +18,22 @@ use zk_core::time::unix_ms;
 const EPOCH_MS: u64 = 1_704_067_200_000;
 const OURS: std::ops::Range<u64> = 512..1024;
 
-const LEASE: Duration = Duration::from_secs(30);
 /// For requests that began while the number was ours.
 const SPARE: Duration = Duration::from_secs(5);
-const RENEW: Duration = Duration::from_secs(10);
 /// While none is ours.
 const AGAIN: Duration = Duration::from_millis(50);
-const PATIENCE: Duration = Duration::from_secs(2);
+/// For Redis to come up after us.
+const SOON: Duration = Duration::from_secs(10);
 
-const KEEP: &str = "
-if redis.call('get', KEYS[1]) == ARGV[1] then
-  return redis.call('pexpire', KEYS[1], ARGV[2])
-end
-return 0
-";
+/// When the one with that id was made.
+pub fn made_at(id: Id) -> Millis {
+    Millis((id.0 >> 22) + EPOCH_MS as i64)
+}
+
+/// The lowest that somebody could have got at that time.
+pub fn first_at(at: Millis) -> Id {
+    Id((at.0 - EPOCH_MS as i64).max(0) << 22)
+}
 
 #[derive(Default)]
 pub struct Ids(Mutex<State>);
@@ -49,18 +53,48 @@ impl Ids {
     pub fn start(redis: Redis, nodes: Option<u64>) -> Arc<Ids> {
         let ids = Arc::new(Ids::default());
         tokio::spawn(ids.clone().keep(redis, nodes, RENEW));
+        tokio::spawn(ids.clone().or_any());
         ids
     }
 
-    /// Any number: nobody is at Redis in the tests.
+    /// Any number, and nobody is asked for it: for one id, where there may be no
+    /// Redis.
+    pub fn unleased() -> Ids {
+        Ids(Mutex::new(State { number: any(), ..State::default() }))
+    }
+
+    /// Nobody is at Redis in the tests.
     #[cfg(any(test, feature = "for-tests"))]
     pub fn for_tests() -> Arc<Ids> {
-        Arc::new(Ids(Mutex::new(State { number: any(), ..State::default() })))
+        Arc::new(Ids::unleased())
     }
 
     /// Without a number of our own nothing may be made here.
     pub fn ready(&self) -> bool {
         self.state().until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// The same where there is no Node to do it: one that was ours will do, as it
+    /// does in Node. While Redis is away nobody else can lease it.
+    pub fn will_do(&self) -> bool {
+        self.state().until.is_some()
+    }
+
+    /// Redis may never come, and that isn't a reason for nobody to be able to write:
+    /// then any number will do, as in Node.
+    async fn or_any(self: Arc<Ids>) {
+        sleep(SOON).await;
+        let mut state = self.state();
+        if state.until.is_none() {
+            (state.number, state.until) = (any(), Some(Instant::now()));
+            drop(state);
+            log!(Warn, "ids: no number of our own yet");
+        }
+    }
+
+    /// The one in each of them. 0 as long as there is none.
+    pub fn number(&self) -> u64 {
+        self.state().number
     }
 
     /// Greater than all before it.
@@ -80,7 +114,14 @@ impl Ids {
     /// As if it were leased, where nobody is at Redis.
     #[cfg(any(test, feature = "for-tests"))]
     pub fn take(&self, number: u64) {
-        self.state().number = number;
+        let mut state = self.state();
+        (state.number, state.until) = (number, Some(Instant::now() + LASTS));
+    }
+
+    /// As if Redis had been away for longer than that.
+    #[cfg(test)]
+    pub fn run_out(&self) {
+        self.state().until = Some(Instant::now());
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -96,19 +137,19 @@ impl Ids {
                 sleep(AGAIN).await;
             }
             let begun = Instant::now();
-            let kept = match keep(&redis, &me, number).await {
+            let kept = match lease::keep(&redis, &key(number), &me).await {
                 Ok(false) => claim(&redis, &me, number, nodes).await,
                 kept => kept.map(|_| Some(number)),
             };
             if let Ok(Some(ours)) = kept {
-                if ours != number || self.state().until.is_none() {
+                if ours != self.number() {
                     log!(Info, "ids: leased a number", number = ours);
                 }
                 (number, told) = (ours, false);
                 let mut state = self.state();
-                (state.number, state.until) = (number, Some(begun + LEASE - SPARE));
+                (state.number, state.until) = (number, Some(begun + LASTS - SPARE));
             } else if !told {
-                log!(Warn, "ids: no number to be had, node makes them");
+                log!(Warn, "ids: no number to be had");
                 told = true;
             }
             sleep(if told { AGAIN } else { renew }).await;
@@ -124,19 +165,10 @@ fn key(number: u64) -> String {
     format!("zekktris:cluster:worker:{number}")
 }
 
-/// `false` if it isn't ours, or no longer.
-async fn keep(redis: &Redis, me: &str, number: u64) -> Result<bool, Failed> {
-    let lease = LEASE.as_millis().to_string();
-    let kept = redis.ask(&["EVAL", KEEP, "1", &key(number), me, &lease], PATIENCE).await?;
-    Ok(kept.int() == Some(1))
-}
-
 /// That number, or else the next that is free.
 async fn claim(redis: &Redis, me: &str, number: u64, nodes: Option<u64>) -> Result<Option<u64>, Failed> {
-    let lease = LEASE.as_millis().to_string();
     for number in (number..OURS.end).chain(OURS.start..number).filter(|n| Some(*n) != nodes) {
-        let claimed = redis.ask(&["SET", &key(number), me, "PX", &lease, "NX"], PATIENCE).await?;
-        if matches!(claimed.text().as_deref(), Some("OK")) {
+        if lease::take(redis, &key(number), me).await? {
             return Ok(Some(number));
         }
     }
@@ -167,6 +199,15 @@ mod tests {
         }
         assert_eq!(last.0 >> 22, 1002); // two milliseconds ahead by now
         assert_eq!(ids.at(now + 5), Id(1005 << 22 | 1023 << 12));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_will_do_if_redis_never_comes() {
+        let ids = Ids::start(Redis::start(Address::parse("redis://127.0.0.1:1").unwrap()), None);
+        sleep(SOON / 2).await;
+        assert!(!ids.will_do());
+        sleep(SOON).await;
+        assert!(ids.will_do() && !ids.ready() && OURS.contains(&ids.number()));
     }
 
     #[tokio::test]
@@ -204,7 +245,7 @@ mod tests {
         assert_eq!(asked("-ERR busy\r\n").await, (true, third));
         assert!(ids.ready() && ids.next().0 >> 12 & 1023 == third as i64);
         // Without a word from Redis it is ours until the lease is over.
-        ids.state().until = Some(Instant::now());
+        ids.run_out();
         assert!(!ids.ready() && ids.next().0 >> 12 & 1023 == third as i64);
     }
 }

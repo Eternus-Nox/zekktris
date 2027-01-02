@@ -3,7 +3,9 @@
  * ------------------------------
  * A web push "Decline" button is handled by the service worker, which has
  * no bearer token (that lives in the page) and no cookie the API accepts
- * for normal routes. So the ring push carries a narrow, short-lived
+ * for normal routes. A phone that the call itself has just started isn't
+ * connected yet, and can't know whether somebody has answered on another
+ * device. So every ring push carries a narrow, short-lived
  * capability instead: an HMAC-signed token that can do exactly one thing —
  * decline ONE specific 1:1 call, as ONE user, for a few minutes.
  *

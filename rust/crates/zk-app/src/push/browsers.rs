@@ -11,7 +11,7 @@ use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
 use aws_lc_rs::rand::SystemRandom;
 use base64::Engine as _;
 use base64::alphabet::URL_SAFE;
-use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
+use base64::engine::general_purpose::{GeneralPurpose, NO_PAD, URL_SAFE_NO_PAD};
 use hyper::header::{self, HeaderName};
 use serde_json::json;
 use std::collections::HashMap;
@@ -46,6 +46,19 @@ impl Settings {
             contact: s.text("VAPID_CONTACT_EMAIL").unwrap_or("admin@example.com".into()),
         })
     }
+
+    pub fn signer(&self) -> Result<Key, String> {
+        let keys = decoded::<32>(&self.private_key).zip(decoded::<65>(&self.public_key));
+        let (secret, point) = keys.ok_or("not of the right length")?;
+        Key::of_number(&secret, &point)
+    }
+}
+
+/// A new pair, the public one first. Whoever has allowed notifications has done
+/// so for one public key, and hears nothing from another.
+pub fn new_keys() -> [String; 2] {
+    let (secret, point) = Key::new_number();
+    [point, secret].map(|key| URL_SAFE_NO_PAD.encode(key))
 }
 
 pub struct Browsers {
@@ -58,10 +71,9 @@ pub struct Browsers {
 }
 
 impl Browsers {
-    pub fn new(Settings { public_key, private_key, contact }: Settings) -> Option<Browsers> {
-        let (secret, point) = (decoded::<32>(&private_key), decoded::<65>(&public_key));
-        match secret.zip(point).ok_or("not of the right length".to_owned()).and_then(|(secret, point)| Key::of_number(&secret, &point)) {
-            Ok(key) => Some(Browsers { public_key, contact, key, headers: Mutex::default(), slow: Mutex::default() }),
+    pub fn new(settings: Settings) -> Option<Browsers> {
+        match settings.signer() {
+            Ok(key) => Some(Browsers { public_key: settings.public_key, contact: settings.contact, key, headers: Mutex::default(), slow: Mutex::default() }),
             Err(why) => {
                 log!(Error, "push: the VAPID keys can't be used", err = why);
                 None
@@ -202,7 +214,7 @@ impl Browsers {
 // ── Encryption ──────────────────────────────────────────────────────────────
 
 /// A key in the letters of base64, those for addresses or the older ones.
-fn decoded<const N: usize>(text: &str) -> Option<[u8; N]> {
+pub fn decoded<const N: usize>(text: &str) -> Option<[u8; N]> {
     const LENIENT: GeneralPurpose = GeneralPurpose::new(&URL_SAFE, NO_PAD.with_decode_allow_trailing_bits(true));
     let text = text.strip_suffix("==").or(text.strip_suffix('=')).unwrap_or(text);
     LENIENT.decode(text.replace('+', "-").replace('/', "_")).ok()?.try_into().ok()
@@ -249,7 +261,6 @@ fn derived<const N: usize>(salt: &[u8], secret: &[u8], info: &[&[u8]]) -> [u8; N
 mod tests {
     use super::*;
     use aws_lc_rs::agreement::{PrivateKey, agree};
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::{Map, Value};
 
     /// The example of RFC 8291 (section 5 and appendix A).

@@ -91,7 +91,7 @@ else fail "docker compose not found"; fi
 
 # APPDATA_PATH decides where uploads actually live; it defaults to the unraid
 # path in docker-compose.yml, so read it the same way compose does.
-APPDATA="$(grep -E '^APPDATA_PATH=' .env | cut -d= -f2- | tr -d '"'"'"'' || true)"
+APPDATA="$(grep -E '^APPDATA_PATH=' .env | cut -d= -f2- | tr -d '"'"'"'\r' || true)"
 APPDATA="${APPDATA:-/mnt/user/appdata/zekktris}"
 # Bundles go where everything else looks for them: the api's read-only
 # /data/backups mount (Admin → Backup & Maintenance), agent.sh's verify and

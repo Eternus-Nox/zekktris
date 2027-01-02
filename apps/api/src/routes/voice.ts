@@ -247,6 +247,23 @@ voiceRouter.post(
         const caller = callerRow[0];
         const callerName =
           caller?.displayName ?? caller?.username ?? 'Someone';
+        // Lets whoever declines end THIS call without a bearer token
+        // (POST /call-decline): the service worker has none, and an iPhone
+        // that the call has just started may have only an old one. See
+        // auth/callDeclineToken.ts.
+        const declineToken =
+          channel.dmActiveCallStartedAt &&
+          signCallDeclineToken({
+            userId: otherUserId,
+            channelId,
+            callerId: userId,
+            callStartedAtMs: channel.dmActiveCallStartedAt.getTime(),
+          });
+        const call = {
+          channelId: channelId.toString(),
+          callerName,
+          ...(declineToken ? { declineToken } : {}),
+        };
 
         // PushKit VoIP ring: full native CallKit screen even when the
         // app is closed/force-quit. The APNs alert leg below is SKIPPED
@@ -261,12 +278,7 @@ voiceRouter.post(
         try {
           const apns = await import('../services/apns');
           if (await apns.hasVoipTokens(otherUserId)) {
-            const delivered = await apns
-              .sendVoipToUser(otherUserId, {
-                channelId: channelId.toString(),
-                callerName,
-              })
-              .catch(() => 0);
+            const delivered = await apns.sendVoipToUser(otherUserId, call).catch(() => 0);
             calleeHasVoip = delivered > 0;
           }
         } catch {
@@ -296,22 +308,7 @@ voiceRouter.post(
           ],
           // Data forwarded to the SW. Carrying channelId lets the
           // SW build the correct deeplink URL when the user taps.
-          data: {
-            channelId: channelId.toString(),
-            callerName,
-            // Lets the SW's Decline button end THIS call without a bearer
-            // token (POST /call-decline). See auth/callDeclineToken.ts.
-            ...(channel.dmActiveCallStartedAt
-              ? {
-                  declineToken: signCallDeclineToken({
-                    userId: otherUserId,
-                    channelId,
-                    callerId: userId,
-                    callStartedAtMs: channel.dmActiveCallStartedAt.getTime(),
-                  }),
-                }
-              : {}),
-          },
+          data: call,
           // The deeplink the SW falls back to when the user taps
           // the notification body (not one of the action buttons).
           // The autojoin=1 param is read by the Shell on mount in

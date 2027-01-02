@@ -212,6 +212,18 @@ describe.runIf(dbReady)('admin: the LiveKit guard and the host agent', () => {
     expect((await maintenance(admin.auth, { action: 'livekit-stop' })).status).toBe(400);
   });
 
+  it('queues one of several jobs that are asked for at the same instant', async () => {
+    const admin = await signedIn('admin');
+    for (const action of ['update', 'restart']) {
+      const all = await Promise.all(Array.from({ length: 6 }, () => maintenance(admin.auth, { action })));
+      expect(all.filter((r) => r.status === 200)).toHaveLength(1);
+      expect(all.find((r) => r.status === 400)!.json.error.message).toBe('a maintenance job is already queued');
+      expect(readdirSync(join(dir, 'requests'))).toHaveLength(1);
+      // The agent takes it, and the next one may come.
+      rmSync(join(dir, 'requests'), { recursive: true });
+    }
+  });
+
   it(`recentJoins counts voice_states joined in the last ${RECENT_JOIN_MINUTES} minutes; voiceStates counts them all`, async () => {
     const a = await createUser();
     const b = await createUser();

@@ -148,12 +148,16 @@ row! {
     struct Server { id: Id, name: String, icon_url: Option<String>, blocked: bool }
 }
 
+/// Those they are in, and then those that they are kept out of: somebody has to
+/// be able to lift that.
 const SERVERS: Query = Query {
-    name: "the servers a child is in",
+    name: "the servers of a child",
     sql: "
-SELECT g.id, g.name, g.icon_url, EXISTS (SELECT 1 FROM child_blocked_guilds WHERE child_id = $1 AND guild_id = g.id) AS blocked
-FROM guild_members m JOIN guilds g ON g.id = m.guild_id AND g.deleted_at IS NULL
-WHERE m.user_id = $1 ORDER BY m.joined_at, g.id",
+SELECT g.id, g.name, g.icon_url, b.guild_id IS NOT NULL AS blocked
+FROM (SELECT guild_id, joined_at FROM guild_members WHERE user_id = $1) m
+FULL JOIN (SELECT guild_id FROM child_blocked_guilds WHERE child_id = $1) b USING (guild_id)
+JOIN guilds g ON g.id = guild_id AND g.deleted_at IS NULL
+ORDER BY m.joined_at NULLS LAST, g.id",
 };
 
 pub async fn servers(cx: &Cx, me: Id) -> Answer {

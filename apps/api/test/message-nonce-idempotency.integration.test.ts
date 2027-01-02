@@ -36,6 +36,7 @@ import {
   Permissions as P,
 } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { canShrinkPictures } from '../src/lib/media';
 import { png as makePng } from './helpers/pictures';
 
 const dbReady = await probeDb();
@@ -777,7 +778,7 @@ describe.runIf(dbReady)('idempotent message sends (nonce)', () => {
     expect(await rowsIn(ch)).toHaveLength(1);
   });
 
-  it('a commit whose acknowledgement was lost is finished from the stored message: sent once, files and all', async () => {
+  it.runIf(canShrinkPictures())('a commit whose acknowledgement was lost is finished from the stored message: sent once, files and all', async () => {
     const owner = await createUser();
     const member = await createUser();
     const g = await createGuild(owner, MEMBER);

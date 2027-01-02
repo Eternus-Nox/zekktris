@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,7 +61,7 @@ fun MainScreen(store: AppStore, state: AppState) {
         // How high the bar of a minimized call is. It has the lower end of the
         // screen to itself, with the system's buttons: everything else ends above it.
         var callBar by remember { mutableStateOf(0) }
-        val inCall = state.activeVoiceChannelId != null || state.activeStageChannelId != null
+        val inCall = state.inCall
         val taken = if (inCall) with(LocalDensity.current) { callBar.toDp() } else 0.dp
         Box(Modifier.fillMaxSize().padding(bottom = taken).consumeWindowInsets(PaddingValues(bottom = taken))) { when {
             state.showSettings -> {
@@ -92,7 +94,8 @@ fun MainScreen(store: AppStore, state: AppState) {
             }
             state.selectedChannelId != null -> {
                 BackHandler { store.closeChannel() }
-                ChatScreen(store, state)
+                val links = rememberChatLinks(store)
+                CompositionLocalProvider(LocalUriHandler provides links) { ChatScreen(store, state) }
             }
             else -> HomeShell(store, state, callBar = if (inCall) callBar else 0)
         } }

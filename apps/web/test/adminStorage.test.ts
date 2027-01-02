@@ -6,6 +6,7 @@ import {
   AnswerOrder,
   barPercent,
   counted,
+  filesOfKind,
   hasMore,
   isNewer,
   measuredText,
@@ -61,6 +62,15 @@ describe('the overview', () => {
 
   it('leaves unused files to their own number', () => {
     expect(kindTexts({ ...kinds, unused: { bytes: 900, files: 3 } })).toEqual([]);
+  });
+});
+
+describe('the buttons above the list', () => {
+  it('say the number of a kind, and "All" their sum', () => {
+    const counts = { attachment: 4, avatar: 1, banner: 0, emoji: 0, sticker: 0, other: 2, unused: 3 };
+    expect(filesOfKind(counts, 'attachment')).toBe(4);
+    expect(filesOfKind(counts, 'banner')).toBe(0);
+    expect(filesOfKind(counts, 'all')).toBe(10);
   });
 });
 

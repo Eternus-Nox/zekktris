@@ -77,15 +77,17 @@ else fail "docker compose not found"; fi
 # about that yet (scripts/rust.sh). It is no reason for an update to fail.
 rust_once() {
     [[ -f "$SCRIPT_DIR/rust.sh" ]] || return 0
+    local how=on
     case "$(env_val RUST_AREAS),$(env_val COMPOSE_PROFILES)," in
         *,gateway-canary,*) return 0 ;; # the gateway is on trial: that comes first
-        all,*,gateway,* | all,gateway,*) return 0 ;; # it runs
+        all,*,gateway,* | all,gateway,* | alone,*,gateway,* | alone,gateway,*) return 0 ;; # it runs
+        alone,*) how=alone ;;           # the gateway didn't come up the last time
         ,* | all,*) ;;                  # not decided, or the switch didn't get to its end
         *) return 0 ;;                  # off, or names of areas
     esac
     echo
-    step "Switching the server to Rust, as far as that is ready (back with ./scripts/rust.sh off)"
-    bash "$SCRIPT_DIR/rust.sh" on || warn "Node does everything, as before. The next update tries again."
+    step "Switching the server to Rust (back with ./scripts/rust.sh off)"
+    bash "$SCRIPT_DIR/rust.sh" "$how" || warn "Node does everything, as before. The next update tries again."
 }
 
 # ── What would change ───────────────────────────────────────────────────────
@@ -106,6 +108,14 @@ CURRENT="$(git rev-parse HEAD)"
 # Where an update that moved the code started from, until it ends healthy or
 # rolled back. Inside .git, so it is neither tracked nor a local edit.
 UNFINISHED="$(git rev-parse --git-path zekktris-update-unfinished)"
+# What came up healthy last: the way back, for a run that can't go it by itself.
+LAST_HEALTHY="$(git rev-parse --git-path zekktris-update-healthy)"
+# Where no update has written that down yet, it is what lay here when the image that
+# runs was built. Since then more than one version can have been pushed.
+if [[ "$MODE" != check && ! -f "$LAST_HEALTHY" && ! -f "$UNFINISHED" && "$(api_health)" == healthy ]]; then
+    BUILT="$({ docker inspect --format '{{.Created}}' "$(docker inspect --format '{{.Image}}' zekktris-api)" || true; } 2>/dev/null)"
+    git rev-parse -q --verify "@{$BUILT}" > "$LAST_HEALTHY" 2>/dev/null || rm -f "$LAST_HEALTHY"
+fi
 
 # Puts the code at a commit. --keep, never --hard: it moves only the files that
 # differ and keeps the operator's own edits to others. Git tells an edit by more
@@ -124,15 +134,20 @@ code_at() {
 # last pushed and there is nothing upstream to fetch. Fetching from a
 # non-existent remote was a hard failure at the first step.
 DEPLOY_ONLY=0
+CAME_FROM=""
 if [[ -n "$TO" ]]; then
     git rev-parse -q --verify "$TO^{commit}" >/dev/null || fail "there is no version $TO here"
     [[ "$MODE" != "check" ]] || { git --no-pager log --oneline "$TO..HEAD" | sed 's/^/    without /'; exit 0; }
+    CAME_FROM="$(git rev-parse --short HEAD)"
     code_at "$TO" || fail "could not put the code at $TO. Check 'git status'. Nothing was changed."
     rm -f "$UNFINISHED"
     # Before there was that script nothing compared what Rust answers with Node.
-    # A decision against it stays, for the way forward.
+    # A decision against it stays, for the way forward. Later versions may still
+    # need Node.
     if [[ ! -f "$SCRIPT_DIR/rust.sh" ]]; then
         case "$(env_val RUST_AREAS)" in '' | off | none) ;; *) set_env RUST_AREAS "" ;; esac
+    elif [[ "$(env_val RUST_AREAS)" == alone ]] && ! grep -q 'rust.sh alone' "$SCRIPT_DIR/rust.sh"; then
+        set_env RUST_AREAS all
     fi
     CURRENT="$(git rev-parse HEAD)"
     DEPLOY_ONLY=1
@@ -180,9 +195,10 @@ else
             fi
             step "Finishing the last update: starting the rest of the stack"
             start_the_rest || fail "the rest of the stack did not start. Fix the error above, then run the update again."
-            rm -f "$UNFINISHED"
+            echo "$CURRENT" > "$LAST_HEALTHY"
             ok "${BOLD}Updated to $(git rev-parse --short HEAD) and healthy.${RESET}"
             rust_once
+            rm -f "$UNFINISHED"
             exit 0
         fi
         # Otherwise the api is healthy on HEAD and there is more upstream: an
@@ -225,7 +241,7 @@ fi
 # behind a Cloudflare Tunnel that has not opted in would, after this update, see
 # every visitor as the tunnel's address — and rate-limit and ban them as one.
 EDGE_WARNING=""
-EDGE_PROXY_SET="$(grep -E '^EDGE_PROXY=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"'"'"'' || true)"
+EDGE_PROXY_SET="$(env_val EDGE_PROXY)"
 if [[ "${EDGE_PROXY_SET:-none}" != "cloudflare" ]] \
     && grep -q '"Cf-Warp-Tag-Id"' <<<"$(docker logs --tail 300 zekktris-proxy 2>&1 || true)"; then
     EDGE_WARNING="requests arrive through a Cloudflare Tunnel but .env does not set EDGE_PROXY=cloudflare — add it, then: $COMPOSE up -d proxy"
@@ -345,11 +361,17 @@ if [[ "$HEALTHY" == "1" ]]; then
     # The update stays marked unfinished here, so running it again finishes it.
     start_the_rest || fail "the api is healthy on the new code, but the rest of the stack did not start.
     Fix the error above, then run the update again (it only starts the rest)."
-    rm -f "$UNFINISHED"
+    git rev-parse HEAD > "$LAST_HEALTHY"
     echo
     ok "${BOLD}Updated to $(git rev-parse --short HEAD) and healthy.${RESET}"
+    # --to moved this checkout. Where nothing can be pulled, an update without --to
+    # stays at the version it finds here, so say how to get away from it again.
+    [[ -z "$CAME_FROM" || "$CAME_FROM" == "$(git rev-parse --short HEAD)" ]] ||
+        ok "The version you came from again:  bash $0 --to $CAME_FROM"
     [[ -z "$EDGE_WARNING" ]] || warn "$EDGE_WARNING"
     rust_once
+    # Only now: a switch that was cut off is finished by the next run too.
+    rm -f "$UNFINISHED"
     exit 0
 fi
 
@@ -358,17 +380,18 @@ fi
 # the backup above is not optional and why new migrations are called out before
 # anything is touched.
 if [[ "$DEPLOY_ONLY" == "1" ]]; then
-    # Nothing to roll back TO: this run deploys the checkout as it stands, and
-    # what ran before it is not recorded. In the push topology the code DID
-    # move (the push moved it), so don't call it unchanged; rebuilding the same
-    # tree would only fail the same way.
+    # It doesn't go back by itself: this run deploys the checkout as it stands.
+    # In the push topology the code DID move (the push moved it), so don't call
+    # it unchanged; rebuilding the same tree would only fail the same way.
+    BEFORE="$(cat "$LAST_HEALTHY" 2>/dev/null || git rev-parse -q --verify '@{1}' 2>/dev/null || true)"
+    BACK=""
+    [[ -z "$BEFORE" || "$BEFORE" == "$CURRENT" ]] || BACK="
+    The version before it again:  bash $0 --to $(git rev-parse --short "$BEFORE")"
     echo
     fail "The rebuild of $(git rev-parse --short HEAD) did not come up healthy, and the api is now
-    running it. This run deploys the checkout as it stands, so there is no earlier commit
-    here to roll back to.
-    Check: $COMPOSE logs api --tail 80
-    If the new code arrived by a push into this folder, push the previous commit back and
-    run this script again. Once the cause is fixed, start it with: $COMPOSE up -d"
+    running it.$BACK
+    Why it didn't:  $COMPOSE logs api --tail 80
+    Once the cause is fixed, start it with:  $COMPOSE up -d"
 fi
 
 # Kept: they are gone once the previous build takes over. The reason is said

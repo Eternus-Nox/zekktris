@@ -4,9 +4,8 @@
 //! lost, so nobody is hung up on for that. The API asks LiveKit after 45
 //! seconds whether they are still there, and takes them out of the voice
 //! channel if not (apps/api/src/services/gatewayJobs.ts). All it lacks is
-//! when they left, which we write on a list in Redis. Until it is decided we
-//! go on counting them as connected, so that nobody reads as offline in the
-//! middle of a call.
+//! when they left, which we write on a list in Redis. Until it is decided
+//! their entry there says that we hold them. Their status doesn't wait for it.
 //!
 //! Either side may be restarted meanwhile, and Redis may come back empty. So
 //! whoever waits is written on the list again every other second, a gateway
@@ -21,7 +20,7 @@ use ahash::AHashMap;
 /// User id to when their last connection closed.
 pub const LIST: &str = "zekktris:gateway:gone";
 /// The API decides after 1,892 seconds at the latest, even if LiveKit still
-/// sees them. After this it must be down, and nobody stays online for ever.
+/// sees them. After this it must be down, and nobody is held for ever.
 const LONGEST_MS: i64 = 1_905_000;
 
 #[derive(Debug, Clone, Copy)]

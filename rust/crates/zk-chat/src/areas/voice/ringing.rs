@@ -21,8 +21,9 @@ pub async fn ring(app: Arc<App>, call: Ringing) {
 
 async fn try_to_ring(app: &Arc<App>, call: Ringing) -> Result<(), Failed> {
     let name = name_of(&app.db.connection().await?, call.caller).await?;
-    let on_iphones = json!({ "kind": "call", "channelId": call.dm, "callerName": name });
-    let data = json!({ "channelId": call.dm, "callerName": name, "declineToken": app.declines.of(call, Millis::now()) });
+    let no = app.declines.of(call, Millis::now());
+    let on_iphones = json!({ "kind": "call", "channelId": call.dm, "callerName": name, "declineToken": no });
+    let data = json!({ "channelId": call.dm, "callerName": name, "declineToken": no });
     // If they hang up and call again, it takes the place of this one.
     let tag = format!("call-{}", call.dm);
     let what = Notification {

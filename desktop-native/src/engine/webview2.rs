@@ -879,7 +879,7 @@ fn why(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Why> {
 
 /// What the right mouse button offers, by the browser's own names: what somebody needs who writes or has selected
 /// something. The rest belongs to a browser: reload, open in a new window, save the picture.
-const FOR_TEXT: [&str; 8] = ["spellCheck", "addToDictionary", "undo", "redo", "cut", "copy", "paste", "selectAll"];
+const FOR_TEXT: [&str; 8] = ["spellcheck", "addToDictionary", "undo", "redo", "cut", "copy", "paste", "selectAll"];
 
 fn leave_the_text_its_menu(menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
     // SAFETY: reads the menu and takes entries out before it is shown.
@@ -1145,8 +1145,8 @@ mod tests {
             staying(&names).iter().map(|at| names[*at].as_deref().unwrap_or("-").to_owned()).collect::<Vec<_>>().join(" ")
         };
         assert_eq!(
-            left("emoji - spellCheck spellCheck - undo redo - cut copy paste - share - selectAll - inspectElement"),
-            "spellCheck spellCheck - undo redo - cut copy paste - selectAll",
+            left("emoji - spellcheck spellcheck - undo redo - cut copy paste - share - selectAll - inspectElement"),
+            "spellcheck spellcheck - undo redo - cut copy paste - selectAll",
         );
         assert_eq!(left("back reload - copy"), "copy");
         assert_eq!(left("openLinkInNewWindow - saveLinkAs - copyLinkLocation"), "");

@@ -83,6 +83,9 @@ const tooOften: Story = {
     // Others may still, and those who may not are counted as well.
     await ask(nora, nick);
     for (let n = 0; n < 22; n++) await ask(kid, nora);
+    // Nor does a child say yes more often, whoever asked it.
+    for (let n = 0; n < 48; n++) await post(kid, `/family/links/${n % 3 ? nora.id : 'x'}/accept`);
+    await post(nora, `/family/links/${kid.id}/accept`);
   },
 };
 
@@ -97,11 +100,14 @@ const accepting: Story = {
   settings: { SMTP_FROM: 'zekktris@example.test' },
   more: links,
   async tell(twin) {
-    const { get, post, town, world } = twin;
+    const { get, post, again, town, world } = twin;
     const { gina, family, garden } = { ...town, gina: town.family.gina };
     const all = [...everybody(town), town.otto, ...linked(world)];
     for (const who of [...all, null]) {
-      for (const other of all) await yes(twin, who, other.id);
+      for (const [n, other] of all.entries()) {
+        if (n % 30 === 0) again('family-request');
+        await yes(twin, who, other.id);
+      }
       await get(who, '/family/me');
     }
     await yes(twin, gina, garden);
@@ -109,6 +115,173 @@ const accepting: Story = {
     for (const [who, other] of [[family.alone, family.gil], [gina, family.alone], [family.tiny, gina]] as const) await yes(twin, who, other.id);
     await post(family.tiny, `/family/links/${gina.id}/accept`, { any: 'thing' }, { shaken: true });
     await post(gina, `/family/child-requests/${family.alone.id}/accept`, undefined, { shaken: true });
+  },
+};
+
+/** Children who have a guardian, and others who want to be one too. */
+function wanted(world: World, town: Town): void {
+  links(world, town);
+  const { pam, mona, olga, nick, nora, kid, timo, adam, bea, ban } = town;
+  const { gina, gus, kim, alone, almost, grown } = town.family;
+  const link = (guardian: Person, child: Person, initiated_by = 'parent', more: Row = {}) =>
+    world.add('parent_child_links', { parent_id: guardian.id, child_id: child.id, status: 'pending', initiated_by, created_at: world.at(-MINUTE), ...more });
+  const agreed = { agreed_at: world.at(-MINUTE) };
+  link(mona, kid);
+  link(gus, kid, 'child');
+  // They wait already: one who may have no more children, and a child.
+  for (const who of [olga, someone(world, 'full'), kim]) link(who, kid, 'parent', agreed);
+  link(gina, kid, 'child', agreed);
+  // There are two, or none, or there was one until today or is until tomorrow.
+  link(nora, kim, 'parent', agreed);
+  link(olga, alone, 'parent', agreed);
+  link(pam, alone, 'child', agreed);
+  for (const child of [grown, almost]) link(mona, child, 'parent', agreed);
+  link(nick, kid, 'parent', { ...agreed, status: 'revoked', revoked_at: world.at(-MINUTE) });
+  // Of these the first one never comes back, or in a while, or the child's age isn't its own.
+  const paused = world.person('paused', { banned_at: world.at(-MINUTE), banned_until: world.at(300 * MINUTE) });
+  for (const [name, keeper, date_of_birth] of [['dropped', ban, '2012-01-01'], ['held', paused, '2012-01-01'], ['older', adam, '2000-01-01']] as const) {
+    const ward = world.person(name, { date_of_birth });
+    link(keeper, ward, 'parent', { status: 'active' });
+    link(timo, ward, 'parent', agreed);
+    link(bea, ward);
+  }
+}
+
+const second: Story = {
+  name: 'family: a second guardian needs the yes of the first',
+  settings: { SMTP_FROM: 'zekktris@example.test' },
+  more: wanted,
+  async tell(twin) {
+    const { get, post, delete: remove, town, world } = twin;
+    const { pam, mona, olga, nick, nora, kid, garden, family } = town;
+    const { gina, gil, gus, kim, alone, almost, grown } = family;
+    const full = someone(world, 'full');
+    const all = [pam, mona, olga, nick, nora, full, gina, gil, gus, kid, kim, alone, almost, grown];
+    const other = (child: { id: string }, who: { id: string }) => `/family/children/${child.id}/guardians/${who.id}`;
+    const look = async (...whom: Person[]) => {
+      for (const who of whom) await get(who, '/family/me');
+    };
+    await look(...all);
+    // By those who can't, and for those who don't wait.
+    for (const [child, asks] of [[kid, mona], [kid, gus], [kid, nick], [kid, nora], [kid, pam], [kid, { id: garden }], [kim, gina], [alone, olga], [alone, pam], [grown, mona], [almost, gina], [nora, pam], [{ id: '1' }, olga]] as const) {
+      for (const who of [pam, gina, ...(asks === mona ? [...all, null] : [])]) {
+        await post(who, `${other(child, asks)}/accept`);
+        await remove(who, other(child, asks));
+      }
+    }
+    // Whoever only waits sees nothing of the child, and can change nothing.
+    for (const what of ['restrictions', 'watch-words', 'flags', 'friends', 'guilds', 'channels']) await get(olga, `/family/children/${kid.id}/${what}`);
+    await post(olga, `/family/children/${kid.id}/blocked-guilds`, { guildId: garden });
+    // The one who was asked says yes, and once more.
+    for (const [who, whom] of [[kid, mona], [gus, kid], [kid, olga], [gina, kid], [kid, full], [kim, nora], [mona, kid]] as const) for (let times = 0; times < 2; times++) await yes(twin, who, whom.id);
+    await look(pam, mona, gus, kid);
+    // The first one says no, and then they ask anew.
+    for (let times = 0; times < 2; times++) await remove(pam, other(kid, mona));
+    await post(mona, '/family/links', { username: `kid_${world.number}` });
+    await look(mona, kid);
+    await post(pam, `${other(kid, mona)}/accept`);
+    await yes(twin, kid, mona.id);
+    // By its handle the child takes one back that waits.
+    const [handle] = ((await get(kid, '/family/me')).json as { outgoingParentRequests: Array<{ id: string; displayName: string }> }).outgoingParentRequests.filter((one) => one.displayName.startsWith('gina'));
+    for (const one of [gina.id, handle!.id, handle!.id]) await remove(kid, `/family/links/${one}`);
+    // One who may have no more, one who does, and then there is no place left.
+    for (const asks of [full, kim, mona, mona, gus, olga]) await post(pam, `${other(kid, asks)}/accept`);
+    for (const who of [gil, gina]) await post(who, `${other(kim, nora)}/accept`);
+    await post(pam, `${other(almost, mona)}/accept`);
+    await look(pam, mona, gus, olga, kid, almost);
+    for (const who of [pam, mona]) await remove(who, other(kid, who === pam ? mona : pam));
+    // The first one leaves, and then the second: nobody has answered the others yet.
+    for (const who of [pam, mona]) {
+      await remove(who, `/family/links/${kid.id}`);
+      await look(pam, mona, gus, olga, kid);
+      await post(who, `${other(kid, gus)}/accept`);
+    }
+    await yes(twin, gus, kid.id);
+    await yes(twin, kid, olga.id);
+    // Those who wait take it back themselves.
+    await remove(olga, `/family/links/${kid.id}`);
+    await look(gus, olga, kid);
+    await yes(twin, alone, olga.id);
+    for (const who of [pam, gina]) await yes(twin, who, alone.id);
+    await remove(olga, other(alone, gina), { any: 'thing' }, { shaken: true });
+    await post(olga, `${other(alone, pam)}/accept`, undefined, { shaken: true });
+    await look(olga, pam, alone);
+
+    const [dropped, held, older] = ['dropped', 'held', 'older'].map((name) => someone(world, name)) as [Person, Person, Person];
+    for (const ward of [dropped, held, older]) {
+      await look(town.timo, ward);
+      for (const who of [town.timo, town.bea]) await yes(twin, ward, who.id);
+      await look(town.timo, town.bea, ward);
+    }
+    await post(town.adam, `${other(older, town.timo)}/accept`);
+    await twin.change(`UPDATE users SET date_of_birth = '2012-01-01' WHERE id = ${older.id}`);
+    await look(town.adam, older);
+    for (const who of [town.timo, town.bea]) await post(town.adam, `${other(older, who)}/accept`);
+    await twin.change(`UPDATE users SET date_of_birth = '2000-01-01' WHERE id = ${older.id}`);
+    await yes(twin, older, town.bea.id);
+    await post(nora, '/family/links', { username: `older_${world.number}` });
+  },
+};
+
+/** Days, and an hour less or more. */
+const [JUST_IN, OVER] = [30 * 24 * 60 - 60, 30 * 24 * 60 + 60].map((minutes) => -minutes * MINUTE) as [number, number];
+
+const late: Story = {
+  name: 'family: nobody waits for an answer longer than 30 days',
+  settings: { SMTP_FROM: 'zekktris@example.test' },
+  more(world, { pam, mona, olga, nick, nora, adam, timo, kid, family }) {
+    const { gina, gus, alone, young } = family;
+    for (const who of [gina, gus, olga, adam, mona, nick]) Object.assign(row(world, 'users', who.id), { email_proven_at: world.at(-MINUTE) });
+    const link = (guardian: Person, child: Person, initiated_by: string, asked: number, agreed: number | null = null, status = 'pending') =>
+      world.add('parent_child_links', { parent_id: guardian.id, child_id: child.id, status, initiated_by, created_at: world.at(asked), agreed_at: agreed && world.at(agreed) });
+    // Nobody has answered. What a child has asked for is over, what an adult has isn't.
+    for (const [child, agreed] of [[alone, null], [young, OVER]] as const) {
+      link(olga, child, 'child', OVER, agreed);
+      link(gus, child, 'child', JUST_IN);
+      link(nick, child, 'parent', 20 * OVER);
+    }
+    // The other way round there is one that isn't over.
+    link(alone, adam, 'child', OVER);
+    link(adam, alone, 'child', JUST_IN);
+    // It waits for a guardian since then, however long ago it was asked for.
+    link(mona, kid, 'parent', 2 * OVER, OVER);
+    link(olga, kid, 'child', 2 * OVER, OVER);
+    link(gus, kid, 'child', 2 * OVER, JUST_IN);
+    link(nora, kid, 'parent', 2 * OVER, JUST_IN);
+    // Who watches over them stays, and so does what is over for another reason.
+    link(gina, kid, 'child', 2 * OVER, 2 * OVER, 'revoked');
+    link(timo, world.person('watched'), 'child', 2 * OVER, 2 * OVER, 'active');
+    link(pam, someone(world, 'watched'), 'child', 2 * OVER, 2 * OVER, 'active');
+  },
+  async tell(twin) {
+    const { get, post, delete: remove, again, town, world } = twin;
+    const { pam, mona, olga, nick, nora, adam, timo, kid, family } = town;
+    const { gina, gus, alone, young } = family;
+    const watched = someone(world, 'watched');
+    const all = [pam, mona, olga, nick, nora, adam, timo, gina, gus, kid, alone, young, watched];
+    const look = async () => {
+      for (const who of all) await get(who, '/family/me');
+    };
+    await look();
+    // What is over can't be taken back, denied or said yes to, and nobody hears of it.
+    for (const [who, other] of [[olga, alone], [alone, adam], [adam, alone], [mona, kid], [kid, mona]] as const) await remove(who, `/family/links/${other.id}`);
+    const inItsPlace = await handle(twin, young);
+    await twin.change(`UPDATE parent_child_links SET created_at = created_at - interval '2 hours' WHERE child_id = ${young.id}`);
+    await remove(young, `/family/links/${inItsPlace}`);
+    for (const who of [mona, olga]) await post(pam, `/family/children/${kid.id}/guardians/${who.id}/accept`);
+    for (const who of [mona, olga]) await remove(pam, `/family/children/${kid.id}/guardians/${who.id}`);
+    for (const [who, other] of [[olga, alone], [olga, young], [kid, mona], [olga, kid], [gus, alone]] as const) await yes(twin, who, other.id);
+    // They ask anew: the child by address, and the adults, also for what the child had asked for.
+    for (const { email } of [olga, gus, nick, olga]) {
+      again('family-link', 'family-parent-invite-child');
+      await post(young, '/family/request-parent', { email });
+    }
+    for (const [who, child] of [[olga, young], [olga, alone], [mona, kid], [nora, kid]] as const) await post(who, '/family/links', { username: `${child.name}_${world.number}` });
+    await look();
+    for (const [who, other] of [[olga, young], [young, nick], [gus, young]] as const) await yes(twin, who, other.id);
+    await yes(twin, kid, mona.id);
+    for (const who of [gus, nora, mona]) await post(pam, `/family/children/${kid.id}/guardians/${who.id}/accept`);
+    await look();
   },
 };
 
@@ -230,4 +403,4 @@ const tooMany: Story = {
   },
 };
 
-export default [asking, tooOften, accepting, ending, limits, words, tooMany] satisfies Story[];
+export default [asking, tooOften, accepting, second, late, ending, limits, words, tooMany] satisfies Story[];

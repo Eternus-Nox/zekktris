@@ -1,15 +1,18 @@
 //! Servers that everyone may join (apps/api/src/routes/discovery.ts).
 
+use crate::app::App;
 use crate::audit::Deed;
 use crate::changes::Changes;
-use crate::refusal::{bad_request, not_found, too_often};
+use crate::refusal::{Refusal, bad_request, not_found, too_often};
 use crate::request::{Answer, Cx, ok, ok_with};
 use crate::rights::{MANAGE_GUILD, in_server};
 use crate::rules::{flag, or_null, text};
 use crate::servers::{Server, of_server};
 use serde::Serialize;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::try_join;
+use zk_app::jobs::{counted, tidy};
 use zk_core::bus::Audience;
 use zk_core::db::{Millis, Query, Type, literal};
 use zk_core::id::Id;
@@ -99,14 +102,29 @@ WHERE g.id = $1 AND g.deleted_at IS NULL RETURNING ",
     ),
 };
 
+/// Without those who are banned: they stay members.
+macro_rules! members {
+    ($of:literal) => {
+        concat!("(SELECT count(*) FROM guild_members m JOIN users u ON u.id = m.user_id WHERE m.guild_id = ", $of, " AND u.banned_at IS NULL AND u.deleted_at IS NULL)")
+    };
+}
+
 /// Otherwise it would stand at the very end until the next count.
-const COUNT_MEMBERS: Query = Query {
-    name: "count the members",
-    sql: "
-UPDATE guilds SET member_count = (
-  SELECT count(*) FROM guild_members m JOIN users u ON u.id = m.user_id WHERE m.guild_id = $1 AND u.banned_at IS NULL AND u.deleted_at IS NULL
-) WHERE id = $1",
+const COUNT_MEMBERS: Query = Query { name: "count the members", sql: concat!("UPDATE guilds SET member_count = ", members!("$1"), " WHERE id = $1") };
+
+/// So that whoever looks at the list needn't wait until all are counted.
+const COUNT_ALL_MEMBERS: Query = Query {
+    name: "members of open servers counted",
+    sql: counted!(concat!(
+        "UPDATE guilds g SET member_count = now.n FROM (SELECT id, ",
+        members!("open.id"),
+        " AS n FROM guilds open WHERE discoverable AND deleted_at IS NULL) now WHERE now.id = g.id AND g.member_count <> now.n"
+    )),
 };
+
+pub async fn count_members_of_all(app: &Arc<App>) -> Result<(), Refusal> {
+    tidy(app, &COUNT_ALL_MEMBERS).await
+}
 
 /// Whether everyone may find it, and what they read there.
 pub async fn open(cx: &Cx, me: Id) -> Answer {

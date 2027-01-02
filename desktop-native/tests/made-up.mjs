@@ -13,7 +13,7 @@ import { WINDOWS, forget, screen, settings, start, until } from './app.mjs';
 export async function server(host = '127.0.0.1') {
   const it = { asked: [], pages: {}, open: new Set() };
   const http = createServer((request, answer) => {
-    it.asked.push({ path: request.url, headers: request.headers, cookie: request.headers.cookie ?? '', agent: request.headers['user-agent'] });
+    it.asked.push({ at: Date.now(), path: request.url, headers: request.headers, cookie: request.headers.cookie ?? '', agent: request.headers['user-agent'] });
     const page = it.pages[request.url.split('?')[0]] ?? it.pages['*'];
     if (page) return page(request, answer);
     if (request.url === '/api/v1/instance/info') return json(answer, { software: 'zekktris' });

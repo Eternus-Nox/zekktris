@@ -38,12 +38,12 @@ const taps: Story = {
   name: 'at once: the same tap several times',
   more(world, { garden, channels, roles, olga }) {
     haveCalled(world);
-    const menu = world.message(channels.general, olga, 'take one');
+    const menu = world.message(channels.general, olga, 'tap for a role');
     world.add('reaction_roles', { message_id: menu, emoji: 'club', guild_id: garden, channel_id: channels.general, role_id: roles.club, created_at: world.at(-SECOND) });
   },
   async tell({ atOnce, world, town }) {
     const { nick, nora, otto, kid, olga, channels, dms, messages } = town;
-    const menu = String(world.tables.get('messages')!.find((one) => one.content === 'take one')!.id);
+    const menu = String(world.tables.get('messages')!.find((one) => one.content === 'tap for a role')!.id);
     const thrice = (who: Person, method: string, path: string, body?: Json) => atOnce(3, who, method, path, body);
     for (const [message, emoji] of [[messages.hello, 'a'], [menu, 'club']]) {
       for (const method of ['PUT', 'DELETE']) await thrice(kid, method, `/channels/${channels.general}/messages/${message}/reactions/${emoji}/@me`);

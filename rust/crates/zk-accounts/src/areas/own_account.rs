@@ -11,19 +11,19 @@ use crate::request::{Answer, Cx, just_ok};
 use crate::routes::{Route, routes};
 use crate::rules::{flag, new_password};
 use crate::sessions::{self, Kept};
-use crate::signin::{SignIn, person, sign_in};
+use crate::signin::{SignIn, account, person, sign_in};
 use crate::{passwords, step_up};
 use zk_core::db::{Millis, Query, Type};
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/users/@me/totp" => person(factor::stands),
-    POST "/api/v1/users/@me/totp/begin" => person(factor::begin),
-    POST "/api/v1/users/@me/totp/confirm" => person(factor::confirm),
-    POST "/api/v1/users/@me/totp/disable" => person(factor::disable),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/users/@me/totp" => account(factor::stands),
+    POST "/api/v1/users/@me/totp/begin" => account(factor::begin),
+    POST "/api/v1/users/@me/totp/confirm" => account(factor::confirm),
+    POST "/api/v1/users/@me/totp/disable" => account(factor::disable),
     POST "/api/v1/users/@me/password" => sign_in(another_password),
-    GET "/api/v1/users/@me/username-change-eligibility" => person(username::may_be_changed),
-    PATCH "/api/v1/users/@me/username" => person(username::change),
-    PATCH "/api/v1/users/@me/date-of-birth" => person(birthday::set),
+    GET "/api/v1/users/@me/username-change-eligibility" => account(username::may_be_changed),
+    PATCH "/api/v1/users/@me/username" => account(username::change),
+    PATCH "/api/v1/users/@me/date-of-birth" => account(birthday::set),
     DELETE "/api/v1/users/@me" => person(leaving::leave),
 ];
 

@@ -6,19 +6,18 @@
 //! keeps others from guessing an address: anybody may load what is there.
 
 use crate::app::App;
-use crate::files::remove_one;
+use crate::files::{new_key, remove_one};
 use crate::image::{Header, header};
 use crate::refusal::{Refusal, bad_request, internal, larger};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crate::storage::Storage;
 use std::io;
 use std::os::unix::fs::FileExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::fs::{self, File};
 use tokio::io::{AsyncWriteExt as _, BufWriter};
 use tokio::task::spawn_blocking;
 use zk_core::id::Id;
-use zk_core::{js, random};
+use zk_core::js;
 
 pub const MB: u64 = 1024 * 1024;
 /// What a file is called until all is known about it.
@@ -33,12 +32,13 @@ struct Place {
     key: String,
     folder: PathBuf,
     stays: bool,
+    storage: Storage,
 }
 
 impl Place {
     fn new(app: &App) -> Place {
         let id = app.ids.next();
-        Place { id, key: URL_SAFE_NO_PAD.encode(random::bytes::<16>()), folder: app.uploads.folder.join(id.to_string()), stays: false }
+        Place { id, key: new_key(), folder: app.uploads.folder.join(id.to_string()), stays: false, storage: app.storage.clone() }
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -56,8 +56,12 @@ impl Place {
 impl Drop for Place {
     fn drop(&mut self) {
         if !self.stays {
-            let folder = std::mem::take(&mut self.folder);
-            spawn_blocking(move || remove_one(&folder));
+            let (id, folder, storage) = (self.id, std::mem::take(&mut self.folder), self.storage.clone());
+            let gone = spawn_blocking(move || remove_one(&folder));
+            tokio::spawn(async move {
+                gone.await.ok();
+                storage.changed(&[id]).await;
+            });
         }
     }
 }
@@ -111,6 +115,13 @@ impl Arriving {
 }
 
 impl Sent {
+    /// What lies here already, once more.
+    pub async fn copy(app: &App, from: &Path) -> io::Result<Sent> {
+        let place = Place::new(app);
+        let size = fs::copy(from, place.made(FOR_NOW).await?).await?;
+        Ok(Sent { name: String::new(), kind: String::new(), size, place: Some(place) })
+    }
+
     fn place(&self) -> Result<&Place, Refusal> {
         self.place.as_ref().ok_or_else(|| internal("a file that wasn't kept"))
     }
@@ -191,6 +202,7 @@ impl App {
         let Some(webp) = self.media.webp(file.into_std().await, 480, 70, by).await else { return Ok(None) };
         let (place, name) = (Place::new(self), "thumb.webp");
         fs::write(place.made(name).await.map_err(internal)?, &webp.data).await.map_err(internal)?;
+        self.storage.changed(&[place.id]).await;
         Ok(Some(Stored::new(place, name.into(), "image/webp", webp.data.len() as u64, Some([webp.width, webp.height]))))
     }
 
@@ -222,8 +234,10 @@ impl App {
         let id = self.ids.next();
         let folder = self.uploads.folder.join(id.to_string());
         fs::rename(&place.folder, &folder).await.map_err(internal)?;
+        let arrived = place.id;
         (place.id, place.folder) = (id, folder);
         fs::rename(place.file(FOR_NOW), place.file(&name)).await.map_err(internal)?;
+        self.storage.changed(&[arrived, id]).await;
         Ok(Stored::new(place, name, kind, file.size, sides))
     }
 

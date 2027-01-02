@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,6 +40,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -64,7 +67,8 @@ import com.zekktris.util.ProfanityFilter
 
 /**
  * Zekk Pet — the pet two people raise in a 1:1 DM by keeping their streak
- * going. What ChatScreen mounts for it (the header pet is
+ * going. What ChatScreen mounts for it (the pet itself is
+ * [com.zekktris.ui.components.ChatPet], or in the header
  * [com.zekktris.ui.components.DmPetButton]):
  *
  *   - [PetAdoptBanner]: the slim bar under the header — Adopt when the DM
@@ -223,9 +227,18 @@ private fun SectionLabel(text: String) {
     )
 }
 
-/** The pet card for [channelId]'s Zekk Pet. [peerName]: the other person. */
+/** The pet card for [channelId]'s Zekk Pet. [peerName]: the other person.
+ *  [inChat]: the pet hovers over the messages ("Show in chat"). */
 @Composable
-fun PetSheet(store: AppStore, state: AppState, channelId: String, peerName: String, onDismiss: () -> Unit) {
+fun PetSheet(
+    store: AppStore,
+    state: AppState,
+    channelId: String,
+    peerName: String,
+    inChat: Boolean,
+    onInChat: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
     val p = ZkTheme.palette
     val petState = state.dmPets[channelId]
     val pet = petState?.pet
@@ -267,6 +280,7 @@ fun PetSheet(store: AppStore, state: AppState, channelId: String, peerName: Stri
                 }
                 else -> PetCard(pet, petDisplayName(pet.name, masked), state.me?.id, onRename = if (canAct) ({ renaming = true }) else null)
             }
+            if (pet != null) ShowInChat(inChat, onInChat)
         }
     }
 
@@ -278,6 +292,27 @@ fun PetSheet(store: AppStore, state: AppState, channelId: String, peerName: Stri
             onSave = { name -> actions.run(ZekkPet.Change.Rename(name)) { renaming = false } },
             onDismiss = { renaming = false },
         )
+    }
+}
+
+@Composable
+private fun ShowInChat(on: Boolean, onChange: (Boolean) -> Unit) {
+    val p = ZkTheme.palette
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(p.bg2)
+            .border(1.dp, p.line, RoundedCornerShape(12.dp))
+            .toggleable(on, role = Role.Switch, onValueChange = onChange)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text("Show in chat", color = ZkInk.ink1, fontFamily = ZkSans, fontSize = 14.sp)
+            Text("Off: it waits next to the name instead.", color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 12.sp)
+        }
+        Switch(checked = on, onCheckedChange = null, colors = zkSwitchColors())
     }
 }
 

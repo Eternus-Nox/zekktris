@@ -4,16 +4,14 @@
 //   node --test tests/built.mjs
 // It stores things where everybody's own Zekktris does. So it stops at once on a computer where somebody uses one.
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-import { forget, screen, until, wait } from './app.mjs';
+import { forget, hand, screen, until, wait } from './app.mjs';
 import { html, powershell, server } from './made-up.mjs';
 
-const here = (path) => fileURLToPath(new URL(path, import.meta.url));
-const PROGRAM = here('../target/release/zekktris-desktop.exe');
+const PROGRAM = fileURLToPath(new URL('../target/release/zekktris-desktop.exe', import.meta.url));
 const FOLDER = `${process.env.LOCALAPPDATA}/com.zekktris.desktop`;
 const BOUNDS = { x: 40, y: 40, width: 900, height: 640 };
 
@@ -21,16 +19,11 @@ const start = (...given) => spawn(PROGRAM, given, { stdio: 'ignore' });
 const end = (program) => new Promise((done) => program.on('exit', done));
 const logged = () => readFileSync(`${FOLDER}/log.txt`, 'utf8');
 
-/** See hand.ps1. The servers here go on while it looks. */
-const hand = (...what) =>
-  promisify(execFile)('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('hand.ps1'), ...what]).then(
-    ({ stdout }) => stdout.trim(),
-    (error) => { throw new Error(`nobody could ${what.join(' ')}: ${error.stdout} ${error.stderr}`); },
-  );
 const keys = (what) => powershell(`Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SendKeys]::SendWait('${what}')`);
 const inFront = async (app) => Number(await hand('front')) === app.program.pid;
-/** Zero while the window is hidden. */
-const window = (app) => Number(powershell(`(Get-Process -Id ${app.program.pid}).MainWindowHandle`));
+/** Those that somebody can see: one without a name is never drawn. */
+const windows = async (app) =>
+  (await hand('windows')).split(/\r?\n/).filter((line) => line.startsWith(`${app.program.pid} `) && !/^\d+ \w+ ""/.test(line));
 
 /** A page that does what it is told: this app has no door for a test. */
 function obedient(home) {
@@ -86,10 +79,17 @@ function app(name, run, ...given) {
     const home = await server();
     const js = obedient(home);
     writes(home);
+    const began = Date.now();
     const program = start(...given);
     const it = { home, js, program, ended: end(program) };
+    const slow = setTimeout(() => {
+      screen(`slow ${name}`);
+      console.log(powershell(`Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' or Name='zekktris-desktop.exe'" | Sort-Object CreationDate | ForEach-Object { '{0} of {1} {2:HH:mm:ss.fff} {3}' -f $_.ProcessId, $_.ParentProcessId, $_.CreationDate, ($_.CommandLine -replace '^.*--type=', '--type=').PadRight(90).Substring(0, 90) }`));
+    }, 7_000);
     try {
       await js('1');
+      clearTimeout(slow);
+      console.log(`"${name}": it asked the server ${home.asked[0].at - began} ms after its start, and the page spoke after ${Date.now() - began} ms`);
       await run(it);
     } catch (error) {
       screen(`failed ${name}`);
@@ -106,15 +106,18 @@ function app(name, run, ...given) {
 // ── The icon beside the clock ──
 
 const TASKBAR = 'Shell_TrayWnd';
-/** Windows keeps a new icon behind a small arrow. */
-async function icon(button = 'left') {
-  const visible = await hand('find', TASKBAR, '^Zekktris', '-Seconds', '1').catch(() => null);
-  if (!visible) await hand('click', TASKBAR, 'Hidden Icons');
-  await wait(700);
-  screen('the icon beside the clock');
-  return hand('click', visible ? TASKBAR : 'Overflow', '^Zekktris', button);
-}
+/** The button of the window has more words behind a line. */
+const ICON = '^Zekktris(?! -)';
 const MENU = '^#32768';
+const there = (window, name) => hand('find', window, name, '-Seconds', '1').catch(() => null);
+/** Gives the window that the icon is in: Windows keeps a new one behind a small arrow. */
+async function icon() {
+  if (await there(TASKBAR, ICON)) return TASKBAR;
+  if (!(await there('Overflow', ICON))) await hand('click', TASKBAR, 'Hidden Icons');
+  await hand('find', 'Overflow', ICON);
+  await wait(500);
+  return 'Overflow';
+}
 
 app('the icon beside the clock leads back to the window, and its menu ends the app', async (app) => {
   console.log(await hand('list', TASKBAR));
@@ -125,12 +128,14 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
 
   // Closed it goes on, and only the icon is left.
   keys('%{F4}');
-  await until('the window is hidden', () => window(app) === 0);
+  await until('the window is hidden', async () => !(await windows(app)).length);
   assert.equal(await app.js('40 + 2'), 42);
-  console.log(await icon());
+  const place = await icon();
+  screen('the icon beside the clock');
+  console.log(await hand('click', place, ICON));
   await until('the window is back', () => inFront(app));
 
-  await icon('right');
+  await hand('click', await icon(), ICON, 'right');
   await hand('find', MENU, 'Quit');
   screen('the menu of the icon');
   console.log(await hand('list', MENU));
@@ -138,15 +143,33 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   assert.equal(await app.js('40 + 2'), 42);
   await hand('click', MENU, 'Quit');
   assert.equal(await app.ended, 0);
-  assert.equal(await hand('find', TASKBAR, '^Zekktris', '-Seconds', '1').catch(() => 'gone'), 'gone');
+  await hand('click', TASKBAR, 'Hidden Icons').catch(() => {});
+  assert.equal(await there('Overflow', ICON), null, 'the icon is gone');
+  keys('{ESC}');
 });
 
 // ── Notifications ──
 
 const NOTE = 'notification';
+/** The Windows of a server keeps back whatever could disturb. */
+async function beDisturbed() {
+  const bell = await hand('find', TASKBAR, '^Notifications');
+  console.log(bell);
+  if (!/disturb on/i.test(bell)) return;
+  await hand('click', TASKBAR, '^Notifications');
+  await wait(1_500);
+  screen('what came while nobody was to be disturbed');
+  console.log(await hand('list', 'Notification Cent'));
+  await hand('click', 'Notification Cent', 'disturb');
+  await wait(500);
+  screen('whoever wants may disturb');
+  keys('{ESC}');
+  console.log(await hand('find', TASKBAR, '^Notifications'));
+}
 
 app('a notification comes up, and a click on it brings the window', async (app) => {
-  assert.equal(window(app), 0, 'it starts hidden');
+  assert.deepEqual(await windows(app), [], 'it starts hidden');
+  await beDisturbed();
   const notify = (title, more) => app.js(`void (() => {
     const note = (window.notes ??= {})[${JSON.stringify(title)}] = new Notification(${JSON.stringify(title)}, ${JSON.stringify(more)});
     note.onclick = () => fetch('/clicked/' + encodeURIComponent(note.title ?? ${JSON.stringify(title)}));
@@ -172,27 +195,49 @@ app('a notification comes up, and a click on it brings the window', async (app) 
 
 // ── What can be shared ──
 
+/** A page with one large button. `through`: what is asked for the screen. `answers`: what came of it. */
+const SHARES = `void (() => {
+  document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Share</button><iframe style="position:fixed;width:1px;height:1px"></iframe>';
+  Object.assign(window, { answers: [], through: navigator.mediaDevices });
+  document.querySelector('button').onclick = () => through.getDisplayMedia({ video: true, audio: true }).then(
+    (stream) => answers.push(stream.getTracks().map((track) => [track.kind, track.label, track.getSettings()])),
+    (error) => answers.push(String(error)));
+})()`;
+const BUTTON = [BOUNDS.x + 200, BOUNDS.y + 300];
+const answer = (app, count) => until('an answer', async () => (await app.js('answers.length')) >= count && app.js('answers.at(-1)'));
+
 app('the browser asks what to share, and a change of mind is no fault', async (app) => {
-  await app.js(`void (() => {
-    window.asked = [];
-    document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Share</button>';
-    document.querySelector('button').onclick = () => navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }).then(
-      (stream) => asked.push(stream.getTracks().map((track) => [track.kind, track.label, track.getSettings()])),
-      (error) => asked.push(String(error)));
-  })()`);
-  console.log(await app.js('navigator.mediaDevices.getSupportedConstraints()'));
+  await app.js(SHARES);
   await until('it is in front', () => inFront(app));
-  const click = () => powershell(`Add-Type -Namespace Hand -Name User -MemberDefinition '
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] public static extern void mouse_event(uint what, int x, int y, int data, IntPtr more);'
-    [void][Hand.User]::SetCursorPos(${BOUNDS.x + 200}, ${BOUNDS.y + 200}); [Hand.User]::mouse_event(2, 0, 0, 0, 0); [Hand.User]::mouse_event(4, 0, 0, 0, 0)`);
-  click();
+  // While it asks the window stays out of every picture. The page of a frame can ask without the app, so this one is seen.
+  await app.js(`void (through = document.querySelector('iframe').contentWindow.navigator.mediaDevices)`);
+  await hand('press', ...BUTTON);
   await wait(4_000);
   screen('what to share');
-  console.log(await hand('list', 'hare'));
+  console.log(await hand('windows'));
+  console.log(await hand('list', 'At home'));
   keys('{ESC}');
-  console.log(await until('an answer', async () => (await app.js('asked')).at(-1)));
+  console.log(await answer(app, 1));
+
+  await app.js('void (through = navigator.mediaDevices)');
+  await hand('press', ...BUTTON);
+  await wait(3_000);
+  screen('a picture while it asks');
+  keys('{ESC}');
+  console.log(await answer(app, 2));
+  await wait(500);
   screen('after a change of mind');
+});
+
+// The browser takes a picture of every window for its list, about once a second. Both wait for each other for ever when it
+// is closed while it takes one of ours. So ours stays out of it.
+app('the list of what can be shared can be closed at any time', async (app) => {
+  await app.js(SHARES);
+  await until('it is in front', () => inFront(app));
+  await hand('again', ...BUTTON, 30);
+  await answer(app, 30);
+  keys('%{F4}');
+  await until('the window is hidden', async () => !(await windows(app)).length);
 });
 
 // ── Links, and another server ──
@@ -228,20 +273,58 @@ test('the app opens its window and takes a link', { timeout: 60_000 }, async () 
   }
 });
 
-// ── The engine ──
+// ── Another screen, another taskbar ──
 
-const ENGINE = 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
-app('it hears of a newer engine', async (app) => {
-  const own = powershell(`(Get-ItemProperty '${ENGINE}').pv`);
-  const newer = own.replace(/^\d+/, (number) => Number(number) + 1);
-  const is = (version) => powershell(`Set-ItemProperty '${ENGINE}' pv '${version}'`);
+app('where everything is larger, the icons are drawn anew', async (app) => {
+  await app.js(`document.title = '(3) At home'`);
+  console.log(powershell('try { Get-DisplayResolution; Set-DisplayResolution -Width 1920 -Height 1080 -Force; Get-DisplayResolution } catch { "$_" }'));
   try {
-    is(newer);
-    await until('the log says so', () => logged().includes('there is a newer engine'), 60_000);
+    console.log(await hand('scale', 2));
+    await wait(3_000);
+    screen('at 150 percent');
+    await icon();
+    screen('the icon at 150 percent');
+    console.log((await windows(app)).join('\n'));
+    keys('{ESC}');
   } finally {
-    is(own);
+    await hand('scale', 0);
   }
 });
+
+app('the icon comes back when the taskbar is new', async () => {
+  await icon();
+  keys('{ESC}');
+  powershell('Stop-Process -Name explorer -Force; Start-Sleep 4; if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { "it stays away"; Start-Process explorer }');
+  await until('the taskbar', () => there(TASKBAR, 'Hidden Icons'), 60_000);
+  await until('the icon', icon, 20_000);
+  screen('the icon in a new taskbar');
+  keys('{ESC}');
+});
+
+// ── The engine ──
+
+const UPDATES = 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate';
+const ENGINE = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+app('it hears of a newer engine', async (app) => {
+  console.log(powershell(`foreach ($part in 'Clients', 'ClientState') { Get-ItemProperty "${UPDATES}\\$part\\${ENGINE}" | Format-List -Property * -Force | Out-String -Width 200 }`));
+  const own = powershell(`(Get-ItemProperty '${UPDATES}\\Clients\\${ENGINE}').pv`);
+  const folder = powershell(`(Get-ItemProperty '${UPDATES}\\ClientState\\${ENGINE}').EBWebView`);
+  const newer = own.replace(/^\d+/, (number) => Number(number) + 1);
+  const is = (version, folder) => powershell(`Set-ItemProperty '${UPDATES}\\ClientState\\${ENGINE}' EBWebView '${folder}'; Set-ItemProperty '${UPDATES}\\Clients\\${ENGINE}' pv '${version}'`);
+  try {
+    powershell(`New-Item -ItemType Junction -Path '${folder.replace(own, newer)}' -Target '${folder}'`);
+    is(newer, folder.replace(own, newer));
+    await until('the log says so', () => logged().includes('there is a newer engine'), 90_000);
+  } finally {
+    is(own, folder);
+  }
+});
+
+for (const time of [1, 2, 3]) {
+  app(`a hidden start (${time})`, async (app) => {
+    assert.deepEqual(await windows(app), []);
+  }, '--hidden');
+}
 
 // ── The lock. Nothing can be seen after this ──
 

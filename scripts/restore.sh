@@ -44,12 +44,12 @@ BUNDLE="${1:-}"
 # No path given: check the newest bundle. `--check` with no argument is the
 # natural thing to type, and making it an error taught nothing.
 if [[ -z "$BUNDLE" ]]; then
-    APPDATA_FOR_DEFAULT="$(grep -E '^APPDATA_PATH=' .env 2>/dev/null | cut -d= -f2- | tr -d '"'"'"'' || true)"
+    APPDATA_FOR_DEFAULT="$(grep -E '^APPDATA_PATH=' .env 2>/dev/null | cut -d= -f2- | tr -d '"'"'"'\r' || true)"
     APPDATA_FOR_DEFAULT="${APPDATA_FOR_DEFAULT:-/mnt/user/appdata/zekktris}"
     # $APPDATA_PATH/backups is where backup.sh writes; <repo>/backups is where
     # it wrote before, kept so an older bundle is still found.
     for dir in "$APPDATA_FOR_DEFAULT/backups" "$ROOT/backups"; do
-        CANDIDATE="$(ls -1t "$dir"/zekktris-*.tar.gz 2>/dev/null | head -1)"
+        CANDIDATE="$(ls -1t "$dir"/zekktris-*.tar.gz 2>/dev/null | head -1 || true)"
         [[ -n "$CANDIDATE" ]] && { BUNDLE="$CANDIDATE"; break; }
     done
     [[ -n "$BUNDLE" ]] && echo "  (no bundle given — using the newest: $(basename "$BUNDLE"))"
@@ -140,7 +140,7 @@ fi
 # been given.
 # A missing key is an empty value, not an error (set -e + pipefail would
 # otherwise end the script on the first unset key without a word).
-envval() { { grep -E "^$1=" "$2" 2>/dev/null || true; } | tail -1 | cut -d= -f2- | sed -E 's/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/'; }
+envval() { { grep -E "^$1=" "$2" 2>/dev/null || true; } | tail -1 | cut -d= -f2- | tr -d '\r' | sed -E 's/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/'; }
 FINAL_ENV="$STAGE/env.final"
 cp "$STAGE/env" "$FINAL_ENV"
 if [[ -f .env ]]; then
@@ -299,6 +299,16 @@ step "Restoring uploads to $APPDATA"
     || fail "could not unpack the uploads into $APPDATA. The database and .env ARE restored;
     fix the cause above, then run this again with --force (the api is left stopped)."
 ok "attachments in place"
+# The database knows nothing of files that came after the bundle, and the api
+# deletes what nothing shows once its folder is an hour old. Whoever goes back to
+# a newer bundle still needs them: a date ahead keeps them for a month.
+if [[ -d "$APPDATA/uploads" ]]; then
+    MONTH=$(( $(date +%s) + 30 * 86400 ))
+    SINCE=$(( ($(date +%s) - $(date -r "$STAGE/db.dump" +%s)) / 60 + 60 ))
+    find "$APPDATA/uploads/" -mindepth 1 -maxdepth 1 -type d -mmin "-$SINCE" -exec \
+        touch -t "$(date -d "@$MONTH" +%Y%m%d%H%M 2>/dev/null || date -r "$MONTH" +%Y%m%d%H%M)" {} + \
+        || warn "could not keep the files that came after this bundle: the api will delete them within the hour"
+fi
 
 # ── 7. Bring it up and wait for it to actually be ready ─────────────────────
 # The api alone first: a bundle taken while the api still ran as root restores

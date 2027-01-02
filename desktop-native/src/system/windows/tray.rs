@@ -96,7 +96,8 @@ extern "system" fn heard(window: HWND, message: u32, at: WPARAM, what: LPARAM) -
             WM_CONTEXTMENU => open_menu(window, POINT { x: (at.0 as i16).into(), y: ((at.0 >> 16) as i16).into() }),
             _ => {}
         },
-        WM_TIMER => put(window),
+        // The second one: the screen has another scale now, and the icon is as sharp as it is drawn.
+        WM_TIMER | WM_DPICHANGED => put(window),
         _ if message == *NEW_TASKBAR => put(window),
         // SAFETY: passes on what came.
         _ => return unsafe { DefWindowProcW(window, message, at, what) },

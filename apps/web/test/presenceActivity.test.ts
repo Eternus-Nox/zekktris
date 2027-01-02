@@ -1,20 +1,21 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   DeviceActivity,
-  IDLE_AFTER_MS,
+  AWAY_AFTER_MS,
+  GONE_AFTER_MS,
   INPUT_THROTTLE_MS,
+  UNFOCUSED_MS,
   chosenStatusOf,
   effectiveStatusOf,
   SelfStatusStore,
   resolveSelfStatus,
   selfStatusFromFrame,
   type ActivityClock,
-  type ActivityMode,
+  type DeviceState,
 } from '../src/lib/presenceActivity';
 
-// Device activity decides the `active` this device reports to the gateway
-// (multi-device presence: the user's status follows the device in use). A
-// fake clock drives the five-minute window deterministically.
+// Device activity decides what this device says to the gateway: in use, away
+// or not there. A fake clock drives the minutes.
 class FakeClock implements ActivityClock {
   t = 1_000_000;
   private timers = new Map<number, { at: number; fn: () => void }>();
@@ -51,9 +52,9 @@ class FakeClock implements ActivityClock {
 }
 
 let clock: FakeClock;
-let changes: boolean[];
-function make(mode: ActivityMode, visible = true): DeviceActivity {
-  return new DeviceActivity({ mode, visible, clock, onChange: (a) => changes.push(a) });
+let changes: DeviceState[];
+function make(inFront = true): DeviceActivity {
+  return new DeviceActivity({ inFront, clock, onChange: (s) => changes.push(s) });
 }
 
 beforeEach(() => {
@@ -61,139 +62,180 @@ beforeEach(() => {
   changes = [];
 });
 
-describe('DeviceActivity — browser', () => {
-  it('starts active when the page opens visible, idle when it opens hidden', () => {
-    expect(make('browser', true).isActive()).toBe(true);
-    expect(make('browser', false).isActive()).toBe(false);
-    expect(changes).toEqual([]); // the starting value is not a transition
+describe('DeviceActivity', () => {
+  it('starts in use when it opens in front, gone when it opens hidden', () => {
+    expect(make(true).state()).toBe('active');
+    expect(make(false).state()).toBe('gone');
+    expect(changes).toEqual([]); // the starting value is not a change
   });
 
-  it('goes idle after five minutes without input, and active again on input', () => {
-    const a = make('browser');
-    clock.advance(IDLE_AFTER_MS - 1);
-    expect(a.isActive()).toBe(true);
+  it('is away after five minutes without a touch, gone after thirty, and back at a touch', () => {
+    const a = make();
+    clock.advance(AWAY_AFTER_MS - 1);
+    expect(a.state()).toBe('active');
     clock.advance(1);
-    expect(a.isActive()).toBe(false);
-    expect(changes).toEqual([false]);
+    expect(a.state()).toBe('away');
+    clock.advance(GONE_AFTER_MS - AWAY_AFTER_MS - 1);
+    expect(a.state()).toBe('away');
+    clock.advance(1);
+    expect(a.state()).toBe('gone');
+    expect(clock.pending()).toBe(0);
     a.input();
-    expect(a.isActive()).toBe(true);
-    expect(changes).toEqual([false, true]);
+    expect(a.state()).toBe('active');
+    expect(changes).toEqual(['away', 'gone', 'active']);
   });
 
-  it('input inside the window pushes the deadline out without re-arming per event', () => {
-    const a = make('browser');
+  it('a touch while away starts the five minutes again', () => {
+    const a = make();
+    clock.advance(AWAY_AFTER_MS + 60_000);
+    a.input();
+    clock.advance(AWAY_AFTER_MS - 1);
+    expect(a.state()).toBe('active');
+    clock.advance(1);
+    expect(a.state()).toBe('away');
+    clock.advance(GONE_AFTER_MS - AWAY_AFTER_MS);
+    expect(changes).toEqual(['away', 'active', 'away', 'gone']);
+  });
+
+  it('input pushes the deadline out without a timer per event', () => {
+    const a = make();
     clock.advance(4 * 60_000);
     for (let i = 0; i < 50; i++) {
       a.input();
       clock.advance(10);
     }
-    expect(clock.pending()).toBe(1); // still the single original timer
-    // The original deadline passes: it re-checks and stays active.
-    clock.advance(IDLE_AFTER_MS - 4 * 60_000);
-    expect(a.isActive()).toBe(true);
-    expect(changes).toEqual([]);
-    // Five minutes after the last input it lapses.
+    expect(clock.pending()).toBe(1); // still the single first timer
+    clock.advance(AWAY_AFTER_MS - 4 * 60_000);
+    expect(a.state()).toBe('active');
     clock.advance(4 * 60_000);
-    expect(a.isActive()).toBe(false);
-    expect(changes).toEqual([false]);
+    expect(changes).toEqual(['away']);
   });
 
-  it('throttles input while active (no work per pointermove)', () => {
-    const a = make('browser');
-    clock.advance(IDLE_AFTER_MS - INPUT_THROTTLE_MS);
+  it('throttles input while in use (no work per pointermove)', () => {
+    const a = make();
+    clock.advance(AWAY_AFTER_MS - INPUT_THROTTLE_MS);
     a.input(); // recorded: a second or more since the last one
     clock.advance(INPUT_THROTTLE_MS / 2);
-    a.input(); // dropped by the throttle — harmless, the previous one counts
-    clock.advance(IDLE_AFTER_MS - INPUT_THROTTLE_MS / 2 - 1);
-    expect(a.isActive()).toBe(true);
+    a.input(); // dropped — harmless, the previous one counts
+    clock.advance(AWAY_AFTER_MS - INPUT_THROTTLE_MS / 2 - 1);
+    expect(a.state()).toBe('active');
     clock.advance(1);
-    expect(a.isActive()).toBe(false);
+    expect(a.state()).toBe('away');
   });
 
-  it('hidden is idle at once; showing the tab is active again', () => {
-    const a = make('browser');
-    a.setVisible(false);
-    expect(a.isActive()).toBe(false);
+  it('looks again when asked: the timers of a computer that slept are late', () => {
+    const a = make();
+    clock.t += GONE_AFTER_MS + 1; // asleep: the clock went on, the timers didn't
+    expect(a.state()).toBe('active');
+    a.check();
+    expect(changes).toEqual(['gone']);
+    expect(clock.pending()).toBe(0);
+    a.input();
+    a.dispose();
+    a.check();
+    expect(changes).toEqual(['gone', 'active']);
+  });
+
+  it('hidden is gone at once; in front again is in use', () => {
+    const a = make();
+    a.setInFront(false);
+    expect(a.state()).toBe('gone');
     expect(clock.pending()).toBe(0); // nothing left running while hidden
-    a.input(); // e.g. a stray event — still hidden, still idle
-    expect(a.isActive()).toBe(false);
-    a.setVisible(true);
-    expect(a.isActive()).toBe(true);
-    expect(changes).toEqual([false, true]);
-    // The window restarts from the moment it was shown.
-    clock.advance(IDLE_AFTER_MS);
-    expect(changes).toEqual([false, true, false]);
+    a.input(); // e.g. a stray event
+    expect(a.state()).toBe('gone');
+    clock.advance(GONE_AFTER_MS * 3);
+    a.setInFront(true);
+    expect(changes).toEqual(['gone', 'active']);
+    // The time starts from the moment it came in front.
+    clock.advance(AWAY_AFTER_MS);
+    expect(changes).toEqual(['gone', 'active', 'away']);
   });
 
-  it('reports each transition once, never a repeat', () => {
-    const a = make('browser');
-    a.setVisible(false);
-    a.setVisible(false);
-    clock.advance(IDLE_AFTER_MS * 3);
-    a.setVisible(true);
+  it('is never away while hidden', () => {
+    const a = make();
+    clock.advance(AWAY_AFTER_MS);
+    a.setInFront(false);
+    clock.advance(GONE_AFTER_MS);
+    expect(changes).toEqual(['away', 'gone']);
+  });
+
+  it('reports each change once, never a repeat', () => {
+    const a = make();
+    a.setInFront(false);
+    a.setInFront(false);
+    clock.advance(GONE_AFTER_MS);
+    a.setInFront(true);
     a.input();
     clock.advance(INPUT_THROTTLE_MS);
     a.input();
-    expect(changes).toEqual([false, true]);
+    expect(changes).toEqual(['gone', 'active']);
   });
 
-  it('talking in a call keeps it active past the window, and counts as input when it stops', () => {
-    const a = make('browser');
-    a.setSpeaking(true);
-    clock.advance(IDLE_AFTER_MS * 2);
-    expect(a.isActive()).toBe(true);
-    a.setSpeaking(false);
-    clock.advance(IDLE_AFTER_MS - 1);
-    expect(a.isActive()).toBe(true);
+  it('a call keeps it in use, hidden or untouched, and its end is a touch', () => {
+    const a = make();
+    a.setInCall(true);
+    clock.advance(GONE_AFTER_MS * 2);
+    a.setInFront(false);
+    clock.advance(GONE_AFTER_MS * 2);
+    expect(a.state()).toBe('active');
+    expect(changes).toEqual([]);
+    a.setInFront(true);
+    a.setInCall(false);
+    clock.advance(AWAY_AFTER_MS - 1);
+    expect(a.state()).toBe('active');
     clock.advance(1);
-    expect(a.isActive()).toBe(false);
-    a.setSpeaking(true);
-    expect(a.isActive()).toBe(true);
-    expect(changes).toEqual([false, true]);
+    expect(a.state()).toBe('away');
   });
 
-  it('talking does not override a hidden tab', () => {
-    const a = make('browser');
-    a.setSpeaking(true);
-    a.setVisible(false);
-    expect(a.isActive()).toBe(false);
+  it('a call that ends in the background leaves it gone', () => {
+    const a = make(false);
+    a.setInCall(true);
+    a.setInCall(false);
+    expect(changes).toEqual(['active', 'gone']);
   });
 
   it('dispose stops the timer and further reports', () => {
-    const a = make('browser');
+    const a = make();
     a.dispose();
     expect(clock.pending()).toBe(0);
-    a.setVisible(false);
-    clock.advance(IDLE_AFTER_MS);
+    a.setInFront(false);
+    clock.advance(GONE_AFTER_MS);
     expect(changes).toEqual([]);
   });
 });
 
-describe('DeviceActivity — desktop shell', () => {
-  it('follows the system idle signal, not page input or visibility', () => {
-    const a = make('desktop');
-    expect(a.isActive()).toBe(true);
-    a.setVisible(false); // minimized / behind other apps: still at the computer
-    clock.advance(IDLE_AFTER_MS * 2);
-    expect(a.isActive()).toBe(true);
+describe('DeviceActivity: a window that only tells its focus (an older desktop app)', () => {
+  it('counts as in front for five minutes without the focus', () => {
+    const a = make();
+    clock.advance(60_000);
+    a.setFocused(false);
+    clock.advance(UNFOCUSED_MS - 1);
+    expect(a.state()).toBe('away'); // the last touch was a minute earlier
+    clock.advance(1);
+    expect(a.state()).toBe('gone');
     expect(clock.pending()).toBe(0);
-    a.setSystemIdle(true);
-    expect(a.isActive()).toBe(false);
-    a.input();
-    expect(a.isActive()).toBe(false);
-    a.setSystemIdle(false);
-    expect(a.isActive()).toBe(true);
-    expect(changes).toEqual([false, true]);
+    a.setFocused(true);
+    expect(a.state()).toBe('active');
+    expect(changes).toEqual(['away', 'gone', 'active']);
   });
 
-  it('talking in a call counts while the system reads idle', () => {
-    const a = make('desktop');
-    a.setSystemIdle(true);
-    a.setSpeaking(true);
-    expect(a.isActive()).toBe(true);
-    a.setSpeaking(false);
-    expect(a.isActive()).toBe(false);
-    expect(changes).toEqual([false, true, false]);
+  it('the mouse over it shows that it is on the screen', () => {
+    const a = make();
+    a.setFocused(false);
+    clock.advance(4 * 60_000);
+    a.input();
+    clock.advance(4 * 60_000);
+    expect(a.state()).toBe('active');
+    clock.advance(60_000);
+    expect(a.state()).toBe('gone');
+  });
+
+  it('with the focus it is like any other', () => {
+    const a = make();
+    a.setFocused(true);
+    clock.advance(GONE_AFTER_MS);
+    expect(changes).toEqual(['away', 'gone']);
+    expect(a.state()).toBe('gone');
   });
 });
 

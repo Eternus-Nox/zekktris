@@ -66,6 +66,10 @@ pub struct Ended {
 }
 
 impl Ended {
+    pub fn is_none(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
     /// All that isn't in the database, once it is saved there. Every live
     /// connection is closed: whoever is still signed in opens a new one.
     pub async fn tell(self, app: &App) {

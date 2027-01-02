@@ -1,5 +1,7 @@
 package com.zekktris.ui.screens
 
+import android.os.Build
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -42,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.data.mayCopyIds
 import com.zekktris.data.ChannelMoves
 import com.zekktris.data.model.Channel
 import com.zekktris.data.model.GuildMember
@@ -302,8 +306,10 @@ fun GuildMenuSheet(
 ) {
     val p = ZkTheme.palette
     val muted = store.isGuildMuted(guildId)
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
-        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
+    val copyId = rememberCopyId()
+    // (Scrolls, and opens as high as it is: the last rows would be cut off on a phone on its side.)
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             // Invites live here (iOS GuildInfoCard placement), not the header '+'.
             GuildMenuRow("Invite People") { onDismiss(); onInvite() }
             if (canManageGuild) GuildMenuRow("Server Settings") { onDismiss(); onServerSettings() }
@@ -311,6 +317,7 @@ fun GuildMenuSheet(
             if (canManageChannels) GuildMenuRow("Reorder Channels") { onDismiss(); onReorderChannels() }
             GuildMenuRow("Mark All as Read") { store.markGuildRead(guildId); onDismiss() }
             GuildMenuRow(if (muted) "Unmute Server" else "Mute Server") { store.setGuildMuted(guildId, !muted); onDismiss() }
+            if (state.mayCopyIds(guildId)) GuildMenuRow("Copy Server ID") { copyId(guildId); onDismiss() }
             if (!isOwner) {
                 Box(Modifier.fillMaxWidth().height(1.dp).background(p.line).padding(vertical = 4.dp))
                 GuildMenuRow("Leave Server", danger = true) { store.leaveGuild(guildId); onDismiss() }
@@ -404,8 +411,9 @@ fun ChannelMenuSheet(
     val category = channel.isCategory
     val current = store.channelLevel(channel.id, guildId)
     var confirmDelete by remember { mutableStateOf(false) }
-    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2) {
-        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
+    val copyId = rememberCopyId()
+    BottomSheet(onDismissRequest = onDismiss, containerColor = p.bg2, opensFully = true) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             Text(titleOf(channel), color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 4.dp))
             if (!category) {
                 Text("NOTIFICATIONS", color = ZkInk.ink3, fontFamily = ZkSans, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = 0.5.sp, modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 4.dp))
@@ -419,16 +427,32 @@ fun ChannelMenuSheet(
                     }
                 }
             }
+            val line = @Composable { Box(Modifier.fillMaxWidth().height(1.dp).background(p.line)) }
             if (canManageChannels) {
-                if (!category) Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
+                if (!category) line()
                 GuildMenuRow(if (category) "Edit Category" else "Edit Channel") { onDismiss(); onEdit() }
                 if (category) GuildMenuRow("Create Channel") { onDismiss(); onCreateChannel() }
                 else GuildMenuRow("Permissions") { onDismiss(); onPermissions() }
                 GuildMenuRow(if (category) "Delete Category" else "Delete Channel", danger = true) { confirmDelete = true }
             }
+            if (state.mayCopyIds(guildId)) {
+                if (!category || canManageChannels) line()
+                GuildMenuRow(if (category) "Copy Category ID" else "Copy Channel ID") { copyId(channel.id); onDismiss() }
+            }
         }
     }
     if (confirmDelete) DeleteChannelDialog(store, state, channel, guildId, onCancel = { confirmDelete = false }, onDelete = onDismiss)
+}
+
+/** Puts an id on the clipboard and says so. Newer versions of Android say it themselves. */
+@Composable
+internal fun rememberCopyId(): (String) -> Unit {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current.applicationContext
+    return { id ->
+        clipboard.setText(AnnotatedString(id))
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+    }
 }
 
 private fun titleOf(channel: Channel) = if (channel.isCategory) channel.name ?: "category" else "#${channel.name ?: "channel"}"

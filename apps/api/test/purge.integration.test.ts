@@ -22,7 +22,12 @@ import {
   cleanupAll,
 } from './seed';
 import { probeDb, closeDb } from './db-available';
+import { meanwhile } from './helpers/meanwhile';
+import { isSessionBlacklisted } from '../src/auth/session-blacklist';
+import { createSession } from '../src/auth/sessions';
 import { deleteBot } from '../src/services/bots';
+import { exportGuild, importGuild } from '../src/services/guildBackup';
+import * as guilds from '../src/services/guilds';
 import { joinGuildByApproval } from '../src/services/invites';
 import { endMembership } from '../src/services/members';
 import { purgeAccount, purgeGuild } from '../src/services/purge';
@@ -161,6 +166,43 @@ describe.runIf(dbReady)('purge', () => {
     expect(await db.select().from(schema.parentChildLinks).where(or(eq(schema.parentChildLinks.parentId, other), eq(schema.parentChildLinks.childId, other)))).toEqual([]);
   });
 
+  // Nobody could look after it.
+  it('nobody gets a server while their account is being deleted', async () => {
+    const { users } = schema;
+    const owner = await createUser();
+    const guildId = await createGuild(owner);
+    const file = await exportGuild(guildId);
+    const gets: Record<string, (gone: bigint) => Promise<unknown>> = {
+      'services/guilds.ts createGuild': (gone) => guilds.createGuild({ name: 'New', ownerId: gone }),
+      'services/guilds.ts transferGuildOwnership': (gone) => guilds.transferGuildOwnership(guildId, owner, gone),
+      'services/guildBackup.ts importGuild': (gone) => importGuild(gone, file),
+    };
+    for (const [name, get] of Object.entries(gets)) {
+      const gone = await createUser();
+      await addMember(guildId, gone);
+      const goes = meanwhile(
+        async (tx) => {
+          await tx.select().from(users).where(eq(users.id, gone)).for('update');
+          await tx.update(users).set({ deletedAt: new Date() }).where(eq(users.id, gone));
+        },
+        () => get(gone),
+      );
+      await expect(goes, name).rejects.toThrow('User not found');
+      expect(await db.select().from(schema.guilds).where(eq(schema.guilds.ownerId, gone)), name).toEqual([]);
+    }
+  });
+
+  it('whoever has got a server meanwhile keeps the account', async () => {
+    const owner = await createUser();
+    const server = { id: nextSnowflake(), name: 'New', ownerId: owner };
+    await expect(
+      meanwhile((tx) => tx.insert(schema.guilds).values(server), () => purgeAccount(owner)),
+    ).rejects.toThrow('This account owns a server by now');
+    const [stays] = await db.select().from(schema.users).where(eq(schema.users.id, owner));
+    expect(stays!.deletedAt).toBeNull();
+    await db.delete(schema.guilds).where(eq(schema.guilds.id, server.id));
+  });
+
   // A friendship is two rows. The other person's request takes their own row
   // first, whichever way round the two were written; the deletion took them as
   // they lay in the table.
@@ -284,6 +326,23 @@ describe.runIf(dbReady)('purge', () => {
     const [tomb] = await db.select().from(schema.users).where(eq(schema.users.id, leaver));
     expect(tomb!.username).toBe(before!.username);
     expect(tomb!.deletedAt).not.toBeNull();
+  });
+
+  it('takes along a message and a sign-in that come while it is under way', async () => {
+    const [leaver, friend] = [await createUser(), await createUser()];
+    const guildId = await createGuild(friend);
+    await addMember(guildId, leaver);
+    const channelId = await createChannel(guildId);
+    const { session } = await createSession({ userId: leaver, userAgent: null, ipAddress: null });
+    const late = nextSnowflake();
+    // By the time it comes to their servers it has looked for messages.
+    await meanwhile(
+      (tx) => tx.select().from(schema.guildMembers).where(eq(schema.guildMembers.userId, leaver)).for('update'),
+      () => purgeAccount(leaver),
+      (tx) => tx.insert(schema.messages).values({ id: late, channelId, authorId: leaver, content: 'late' }),
+    );
+    expect(await messageExists(late)).toBe(false);
+    expect(await isSessionBlacklisted(session.id)).toBe(true);
   });
 
   it("rolls back a channel's watermark that named a purged message", async () => {

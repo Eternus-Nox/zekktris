@@ -12,9 +12,8 @@ use sha2::{Digest as _, Sha256};
 use zk_core::db::Millis;
 use zk_core::id::Id;
 use zk_core::settings::Settings;
+use zk_core::token::{For, ISSUER};
 use zk_core::{hex, random};
-
-const ISSUER: &str = "zekktris";
 
 pub struct Tokens {
     key: Key,
@@ -58,22 +57,22 @@ impl Tokens {
     }
 
     pub fn access(&self, who: Id, session: Id) -> Access {
-        let (access_token, _) = self.signed("zekktris-web", self.access_seconds, json!({ "sid": session, "sub": who }));
+        let (access_token, _) = self.signed(For::Apps, self.access_seconds, json!({ "sid": session, "sub": who }));
         Access { access_token, expires_in: self.access_seconds }
     }
 
     pub fn for_widgets(&self, who: Id, session: Id) -> ForWidgets {
-        let (token, expires_at) = self.signed("zekktris-intents", 30 * 24 * 60 * 60, json!({ "sid": session, "upl": true, "sub": who }));
+        let (token, expires_at) = self.signed(For::Siri, 30 * 24 * 60 * 60, json!({ "sid": session, "upl": true, "sub": who }));
         ForWidgets { token, expires_at, scopes: ["dm-list", "dm-send", "dm-upload", "poke"] }
     }
 
-    fn signed(&self, audience: &str, seconds: u64, mut claims: Value) -> (String, Millis) {
+    pub(crate) fn signed(&self, what: For, seconds: u64, mut claims: Value) -> (String, Millis) {
         let now = Millis::now().0 as u64 / 1000;
         let until = now.saturating_add(seconds);
         claims["iat"] = now.into();
         claims["exp"] = until.into();
         claims["iss"] = ISSUER.into();
-        claims["aud"] = audience.into();
+        claims["aud"] = what.audience().into();
         (self.key.sign(json!({ "typ": "JWT" }), &claims), Millis(until.saturating_mul(1000) as i64))
     }
 

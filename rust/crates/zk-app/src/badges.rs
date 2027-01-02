@@ -402,6 +402,17 @@ pub fn look_over_once_a_minute(app: Arc<App>, who: Id) {
     }
 }
 
+/// The same for many, one after the other. Returns when it is done.
+pub async fn look_over_each(app: &Arc<App>, whose: impl IntoIterator<Item = Id>) {
+    for who in whose {
+        if app.badges.is_due(who)
+            && let Err(why) = tell_what_is_new(app, who).await
+        {
+            log!(Warn, "badges: cannot look over them", err = why.to_string());
+        }
+    }
+}
+
 impl Looks {
     pub fn new() -> Looks {
         Looks { turns: Turns::new(1), one: Semaphore::new(1), lately: Mutex::default() }

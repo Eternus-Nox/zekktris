@@ -1,22 +1,24 @@
 //! Of what takes long each person gets so many at a time. Nobody waits for what
 //! somebody else has too many of.
 
+use bytes::Bytes;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zk_core::id::Id;
 
-pub struct Turns {
+pub struct Turns<Whose = Id> {
     most: usize,
-    each: Mutex<HashMap<Id, Arc<Semaphore>>>,
+    each: Mutex<HashMap<Whose, Arc<Semaphore>>>,
 }
 
-impl Turns {
-    pub fn new(most: usize) -> Turns {
+impl<Whose: Eq + Hash> Turns<Whose> {
+    pub fn new(most: usize) -> Turns<Whose> {
         Turns { most, each: Mutex::default() }
     }
 
-    fn of(&self, who: Id) -> Arc<Semaphore> {
+    fn of(&self, who: Whose) -> Arc<Semaphore> {
         let mut each = self.each.lock().expect("never poisoned");
         // But for those that somebody has or waits for.
         each.retain(|_, theirs| Arc::strong_count(theirs) > 1);
@@ -24,14 +26,30 @@ impl Turns {
     }
 
     /// Waits for those that they have already.
-    pub async fn next(&self, who: Id) -> OwnedSemaphorePermit {
+    pub async fn next(&self, who: Whose) -> OwnedSemaphorePermit {
         self.of(who).acquire_owned().await.expect("never closed")
     }
 
     /// `None` if they have as many as they may.
-    pub fn now(&self, who: Id) -> Option<OwnedSemaphorePermit> {
-        self.of(who).try_acquire_owned().ok()
+    pub fn now(&self, who: Whose) -> Option<OwnedSemaphorePermit> {
+        self.many_now(who, 1)
     }
+
+    /// The same for more than one. All they may have is enough for any number.
+    pub fn many_now(&self, who: Whose, many: usize) -> Option<OwnedSemaphorePermit> {
+        self.of(who).try_acquire_many_owned(many.min(self.most) as u32).ok()
+    }
+}
+
+/// What waits in memory to be read, and has its place until the last of it is gone.
+pub fn in_place(bytes: Bytes, place: OwnedSemaphorePermit) -> Bytes {
+    struct InPlace(Bytes, #[expect(dead_code)] OwnedSemaphorePermit);
+    impl AsRef<[u8]> for InPlace {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    Bytes::from_owner(InPlace(bytes, place))
 }
 
 #[cfg(test)]
@@ -70,5 +88,8 @@ mod tests {
         assert!(turns.now(Id(2)).is_some());
         drop(first);
         assert!(turns.now(Id(1)).is_some());
+        // More than there are is all of them.
+        let all = turns.many_now(Id(3), 7);
+        assert!(all.is_some() && turns.now(Id(3)).is_none());
     }
 }

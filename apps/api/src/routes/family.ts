@@ -10,6 +10,9 @@
  *   DELETE /family/links/:otherId        either party → end the link
  *   GET    /family/me                    current user's supervision summary
  *
+ * A child that has a guardian gets another one only if that one says yes too:
+ *   POST, DELETE /family/children/:childId/guardians/:userId (POST: …/accept)
+ *
  * Monitoring (parent viewing child messages/contacts), watch-word
  * flagging, and restriction enforcement build on these in later phases.
  */
@@ -17,7 +20,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { inArray } from 'drizzle-orm';
 import { db, schema } from '../db';
-import { validate } from '../lib/validate';
+import { bodyOrNone, validate } from '../lib/validate';
 import { RateLimiter } from '../lib/rateLimit';
 import { requireAuth, requireHumanSession, requireUserId } from '../auth/middleware';
 import { codedError } from '../lib/clientCodes';
@@ -38,8 +41,9 @@ familyRouter.use('/family/*', requireAuth, requireHumanSession);
 // Linking is a privileged action; keep it well under abuse thresholds.
 const linkRl = new RateLimiter(20, 60_000, 'family-link');
 
-// What a child asks its guardians for, friends and servers together. Each is
-// kept for good, and stays in their list until one of them answers.
+// What a child has its guardians asked for. Friends and servers stay in their
+// list until one of them answers, for up to 30 days, and are then kept for good.
+// They hear also of every yes to another guardian.
 const requestRl = new RateLimiter(30, 10 * 60_000, 'family-request');
 
 familyRouter.post(
@@ -60,11 +64,30 @@ familyRouter.post(
   validate('param', z.object({ parentId: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
+    const rl = await requestRl.consume(userId.toString());
+    if (!rl.ok) throw errors.rateLimited(Math.ceil(rl.retryAfterMs / 1000));
     const { parentId } = c.req.valid('param');
-    await supervision.acceptLink(userId, BigInt(parentId));
-    return c.json({ ok: true });
+    return c.json(accepted(await supervision.acceptLink(userId, BigInt(parentId))));
   },
 );
+
+/** The child has a guardian, who has to say yes too. */
+const accepted = (waits: boolean) => ({ ok: true, ...(waits ? { waitsForGuardian: true } : {}) });
+
+const otherGuardian = validate('param', z.object({ childId: snowflakeSchema, userId: snowflakeSchema }));
+
+familyRouter.post('/family/children/:childId/guardians/:userId/accept', otherGuardian, async (c) => {
+  const { childId, userId } = c.req.valid('param');
+  await supervision.acceptOtherGuardian(requireUserId(c), BigInt(childId), BigInt(userId));
+  return c.json({ ok: true });
+});
+
+/** Only one who waits: a guardian can't take another one out. */
+familyRouter.delete('/family/children/:childId/guardians/:userId', otherGuardian, async (c) => {
+  const { childId, userId } = c.req.valid('param');
+  await supervision.refuseOtherGuardian(requireUserId(c), BigInt(childId), BigInt(userId));
+  return c.json({ ok: true });
+});
 
 // :otherId is the other account's id, or for a child's own guardian invite the
 // handle /family/me shows in its place.
@@ -110,14 +133,13 @@ familyRouter.post(
     const userId = requireUserId(c);
     const { childId } = c.req.valid('param');
     try {
-      await supervision.acceptChildInitiatedLink(userId, BigInt(childId));
+      return c.json(accepted(await supervision.acceptChildInitiatedLink(userId, BigInt(childId))));
     } catch (err) {
       if (err instanceof supervision.EmailNotVerifiedError) {
         return codedError(c, 403, 'EMAIL_NOT_VERIFIED', err.message);
       }
       throw err;
     }
-    return c.json({ ok: true });
   },
 );
 
@@ -309,7 +331,8 @@ familyRouter.get(
   },
 );
 
-/** The child's servers, each flagged with whether it's currently blocked. */
+/** The child's servers, each flagged with whether it's currently blocked, and
+ *  then the blocked ones that it isn't in, so that a guardian can lift those. */
 familyRouter.get(
   '/family/children/:childId/guilds',
   validate('param', childParam),
@@ -317,17 +340,17 @@ familyRouter.get(
     const userId = requireUserId(c);
     const childId = BigInt(c.req.valid('param').childId);
     await supervision.assertParentOf(userId, childId);
-    const [guilds, blockedIds] = await Promise.all([
+    const [guilds, blocked] = await Promise.all([
       guildsSvc.listGuildsForUser(childId),
-      supervision.listBlockedGuildIds(childId),
+      supervision.listBlockedGuilds(childId),
     ]);
-    const blocked = new Set(blockedIds);
+    const has = (list: Array<{ id: bigint }>, id: bigint) => list.some((g) => g.id === id);
     return c.json({
-      guilds: guilds.map((g) => ({
+      guilds: [...guilds, ...blocked.filter((g) => !has(guilds, g.id))].map((g) => ({
         id: g.id.toString(),
         name: g.name,
         iconUrl: g.iconUrl ?? null,
-        blocked: blocked.has(g.id.toString()),
+        blocked: has(blocked, g.id),
       })),
     });
   },
@@ -365,6 +388,7 @@ familyRouter.patch(
   },
 );
 
+/** Keeps the child out of a server, and takes it out if it is in. */
 familyRouter.post(
   '/family/children/:childId/blocked-guilds',
   validate('param', childParam),
@@ -431,12 +455,15 @@ familyRouter.get('/family/requests', async (c) => {
   return c.json({ requests: await supervision.listParentRequests(userId) });
 });
 
+/** A yes to something that is blocked for the child is refused with the reason
+ *  `blocked`, unless it lifts the block. The apps before that send no body. */
 familyRouter.post(
   '/family/requests/:id/approve',
   validate('param', z.object({ id: snowflakeSchema })),
   async (c) => {
     const userId = requireUserId(c);
-    await supervision.approveRequest(userId, BigInt(c.req.valid('param').id));
+    const { unblock } = await bodyOrNone(c, z.object({ unblock: z.boolean().optional() }));
+    await supervision.approveRequest(userId, BigInt(c.req.valid('param').id), unblock);
     return c.json({ ok: true });
   },
 );

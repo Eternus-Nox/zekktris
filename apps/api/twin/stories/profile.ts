@@ -70,6 +70,7 @@ const all: Story = {
 
 const wrong: Story = {
   name: 'profile: with something wrong',
+  alone: 'each program looks at the list of words a few times a minute, unless it has changed it itself',
   async tell({ get, post, patch, town }) {
     const { nick, nora, stan, dan } = town;
     for (const [word, severity] of [['weeds', 'blocked'], ['nettle', 'watch']] as const) await post(stan, '/admin/security/words', { word, severity });
@@ -179,6 +180,7 @@ const TRIES = 'step-up-verify';
 
 const names: Story = {
   name: 'profile: another username',
+  alone: 'each program looks at the list of words a few times a minute, unless it has changed it itself',
   more(world, { nora, bea, otto, mona, timo }) {
     passwords(world);
     for (const [who, days] of [[nora, 91], [bea, 89], [otto, 0.5], [mona, 90], [timo, -1]] as const) change(world, who, { username_changed_at: world.at(-days * DAY + 60_000) });

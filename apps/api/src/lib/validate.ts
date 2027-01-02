@@ -18,6 +18,7 @@ import type { Context, Next, ValidationTargets } from 'hono';
 import { validator } from 'hono/validator';
 import type { ZodSchema, output } from 'zod';
 import { errors } from '../errors';
+import { whyRefused } from '../middleware/bodyLimit';
 
 /** Nobody nests that deep, and the server in Rust reads no deeper. */
 const DEEPEST = 127;
@@ -54,6 +55,15 @@ export function mended(value: unknown, depth = 0): unknown {
   if (depth === DEEPEST) throw errors.badRequest('Malformed JSON in request body');
   if (Array.isArray(value)) return value.map((item) => mended(item, depth + 1));
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key.toWellFormed(), mended(item, depth + 1)]));
+}
+
+/** For a route to which older apps send none: whatever isn't an object counts as
+ *  an empty one. */
+export async function bodyOrNone<S extends ZodSchema>(c: Context, schema: S): Promise<output<S>> {
+  const sent = await c.req.text().then((text) => mended(parseJson(text))).catch(() => null);
+  const why = whyRefused(c);
+  if (why) throw why;
+  return schema.parse(sent !== null && typeof sent === 'object' && !Array.isArray(sent) ? sent : {});
 }
 
 export function validate<T extends keyof ValidationTargets, S extends ZodSchema>(target: T, schema: S) {

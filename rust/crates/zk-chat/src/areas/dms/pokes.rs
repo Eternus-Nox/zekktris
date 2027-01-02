@@ -2,7 +2,7 @@
 //! the DM unread.
 
 use crate::app::App;
-use crate::dms::{audience, mine, must_be_let_write};
+use crate::dms::{audience, is_silent, mine, must_be_let_write};
 use crate::locks::lock;
 use crate::mutes::must_not_be_muted;
 use crate::people::name_of;
@@ -29,12 +29,6 @@ async fn must_be_between_two(db: &Connection, channel: Id, me: Id) -> Result<(),
 
 const OF_ONE: Limit = Limit { name: "poke-user", most: 10, within: Duration::from_secs(60) };
 const TO_ANOTHER: Limit = Limit { name: "poke-target", most: 1, within: Duration::from_secs(10) };
-
-/// They want to hear nothing from there.
-const IS_SILENT: Query = Query {
-    name: "is a channel silent for them",
-    sql: "SELECT 1 FROM notification_overrides WHERE user_id = $1 AND target_type = 'channel' AND target_id = $2 AND level = 'nothing'",
-};
 
 /// One that was sent just now.
 struct Sent {
@@ -89,7 +83,7 @@ pub async fn poke(cx: &Cx, me: Id) -> Answer {
         log!(Warn, "poke history failed", channelId = dm, err = why.to_string());
         false
     });
-    if !db.any(&IS_SILENT, [(&other, Type::INT8), (&dm, Type::INT8)]).await? {
+    if !is_silent(&db, dm, other).await? {
         cx.tasks.run(notify(cx.app(), other, notification(&sent, name)));
     }
     cx.tasks.run(afterwards(cx.app(), sent, has_answered));

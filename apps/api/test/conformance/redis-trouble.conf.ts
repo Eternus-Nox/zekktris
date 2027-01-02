@@ -1,6 +1,7 @@
 /** N: broken messages on the bus, and a Redis that is cut off, hangs or is gone. */
 import { describe, expect, it } from 'vitest';
 import {
+  activity,
   type Client,
   createCast,
   createMessage,
@@ -160,9 +161,9 @@ it('N7 with Redis gone, people on this gateway still hear of each other', async 
   const messageId = await createMessage(dmAE, { authorId: A });
   await world.redis.stop();
 
-  const e = await world.connect(E);
-  await a.event('PRESENCE_UPDATE', { user_id: E, status: 'online' });
-  await a.event('MESSAGE_DELIVERED', (d) => d.message_ids.includes(String(messageId)));
-  e.send({ op: 3, d: { active: false } });
+  const e = await world.connect(E, { active: 'away' });
   await a.event('PRESENCE_UPDATE', { user_id: E, status: 'idle' });
+  await a.event('MESSAGE_DELIVERED', (d) => d.message_ids.includes(String(messageId)));
+  e.send({ op: 3, d: activity(true) });
+  await a.event('PRESENCE_UPDATE', { user_id: E, status: 'online' });
 });

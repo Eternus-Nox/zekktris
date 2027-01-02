@@ -11,7 +11,7 @@ import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { codedError } from '../lib/clientCodes';
 import { validate } from '../lib/validate';
 import { z } from 'zod';
-import { and, desc, eq, gt, isNull } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, lt } from 'drizzle-orm';
 import { db, schema, isUniqueViolation, takenOfAccount } from '../db';
 import { isCurrentlyBanned } from '../services/instanceBans';
 import { errors } from '../errors';
@@ -310,7 +310,7 @@ authRouter.post('/register', validate('json', registerSchema), async (c) => {
     }
 
     const accessToken = await signIn(c, user);
-    log.info('user registered', { userId: user.id.toString(), username: user.username });
+    log.info('user registered', { userId: user.id.toString() });
 
     return c.json(
       {
@@ -1891,7 +1891,8 @@ authRouter.post('/passkey/register/options', requireAuth, requireHumanSession, a
   const existing = await db
     .select({ credentialId: schema.webauthnCredentials.credentialId, transports: schema.webauthnCredentials.transports })
     .from(schema.webauthnCredentials)
-    .where(eq(schema.webauthnCredentials.userId, userId));
+    .where(eq(schema.webauthnCredentials.userId, userId))
+    .orderBy(schema.webauthnCredentials.id);
   const options = registrationOptions(user, existing);
   const challengeId = newChallengeId();
   await challengeStore.put(challengeId, options.challenge);
@@ -2000,11 +2001,22 @@ authRouter.post('/passkey/login/verify', validate('json', passkeyLoginVerifySche
     throw errors.invalidCredentials();
   }
 
-  // Bump the replay counter + last-used stamp.
-  await db
+  // Bump the replay counter + last-used stamp, if nobody has done that since it
+  // was read, or taken the passkey away.
+  const [used] = await db
     .update(schema.webauthnCredentials)
     .set({ counter, lastUsedAt: new Date() })
-    .where(eq(schema.webauthnCredentials.id, cred.id));
+    .where(
+      and(
+        eq(schema.webauthnCredentials.id, cred.id),
+        counter > 0 ? lt(schema.webauthnCredentials.counter, counter) : eq(schema.webauthnCredentials.counter, 0),
+      ),
+    )
+    .returning({ id: schema.webauthnCredentials.id });
+  if (!used) {
+    log.info('passkey login refused', { reason: 'used or taken away at the same moment' });
+    throw errors.invalidCredentials();
+  }
 
   // Use isCurrentlyBanned (not raw bannedAt) so an EXPIRED timed ban doesn't
   // wrongly block passkey login — matches /login + /quick-login/redeem.
@@ -2027,7 +2039,7 @@ authRouter.get('/passkey', requireAuth, requireHumanSession, async (c) => {
     })
     .from(schema.webauthnCredentials)
     .where(eq(schema.webauthnCredentials.userId, userId))
-    .orderBy(desc(schema.webauthnCredentials.createdAt));
+    .orderBy(desc(schema.webauthnCredentials.createdAt), desc(schema.webauthnCredentials.id));
   const [user] = await db
     .select({ totpEnabled: schema.users.totpEnabled })
     .from(schema.users)
@@ -2051,6 +2063,7 @@ authRouter.get('/passkey', requireAuth, requireHumanSession, async (c) => {
 authRouter.delete(
   '/passkey/:id',
   requireAuth,
+  requireHumanSession,
   validate('param', z.object({ id: snowflakeSchema })),
   validate('json', z.object({ currentPassword: z.string().min(1).max(1024) })),
   async (c) => {

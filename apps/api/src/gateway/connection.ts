@@ -29,10 +29,10 @@ import {
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_GRACE_MS,
   IDENTIFY_TIMEOUT_MS,
-  PRESENCE_UPDATE_MIN_INTERVAL_MS,
   helloFrame,
   heartbeatAckFrame,
 } from './types';
+import { type Activity, isLess } from './activity';
 import { ResumeBuffer, withSeq } from './resume';
 import { OUTBOUND_BUFFER_CAP_BYTES } from './frameBudget';
 import { randomId } from '../lib/ids';
@@ -114,13 +114,12 @@ export class Connection {
   guildToChannels = new Map<bigint, Set<bigint>>();
 
   /**
-   * This device's activity as its client reports it (IDENTIFY/RESUME
-   * `presence`, op 3 PRESENCE_UPDATE): true while the person is using the
-   * device. A client that never reports stays true — a legacy connection
-   * counts as active, exactly the old "connected = online". Read by the
-   * presence recompute (gateway/presence.ts) through the registry.
+   * What is done with this device, as far as it counts: its client says it
+   * (IDENTIFY/RESUME `presence`, op 3 PRESENCE_UPDATE), and less than before
+   * counts only after a while. A client that says nothing counts as in use.
+   * Read by the presence recompute (gateway/presence.ts) through the registry.
    */
-  presenceActive = true;
+  activity: Activity = 'active';
   /** This client reports its device's activity (presence in IDENTIFY/RESUME
    *  or an op 3) — an updated client. Legacy clients never do; they count as
    *  active, except that a pre-update client's automatic away marks the
@@ -135,11 +134,8 @@ export class Connection {
    *  same running app, not a new session. */
   resumeAttempted = false;
 
-  /** When an op-3 change was last applied (rate limit), and the latest value
-   *  that arrived too soon, applied when the window reopens. */
-  private presenceAppliedAt = 0;
-  private presencePending: boolean | null = null;
-  private presenceTimer?: ReturnType<typeof setTimeout>;
+  /** The client says less than what counts, and when that will. */
+  private less: { activity: Activity; at: number; timer: ReturnType<typeof setTimeout> } | null = null;
 
   /**
    * Last frame sequence number sent on this connection. Bumped on every
@@ -296,7 +292,7 @@ export class Connection {
     this.resumeBuffer = prev.resumeBuffer;
     // The device is the same one; the RESUME handler overrides this when the
     // client sent its current activity.
-    this.presenceActive = prev.presenceActive;
+    this.activity = prev.less?.activity ?? prev.activity;
     this.reportsActivity = prev.reportsActivity;
     if (this.identifyTimer) {
       clearTimeout(this.identifyTimer);
@@ -323,41 +319,32 @@ export class Connection {
   }
 
   /**
-   * Apply an op-3 activity report. A value equal to the current one is
-   * ignored. Changes are applied at most once per
-   * PRESENCE_UPDATE_MIN_INTERVAL_MS: one arriving sooner is held and applied
-   * when the window reopens, and further ones in the meantime just replace it
-   * (latest wins) — a flapping client costs one recompute per window and its
-   * final state is never lost. Never closes the socket. `onChange` runs after
-   * each applied change (the caller recomputes the user's presence).
+   * The client says what is done with its device (op 3). More than before
+   * counts at once, less only once it has lasted for `waitMs`: a client that
+   * flaps costs next to nothing, and its last word is never lost. `onChange`
+   * runs after each change that counts (the caller recomputes the user's
+   * presence).
    */
-  reportPresenceActivity(active: boolean, onChange: () => void): void {
-    if (this.closed) return;
-    if (this.presenceTimer) {
-      this.presencePending = active;
-      return;
-    }
-    if (active === this.presenceActive) return;
-    const wait = this.presenceAppliedAt + PRESENCE_UPDATE_MIN_INTERVAL_MS - Date.now();
-    if (wait <= 0) {
-      this.applyPresenceActivity(active, onChange);
-      return;
-    }
-    this.presencePending = active;
-    this.presenceTimer = setTimeout(() => {
-      this.presenceTimer = undefined;
-      const next = this.presencePending;
-      this.presencePending = null;
-      if (next === null || this.closed || next === this.presenceActive) return;
-      this.applyPresenceActivity(next, onChange);
-    }, wait);
-    (this.presenceTimer as { unref?: () => void }).unref?.();
+  reportActivity(activity: Activity, waitMs: number, onChange: () => void): void {
+    if (this.closed || this.less?.activity === activity) return;
+    if (this.less) clearTimeout(this.less.timer);
+    this.less = null;
+    if (activity === this.activity) return;
+    const apply = () => {
+      this.less = null;
+      if (this.closed) return; // for one that has closed see PresenceEngine.countOn
+      this.activity = activity;
+      onChange();
+    };
+    if (!isLess(activity, this.activity)) return apply();
+    const timer = setTimeout(apply, waitMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.less = { activity, at: Date.now() + waitMs, timer };
   }
 
-  private applyPresenceActivity(active: boolean, onChange: () => void): void {
-    this.presenceActive = active;
-    this.presenceAppliedAt = Date.now();
-    onChange();
+  /** For how long this device still counts as it does, once it has closed. */
+  countsFor(waitMs: number): number {
+    return this.less ? Math.max(0, Math.min(waitMs, this.less.at - Date.now())) : waitMs;
   }
 
   // ── Membership-snapshot mutators ─────────────────────────────────────────
@@ -614,7 +601,7 @@ export class Connection {
   private clearTimers(): void {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.identifyTimer) clearTimeout(this.identifyTimer);
-    if (this.presenceTimer) clearTimeout(this.presenceTimer);
+    if (this.less) clearTimeout(this.less.timer);
   }
 
   private runCleanup(): void {

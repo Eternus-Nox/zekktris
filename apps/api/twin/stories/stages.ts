@@ -16,8 +16,8 @@ const on = ({ post, patch, delete: remove }: Twin, stage: string) => ({
 const everywhere: Story = {
   name: 'stage: everyone does everything',
   async tell(twin) {
-    const { olga, nick, kid, mute, pete, bob, channels, dms, thread, garden } = twin.town;
-    const people = [null, ...everyone(twin.town).filter((who) => who !== bob)];
+    const { olga, nick, kid, mute, pete, channels, dms, thread, garden } = twin.town;
+    const people = [null, ...everyone(twin.town)];
     const stage = on(twin, channels.stage);
     for (const who of people) await stage.join(who);
     for (const who of people) await stage.hand(who);

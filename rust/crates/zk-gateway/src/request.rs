@@ -1,6 +1,7 @@
 //! What a client asks for in a frame.
 
 use zk_core::json::{self, boolean, number, string};
+use zk_core::status::Activity;
 use serde_json::value::RawValue;
 
 #[derive(Debug, PartialEq)]
@@ -10,15 +11,15 @@ pub enum Request {
     Identify(Identify),
     /// `None`: something it needs is missing.
     Resume(Option<Resume>),
-    /// Whether the device is in use. `None`: it said something else.
-    Activity(Option<bool>),
+    /// What is done with the device. `None`: it said something else.
+    Activity(Option<Activity>),
 }
 
 /// A field that is missing or of another type is `None`.
 #[derive(Debug, PartialEq)]
 pub struct Identify {
     pub token: Option<String>,
-    pub active: Option<bool>,
+    pub activity: Option<Activity>,
     /// "web", "ios" or "android" from today's apps.
     pub device: Option<String>,
 }
@@ -30,7 +31,7 @@ pub struct Resume {
     pub session: String,
     /// The number of the last event the client has.
     pub seen: u64,
-    pub active: Option<bool>,
+    pub activity: Option<Activity>,
 }
 
 /// Read a frame. On refusal, what to say as the connection closes (4000).
@@ -46,11 +47,11 @@ pub fn parse(data: &[u8]) -> Result<Request, String> {
             let device = inside(d, "properties").and_then(|p| inside(Some(p), "device"));
             Request::Identify(Identify {
                 token: inside(d, "token").and_then(string).filter(|t| !t.is_empty()),
-                active: active(d),
+                activity: activity(inside(d, "presence")),
                 device: device.and_then(string),
             })
         }
-        3.0 => Request::Activity(inside(d, "active").and_then(boolean)),
+        3.0 => Request::Activity(activity(d)),
         4.0 => {
             let token = inside(d, "token").and_then(string).filter(|t| !t.is_empty());
             let session = inside(d, "session_id").and_then(string);
@@ -59,7 +60,7 @@ pub fn parse(data: &[u8]) -> Result<Request, String> {
                 (Some(token), Some(session), Some(seq)) => {
                     // A number that can't have come from here is one too high.
                     let seen = seen(seq).unwrap_or(u64::MAX);
-                    Some(Resume { token, session, seen, active: active(d) })
+                    Some(Resume { token, session, seen, activity: activity(inside(d, "presence")) })
                 }
                 _ => None,
             })
@@ -72,9 +73,16 @@ fn inside<'a>(object: Option<&'a RawValue>, name: &str) -> Option<&'a RawValue> 
     json::fields(object?.get(), [name])?[0]
 }
 
-/// `presence` counts only as an object with a boolean `active`.
-fn active(d: Option<&RawValue>) -> Option<bool> {
-    inside(inside(d, "presence"), "active").and_then(boolean)
+/// Counts only as an object with a boolean `active`. Apps from before January
+/// 2027 don't say `away`: what they call not active is mostly a phone in a
+/// pocket.
+fn activity(d: Option<&RawValue>) -> Option<Activity> {
+    let says = |name| inside(d, name).and_then(boolean);
+    Some(match says("active")? {
+        true => Activity::InUse,
+        false if says("away") == Some(true) => Activity::Away,
+        false => Activity::Absent,
+    })
 }
 
 /// A sequence number. Fractions are cut, as no event lies between two.
@@ -98,20 +106,30 @@ mod tests {
         }
         assert_eq!(
             ok(r#"{"d":{"token":"a.b.c","properties":{"os":"mac","browser":"chrome","device":"web"},"presence":{"active":false}},"op":2}"#),
-            Request::Identify(Identify { token: Some("a.b.c".into()), active: Some(false), device: Some("web".into()) })
+            Request::Identify(Identify { token: Some("a.b.c".into()), activity: Some(Activity::Absent), device: Some("web".into()) })
         );
         assert_eq!(
             ok(r#"{"op":4,"d":{"token":"t","session_id":"s","seq":8,"presence":{"active":true}}}"#),
-            Request::Resume(Some(Resume { token: "t".into(), session: "s".into(), seen: 8, active: Some(true) }))
+            Request::Resume(Some(Resume { token: "t".into(), session: "s".into(), seen: 8, activity: Some(Activity::InUse) }))
         );
-        assert_eq!(ok(r#"{"op":3,"d":{"active":true}}"#), Request::Activity(Some(true)));
+        for (d, activity) in [
+            (r#"{"active":true}"#, Some(Activity::InUse)),
+            (r#"{"active":true,"away":true}"#, Some(Activity::InUse)),
+            (r#"{"active":false,"away":true}"#, Some(Activity::Away)),
+            (r#"{"active":false,"away":false}"#, Some(Activity::Absent)),
+            (r#"{"active":false,"away":1}"#, Some(Activity::Absent)),
+            (r#"{"active":false}"#, Some(Activity::Absent)),
+            (r#"{"away":true}"#, None),
+        ] {
+            assert_eq!(ok(&format!(r#"{{"op":3,"d":{d}}}"#)), Request::Activity(activity), "{d}");
+        }
     }
 
     #[test]
     fn a_presence_of_another_shape_is_none() {
         for p in ["null", "1", "\"x\"", "[true]", "{}", r#"{"active":1}"#, r#"{"active":"true"}"#] {
             let Request::Identify(i) = ok(&format!(r#"{{"op":2,"d":{{"token":"t","presence":{p}}}}}"#)) else { panic!() };
-            assert_eq!((i.token.as_deref(), i.active), (Some("t"), None), "{p}");
+            assert_eq!((i.token.as_deref(), i.activity), (Some("t"), None), "{p}");
         }
     }
 

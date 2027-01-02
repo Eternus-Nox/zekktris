@@ -530,9 +530,10 @@ function reconcileCategoryVisibility(
   }
 
   // (1) Orphan-child rescue: always applies. A child without its
-  // header would just look broken regardless of admin status.
+  // header would just look broken regardless of admin status. Not for a
+  // category, or a thread's channel, that was deleted: nobody sees those.
   for (const parentId of categoriesWithVisibleChild) {
-    if (!viewable.has(parentId)) viewable.add(parentId);
+    if (categoryIds.has(parentId)) viewable.add(parentId);
   }
 
   // (2) Empty-category prune: skipped for MANAGE_CHANNELS holders so

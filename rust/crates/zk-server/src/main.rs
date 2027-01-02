@@ -10,11 +10,15 @@
 extern crate zk_core;
 
 mod areas;
+mod checks;
+mod jobs;
+mod operator;
 mod start;
+mod watch;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
-    std::process::exit(start::run());
+    std::process::exit(start::run(std::env::args().skip(1).collect()));
 }

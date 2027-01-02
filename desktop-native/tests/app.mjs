@@ -1,10 +1,11 @@
 // The app, driven by a script: `const app = start()`. On the Mac it is the one from tests/build.sh, on Windows the one from
 // `cargo build --features stand-in`.
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 export const WINDOWS = process.platform === 'win32';
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
@@ -47,6 +48,13 @@ export function screen(name) {
   const file = `${process.env.ZK_SEEN}/${name.replace(/[^a-z0-9]+/gi, '-').slice(0, 60)}.png`;
   execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('screen.ps1'), file]);
 }
+
+/** Somebody on Windows who looks at the screen and uses its mouse: see hand.ps1. The servers here go on meanwhile. */
+export const hand = (...what) =>
+  promisify(execFile)('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('hand.ps1'), ...what.map(String)]).then(
+    ({ stdout }) => stdout.trim(),
+    (error) => { throw new Error(`nobody could ${what.join(' ')}: ${error.stdout} ${error.stderr}`); },
+  );
 
 export const start = (...given) => startAt(PROGRAM, given);
 

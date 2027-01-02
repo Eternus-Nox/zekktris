@@ -111,11 +111,13 @@ impl Cx {
         let parts = Parts::new(&boundary(&kind).ok_or_else(malformed)?);
         // It can be on its way for minutes.
         self.give_up_turn();
-        let _theirs = match self.signed_in.get() {
+        let _theirs = match self.caller.get() {
             Some(me) => Some(self.forms.now(me.who).ok_or_else(|| too_often(UNTIL_ANOTHER))?),
             None => None,
         };
-        timeout(PATIENCE, self.read(parts, most, is_asked_for)).await.unwrap_or_else(|_| Err(malformed()))
+        let form = timeout(PATIENCE, self.read(parts, most, is_asked_for)).await.unwrap_or_else(|_| Err(malformed()))?;
+        self.must_still_be_theirs().await?;
+        Ok(form)
     }
 
     async fn read(&self, mut parts: Parts, most: u64, is_asked_for: fn(&str) -> bool) -> Result<Form, Refusal> {

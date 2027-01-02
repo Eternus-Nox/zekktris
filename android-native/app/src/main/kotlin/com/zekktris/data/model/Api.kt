@@ -5,7 +5,11 @@ import kotlinx.serialization.Serializable
 // Response envelopes — every list/single endpoint returns a single-key object.
 @Serializable data class GuildsWrap(val guilds: List<Guild> = emptyList())
 @Serializable data class GuildWrap(val guild: Guild)
-@Serializable data class ChannelsWrap(val channels: List<Channel> = emptyList())
+@Serializable data class ChannelsWrap(
+    val channels: List<Channel> = emptyList(),
+    /** What the one who asked may do in this server as a whole. Not from an older server. */
+    val permissions: String? = null,
+)
 @Serializable data class ChannelWrap(val channel: Channel)
 @Serializable data class ThreadsWrap(val threads: List<Channel> = emptyList())
 @Serializable data class ForumPostResult(val post: Channel, val message: Message)
@@ -217,6 +221,11 @@ data class FamilyUser(
     val username: String? = null,
     val displayName: String? = null,
     val avatarUrl: String? = null,
+    /** Of a child I watch over: the other guardians, and who asks to be one. */
+    val guardians: List<FamilyUser> = emptyList(),
+    val askingGuardians: List<FamilyUser> = emptyList(),
+    /** The two agree, and a guardian the child has already still has to. */
+    val waitsForGuardian: Boolean = false,
 ) {
     val name: String get() = displayName ?: username ?: "Unknown"
 }

@@ -11,6 +11,12 @@ pub async fn lock(db: &Connection, what: &str, of: Id) -> Result<(), Failed> {
     db.run(&LOCK, [(&format!("{what}:{of}"), Type::TEXT)]).await
 }
 
+/// Before somebody gets into a server, is banned from it, or is kept out of it
+/// by a guardian. Whoever comes last wins.
+pub async fn lock_membership(db: &Connection, guild: Id, who: Id) -> Result<(), Failed> {
+    lock(db, &format!("member:{guild}"), who).await
+}
+
 const LOCK_TWO: Query = Query { name: "lock for somebody in a channel", sql: "SELECT pg_advisory_xact_lock($1, $2)" };
 
 /// For somebody who writes into a channel. Of both ids only the lower half fits

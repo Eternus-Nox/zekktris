@@ -3,11 +3,11 @@
 //   node --test tests/around.mjs
 // `ZK_SEEN` is a folder for the pictures, for whoever wants to look at them.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WINDOWS, logged, screen, settings, until, wait, written } from './app.mjs';
+import { WINDOWS, hand, logged, screen, settings, until, wait, written } from './app.mjs';
 import { app, at, home, html, powershell, scratch } from './made-up.mjs';
 
 const pictures = process.env.ZK_SEEN ?? scratch;
@@ -23,6 +23,22 @@ async function barColour(app) {
     $dot = New-Object Drawing.Bitmap 1, 1
     [Drawing.Graphics]::FromImage($dot).CopyFromScreen(${Math.round(x + width / 2)}, ${y + 12}, 0, 0, $dot.Size)
     '#{0:x6}' -f ($dot.GetPixel(0, 0).ToArgb() -band 0xffffff)`);
+}
+
+/** Everything in this folder, by hand from its window onto the page. */
+async function dragOutOf(folder, app) {
+  execFile('explorer.exe', [folder]);
+  await hand('find', 'CabinetWClass', '^a(.txt)?$');
+  const itsWindow = `$shell = (New-Object -ComObject Shell.Application).Windows() | Where-Object { $_.Document.Folder.Title -eq '${basename(folder)}' }`;
+  // Beside the app's own one, and with everything in it chosen.
+  powershell(`${itsWindow}
+    $shell.Left = 500; $shell.Top = 0; $shell.Width = 500; $shell.Height = 500
+    $shell.Document.Folder.Items() | ForEach-Object { $shell.Document.SelectItem($_, 1) }`);
+  await app.look();
+  screen('before the drag');
+  console.log(await hand('drag', 'CabinetWClass', '^a(.txt)?$', 240, 250));
+  await until('the page to notice', () => app.js('heard.length > 1'));
+  powershell(`${itsWindow}; $shell.Quit()`);
 }
 
 /** Puts a picture on the clipboard, as another program does. */
@@ -270,10 +286,12 @@ app('two files that come at once are asked for one after the other, and after a 
   assert.equal(new Set(await app.js('window.over')).size, 2);
 });
 
-onAMac('files that somebody drops on the page reach it, and open nothing else', async (app) => {
-  const files = ['a.txt', 'b.txt'].map((name) => join(scratch, name));
+app('files that somebody drops on the page reach it, and open nothing else', async (app) => {
+  const folder = join(scratch, 'things');
+  mkdirSync(folder);
+  const files = ['a.txt', 'b.txt'].map((name) => join(folder, name));
   for (const file of files) writeFileSync(file, `this is ${basename(file)}`);
-  await app.size(600, 400);
+  await app.size(480, 400);
   await app.js(`void (() => {
     window.heard = [];
     document.body.style.height = '100vh';
@@ -284,6 +302,7 @@ onAMac('files that somebody drops on the page reach it, and open nothing else', 
     });
   })()`);
   const drop = async () => {
+    if (WINDOWS) return dragOutOf(folder, app);
     await app.drag(files);
     await until('the page to notice', async () => (await app.drag(files), app.js('heard.length > 1')));
     await app.do('let go');
@@ -294,7 +313,7 @@ onAMac('files that somebody drops on the page reach it, and open nothing else', 
   await until('both files', () => app.js('heard.length >= 3 && heard.at(-1) !== "over"'));
   assert.deepEqual(await app.js(`heard.filter((it) => it !== 'over')`), ['this is a.txt', 'this is b.txt']);
   assert.equal(await app.js('location.pathname'), '/');
-});
+}, { of: { windowBounds: { x: 0, y: 0, width: 480, height: 400 } } });
 
 app('the log says what happened, and names nobody', async (app) => {
   await app.js(`void (document.title = 'Sam wrote to you')`);
@@ -304,7 +323,8 @@ app('the log says what happened, and names nobody', async (app) => {
   home.pages['/'] = (_, answer) => answer.writeHead(503).end();
   await app.computer('locked');
   await app.js('location.reload()');
-  await app.js('zekktris.openServerPicker()');
+  // Where the website was there may be a page that says what is wrong, and that has no button for it.
+  await app.choose(`Change server… (127.0.0.1:${home.port})`);
   await until('the server window', () => app.servers(`!!document.getElementById('log')`));
   if (process.env.ZK_SEEN && !WINDOWS) await app.picture(join(pictures, 'servers.tiff'), 'servers');
   await app.servers(`document.getElementById('log').click()`);

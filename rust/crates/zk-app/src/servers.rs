@@ -20,6 +20,8 @@ use zk_core::db::{Connection, Failed, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
+pub const LONGEST_DESCRIPTION: usize = 1024;
+
 row! {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -278,6 +280,15 @@ pub async fn left(app: &Arc<App>, db: &Connection, guild: Id, who: Id) -> Result
     // Whatever became of that.
     went(app, guild, who);
     out
+}
+
+/// Each of them, whatever became of the others.
+pub async fn all_left(app: &Arc<App>, db: &Connection, guild: Id, gone: &[Id]) -> Result<(), Failed> {
+    let mut told = Ok(());
+    for who in gone {
+        told = told.and(left(app, db, guild, *who).await);
+    }
+    told
 }
 
 row! {

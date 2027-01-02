@@ -2,12 +2,15 @@ package com.zekktris.voice
 
 import android.content.Context
 import android.media.AudioManager
+import android.widget.Toast
 import io.livekit.android.LiveKit
 import io.livekit.android.LiveKitOverrides
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
+import io.livekit.android.room.participant.LocalParticipant
+import io.livekit.android.room.track.LocalTrackPublication
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
@@ -108,6 +111,24 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
             runCatching { r.localParticipant.setMicrophoneEnabled(open) }
             _muted.value = !open
         }
+    }
+
+    /** Switches off again what a media server has switched on. LiveKit obeys it, but
+     *  nobody except us may do that, and no honest server does. Under the lock, what
+     *  the screen says is what we last told LiveKit. */
+    private suspend fun keepOff(source: Track.Source) {
+        val (lock, isOn) = when (source) {
+            Track.Source.MICROPHONE -> micLock to { !_muted.value }
+            Track.Source.CAMERA -> camLock to { _cameraOn.value }
+            else -> return
+        }
+        lock.withLock {
+            val publication = room?.localParticipant?.getTrackPublication(source) as? LocalTrackPublication ?: return
+            if (isOn() || publication.muted) return
+            publication.muted = true
+        }
+        val what = if (source == Track.Source.CAMERA) "camera" else "microphone"
+        Toast.makeText(appContext, "The call server tried to switch on your $what. It stays off.", Toast.LENGTH_LONG).show()
     }
 
     private var room: Room? = null
@@ -427,7 +448,10 @@ class VoiceManager(private val appContext: Context, private val scope: Coroutine
             // frozen on their last frame forever — and camera-back-on had no
             // event to re-add it either. Re-sync drops/restores the tile.
             is RoomEvent.TrackMuted -> if (ev.publication.kind == Track.Kind.VIDEO) syncRemoteTracks()
-            is RoomEvent.TrackUnmuted -> if (ev.publication.kind == Track.Kind.VIDEO) syncRemoteTracks()
+            is RoomEvent.TrackUnmuted -> {
+                if (ev.publication.kind == Track.Kind.VIDEO) syncRemoteTracks()
+                if (ev.participant is LocalParticipant) scope.launch { keepOff(ev.publication.source) }
+            }
             is RoomEvent.ParticipantDisconnected ->
                 ev.participant.identity?.value?.let { uid ->
                     _remoteVideo.value = _remoteVideo.value - uid

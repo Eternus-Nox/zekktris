@@ -1,39 +1,41 @@
 /**
- * Multi-device presence
- * ---------------------
- * A user's EFFECTIVE status (`users.status`, what everyone sees) is derived,
- * never written by a device directly. Inputs:
+ * Who is online
+ * -------------
+ * `users.status` is what everyone sees. No device writes it, it follows from
  *
- *   - chosen status (`users.chosen_status`): what the user picked — online,
- *     idle ("Away"), dnd or invisible. Only PATCH /users/@me {status} sets
- *     it. One exception: an 'idle' PATCHed WITHOUT the `statusSource:
- *     'manual'` marker (`users.chosen_status_auto`; routes/users.ts says
- *     which ones count) is a pre-update client's AUTOMATIC away, which
- *     really says "this old device is not in use" — see below.
- *   - every live gateway connection's activity (Connection.presenceActive),
- *     reported by its client in IDENTIFY/RESUME and op 3 PRESENCE_UPDATE. A
- *     connection that never reports counts as active (legacy clients).
+ *   - what the person picked (`users.chosen_status`): online, idle ("Away"),
+ *     dnd or invisible. Only PATCH /users/@me {status} sets it. One exception:
+ *     an 'idle' PATCHed WITHOUT the `statusSource: 'manual'` marker
+ *     (`users.chosen_status_auto`; routes/users.ts says which ones count) is a
+ *     pre-update client's AUTOMATIC away, which really says "this old device
+ *     is not in use" — see below.
+ *   - what each connected device says is done with it (Connection.activity,
+ *     from IDENTIFY, RESUME and op 3): it is in use; it is away, which means
+ *     on the screen, but untouched for some minutes; or absent, an app in the
+ *     background or on a locked phone. A client that says nothing counts as in
+ *     use (apps from before October 2026).
  *
- * Rule (effectiveStatus below): no live connection anywhere → 'offline'
- * ('invisible' stays 'invisible'); chosen invisible / dnd / idle → that;
- * chosen online → 'online' if ANY live connection is active, else 'idle'.
- * So the dot follows the device actually in use: the phone in hand reads
- * online while the Mac sits idle, and once nothing is in use it reads idle —
- * Zekktris is still open somewhere, nobody is using it.
+ * Rule (effectiveStatus below): no device in use or away → 'offline', whatever
+ * was picked ('invisible' stays 'invisible'); picked online → 'online' if one
+ * is in use, else 'idle'; any other pick → that. Being connected alone counts
+ * for nothing: a phone in a pocket is, for hours.
+ *
+ * Less counts only after the close grace (ten seconds): so long a device that
+ * has closed, or says that it is used less, counts as it was. Whoever looks at
+ * another app for a moment or reloads the page hasn't gone. More counts at once.
  *
  * A pre-update client's automatic away: while it stands, connections of
  * pre-update clients that could have set it (old iOS, the old desktop app —
- * lib/legacyClients.ts) count as NOT in use, and the status follows the other
+ * lib/legacyClients.ts) count as away, and the status follows the other
  * devices — updated ones, which report their activity, and old ones that
- * never set Away by themselves: 'online' while one is in use, else 'idle',
- * 'offline' with nothing connected. The chosen status underneath
- * stays 'idle' for the old app — it reads its own `status` as its pick and,
- * told 'online', would PATCH Away again — while updated clients are shown
- * the pick as 'online' (lib/dto.ts shownChosenStatus): the user picked
- * nothing. recomputeNow lists when it ends; any status PATCH but an updated
- * picker's Online also replaces it, e.g. the old app's own return to
- * 'online' when it is touched again. An Away picked in an old iOS build's
- * own picker looks the same and is read the same way.
+ * never set Away by themselves. The chosen status underneath stays 'idle' for
+ * the old app — it reads its own `status` as its pick and, told 'online',
+ * would PATCH Away again — while updated clients are shown the pick as
+ * 'online' (lib/dto.ts shownChosenStatus): the user picked nothing. decide()
+ * lists when it ends; any status PATCH but an updated picker's Online also
+ * replaces it, e.g. the old app's own return to 'online' when it is touched
+ * again. An Away picked in an old iOS build's own picker looks the same and is
+ * read the same way.
  *
  * recompute() is the ONE runtime writer of users.status (the other is the
  * boot reset, resetPresenceOnBoot). It is serialized per user within a
@@ -48,32 +50,23 @@
  * taken after it, and rewritten if that disagrees: the last writer always
  * checks inputs at least as new as everyone else's, so replicas converge.
  *
- * Full-disconnect grace: when a user's last socket on a replica closes, that
- * replica HOLDS the device as connected until the voice-eviction grace ends,
- * so the offline flip keeps today's timing. For the first few seconds (the
- * close grace) the held device still counts with its last activity, so a
- * reconnect blip doesn't flap anyone's dot; after that it is SETTLED: it
- * still keeps the user from reading offline, but its activity only counts
- * when nothing else is connected anywhere — a phone that left while the Mac
- * sits idle on another replica reads idle after the close grace, not online
- * for the whole voice grace.
+ * Someone whose last device has closed may still be in a call, which runs over
+ * LiveKit. Until that is decided (the voice-eviction grace) their entry in
+ * Redis says so (`h`); for the status they have gone after the close grace.
  *
  * Multi-replica (REDIS_URL): a replica only sees its own sockets, so each one
- * publishes its per-user summary into a Redis hash —
- * `zekktris:presence:u:<userId>`, field = this replica's cluster instance id,
- * value = {l: live, a: active, t: timestamp, + h/ha for a held device, r/hr
- * for devices in use that still count during an automatic away, g for old
- * clients that may have set one, counting one still in its resume window} —
- * on every
+ * publishes its counts into a Redis hash — `zekktris:presence:u:<userId>`,
+ * field = this replica's cluster instance id, value = Tally below — on every
  * recompute and from a heartbeat, and recompute sums the fields that aren't
- * stale. A dead
- * replica's fields go stale; the leader's sweep recomputes users carrying a
- * stale field (or no field with a live connection) so they don't stay stuck
- * online. A replica that stops gracefully deletes its fields, bar a {l: 0, g}
- * field for pre-update clients still reconnecting (withdraw). Every Redis
- * failure degrades to this replica's own view — exactly the pre-cluster
+ * stale. A dead replica's fields go stale; the leader's sweep recomputes users
+ * carrying a stale field (or no device in use or away in any) so they don't
+ * stay stuck online. A replica that stops gracefully deletes its fields, bar a
+ * {l: 0, g} field for pre-update clients still reconnecting (withdraw). Every
+ * Redis failure degrades to this replica's own view — exactly the pre-cluster
  * behaviour — rather than failing the gateway path. Without REDIS_URL all of
  * this is skipped and the registry is the whole truth.
+ *
+ * The Rust server goes by the same rules (rust/crates/zk-core/src/status.rs).
  */
 
 import { and, asc, eq, gt, inArray } from 'drizzle-orm';
@@ -85,6 +78,7 @@ import { runBounded } from '../lib/concurrency';
 import { shownChosenStatus } from '../lib/dto';
 import { Redis } from '../lib/redis';
 import { listAcceptedFriendIds } from '../services/relationships';
+import type { Activity } from './activity';
 import * as dispatch from './dispatch';
 import { registry } from './registry';
 import { RESUME_WINDOW_MS } from './resume';
@@ -93,10 +87,15 @@ export type ChosenStatus = 'online' | 'idle' | 'dnd' | 'invisible';
 export type EffectiveStatus = ChosenStatus | 'offline';
 
 export interface PresenceSummary {
-  /** Live (non-detached) connections. */
+  /** Live (non-detached) connections, and those that closed just now. */
   live: number;
-  /** Of those, how many report their device in use. */
+  /** Of those, how many are in use. */
   active: number;
+  /** Of those, how many are on a screen, but untouched. Absent = 0. */
+  away?: number;
+  /** Of the live ones, how many have closed and only wait for what becomes of
+   *  a call. Absent = 0. */
+  held?: number;
   /** Of the active ones, how many still count while a pre-update client's
    *  automatic away stands: updated clients (they report their activity)
    *  and pre-update ones that never set Away by themselves. Absent = 0. */
@@ -119,9 +118,97 @@ export interface PresenceSource {
 /** The pure rule. See the module comment. */
 export function effectiveStatus(chosen: ChosenStatus, summary: PresenceSummary): EffectiveStatus {
   if (chosen === 'invisible') return 'invisible';
-  if (summary.live === 0) return 'offline';
+  if (summary.active === 0 && !summary.away) return 'offline';
   if (chosen === 'online') return summary.active > 0 ? 'online' : 'idle';
   return chosen;
+}
+
+/** The three columns of `users`. */
+export interface PresenceRow {
+  status: EffectiveStatus;
+  chosenStatus: ChosenStatus;
+  chosenStatusAuto: boolean;
+}
+
+/** Why a status is worked out again, as far as the rules care. */
+export interface PresenceOccasion {
+  /** See RecomputeOptions. */
+  afterServerLoss: boolean;
+  recheck: boolean;
+  /** A pre-update client that may have set an automatic away has started a new
+   *  session, now or while Redis was failing. */
+  newLegacySession: boolean;
+  /** The boot grace is over (PresenceEngine.bootGraceMs). */
+  settledIn: boolean;
+}
+
+/**
+ * What the row becomes, and whether to look again later.
+ *
+ * A pre-update client's AUTOMATIC away (chosen 'idle' from a PATCH without the
+ * manual marker — users.chosenStatusAuto) says its device is not in use, not
+ * that the user picked Away: while it stands, the status follows the other
+ * devices alone (`reported`), connections of pre-update apps that could have
+ * set it counting as away. So an old phone left open and untouched can't hold
+ * the user Away while they type on the Mac, nor leave them online once the Mac
+ * goes idle too. A picked Away stays.
+ *
+ * It ends (chosen back to 'online', in the same write) when:
+ *   - nothing is left: no device at all, and no old app that may be about to
+ *     reconnect — one killed while auto-idle can't un-idle itself; this
+ *     includes an automatic idle PATCHed while nothing is connected (an old
+ *     app whose socket was down). Not when a server went away
+ *     (afterServerLoss): the old app is only reconnecting;
+ *   - no such pre-update device is about (not even reconnecting) while
+ *     another device is in use, so the old app reads Online when it's opened
+ *     again — not after a server went away, nor in this process's first
+ *     bootGraceMs: the old apps may still be reconnecting. With nothing else
+ *     in use it stands: an old app whose network dropped for a while comes
+ *     back still auto-idle. Only the re-check after a server went away
+ *     (`recheck`), once the old apps have had their window to reconnect, ends
+ *     it then too;
+ *   - such a pre-update app starts a new session (IDENTIFY, not after a
+ *     refused RESUME on the same socket): launched again, it doesn't know it
+ *     was auto-idle (that lived in its memory) and, used, would otherwise
+ *     never count — even if its last socket is still in its resume window.
+ * Never on a partial view (Redis failing): another replica's old device may be
+ * missing from it, and the end can't be undone — a new session seen then still
+ * ends it on the next full view (`remember`).
+ */
+export function decide(
+  row: PresenceRow,
+  all: PresenceSummary,
+  o: PresenceOccasion,
+): { row: PresenceRow; cameOrWent: boolean; lookAgain: boolean; remember: boolean } {
+  const reported = all.reported ?? 0;
+  const noOldApp = !all.legacy;
+  const autoIdle = row.chosenStatus === 'idle' && row.chosenStatusAuto;
+  const nothingLeft = all.live === (all.held ?? 0) && noOldApp && !o.afterServerLoss;
+  const onlyNewApps =
+    noOldApp && (reported > 0 || o.recheck) && !o.afterServerLoss && o.settledIn;
+  const over = autoIdle && !all.partial && (nothingLeft || onlyNewApps || o.newLegacySession);
+  const chosenStatus = over ? 'online' : row.chosenStatus;
+  const status =
+    autoIdle && !over
+      ? effectiveStatus('online', {
+          ...all,
+          active: reported,
+          away: (all.away ?? 0) + all.active - reported,
+        })
+      : effectiveStatus(chosenStatus, all);
+  return {
+    row: { status, chosenStatus, chosenStatusAuto: row.chosenStatusAuto && !over },
+    // As others see it ("last online"). Whoever turns invisible goes: with the
+    // time of their last connect still there, friends could tell that it was no
+    // disconnect.
+    cameOrWent: (toOthers(status) === 'offline') !== (toOthers(row.status) === 'offline'),
+    // Kept only because a server went away, or a re-check couldn't see
+    // everything.
+    lookAgain: autoIdle && !over && (o.afterServerLoss || (o.recheck && !!all.partial)),
+    // Only while an automatic away stands: one set later is another away, which
+    // that session never saw.
+    remember: autoIdle && !!all.partial && o.newLegacySession,
+  };
 }
 
 /** Recipients of a presence broadcast, when the caller already loaded them. */
@@ -171,24 +258,19 @@ const SWEEP_CONCURRENCY = 8;
 const keyFor = (userId: bigint): string => KEY_PREFIX + userId.toString();
 
 /**
- * One replica's contribution to a user's presence (the Redis entry, plus `t`).
- * `l` counts live connections AND held devices; `a` the active ones among
- * them, settled holds excluded; `h` settled holds and `ha` how many of those
- * were active when they left. `r` and `hr` are `a` and `ha` counting only
- * devices that count during an automatic away (PresenceSummary.reported); `g`
- * counts pre-update clients that may have set one (PresenceSummary.legacy) on
- * this replica, live or still in their resume window (a detached ghost).
- * It rides on a live or held tally; a replica with only a ghost publishes
- * nothing, except the {l: 0, g} entry withdraw() leaves on a graceful stop.
- * See the module comment.
+ * One replica's contribution to a user's presence (the Redis entry, plus `t`):
+ * the numbers of PresenceSummary, `l` live, `a` active, `w` away, `h` held, `r`
+ * reported, `g` legacy. `g` counts such clients on this replica live or still
+ * in their resume window (a detached ghost). It rides on a live or held tally;
+ * a replica with only a ghost publishes nothing, except the {l: 0, g} entry
+ * withdraw() leaves on a graceful stop.
  */
-interface Tally {
+export interface Tally {
   l: number;
   a: number;
+  w: number;
   h: number;
-  ha: number;
   r: number;
-  hr: number;
   g: number;
 }
 
@@ -196,45 +278,49 @@ interface ClusterEntry extends Tally {
   t: number;
 }
 
-const EMPTY_TALLY: Tally = { l: 0, a: 0, h: 0, ha: 0, r: 0, hr: 0, g: 0 };
+const EMPTY_TALLY: Tally = { l: 0, a: 0, w: 0, h: 0, r: 0, g: 0 };
 
-function parseEntry(raw: string): ClusterEntry | null {
+export function parseEntry(raw: string): ClusterEntry | null {
   try {
     const e = JSON.parse(raw) as Partial<ClusterEntry>;
     if (typeof e.l !== 'number' || typeof e.a !== 'number' || typeof e.t !== 'number') return null;
-    // h / ha are absent from entries written before holds settled.
-    const h = typeof e.h === 'number' ? e.h : 0;
-    const ha = typeof e.ha === 'number' ? e.ha : 0;
-    // r / hr / g are absent when 0.
+    // The others are absent when 0.
     const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
-    return { l: e.l, a: e.a, h, ha, r: num(e.r), hr: num(e.hr), g: num(e.g), t: e.t };
+    return { l: e.l, a: e.a, w: num(e.w), h: num(e.h), r: num(e.r), g: num(e.g), t: e.t };
   } catch {
     return null;
   }
 }
 
-function serializeEntry(t: Tally, now: number): string {
+export function serializeEntry(t: Tally, now: number): string {
   return JSON.stringify({
     l: t.l,
     a: t.a,
-    ...(t.h > 0 ? { h: t.h, ha: t.ha } : {}),
+    ...(t.w > 0 ? { w: t.w } : {}),
+    ...(t.h > 0 ? { h: t.h } : {}),
     ...(t.r > 0 ? { r: t.r } : {}),
-    ...(t.hr > 0 ? { hr: t.hr } : {}),
     ...(t.g > 0 ? { g: t.g } : {}),
     t: now,
   });
 }
 
-/** A settled hold's activity only counts when held devices are all there is
- *  (the single-device disconnect keeps reading as before until offline). */
-function reduceTally(t: Tally): PresenceSummary {
-  const onlyHolds = t.l === t.h;
-  return {
-    live: t.l,
-    active: onlyHolds ? t.ha : t.a,
-    reported: onlyHolds ? t.hr : t.r,
-    legacy: t.g,
-  };
+/** Whether one of them keeps the user from reading offline. */
+const isThere = (t: Tally): boolean => t.a > 0 || t.w > 0;
+
+const summaryOf = (t: Tally): PresenceSummary => ({
+  live: t.l,
+  active: t.a,
+  away: t.w,
+  held: t.h,
+  reported: t.r,
+  legacy: t.g,
+});
+
+/** A device that has closed, and counts on for a while. */
+export interface ClosedDevice {
+  activity: Activity;
+  /** It counts during an automatic away (PresenceSummary.reported). */
+  reported: boolean;
 }
 
 /** Restricts a sweep / boot reset to these users (tests share a database). */
@@ -274,18 +360,13 @@ export class PresenceEngine {
   private readonly holdsConnections: boolean;
   /** Per-user tail of the recompute chain (in-process serialization). */
   private readonly chains = new Map<bigint, Promise<unknown>>();
-  /**
-   * Users whose last live connection closed and who are inside the gateway's
-   * full-disconnect grace (voice-eviction window), with the activity of that
-   * last connection and whether its close grace has passed (settled). They
-   * count as one connection until the grace ends, so no recompute in the
-   * meantime flips them offline early — the offline flip keeps today's
-   * timing. See the module comment for what settling changes.
-   */
-  private readonly holds = new Map<
-    bigint,
-    { active: boolean; reported: boolean; settled: boolean }
-  >();
+  /** Devices that have closed and count on as they were, each with the timer
+   *  that ends this (countOn). */
+  private readonly closed = new Map<bigint, Map<ClosedDevice, ReturnType<typeof setTimeout>>>();
+  /** Users whose last live connection closed and who may be in a call: until
+   *  that is decided (the gateway's voice-eviction window) their entry says
+   *  that they have left. It counts for nothing in the status. */
+  private readonly leavers = new Set<bigint>();
   /** Users for whom a pre-update client started a new session while Redis
    *  was failing: the automatic away it ends waits for a full view. */
   private readonly pendingLegacyIdentify = new Set<bigint>();
@@ -350,45 +431,63 @@ export class PresenceEngine {
     });
   }
 
-  // ── Full-disconnect grace ────────────────────────────────────────────────
+  // ── Devices that close ───────────────────────────────────────────────────
 
-  /** `reported`: the device still counts during an automatic away (see
-   *  PresenceSummary.reported). */
-  hold(userId: bigint, active: boolean, reported = false): void {
-    this.holds.set(userId, { active, reported, settled: false });
+  /** A device has closed. It counts as it was for `ms` more; then the status
+   *  is worked out again. */
+  countOn(userId: bigint, device: ClosedDevice, ms: number): void {
+    const theirs = this.closed.get(userId) ?? new Map<ClosedDevice, ReturnType<typeof setTimeout>>();
+    this.closed.set(userId, theirs);
+    const timer = setTimeout(() => {
+      theirs.delete(device);
+      if (theirs.size === 0) this.closed.delete(userId);
+      void this.recompute(userId);
+    }, ms);
+    (timer as { unref?: () => void }).unref?.();
+    theirs.set(device, timer);
   }
 
-  /** The held device's close grace has passed (see the module comment).
-   *  Returns whether the user was held. */
-  settleHold(userId: bigint): boolean {
-    const held = this.holds.get(userId);
-    if (!held) return false;
-    held.settled = true;
-    return true;
+  /** Forget them: the gateway is detached. */
+  forgetClosed(): void {
+    for (const theirs of this.closed.values()) for (const timer of theirs.values()) clearTimeout(timer);
+    this.closed.clear();
   }
 
+  /** Their last connection here has closed. */
+  left(userId: bigint): void {
+    this.leavers.add(userId);
+  }
+
+  /** They are back, or it is decided what becomes of their call. */
   release(userId: bigint): void {
-    this.holds.delete(userId);
+    this.leavers.delete(userId);
   }
 
-  /** This replica's contribution, a held user counting as one connection. */
+  /** This replica's contribution. */
   private localTally(userId: bigint): Tally {
     const s = this.source.presenceSummary(userId);
-    // g also counts a pre-update device's resume-window ghost.
-    const g = s.legacy ?? 0;
-    if (s.live > 0) return { ...EMPTY_TALLY, l: s.live, a: s.active, r: s.reported ?? 0, g };
-    const held = this.holds.get(userId);
-    if (!held) return EMPTY_TALLY;
-    const active = held.active ? 1 : 0;
-    const reported = held.active && held.reported ? 1 : 0;
-    return held.settled
-      ? { ...EMPTY_TALLY, l: 1, h: 1, ha: active, hr: reported, g }
-      : { ...EMPTY_TALLY, l: 1, a: active, r: reported, g };
+    const t: Tally = {
+      l: s.live,
+      a: s.active,
+      w: s.away ?? 0,
+      h: 0,
+      r: s.reported ?? 0,
+      // Also counts a pre-update device's resume-window ghost.
+      g: s.legacy ?? 0,
+    };
+    for (const { activity, reported } of this.closed.get(userId)?.keys() ?? []) {
+      t.l++;
+      if (activity === 'active') t.a++;
+      if (activity === 'active' && reported) t.r++;
+      if (activity === 'away') t.w++;
+    }
+    if (t.l > 0) return t;
+    return this.leavers.has(userId) ? { ...t, l: 1, h: 1 } : t;
   }
 
-  /** This replica's view of the user, a held user counting as one connection. */
+  /** This replica's view of the user. */
   localSummary(userId: bigint): PresenceSummary {
-    return reduceTally(this.localTally(userId));
+    return summaryOf(this.localTally(userId));
   }
 
   // ── Recompute ────────────────────────────────────────────────────────────
@@ -439,72 +538,16 @@ export class PresenceEngine {
         if (summary.partial && !this.holdsConnections && row.chosenStatus !== 'invisible') {
           return row.status;
         }
-        // A pre-update client's AUTOMATIC away (chosen 'idle' from a PATCH
-        // without the manual marker — users.chosenStatusAuto) says its device
-        // is not in use, not that the user picked Away: while it stands, the
-        // status follows the other devices alone (`reported`), connections
-        // of pre-update apps that could have set it counting as not in use
-        // (`legacy`). So an old phone left open and
-        // untouched can't hold the user Away while they type on the Mac, nor
-        // leave them online once the Mac goes idle too. A picked Away stays.
-        //
-        // It ends (chosen back to 'online', in this same write) when:
-        //   - nothing is left: no device at all, as the old server's
-        //     disconnect → reconnect did — an old app killed while auto-idle
-        //     can't un-idle itself; this includes an automatic idle PATCHed
-        //     while the row ALREADY reads offline (an old app whose socket
-        //     was down). Not when a server went away (afterServerLoss): the
-        //     old app is only reconnecting;
-        //   - no such pre-update device is about (not even reconnecting) while
-        //     another device is in use, so the old app reads Online when it's
-        //     opened again — not after a server went away, nor in this
-        //     process's first bootGraceMs: the old apps may still be
-        //     reconnecting. With nothing else in use it stands: an old app
-        //     whose network dropped for a while comes back still auto-idle.
-        //     Only the re-check after a server went away (opts.recheck),
-        //     once the old apps have had their window to reconnect, ends it
-        //     then too;
-        //   - such a pre-update app starts a new session (IDENTIFY, not after
-        //     a refused RESUME on the same socket): launched again, it doesn't
-        //     know it was auto-idle (that lived in its memory) and, used,
-        //     would otherwise never count — even if its last socket is still
-        //     in its resume window.
-        // The first two read the same effective status either way. Never on a
-        // partial view (Redis failing): another replica's old device may be
-        // missing from it, and the end can't be undone — a new session seen
-        // then still ends it on the next full view (pendingLegacyIdentify).
-        const autoIdle = row.chosenStatus === 'idle' && row.chosenStatusAuto;
-        const legacy = summary.legacy ?? 0;
-        const reported = summary.reported ?? 0;
-        // Kept for this call's compare-and-set retries; remembered across a
-        // partial view only while an automatic away stands (one set later is
-        // another away, which that session never saw).
-        if (!autoIdle) this.pendingLegacyIdentify.delete(userId);
-        else if (summary.partial && newLegacySession) this.pendingLegacyIdentify.add(userId);
-        else if (!summary.partial) this.pendingLegacyIdentify.delete(userId);
-        const autoIdleOver =
-          autoIdle &&
-          !summary.partial &&
-          ((summary.live === 0 && !opts.afterServerLoss) ||
-            (legacy === 0 &&
-              (reported > 0 || opts.recheck === true) &&
-              !opts.afterServerLoss &&
-              Date.now() - this.startedAt >= this.bootGraceMs) ||
-            newLegacySession);
-        // Kept only because a server went away, or a re-check that couldn't
-        // see everything: look again once the window is over.
-        if (
-          autoIdle &&
-          !autoIdleOver &&
-          (opts.afterServerLoss || (opts.recheck && summary.partial))
-        ) {
-          this.recheckAutoIdleLater(userId);
-        }
-        const chosen: ChosenStatus = autoIdleOver ? 'online' : row.chosenStatus;
-        const next =
-          autoIdle && !autoIdleOver
-            ? effectiveStatus('online', { live: summary.live, active: reported })
-            : effectiveStatus(chosen, summary);
+        const decision = decide(row, summary, {
+          afterServerLoss: opts.afterServerLoss === true,
+          recheck: opts.recheck === true,
+          newLegacySession,
+          settledIn: Date.now() - this.startedAt >= this.bootGraceMs,
+        });
+        if (decision.remember) this.pendingLegacyIdentify.add(userId);
+        else this.pendingLegacyIdentify.delete(userId);
+        if (decision.lookAgain) this.recheckAutoIdleLater(userId);
+        const { status: next, chosenStatus: chosen, chosenStatusAuto } = decision.row;
         const resetAutoIdle = chosen !== row.chosenStatus;
         const changed = next !== row.status;
         // Nobody else is told "offline" again about someone who reads offline
@@ -514,15 +557,10 @@ export class PresenceEngine {
           toOthers(next) === 'offline' && toOthers(row.status) === 'offline' ? ONLY_SELF : opts.audience;
         if (!changed && !resetAutoIdle) {
           if (opts.broadcast === 'always' && wrote === null) {
-            const shown = shownChosenStatus(row.chosenStatus, row.chosenStatusAuto);
-            await this.broadcast(userId, next, shown, audience);
+            await this.broadcast(userId, next, shownChosenStatus(chosen, chosenStatusAuto), audience);
           }
           return next;
         }
-        // "Last online": the moment they came or went, as others see it. Whoever
-        // turns invisible goes: with the time of their last connect still there,
-        // friends could tell that it was no disconnect.
-        const cameOrWent = (toOthers(next) === 'offline') !== (toOthers(row.status) === 'offline');
         // Compare-and-set on exactly what we read: if another recompute (or a
         // chosen-status PATCH) got in between, this matches nothing and we
         // start over from fresh inputs instead of overwriting newer truth.
@@ -531,7 +569,7 @@ export class PresenceEngine {
           .set({
             status: next,
             ...(resetAutoIdle && { chosenStatus: chosen, chosenStatusAuto: false }),
-            ...(cameOrWent && { lastSeenAt: new Date() }),
+            ...(decision.cameOrWent && { lastSeenAt: new Date() }),
           })
           .where(
             and(
@@ -547,8 +585,7 @@ export class PresenceEngine {
         // see nothing new and the user's updated clients were already shown
         // 'online' as the pick, so no frame unless asked.
         if (changed || opts.broadcast === 'always') {
-          const shown = shownChosenStatus(chosen, !resetAutoIdle && row.chosenStatusAuto);
-          await this.broadcast(userId, next, shown, audience);
+          await this.broadcast(userId, next, shownChosenStatus(chosen, chosenStatusAuto), audience);
         }
         // One replica: recomputes are serialized here and every input change
         // queues one of its own, so what we read is what we wrote against.
@@ -635,7 +672,7 @@ export class PresenceEngine {
   async clusterSummary(userId: bigint): Promise<PresenceSummary> {
     const local = this.localTally(userId);
     const r = this.redis;
-    if (!r) return reduceTally(local);
+    if (!r) return summaryOf(local);
     try {
       const key = keyFor(userId);
       const now = Date.now();
@@ -661,17 +698,16 @@ export class PresenceEngine {
         if (!e || now - e.t > this.staleMs) continue;
         total.l += e.l;
         total.a += e.a;
+        total.w += e.w;
         total.h += e.h;
-        total.ha += e.ha;
         total.r += e.r;
-        total.hr += e.hr;
         total.g += e.g;
       }
-      return reduceTally(total);
+      return summaryOf(total);
     } catch (err) {
       this.warnRedis(err);
       this.degraded.add(userId);
-      return { ...reduceTally(local), partial: true };
+      return { ...summaryOf(local), partial: true };
     }
   }
 
@@ -703,9 +739,9 @@ export class PresenceEngine {
    *     sweep to drop it as stale and recompute them without it;
    *   - users whose last recompute here ran on this replica's view alone
    *     because Redis was failing;
-   *   - users this replica holds whose row reads 'offline' (e.g. offlined by
-   *     the blanket boot reset of a node running without REDIS_URL) — only when
-   *     this beat reached Redis. A replica cut off from Redis (but not from
+   *   - users with a device in use or away here whose row reads 'offline' (e.g.
+   *     offlined by the blanket boot reset of a node running without
+   *     REDIS_URL) — only when this beat reached Redis. A replica cut off from Redis (but not from
    *     Postgres) can't publish its entries, so the leader's sweep rightly
    *     reads its users as gone and offlines them; healing them back from
    *     this replica's own view would be undone by the next sweep, flapping
@@ -716,7 +752,7 @@ export class PresenceEngine {
   async heartbeat(): Promise<void> {
     const r = this.redis;
     if (!r) return;
-    const users = [...new Set<bigint>([...this.source.liveUserIds(), ...this.holds.keys()])];
+    const users = [...new Set([...this.source.liveUserIds(), ...this.closed.keys(), ...this.leavers])];
     const heal = new Set<bigint>();
     const now = Date.now();
     let redisOk = false;
@@ -758,7 +794,7 @@ export class PresenceEngine {
     // Heal rows read as offline (one indexed read per 1000 users) — not
     // while this replica is cut off from Redis (see above).
     if (!redisOk) return;
-    const ids = [...this.source.liveUserIds()];
+    const ids = [...this.source.liveUserIds()].filter((id) => isThere(this.localTally(id)));
     for (let i = 0; i < ids.length; i += 1000) {
       const chunk = ids.slice(i, i + 1000);
       try {
@@ -792,7 +828,8 @@ export class PresenceEngine {
     const users = new Set<bigint>([
       ...this.published,
       ...this.source.liveUserIds(),
-      ...this.holds.keys(),
+      ...this.closed.keys(),
+      ...this.leavers,
     ]);
     if (users.size === 0) return;
     try {
@@ -825,8 +862,9 @@ export class PresenceEngine {
   }
 
   /**
-   * Find users shown present (online / idle / dnd) whose Redis entries are
-   * missing or partly stale — their replica died — and recompute them. Drops
+   * Find users shown present (online / idle / dnd) whose Redis entries have no
+   * device in use or away, or are partly stale — their replica died — and
+   * recompute them. Drops
    * the stale fields first, so the recompute (and later sweeps) ignore them.
    * Run by the leader on an interval, and by every replica once at boot.
    * Throws when Redis is unreachable (the boot path then falls back).
@@ -869,9 +907,7 @@ export class PresenceEngine {
         for (const [field, raw] of Object.entries(value as Record<string, string>)) {
           const e = parseEntry(raw);
           if (e && now - e.t <= this.staleMs) {
-            // A gracefully stopped replica's entry for old devices still
-            // reconnecting (see withdraw) holds no live connection.
-            if (e.l > 0) fresh++;
+            if (isThere(e)) fresh++;
             continue;
           }
           hasStale = true;

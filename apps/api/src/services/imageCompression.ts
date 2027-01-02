@@ -123,6 +123,7 @@ export async function runCompressionSweep(): Promise<{
         isNull(schema.attachments.blobExpiredAt),
       ),
     )
+    .orderBy(schema.attachments.createdAt, schema.attachments.id)
     .limit(BATCH_LIMIT);
 
   let compressed = 0;
@@ -222,7 +223,8 @@ async function processOne(row: {
 
   const dir = storedFileDir(row.id, row.url);
   const diskPath = path.join(dir, row.filename);
-  const tmpPath = path.join(dir, `.${row.filename}.compress.tmp`);
+  // Not with the name in it: that can be as long as one may be.
+  const tmpPath = path.join(dir, '.compress.tmp');
 
   try {
     // Verify file exists. If the row points at a missing file the
@@ -256,7 +258,8 @@ async function processOne(row: {
     // Atomic swap: write the new bytes to a sibling tmp file, then
     // rename(2) over the original. Same-volume rename is atomic on
     // POSIX; readers either see the old file or the new one.
-    await fs.writeFile(tmpPath, again.data);
+    // On the disk before it takes the place of the only copy: or a power cut leaves an empty file there.
+    await fs.writeFile(tmpPath, again.data, { flush: true });
     await fs.rename(tmpPath, diskPath);
 
     return {

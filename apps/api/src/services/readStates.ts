@@ -292,12 +292,13 @@ export async function clearMentionsAtTail(
          AND (c.last_message_id IS NULL OR rs.last_message_id >= c.last_message_id)
       RETURNING rs.user_id, rs.channel_id, rs.last_message_id, rs.mention_count
     `);
-    return rowsOf<Cleared>(updatedRes).map((r) => ({
+    const cleared = rowsOf<Cleared>(updatedRes).map((r) => ({
       userId: BigInt(r.user_id),
       channelId: BigInt(r.channel_id),
       lastMessageId: r.last_message_id === null ? null : BigInt(r.last_message_id),
       mentionCount: Number(r.mention_count),
     }));
+    return cleared.sort((a, b) => Number(a.userId - b.userId) || Number(a.channelId - b.channelId));
   });
 }
 

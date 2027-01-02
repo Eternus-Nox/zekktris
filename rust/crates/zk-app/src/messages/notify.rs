@@ -52,8 +52,7 @@ async fn told(app: &Arc<App>, news: &News) -> Result<(), Failed> {
             None => Ok(false),
         }
     };
-    let (waiting, is_private) = try_join!(db.all(&WAITING, [(&ids, Type::INT8_ARRAY)]), is_private)?;
-    let waiting: HashMap<Id, i64> = waiting.into_iter().map(|w: Waiting| (w.id, w.waiting)).collect();
+    let (waiting, is_private) = try_join!(waiting(&db, &ids), is_private)?;
     let looks = Looks::of(message, place, sealed, is_private, &app.about.public_url);
     drop(db);
     let shows: HashMap<Id, bool> = whom.iter().map(|person| (person.id, person.shows.unwrap_or(looks.are_shown))).collect();
@@ -182,6 +181,11 @@ SELECT who AS id, (
 ) AS waiting
 FROM unnest($1::int8[]) who",
 };
+
+pub async fn waiting(db: &Connection, whom: &[Id]) -> Result<HashMap<Id, i64>, Failed> {
+    let all: Vec<Waiting> = db.all(&WAITING, [(&whom, Type::INT8_ARRAY)]).await?;
+    Ok(all.into_iter().map(|of| (of.id, of.waiting)).collect())
+}
 
 // ── What ────────────────────────────────────────────────────────────────────
 

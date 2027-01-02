@@ -886,6 +886,7 @@ const passwordChangeSchema = z.object({
 usersRouter.post(
   '/@me/password',
   requireAuth,
+  requireHumanSession,
   validate('json', passwordChangeSchema),
   async (c) => {
     const userId = requireUserId(c);
@@ -968,7 +969,7 @@ usersRouter.post(
 // GET /@me/sessions
 // ───────────────────────────────────────────────────────────────────────────
 
-usersRouter.get('/@me/sessions', requireAuth, async (c) => {
+usersRouter.get('/@me/sessions', requireAuth, requireHumanSession, async (c) => {
   const userId = requireUserId(c);
   const currentSessionId = requireSessionId(c);
   const sessions = await listUserSessions(userId);
@@ -1200,7 +1201,7 @@ usersRouter.get('/@me/totp', requireAuth, async (c) => {
 // DELETE /@me/sessions  (revoke all *other* sessions)
 // ───────────────────────────────────────────────────────────────────────────
 
-usersRouter.delete('/@me/sessions', requireAuth, async (c) => {
+usersRouter.delete('/@me/sessions', requireAuth, requireHumanSession, async (c) => {
   const userId = requireUserId(c);
   const sessionId = requireSessionId(c);
   // Also drops their push registrations (a Web Push endpoint or APNs/FCM
@@ -1946,7 +1947,8 @@ usersRouter.post(
 /**
  * Unblock a user. Removes the 'blocked' row only — if the parties
  * want to reconnect, the unblocker (or the unblocked) needs to send
- * a fresh friend request.
+ * a fresh friend request. Somebody who has a guardian can't: whoever they
+ * have blocked stays blocked until the guardian lifts it.
  */
 usersRouter.delete(
   '/@me/relationships/blocks/:targetId',
@@ -1955,6 +1957,12 @@ usersRouter.delete(
   async (c) => {
     const userId = requireUserId(c);
     const { targetId } = c.req.valid('param');
+    const { getActiveParentIds } = await import('../services/supervision');
+    if ((await getActiveParentIds(userId)).length > 0) {
+      throw new AppError('FORBIDDEN', 'Only your guardian can unblock someone', {
+        supervisionRestricted: 'unblock',
+      });
+    }
     const { unblockUser } = await import('../services/relationships');
     await unblockUser(userId, BigInt(targetId));
     return c.json({ ok: true });
@@ -2394,6 +2402,7 @@ const requestEmailChangeBody = z.object({
 usersRouter.post(
   '/@me/email/change-request',
   requireAuth,
+  requireHumanSession,
   validate('json', requestEmailChangeBody),
   async (c) => {
     const userId = requireUserId(c);

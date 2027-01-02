@@ -5,15 +5,15 @@
 //! nothing they wrote. So what is denied or allowed to one person alone stays
 //! out too. Whoever brings a file in gets another server, their own.
 
-use super::changes::{LONGEST_DESCRIPTION, NAME, may_make_one};
-use crate::areas::files::kind_of_picture;
+use crate::app::App;
 use crate::audit::Deed;
-use crate::names::{name, name_from_file, text_from_file};
-use crate::refusal::{Refusal, bad_request, internal, not_found, too_often};
-use crate::request::{Answer, Cx, created, ok};
-use crate::rights::{ADMINISTRATOR, gives_power, in_server};
-use crate::rules::{Fields, Given, Notes, exactly, flag, id_or, link, list, object, one_of, or_null, string, text, whole};
-use crate::servers::{came, server};
+use crate::files::kind_of_picture;
+use crate::names::{name_from_file, text_from_file};
+use crate::people::must_still_be_there;
+use crate::refusal::{Refusal, bad_request, internal};
+use crate::rights::gives_power;
+use crate::rules::{Fields, Given, Notes, exactly, flag, id_or, link, list, object, one_of, or_null, text, whole};
+use crate::servers::LONGEST_DESCRIPTION;
 use crate::store::{Arriving, MB, Stored};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -22,13 +22,11 @@ use serde_json::json;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::time::Duration;
 use tokio::fs;
 use tokio::try_join;
-use zk_core::db::{Json, Millis, Query, Type};
+use zk_core::db::{Connection, Failed, Json, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::json::Value;
-use zk_core::limits::Limit;
 use zk_core::{js, row};
 
 const FORMAT: &str = "zekktris.guild-backup";
@@ -40,13 +38,11 @@ const KINDS: [&str; 6] = ["guild_text", "guild_category", "guild_voice", "guild_
 const LARGEST_PICTURE: u64 = MB * 5 / 2;
 /// In seconds, between two messages of one person.
 const LONGEST_PAUSE: i32 = 21_600;
-/// Each is up to 8 MB, held here until it was read.
-const EXPORTS: Limit = Limit { name: "guild-export", most: 10, within: Duration::from_secs(600) };
 
 /// `key` is whatever tells the roles and channels in one file apart.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Backup {
+pub struct Backup {
     format: &'static str,
     version: i32,
     exported_at: Millis,
@@ -162,12 +158,9 @@ FROM permission_overrides e JOIN channels c ON c.id = e.channel_id JOIN roles r 
 WHERE c.guild_id = $1 AND c.deleted_at IS NULL AND c.type::text = ANY($2) AND e.target_type = 'role' ORDER BY e.channel_id, e.target_id",
 };
 
-pub async fn export(cx: &Cx, me: Id) -> Answer {
-    let guild = cx.path_id("guildId")?;
-    let db = cx.db.connection().await?;
-    // The channels that others can't see are in it too.
-    in_server(&db, guild, me).await?.unwrap_or_default().must(ADMINISTRATOR)?;
-    EXPORTS.count(&cx.redis, &me.to_string()).await.map_err(too_often)?;
+/// `None`: there is no such server. In it are also the channels that others
+/// can't see: whoever gets it has to be allowed to see all.
+pub async fn of(app: &App, db: Connection, guild: Id, with_pictures: bool) -> Result<Option<Backup>, Failed> {
     let of_it = [(&guild as _, Type::INT8), (&&KINDS[..] as _, Type::TEXT_ARRAY)];
     let (found, roles, channels, overrides) = try_join!(
         db.one::<(Shown, About), 1>(&ABOUT, [(&guild, Type::INT8)]),
@@ -175,9 +168,10 @@ pub async fn export(cx: &Cx, me: Id) -> Answer {
         db.all(&CHANNELS, of_it.clone()),
         db.all(&EXCEPTIONS, of_it)
     )?;
-    let (shown, about) = found.ok_or_else(|| not_found("Guild"))?;
     drop(db);
-    ok(&Backup {
+    let Some((shown, about)) = found else { return Ok(None) };
+    let picture = async |address| if with_pictures { picture_at(app, address).await } else { None };
+    Ok(Some(Backup {
         format: FORMAT,
         version: VERSION,
         exported_at: Millis::now(),
@@ -186,12 +180,12 @@ pub async fn export(cx: &Cx, me: Id) -> Answer {
         roles,
         channels,
         overrides,
-        images: Pictures { icon: picture_at(cx, shown.icon_url).await, banner: picture_at(cx, shown.banner_url).await },
-    })
+        images: Pictures { icon: picture(shown.icon_url).await, banner: picture(shown.banner_url).await },
+    }))
 }
 
 /// `None`: it isn't there any more, or it isn't ours. The file is good without.
-async fn picture_at(cx: &Cx, address: Option<String>) -> Option<Picture> {
+async fn picture_at(app: &App, address: Option<String>) -> Option<Picture> {
     let address = address?;
     let (id, path) = address.strip_prefix("/cdn/")?.split_once('/')?;
     let path = js::decode_component(path)?;
@@ -199,7 +193,7 @@ async fn picture_at(cx: &Cx, address: Option<String>) -> Option<Picture> {
     if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return None;
     }
-    let file = cx.uploads.folder.join(Id::parse(id)?.to_string()).join(&path);
+    let file = app.uploads.folder.join(Id::parse(id)?.to_string()).join(&path);
     fs::metadata(&file).await.ok().filter(|about| about.is_file() && about.len() <= LARGEST_PICTURE)?;
     let data = fs::read(&file).await.ok()?;
     let filename = path.rsplit('/').next()?.to_owned();
@@ -228,8 +222,9 @@ fn rights(value: Given, notes: &mut Notes) -> Id {
     id_or("expected a numeric string")(value, notes)
 }
 
-/// The fields in the order of Node's schema.
-fn read(file: &mut Fields) -> Backup {
+/// The fields in the order of Node's schema. `name`: what the server may be
+/// called.
+pub fn read(file: &mut Fields, name: impl Fn(Given, &mut Notes) -> String) -> Backup {
     file.must("format", exactly(Value::Text(FORMAT.to_owned())));
     file.must("version", exactly(Value::Number(VERSION.into())));
     file.maybe("exportedAt", text(0..=64));
@@ -240,7 +235,7 @@ fn read(file: &mut Fields) -> Backup {
         exported_at: Millis::now(),
         source_guild_id: file.maybe("sourceGuildId", key),
         guild: file.must("guild", object(|about| About {
-            name: about.must("name", name("Server name", NAME)),
+            name: about.must("name", &name),
             description: about.must("description", long()),
             afk_timeout_seconds: about.must("afkTimeoutSeconds", within(86_400)),
             welcome_message_enabled: about.must("welcomeMessageEnabled", flag),
@@ -337,29 +332,23 @@ WITH server AS (
   SELECT channel_id, 'role', target_id, allow, deny FROM jsonb_populate_recordset(NULL::permission_overrides, $4)",
 };
 
-/// What it is to be called instead, if whoever brings the file in says so.
-fn another_name(value: Given, notes: &mut Notes) -> Option<String> {
-    let text = js::trim(&string(value, notes)?).to_owned();
-    if text.is_empty() { None } else { Some(name("Server name", NAME)(Some(Value::Text(text)), notes)) }
+/// A new server, which nobody was told about yet.
+pub struct Restored {
+    pub guild: Id,
+    /// The one to begin with.
+    pub first_channel: Option<Id>,
 }
 
 /// What the other routes would refuse is put right: the file is good all the
-/// same.
-pub async fn restore(cx: &Cx, me: Id) -> Answer {
-    let mut query = cx.query();
-    let another_name = query.maybe("name", another_name).flatten();
-    query.done()?;
-    let mut body = cx.body().await?;
-    let file = read(&mut body);
-    body.done()?;
-    may_make_one(cx, me).await?;
-    must_make_sense(&file)?;
+/// same. `another_name`: what it is to be called instead.
+pub async fn restore(app: &App, me: Id, file: &Backup, another_name: Option<String>) -> Result<Restored, Refusal> {
+    must_make_sense(file)?;
     let Pictures { icon, banner } = &file.images;
-    let (icon, banner) = (store(cx, me, icon.as_ref()).await?, store(cx, me, banner.as_ref()).await?);
+    let (icon, banner) = (store(app, me, icon.as_ref()).await?, store(app, me, banner.as_ref()).await?);
 
-    let guild = cx.ids.next();
-    let roles: HashMap<&str, Id> = file.roles.iter().map(|r| (&*r.key, if r.is_everyone { guild } else { cx.ids.next() })).collect();
-    let channels: HashMap<&str, (Id, &Channel)> = file.channels.iter().map(|c| (&*c.key, (cx.ids.next(), c))).collect();
+    let guild = app.ids.next();
+    let roles: HashMap<&str, Id> = file.roles.iter().map(|r| (&*r.key, if r.is_everyone { guild } else { app.ids.next() })).collect();
+    let channels: HashMap<&str, (Id, &Channel)> = file.channels.iter().map(|c| (&*c.key, (app.ids.next(), c))).collect();
     let named = |key: &Option<String>| key.as_deref().and_then(|key| channels.get(key)).copied();
     let of_kind = |key: &Option<String>, kind: &str| named(key).filter(|(_, c)| c.kind == kind).map(|(id, _)| id);
 
@@ -421,31 +410,69 @@ pub async fn restore(cx: &Cx, me: Id) -> Answer {
     });
     let rows = [Json::of(&new), Json::of(&Vec::from_iter(new_roles)), Json::of(&Vec::from_iter(new_channels)), Json::of(&Vec::from_iter(exceptions))];
 
-    let tx = cx.db.begin().await?;
+    let tx = app.db.begin().await?;
     tx.run(&RESTORE, rows.each_ref().map(|rows| (rows as _, Type::JSONB))).await?;
+    must_still_be_there(&tx, &[me]).await?;
     let from = file.source_guild_id.as_ref().map_or_else(|| json!({}), |id| json!({ "restoredFrom": id }));
-    Deed { guild, by: Some(me), what: "guild.create", to: ("guild", Some(guild)), changes: from }.note(cx, &tx).await?;
+    Deed { guild, by: Some(me), what: "guild.create", to: ("guild", Some(guild)), changes: from }.note(app, &tx).await?;
     [icon, banner].into_iter().flatten().for_each(Stored::stays);
     tx.commit().await?;
-
-    let db = cx.db.connection().await?;
-    came(cx, &db, guild, me).await?;
     let first = file.channels.iter().filter(|c| c.kind == "guild_text").min_by(|a, b| in_order(a, b));
-    created(&json!({ "guild": server(&db, guild).await?, "defaultChannelId": first.map(|c| channels[&*c.key].0) }))
+    Ok(Restored { guild, first_channel: first.map(|c| channels[&*c.key].0) })
 }
 
 fn in_order(a: &Channel, b: &Channel) -> Ordering {
     a.position.cmp(&b.position).then_with(|| a.key.encode_utf16().cmp(b.key.encode_utf16()))
 }
 
-async fn store(cx: &Cx, me: Id, picture: Option<&Picture>) -> Result<Option<Stored>, Refusal> {
+async fn store(app: &App, me: Id, picture: Option<&Picture>) -> Result<Option<Stored>, Refusal> {
     let Some(Picture { data_base64, content_type, filename }) = picture else { return Ok(None) };
     let data = js::base64(data_base64);
     let name = if filename.is_empty() { "image" } else { filename };
     let kind = content_type.to_ascii_lowercase();
-    let mut file = Arriving::start(cx, name.to_owned(), kind, data.len() as u64).await.map_err(internal)?;
+    let mut file = Arriving::start(app, name.to_owned(), kind, data.len() as u64).await.map_err(internal)?;
     file.take(&data).await.map_err(internal)?;
     let file = file.ended().await.map_err(internal)?;
     // Without a picture that nobody could see the file is still good.
-    if file.header().await?.is_none() { Ok(None) } else { cx.store(file, me).await.map(Some) }
+    if file.header().await?.is_none() { Ok(None) } else { app.store(file, me).await.map(Some) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::read_dir;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    use zk_core::random;
+
+    /// No story can ask that: Node leaves them there for the sweep.
+    #[tokio::test]
+    async fn no_picture_stays_of_a_server_that_does_not_come_back() {
+        let Some(app) = App::for_tests() else { return };
+        let mut app = Arc::into_inner(app).unwrap();
+        app.uploads.folder = std::env::temp_dir().join(random::hex());
+        let everyone = Role {
+            key: "1".into(), is_everyone: true, name: "all".into(), color: 0, position: 0, permissions: Id(0), hoist: false, mentionable: false,
+            self_assignable: false, description: None,
+        };
+        let guild = About {
+            name: "Small".into(), description: None, afk_timeout_seconds: 60, welcome_message_enabled: false, welcome_message_template: None,
+            rules_content: None, system_channel_key: None, afk_channel_key: None, welcome_channel_key: None,
+        };
+        let picture = || Some(Picture { data_base64: "R0lGODlhAQABAAAAACwAAAAAAQABAAACAkQBADs=".into(), content_type: "image/gif".into(), filename: "a.gif".into() });
+        let (roles, images) = (vec![everyone], Pictures { icon: picture(), banner: picture() });
+        let file = Backup { format: FORMAT, version: VERSION, exported_at: Millis(0), source_guild_id: None, guild, roles, channels: Vec::new(), overrides: Vec::new(), images };
+
+        // Nobody has that number.
+        assert!(restore(&app, Id(1), &file, None).await.is_err());
+        let folder = app.uploads.folder.clone();
+        let gone = async {
+            while read_dir(&folder).unwrap().count() > 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), gone).await.expect("they are still there");
+        fs::remove_dir(folder).await.unwrap();
+    }
 }

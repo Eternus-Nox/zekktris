@@ -18,7 +18,7 @@ import { env } from '../env';
 import { likeLiteral } from '../lib/text';
 import { log } from '../log';
 import { minSnowflakeForDate } from '../snowflake';
-import { isStorageKey, parseCdnAttachmentId, picturePlaces, type PicturePlace, type StorageCategory } from './uploads';
+import { isStorageKey, parseCdnAttachmentId, picturePlaces, type PicturePlace, type Reader, type StorageCategory } from './uploads';
 
 const FRESH_MS = 15 * 60_000;
 /** After one that failed, so that a page that keeps asking doesn't start one each time. */
@@ -176,7 +176,7 @@ export async function storedFileChanged(attachmentId: bigint): Promise<void> {
  * and the measurement can be some time old, and a photo may have been sent
  * since. The measurement knows it from then on.
  */
-export async function isUsedAfterAll(attachmentId: bigint, wasShownUnused: boolean): Promise<boolean> {
+export async function isUsedAfterAll(db: Reader, attachmentId: bigint, wasShownUnused: boolean): Promise<boolean> {
   const id = attachmentId.toString();
   const measured = last;
   const item = measured?.items.get(id);
@@ -186,7 +186,7 @@ export async function isUsedAfterAll(attachmentId: bigint, wasShownUnused: boole
   const file = await readFolder(id);
   if (!file) return false;
   const found: OwnedItem = { id, ...file, ...NOBODYS };
-  await findOwners(new Map([[id, found]]), attachmentId);
+  await findOwners(db, new Map([[id, found]]), attachmentId);
   if (found.referenced && item) {
     Object.assign(item, found);
     measured!.sums = null;
@@ -218,7 +218,8 @@ async function measure(): Promise<Measurement> {
   };
   await Promise.all(Array.from({ length: FOLDERS_AT_ONCE }, readSome));
   // The disk first: a file is there before its row is.
-  await findOwners(items);
+  const { db } = await import('../db');
+  await findOwners(db, items);
   const done: Measurement = { at, items, activity: await findActivity(at), sums: null };
   while (touched.size > 0) {
     const [id] = touched;
@@ -293,8 +294,8 @@ function compressionState(format: string | null): boolean | null {
  * of a photo in someone's message as their own picture. `only` looks for that
  * one file.
  */
-async function findOwners(items: Map<string, OwnedItem>, only?: bigint): Promise<void> {
-  const { db, schema: s } = await import('../db');
+async function findOwners(db: Reader, items: Map<string, OwnedItem>, only?: bigint): Promise<void> {
+  const { schema: s } = await import('../db');
   const own = (item: OwnedItem, guildId: bigint | null, userId: bigint | null) => {
     item.guildId ??= guildId?.toString() ?? null;
     item.userId ??= userId?.toString() ?? null;
@@ -337,7 +338,7 @@ async function findOwners(items: Map<string, OwnedItem>, only?: bigint): Promise
   }
 
   for (const place of await picturePlaces()) {
-    for await (const { url, guildId, userId } of picturesOf(place, only)) {
+    for await (const { url, guildId, userId } of picturesOf(db, place, only)) {
       const item = items.get(parseCdnAttachmentId(url)?.toString() ?? '');
       if (!item) continue;
       use(item, place.is);
@@ -354,8 +355,7 @@ interface Picture {
 }
 
 /** A place's pictures, some thousands at a time. */
-async function* picturesOf({ column, shows, guild, user, by }: PicturePlace, only?: bigint): AsyncGenerator<Picture> {
-  const { db } = await import('../db');
+async function* picturesOf(db: Reader, { column, shows, guild, user, by }: PicturePlace, only?: bigint): AsyncGenerator<Picture> {
   if (!by) {
     const rows = await db.selectDistinct({ url: sql<string>`${column}` }).from(column.table).where(shows(only));
     for (const { url } of rows) yield { url, guildId: null, userId: null };
@@ -509,10 +509,17 @@ export async function listStorageItems(opts?: {
   // Of a person's direct chats only how much they sent there, not what: a list
   // of someone's private photos is nothing to manage a disk with.
   const nameOf = (i: OwnedItem) => (userId && i.isDirect ? null : i.filename);
-  const filtered = [...measured.items.values()].filter(
+  const chosen = [...measured.items.values()].filter(
+    (i) => (!guildId || i.guildId === guildId) && (!userId || i.userId === userId),
+  );
+  // The numbers on the kinds are those of whoever is chosen. What is searched for
+  // doesn't change them, and the other totals stay those of the whole disk.
+  if (guildId || userId) {
+    totals.categoryCounts = { attachment: 0, avatar: 0, banner: 0, emoji: 0, sticker: 0, other: 0, unused: 0 };
+    for (const i of chosen) totals.categoryCounts[i.category]++;
+  }
+  const filtered = chosen.filter(
     (i) =>
-      (!guildId || i.guildId === guildId) &&
-      (!userId || i.userId === userId) &&
       (category === 'all' || i.category === category) &&
       (!query || (nameOf(i) ?? i.id).toLowerCase().includes(query)),
   );

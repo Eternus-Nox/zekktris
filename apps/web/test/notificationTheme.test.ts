@@ -137,9 +137,9 @@ describe('row badges and the unread divider', () => {
     }
   });
 
-  it('tints the poke a DM row keeps with the accent', () => {
+  it('tints the poke on the picture of a DM row with the accent, until it was seen', () => {
     const src = read('../src/app/DMList.tsx');
-    expect(src).toContain('rounded-full bg-accent/15 border border-accent/45');
+    expect(src).toContain("poke.seen || muted ? 'bg-bg-3 border-ink-3/50' : 'bg-accent/25 border-accent/60'");
   });
 
   it('draws "New messages" in the accent', () => {

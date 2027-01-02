@@ -19,6 +19,7 @@
  * model both sides were tried with, is in rust/crates/zk-gateway/src/leavers.rs.
  */
 import { eq } from 'drizzle-orm';
+import { isLeftToRust, noteJob } from '../cluster';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { log } from '../log';
@@ -247,8 +248,7 @@ export function makeReaper(redis: JobsRedis, parts: Partial<ReaperParts> = {}): 
   };
 }
 
-/** One pass over the people to check for new achievements. Any replica may do
- *  it: SPOP gives each id to one of them. */
+/** One pass over the people to check for new achievements. */
 export function makeAchievementDrain(
   redis: JobsRedis,
   sync: (userId: bigint) => Promise<void> = syncAchievementsAtMostOncePerMinute,
@@ -317,6 +317,12 @@ export async function externalGatewayCounts(
   return sum;
 }
 
+/** Both, by the names that RUST_JOBS has for them, like those in jobs.ts. */
+export const gatewayJobs = (redis: JobsRedis, parts?: Partial<ReaperParts>) => [
+  { name: 'left-the-gateway', every: 2_000, run: makeReaper(redis, parts) },
+  { name: 'achievements', every: 1_000, run: makeAchievementDrain(redis) },
+];
+
 /** Start both jobs. Needs Redis; without it nobody writes the lists. Returns
  *  how to stop them. */
 export function startGatewayJobs(): () => Promise<void> {
@@ -352,12 +358,14 @@ export function startGatewayJobs(): () => Promise<void> {
     readySince = Date.now();
     list();
   });
-  const reap = makeReaper(redis, { readySince: () => readySince });
-  const drain = makeAchievementDrain(redis);
-  const quietly = (job: () => Promise<number>) => () => {
-    if (readySince !== Infinity) void job().catch(() => undefined);
-  };
-  const timers = [leaderInterval(quietly(reap), 2_000), setInterval(quietly(drain), 1_000)];
+  const timers = gatewayJobs(redis, { readySince: () => readySince }).map(({ name, every, run }) =>
+    leaderInterval(async () => {
+      if (readySince === Infinity || (await isLeftToRust(name))) return;
+      const at = Date.now();
+      const ok = await run().then(() => true, () => false);
+      await noteJob(name, { at, ms: Date.now() - at, ok, by: 'node' });
+    }, every),
+  );
   for (const t of timers) (t as { unref?: () => void }).unref?.();
   return async () => {
     timers.forEach(clearInterval);

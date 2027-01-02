@@ -2,12 +2,11 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 
-const SERVER = 'https://zekktris.com';
-const { BOT_TOKEN, BOT_SECRET, PORT = 8080 } = process.env;
+const { ZEKKTRIS = 'https://zekktris.com', BOT_TOKEN, BOT_SECRET, PORT = 8080 } = process.env;
 
 // Writes into a channel, as an answer to a message.
 async function say(channelId, content, replyToId) {
-  const answer = await fetch(`${SERVER}/api/v1/channels/${channelId}/messages`, {
+  const answer = await fetch(`${ZEKKTRIS}/api/v1/channels/${channelId}/messages`, {
     method: 'POST',
     headers: { authorization: `Bot ${BOT_TOKEN}`, 'content-type': 'application/json' },
     body: JSON.stringify({ content, replyToId }),
@@ -34,6 +33,7 @@ async function receive(request, response) {
   response.writeHead(204).end(); // Say "got it" at once, then do the work.
 
   const { type, message, interaction } = JSON.parse(body);
+  if (message?.author.isBot) return; // Two bots that answer each other never stop.
   if (type === 'message.create' && message.content === '!ping') {
     await say(message.channelId, 'Pong!', message.id);
   }

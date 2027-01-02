@@ -45,7 +45,7 @@ cd "$ROOT"
 . "$SCRIPT_DIR/lib/git-trust.sh"
 zk_git_trust "$ROOT"
 
-APPDATA="$(grep -E '^APPDATA_PATH=' .env 2>/dev/null | cut -d= -f2- | tr -d '"'"'"'' || true)"
+APPDATA="$(grep -E '^APPDATA_PATH=' .env 2>/dev/null | cut -d= -f2- | tr -d '"'"'"'\r' || true)"
 APPDATA="${APPDATA:-/mnt/user/appdata/zekktris}"
 CONTROL="$APPDATA/control"
 REQ_DIR="$CONTROL/requests"
@@ -129,7 +129,7 @@ restart_stack() {
     . "$SCRIPT_DIR/lib/start-stack.sh" || return 1
     local gitdir
     gitdir="$(git -C "$ROOT" rev-parse --absolute-git-dir 2>/dev/null)" || gitdir=""
-    $COMPOSE build || return 1
+    build_images || return 1
     $COMPOSE up -d api || return 1
     if ! wait_for_api 90; then
         echo "the api did not come up healthy — check: $COMPOSE logs api --tail 80"
@@ -144,7 +144,10 @@ restart_stack() {
         git -C "$ROOT" rev-parse HEAD > "$gitdir/zekktris-update-unfinished"
     fi
     start_the_rest || return 1
-    [[ -n "$gitdir" ]] && rm -f "$gitdir/zekktris-update-unfinished"
+    if [[ -n "$gitdir" ]]; then
+        rm -f "$gitdir/zekktris-update-unfinished"
+        git -C "$ROOT" rev-parse HEAD > "$gitdir/zekktris-update-healthy"
+    fi
     return 0
 }
 

@@ -16,7 +16,7 @@ panic = "abort"
 strip = "debuginfo"
 
 # zk-server: a fault in one request must not end the others. In many pieces and
-# without the packages in the last step: the compiler then needs 1.2 GB, not 1.9,
+# without the packages in the last step: the compiler then needs 0.9 GB at most,
 # and small servers build this themselves.
 [profile.server]
 inherits = "release"

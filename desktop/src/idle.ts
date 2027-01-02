@@ -15,6 +15,9 @@
  * screen doesn't count — the OS still reads 'locked' then; 'lock-screen' is
  * macOS / Windows only, where that reading exists).
  *
+ * Since the web app goes by what is on the screen, main.ts also asks for
+ * `screenOff`: locked or asleep alone, without the ten minutes.
+ *
  * Pure (no Electron imports) so it can be tested with plain Node — see
  * test/idle.test.ts. main.ts feeds it powerMonitor events and samples.
  */
@@ -31,6 +34,8 @@ export interface IdleSample {
 export class IdleTracker {
   private locked = false;
   private suspended = false;
+  /** The OS's own "locked" in the last reading. */
+  private systemLocked = false;
   /** When the earlier of the two flags was set (ms, per `now`). */
   private flaggedAt = 0;
   // Plain fields, not parameter properties: `npm test` runs this file
@@ -43,9 +48,15 @@ export class IdleTracker {
     this.now = now;
   }
 
+  /** Locked or asleep, as far as is known: nobody sees what is on the screen. */
+  get screenOff(): boolean {
+    return this.locked || this.suspended || this.systemLocked;
+  }
+
   /** Periodic poll. Returns the idle state, or null for "no change" (the
       sample could not be read and nothing else decides). */
   poll(sample: IdleSample | null): boolean | null {
+    if (sample) this.systemLocked = sample.systemLocked;
     if (this.locked || this.suspended) {
       // Back without the unlock / resume event: there has been input since
       // the lock / sleep (whole seconds, so a lock this instant never
@@ -80,6 +91,7 @@ export class IdleTracker {
       the OS reports the screen locked. */
   unlockScreen(sample: IdleSample | null): boolean {
     this.locked = false;
+    this.systemLocked = false;
     // The unlock itself is the evidence: a sample taken inside the event can
     // still read 'locked' for a moment, which would hold Away until the next
     // poll (30 s) for no reason.

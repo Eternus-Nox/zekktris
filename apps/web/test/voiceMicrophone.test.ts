@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
-  type Publication = { kind: string; source: string; isMuted: boolean; track: object };
+  type Publication = { kind: string; source: string; isMuted: boolean; track: object; mute(): Promise<void>; unmute(): Promise<void> };
   type Listener = (...args: unknown[]) => void;
   type Permissions = { canPublish: boolean; canPublishSources: number[] };
   const state = {
@@ -20,6 +20,8 @@ const h = vi.hoisted(() => {
     connect: async (): Promise<void> => {},
     /** Before a new microphone is published. */
     publish: async (): Promise<void> => {},
+    /** Before the camera does as it's told. */
+    camera: async (): Promise<void> => {},
   };
   const newRoom = () => {
     const listeners = new Map<string, Listener[]>();
@@ -31,14 +33,36 @@ const h = vi.hoisted(() => {
       off() {},
       async setMicrophoneEnabled(on: boolean) {
         const there = this.trackPublications.get('mic');
-        if (there) there.isMuted = !on;
+        if (there) await (on ? there.unmute() : there.mute());
         else if (on) {
           state.opened += 1;
           await state.publish();
           if (!this.permissions!.canPublish) throw new Error('insufficient permissions');
-          this.trackPublications.set('mic', { kind: 'audio', source: 'microphone', isMuted: false, track: {} });
+          published('mic', 'audio', 'microphone');
         }
       },
+      async setCameraEnabled(on: boolean) {
+        const there = this.trackPublications.get('camera');
+        await state.camera();
+        if (there) await (on ? there.unmute() : there.mute());
+        else if (on) published('camera', 'video', 'camera');
+      },
+    };
+    const published = (name: string, kind: string, source: string) => {
+      const publication: Publication = {
+        kind,
+        source,
+        isMuted: false,
+        track: {},
+        async mute() {
+          this.isMuted = true;
+        },
+        async unmute() {
+          this.isMuted = false;
+        },
+      };
+      localParticipant.trackPublications.set(name, publication);
+      room.emit('LocalTrackPublished', publication, localParticipant);
     };
     const room = {
       connected: false,
@@ -129,6 +153,9 @@ const permit = async (canPublish: boolean, canPublishSources: number[] = []): Pr
   await settle();
 };
 const isHeard = () => h.state.room?.localParticipant.trackPublications.get('mic')?.isMuted === false;
+const isSeen = () => h.state.room?.localParticipant.trackPublications.get('camera')?.isMuted === false;
+/** A media server says "switch it on", and LiveKit's library does this then. */
+const switchOn = (which: 'mic' | 'camera'): Promise<void> => h.state.room!.localParticipant.trackPublications.get(which).unmute();
 const isPublished = () => h.state.room!.localParticipant.trackPublications.has('mic');
 const press = async (event: 'keydown' | 'keyup' | 'blur', code = 'Space') => {
   const preventDefault = vi.fn();
@@ -177,6 +204,7 @@ beforeEach(async () => {
     permissions: { canPublish: true, canPublishSources: [] },
     connect: async () => {},
     publish: async () => {},
+    camera: async () => {},
   });
   vi.resetModules();
   voice = await import('../src/lib/voice');
@@ -528,5 +556,78 @@ describe('someone who muted themself', () => {
     await expect(join({ channelId: 'there' })).rejects.toThrow('Microphone permission denied');
     expect(h.state.room!.connected).toBe(true);
     expect(voice.isMicMuted()).toBe(true);
+  });
+});
+
+describe('a media server that switches things on', () => {
+  const SAID = (what: string) => `The call server tried to switch on your ${what}. It stays off.`;
+
+  it('gets nothing from someone who muted themself, and they are told', async () => {
+    await join();
+    await voice.setMicMuted(true);
+    await switchOn('mic');
+    expect(isHeard()).toBe(false);
+    expect(errors).toEqual([SAID('microphone')]);
+    await voice.setMicMuted(false);
+    expect(isHeard()).toBe(true);
+    await switchOn('mic');
+    expect(isHeard()).toBe(true);
+    expect(errors).toHaveLength(1);
+  });
+
+  it('gets nothing while they are deafened, nor between two presses of the key', async () => {
+    await join();
+    await voice.setDeafened(true);
+    await switchOn('mic');
+    expect(isHeard()).toBe(false);
+    await voice.setDeafened(false);
+    expect(isHeard()).toBe(true);
+    voice.setAudioMode('ptt');
+    await settle();
+    await switchOn('mic');
+    expect(isHeard()).toBe(false);
+    await press('keydown');
+    expect(isHeard()).toBe(true);
+  });
+
+  it('gets no picture either', async () => {
+    await join();
+    await voice.setCameraEnabled(true);
+    expect(isSeen()).toBe(true);
+    await voice.setCameraEnabled(false);
+    await switchOn('camera');
+    expect(isSeen()).toBe(false);
+    expect(errors).toEqual([SAID('camera')]);
+    await voice.setCameraEnabled(true);
+    expect(isSeen()).toBe(true);
+  });
+
+  it('gets nothing from a microphone that was published anew', async () => {
+    await join();
+    await permit(false);
+    await permit(true);
+    await voice.setMicMuted(true);
+    await switchOn('mic');
+    expect(isHeard()).toBe(false);
+  });
+
+  it('is not blamed for a press that the next one has overtaken', async () => {
+    await join();
+    await voice.setCameraEnabled(true);
+    await voice.setCameraEnabled(false);
+    let go = () => {};
+    h.state.camera = () => new Promise<void>((resolve) => (go = resolve));
+    const on = voice.setCameraEnabled(true);
+    const first = go;
+    const off = voice.setCameraEnabled(false);
+    first();
+    await settle();
+    go();
+    await Promise.all([on, off]);
+    expect(isSeen()).toBe(false);
+    expect(errors).toEqual([]);
+    h.state.camera = async () => {};
+    await switchOn('camera');
+    expect(errors).toEqual([SAID('camera')]);
   });
 });

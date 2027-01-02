@@ -7,6 +7,7 @@ use crate::for_staff::Event;
 use crate::gates::Said;
 use crate::refusal::{Refusal, bad_request};
 use crate::words::Words;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::mem::{replace, take};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ use zk_core::db::{Connection, Failed, Query};
 use zk_core::id::Id;
 use zk_core::{js, row};
 
-/// A change takes that long to be heard of.
+/// A change that the other server has made takes that long to be heard of.
 const KEPT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
@@ -35,19 +36,32 @@ struct Rules {
 }
 
 row! {
-    struct Settings {
-        spam_enabled: bool,
-        spam_max_messages: i32,
-        spam_window_seconds: i32,
-        spam_cooldown_seconds: i32,
-        word_filter_enabled: bool,
+    /// What an admin can set about it.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Settings {
+        /// None before anybody has set anything.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub id: Option<i32>,
+        pub spam_enabled: bool,
+        pub spam_max_messages: i32,
+        pub spam_window_seconds: i32,
+        pub spam_cooldown_seconds: i32,
+        pub word_filter_enabled: bool,
     }
 }
 
 const SETTINGS: Query = Query {
     name: "house rules",
-    sql: "SELECT spam_enabled, spam_max_messages, spam_window_seconds, spam_cooldown_seconds, word_filter_enabled FROM security_config LIMIT 1",
+    sql: "SELECT id, spam_enabled, spam_max_messages, spam_window_seconds, spam_cooldown_seconds, word_filter_enabled FROM security_config LIMIT 1",
 };
+
+impl Settings {
+    pub async fn read(db: &Connection) -> Result<Settings, Failed> {
+        let at_first = Settings { id: None, spam_enabled: true, spam_max_messages: 8, spam_window_seconds: 10, spam_cooldown_seconds: 600, word_filter_enabled: true };
+        Ok(db.one(&SETTINGS, []).await?.unwrap_or(at_first))
+    }
+}
 
 row! {
     struct Listed { word: String, watched: bool }
@@ -58,9 +72,7 @@ const LISTED: Query =
 
 impl Rules {
     async fn read(db: &Connection) -> Result<Rules, Failed> {
-        let (settings, listed): (Option<Settings>, Vec<Listed>) = try_join!(db.one(&SETTINGS, []), db.all(&LISTED, []))?;
-        let at_first = Settings { spam_enabled: true, spam_max_messages: 8, spam_window_seconds: 10, spam_cooldown_seconds: 600, word_filter_enabled: true };
-        let set = settings.unwrap_or(at_first);
+        let (set, listed): (Settings, Vec<Listed>) = try_join!(Settings::read(db), db.all(&LISTED, []))?;
         let seconds = |n: i32| Duration::from_secs(n.max(0) as u64);
         let words = |watched| Words::new(listed.iter().filter(|l| set.word_filter_enabled && l.watched == watched).map(|l| l.word.clone()));
         Ok(Rules {
@@ -84,6 +96,11 @@ impl HouseRules {
         let rules = Arc::new(Rules::read(db).await?);
         *self.now.lock().expect("never poisoned") = Some((Instant::now(), rules.clone()));
         Ok(rules)
+    }
+
+    /// Something was changed here, and counts from the next message on.
+    pub fn forget(&self) {
+        *self.now.lock().expect("never poisoned") = None;
     }
 }
 

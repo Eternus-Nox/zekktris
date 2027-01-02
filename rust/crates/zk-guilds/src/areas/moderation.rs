@@ -11,29 +11,29 @@ use crate::refusal::Refusal;
 use crate::request::{Answer, Cx, ok, ok_with};
 use crate::rights::{ADMINISTRATOR, Permission, READ_MESSAGE_HISTORY, VIEW_AUDIT_LOG, in_server, view};
 use crate::routes::{Route, routes};
-use crate::signin::person;
+use crate::signin::account;
 use serde::Serialize;
 use std::sync::Arc;
 use zk_core::db::{Connection, Json, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/guilds/:guildId/bans" => person(bans::all),
-    PUT "/api/v1/guilds/:guildId/bans/:userId" => person(bans::ban),
-    DELETE "/api/v1/guilds/:guildId/bans/:userId" => person(bans::unban),
-    GET "/api/v1/guilds/:guildId/audit-log" => person(audit_log),
-    GET "/api/v1/guilds/:guildId/audit-log/export" => person(whole_audit_log),
-    GET "/api/v1/guilds/:guildId/automod-rules" => person(automod::all),
-    POST "/api/v1/guilds/:guildId/automod-rules" => person(automod::add),
-    PATCH "/api/v1/guilds/:guildId/automod-rules/:ruleId" => person(automod::change),
-    DELETE "/api/v1/guilds/:guildId/automod-rules/:ruleId" => person(automod::remove),
-    GET "/api/v1/guilds/:guildId/reaction-roles" => person(reaction_roles::all),
-    PUT "/api/v1/guilds/:guildId/reaction-roles" => person(reaction_roles::set),
-    DELETE "/api/v1/guilds/:guildId/reaction-roles" => person(reaction_roles::remove),
-    GET "/api/v1/guilds/:guildId/reports" => person(reports::all),
-    POST "/api/v1/guilds/:guildId/reports" => person(reports::file),
-    PATCH "/api/v1/guilds/:guildId/reports/:reportId" => person(reports::handle),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/guilds/:guildId/bans" => account(bans::all),
+    PUT "/api/v1/guilds/:guildId/bans/:userId" => account(bans::ban),
+    DELETE "/api/v1/guilds/:guildId/bans/:userId" => account(bans::unban),
+    GET "/api/v1/guilds/:guildId/audit-log" => account(audit_log),
+    GET "/api/v1/guilds/:guildId/audit-log/export" => account(whole_audit_log),
+    GET "/api/v1/guilds/:guildId/automod-rules" => account(automod::all),
+    POST "/api/v1/guilds/:guildId/automod-rules" => account(automod::add),
+    PATCH "/api/v1/guilds/:guildId/automod-rules/:ruleId" => account(automod::change),
+    DELETE "/api/v1/guilds/:guildId/automod-rules/:ruleId" => account(automod::remove),
+    GET "/api/v1/guilds/:guildId/reaction-roles" => account(reaction_roles::all),
+    PUT "/api/v1/guilds/:guildId/reaction-roles" => account(reaction_roles::set),
+    DELETE "/api/v1/guilds/:guildId/reaction-roles" => account(reaction_roles::remove),
+    GET "/api/v1/guilds/:guildId/reports" => account(reports::all),
+    POST "/api/v1/guilds/:guildId/reports" => account(reports::file),
+    PATCH "/api/v1/guilds/:guildId/reports/:reportId" => account(reports::handle),
 ];
 
 /// What a message said is only for those who can read it where it was written,

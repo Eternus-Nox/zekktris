@@ -239,27 +239,54 @@ describe.runIf(dbReady)('cdn: random storage keys + private caching', () => {
     // path would already have converted it).
     const messageId = await newMessage();
     const id = nextSnowflake();
+    const name = 'x'.repeat(250); // as long as one can be
     const key = newStorageKey();
     track(id);
     const dir = path.join(env.UPLOAD_DIR, id.toString(), key);
     await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(path.join(dir, 'pic.png'), png);
+    await fs.writeFile(path.join(dir, `${name}.png`), png);
     await insertRow(messageId, {
       attachmentId: id,
-      filename: 'pic.png',
+      filename: `${name}.png`,
       contentType: 'image/png',
       size: png.length,
-      url: `/cdn/${id}/${key}/pic.png`,
+      url: `/cdn/${id}/${key}/${name}.png`,
     });
 
     const result = await compressStorageItem(id);
     expect(result.changed).toBe(true);
     const [row] = await db.select().from(schema.attachments).where(eq(schema.attachments.id, id));
-    expect(row!.url).toBe(`/cdn/${id}/${key}/pic.webp`);
-    expect(row!.filename).toBe('pic.webp');
-    await expect(fs.stat(path.join(dir, 'pic.png'))).rejects.toThrow();
+    expect(row!.url).toBe(`/cdn/${id}/${key}/${name}.webp`);
+    expect(row!.filename).toBe(`${name}.webp`);
+    await expect(fs.stat(path.join(dir, `${name}.png`))).rejects.toThrow();
     const res = await app.request(row!.url);
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toBe('image/webp');
+  });
+
+  it.runIf(canShrinkPictures())('admin compress of a thumbnail: its message still has one', async () => {
+    const png = makePng(640, 480, () => [20, 160, 60]);
+    const messageId = await newMessage();
+    // As a bot could send them while zk-media wasn't there.
+    const put = async (name: string, more: Parameters<typeof insertRow>[2]) => {
+      const id = nextSnowflake();
+      track(id);
+      const url = `/cdn/${id}/${newStorageKey()}/${name}`;
+      const file = path.join(env.UPLOAD_DIR, url.slice('/cdn/'.length));
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, png);
+      await insertRow(messageId, { attachmentId: id, filename: name, contentType: 'image/png', size: png.length, url }, more);
+      return { id, url };
+    };
+    const small = await put('small.png', { isThumbnail: true });
+    const large = await put('pic.png', { thumbnailUrl: small.url });
+    const other = await put('other.png', { thumbnailUrl: large.url });
+
+    expect((await compressStorageItem(small.id)).changed).toBe(true);
+    const thumbnailOf = async ({ id }: { id: bigint }) =>
+      (await db.select().from(schema.attachments).where(eq(schema.attachments.id, id)))[0]!.thumbnailUrl;
+    expect(await thumbnailOf(large)).toBe(small.url.replace(/png$/, 'webp'));
+    expect(await thumbnailOf(other)).toBe(large.url);
+    expect((await app.request((await thumbnailOf(large))!)).status).toBe(200);
   });
 });

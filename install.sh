@@ -126,7 +126,7 @@ env_set() {
     fi
     cat "$tmp" >.env; rm -f "$tmp"
 }
-env_get() { grep -E "^$1=" .env 2>/dev/null | head -1 | cut -d= -f2- | sed -E 's/^"(.*)"$/\1/'; }
+env_get() { grep -E "^$1=" .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r' | sed -E 's/^"(.*)"$/\1/'; }
 # Fill KEY only when it's missing or blank.
 env_default() { [[ -n "$(env_get "$1")" ]] || env_set "$1" "$2"; }
 
@@ -222,10 +222,10 @@ if [[ $NEED_ADDRESSING -eq 1 ]]; then
     step "Looking at the network"
 
     if command -v ip >/dev/null 2>&1; then
-        LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+        LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
     fi
     if [[ -z "$LAN_IP" && "$OS" == "Darwin" ]]; then
-        iface="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')"
+        iface="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}' || true)"
         [[ -n "$iface" ]] && LAN_IP="$(ipconfig getifaddr "$iface" 2>/dev/null || true)"
     fi
     [[ -z "$LAN_IP" ]] && LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
@@ -242,9 +242,9 @@ if [[ $NEED_ADDRESSING -eq 1 ]]; then
     # Is the public IP on one of this machine's own interfaces? (a VPS)
     if [[ -n "$PUBLIC_IP" ]]; then
         if command -v ip >/dev/null 2>&1; then
-            ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -qx "$PUBLIC_IP" && DIRECT=1
+            ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -x "$PUBLIC_IP" >/dev/null && DIRECT=1
         else
-            ifconfig 2>/dev/null | awk '/inet / {print $2}' | grep -qx "$PUBLIC_IP" && DIRECT=1
+            ifconfig 2>/dev/null | awk '/inet / {print $2}' | grep -x "$PUBLIC_IP" >/dev/null && DIRECT=1
         fi
     fi
     if [[ -n "$PUBLIC_IP" ]] && is_cgnat_ipv4 "$PUBLIC_IP"; then CGNAT=1; fi
@@ -328,8 +328,8 @@ fi
 port_in_use() { # port proto(tcp|udp) → 0 if something already listens
     local port="$1" proto="$2"
     if command -v ss >/dev/null 2>&1; then
-        if [[ "$proto" == "tcp" ]]; then ss -Hltn "sport = :$port" 2>/dev/null | grep -q .
-        else ss -Hlun "sport = :$port" 2>/dev/null | grep -q .; fi
+        if [[ "$proto" == "tcp" ]]; then ss -Hltn "sport = :$port" 2>/dev/null | grep . >/dev/null
+        else ss -Hlun "sport = :$port" 2>/dev/null | grep . >/dev/null; fi
     elif command -v lsof >/dev/null 2>&1; then
         if [[ "$proto" == "tcp" ]]; then lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
         else lsof -nP -iUDP:"$port" >/dev/null 2>&1; fi
@@ -651,7 +651,7 @@ fi
 
 step "Building and starting Zekktris"
 info "The first build takes several minutes."
-build_images
+build_images || fail "The build failed. Fix the problem above (a network failure, a full disk, or less than 1.5 GB of free memory), then run ./install.sh again."
 $COMPOSE up -d api || fail "Couldn't start the server. Fix the problem above, then run ./install.sh again."
 
 step "Waiting for the server to come up"
@@ -660,7 +660,7 @@ if ! wait_for_api 180 "The server is handing its uploads folder to its unprivile
     $COMPOSE logs --tail=60 api || true
     fail "Fix the problem above, then run ./install.sh again."
 fi
-start_the_rest || fail "The server is running, but the rest of Zekktris didn't start. Fix the problem above, then run: $COMPOSE up -d"
+start_the_rest || fail "The server is running, but the rest of Zekktris didn't start. Fix the problem above, then run ./install.sh again."
 ok "Server is running"
 # This code now runs healthy, which finishes any update.sh run that stopped
 # halfway; left marked, its next run would roll back past it on a failure.
@@ -668,7 +668,10 @@ ok "Server is running"
 # scripts' exception (scripts/lib/git-trust.sh), and the marker would stay.
 # shellcheck source=scripts/lib/git-trust.sh
 [[ -f "$ROOT/scripts/lib/git-trust.sh" ]] && . "$ROOT/scripts/lib/git-trust.sh" && zk_git_trust "$ROOT"
-if GITDIR="$(git rev-parse --absolute-git-dir 2>/dev/null)"; then rm -f "$GITDIR/zekktris-update-unfinished"; fi
+if GITDIR="$(git rev-parse --absolute-git-dir 2>/dev/null)"; then
+    rm -f "$GITDIR/zekktris-update-unfinished"
+    git rev-parse HEAD > "$GITDIR/zekktris-update-healthy"
+fi
 admin_account_create
 
 HTTPS_OK=0
@@ -712,6 +715,9 @@ if [[ "$OS" == "Linux" ]]; then
     info "(on Unraid from a .cron file on the flash drive, so they survive reboots)."
     if [[ -n "$SUDO" ]] && ! command -v sudo >/dev/null 2>&1; then
         warn "sudo isn't available — as root, run: ./scripts/doctor.sh --fix"
+    elif ! command -v crontab >/dev/null 2>&1; then
+        warn "cron isn't installed, so nothing would start them. Install it (Debian, Ubuntu:"
+        warn "${SUDO:+sudo }apt install cron), then run: ${SUDO:+sudo }./scripts/doctor.sh --fix"
     elif confirm "Set them up now (runs ${SUDO:+sudo }./scripts/doctor.sh --fix, which also checks the server)?" Y; then
         if $SUDO ./scripts/doctor.sh --fix; then
             ok "Scheduled jobs are in place and every check passed"
@@ -755,7 +761,8 @@ echo "  Update later:      ./scripts/update.sh"
 echo "  Check health:      ./scripts/doctor.sh"
 [[ "$OS" == "Linux" ]] && echo "  Voice guard:       ops/livekit-guard.sh --status"
 echo "  Logs:              $COMPOSE logs -f"
-echo "  Your data:         $DATA_DIR  (back up its db and uploads folders)"
+echo "  Back up:           ./scripts/backup.sh"
+echo "  Your data:         $DATA_DIR"
 echo
 echo "${DIM}Phone notifications: Zekktris's official iOS/Android apps receive push"
 echo "notifications only from servers that hold the app's push keys. Everything"

@@ -548,13 +548,20 @@ const SCRIPTS = new Map<string, Script>([
       return null;
     },
   ],
-  // rust/crates/zk-app/src/ids.rs: keep the lease, if it is still ours
+  // rust/crates/zk-app/src/lease.rs: keep it, if it is still ours, and give it back
   [
     fold(`if redis.call('get', KEYS[1]) == ARGV[1] then
             return redis.call('pexpire', KEYS[1], ARGV[2])
           end
           return 0`),
     (call, key, [mine, ms]) => (call('GET', key) === mine ? call('PEXPIRE', key, ms!) : 0),
+  ],
+  [
+    fold(`if redis.call('get', KEYS[1]) == ARGV[1] then
+            return redis.call('del', KEYS[1])
+          end
+          return 0`),
+    (call, key, [mine]) => (call('GET', key) === mine ? call('DEL', key) : 0),
   ],
 ]);
 

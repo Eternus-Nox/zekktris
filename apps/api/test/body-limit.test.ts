@@ -27,9 +27,9 @@ import { serve, type ServerType } from '@hono/node-server';
 import { z } from 'zod';
 import { createApp, UPLOAD_ROUTES } from '../src/server';
 import { errorHandler } from '../src/middleware';
-import { limitBody, bodyOverflowed, bodyTooLarge } from '../src/middleware/bodyLimit';
+import { limitBody, whyRefused } from '../src/middleware/bodyLimit';
 import { multipartCompat, parseFormBody } from '../src/middleware/multipartCompat';
-import { validate } from '../src/lib/validate';
+import { bodyOrNone, validate } from '../src/lib/validate';
 
 const MB = 1024 * 1024;
 const CHUNK = 64 * 1024;
@@ -63,6 +63,10 @@ function limitedApp() {
     calls.handler++;
     return c.json(c.req.valid('json'));
   });
+  app.post('/json-or-none', async (c) => {
+    calls.handler++;
+    return c.json(await bodyOrNone(c, z.object({ a: z.number().optional() })));
+  });
   app.post('/text', async (c) => {
     calls.handler++;
     return c.text(String((await c.req.text()).length));
@@ -77,7 +81,7 @@ function limitedApp() {
     calls.handler++;
     return c.json({ ok: true });
   });
-  app.onError((err, c) => errorHandler(bodyOverflowed(c) ? bodyTooLarge() : err, c));
+  app.onError((err, c) => errorHandler(whyRefused(c) ?? err, c));
   return { app, calls };
 }
 
@@ -108,6 +112,7 @@ describe('limitBody', () => {
   it('fails an over-cap stream at the cap with a 413, whatever reads it, without reading on', async () => {
     for (const [path, headers] of [
       ['/json', { 'content-type': 'application/json' }], // Hono's validator reports it as malformed JSON
+      ['/json-or-none', {}], // what can't be read counts as an empty one
       ['/text', {}],
       ['/form', { 'content-type': 'multipart/form-data; boundary=abc' }],
     ] as const) {
@@ -339,6 +344,12 @@ describe('createApp() body limits over a real connection', () => {
     // The same route as JSON is held to 8 MB.
     const asJson = await headersOnly('/api/v1/users/@me/avatar', { 'content-type': 'application/json', 'content-length': nine });
     expect(asJson.status).toBe(413);
+
+    // All servers in one file may be larger than anything else, and is let
+    // through to auth, too.
+    const backup = (size: number) => headersOnly('/api/v1/admin/backup/restore', { 'content-type': 'application/json', 'content-length': String(size) });
+    expect((await backup(100 * MB)).status).toBe(401);
+    expect((await backup(100 * MB + 1)).status).toBe(413);
 
     // And past the upload ceiling it is refused too.
     const huge = await headersOnly('/api/v1/users/@me/avatar', { 'content-type': multipart, 'content-length': String(15 * MB) });

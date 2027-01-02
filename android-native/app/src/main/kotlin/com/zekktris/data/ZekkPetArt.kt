@@ -9,7 +9,7 @@ import kotlin.math.sin
 /**
  * Zekk Pet art — the creature as data. One original creature, every stage ×
  * mood resolved to a list of primitives in a 100×100 space, back to front:
- * wings, arms, feet, body, belly, antennae, face, extras. Web (lib/petArt.ts)
+ * wings, arms, feet, body, belly, face, antennae, extras. Web (lib/petArt.ts)
  * and iOS draw the SAME numbers, so this is the geometry, not a picture: no
  * Android types. ui/components/ZekkPet.kt turns the list into Canvas calls,
  * and ZekkPetTest checks the numbers per stage and mood.
@@ -58,6 +58,7 @@ object ZekkPetArt {
     const val HEART_X = 50f
     const val HEART_Y = 26f
     const val HEART_RISE = 20f
+    const val HEART_SECONDS = 0.8
 
     /** Egg progress (towards level 1) from which the shell shows a crack. */
     const val CRACK_AT = 0.8f
@@ -201,7 +202,7 @@ object ZekkPetArt {
     // ── Primitives ────────────────────────────────────────────────────────
 
     /** Which part of the pet a primitive draws (the tests use it). */
-    enum class Part { Wing, Arm, Foot, Body, Spot, Belly, Antenna, Face, Crack, Crown, Sparkle, Zzz, Heart }
+    enum class Part { Wing, Arm, Foot, Body, Spot, Belly, Antenna, Face, Crack, Crown, Sparkle, Heart }
 
     sealed interface PetShape {
         val part: Part
@@ -314,8 +315,6 @@ object ZekkPetArt {
                     out += PetShape.Curve(face, Point(ex - er, ey + 1), Point(ex, ey - er), Point(ex + er, ey + 1), Ink.Eye)
                 }
                 out += PetShape.HalfOval(face, 50f, my, 9 * sc, 7 * sc, Ink.Mouth)
-                out += PetShape.Polygon(Part.Sparkle, sparklePoints(20f, 40f, 3f), Ink.Sparkle)
-                out += PetShape.Polygon(Part.Sparkle, sparklePoints(80f, 44f, 2.5f), Ink.Sparkle)
             }
             Mood.Lonely -> {
                 roundEyes(1f)
@@ -374,24 +373,33 @@ object ZekkPetArt {
         for (a in g.arms) out += PetShape.Oval(Part.Arm, a, Ink.Body, Ink.Outline)
         for (f in g.feet) out += PetShape.Oval(Part.Foot, f, Ink.Outline)
         out += PetShape.Oval(Part.Body, g.body, Ink.Body, Ink.Outline)
+        // Its front, which wanders to the side as it turns.
         g.belly?.let { out += PetShape.Oval(Part.Belly, it, Ink.Belly) }
+        g.eyes?.let { out += faceShapes(it, mood) }
         for (a in g.antennae) {
             out += PetShape.Lines(Part.Antenna, listOf(a.from, a.to), Ink.Outline)
             out += if (a.star) PetShape.Polygon(Part.Antenna, starPoints(a.tip.x, a.tip.y, 5f, 2.2f), Ink.Accent)
             else PetShape.Circle(Part.Antenna, a.tip.x, a.tip.y, 4f, Ink.Accent)
         }
-        g.eyes?.let { out += faceShapes(it, mood) }
         // Extras.
+        if (mood == Mood.Thriving) {
+            out += PetShape.Polygon(Part.Sparkle, sparklePoints(20f, 40f, 3f), Ink.Sparkle)
+            out += PetShape.Polygon(Part.Sparkle, sparklePoints(80f, 44f, 2.5f), Ink.Sparkle)
+        }
         g.crown?.let { out += PetShape.Polygon(Part.Crown, it, Ink.Gold, Ink.GoldDark, 1.5f) }
         for (s in g.sparkles) out += PetShape.Polygon(Part.Sparkle, sparklePoints(s.x, s.y, s.r), Ink.Sparkle)
-        if (mood == Mood.Asleep) {
-            // Up and to the right, clear of every antenna, star, crown and
-            // sparkle; in the belly colour so they read on the dark card.
-            out += PetShape.Lines(Part.Zzz, zPoints(74f, 26f, 6f), Ink.Belly, 2f)
-            out += PetShape.Lines(Part.Zzz, zPoints(80f, 14f, 8f), Ink.Belly, 2f)
-            out += PetShape.Lines(Part.Zzz, zPoints(88f, 2f, 10f), Ink.Belly, 2f)
-        }
         return out
+    }
+
+    /** A Z over a sleeping pet, and how much of it shows. */
+    data class Zzz(val points: List<Point>, val alpha: Float)
+
+    /** The three Zs of a sleeping pet at [t] seconds. They rise one after the
+     *  other, growing: up and to the right, clear of every antenna, star,
+     *  crown and sparkle; in the belly colour so they read on the dark card. */
+    fun zzz(t: Double): List<Zzz> = List(3) { i ->
+        val way = ((t / 4.5 + i / 3.0 + 0.1) % 1).toFloat()
+        Zzz(zPoints(72 + 20 * way, 29 - 36 * way, 5 + 6 * way), minOf(1f, way * 8, (1 - way) * 4))
     }
 
     /** The tap heart (two circles and a triangle) centred on ([x], [y]). */
@@ -400,54 +408,4 @@ object ZekkPetArt {
         PetShape.Circle(Part.Heart, x + 3, y, 3.5f, Ink.Heart),
         PetShape.Polygon(Part.Heart, listOf(Point(x - 6.3f, y + 1.5f), Point(x + 6.3f, y + 1.5f), Point(x, y + 9)), Ink.Heart),
     )
-
-    // ── Motion ────────────────────────────────────────────────────────────
-
-    /** The idle animation: asleep pets breathe (no bob), eggs wobble, the
-     *  rest bob. Reduced-motion settings turn all of them off. */
-    enum class Motion { Breathe, Wobble, Bob }
-
-    fun motion(stage: Stage, mood: Mood): Motion = when {
-        mood == Mood.Asleep -> Motion.Breathe
-        stage == Stage.Egg -> Motion.Wobble
-        else -> Motion.Bob
-    }
-
-    /** Idle bob: ±[BOB_UNITS] units, one way per half of a 2.4 s period, ease in-out. */
-    const val BOB_UNITS = 2f
-    const val BOB_HALF_MS = 1_200
-
-    /** Asleep: scale 1 → [BREATHE_SCALE] and back over 3.2 s, ease in-out. */
-    const val BREATHE_SCALE = 1.03f
-    const val BREATHE_HALF_MS = 1_600
-
-    /** The egg's wobble: one every 3 s. */
-    const val WOBBLE_PERIOD_MS = 3_000
-
-    /** Tap: the squash lasts 0.15 s and the heart 0.8 s. */
-    const val SQUASH_MS = 150
-    const val HEART_MS = 800
-
-    private val WOBBLE_STOPS = floatArrayOf(0f, -4f, 4f, -4f, 0f)
-    private const val WOBBLE_LEG_MS = 180f
-
-    /** The egg's tilt (degrees, about the ground point) [ms] into its 3 s
-     *  cycle: −4°, +4°, −4° and back to 0 over the first 0.72 s, each leg
-     *  shaped by [ease] (ease in-out on screen), then still. */
-    fun wobbleAngle(ms: Float, ease: (Float) -> Float = { it }): Float {
-        val t = ms.mod(WOBBLE_PERIOD_MS.toFloat())
-        val legs = WOBBLE_STOPS.size - 1
-        if (t >= legs * WOBBLE_LEG_MS) return 0f
-        val i = (t / WOBBLE_LEG_MS).toInt().coerceIn(0, legs - 1)
-        val f = (t - i * WOBBLE_LEG_MS) / WOBBLE_LEG_MS
-        return WOBBLE_STOPS[i] + (WOBBLE_STOPS[i + 1] - WOBBLE_STOPS[i]) * ease(f)
-    }
-
-    /** The tap squash [phase] (0–1) through it: (scaleX, scaleY), out to
-     *  (1.04, 0.94) at the middle and back. */
-    fun squashScale(phase: Float): Pair<Float, Float> {
-        val p = phase.coerceIn(0f, 1f)
-        val k = 1f - kotlin.math.abs(2f * p - 1f)
-        return (1f + 0.04f * k) to (1f - 0.06f * k)
-    }
 }

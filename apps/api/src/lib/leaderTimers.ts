@@ -20,7 +20,7 @@ import { isLeader } from '../cluster';
  * NOT for per-process housekeeping — an in-memory cache sweep has to run in
  * every process that owns a cache. Those keep using plain setInterval.
  */
-export function leaderInterval(fn: () => void, ms: number): ReturnType<typeof setInterval> {
+export function leaderInterval(fn: () => unknown, ms: number): ReturnType<typeof setInterval> {
   return setInterval(() => {
     if (!isLeader()) return;
     fn();
@@ -34,7 +34,7 @@ export function leaderInterval(fn: () => void, ms: number): ReturnType<typeof se
  * which is exactly the concurrent run leaderInterval exists to prevent. A
  * non-leader skips it; the leader's own interval covers the work.
  */
-export function leaderTimeout(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+export function leaderTimeout(fn: () => unknown, ms: number): ReturnType<typeof setTimeout> {
   return setTimeout(() => {
     if (!isLeader()) return;
     fn();

@@ -50,20 +50,23 @@ server*). The remaining gaps are listed under *Not built yet*.
   blocked list, and tap a friend to open or create a DM and jump in.
 - **Presence**: online / idle / dnd / offline dots on avatars (DM list, message
   authors, your own), seeded from the DTOs and updated live from
-  `PRESENCE_UPDATE` gateway events. Your status follows the device you are
-  actually using: the phone reports its own activity to the gateway — active
-  while the app is in the foreground and was touched or typed in within 5
-  minutes (or you're talking in voice), idle the moment it goes to the
-  background or when it is woken in the background for a call — in
-  IDENTIFY/RESUME and as `PRESENCE_UPDATE` (op 3) on each change. The server
+  `PRESENCE_UPDATE` gateway events. Somebody is online only while the app is
+  open in front of them, or they are in a call: a connection alone says
+  nothing. The phone tells the gateway which of three it is (`active`, `away`),
+  in IDENTIFY/RESUME and as `PRESENCE_UPDATE` (op 3) on each change: in use
+  while the app is on the screen and was touched within 5 minutes, or in a
+  call; away while it is on the screen untouched; not there as soon as it is in
+  the background, locked or closed, or after 30 minutes untouched. The server
   combines every device's report with the status you picked: picked Online
-  reads Online while any device is in use and Away once none is. Your own dot
+  reads Online while any device is in use, Away while one is only on a screen,
+  and offline once none is there (after a few seconds, so that a quick look at
+  another app isn't seen). Your own dot
   shows that effective status (from the `PRESENCE_UPDATE`s about you; before
   the first one, the self user's `effectiveStatus`); the Settings picker shows
   the status you picked (`chosenStatus`; `status` carries the stored pick for
   older builds, which reads `idle` during an older app's automatic away while
-  `chosenStatus` reads `online`). A pick is sent with `statusSource: "manual"` so the server keeps a
-  picked Away after your last device disconnects. Logic in
+  `chosenStatus` reads `online`). A pick is sent with `statusSource: "manual"`,
+  so that the server can tell it from an older app's automatic one. Logic in
   `DevicePresence.swift`. A server without multi-device presence (its READY
   has no `features.presence_activity`) gets the old behaviour: the app
   PATCHes your status to idle after 5 minutes without input and back to

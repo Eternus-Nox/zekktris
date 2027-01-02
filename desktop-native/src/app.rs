@@ -824,11 +824,12 @@ impl State {
     /// The window only ever shows the chosen server, so without it there is nothing to show. The same server at a new
     /// address is followed. Anything else is for the person to decide.
     fn moved(&mut self, address: &str) -> Vec<Do> {
+        // Nothing came, unless the page from before is still there. Whoever closes the window for the server without a
+        // choice has it opened again, and is asked then.
+        if self.shows != Shows::Website {
+            self.shows = Shows::Nothing;
+        }
         if self.server_window != ServerWindow::Closed {
-            // Once that window is closed it is opened again, and then somebody is asked.
-            if self.shows != Shows::Website {
-                self.shows = Shows::Nothing;
-            }
             return vec![];
         }
         match server::origin(address).ok() {
@@ -1808,6 +1809,11 @@ mod tests {
         app.choose_server();
         assert_eq!(app.step(Event::Time, 5_000), [open("/")]);
         assert_eq!(app.step(moves(), 5_000), []);
+        assert_eq!(app.step(CLOSE, 5_000), [Do::CloseServerWindow, open("/")]);
+        // And when that window was opened before it was clear whose the new address is.
+        app.step(says(FromPage::Moved("https://www.chat.example.com/".into())), 5_000);
+        app.choose_server();
+        assert_eq!(app.step(Event::Checked(false), 5_000), []);
         assert_eq!(app.step(CLOSE, 5_000), [Do::CloseServerWindow, open("/")]);
         assert_eq!(app.step(moves(), 5_000)[0], Do::Hide);
     }

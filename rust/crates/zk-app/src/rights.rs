@@ -308,15 +308,14 @@ fn listed(rights: Rights, channels: &[Listed], within: impl Fn(&Listed) -> Right
     seen.extend(threads);
     // A category shows if something in it does, and an empty one only to
     // whoever manages channels.
-    let is_category = |c: &Listed| c.kind == "guild_category";
-    let filled: HashSet<Id> = channels.iter().filter(|c| !is_category(c) && seen.contains_key(&c.id)).filter_map(|c| c.parent_id).collect();
-    if !rights.may(MANAGE_CHANNELS) {
-        for empty in channels.iter().filter(|c| is_category(c) && !filled.contains(&c.id)) {
-            seen.remove(&empty.id);
+    let (categories, others): (Vec<&Listed>, Vec<&Listed>) = channels.iter().partition(|c| c.kind == "guild_category");
+    let filled: HashSet<Id> = others.iter().filter(|c| seen.contains_key(&c.id)).filter_map(|c| c.parent_id).collect();
+    for category in categories {
+        if filled.contains(&category.id) {
+            seen.entry(category.id).or_insert_with(|| within(category));
+        } else if !rights.may(MANAGE_CHANNELS) {
+            seen.remove(&category.id);
         }
-    }
-    for id in filled {
-        seen.entry(id).or_insert_with(|| channels.iter().find(|c| c.id == id).map(&within).unwrap_or_default());
     }
     seen
 }
@@ -547,9 +546,8 @@ mod tests {
                     let view = view(&db, guild, user, also).await.unwrap();
                     assert_eq!(view.as_ref().map(|v| (v.rights, &v.channels)), everywhere.get(&guild).map(|v| (v.rights, &v.channels)), "{user} in {guild} and elsewhere");
                     for (id, rights) in view.iter().flat_map(|v| &v.channels) {
-                        // The heading over a channel may be one that was deleted.
                         let alone = all.iter().find(|p| p.id == *id && p.live).map(|p| p.rights);
-                        assert_eq!(*rights, alone.unwrap_or_default(), "{user} in {id}, of all in {guild}");
+                        assert_eq!(Some(*rights), alone, "{user} in {id}, of all in {guild}");
                     }
                     let mut seen: Vec<Id> = view.into_iter().flat_map(|v| v.channels.into_keys()).collect();
                     seen.sort_unstable();

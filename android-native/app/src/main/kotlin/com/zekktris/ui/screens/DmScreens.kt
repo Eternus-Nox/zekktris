@@ -217,10 +217,12 @@ fun FriendsScreen(store: AppStore, state: AppState, onBack: () -> Unit) {
                     SectionLabel("BLOCKED")
                     blocked.forEach { r ->
                         FriendRow(r.user, presence = null, dim = true) {
-                            Text(
-                                "Unblock", color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.Medium, fontSize = 13.sp,
-                                modifier = Modifier.clickable { store.unblockUser(r.user.id) },
-                            )
+                            UnlessGuarded(state) {
+                                Text(
+                                    "Unblock", color = p.accent, fontFamily = ZkSans, fontWeight = FontWeight.Medium, fontSize = 13.sp,
+                                    modifier = Modifier.clickable { store.unblockUser(r.user.id) },
+                                )
+                            }
                         }
                     }
                 }

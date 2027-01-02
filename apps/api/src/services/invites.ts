@@ -20,10 +20,12 @@ import { randomCode } from '../lib/ids';
 import { writeAudit } from './audit';
 import { assertNotBanned } from './bans';
 import { assertJoinAllowed, refuseOneTooMany } from './raidProtection';
-import { settleIn } from './members';
+import { holdMembership, settleIn } from './members';
 import { seedGuildReadOnJoin } from './readStates';
 import * as supervision from './supervision';
 import { INVITE_CODE_LENGTH } from '@zekktris/shared/constants';
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 // Alphabet skips visually ambiguous chars (0/O, 1/l/I) to make codes readable.
 const inviteAlphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -184,13 +186,10 @@ export async function pruneDeadInvites(graceMs: number): Promise<number> {
 /**
  * Redeem an invite to join the guild. Idempotent: if the user is already a
  * member of the target guild, this returns success without consuming a use.
+ * `approval`: a guardian has said yes to it, in this transaction.
  */
-export async function acceptInvite(
-  code: string,
-  userId: bigint,
-  opts?: { skipSupervisionCheck?: boolean },
-) {
-  const result = await db.transaction(async (tx) => {
+export async function acceptInvite(code: string, userId: bigint, approval?: Tx) {
+  const result = await (approval ?? db).transaction(async (tx) => {
     // Step 0: read the invite (without consuming) to know the guild it
     // points at. We need this before checking membership. Join on
     // guilds so we can verify the target hasn't been soft-deleted —
@@ -210,7 +209,10 @@ export async function acceptInvite(
 
     // Parental controls: a supervised child may be barred from this
     // server. Skipped when the parent is approving an earlier request.
-    if (!opts?.skipSupervisionCheck) {
+    if (!approval) {
+      // A guardian who bars them at this moment waits until they are in, and
+      // then takes them out.
+      await holdMembership(tx, invite.guildId, userId);
       // Blanket capability gate: an unlinked minor (or a linked child whose
       // guardian disabled joining) can't join servers at all.
       const restr = await supervision.getEffectiveRestrictions(userId, tx);
@@ -262,7 +264,7 @@ export async function acceptInvite(
 
     // Before consuming a use, so that a blocked join doesn't burn one. Skipped
     // when a parent has approved the join.
-    if (!opts?.skipSupervisionCheck && !(await assertJoinAllowed(tx, guild, userId))) return guild.id;
+    if (!approval && !(await assertJoinAllowed(tx, guild, userId))) return guild.id;
 
     // Step 3: in, unless another tap on the same link was faster. That one is
     // waited for here, and it took the invite's use for both.
@@ -335,7 +337,8 @@ export async function acceptInvite(
  * The parent's approval is itself the authorization, so we add the membership
  * directly and don't consume an invite use. Raid-protection / supervision
  * gates are skipped for the same reason acceptInvite skips them on the
- * approval path: this join was already vetted by a parent.
+ * approval path: this join was already vetted by a parent, who may not pass a
+ * block either (supervision.ts approveRequest).
  *
  * Idempotent (already-member → no-op). Mirrors acceptInvite's member insert:
  * deleted-guild guard, ban check, rules→membershipState, member.join audit.
@@ -343,8 +346,9 @@ export async function acceptInvite(
 export async function joinGuildByApproval(
   guildId: bigint,
   userId: bigint,
+  approval?: Tx,
 ): Promise<{ guildId: bigint; alreadyMember: boolean }> {
-  return db.transaction(async (tx) => {
+  return (approval ?? db).transaction(async (tx) => {
     const [guild] = await tx
       .select({ rulesContent: schema.guilds.rulesContent })
       .from(schema.guilds)

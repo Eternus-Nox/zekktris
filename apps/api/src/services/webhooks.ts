@@ -37,11 +37,13 @@ import { writeAudit } from './audit';
 import { log } from '../log';
 import { createMessage } from './messages';
 import { isBanned } from './bans';
+import { getMember } from './members';
 import { isCurrentlyBanned } from './instanceBans';
 import { ownerMayAct } from './botOwner';
 import { containsListedWord } from './security';
 import * as dispatch from '../gateway/dispatch';
 import { toMessage } from '../lib/dto';
+import { storedImageUrl } from '../lib/mediaProxyUrl';
 import { computeMemberChannelPermissions, Permissions, hasPermission } from './permissions';
 
 // ── Token generation ───────────────────────────────────────────────────────
@@ -103,7 +105,7 @@ function validateAvatarUrl(url: string | null | undefined): string | null {
   if (!/^(https?:\/\/|\/cdn\/)/i.test(trimmed)) {
     throw errors.badRequest('Webhook avatar URL must be http(s) or a /cdn/ path');
   }
-  return trimmed;
+  return storedImageUrl(trimmed);
 }
 
 // ── Permission gate ────────────────────────────────────────────────────────
@@ -318,6 +320,12 @@ function richEmbedLinks(embeds: schema.MessageEmbedJson[] | null | undefined): s
     .filter((url): url is string => !!url);
 }
 
+/** By a guardian. Nobody is as long as they are in: a server has its owner in it. */
+async function isKeptOut(guildId: bigint, userId: bigint): Promise<boolean> {
+  const { isGuildBlockedForChild } = await import('./supervision');
+  return (await isGuildBlockedForChild(userId, guildId)) && !(await getMember(guildId, userId));
+}
+
 /** Webhooks whose refusal for a mute has been logged. */
 const saidMuted = new Set<bigint>();
 
@@ -375,8 +383,8 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
   //     banned)
   //   - owner is soft-deleted (account-deletion in flight; we
   //     shouldn't keep posting as them)
-  // The same if this server has banned them, or whoever's bot it was: they
-  // still have its address.
+  // The same if this server has banned them, or whoever's bot it was, or if a
+  // guardian keeps them out of it: they still have its address.
   // All of these return the generic invalid-token surface so the
   // failure mode of a compromised token from a deleted/banned user
   // looks identical to a wrong token.
@@ -397,7 +405,8 @@ export async function executeWebhook(input: ExecuteWebhookInput): Promise<schema
     // Made by a bot: the person behind that must be all right too.
     !(await ownerMayAct(ownerRows[0])) ||
     (await isBanned(wh.guildId, ownerRows[0].id)) ||
-    (ownerRows[0].botOwnerId !== null && (await isBanned(wh.guildId, ownerRows[0].botOwnerId)))
+    (ownerRows[0].botOwnerId !== null && (await isBanned(wh.guildId, ownerRows[0].botOwnerId))) ||
+    (await isKeptOut(wh.guildId, ownerRows[0].botOwnerId ?? ownerRows[0].id))
   ) {
     throw errors.unauthenticated('Invalid webhook id or token');
   }

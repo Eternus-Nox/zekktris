@@ -1,20 +1,17 @@
 /**
  * Account inactivity sweep
  * ------------------------
- * Background job that hard-deletes user accounts inactive for more
- * than INACTIVITY_TTL_DAYS days. "Active" is defined as the user
- * having any non-revoked session whose lastUsedAt is recent — that
- * timestamp is bumped by the refresh-token rotation, which fires
- * every time the user has the app open and an access token expires
- * (every ~15 minutes).
+ * Background job that hard-deletes user accounts that show no sign of life
+ * for more than INACTIVITY_TTL_DAYS days. Such a sign is a session that was
+ * used (the refresh-token rotation bumps its lastUsedAt every ~15 minutes
+ * while an app is open), a live connection (users.lastSeenAt, which somebody
+ * invisible doesn't leave), a message, and the sign-up itself: the latest of
+ * them counts.
  *
- * Edge cases:
- *   - Users with no sessions at all (created account but never
- *     logged in): fall back to users.createdAt for the cutoff. A
- *     dormant signup never used is still expired after the same
- *     window — keeps stale registrations from accumulating.
- *   - Users currently in the middle of a session: their session row
- *     was bumped on the last refresh, so they're protected.
+ * A session ends 30 days after its last use, and is tidied away soon after
+ * that. Everybody's last one stays (purgeExpiredSessions): without it an
+ * account would look as if nobody had used it since it was made, and would go
+ * after five weeks away instead of a year.
  *
  * Cascading effects (all already wired in the schema's FKs):
  *   - sessions, guildMembers, memberRoles, dmRecipients, channelOverrides,
@@ -22,8 +19,7 @@
  *     ON DELETE CASCADE — cleaned up automatically
  *   - messages.authorId: ON DELETE SET NULL — message history preserved
  *     with a tombstoned author so channel scrollback doesn't gap
- *   - guilds.ownerId: ON DELETE SET NULL — orphaned guilds remain
- *     until a server admin/operator transfers or deletes them
+ *   - guilds.ownerId: ON DELETE RESTRICT — whoever owns a server is left out
  *   - reaction_roles.createdBy: ON DELETE SET NULL (migration 0127;
  *     was NO ACTION and failed every chunk holding such a creator)
  *
@@ -37,10 +33,11 @@
  * calls. We don't manage timers here.
  */
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, isNull, lt, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { env } from '../env';
 import { log } from '../log';
+import { minSnowflakeForDate } from '../snowflake';
 
 /** Result shape for telemetry / log lines. */
 export interface SweepResult {
@@ -65,21 +62,20 @@ export async function sweepInactiveAccounts(): Promise<SweepResult> {
   if (!Number.isFinite(ttlDays) || ttlDays <= 0) {
     return { cutoff: new Date(0), deleted: 0, durationMs: Date.now() - start };
   }
-  const cutoff = new Date(Date.now() - ttlDays * 24 * 60 * 60 * 1000);
+  const daysAgo = (days: number) => new Date(start - days * 24 * 60 * 60 * 1000);
+  const cutoff = daysAgo(ttlDays);
 
-  // We compute eligibility in a single query that covers two cases:
-  //   (a) The user has at least one session row, and the most recent
-  //       sessions.lastUsedAt is older than the cutoff (regardless of
-  //       revoked state — a revoked session still represents past
-  //       activity). Users with only revoked sessions whose last-used
-  //       is recent stay protected; that's the conservative default.
-  //   (b) The user has no session rows at all, and their users.createdAt
-  //       is older than the cutoff.
-  // The MAX over an outer-join handles (a) and (b) uniformly: missing
-  // sessions yield NULL, and we COALESCE with createdAt so the cutoff
-  // applies cleanly.
-  //
-  // We also exclude:
+  // If nobody was here a month ago, the server was off, or the database is an
+  // old one, or the clock is wrong. Whoever comes back now is to find their
+  // account. With a TTL below two months, half of it is the month: a server
+  // that was off for longer than the TTL must not find somebody in there.
+  const month = Math.min(30, ttlDays / 2);
+  const { id } = schema.messages;
+  const between = and(gte(id, minSnowflakeForDate(daysAgo(2 * month))), lt(id, minSnowflakeForDate(daysAgo(month))));
+  const [somebody] = await db.select({ id }).from(schema.messages).where(between).orderBy(asc(id)).limit(1);
+  if (!somebody) return { cutoff, deleted: 0, durationMs: Date.now() - start };
+
+  // We exclude:
   //   - already soft-deleted users (deletedAt not null) — they're
   //     scheduled for hard-delete via a different path
   //   - instance admins (is_admin = true). Operators commonly
@@ -99,18 +95,17 @@ export async function sweepInactiveAccounts(): Promise<SweepResult> {
   const candidates = await db
     .select({ id: schema.users.id })
     .from(schema.users)
-    .leftJoin(schema.sessions, eq(schema.sessions.userId, schema.users.id))
     .where(
       and(
         isNull(schema.users.deletedAt),
         eq(schema.users.isAdmin, false),
         eq(schema.users.isBot, false),
         sql`${schema.users.id} NOT IN (SELECT ${schema.guilds.ownerId} FROM ${schema.guilds})`,
+        // What isn't there (NULL) doesn't count here.
+        sql`greatest(users.created_at, users.last_seen_at,
+          (SELECT max(last_used_at) FROM sessions WHERE user_id = users.id),
+          (SELECT max(created_at) FROM messages WHERE author_id = users.id)) < ${cutoff.toISOString()}`,
       ),
-    )
-    .groupBy(schema.users.id, schema.users.createdAt)
-    .having(
-      sql`COALESCE(MAX(${schema.sessions.lastUsedAt}), ${schema.users.createdAt}) < ${cutoff.toISOString()}`,
     );
 
   if (candidates.length === 0) {

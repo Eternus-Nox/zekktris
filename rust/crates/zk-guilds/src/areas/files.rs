@@ -5,7 +5,7 @@
 //! asks for a picture. So the address has a key in it that can't be guessed.
 
 use crate::download::Download;
-use crate::files::{is_key, key_in};
+use crate::files::{is_key, key_in, kind_of_picture};
 use crate::refusal::not_found;
 use crate::request::{Answer, Cx, Reply};
 use crate::routes::{Route, routes};
@@ -16,7 +16,7 @@ use zk_core::db::{Query, Type};
 use zk_core::id::Id;
 use zk_core::{js, row};
 
-pub const ROUTES: &[Route] = routes![
+pub static ROUTES: &[Route] = routes![
     GET "/cdn/:attachmentId/*filename" => anyone(older),
     GET "/cdn/:attachmentId/:key/*filename" => anyone(show),
 ];
@@ -93,15 +93,4 @@ async fn send(cx: &Cx, id: Id, key: Option<&str>, name: &str) -> Answer {
     }
     let file = Download::open(&path, name, kind).await;
     Ok(Reply { file: Some(file.ok_or_else(|| not_found("Attachment file"))?), ..Reply::default() })
-}
-
-pub fn kind_of_picture(name: &str) -> &'static str {
-    let name = name.to_ascii_lowercase();
-    match name.rsplit_once('.').map_or("", |(_, kind)| kind) {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => "application/octet-stream",
-    }
 }

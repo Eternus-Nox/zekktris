@@ -1,14 +1,6 @@
 package com.zekktris.ui.components
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,14 +9,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DoubleState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -41,11 +38,17 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.zekktris.data.Motion
+import com.zekktris.data.PetAct
+import com.zekktris.data.PetMotion
+import com.zekktris.data.PetPose
+import com.zekktris.data.PetReaction
 import com.zekktris.data.ZekkPet
 import com.zekktris.data.ZekkPetArt
 import com.zekktris.data.ZekkPetArt.Ink
@@ -53,9 +56,12 @@ import com.zekktris.data.ZekkPetArt.PetShape
 import com.zekktris.data.model.PetDTO
 import com.zekktris.ui.theme.ZkPalette
 import com.zekktris.ui.theme.ZkTheme
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** The tap heart's box in the 100-unit space ([ZekkPetArt.heartShapes]:
  *  circles reaching 6.5 units either side and 3.5 above, the point 9 below),
@@ -64,25 +70,8 @@ private val HEART_BOUNDS = Rect(
     ZekkPetArt.HEART_X - 7f, ZekkPetArt.HEART_Y - 4f, ZekkPetArt.HEART_X + 7f, ZekkPetArt.HEART_Y + 10f,
 )
 
-/** CSS `ease-in-out` and `ease-out`, the curves web's keyframes use. */
-private val EASE_IN_OUT = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
+/** CSS `ease-out`. */
 private val EASE_OUT = CubicBezierEasing(0f, 0f, 0.58f, 1f)
-private val easeInOut: (Float) -> Float = EASE_IN_OUT::transform
-
-/** Real time for an animation, whatever the system's duration scale. */
-private val UNSCALED = object : MotionDurationScale {
-    override val scaleFactor: Float get() = 1f
-}
-
-/**
- * Whether the system lets apps animate: off when the user removed
- * animations (Settings → Accessibility) or set the animator duration scale
- * to 0 (Developer options). Android's reduced-motion switch — the pet then
- * stays still (no bob, breathe, wobble or squash) and a tap's heart fades in
- * place, as web does under `prefers-reduced-motion`.
- */
-@Composable
-private fun rememberMotionEnabled(): Boolean = remember { android.animation.ValueAnimator.areAnimatorsEnabled() }
 
 /** The pet's inks as opaque Compose colours for [palette], indexed by
  *  [Ink.ordinal]. A shape's own alpha (the cheeks' [ZekkPetArt.CHEEK_ALPHA])
@@ -124,8 +113,8 @@ private fun preparePetShape(shape: PetShape): Prepared = when (shape) {
     )
 }
 
-/** Draw one primitive in the 100-unit space. */
-private fun DrawScope.drawPrepared(p: Prepared, inks: List<Color>) {
+/** Draw one primitive in the 100-unit space. [lids] (0–1) closes round eyes. */
+private fun DrawScope.drawPrepared(p: Prepared, inks: List<Color>, lids: Float = 0f) {
     when (val s = p.shape) {
         is PetShape.Oval -> {
             val e = s.e
@@ -136,7 +125,14 @@ private fun DrawScope.drawPrepared(p: Prepared, inks: List<Color>) {
                 if (s.stroke != null && p.stroke != null) drawOval(inks[s.stroke.ordinal], topLeft, size, style = p.stroke)
             }
         }
-        is PetShape.Circle -> drawCircle(inks[s.fill.ordinal], s.r, Offset(s.cx, s.cy), alpha = s.alpha)
+        is PetShape.Circle -> when {
+            s.fill == Ink.Eye && lids > 0f -> {
+                val ry = s.r * (1 - 0.85f * lids)
+                drawOval(inks[s.fill.ordinal], Offset(s.cx - s.r, s.cy - ry), Size(2 * s.r, 2 * ry))
+            }
+            s.fill == Ink.Highlight && lids >= 0.5f -> {}
+            else -> drawCircle(inks[s.fill.ordinal], s.r, Offset(s.cx, s.cy), alpha = s.alpha)
+        }
         is PetShape.Curve -> drawPath(p.path!!, inks[s.stroke.ordinal], style = p.stroke!!)
         is PetShape.Lines -> drawPath(p.path!!, inks[s.stroke.ordinal], style = p.stroke!!)
         is PetShape.Polygon -> {
@@ -152,43 +148,70 @@ private fun DrawScope.drawPrepared(p: Prepared, inks: List<Color>) {
     }
 }
 
-/**
- * What a tap on the pet card's pet does: a quick squash and a heart that
- * floats up and fades. Purely local, nothing is sent. Hand the same state
- * to the [ZekkPetArt] it should show on.
- */
-@Stable
-class PetTapState internal constructor(private val scope: CoroutineScope, internal val motion: Boolean) {
-    /** 0 → 1 through the squash (1 = at rest again). */
-    internal val squash = Animatable(1f)
+/** The belly and the face: what turns. */
+private fun isFront(p: Prepared) = p.shape.part == ZekkPetArt.Part.Belly || p.shape.part == ZekkPetArt.Part.Face
 
-    /** One entry per heart in flight, 0 → 1 through its rise. */
-    internal val hearts = mutableStateListOf<Animatable<Float, AnimationVector1D>>()
+/** A pet's primitives, ready to draw. */
+private class PreparedPet(stage: ZekkPet.Stage, mood: ZekkPet.Mood, cracked: Boolean) {
+    private val shapes = ZekkPetArt.shapes(stage, mood, if (cracked) 1f else 0f).map(::preparePetShape)
+    private val behind = shapes.takeWhile { !isFront(it) }
+    private val front = shapes.filter(::isFront)
+    private val before = shapes.drop(behind.size + front.size)
+    private val body = ZekkPetArt.geometry(stage).body
+    private val torso = Path().apply { addOval(Rect(body.cx - body.rx, body.cy - body.ry, body.cx + body.rx, body.cy + body.ry)) }
+    private val sleeps = mood == ZekkPet.Mood.Asleep && stage != ZekkPet.Stage.Egg
 
-    fun tap() {
-        // Reduced motion keeps the pet still and the heart fades in place
-        // over its 0.8 s, as on web and iOS. With animations off the
-        // window's duration scale is 0, which would end the heart at once
-        // (nothing shown), so it runs at its own pace then; with them on it
-        // follows the system scale.
-        if (motion) {
-            scope.launch {
-                squash.snapTo(0f)
-                squash.animateTo(1f, tween(ZekkPetArt.SQUASH_MS, easing = LinearEasing))
+    /** Into the 100-unit box. */
+    fun draw(scope: DrawScope, pose: PetPose, inks: List<Color>) = with(scope) {
+        val ground = Offset(ZekkPetArt.GROUND_X, ZekkPetArt.GROUND_Y)
+        withTransform({
+            translate(pose.x.toFloat(), pose.y.toFloat())
+            rotate(pose.tilt.toFloat(), ground)
+            scale(pose.wide.toFloat(), pose.tall.toFloat(), ground)
+        }) {
+            behind.forEach { drawPrepared(it, inks) }
+            // It wanders to the side and out of sight as the pet turns.
+            val turn = pose.turn * PI / 180
+            val facing = cos(turn).toFloat()
+            if (facing > 0) {
+                withTransform({
+                    clipPath(torso)
+                    translate(left = (0.8 * body.rx * sin(turn)).toFloat())
+                    scale(facing, 1f, Offset(body.cx, 0f))
+                }) { front.forEach { drawPrepared(it, inks, pose.lids.toFloat()) } }
+            }
+            before.forEach { drawPrepared(it, inks) }
+            if (sleeps) {
+                for (z in ZekkPetArt.zzz(pose.sleep)) {
+                    drawPath(linePath(z.points, close = false), inks[Ink.Belly.ordinal], alpha = z.alpha, style = Z_STROKE)
+                }
             }
         }
-        val heart = Animatable(0f)
-        hearts += heart
+    }
+}
+
+private val Z_STROKE = Stroke(2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+/**
+ * What a tap on the pet card's pet does: a quick squash and a heart that
+ * floats up and fades. Purely local, nothing is sent.
+ */
+@Stable
+class PetTapState internal constructor(private val scope: CoroutineScope) {
+    internal var stroked by mutableStateOf<PetReaction?>(null)
+        private set
+
+    /** When each heart in flight began. */
+    internal val hearts = mutableStateListOf<Double>()
+
+    fun tap() {
+        val start = PetMotion.now()
+        stroked = PetReaction(PetAct.Squash, start)
+        hearts += start
         scope.launch {
-            try {
-                if (motion) {
-                    heart.animateTo(1f, tween(ZekkPetArt.HEART_MS, easing = EASE_OUT))
-                } else {
-                    withContext(UNSCALED) { heart.animateTo(1f, tween(ZekkPetArt.HEART_MS, easing = EASE_OUT)) }
-                }
-            } finally {
-                hearts.remove(heart)
-            }
+            // A little past its end, so its last picture is drawn.
+            delay((ZekkPetArt.HEART_SECONDS * 1_000).toLong() + 50)
+            hearts -= start
         }
     }
 }
@@ -196,8 +219,7 @@ class PetTapState internal constructor(private val scope: CoroutineScope, intern
 @Composable
 fun rememberPetTapState(): PetTapState {
     val scope = rememberCoroutineScope()
-    val motion = rememberMotionEnabled()
-    return remember(scope, motion) { PetTapState(scope, motion) }
+    return remember(scope) { PetTapState(scope) }
 }
 
 /**
@@ -205,12 +227,12 @@ fun rememberPetTapState(): PetTapState {
  * [size] (the art's 100-unit box scaled to it), in the viewer's theme: the
  * colours come from [ZkTheme.palette], so a theme switch recolours it at once.
  *
- * [animated]: the idle motion — a bob of ±2 units every 2.4 s, a slow
- * breathe while asleep, a wobble on the egg every 3 s; off for tiny glyphs
- * and under reduced motion. The animated values are read only while drawing,
- * so the motion redraws the canvas without recomposing anything. [progress]
- * (0–1 towards the next level) cracks the egg near the end. [tap]: the pet
- * card's tap squash and hearts.
+ * It moves by itself ([PetMotion]) unless "Zekk Pet moves" is off or
+ * [animated] is false (tiny glyphs). [paused]: nobody can see it just now, so
+ * it waits as it is. The clock is read only while drawing, so the motion
+ * redraws the canvas without recomposing or measuring anything. [reaction]:
+ * what it did last, a hop or a shake. [progress] (0–1 towards the next level)
+ * cracks the egg near the end. [tap]: the pet card's squash and hearts.
  */
 @Composable
 fun ZekkPetArt(
@@ -220,65 +242,36 @@ fun ZekkPetArt(
     modifier: Modifier = Modifier,
     progress: Float = 0f,
     animated: Boolean = true,
+    paused: Boolean = false,
+    reaction: PetReaction? = null,
     tap: PetTapState? = null,
 ) {
     val palette = ZkTheme.palette
     val inks = remember(palette) { petInks(palette) }
     val cracked = stage == ZekkPet.Stage.Egg && progress >= ZekkPetArt.CRACK_AT
-    val shapes = remember(stage, mood, cracked) {
-        ZekkPetArt.shapes(stage, mood, if (cracked) 1f else 0f).map(::preparePetShape)
-    }
+    val pet = remember(stage, mood, cracked) { PreparedPet(stage, mood, cracked) }
     val heart = remember { ZekkPetArt.heartShapes().map(::preparePetShape) }
     val heartPaint = remember { Paint() }
-    val motion = ZekkPetArt.motion(stage, mood)
-    val idle: State<Float>? = if (animated && rememberMotionEnabled()) {
-        val transition = rememberInfiniteTransition(label = "zekkPet")
-        when (motion) {
-            ZekkPetArt.Motion.Bob -> transition.animateFloat(
-                -ZekkPetArt.BOB_UNITS, ZekkPetArt.BOB_UNITS,
-                infiniteRepeatable(tween(ZekkPetArt.BOB_HALF_MS, easing = EASE_IN_OUT), RepeatMode.Reverse),
-                label = "bob",
-            )
-            ZekkPetArt.Motion.Breathe -> transition.animateFloat(
-                1f, ZekkPetArt.BREATHE_SCALE,
-                infiniteRepeatable(tween(ZekkPetArt.BREATHE_HALF_MS, easing = EASE_IN_OUT), RepeatMode.Reverse),
-                label = "breathe",
-            )
-            // Linear through the 3 s cycle; wobbleAngle shapes each leg.
-            ZekkPetArt.Motion.Wobble -> transition.animateFloat(
-                0f, ZekkPetArt.WOBBLE_PERIOD_MS.toFloat(),
-                infiniteRepeatable(tween(ZekkPetArt.WOBBLE_PERIOD_MS, easing = LinearEasing), RepeatMode.Restart),
-                label = "wobble",
-            )
-        }
-    } else null
+    val kind = PetMotion.kind(stage, mood)
+    val moves = animated && rememberMotion(Motion.Pet).on
+    val hearts = tap?.hearts.orEmpty()
+    val clock = rememberPetClock(runs = (moves || hearts.isNotEmpty()) && !paused)
 
-    Canvas(modifier.size(size)) {
+    // A layer of its own: what is around it isn't drawn anew with it.
+    Canvas(modifier.size(size).graphicsLayer()) {
+        val t = clock.doubleValue
         val k = this.size.minDimension / 100f
-        val ground = Offset(ZekkPetArt.GROUND_X, ZekkPetArt.GROUND_Y)
         scale(k, k, pivot = Offset.Zero) {
-            val v = idle?.value
-            val (sx, sy) = ZekkPetArt.squashScale(tap?.squash?.value ?: 1f)
-            withTransform({
-                if (v != null) {
-                    when (motion) {
-                        ZekkPetArt.Motion.Bob -> translate(top = v)
-                        ZekkPetArt.Motion.Breathe -> scale(v, v, pivot = ground)
-                        ZekkPetArt.Motion.Wobble -> rotate(ZekkPetArt.wobbleAngle(v, easeInOut), pivot = ground)
-                    }
-                }
-                if (sx != 1f || sy != 1f) scale(sx, sy, pivot = ground)
-            }) {
-                shapes.forEach { drawPrepared(it, inks) }
-            }
-            // Each heart fades as one layer, as web fades its group: its
-            // circles and triangle overlap, and faded one by one their
-            // alphas stacked into darker seams where they meet. Under
-            // reduced motion it fades in place, without the rise.
-            val rise = if (tap?.motion == false) 0f else ZekkPetArt.HEART_RISE
-            tap?.hearts?.forEach { h ->
-                val f = h.value
-                translate(top = -rise * f) {
+            pet.draw(this, if (moves) PetMotion.pose(kind, t, tap?.stroked ?: reaction) else PetPose(), inks)
+            for (start in hearts) {
+                val u = ((t - start) / ZekkPetArt.HEART_SECONDS).toFloat()
+                if (u < 0f || u >= 1f) continue
+                // Each heart fades as one layer, as web fades its group: its
+                // circles and triangle overlap, and faded one by one their
+                // alphas stacked into darker seams where they meet. Where the
+                // pet stands still it fades in place, without the rise.
+                val f = EASE_OUT.transform(u)
+                translate(top = if (moves) -ZekkPetArt.HEART_RISE * f else 0f) {
                     heartPaint.alpha = 1f - f
                     drawIntoCanvas { it.saveLayer(HEART_BOUNDS, heartPaint) }
                     heart.forEach { drawPrepared(it, inks) }
@@ -287,6 +280,20 @@ fun ZekkPetArt(
             }
         }
     }
+}
+
+/** The time for what is drawn from it, 30 times a second while it [runs]: to
+ *  be read while drawing only. It waits while the app isn't on the screen. */
+@Composable
+private fun rememberPetClock(runs: Boolean): DoubleState {
+    val clock = remember { mutableDoubleStateOf(PetMotion.now()) }
+    LaunchedEffect(runs) {
+        while (runs) {
+            withFrameNanos { clock.doubleValue = PetMotion.now() }
+            delay(28) // And up to the next picture of the screen: 33 ms in all.
+        }
+    }
+    return clock
 }
 
 /**

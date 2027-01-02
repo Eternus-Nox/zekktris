@@ -24,6 +24,9 @@ impl Route {
 /// `GET "/api/v1/things/:thingId" => anyone(show)`: `anyone` finds out who
 /// asks, or refuses, and `show` is told, once it is their turn. `=> node` leaves
 /// it to Node.
+///
+/// Such a list is a `static`. What stands in a `const` is compiled where that is
+/// used: all of it in the last crate, which then needs 1.5 GB instead of 0.5.
 #[macro_export]
 macro_rules! routes {
     (@ node) => { None };
@@ -47,8 +50,25 @@ pub use routes;
 pub type Names = Vec<(&'static str, String)>;
 
 /// What other servers say changes from one moment to the next, and is asked for
-/// only once.
-const NEVER_COMPARED: [&str; 1] = ["/api/v1/media-proxy"];
+/// only once. How it goes each program says of itself, and what the files weigh each
+/// has measured for itself. When one of the staff looks at whom somebody knows, who
+/// is in a call or into a server, that leaves a line for the others: one, not two.
+/// And to count everything takes a while, and it goes on changing meanwhile.
+const NEVER_COMPARED: [&str; 13] = [
+    "/metrics",
+    "/api/v1/media-proxy",
+    "/api/v1/admin/embed-test",
+    "/api/v1/admin/guilds/:id/peek",
+    "/api/v1/admin/metrics",
+    "/api/v1/admin/stats",
+    "/api/v1/admin/storage",
+    "/api/v1/admin/storage/items",
+    "/api/v1/admin/storage/weights",
+    "/api/v1/admin/users/:id/contacts",
+    "/api/v1/admin/users/:id/dm-peers",
+    "/api/v1/admin/voice-diagnostic",
+    "/api/v1/admin/voice-live",
+];
 
 /// A route, and how it has fared.
 pub struct Place {
@@ -57,21 +77,24 @@ pub struct Place {
 }
 
 /// The routes that are answered here.
-pub struct Table(Vec<Place>);
+pub struct Table {
+    places: Vec<Place>,
+    watched: bool,
+}
 
 impl Table {
     /// `watched`: a route that goes wrong is left to Node (proof.rs).
     pub fn new(routes: impl IntoIterator<Item = &'static Route>, watched: bool) -> Table {
         let standing = |route: &Route| Standing::new(watched && !NEVER_COMPARED.contains(&route.path));
-        let mut routes: Vec<Place> = routes.into_iter().map(|route| Place { route, standing: standing(route) }).collect();
+        let mut places: Vec<Place> = routes.into_iter().map(|route| Place { route, standing: standing(route) }).collect();
         // Words before names, or `@me` would be taken for somebody's id.
-        routes.sort_by_key(|p| p.route.path.replace([':', '*'], "\u{7f}"));
-        Table(routes)
+        places.sort_by_key(|p| p.route.path.replace([':', '*'], "\u{7f}"));
+        Table { places, watched }
     }
 
     /// The route for a request.
     pub fn find(&self, method: &Method, path: &str) -> Option<(&Place, Names)> {
-        let mut fitting = self.0.iter().filter(|p| p.route.method == *method);
+        let mut fitting = self.places.iter().filter(|p| p.route.method == *method);
         let found = fitting.find_map(|p| Some((p, names(p.route.path, path)?)));
         found.filter(|(p, _)| p.route.run.is_some() && !p.standing.is_left_to_node())
     }
@@ -79,13 +102,14 @@ impl Table {
     /// For whoever runs this (scripts/rust.sh status). What isn't as it should
     /// be has a `!` in front, what nobody can say a `?`.
     pub fn report(&self) -> String {
-        let ours = self.0.iter().filter(|p| p.route.run.is_some());
+        let ours = self.places.iter().filter(|p| p.route.run.is_some());
         let compared: u32 = ours.clone().map(|p| p.standing.compared()).sum();
+        let how = if self.watched { format!(", {compared} answers were compared with Node's") } else { " without Node".into() };
         let trouble: Vec<String> = ours.clone().filter_map(|p| Some(format!("! {} {}: {}\n", p.route.method, p.route.path, p.standing.trouble()?))).collect();
         let said = if trouble.is_empty() { "nothing is wrong" } else { "this went wrong" };
         let unproven = ours.clone().filter(|p| p.standing.is_unproven());
         let unproven: Vec<String> = unproven.map(|p| format!("? {} {}: Node takes too long for it\n", p.route.method, p.route.path)).collect();
-        format!("{} routes are answered in Rust, {compared} answers were compared with Node's: {said}\n{}{}", ours.count(), trouble.concat(), unproven.concat())
+        format!("{} routes are answered in Rust{how}: {said}\n{}{}", ours.count(), trouble.concat(), unproven.concat())
     }
 }
 
@@ -118,14 +142,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asks_other_servers_only_once() {
-        const ROUTES: &[Route] = routes![GET "/api/v1/media-proxy" => node, GET "/api/v1/unfurl" => node];
+    fn asks_twice_only_for_what_leaves_nothing_behind() {
+        const ROUTES: &[Route] = routes![
+            GET "/api/v1/media-proxy" => node,
+            GET "/api/v1/admin/embed-test" => node,
+            GET "/api/v1/admin/metrics" => node,
+            GET "/api/v1/admin/users/:id/contacts" => node,
+            GET "/api/v1/admin/users/:id/dm-peers" => node,
+            GET "/api/v1/admin/guilds/:id/peek" => node,
+            GET "/api/v1/admin/stats" => node,
+            GET "/api/v1/unfurl" => node,
+        ];
         let wrong = |watched: bool| {
             let table = Table::new(ROUTES, watched);
-            table.0.iter().for_each(|place| place.standing.wrong("x"));
-            table.0.iter().map(|place| place.standing.trouble().is_some()).collect::<Vec<_>>()
+            (0..3).for_each(|_| table.places.iter().for_each(|place| place.standing.wrong("x")));
+            table.places.iter().map(|place| place.standing.is_left_to_node()).collect::<Vec<_>>()
         };
-        assert_eq!([wrong(true), wrong(false)], [[false, true], [false, false]]);
+        assert_eq!([wrong(true), wrong(false)], [[false, false, false, false, false, false, false, true], [false; 8]]);
     }
 
     async fn nobody(_: &Cx) -> Result<(), crate::refusal::Refusal> {
@@ -177,6 +210,7 @@ mod tests {
         let table = Table::new(ROUTES, true);
         let find = || table.find(&Method::PUT, "/users/@me");
         assert_eq!(table.report(), "7 routes are answered in Rust, 0 answers were compared with Node's: nothing is wrong\n");
+        assert_eq!(Table::new(ROUTES, false).report(), "7 routes are answered in Rust without Node: nothing is wrong\n");
         for _ in 0..3 {
             find().unwrap().0.standing.wrong("away: 42P01");
         }

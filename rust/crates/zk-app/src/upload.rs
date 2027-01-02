@@ -20,16 +20,19 @@ pub enum Incomplete {
     BrokenOff,
 }
 
-/// All of it in one piece, and no more than `most` bytes. It is copied: each
-/// piece keeps the whole buffer that it was read into, and from somebody who
-/// sends one byte at a time that would be 8 KB for each of them.
+/// All of it in one piece, and no more than `most` bytes.
 pub async fn all_of(body: impl Body<Data = Bytes>, most: usize) -> Result<Bytes, Incomplete> {
+    all_while(body, |length| if length > most { Err(Incomplete::TooLong) } else { Ok(()) }).await
+}
+
+/// The same, as long as nothing is said against so many bytes. They are copied:
+/// each piece keeps the whole buffer that it was read into, and from somebody who
+/// sends one byte at a time that would be 8 KB for each of them.
+pub async fn all_while<Why: From<Incomplete>>(body: impl Body<Data = Bytes>, mut may_be: impl FnMut(usize) -> Result<(), Why>) -> Result<Bytes, Why> {
     let (mut body, mut all) = (pin!(body), BytesMut::new());
     while let Some(frame) = body.frame().await {
         let Ok(piece) = frame.map_err(|_| Incomplete::BrokenOff)?.into_data() else { continue };
-        if piece.len() > most - all.len() {
-            return Err(Incomplete::TooLong);
-        }
+        may_be(all.len() + piece.len())?;
         all.extend_from_slice(&piece);
     }
     Ok(all.freeze())

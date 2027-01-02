@@ -675,9 +675,8 @@ final class APIClient {
         return wrap.guilds
     }
 
-    func channels(guildId: String) async throws -> [Channel] {
-        let wrap: ChannelsWrap = try await send("GET", "/guilds/\(guildId)/channels")
-        return wrap.channels
+    func channels(guildId: String) async throws -> ChannelsWrap {
+        try await send("GET", "/guilds/\(guildId)/channels")
     }
 
     /// Everyone in voice across a whole server that this user can see — the
@@ -1535,9 +1534,25 @@ final class APIClient {
         try? await sendVoid("DELETE", "/channels/\(channelId)/voice")
     }
 
-    /// Decline an incoming 1:1 DM call — ends the caller's session. Best-effort.
-    func declineCall(channelId: String) async {
-        try? await sendVoid("POST", "/channels/\(channelId)/voice/decline")
+    /// Decline an incoming 1:1 DM call: the server takes whoever calls out of
+    /// it. `token` came with the ring. It needs no sign-in, which an app that
+    /// the call has just started may not have yet, and is good for this very
+    /// call until somebody answers: on another device it goes on. Without one
+    /// (an older server) whatever call there is ends.
+    func declineCall(channelId: String, token: String? = nil) async {
+        // The app may have slept: the first connection is often a dead one.
+        for pause in [0, 1, 3] as [UInt64] {
+            try? await Task.sleep(nanoseconds: pause * 1_000_000_000)
+            do {
+                if let token {
+                    let body = try JSONEncoder().encode(["token": token])
+                    return try await sendVoid("POST", "/call-decline", bodyData: body, authorized: false)
+                }
+                return try await sendVoid("POST", "/channels/\(channelId)/voice/decline")
+            } catch let error as APIError where error.status < 500 {
+                return // It has heard us.
+            } catch {}
+        }
     }
 
     // ── Reactions ─────────────────────────────────────────────────────────
@@ -1874,6 +1889,11 @@ extension APIClient {
     func familyAcceptChildRequest(childId: String) async throws {
         try await sendVoid("POST", "/family/child-requests/\(childId)/accept")
     }
+    /// A guardian's yes or no to another one for the same child.
+    func familyAnswerGuardian(childId: String, userId: String, allow: Bool) async throws {
+        let path = "/family/children/\(childId)/guardians/\(userId)"
+        try await sendVoid(allow ? "POST" : "DELETE", allow ? path + "/accept" : path)
+    }
 
     // MARK: WebAuthn passkeys
     func passkeyLoginOptions() async throws -> PasskeyLoginOptions {
@@ -2024,6 +2044,17 @@ extension APIClient {
         let data = try JSONEncoder().encode(body)
         let wrap: GuildFoldersWrap = try await send("PATCH", "/users/@me/guild-folders", bodyData: data)
         return wrap.folders
+    }
+
+    // ── Commands of a server's bots ─────────────────────────────────────────
+    func guildCommands(_ guildId: String) async throws -> [GuildCommand] {
+        struct R: Decodable { let commands: [GuildCommand] }
+        return (try await send("GET", "/guilds/\(guildId)/commands") as R).commands
+    }
+
+    func invokeCommand(_ call: SlashCommands.Call, in channelId: String, of guildId: String) async throws -> CommandReceipt {
+        let body = try JSONEncoder().encode(["channelId": channelId, "name": call.name, "argText": call.argText])
+        return try await send("POST", "/guilds/\(guildId)/commands/invoke", bodyData: body)
     }
 
     // ── Onboarding ────────────────────────────────────────────────────────────
@@ -2476,20 +2507,44 @@ extension APIClient {
         return wrap.guilds
     }
     func adminDeleteGuild(guildId: String) async throws { try await sendVoid("DELETE", "/admin/guilds/\(guildId)") }
-    func adminStorage() async throws -> AdminStorage {
-        let wrap: AdminStorageWrap = try await send("GET", "/admin/storage")
-        return wrap.storage
+
+    // ── Admin: storage ──────────────────────────────────────────────────────
+    /// From the last measurement of the disk; waits only for the very first one.
+    func adminStorage() async throws -> StorageOverview {
+        try await send("GET", "/admin/storage")
     }
-    func adminStorageGc() async throws -> StorageGcResult {
-        return try await send("POST", "/admin/storage/gc")
+    /// What each server or person has on the disk, and when they were last
+    /// active. Answers at once, even while it is being measured. 404: an older
+    /// server.
+    func adminStorageWeights(_ query: StorageWeightQuery, page: Int) async throws -> StorageWeights {
+        try await send("GET", "/admin/storage/weights" + Self.query([
+            ("of", query.of.rawValue), ("sort", query.sort.rawValue), ("q", query.search), ("page", "\(page)"),
+        ]))
     }
-    func adminStorageItems(page: Int, sort: String) async throws -> StorageListing {
-        return try await send("GET", "/admin/storage/items?page=\(page)&sort=\(sort)")
+    /// Measures the disk anew, unless that is under way.
+    func adminMeasureStorage() async throws { try await sendVoid("POST", "/admin/storage/measure") }
+    func adminStorageItems(_ query: StorageFileQuery, page: Int) async throws -> StorageListing {
+        let owner = query.owner
+        return try await send("GET", "/admin/storage/items" + Self.query([
+            ("category", query.kind?.rawValue), ("sort", query.sort.rawValue), ("q", query.search), ("page", "\(page)"),
+            ("guildId", owner?.of == .servers ? owner?.id : nil), ("userId", owner?.of == .users ? owner?.id : nil),
+        ]))
     }
-    func adminDeleteStorageItem(id: String) async throws {
-        try await sendVoid("DELETE", "/admin/storage/items/\(id)")
+    /// `shownUnused`: the page said that nothing uses it. 409 if something does by now.
+    func adminDeleteStorageItem(id: String, shownUnused: Bool) async throws {
+        try await sendVoid("DELETE", "/admin/storage/items/\(id)" + (shownUnused ? "?unused=1" : ""))
     }
-    func adminCompressStorageItem(id: String) async throws {
-        try await sendVoid("POST", "/admin/storage/items/\(id)/compress")
+    func adminCompressStorageItem(id: String) async throws -> StorageCompression {
+        try await send("POST", "/admin/storage/items/\(id)/compress")
+    }
+    func adminStorageGc() async throws -> StorageGcResult { try await send("POST", "/admin/storage/gc") }
+
+    /// "?a=1&b=2" of those that have a value.
+    private static func query(_ items: [(name: String, value: String?)]) -> String {
+        let pairs = items.compactMap { item -> String? in
+            guard let value = item.value, !value.isEmpty else { return nil }
+            return item.name + "=" + (value.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")
+        }
+        return pairs.isEmpty ? "" : "?" + pairs.joined(separator: "&")
     }
 }

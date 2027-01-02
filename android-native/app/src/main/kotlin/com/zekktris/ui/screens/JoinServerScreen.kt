@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +56,18 @@ fun JoinServerScreen(store: AppStore, state: AppState) {
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
+    fun look() {
+        busy = true; error = null
+        scope.launch {
+            val r = store.previewInvite(code)
+            busy = false
+            if (r != null) preview = r else error = "Couldn't find that invite."
+        }
+    }
+    LaunchedEffect(state.inviteCode) {
+        state.inviteCode?.let { code = it; look() }
+    }
+
     ScreenScaffold("Join a Server", onBack = { store.closeRailPage() }) {
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
@@ -67,14 +80,7 @@ fun JoinServerScreen(store: AppStore, state: AppState) {
                     SectionLabel("INVITE CODE OR LINK")
                     FilledTextField(code, { code = it }, "abc123", Modifier.fillMaxWidth())
                 }
-                PrimaryButton(if (busy) "Looking up…" else "Preview Invite", enabled = code.isNotBlank() && !busy) {
-                    busy = true; error = null
-                    scope.launch {
-                        val r = store.previewInvite(code)
-                        busy = false
-                        if (r != null) preview = r else error = "Couldn't find that invite."
-                    }
-                }
+                PrimaryButton(if (busy) "Looking up…" else "Preview Invite", enabled = code.isNotBlank() && !busy) { look() }
             } else {
                 pv.guild.bannerUrl?.let { Banner(it, Modifier.clip(RoundedCornerShape(12.dp))) }
                 Row(verticalAlignment = Alignment.CenterVertically) {

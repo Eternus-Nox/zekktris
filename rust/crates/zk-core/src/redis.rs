@@ -6,10 +6,11 @@
 //! sent twice, so what arrives is either current or missing, never old.
 //! A second connection listens to the event bus ([`listen`]).
 
+use crate::time::ticks_ms;
 use bytes::{Buf as _, BytesMut};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -185,6 +186,17 @@ impl Address {
         Ok(Address { host: host.to_owned(), port, greeting })
     }
 
+    /// Without the password.
+    pub fn place(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    /// One try: whether it is there, takes the password and answers.
+    pub async fn ask(&self) -> Result<(), String> {
+        let greeting = [&self.greeting[..], &[vec!["PING".to_owned()]]].concat();
+        Address { greeting, ..self.clone() }.open().await.map(drop)
+    }
+
     async fn open(&self) -> Result<TcpStream, String> {
         let opening = async {
             let mut stream = TcpStream::connect((self.host.as_str(), self.port)).await.map_err(|e| e.to_string())?;
@@ -254,20 +266,27 @@ struct Job {
 #[derive(Clone)]
 pub struct Redis {
     jobs: mpsc::UnboundedSender<Job>,
-    up: Arc<AtomicBool>,
+    /// Since when, on our own clock. 0: it isn't.
+    up: Arc<AtomicU64>,
 }
 
 impl Redis {
     /// Keeps a connection open from here on, on the current runtime.
     pub fn start(address: Address) -> Redis {
         let (jobs, queue) = mpsc::unbounded_channel();
-        let up = Arc::new(AtomicBool::new(false));
+        let up = Arc::new(AtomicU64::new(0));
         tokio::spawn(keep(address, queue, up.clone()));
         Redis { jobs, up }
     }
 
     pub fn is_up(&self) -> bool {
-        self.up.load(Ordering::Relaxed)
+        self.up.load(Ordering::Relaxed) > 0
+    }
+
+    /// For so long by now. `None`: it isn't.
+    pub fn up_for(&self) -> Option<Duration> {
+        let since = self.up.load(Ordering::Relaxed);
+        (since > 0).then(|| Duration::from_millis(ticks_ms().saturating_sub(since)))
     }
 
     /// Queue commands, now, and wait up to `patience` for all their answers.
@@ -291,9 +310,17 @@ impl Redis {
             }
         }
     }
+
+    /// What a hash holds, by field. Empty if there is none.
+    pub async fn hash(&self, key: &str, patience: Duration) -> Result<Vec<(String, String)>, Failed> {
+        let all = self.ask(&["HGETALL", key], patience).await?.array().ok_or(Failed)?;
+        let texts: Vec<String> = all.into_iter().map(Reply::text).collect::<Option<_>>().ok_or(Failed)?;
+        let mut texts = texts.into_iter();
+        Ok(std::iter::from_fn(|| texts.next().zip(texts.next())).collect())
+    }
 }
 
-async fn keep(address: Address, mut queue: mpsc::UnboundedReceiver<Job>, up: Arc<AtomicBool>) {
+async fn keep(address: Address, mut queue: mpsc::UnboundedReceiver<Job>, up: Arc<AtomicU64>) {
     let mut backoff = Backoff(Backoff::FIRST);
     let mut told = false;
     loop {
@@ -304,9 +331,9 @@ async fn keep(address: Address, mut queue: mpsc::UnboundedReceiver<Job>, up: Arc
                     told = false;
                 }
                 backoff = Backoff(Backoff::FIRST);
-                up.store(true, Ordering::Relaxed);
+                up.store(ticks_ms().max(1), Ordering::Relaxed);
                 let why = talk(stream, &mut queue).await;
-                up.store(false, Ordering::Relaxed);
+                up.store(0, Ordering::Relaxed);
                 why
             }
             Err(e) => e,
@@ -578,8 +605,10 @@ mod tests {
         // Not up yet: fails at once instead of waiting its turn.
         let t = Instant::now();
         assert_eq!(r.ask(&["GET", "x"], Duration::from_secs(9)).await, Err(Failed));
-        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(t.elapsed() < Duration::from_secs(1) && r.up_for().is_none());
         until_up(&r).await;
+        sleep(Duration::from_millis(50)).await;
+        assert!(r.up_for().unwrap() >= Duration::from_millis(40));
         let two = r.send(Commands::one(&["A", "1"]).and(&["B", "2"]), PATIENCE);
         let bad = r.ask(&["C", "b"], PATIENCE);
         assert_eq!(two.await, Ok(vec![Reply::Simple("A".into()), Reply::Int(2)]));
@@ -587,6 +616,7 @@ mod tests {
         assert_eq!(r.ask(&["GET", "lost"], Duration::from_secs(9)).await, Err(Failed));
         sleep(Duration::from_millis(20)).await;
         until_up(&r).await;
+        assert!(r.up_for().unwrap() < Duration::from_millis(40), "another connection");
         // The one that got no answer was not sent again.
         assert_eq!(r.ask(&["PING"], PATIENCE).await, Ok(Reply::Simple("PONG".into())));
         // Too late is a failure, and its answer goes to nobody else.

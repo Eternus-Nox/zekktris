@@ -9,7 +9,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, onTestFinished } from 'vitest';
-import type { BaseClient } from './base-client';
+import type { BaseClient, InUse } from './base-client';
 import { Bus, to } from './bus';
 import { Client, type ClientOptions } from './client';
 import { databaseUrl, POSTGRES } from './databases';
@@ -50,9 +50,8 @@ export interface WorldOptions {
 export interface ConnectOptions extends ClientOptions {
   /** Default: a new sign-in. */
   token?: string;
-  /** Whether the device is in use; null doesn't say, like an old app. Default
-   *  true. */
-  active?: boolean | null;
+  /** Default true. */
+  active?: InUse;
 }
 
 export class World {

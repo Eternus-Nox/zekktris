@@ -15,19 +15,27 @@
  * the body as it always did (after its auth and permission checks), and a
  * request whose body is never read costs a chunk or two, not the whole upload.
  *
- * The counter's error reaches the route through whatever read the body, and
+ * Files can be on their way for minutes, and whoever sends them may be banned
+ * or signed out meanwhile. Once such a body is there in full, that is asked
+ * again; what a route has asked before it, it asks again itself (tookItsTime).
+ *
+ * The error of either reaches the route through whatever read the body, and
  * some readers report it as their own failure (Hono's JSON validator throws a
- * generic "Malformed JSON" error). bodyOverflowed() lets the error handler
- * answer any of those with the 413 instead.
+ * generic "Malformed JSON" error). whyRefused() lets the error handler answer
+ * any of those with the right one instead.
  */
 
 import type { Context, MiddlewareHandler } from 'hono';
+import { assertStillSignedIn } from '../auth/middleware';
 import { errors } from '../errors';
 
 /** The 413 for a body over its cap, declared or streamed. */
-export const bodyTooLarge = () => errors.payloadTooLarge('Request body too large');
+const bodyTooLarge = () => errors.payloadTooLarge('Request body too large');
 
-const overflowed = new WeakSet<Context>();
+const refused = new WeakMap<Context, Error>();
+const began = new WeakMap<Context, number>();
+/** Most requests are here in full before that. */
+const A_MOMENT_MS = 1000;
 
 /** Limit each request body to `capFor(c)` bytes. */
 export function limitBody(capFor: (c: Context) => number): MiddlewareHandler {
@@ -42,15 +50,18 @@ export function limitBody(capFor: (c: Context) => number): MiddlewareHandler {
       // Counted even when the length was declared, so the cap holds whatever
       // the header said.
       let seen = 0;
+      began.set(c, Date.now());
       const counter = new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
           seen += chunk.byteLength;
           if (seen > cap) {
-            overflowed.add(c);
-            controller.error(bodyTooLarge());
+            refuse(c, bodyTooLarge());
           } else {
             controller.enqueue(chunk);
           }
+        },
+        async flush() {
+          if (c.get('userId') !== undefined && tookItsTime(c)) await assertStillSignedIn(c).catch((why: Error) => refuse(c, why));
         },
       });
       c.req.raw = new Request(raw, { body: body.pipeThrough(counter), duplex: 'half' });
@@ -59,7 +70,19 @@ export function limitBody(capFor: (c: Context) => number): MiddlewareHandler {
   };
 }
 
-/** Whether this request's body went past its cap while being read. */
-export function bodyOverflowed(c: Context): boolean {
-  return overflowed.has(c);
+/** Thrown out of the counter, it ends the body. */
+function refuse(c: Context, why: Error): never {
+  refused.set(c, why);
+  throw why;
+}
+
+/** Why this request's body was refused while it was read, if it was. */
+export function whyRefused(c: Context): Error | undefined {
+  return refused.get(c);
+}
+
+/** Whether what was asked about somebody before the body was read has to be
+ *  asked again. */
+export function tookItsTime(c: Context): boolean {
+  return Date.now() - (began.get(c) ?? Infinity) > A_MOMENT_MS;
 }

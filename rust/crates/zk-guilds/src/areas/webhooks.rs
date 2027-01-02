@@ -13,7 +13,7 @@ use crate::request::{Answer, Cx, With, created, nothing, ok_with};
 use crate::rights::{MANAGE_WEBHOOKS, place};
 use crate::routes::{Route, routes};
 use crate::rules::{or_null, text};
-use crate::signin::{anyone, person};
+use crate::signin::{account, anyone};
 use crate::spots::AVATAR;
 use crate::store::Stored;
 use crate::words::must_be_decent;
@@ -23,12 +23,12 @@ use zk_core::db::{Connection, Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::{js, random, row};
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/channels/:channelId/webhooks" => person(list),
-    POST "/api/v1/channels/:channelId/webhooks" => person(make),
-    PATCH "/api/v1/webhooks/:webhookId" => person(change),
-    DELETE "/api/v1/webhooks/:webhookId" => person(remove),
-    POST "/api/v1/webhooks/:webhookId/avatar" => person(show),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/channels/:channelId/webhooks" => account(list),
+    POST "/api/v1/channels/:channelId/webhooks" => account(make),
+    PATCH "/api/v1/webhooks/:webhookId" => account(change),
+    DELETE "/api/v1/webhooks/:webhookId" => account(remove),
+    POST "/api/v1/webhooks/:webhookId/avatar" => account(show),
     POST "/api/webhooks/:webhookId/:token" => anyone(writing::write),
 ];
 
@@ -103,7 +103,7 @@ async fn make(cx: &Cx, me: Id) -> Answer {
     let db = cx.db.connection().await?;
     let guild = server_of(&db, channel, me).await?;
     must_fit(&db, &name).await?;
-    let avatar = avatar.as_deref().map(fitting_avatar).transpose()?.flatten();
+    let avatar = avatar.as_deref().map(|url| fitting_avatar(cx, url)).transpose()?.flatten();
     let id = cx.ids.next();
     let tx = cx.db.begin().await?;
     let webhook = [
@@ -175,7 +175,7 @@ async fn save(cx: &Cx, me: Id, id: Id, name: Option<String>, avatar: Option<Opti
     let mut changes = Changes::default();
     changes.set("name", name);
     if let Some(avatar) = avatar {
-        changes.set("avatarUrl", Some(avatar.as_deref().map(fitting_avatar).transpose()?.flatten()));
+        changes.set("avatarUrl", Some(avatar.as_deref().map(|url| fitting_avatar(cx, url)).transpose()?.flatten()));
     }
     if !changes.has("name") && !changes.has("avatarUrl") {
         return ok_with("webhook", &Webhook::new(cx, before));
@@ -221,7 +221,7 @@ fn begins_with(url: &str, one_of: &[&str]) -> bool {
 }
 
 /// Not whether there is a picture: whoever sees it will notice.
-fn fitting_avatar(url: &str) -> Result<Option<&str>, Refusal> {
+fn fitting_avatar(cx: &Cx, url: &str) -> Result<Option<String>, Refusal> {
     let url = js::trim(url);
     if url.is_empty() {
         return Ok(None);
@@ -232,5 +232,5 @@ fn fitting_avatar(url: &str) -> Result<Option<&str>, Refusal> {
     if !begins_with(url, &["https://", "http://", "/cdn/"]) {
         return Err(bad_request("Webhook avatar URL must be http(s) or a /cdn/ path"));
     }
-    Ok(Some(url))
+    Ok(Some(cx.pictures.stored(url).into_owned()))
 }

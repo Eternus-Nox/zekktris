@@ -13,7 +13,7 @@ use crate::people::people;
 use crate::refusal::{not_found, unauthenticated};
 use crate::request::{Answer, Cx, ok_with};
 use crate::routes::{Route, routes};
-use crate::signin::{anyone, person, sign_in};
+use crate::signin::{account, anyone, sign_in};
 use crate::{of_me, of_perks, open_to, perks};
 use serde::Serialize;
 use std::sync::Arc;
@@ -22,36 +22,36 @@ use zk_core::db::{Millis, Query, Type};
 use zk_core::id::Id;
 use zk_core::row;
 
-pub const ROUTES: &[Route] = routes![
-    GET "/api/v1/users/@me" => person(me),
-    PATCH "/api/v1/users/@me" => person(profile::change),
-    POST "/api/v1/users/@me/avatar" => person(pictures::avatar),
-    POST "/api/v1/users/@me/banner" => person(pictures::banner),
-    GET "/api/v1/users/@me/voice-prefs" => person(settings::voice_prefs),
-    PATCH "/api/v1/users/@me/voice-prefs" => person(settings::set_voice_prefs),
-    GET "/api/v1/users/@me/notification-settings" => person(settings::notifications),
-    PUT "/api/v1/users/@me/notification-settings" => person(settings::set_notifications),
-    PATCH "/api/v1/users/@me/guild-order" => person(settings::order_servers),
-    PATCH "/api/v1/users/@me/guild-folders" => person(settings::sort_into_folders),
-    GET "/api/v1/users/@me/relationships" => person(relationships),
-    POST "/api/v1/users/@me/relationships/friends" => person(friends::ask),
-    PUT "/api/v1/users/@me/relationships/friends/:targetId/accept" => person(friends::accept),
-    DELETE "/api/v1/users/@me/relationships/friends/:targetId" => person(friends::remove),
-    POST "/api/v1/users/@me/relationships/blocks" => person(friends::block),
-    DELETE "/api/v1/users/@me/relationships/blocks/:targetId" => person(friends::unblock),
-    GET "/api/v1/users/@me/dm-nicknames" => person(nicknames::all),
-    PUT "/api/v1/users/@me/dm-nicknames/:targetId" => person(nicknames::give),
-    DELETE "/api/v1/users/@me/dm-nicknames/:targetId" => person(nicknames::take_back),
+pub static ROUTES: &[Route] = routes![
+    GET "/api/v1/users/@me" => account(me),
+    PATCH "/api/v1/users/@me" => account(profile::change),
+    POST "/api/v1/users/@me/avatar" => account(pictures::avatar),
+    POST "/api/v1/users/@me/banner" => account(pictures::banner),
+    GET "/api/v1/users/@me/voice-prefs" => account(settings::voice_prefs),
+    PATCH "/api/v1/users/@me/voice-prefs" => account(settings::set_voice_prefs),
+    GET "/api/v1/users/@me/notification-settings" => account(settings::notifications),
+    PUT "/api/v1/users/@me/notification-settings" => account(settings::set_notifications),
+    PATCH "/api/v1/users/@me/guild-order" => account(settings::order_servers),
+    PATCH "/api/v1/users/@me/guild-folders" => account(settings::sort_into_folders),
+    GET "/api/v1/users/@me/relationships" => account(relationships),
+    POST "/api/v1/users/@me/relationships/friends" => account(friends::ask),
+    PUT "/api/v1/users/@me/relationships/friends/:targetId/accept" => account(friends::accept),
+    DELETE "/api/v1/users/@me/relationships/friends/:targetId" => account(friends::remove),
+    POST "/api/v1/users/@me/relationships/blocks" => account(friends::block),
+    DELETE "/api/v1/users/@me/relationships/blocks/:targetId" => account(friends::unblock),
+    GET "/api/v1/users/@me/dm-nicknames" => account(nicknames::all),
+    PUT "/api/v1/users/@me/dm-nicknames/:targetId" => account(nicknames::give),
+    DELETE "/api/v1/users/@me/dm-nicknames/:targetId" => account(nicknames::take_back),
     GET "/api/v1/users/push/public-key" => anyone(devices::public_key),
-    GET "/api/v1/users/@me/push-subscriptions" => person(devices::browsers),
+    GET "/api/v1/users/@me/push-subscriptions" => account(devices::browsers),
     POST "/api/v1/users/@me/push-subscriptions" => sign_in(devices::add_browser),
-    DELETE "/api/v1/users/@me/push-subscriptions/:id" => person(devices::remove_browser),
-    GET "/api/v1/users/@me/device-tokens" => person(devices::phones),
+    DELETE "/api/v1/users/@me/push-subscriptions/:id" => account(devices::remove_browser),
+    GET "/api/v1/users/@me/device-tokens" => account(devices::phones),
     POST "/api/v1/users/@me/device-tokens" => sign_in(devices::add_phone),
-    DELETE "/api/v1/users/@me/device-tokens/*token" => person(devices::remove_phone),
-    GET "/api/v1/users/@me/achievements" => person(badges::mine),
-    GET "/api/v1/users/:userId/achievements" => person(badges::of),
-    GET "/api/v1/users/:id" => person(show),
+    DELETE "/api/v1/users/@me/device-tokens/*token" => account(devices::remove_phone),
+    GET "/api/v1/users/@me/achievements" => account(badges::mine),
+    GET "/api/v1/users/:userId/achievements" => account(badges::of),
+    GET "/api/v1/users/:id" => account(show),
 ];
 
 // ── Oneself ─────────────────────────────────────────────────────────────────

@@ -23,7 +23,8 @@ import type { DeviceLoginPlatform } from '@zekktris/client';
  */
 export function deviceLabel(ua: string | null): string {
   if (!ua) return 'Unknown device';
-  if (ua.includes('Zekktris')) return 'Zekktris (app)';
+  const desktop = ua.includes('zekktris-desktop');
+  if (ua.includes('Zekktris') && !desktop) return 'Zekktris (app)';
   const browser = (
     [
       ['Edg', 'Edge'],
@@ -44,13 +45,16 @@ export function deviceLabel(ua: string | null): string {
       ['Linux', 'Linux'],
     ] as const
   ).find(([token]) => ua.includes(token))?.[1];
+  // Our own desktop app calls itself Chrome or Safari, after its engine.
+  if (desktop) return os ? `Zekktris on ${os}` : 'Zekktris (desktop app)';
   if (browser && os) return `${browser} on ${os}`;
   return browser ?? os ?? ua.slice(0, 40);
 }
 
 /** Device glyph for a User-Agent. Mirrors iOS's deviceIcon. */
 export function DeviceIcon({ ua, className }: { ua: string | null; className?: string }) {
-  if (ua && (ua.includes('Zekktris') || ua.includes('iPhone') || ua.includes('Android'))) {
+  const desktop = ua?.includes('zekktris-desktop');
+  if (ua && !desktop && (ua.includes('Zekktris') || ua.includes('iPhone') || ua.includes('Android'))) {
     return <Smartphone size={16} className={className} />;
   }
   if (

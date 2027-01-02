@@ -12,6 +12,7 @@ use crate::lists::grouped;
 use crate::outside::Outside;
 use apple::Apple;
 use browsers::Browsers;
+pub use browsers::{decoded, new_keys};
 use google::Google;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -154,6 +155,36 @@ impl Settings {
             apple: apple::Settings::read(s),
             google: google::Settings::read(s),
         }
+    }
+}
+
+/// How far one kind of notification is set up. `Broken`: there are keys, and why
+/// they are of no use.
+#[derive(Debug, PartialEq, Eq)]
+pub enum State {
+    Ready,
+    Missing,
+    Broken(String),
+}
+
+impl State {
+    fn of<T>(key: Result<Option<T>, String>) -> State {
+        match key {
+            Ok(Some(_)) => State::Ready,
+            Ok(None) => State::Missing,
+            Err(why) => State::Broken(why),
+        }
+    }
+}
+
+impl Settings {
+    /// For browsers, for iPhones, and for phones with Android.
+    pub fn states(&self) -> [State; 3] {
+        [
+            State::of(self.browsers.as_ref().map(browsers::Settings::signer).transpose()),
+            State::of(apple::Signer::find(&self.apple)),
+            State::of(self.google.as_ref().map(google::Settings::signer).transpose()),
+        ]
     }
 }
 

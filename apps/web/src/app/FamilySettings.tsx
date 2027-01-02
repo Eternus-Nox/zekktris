@@ -17,6 +17,7 @@ import { useToasts } from '../state/Toasts';
 import {
   ApiError,
   type Attachment,
+  type FamilyChild,
   type FamilyUser,
   type FamilyChildChannel,
   type FamilyChildMessage,
@@ -32,13 +33,23 @@ import { Users, ChevronLeft, ChevronRight } from '../lib/icons';
 import { ExpiredBadge, ExpiredMediaCard, EXPIRED_TITLE } from '../lib/mediaRetention';
 import { useNavigate } from '../lib/router';
 import { isEmailNotVerified, resendFailureText } from '../lib/emailVerification';
+import {
+  acceptedNotice,
+  alsoSupervisedBy,
+  isBlockedRefusal,
+  personName,
+  REQUESTS_RUN_OUT,
+  requestText,
+  WAITS_FOR_YOUR_GUARDIAN,
+  waitsForGuardianOf,
+} from '../lib/guardians';
 import { Banner } from './Banner';
+import { ConfirmDialog } from './ConfirmDialog';
+import { AskingGuardians, BlockButton, PersonRow, SECTION_LABEL, XMark } from './FamilyParts';
 
 /** Mirrors the server cap (supervision.MAX_CHILDREN_PER_PARENT). */
 const MAX_CHILDREN = 6;
-
-/** iOS `sectionTitle`: uppercase, tracked, muted — the shared section label. */
-const SECTION_LABEL = 'text-[11px] font-bold uppercase tracking-wider text-ink-3';
+const MAX_GUARDIANS = 2;
 
 /** iOS renders an accent-tinted checkmark.circle.fill for an allowed ability. */
 function AllowIcon() {
@@ -57,64 +68,6 @@ function DenyIcon() {
       <circle cx="12" cy="12" r="9" fill="currentColor" fillOpacity="0.18" />
       <path d="M9 9l6 6M15 9l-6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
     </svg>
-  );
-}
-
-/** iOS decline control on request rows: a plain xmark button. */
-function XMark({ size = 14 }: { size?: number }) {
-  return (
-    <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden>
-      <path d="M6 6l12 12M18 6L6 18" />
-    </svg>
-  );
-}
-
-function PersonRow({
-  user,
-  children,
-  onClick,
-  hideHandle,
-}: {
-  user: FamilyUser;
-  children?: React.ReactNode;
-  onClick?: () => void;
-  /** No @handle line: a guardian invite shows only the address the child
-      typed (the server never names the account before it accepts). */
-  hideHandle?: boolean;
-}) {
-  const name = user.displayName || user.username;
-  return (
-    <li
-      className={`flex items-center gap-3 px-3 py-2 bg-bg-2 border border-line rounded-md ${
-        onClick ? 'cursor-pointer hover:bg-bg-3' : ''
-      }`}
-      onClick={onClick}
-      role={onClick ? 'button' : undefined}
-      tabIndex={onClick ? 0 : undefined}
-      onKeyDown={
-        onClick
-          ? (e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onClick();
-              }
-            }
-          : undefined
-      }
-    >
-      <span
-        className="relative overflow-hidden shrink-0 w-9 h-9 rounded-full grid place-items-center text-xs font-semibold text-white"
-        style={{ background: avatarColor(user.id) }}
-      >
-        <span className="zk-avatar-initials">{avatarInitials(name)}</span>
-        <AvatarImage src={user.avatarUrl} alt={name} />
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm text-ink-1">{name}</span>
-        {!hideHandle && <span className="block truncate text-xs text-ink-3">@{user.username}</span>}
-      </span>
-      {children}
-    </li>
   );
 }
 
@@ -207,15 +160,26 @@ export function FamilySettings() {
   const [username, setUsername] = useState('');
   const [parentEmail, setParentEmail] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
-  const [viewingChild, setViewingChild] = useState<FamilyUser | null>(null);
+  const [viewingChild, setViewingChild] = useState<FamilyChild | null>(null);
   const [requests, setRequests] = useState<FamilyRequest[]>([]);
+  // A yes to something blocked, asked about once more.
+  const [unblocking, setUnblocking] = useState<FamilyRequest | null>(null);
 
-  const supervisesChildren = !!sup && sup.children.length > 0;
+  // What was missed while the site was closed, and what has run out since.
   useEffect(() => {
-    if (!supervisesChildren) {
+    void reloadSupervision().catch(() => undefined);
+  }, [reloadSupervision]);
+
+  // Another child brings its own requests, and one who left takes theirs along.
+  const childIds = sup?.children.map((c) => c.id).join() ?? '';
+  // A block set or lifted in the child's page changes them too.
+  const inChildPage = viewingChild !== null;
+  useEffect(() => {
+    if (!childIds) {
       setRequests([]);
       return;
     }
+    if (inChildPage) return;
     let off = false;
     rest
       .familyRequests()
@@ -224,39 +188,50 @@ export function FamilySettings() {
     return () => {
       off = true;
     };
-  }, [rest, supervisesChildren, state.familyNudge]);
+  }, [rest, childIds, inChildPage, state.familyNudge]);
 
-  const resolveRequest = async (id: string, action: 'approve' | 'deny') => {
-    setBusy(`req-${id}`);
+  const resolveRequest = async (r: FamilyRequest, action: 'approve' | 'deny', unblock = false) => {
+    setBusy(`req-${r.id}`);
     try {
       await (action === 'approve'
-        ? rest.familyApproveRequest(id)
-        : rest.familyDenyRequest(id));
-      setRequests((rs) => rs.filter((r) => r.id !== id));
+        ? rest.familyApproveRequest(r.id, { unblock })
+        : rest.familyDenyRequest(r.id));
+      setRequests((rs) => rs.filter((x) => x.id !== r.id));
       toasts.push(action === 'approve' ? 'Approved' : 'Declined', 'success');
     } catch (e) {
+      // Blocked since the list was loaded.
+      if (!unblock && isBlockedRefusal(e)) {
+        setRequests((rs) => rs.map((x) => (x.id === r.id ? { ...x, isBlocked: true } : x)));
+        setUnblocking(r);
+        return;
+      }
       toasts.push(e instanceof ApiError ? e.message : 'Something went wrong', 'error');
+      // The other guardian may have answered it, or it ran out.
+      void rest
+        .familyRequests()
+        .then((x) => setRequests(x.requests))
+        .catch(() => undefined);
     } finally {
       setBusy(null);
     }
   };
 
-  async function run(
+  async function run<T>(
     key: string,
-    fn: () => Promise<unknown>,
-    ok?: string,
+    fn: () => Promise<T>,
+    ok?: string | ((answer: T) => string),
     /** Handles a refusal itself (returns true) instead of the error toast. */
     refused?: (e: unknown) => boolean,
   ) {
     setBusy(key);
     try {
-      await fn();
+      const answer = await fn();
       await reloadSupervision();
       // Linking changes a supervised user's DM E2EE policy; refresh the
       // DM channels so encryption flips on/off immediately rather than
       // waiting for a reconnect.
       void loadDMs().catch(() => undefined);
-      if (ok) toasts.push(ok, 'success');
+      if (ok) toasts.push(typeof ok === 'function' ? ok(answer) : ok, 'success');
     } catch (e) {
       if (refused?.(e)) return;
       toasts.push(e instanceof ApiError ? e.message : 'Something went wrong', 'error');
@@ -271,14 +246,15 @@ export function FamilySettings() {
   const [needsEmailProof, setNeedsEmailProof] = useState(false);
   const [proofSending, setProofSending] = useState(false);
   const [proofNote, setProofNote] = useState<{ ok: boolean; text: string } | null>(null);
-  const acceptChild = (id: string) =>
+  const acceptChild = (child: FamilyUser) =>
     void run(
-      `accchild-${id}`,
+      `accchild-${child.id}`,
       async () => {
-        await rest.familyAcceptChildRequest(id);
+        const answer = await rest.familyAcceptChildRequest(child.id);
         setNeedsEmailProof(false);
+        return answer;
       },
-      'Now supervising',
+      (answer) => acceptedNotice(answer, 'Now supervising', waitsForGuardianOf(personName(child))),
       (e) => {
         if (!isEmailNotVerified(e)) return false;
         setNeedsEmailProof(true);
@@ -286,6 +262,13 @@ export function FamilySettings() {
         return true;
       },
     );
+
+  // Taken back, run out or answered by the other guardian: the list is old.
+  const askedTooLate = () => {
+    void reloadSupervision().catch(() => undefined);
+    return false;
+  };
+
   async function sendProofLink() {
     if (proofSending) return;
     setProofSending(true);
@@ -329,21 +312,24 @@ export function FamilySettings() {
   };
 
   // Show the "link a guardian" surface to minors (and anyone with a pending
-  // guardian invite or who already has a guardian and could add a second).
+  // guardian invite or who already has a guardian and could get a second).
+  const askedGuardians = sup?.outgoingParentRequests ?? [];
+  const hasGuardian = !!sup && sup.supervisedBy.length > 0;
   const showGuardianInvite =
     !!sup &&
-    (sup.isMinor ||
-      sup.supervisedBy.length > 0 ||
-      sup.graceActive ||
-      sup.restrictedHeavily ||
-      (sup.outgoingParentRequests?.length ?? 0) > 0);
+    (askedGuardians.length > 0 ||
+      (hasGuardian
+        ? sup.supervisedBy.length < MAX_GUARDIANS
+        : sup.isMinor || sup.graceActive || sup.restrictedHeavily));
 
   if (!sup) {
     return <p className="text-sm text-ink-3">Loading…</p>;
   }
 
   if (viewingChild) {
-    return <ChildMonitor child={viewingChild} onBack={() => setViewingChild(null)} nudge={state.familyNudge} />;
+    // As it is now: another guardian may have come since it was opened.
+    const child = sup.children.find((c) => c.id === viewingChild.id) ?? viewingChild;
+    return <ChildMonitor child={child} onBack={() => setViewingChild(null)} nudge={state.familyNudge} />;
   }
 
   // A minor (13–17) can't supervise anyone — they only get the child side
@@ -385,7 +371,7 @@ export function FamilySettings() {
         ) : (
           <>
             Supervise a child account to help keep them safe. They must accept your
-            request, and a supervised account is always shown that it&apos;s supervised —
+            request, and so must a guardian they already have. A supervised account is always shown that it&apos;s supervised —
             this is never hidden. While supervised, the child&apos;s direct messages
             aren&apos;t end-to-end encrypted (so you can review them), except messages
             between the two of you, which stay private.
@@ -408,6 +394,180 @@ export function FamilySettings() {
           to keep full access. After that your account is limited until a guardian is connected.
         </div>
       ) : null}
+
+      {/* What needs an answer comes first. */}
+      {!isMinor && (
+        <AskingGuardians
+          supervised={sup.children}
+          disabled={busy !== null}
+          onAllow={(child, asking) =>
+            run(
+              `allow-${child.id}-${asking.id}`,
+              () => rest.familyAllowGuardian(child.id, asking.id),
+              `${personName(asking)} now supervises ${personName(child)} too`,
+              askedTooLate,
+            )
+          }
+          onDecline={(child, asking) =>
+            void run(
+              `turndown-${child.id}-${asking.id}`,
+              () => rest.familyDeclineGuardian(child.id, asking.id),
+              'Declined',
+              askedTooLate,
+            )
+          }
+        />
+      )}
+
+      {/* Child-initiated requests awaiting MY (the parent's) acceptance. */}
+      {!isMinor && (sup.incomingChildRequests?.length ?? 0) > 0 && (
+        <section className="space-y-2">
+          <h4 className={SECTION_LABEL}>Asking you to supervise them</h4>
+          <ul className="space-y-1.5">
+            {sup.incomingChildRequests!.map((u) => (
+              <PersonRow key={u.id} user={u}>
+                <span className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => acceptChild(u)}
+                    className="text-xs font-medium px-2.5 py-1 text-emerald-400 hover:text-emerald-300 disabled:opacity-40"
+                  >
+                    Accept
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      void run(`declchild-${u.id}`, () => rest.familyRemoveLink(u.id), 'Declined')
+                    }
+                    aria-label="Decline"
+                    className="w-7 h-7 grid place-items-center rounded-full text-ink-3 hover:text-ink-1 hover:bg-bg-3 disabled:opacity-40"
+                  >
+                    <XMark />
+                  </button>
+                </span>
+              </PersonRow>
+            ))}
+          </ul>
+          <p className="text-xs text-ink-3">{REQUESTS_RUN_OUT}</p>
+          {needsEmailProof && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2.5">
+              <p className="text-sm text-ink-1 leading-relaxed">
+                Confirm your email address first: we'll send you a link. Open it, sign in, and come
+                back to accept.
+              </p>
+              <button
+                type="button"
+                disabled={proofSending}
+                onClick={() => void sendProofLink()}
+                className="text-sm px-3 py-2 rounded-md border border-accent/40 bg-accent/15 text-ink-1 hover:bg-accent/25 disabled:opacity-40"
+              >
+                {proofSending ? 'Sending…' : 'Resend verification email'}
+              </button>
+              {proofNote && (
+                <p
+                  role="status"
+                  className={`text-xs leading-snug ${proofNote.ok ? 'text-emerald-400' : 'text-red-400'}`}
+                >
+                  {proofNote.text}
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Requests awaiting MY acceptance */}
+      {sup.incomingRequests.length > 0 && (
+        <section className="space-y-2">
+          <h4 className={SECTION_LABEL}>Requests to accept</h4>
+          <ul className="space-y-1.5">
+            {sup.incomingRequests.map((u) => (
+              <PersonRow key={u.id} user={u}>
+                <span className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      void run(
+                        `acc-${u.id}`,
+                        () => rest.familyAcceptLink(u.id),
+                        (answer) => acceptedNotice(answer, 'Request accepted', WAITS_FOR_YOUR_GUARDIAN),
+                      )
+                    }
+                    className="text-xs font-medium px-2.5 py-1 text-emerald-400 hover:text-emerald-300 disabled:opacity-40"
+                  >
+                    Accept
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void run(`dec-${u.id}`, () => rest.familyRemoveLink(u.id))}
+                    aria-label="Decline"
+                    className="w-7 h-7 grid place-items-center rounded-full text-ink-3 hover:text-ink-1 hover:bg-bg-3 disabled:opacity-40"
+                  >
+                    <XMark />
+                  </button>
+                </span>
+              </PersonRow>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* Approval requests from supervised children */}
+      {!isMinor && requests.length > 0 && (
+        <section className="space-y-2">
+          <h4 className={SECTION_LABEL}>Requests to approve</h4>
+          <ul className="space-y-1.5">
+            {requests.map((r) => {
+              return (
+                <li
+                  key={r.id}
+                  className="px-3 py-2 bg-bg-2 border border-line rounded-md text-sm"
+                >
+                  <p className="text-ink-1">
+                    <span className="font-medium">{personName(r.child)}</span>
+                    <span className="text-ink-2"> {requestText(r)}</span>
+                  </p>
+                  {r.isBlocked && <p className="text-xs text-red-300">Blocked</p>}
+                  {r.note && <p className="text-xs text-ink-3 mt-0.5">“{r.note}”</p>}
+                  <div className="flex gap-1.5 mt-1.5">
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => (r.isBlocked ? setUnblocking(r) : void resolveRequest(r, 'approve'))}
+                      className="text-xs px-2.5 py-1 rounded border border-accent/40 bg-accent/15 text-ink-1 hover:bg-accent/25 disabled:opacity-40"
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void resolveRequest(r, 'deny')}
+                      className="text-xs px-2.5 py-1 rounded border border-line text-ink-2 hover:bg-bg-3 disabled:opacity-40"
+                    >
+                      Decline
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="text-xs text-ink-3">{REQUESTS_RUN_OUT}</p>
+        </section>
+      )}
+      {unblocking && (
+        <ConfirmDialog
+          title={`This is blocked for ${personName(unblocking.child)}. Allow it anyway?`}
+          action="Unblock and allow"
+          onConfirm={() => resolveRequest(unblocking, 'approve', true)}
+          onClose={() => setUnblocking(null)}
+        >
+          {personName(unblocking.child)} {requestText(unblocking)}. Your yes also lifts the block.
+        </ConfirmDialog>
+      )}
 
       {/* Read-only summary of MY own restrictions when I'm supervised. Mirrors
           the iOS 'YOUR ACCOUNT IS SUPERVISED' card. */}
@@ -438,45 +598,68 @@ export function FamilySettings() {
         </section>
       )}
 
-      {/* Link a guardian by email (child POV). */}
+      {/* Link a guardian by email (child POV). Once there is one, the server
+          takes no more invites: the other adult has to ask. */}
       {showGuardianInvite && (
         <section className="space-y-2">
-          <h4 className={SECTION_LABEL}>Link a guardian</h4>
+          <h4 className={SECTION_LABEL}>{hasGuardian ? 'Another guardian' : 'Link a guardian'}</h4>
           <p className="text-xs text-ink-3 leading-relaxed">
-            Enter a parent or guardian&apos;s email and we&apos;ll ask them to supervise your
-            account. Or ask them to send a request to your username from their own account
-            (Parental Controls → Supervise a child account).
+            {hasGuardian ? (
+              <>
+                Another parent or guardian has to send a request to your username from their own
+                account (Parental Controls → Supervise a child account). If you accept it, your
+                guardian has 30 days to agree too.
+              </>
+            ) : (
+              <>
+                Enter a parent or guardian&apos;s email and we&apos;ll ask them to supervise your
+                account. Or ask them to send a request to your username from their own account
+                (Parental Controls → Supervise a child account). An invite nobody answers runs out
+                after 30 days.
+              </>
+            )}
           </p>
-          <div className="flex gap-2">
-            <input
-              type="email"
-              value={parentEmail}
-              onChange={(e) => setParentEmail(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && inviteParent()}
-              placeholder="guardian@email.com"
-              className="flex-1 bg-bg-1/60 border rounded-md px-3 py-2 text-sm outline-none focus:shadow-[0_0_0_1px_var(--accent-glow)]"
-              style={{ borderColor: 'var(--zk-line)' }}
-            />
-            <button
-              type="button"
-              disabled={busy !== null || !parentEmail.trim()}
-              onClick={inviteParent}
-              className="text-sm px-3 py-2 rounded-md border border-accent/40 bg-accent/15 text-ink-1 hover:bg-accent/25 disabled:opacity-40 shrink-0"
-            >
-              {busy === 'invite-parent' ? '…' : 'Send invite'}
-            </button>
-          </div>
-          {(sup.outgoingParentRequests?.length ?? 0) > 0 && (
+          {!hasGuardian && (
+            <div className="flex gap-2">
+              <input
+                type="email"
+                value={parentEmail}
+                onChange={(e) => setParentEmail(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && inviteParent()}
+                placeholder="guardian@email.com"
+                className="flex-1 bg-bg-1/60 border rounded-md px-3 py-2 text-sm outline-none focus:shadow-[0_0_0_1px_var(--accent-glow)]"
+                style={{ borderColor: 'var(--zk-line)' }}
+              />
+              <button
+                type="button"
+                disabled={busy !== null || !parentEmail.trim()}
+                onClick={inviteParent}
+                className="text-sm px-3 py-2 rounded-md border border-accent/40 bg-accent/15 text-ink-1 hover:bg-accent/25 disabled:opacity-40 shrink-0"
+              >
+                {busy === 'invite-parent' ? '…' : 'Send invite'}
+              </button>
+            </div>
+          )}
+          {askedGuardians.length > 0 && (
             <ul className="space-y-1.5 pt-1">
-              {sup.outgoingParentRequests!.map((u) => (
-                <PersonRow key={u.id} user={u} hideHandle>
+              {askedGuardians.map((u) => (
+                <PersonRow
+                  key={u.id}
+                  user={u}
+                  hideHandle={!u.waitsForGuardian || u.username.includes('@')}
+                  note={u.waitsForGuardian ? WAITS_FOR_YOUR_GUARDIAN : null}
+                >
                   <span className="flex items-center gap-2 shrink-0">
-                    <span className="text-xs text-ink-3">Pending</span>
+                    {!u.waitsForGuardian && <span className="text-xs text-ink-3">Pending</span>}
                     <button
                       type="button"
                       disabled={busy !== null}
                       onClick={() =>
-                        void run(`cancel-${u.id}`, () => rest.familyRemoveLink(u.id), 'Invite cancelled')
+                        void run(
+                          `cancel-${u.id}`,
+                          () => rest.familyRemoveLink(u.id),
+                          u.waitsForGuardian ? 'Cancelled' : 'Invite cancelled',
+                        )
                       }
                       className="text-xs px-2.5 py-1 rounded border border-line text-ink-2 hover:text-ink-1 hover:bg-bg-3 disabled:opacity-40"
                     >
@@ -518,151 +701,13 @@ export function FamilySettings() {
         </section>
       )}
 
-      {/* Child-initiated requests awaiting MY (the parent's) acceptance. */}
-      {!isMinor && (sup.incomingChildRequests?.length ?? 0) > 0 && (
-        <section className="space-y-2">
-          <h4 className={SECTION_LABEL}>Asking you to supervise them</h4>
-          <ul className="space-y-1.5">
-            {sup.incomingChildRequests!.map((u) => (
-              <PersonRow key={u.id} user={u}>
-                <span className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => acceptChild(u.id)}
-                    className="text-xs font-medium px-2.5 py-1 text-emerald-400 hover:text-emerald-300 disabled:opacity-40"
-                  >
-                    Accept
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() =>
-                      void run(`declchild-${u.id}`, () => rest.familyRemoveLink(u.id), 'Declined')
-                    }
-                    aria-label="Decline"
-                    className="w-7 h-7 grid place-items-center rounded-full text-ink-3 hover:text-ink-1 hover:bg-bg-3 disabled:opacity-40"
-                  >
-                    <XMark />
-                  </button>
-                </span>
-              </PersonRow>
-            ))}
-          </ul>
-          {needsEmailProof && (
-            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2.5">
-              <p className="text-sm text-ink-1 leading-relaxed">
-                Confirm your email address first: we'll send you a link. Open it, sign in, and come
-                back to accept.
-              </p>
-              <button
-                type="button"
-                disabled={proofSending}
-                onClick={() => void sendProofLink()}
-                className="text-sm px-3 py-2 rounded-md border border-accent/40 bg-accent/15 text-ink-1 hover:bg-accent/25 disabled:opacity-40"
-              >
-                {proofSending ? 'Sending…' : 'Resend verification email'}
-              </button>
-              {proofNote && (
-                <p
-                  role="status"
-                  className={`text-xs leading-snug ${proofNote.ok ? 'text-emerald-400' : 'text-red-400'}`}
-                >
-                  {proofNote.text}
-                </p>
-              )}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Requests awaiting MY acceptance */}
-      {sup.incomingRequests.length > 0 && (
-        <section className="space-y-2">
-          <h4 className={SECTION_LABEL}>Requests to accept</h4>
-          <ul className="space-y-1.5">
-            {sup.incomingRequests.map((u) => (
-              <PersonRow key={u.id} user={u}>
-                <span className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() =>
-                      void run(`acc-${u.id}`, () => rest.familyAcceptLink(u.id), 'Request accepted')
-                    }
-                    className="text-xs font-medium px-2.5 py-1 text-emerald-400 hover:text-emerald-300 disabled:opacity-40"
-                  >
-                    Accept
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => void run(`dec-${u.id}`, () => rest.familyRemoveLink(u.id))}
-                    aria-label="Decline"
-                    className="w-7 h-7 grid place-items-center rounded-full text-ink-3 hover:text-ink-1 hover:bg-bg-3 disabled:opacity-40"
-                  >
-                    <XMark />
-                  </button>
-                </span>
-              </PersonRow>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {/* Approval requests from supervised children */}
-      {!isMinor && requests.length > 0 && (
-        <section className="space-y-2">
-          <h4 className={SECTION_LABEL}>Requests to approve</h4>
-          <ul className="space-y-1.5">
-            {requests.map((r) => {
-              const childName = r.child.displayName || r.child.username;
-              const what =
-                r.type === 'friend'
-                  ? `add ${r.target ? r.target.displayName || r.target.username : 'a friend'}`
-                  : `join ${r.guild?.name ? `“${r.guild.name}”` : 'a server'}`;
-              return (
-                <li
-                  key={r.id}
-                  className="px-3 py-2 bg-bg-2 border border-line rounded-md text-sm"
-                >
-                  <p className="text-ink-1">
-                    <span className="font-medium">{childName}</span>
-                    <span className="text-ink-2"> wants to {what}</span>
-                  </p>
-                  {r.note && <p className="text-xs text-ink-3 mt-0.5">“{r.note}”</p>}
-                  <div className="flex gap-1.5 mt-1.5">
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => void resolveRequest(r.id, 'approve')}
-                      className="text-xs px-2.5 py-1 rounded border border-accent/40 bg-accent/15 text-ink-1 hover:bg-accent/25 disabled:opacity-40"
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => void resolveRequest(r.id, 'deny')}
-                      className="text-xs px-2.5 py-1 rounded border border-line text-ink-2 hover:bg-bg-3 disabled:opacity-40"
-                    >
-                      Decline
-                    </button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      )}
-
       {/* Who supervises me */}
       {sup.supervisedBy.length > 0 && (
         <section className="space-y-2">
           <h4 className={SECTION_LABEL}>
             Supervising your account
             <span className="ml-1.5 font-normal normal-case">
-              {sup.supervisedBy.length} of 2
+              {sup.supervisedBy.length} of {MAX_GUARDIANS}
             </span>
           </h4>
           <ul className="space-y-1.5">
@@ -692,7 +737,7 @@ export function FamilySettings() {
         ) : (
           <ul className="space-y-1.5">
             {sup.children.map((u) => (
-              <PersonRow key={u.id} user={u} onClick={() => setViewingChild(u)}>
+              <PersonRow key={u.id} user={u} onClick={() => setViewingChild(u)} note={alsoSupervisedBy(u)}>
                 <span className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
@@ -721,13 +766,18 @@ export function FamilySettings() {
       </section>
       )}
 
-      {/* Outgoing requests (parent-side; hidden for minors) */}
+      {/* Children I asked, or who asked me and I said yes (parent-side; hidden
+          for minors) */}
       {!isMinor && sup.outgoingRequests.length > 0 && (
         <section className="space-y-2">
-          <h4 className={SECTION_LABEL}>Pending requests you've sent</h4>
+          <h4 className={SECTION_LABEL}>Waiting for an answer</h4>
           <ul className="space-y-1.5">
             {sup.outgoingRequests.map((u) => (
-              <PersonRow key={u.id} user={u}>
+              <PersonRow
+                key={u.id}
+                user={u}
+                note={u.waitsForGuardian ? waitsForGuardianOf(personName(u)) : null}
+              >
                 <button
                   type="button"
                   disabled={busy !== null}
@@ -824,11 +874,12 @@ function ChildMonitor({
   onBack,
   nudge,
 }: {
-  child: FamilyUser;
+  child: FamilyChild;
   onBack: () => void;
   nudge: number;
 }) {
   const { rest } = useAuth();
+  const toasts = useToasts();
   const [channels, setChannels] = useState<FamilyChildChannel[] | null>(null);
   const [friends, setFriends] = useState<
     Array<{ type: string; user: FamilyUser }> | null
@@ -839,6 +890,10 @@ function ChildMonitor({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [restrictions, setRestrictions] = useState<ChildRestrictions | null>(null);
   const [guilds, setGuilds] = useState<FamilyChildGuild[] | null>(null);
+  const [savingGuild, setSavingGuild] = useState(false);
+  const [blocking, setBlocking] = useState<FamilyChildGuild | null>(null);
+  const [savingPerson, setSavingPerson] = useState(false);
+  const [blockingPerson, setBlockingPerson] = useState<FamilyUser | null>(null);
   const [watchWords, setWatchWords] = useState<string[] | null>(null);
   const [newWord, setNewWord] = useState('');
   const [flags, setFlags] = useState<FamilyFlag[] | null>(null);
@@ -971,15 +1026,37 @@ function ChildMonitor({
     }
   };
 
-  const toggleGuildBlock = async (g: FamilyChildGuild) => {
-    if (!guilds) return;
-    const next = guilds.map((x) => (x.id === g.id ? { ...x, blocked: !x.blocked } : x));
-    setGuilds(next);
+  const setGuildBlocked = async (g: FamilyChildGuild, blocked: boolean) => {
+    setSavingGuild(true);
     try {
-      if (g.blocked) await rest.familyUnblockGuild(child.id, g.id);
-      else await rest.familyBlockGuild(child.id, g.id);
-    } catch {
-      setGuilds(guilds); // revert
+      if (blocked) await rest.familyBlockGuild(child.id, g.id);
+      else await rest.familyUnblockGuild(child.id, g.id);
+      setGuilds((gs) => gs && gs.map((x) => (x.id === g.id ? { ...x, blocked } : x)));
+      // An unblocked server the child isn't in leaves the list.
+      await rest
+        .familyChildGuilds(child.id)
+        .then((r) => setGuilds(r.guilds))
+        .catch(() => undefined);
+    } catch (e) {
+      toasts.push(e instanceof ApiError ? e.message : 'Something went wrong', 'error');
+    } finally {
+      setSavingGuild(false);
+    }
+  };
+
+  const setPersonBlocked = async (user: FamilyUser, blocked: boolean) => {
+    setSavingPerson(true);
+    try {
+      if (blocked) await rest.familyBlockUser(child.id, user.id);
+      else await rest.familyUnblockUser(child.id, user.id);
+      setFriends((all) => [
+        ...(all ?? []).filter((f) => f.user.id !== user.id),
+        ...(blocked ? [{ type: 'blocked', user }] : []),
+      ]);
+    } catch (e) {
+      toasts.push(e instanceof ApiError ? e.message : 'Something went wrong', 'error');
+    } finally {
+      setSavingPerson(false);
     }
   };
 
@@ -1040,6 +1117,9 @@ function ChildMonitor({
             {childName}
           </h3>
           <p className="text-xs text-ink-3">Supervised view</p>
+          {alsoSupervisedBy(child) && (
+            <p className="text-xs text-ink-3 break-words">{alsoSupervisedBy(child)}</p>
+          )}
         </div>
       </div>
 
@@ -1274,25 +1354,33 @@ function ChildMonitor({
                       <span className="block truncate text-sm text-ink-1">{g.name}</span>
                       {g.blocked && <span className="block text-xs text-red-300">Blocked</span>}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => void toggleGuildBlock(g)}
-                      className={`shrink-0 text-xs px-2.5 py-1 rounded border ${
-                        g.blocked
-                          ? 'border-line text-ink-2 hover:bg-bg-3'
-                          : 'border-red-500/30 bg-red-500/10 text-red-300 hover:bg-red-500/20'
-                      }`}
-                    >
-                      {g.blocked ? 'Unblock' : 'Block'}
-                    </button>
+                    <BlockButton
+                      blocked={g.blocked}
+                      disabled={savingGuild}
+                      onClick={() => (g.blocked ? void setGuildBlocked(g, false) : setBlocking(g))}
+                    />
                   </li>
                 ))}
               </ul>
             )}
             <p className="text-[0.7rem] text-ink-3 leading-relaxed">
-              A blocked server can't be joined. {childName} can ask you to approve a
-              specific server with an invite link.
+              Blocking takes {childName} out of a server, unless they own it, and keeps them out
+              until a guardian unblocks it. Blocked servers stay in this list. If {childName} is
+              still in one that was blocked earlier, unblock it and block it again. {childName} can
+              ask you to approve a specific server with an invite link.
             </p>
+            {blocking && (
+              <ConfirmDialog
+                title={`Block “${blocking.name}”?`}
+                action="Block"
+                destructive
+                onConfirm={() => setGuildBlocked(blocking, true)}
+                onClose={() => setBlocking(null)}
+              >
+                Unless they own it, {childName} leaves this server and can&apos;t come back until a
+                guardian unblocks it.
+              </ConfirmDialog>
+            )}
           </section>
 
           {/* <NAME>'S FRIENDS */}
@@ -1310,7 +1398,14 @@ function ChildMonitor({
                   <ul className="space-y-1.5">
                     {friendList.map((f) => (
                       <PersonRow key={f.user.id} user={f.user} onClick={() => setProfileUser(f.user)}>
-                        <ChevronRight size={16} className="shrink-0 text-ink-3" />
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          <BlockButton
+                            blocked={false}
+                            disabled={savingPerson}
+                            onClick={() => setBlockingPerson(f.user)}
+                          />
+                          <ChevronRight size={16} className="text-ink-3" />
+                        </span>
                       </PersonRow>
                     ))}
                   </ul>
@@ -1322,9 +1417,11 @@ function ChildMonitor({
                       {blockedList.map((f) => (
                         <PersonRow key={f.user.id} user={f.user} onClick={() => setProfileUser(f.user)}>
                           <span className="flex items-center gap-1.5 shrink-0">
-                            <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-red-500/15 text-red-300">
-                              Blocked
-                            </span>
+                            <BlockButton
+                              blocked
+                              disabled={savingPerson}
+                              onClick={() => void setPersonBlocked(f.user, false)}
+                            />
                             <ChevronRight size={16} className="text-ink-3" />
                           </span>
                         </PersonRow>
@@ -1333,6 +1430,20 @@ function ChildMonitor({
                   </div>
                 )}
               </>
+            )}
+            <p className="text-[0.7rem] text-ink-3 leading-relaxed">
+              {childName} can block people too. Only a guardian can unblock them.
+            </p>
+            {blockingPerson && (
+              <ConfirmDialog
+                title={`Block ${personName(blockingPerson)} for ${childName}?`}
+                action="Block"
+                destructive
+                onConfirm={() => setPersonBlocked(blockingPerson, true)}
+                onClose={() => setBlockingPerson(null)}
+              >
+                Blocking removes the friendship and prevents messages and calls between them.
+              </ConfirmDialog>
             )}
           </section>
 

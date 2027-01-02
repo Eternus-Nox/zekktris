@@ -320,7 +320,7 @@ describe('pending pokes: our own message', () => {
   });
 });
 
-describe('pending pokes: the strip rows and the Home badge', () => {
+describe('pending pokes: the rows of the inbox and the Home badge', () => {
   const channels = [
     dm('1', { recipients: [user('200', 'Alice')] }),
     dm('2', { recipients: [user('300', 'Bob')] }),

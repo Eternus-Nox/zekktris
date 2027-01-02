@@ -3674,7 +3674,7 @@ export class RestClient {
   }
 
   /** Child: accept a pending supervision request from a parent. */
-  familyAcceptLink(parentId: string): Promise<{ ok: boolean }> {
+  familyAcceptLink(parentId: string): Promise<FamilyAccepted> {
     return this.request('POST', `/family/links/${parentId}/accept`);
   }
 
@@ -3690,8 +3690,18 @@ export class RestClient {
   }
 
   /** Parent accepts a child-initiated supervision request. */
-  familyAcceptChildRequest(childId: string): Promise<{ ok: boolean }> {
+  familyAcceptChildRequest(childId: string): Promise<FamilyAccepted> {
     return this.request('POST', `/family/child-requests/${childId}/accept`);
+  }
+
+  /** Guardian: let someone who waits become another guardian of the child. */
+  familyAllowGuardian(childId: string, userId: string): Promise<{ ok: boolean }> {
+    return this.request('POST', `/family/children/${childId}/guardians/${userId}/accept`);
+  }
+
+  /** Guardian: turn down someone who waits (never one who is a guardian already). */
+  familyDeclineGuardian(childId: string, userId: string): Promise<{ ok: boolean }> {
+    return this.request('DELETE', `/family/children/${childId}/guardians/${userId}`);
   }
 
   // Parent read view ---------------------------------------------------------
@@ -3736,6 +3746,7 @@ export class RestClient {
     return this.request('PATCH', `/family/children/${childId}/restrictions`, patch);
   }
 
+  /** Also takes the child out of the server, unless they own it. */
   familyBlockGuild(childId: string, guildId: string): Promise<{ ok: boolean }> {
     return this.request('POST', `/family/children/${childId}/blocked-guilds`, { guildId });
   }
@@ -3744,7 +3755,17 @@ export class RestClient {
     return this.request('DELETE', `/family/children/${childId}/blocked-guilds/${guildId}`);
   }
 
-  /** The child's servers, each flagged with whether it's currently blocked. */
+  /** As if the child did it: also ends a friendship between the two. */
+  familyBlockUser(childId: string, userId: string): Promise<{ ok: boolean }> {
+    return this.request('POST', `/family/children/${childId}/blocked-users`, { userId });
+  }
+
+  /** Also lifts what the child has blocked itself. */
+  familyUnblockUser(childId: string, userId: string): Promise<{ ok: boolean }> {
+    return this.request('DELETE', `/family/children/${childId}/blocked-users/${userId}`);
+  }
+
+  /** The child's servers, and the blocked ones they aren't in. */
   familyChildGuilds(childId: string): Promise<{ guilds: FamilyChildGuild[] }> {
     return this.request('GET', `/family/children/${childId}/guilds`);
   }
@@ -3756,8 +3777,14 @@ export class RestClient {
     return this.request('GET', '/family/requests');
   }
 
-  familyApproveRequest(id: string): Promise<{ ok: boolean }> {
-    return this.request('POST', `/family/requests/${id}/approve`);
+  /** What is blocked for the child is refused with the reason "blocked";
+      `unblock` lifts the block along with the yes. */
+  familyApproveRequest(id: string, opts: { unblock?: boolean } = {}): Promise<{ ok: boolean }> {
+    return this.request(
+      'POST',
+      `/family/requests/${id}/approve`,
+      opts.unblock ? { unblock: true } : undefined,
+    );
   }
 
   familyDenyRequest(id: string): Promise<{ ok: boolean }> {
@@ -3813,6 +3840,28 @@ export interface FamilyUser {
   since?: string;
 }
 
+/** `waitsForGuardian`: both sides agreed, but a guardian the child already has must too. */
+export interface FamilyAccepted {
+  ok: boolean;
+  waitsForGuardian?: boolean;
+}
+
+/** A guardian as another guardian sees them: they may not know each other. */
+export type FamilyGuardian = Pick<FamilyUser, 'id' | 'username' | 'displayName' | 'avatarUrl'>;
+
+/** Both lists are missing from an older server. */
+export interface FamilyChild extends FamilyUser {
+  /** The other guardians. */
+  guardians?: FamilyGuardian[];
+  /** Who waits for my yes to become one. */
+  askingGuardians?: FamilyGuardian[];
+}
+
+export interface FamilyPendingUser extends FamilyUser {
+  /** The other side agreed; a guardian the child already has must too. */
+  waitsForGuardian?: boolean;
+}
+
 export interface FamilySummary {
   /** The current user's own restrictions if they're a supervised child;
       null otherwise. */
@@ -3826,17 +3875,19 @@ export interface FamilySummary {
   graceDaysRemaining?: number | null;
   restrictedHeavily?: boolean;
   /** Children I actively supervise. */
-  children: FamilyUser[];
-  /** Supervision requests I've sent that are awaiting acceptance. */
-  outgoingRequests: FamilyUser[];
+  children: FamilyChild[];
+  /** Children I asked to supervise, or who asked me and I said yes, where a
+      yes is still missing. */
+  outgoingRequests: FamilyPendingUser[];
   /** Child-initiated requests awaiting MY (the parent's) acceptance. */
   incomingChildRequests?: FamilyUser[];
   /** Parents actively supervising me. */
   supervisedBy: FamilyUser[];
   /** Parent-initiated requests awaiting MY acceptance. */
   incomingRequests: FamilyUser[];
-  /** Parent invites I (the child) sent, awaiting the parent's acceptance. */
-  outgoingParentRequests?: FamilyUser[];
+  /** Guardians I (the child) asked, or who asked me and I said yes, where a
+      yes is still missing. */
+  outgoingParentRequests?: FamilyPendingUser[];
 }
 
 export interface PasskeyInfo {
@@ -3899,6 +3950,8 @@ export interface FamilyRequest {
   target: { id: string; username: string; displayName: string | null } | null;
   guild: { id: string; name: string | null } | null;
   inviteCode: string | null;
+  /** The server or person is blocked for the child right now. */
+  isBlocked?: boolean;
 }
 
 export interface FamilyFlag {
@@ -4340,6 +4393,7 @@ export interface StorageListing {
   totalCount: number;
   unusedBytes: number;
   unusedCount: number;
+  /** Of the server and person asked for; the four numbers above are always the whole instance's. */
   categoryCounts: Record<StorageCategory, number>;
 }
 

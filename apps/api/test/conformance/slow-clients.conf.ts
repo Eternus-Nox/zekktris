@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
   ACK,
+  activity,
   addMember,
   addRelationship,
   type Audience,
@@ -161,7 +162,7 @@ describe('a READY of 6 MB on a line that is stuck', () => {
       client.heartbeat();
       client.sendFrame(OPCODE.ping);
     }
-    client.send({ op: 3, d: { active: false } });
+    client.send({ op: 3, d: activity('away') });
     // By then the gateway has had all that came before.
     await friend.event('PRESENCE_UPDATE', { user_id: userId, status: 'idle' });
     client.startReading();

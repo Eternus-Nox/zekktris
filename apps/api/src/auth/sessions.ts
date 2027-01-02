@@ -14,7 +14,7 @@
  *   purge   → cron-style cleanup of long-expired rows (deferred to v1.x)
  */
 
-import { and, desc, eq, gt, isNull, ne, lt } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, ne, lt, sql } from 'drizzle-orm';
 import { db, schema } from '../db';
 import { nextSnowflake } from '../snowflake';
 import { env } from '../env';
@@ -458,12 +458,27 @@ export async function getSession(sessionId: bigint): Promise<Session | null> {
   return rows[0] ?? null;
 }
 
-/** Hard-delete sessions whose `expiresAt` is well in the past. Best run on a cron. */
+/**
+ * Hard-delete sessions whose `expiresAt` is well in the past. Best run on a cron.
+ *
+ * Everybody's last one stays: it is what says when they were here last
+ * (services/inactivitySweep.ts). Where they were and with what, it forgets.
+ */
 export async function purgeExpiredSessions(olderThanMs = 7 * 24 * 60 * 60 * 1000): Promise<number> {
-  const cutoff = new Date(Date.now() - olderThanMs);
+  const isLongOver = lt(schema.sessions.expiresAt, new Date(Date.now() - olderThanMs));
   const result = await db
     .delete(schema.sessions)
-    .where(lt(schema.sessions.expiresAt, cutoff))
+    .where(
+      and(
+        isLongOver,
+        sql`EXISTS (SELECT 1 FROM sessions later WHERE later.user_id = sessions.user_id
+          AND (later.last_used_at, later.id) > (sessions.last_used_at, sessions.id))`,
+      ),
+    )
     .returning({ id: schema.sessions.id });
+  await db
+    .update(schema.sessions)
+    .set({ userAgent: null, ipAddress: null, previousRefreshTokenHash: null })
+    .where(and(isLongOver, sql`num_nonnulls(user_agent, ip_address, previous_refresh_token_hash) > 0`));
   return result.length;
 }

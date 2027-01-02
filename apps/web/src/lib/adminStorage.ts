@@ -41,6 +41,11 @@ export function kindTexts(kinds: AdminStorage['onDisk']['kinds']): Array<[name: 
   ]);
 }
 
+/** The number on a button above the list. "All" is their sum: one server's or person's, if one is chosen. */
+export function filesOfKind(counts: Record<StorageCategory, number>, kind: StorageCategory | 'all'): number {
+  return kind === 'all' ? Object.values(counts).reduce((sum, n) => sum + n, 0) : counts[kind];
+}
+
 const MINUTE = 60_000;
 const SPANS: ReadonlyArray<[ms: number, name: string]> = [
   [365 * 24 * 60 * MINUTE, 'year'],

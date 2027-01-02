@@ -15,7 +15,7 @@
  * latency on send.)
  */
 
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { fittingKey, hasLocalKey, subscribeToKeyChanges, getKeyVersion } from '../lib/e2ee';
 import { ensurePurgeProofRegistered } from '../lib/e2eePurgeProof';
 import type { Channel, Message, PokeHistoryEntry, PublicUser } from '@zekktris/client';
@@ -49,7 +49,11 @@ import { avatarColor, avatarInitials } from '../lib/avatar';
 import { AvatarImage } from '../lib/AvatarImage';
 import { DmStreakPill } from './DMList';
 import { DmPetButton, PetAdoptBanner } from './ZekkPet';
+import { PetInChat } from './PetInChat';
+import { PokeBalloons } from './PokeBalloons';
 import { PokePendingBar } from './Pokes';
+import { conversationVisible, subscribeConversationVisible } from '../lib/onScreen';
+import { usePetPlace, usePetShownInChat } from '../lib/petPlace';
 import {
   appendScrollKind,
   fetchPetWithRetry,
@@ -530,15 +534,7 @@ export function MessageView({
   // while minimized or closed to the tray. `wake` re-runs the ack when focus /
   // visibility comes back.
   const [wake, setWake] = useState(0);
-  useEffect(() => {
-    const bump = () => setWake((n) => n + 1);
-    document.addEventListener('visibilitychange', bump);
-    window.addEventListener('focus', bump);
-    return () => {
-      document.removeEventListener('visibilitychange', bump);
-      window.removeEventListener('focus', bump);
-    };
-  }, []);
+  useEffect(() => subscribeConversationVisible(() => setWake((n) => n + 1)), []);
 
   // What the ack below sends beyond "the newest row, while the marker is
   // behind it" (lib/readAck): per channel, the id this view's last ack sent
@@ -855,6 +851,7 @@ export function MessageView({
     if (!isDM1to1 || !conversationVisible()) return;
     markPokeSeen(channel.id);
   }, [channel.id, isDM1to1, pendingPokeId, pendingPokeSeen, markPokeSeen, wake]);
+  useEffect(() => toasts.chatOpened(channel.id), [channel.id, toasts]);
   // Auxiliary panel — pin list and search take up the same overlay slot
   // (the right-hand overlay above the message stream); they're mutually
   // exclusive. `null` collapses both. Search keeps its query string here
@@ -889,7 +886,11 @@ export function MessageView({
   // of those.
   const petsHere = isDM1to1 && zekkPetEnabled;
   const pet = petsHere ? (petState?.pet ?? null) : null;
+  const petInChat = usePetShownInChat(channel.id);
+  const headerPet = petInChat ? null : pet;
+  const petSide = usePetPlace().side;
   const [petOpen, setPetOpen] = useState(false);
+  const openPet = useCallback(() => setPetOpen(true), []);
   const closePet = useCallback(() => setPetOpen(false), []);
   useEffect(() => {
     setPetOpen(false);
@@ -1051,6 +1052,7 @@ export function MessageView({
 
   return (
     <>
+      {isDM1to1 && <PokeBalloons channelId={channel.id} wake={wake} />}
       <header
         className={`px-4 h-12 border-b flex items-center gap-2 relative ${isThread ? '' : 'pl-12 xl:pl-4'}`}
         style={{ borderBottomColor: 'var(--zk-line-soft)' }}
@@ -1145,8 +1147,9 @@ export function MessageView({
             {isDM && typeof channel.streak === 'number' && channel.streak > 0 && (
               <DmStreakPill streak={channel.streak} />
             )}
-            {/* Zekk Pet next to the streak (an egg while the invite is open). */}
-            {pet && <DmPetButton pet={pet} onOpen={() => setPetOpen(true)} />}
+            {/* Zekk Pet next to the streak (an egg while the invite is open),
+                where it doesn't float over the messages (PetInChat). */}
+            {headerPet && <DmPetButton pet={headerPet} onOpen={openPet} />}
             {/* Disappearing-messages indicator while the timer is on. Next
                 to a pet it's only the stopwatch on a phone: with the streak,
                 the pet, the timer text and four actions the row overflows a
@@ -1157,7 +1160,7 @@ export function MessageView({
               <DisappearingPill
                 seconds={dmTimer}
                 onClick={isDM1to1 ? () => setDisappearingOpen(true) : undefined}
-                compact={!!pet}
+                compact={!!headerPet}
               />
             )}
             {channel.topic && (
@@ -1373,24 +1376,39 @@ export function MessageView({
 
       <div className="flex-1 min-h-0 flex relative">
         <div className="flex-1 min-w-0 flex flex-col">
-          <Scroller
-            messages={messages}
-            channel={channel}
-            loaded={loaded}
-            selfId={user?.id}
-            onReply={onReply}
-            jumpToMessageId={jumpToMessageId}
-            jumpKey={jumpKey}
-            jumpLive={jumpLive}
-            unreadBoundary={unreadBoundary}
-            tailGapped={tailGapped}
-            toPresentRef={toPresentRef}
-            onLeaveGap={leaveGappedWindow}
-            onScrolledUpChange={onScrolledUpChange}
-            jumpToNewestRef={jumpToNewestRef}
-          />
-
-          <TypingIndicator channelId={channel.id} chevronShown={chevronShown} />
+          {/* The messages down to the text box: what the pet floats over. */}
+          <div
+            className="flex-1 min-h-0 flex flex-col relative"
+            style={pet && petInChat && petSide === 'right' ? ({ '--zk-pet-room': '66px' } as CSSProperties) : undefined}
+          >
+            <Scroller
+              messages={messages}
+              channel={channel}
+              loaded={loaded}
+              selfId={user?.id}
+              onReply={onReply}
+              jumpToMessageId={jumpToMessageId}
+              jumpKey={jumpKey}
+              jumpLive={jumpLive}
+              unreadBoundary={unreadBoundary}
+              tailGapped={tailGapped}
+              toPresentRef={toPresentRef}
+              onLeaveGap={leaveGappedWindow}
+              onScrolledUpChange={onScrolledUpChange}
+              jumpToNewestRef={jumpToNewestRef}
+            />
+            <TypingIndicator channelId={channel.id} chevronShown={chevronShown} />
+            {pet && petInChat && (
+              <PetInChat
+                key={channel.id}
+                channelId={channel.id}
+                pet={pet}
+                newestId={messages?.[messages.length - 1]?.id}
+                count={messages?.length ?? 0}
+                onOpen={openPet}
+              />
+            )}
+          </div>
 
           {threadArchived ? (
             // Archived thread — composer is hidden and replaced with a
@@ -4046,14 +4064,6 @@ function DmHeaderName({ user, label }: { user: PublicUser; label: string }) {
       {cardElement}
     </>
   );
-}
-
-/** Whether the user can see the open conversation right now: the tab is
-    visible and the window has focus. Gates the read acks. */
-function conversationVisible(): boolean {
-  if (typeof document === 'undefined') return false;
-  if (document.visibilityState !== 'visible') return false;
-  return document.hasFocus();
 }
 
 /**

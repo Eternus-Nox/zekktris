@@ -24,6 +24,7 @@ import { useNavigate } from '../lib/router';
 import { ApiError, type PublicUser } from '@zekktris/client';
 import { useAuth } from '../auth/AuthContext';
 import { useAppState } from '../state/AppState';
+import { UnlessGuarded } from './FamilyParts';
 import { useToasts } from '../state/Toasts';
 import { useProfileCard } from '../lib/useProfileCard';
 import { avatarColor, avatarInitials } from '../lib/avatar';
@@ -267,7 +268,7 @@ function FriendRow({
   onAvatarClick: (u: PublicUser, e: React.MouseEvent) => void;
 }) {
   const { rest } = useAuth();
-  const { applyRelationship, mergeChannelVoiceStates } = useAppState();
+  const { state, applyRelationship, mergeChannelVoiceStates } = useAppState();
   const toasts = useToasts();
   const nav = useNavigate();
   const [busy, setBusy] = useState(false);
@@ -540,15 +541,17 @@ function FriendRow({
           />
         )}
         {relType === 'blocked' && (
-          <button
-            type="button"
-            onClick={() => void unblock()}
-            disabled={busy}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-bg-3 text-ink-2 hover:text-ink-1 transition-colors disabled:opacity-60"
-          >
-            <Shield size={14} />
-            <span className="hidden sm:inline">Unblock</span>
-          </button>
+          <UnlessGuarded supervision={state.supervision}>
+            <button
+              type="button"
+              onClick={() => void unblock()}
+              disabled={busy}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-bg-3 text-ink-2 hover:text-ink-1 transition-colors disabled:opacity-60"
+            >
+              <Shield size={14} />
+              <span className="hidden sm:inline">Unblock</span>
+            </button>
+          </UnlessGuarded>
         )}
       </div>
     </li>

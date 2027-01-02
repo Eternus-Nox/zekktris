@@ -18,10 +18,10 @@ import { log } from '../src/log';
 import { createApp } from '../src/server';
 import { runCompressionSweep } from '../src/services/imageCompression';
 import { forgetMeasurement, measureStorage } from '../src/services/storageWeights';
-import { deleteAttachmentFile, deleteUnusedPictures, newStorageKey, saveUploadedFile } from '../src/services/uploads';
+import { deleteAttachmentFile, deleteUnusedPictures, newStorageKey, saveUploadedFile, withStoredFileLock } from '../src/services/uploads';
 import { minSnowflakeForDate, nextSnowflake } from '../src/snowflake';
 import { closeDb, probeDb } from './db-available';
-import { png } from './helpers/pictures';
+import { png, scene } from './helpers/pictures';
 import { addMember, cleanupAll, createChannel, createDmChannel, createGuild, createMessage, createUser } from './seed';
 
 const ready = await probeDb();
@@ -195,6 +195,39 @@ describe.runIf(ready)('what the stored files weigh', () => {
     const inGuild = (await call(admin, 'GET', `/storage/items?guildId=${guild}`)).json;
     expect(inGuild.items.map((i: any) => i.sizeBytes)).toEqual([100_000, 1024, 512, 256, 128, 64, 32, 2, 1]);
     expect(inGuild.items[0]).toMatchObject({ id: deleted.id.toString(), referenced: false, category: 'unused' });
+  });
+
+  it('counts the kinds of whoever is chosen, whatever is searched for', async () => {
+    const [a, b] = [await createUser(), await createUser()];
+    const guild = await createGuild(a);
+    for (const id of [a, b]) await addMember(guild, id);
+    const channel = await createChannel(guild);
+    for (const size of [1, 2, 3]) await send(channel, a, size);
+    await send(channel, b, 4);
+    await send(channel, b, 5, { deletedAt: new Date() });
+    await change(guild, { iconUrl: (await store(6)).url });
+    await look(b, { avatarUrl: (await store(7)).url });
+    await measureStorage();
+
+    const items = async (ask: string) => (await call(admin, 'GET', `/storage/items?${ask}`)).json;
+    const none = { attachment: 0, avatar: 0, banner: 0, emoji: 0, sticker: 0, other: 0, unused: 0 };
+    const whole = await items('');
+    expect(Object.values(whole.categoryCounts as Record<string, number>).reduce((n, c) => n + c, 0)).toBe(whole.totalCount);
+    for (const [who, counts] of [
+      [`guildId=${guild}`, { ...none, attachment: 4, other: 1, unused: 1 }],
+      [`userId=${a}`, { ...none, attachment: 3 }],
+      [`userId=${b}`, { ...none, attachment: 1, avatar: 1, unused: 1 }],
+      [`guildId=${guild}&userId=${b}`, { ...none, attachment: 1, unused: 1 }],
+      [`userId=${nextSnowflake()}`, none],
+    ] as const) {
+      for (const more of ['', '&category=attachment', '&category=unused', '&q=nothing-is-called-this', '&page=9']) {
+        const answer = await items(who + more);
+        expect(answer.categoryCounts, who + more).toEqual(counts);
+        // The question before "Clean up unused" is about all of them.
+        for (const key of ['totalCount', 'totalBytes', 'unusedCount', 'unusedBytes']) expect(answer[key]).toBe(whole[key]);
+      }
+    }
+    expect((await items('q=nothing-is-called-this')).categoryCounts).toEqual(whole.categoryCounts);
   });
 
   it('lists deleted ones only while files of theirs lie on the disk', async () => {
@@ -430,14 +463,14 @@ describe.runIf(ready)('what the stored files weigh', () => {
     const walked = walks;
     const swept = (await call(admin, 'POST', '/storage/gc')).json;
     expect(swept.deleted).toBeGreaterThanOrEqual(1);
-    expect(walks).toBe(walked);
     const { items } = (await call(admin, 'GET', '/storage/items?category=unused')).json;
     const left = items.map((i: any) => i.id);
     expect(left).not.toContain(unused.id.toString());
     expect(left).toContain(recent.id.toString());
     expect((await bytes()).unusedCount).toBe(was.unusedCount - swept.deleted);
     expect((await weights('of=users')).measuredAt).toBe(measuredAt);
-    expect(walks).toBe(walked);
+    // Only the sweep has looked what there is.
+    expect(walks).toBe(walked + 1);
   });
 
   it('forgets nothing that is deleted while a measurement runs', async () => {
@@ -489,6 +522,82 @@ describe.runIf(ready)('what the stored files weigh', () => {
     expect(await there(seen)).toBe(true);
     expect((await call(admin, 'DELETE', `/storage/items/${loose.id}?unused=1`)).json).toEqual({ deleted: true });
     expect(await there(loose)).toBe(false);
+  });
+
+  /** For a file that we have for ourselves. */
+  const someoneWaits = () => {
+    const waiting = sql`SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+      WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted`;
+    return expect.poll(async () => (await db.execute(waiting)).length).toBe(1);
+  };
+
+  it('keeps a file that comes into use while it is about to go', async () => {
+    const user = await createUser();
+    const [shown, swept] = [await store(10), await store(20)];
+    const old = new Date(Date.now() - 2 * 60 * 60_000);
+    await fs.utimes(path.join(folder, swept.id.toString()), old, old);
+    await measureStorage();
+    for (const [file, method, route] of [
+      [shown, 'DELETE', `/storage/items/${shown.id}?unused=1`],
+      [swept, 'POST', '/storage/gc'],
+    ] as const) {
+      let going!: ReturnType<typeof call>;
+      await withStoredFileLock(file.id, async () => {
+        going = call(admin, method, route);
+        await someoneWaits();
+        await look(user, { avatarUrl: file.url });
+      });
+      expect((await going).status).toBe(method === 'DELETE' ? 409 : 200);
+      expect(await fs.readdir(path.join(folder, file.id.toString()))).toHaveLength(1);
+    }
+  });
+
+  it('takes the files of a sweep in the order of their numbers', async () => {
+    // As words they are the other way round.
+    const [first, second] = [99_999_999_999_999_999n, 100_000_000_000_000_001n];
+    const old = new Date(Date.now() - 2 * 60 * 60_000);
+    for (const id of [first, second]) {
+      await store(10, { id });
+      await fs.utimes(path.join(folder, id.toString()), old, old);
+    }
+    let going!: ReturnType<typeof call>;
+    await withStoredFileLock(first, async () => {
+      going = call(admin, 'POST', '/storage/gc');
+      await someoneWaits();
+      const take = sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${`cdnfile:${second}`}, 0)) AS free`;
+      expect(await db.execute(take)).toMatchObject([{ free: true }]);
+    });
+    expect((await going).status).toBe(200);
+    const there = await fs.readdir(folder);
+    expect([first, second].filter((id) => there.includes(id.toString()))).toEqual([]);
+  });
+
+  it.runIf(canShrinkPictures())('keeps the old picture when its new address cannot be stored', async () => {
+    const user = await createUser();
+    const file = await store(png(300, 200, scene));
+    await look(user, { avatarUrl: file.url });
+    await measureStorage();
+    const before = await find('users', user);
+    const stored = async () => (await fs.readdir(path.join(folder, file.id.toString()), { recursive: true })).filter((name) => name.includes('/'));
+    const shown = async () => (await db.select({ url: schema.users.avatarUrl }).from(schema.users).where(eq(schema.users.id, user)))[0]!.url;
+    const [, , , key] = file.url.split('/');
+
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, 'transaction').mockImplementationOnce((work) =>
+      transaction(async (tx) => {
+        await work(tx);
+        throw new Error('the database is gone');
+      }),
+    );
+    expect((await call(admin, 'POST', `/storage/items/${file.id}/compress`)).status).toBe(500);
+    expect(await stored()).toContain(`${key}/a.png`);
+    expect(await shown()).toBe(file.url);
+
+    const { json } = await call(admin, 'POST', `/storage/items/${file.id}/compress`);
+    expect(json).toMatchObject({ changed: true, beforeBytes: before.bytes });
+    expect(await stored()).toEqual([`${key}/a.webp`]);
+    expect(await shown()).toBe(`/cdn/${file.id}/${key}/a.webp`);
+    expect(await find('users', user)).toMatchObject({ bytes: json.afterBytes, files: 1 });
   });
 
   it('knows the whole size of a file that was being written while it measured', async () => {
@@ -549,15 +658,19 @@ describe.runIf(ready)('what the stored files weigh', () => {
     const { items } = (await call(admin, 'GET', `/storage/items?userId=${user}&sort=smallest`)).json;
     expect(items[0]).toMatchObject({ id: files[0]!.id.toString(), format: 'webp', compressed: true, sizeBytes: json.afterBytes });
 
-    // The nightly one, for this file.
+    // The nightly one, for this file, whose name is as long as one can be.
+    const filename = `${'x'.repeat(250)}.png`;
+    const url = files[1]!.url.replace('a.png', filename);
+    await fs.rename(path.join(folder, files[1]!.url.slice(5)), path.join(folder, url.slice(5)));
     await db
       .update(schema.attachments)
-      .set({ createdAt: new Date(0) })
+      .set({ createdAt: new Date(0), filename, url })
       .where(eq(schema.attachments.id, files[1]!.id));
     await db.update(schema.attachments).set({ compressedAt: new Date() }).where(eq(schema.attachments.id, files[0]!.id));
     const was = (await find('users', user)).bytes;
     await runCompressionSweep();
     const [row] = await db.select().from(schema.attachments).where(eq(schema.attachments.id, files[1]!.id));
+    expect(row!.size).toBeLessThan(size);
     expect((await find('users', user)).bytes).toBe(was - size + row!.size);
     expect(walks).toBe(1);
   });

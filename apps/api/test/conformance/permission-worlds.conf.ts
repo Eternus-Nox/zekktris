@@ -49,10 +49,6 @@ const ROOMS: ChannelType[] = ['guild_text', 'guild_voice', 'guild_stage', 'guild
 
 const isCategory = ({ type }: Channel) => type === 'guild_category';
 
-/** Nobody ever says anything in a category that was deleted. Node keeps it in the
- *  view of those who see a channel left behind in it. Rust doesn't. */
-const isSilent = (channel: Channel) => isCategory(channel) && channel.isDeleted;
-
 /** The channels somebody can see. Written anew on purpose, not taken from either gateway. */
 function viewOf({ id, owner, roles, members, channels }: Server, user: bigint): Set<bigint> {
   const live = channels.filter(({ isDeleted }) => !isDeleted);
@@ -280,7 +276,7 @@ it(`Q ${SERVERS} random servers, seed ${SEED}`, async () => {
   async function heard(): Promise<Array<Set<string>>> {
     const before = clients.map(({ frames }) => frames.length);
     for (const { id, channels } of servers) {
-      for (const channel of channels) if (!isSilent(channel)) world.bus.message(channel.id, id);
+      for (const channel of channels) world.bus.message(channel.id, id);
     }
     await world.fence(...clients);
     return clients.map(({ frames }, i) => {
@@ -303,7 +299,7 @@ it(`Q ${SERVERS} random servers, seed ${SEED}`, async () => {
         const view = viewOf(server, user);
         return server.channels.flatMap((channel, c) => {
           const isRight = seen[p]!.has(String(channel.id)) === view.has(channel.id);
-          if (isRight || isSilent(channel)) return [];
+          if (isRight) return [];
           const how = view.has(channel.id) ? 'is missing' : 'is too much';
           return [`person ${p}: ${channel.type} ${c} of server ${s} ${how}`];
         });
@@ -350,14 +346,12 @@ it(`Q ${SERVERS} random servers, seed ${SEED}`, async () => {
   }
   await world.fence(...clients);
 
-  const silent = servers.flatMap(({ channels }) => channels.filter(isSilent));
-  const silentIds = new Set(silent.map(({ id }) => String(id)));
   for (const [p, seenAfter] of views().entries()) {
     const came = [...seenAfter].filter((id) => !seenBefore[p]!.has(id)).map((id) => `+${id}`);
     const went = [...seenBefore[p]!].filter((id) => !seenAfter.has(id)).map((id) => `-${id}`);
     const told = clients[p]!.frames.slice(framesBefore[p]).flatMap(({ t, d }) => {
       if (t === 'CHANNEL_CREATE') return [`+${d.id}`];
-      return t === 'CHANNEL_DELETE' && !silentIds.has(d.id) ? [`-${d.id}`] : [];
+      return t === 'CHANNEL_DELETE' ? [`-${d.id}`] : [];
     });
     expect(told.sort(), `news for person ${p}, seed ${SEED}`).toEqual([...came, ...went].sort());
   }
