@@ -2,11 +2,11 @@
 // it Chrome with the same page. And whom it talks to by itself.
 //   bash trial-linux/desk.sh x11 node tests/whole.mjs node --test trial-linux/rest.mjs
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { HANDS, SEEN, family, open, run, screen, until, wait } from './desktop.mjs';
+import { HANDS, family, open, run, screen, until, wait } from './desktop.mjs';
 import { inside, signIn } from './people.mjs';
 
 const { ZK_SERVER: SERVER, ZK_APP: MAIL, ZK_CHROME_PROGRAM: CHROME } = process.env;
@@ -37,6 +37,16 @@ async function measure(t, what, pid) {
 }
 
 const folder = mkdtempSync(join(tmpdir(), 'zk-rest-'));
+const paper = (name) => `--log-net-log=${join(folder, name)}`;
+/** Whom a window has looked for on the net, by what Chromium itself wrote down about it. */
+const names = (name) => [...new Set([...readFileSync(join(folder, name), 'utf8').matchAll(/"host":"(?:\w+:\/\/)?([^":/]+)/g)].map(([, host]) => host))].sort().join(', ');
+
+/** What turns off the services that Google offers in Chrome, for a program that is no browser: its updates, signing in
+ *  there, help with forms, and the looks into lists of bad sites and of stolen passwords. */
+const QUIET = {
+  given: ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--allow-browser-signin=false', '--disable-features=AutofillServerCommunication,PreconnectToSearch'],
+  settings: { credentials_enable_service: false, profile: { password_manager_leak_detection: false }, safebrowsing: { enabled: false } },
+};
 let app, other;
 after(async () => {
   await app?.kill?.();
@@ -44,7 +54,7 @@ after(async () => {
 });
 
 test('the window at rest', { timeout: 300_000 }, async (t) => {
-  app = await open(SERVER, join(folder, 'window'), { given: [`--log-net-log=${join(folder, 'net.json')}`] });
+  app = await open(SERVER, join(folder, 'window'), { given: [paper('window.json')] });
   await signIn(app, MAIL, password);
   await wait(30_000);
   screen('rest');
@@ -53,9 +63,18 @@ test('the window at rest', { timeout: 300_000 }, async (t) => {
   await wait(5_000);
   await measure(t, 'hidden', app.pid);
   await app.close();
-  const names = [...new Set([...readFileSync(join(folder, 'net.json'), 'utf8').matchAll(/"host":"([^"]+)"/g)].map(([, host]) => host))];
-  t.diagnostic(`it looked for these names: ${names.sort().join(', ')}`);
-  writeFileSync(join(SEEN, 'names.txt'), names.sort().join('\n'));
+  t.diagnostic(`it looked for these names: ${names('window.json')}`);
+});
+
+test('without the services of Google', { timeout: 120_000 }, async (t) => {
+  const home = join(folder, 'quiet', 'Default');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'Preferences'), JSON.stringify(QUIET.settings));
+  app = await open(SERVER, join(folder, 'quiet'), { given: [...QUIET.given, paper('quiet.json')] });
+  await signIn(app, MAIL, password);
+  await wait(60_000);
+  await app.close();
+  t.diagnostic(`it looked for these names: ${names('quiet.json')}`);
 });
 
 test('Chrome at rest with the same page', { timeout: 300_000 }, async (t) => {

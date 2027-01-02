@@ -7,7 +7,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { HANDS, open, run, screen, wait } from './desktop.mjs';
+import { HANDS, WAYLAND, open, run, screen, wait } from './desktop.mjs';
 
 const PAGE = 'data:text/html,<title>Looks</title><body style="margin: 0; background: teal">';
 const picture = (what) => screen(`looks-${process.env.ZK_DESK}-${what}`);
@@ -16,7 +16,8 @@ const size = (it) => it.eval('[innerWidth, innerHeight]');
 
 /** Opens the window and says how large it is, and which colour the screen has right beside it. */
 async function look(t, what, given) {
-  const it = await open(PAGE, mkdtempSync(join(tmpdir(), 'zk-looks-')), { given });
+  // On Wayland this makes the program write down everything that it and the desktop say to each other.
+  const it = await open(PAGE, mkdtempSync(join(tmpdir(), 'zk-looks-')), { given, env: { WAYLAND_DEBUG: 'client' } });
   assert.ok(!it.ended, `it ended at once: ${JSON.stringify(it.ended)} ${it.said().slice(0, 600)}`);
   await wait(2_000);
   const [x, y, width, height] = HANDS.where(it.pid), side = [x + width, y + Math.round(height / 2)], file = picture(what);
@@ -25,19 +26,29 @@ async function look(t, what, given) {
   return { it, side };
 }
 
+/** Somebody pulls at the right side. Says how much wider the page is afterwards. */
+async function pull(t, it, [x, y], by) {
+  const [before] = await size(it);
+  HANDS.pull(x, y, by);
+  await wait(1_500);
+  const [after] = await size(it);
+  t.diagnostic(`its page is ${before} wide, and ${after} after somebody pulled its right side by ${by}`);
+  const about = /(resize|set_min_size|set_max_size|xdg_toplevel\S*configure|pointer\S*(enter|button))\(/;
+  if (after === before) for (const line of it.said().split('\n').filter((line) => about.test(line)).slice(0, 40)) t.diagnostic(line);
+  return after - before;
+}
+
 test('with the frame it gets', { timeout: 60_000 }, async (t) => {
-  const { it } = await look(t, 'with-a-frame', []);
+  const { it, side: [x, y] } = await look(t, 'with-a-frame', []);
+  // On Wayland the frame is Chromium's own, and one takes hold of it a little outside. On X11 it is the desktop's.
+  if (WAYLAND) await pull(t, it, [x + 4, y], -200);
   await it.close();
 });
 
 test('without a frame', { timeout: 60_000 }, async (t) => {
   const { it, side: [x, y] } = await look(t, 'without-a-frame', ['--no-frame']);
-  const [before] = await size(it);
-  HANDS.pull(x - 1, y, -200);
-  await wait(1_500);
-  const [after] = await size(it);
+  const wider = await pull(t, it, [x - 1, y], 100), narrower = await pull(t, it, [x - 1 + wider, y], -300);
   picture('without-a-frame-pulled');
-  t.diagnostic(`its page is ${before} wide, and ${after} after somebody pulled its right side 200 to the left`);
   await it.close();
-  assert.ok(before - after > 100);
+  assert.ok(wider > 50 && narrower < -200, `${wider} and ${narrower}`);
 });

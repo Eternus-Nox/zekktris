@@ -73,6 +73,11 @@ wrap_window_delegate! {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 1200, height: 800 }
         }
+
+        /// Without an answer a window can't be made smaller than it is at first.
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 480, height: 560 }
+        }
     }
 
     impl PanelDelegate {}
