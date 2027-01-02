@@ -214,15 +214,15 @@ app('a word that somebody puts into the dictionary is right from then on', async
   await app.key('Enter');
   try {
     await until('Windows knows it', () => powershell(`Get-Content ${dictionary}`).includes('wrongg'));
-    // The browser hears of it a little later than Windows, and looks a text up again only when something changes in it.
-    for (let time = 1; ; time++) {
-      await write(app, 'i wrongg you ');
+    // The browser hears of it a little later than Windows, and never asks twice about the same text.
+    for (const end of ['one', 'two', 'three', 'four']) {
+      await write(app, `a wrongg ${end} `);
       await wait(3_000);
       screen('a word that is right from now on');
       const offers = await offered(app, 120, 62);
       await app.key('Esc');
       if (!/spellcheck/.test(offers)) break;
-      assert.ok(time < 4, `it is still wrong: ${offers}`);
+      assert.notEqual(end, 'four', `it is still wrong: ${offers}`);
     }
   } finally {
     // It belongs to whoever uses this computer. Now and then something else is reading it just then.
