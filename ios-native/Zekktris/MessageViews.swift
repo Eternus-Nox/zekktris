@@ -3274,7 +3274,7 @@ struct MessageListView: View {
                         // paste and attaches it. No menu button needed.)
                         Section {
                             Button { recorder.start() } label: { Label("Voice message", systemImage: "mic") }
-                            if store.selectedGuild != nil {
+                            if channel.guildId != nil {
                                 Button { showStickers = true } label: {
                                     Label("Sticker", systemImage: SmileySymbol.outline)
                                 }
@@ -3664,7 +3664,7 @@ struct MessageListView: View {
         let ql = q.lowercased()
         // lazy → only lowercase names until 8 matches are found, instead of
         // lowercasing all 50+ emoji on every keystroke.
-        return Array(store.guildEmojis.lazy.filter { $0.name.lowercased().contains(ql) }.prefix(8))
+        return Array(store.chatEmojis.lazy.filter { $0.name.lowercased().contains(ql) }.prefix(8))
     }
 
     @ViewBuilder
@@ -4259,7 +4259,7 @@ struct MessageRow: View, Equatable {
                 ForwardSheet(message: message)
             }
             .sheet(isPresented: $showReactionPicker) {
-                EmojiPickerSheet { emoji in
+                EmojiPickerSheet(title: "Add Reaction") { emoji in
                     showReactionPicker = false
                     react(emoji)
                 }
@@ -4948,7 +4948,7 @@ struct MessageRow: View, Equatable {
     private static let mentionRegex = try! NSRegularExpression(pattern: "<@!?\\d+>|<@&\\d+>|<#\\d+>|@everyone\\b|@here\\b")
 
     private func parseSegments(_ s: String) -> [ContentSeg] {
-        let map = store.emojiByName
+        let map = store.chatEmojiByName
         if map.isEmpty || !s.contains(":") { return [.text(s)] }
         let ns = s as NSString
         let matches = MessageRow.emojiTokenRegex.matches(in: s, range: NSRange(location: 0, length: ns.length))
@@ -5778,7 +5778,7 @@ struct ReactionPill: View {
     @ViewBuilder
     private var glyph: some View {
         if reaction.emoji.hasPrefix(":") && reaction.emoji.hasSuffix(":"),
-           let e = store.emojiByName[String(reaction.emoji.dropFirst().dropLast())],
+           let e = store.chatEmojiByName[String(reaction.emoji.dropFirst().dropLast())],
            let img = store.emojiImage(for: e) {
             Image(uiImage: img)
                 .resizable()

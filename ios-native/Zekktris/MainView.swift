@@ -2740,7 +2740,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.plain)
                 .sheet(isPresented: $showStatusEmojiPicker) {
-                    EmojiPickerSheet { emoji in
+                    EmojiPickerSheet(offersServerEmoji: false) { emoji in
                         customStatusEmoji = emoji
                         showStatusEmojiPicker = false
                     }

@@ -466,6 +466,12 @@ final class AppStore: ObservableObject {
     /// (kept current by its didSet) rather than rebuilt on each access.
     @Published private(set) var emojiByName: [String: GuildEmoji] = [:]
 
+    /// What of it counts in the open chat: nothing in a direct one. The server
+    /// somebody came from stays `selectedGuild` there, and its list loaded.
+    var chatEmojis: [GuildEmoji] { isDirectChatOpen ? [] : guildEmojis }
+    var chatEmojiByName: [String: GuildEmoji] { isDirectChatOpen ? [:] : emojiByName }
+    private var isDirectChatOpen: Bool { selectedChannel.map { $0.guildId == nil } ?? false }
+
     /// Monotonic change signals for state that value-type message rows resolve
     /// at RENDER time (through a non-observing plain store ref) rather than
     /// snapshotting field-by-field. MessageRow reads the emoji catalog
