@@ -3,13 +3,13 @@
 // file (`ZK_PACKED`). It changes that setting of the computer, so it is for one that only runs tests.
 //   bash trial-linux/desk.sh x11 node --test trial-linux/sandbox.mjs
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { family, open, run, until } from './desktop.mjs';
 
-const { ZK_TRIAL: FOLDER, ZK_PACKED: PACKED } = process.env;
+const { ZK_TRIAL: FOLDER, ZK_PACKED: PACKED, CEF_PATH: CHROMIUM } = process.env;
 const everybodyMay = (yes) => run('sudo', 'sysctl', '-w', `kernel.apparmor_restrict_unprivileged_userns=${yes ? 0 : 1}`);
 after(() => everybodyMay(true));
 
@@ -46,7 +46,7 @@ test('where only known programs may', { timeout: 120_000 }, async (t) => {
 
 test('where the packed file was made known once, by an administrator', { timeout: 120_000 }, async (t) => {
   const rule = join(mkdtempSync(join(tmpdir(), 'zk-rule-')), 'zekktris-trial');
-  writeFileSync(rule, `abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile zekktris-trial ${PACKED} flags=(unconfined) {\n  userns,\n}\n`);
+  writeFileSync(rule, `abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile zekktris-trial ${realpathSync(PACKED)} flags=(unconfined) {\n  userns,\n}\n`);
   run('sudo', 'apparmor_parser', '--replace', rule);
   const how = await look(t, 'packed and known', PACKED);
   run('sudo', 'apparmor_parser', '--remove', rule);
@@ -54,8 +54,6 @@ test('where the packed file was made known once, by an administrator', { timeout
 });
 
 test('where Chromium\'s own helper belongs to the administrator, as an installed package can have it', { timeout: 120_000 }, async (t) => {
-  const helper = join(dirname(FOLDER), 'chrome-sandbox');
-  run('sudo', 'chown', 'root:root', helper);
-  run('sudo', 'chmod', '4755', helper);
+  run('sudo', 'install', '--owner=root', '--group=root', '--mode=4755', join(CHROMIUM, 'chrome-sandbox'), dirname(FOLDER));
   assert.equal(await look(t, 'from a folder with the helper', FOLDER), 'SUID');
 });

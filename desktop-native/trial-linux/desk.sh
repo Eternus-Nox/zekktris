@@ -12,7 +12,8 @@ if [ -z "${ZK_DESK:-}" ]; then ZK_DESK=$KIND exec dbus-run-session -- "$0" "$KIN
 until_it_works() { for _ in $(seq 100); do "$@" > /dev/null 2>&1 && return; sleep 0.1; done; echo "never worked: $*"; exit 1; }
 
 ROOM=$(mktemp -d)
-trap 'kill $(jobs -p) 2> /dev/null; sleep 1; rm -rf "$ROOM"' EXIT
+# A part of the desktop keeps a place in there that can't be deleted while it runs. It ends with the bus, after this.
+trap 'kill $(jobs -p) 2> /dev/null; sleep 1; rm -rf "$ROOM" 2> /dev/null || true' EXIT
 export XDG_RUNTIME_DIR=$ROOM XDG_CONFIG_HOME=$ROOM/config XDG_SESSION_TYPE=$KIND ZK_CHOICE=$ROOM/choice
 LOG=${ZK_SEEN:-$ROOM}/desk-$KIND.txt
 unset DISPLAY WAYLAND_DISPLAY

@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 60
     defaults:
       run:
+        # This way a step also fails when something in the middle of a line does.
+        shell: bash
         working-directory: desktop-native
     env:
       RUST: 1.100.1
@@ -27,7 +29,7 @@ jobs:
       LIVEKIT_SHA256: 80333fb3b7995ae927ca81216efe073109f6b08639c3b1b7b9a3e147ff708c76
       CEF_PATH: ${{ github.workspace }}/../chromium
       ZK_SEEN: ${{ github.workspace }}/seen
-      ZK_TRIAL: ${{ github.workspace }}/desktop-native/target/release/zekktris-trial-linux
+      ZK_TRIAL: ${{ github.workspace }}/../trial/zekktris-trial-linux
       ZK_PACKED: ${{ github.workspace }}/../Zekktris-Trial.AppImage
       ZK_CHROME_PROGRAM: /usr/bin/google-chrome
     steps:
@@ -69,7 +71,7 @@ jobs:
         run: cargo build --release --locked --package zekktris-trial-linux
 
       - name: Pack it
-        run: bash trial-linux/pack.sh target/release "$ZK_PACKED" 2>&1 | tee "$ZK_SEEN/packed.txt"
+        run: bash trial-linux/pack.sh target/release/zekktris-trial-linux "$CEF_PATH" "$(dirname "$ZK_TRIAL")" "$ZK_PACKED" | tee "$ZK_SEEN/packed.txt"
 
       # Ubuntu lets only programs it knows lock in a part of themselves, as Chromium does. Other systems let every program.
       - name: Let every program have a sandbox
@@ -77,12 +79,12 @@ jobs:
 
       - name: Ask what it can play and send
         timeout-minutes: 5
-        run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/codecs.mjs
+        run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/codecs.mjs | tee "$ZK_SEEN/codecs.txt"
 
       - name: Try the sandbox
         if: always()
         timeout-minutes: 8
-        run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/sandbox.mjs
+        run: bash trial-linux/desk.sh x11 node --test --test-reporter=spec trial-linux/sandbox.mjs | tee "$ZK_SEEN/sandbox.txt"
 
       - name: Build the website
         if: always()
@@ -114,21 +116,21 @@ jobs:
         timeout-minutes: 15
         env:
           DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call_x11
-        run: bash trial-linux/desk.sh x11 node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs
+        run: bash trial-linux/desk.sh x11 node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs | tee "$ZK_SEEN/call-x11.txt"
 
       - name: Try a call with Chrome on Wayland
         if: always()
         timeout-minutes: 12
         env:
           DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call_wayland
-        run: bash trial-linux/desk.sh wayland node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs
+        run: bash trial-linux/desk.sh wayland node tests/whole.mjs node --test --test-reporter=spec trial-linux/call.mjs | tee "$ZK_SEEN/call-wayland.txt"
 
       - name: Measure it at rest
         if: always()
         timeout-minutes: 10
         env:
           DATABASE_URL: postgres://whole:whole@127.0.0.1:5432/call_rest
-        run: bash trial-linux/desk.sh x11 node tests/whole.mjs node --test --test-reporter=spec trial-linux/rest.mjs
+        run: bash trial-linux/desk.sh x11 node tests/whole.mjs node --test --test-reporter=spec trial-linux/rest.mjs | tee "$ZK_SEEN/rest.txt"
 
       - name: Keep what was seen
         if: always()
