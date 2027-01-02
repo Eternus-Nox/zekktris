@@ -189,7 +189,7 @@ pub enum Do {
     ReadComputer,
     /// The computer doesn't fall asleep by itself: somebody is in a call.
     StayAwake(bool),
-    /// Whoever takes a picture of the screen doesn't get the window.
+    /// Whoever chooses what to share doesn't find the window there.
     LeaveOut(bool),
     /// Writes `State::settings` down.
     Save,

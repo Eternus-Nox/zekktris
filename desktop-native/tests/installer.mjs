@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { dirname } from 'node:path';
 import { after, before, test } from 'node:test';
 import { forget, hand, screen, until, wait } from './app.mjs';
-import { html, powershell } from './made-up.mjs';
+import { TASKBAR, beDisturbed, html, keys, powershell, there } from './made-up.mjs';
 
 const { ZK_TODAY: TODAY, ZK_NEW: NEW, APPDATA, LOCALAPPDATA, SystemRoot } = process.env;
 const PLACE = `${LOCALAPPDATA}\\Programs\\Zekktris`;
@@ -70,7 +70,7 @@ const stop = () => until('none runs', async () => {
 const HOSTS = `${SystemRoot}\\System32\\drivers\\etc\\hosts`;
 const PROOF = `${tmpdir()}\\made-up`;
 const found = [], went = [], left = [];
-let site, hosts;
+let site, hosts, write;
 
 /** The app of today knows one address only. So this computer, and no other one, finds the made-up website there. */
 before(async () => {
@@ -93,6 +93,7 @@ before(async () => {
     }
     if (path.startsWith('/went/')) return went.push(path.slice(5)), answer.end();
     if (path === '/left') return left.push(path), answer.end();
+    if (path === '/news') return (write = () => answer.end());
     if (path === '/api/v1/instance/info') return answer.writeHead(200, { 'content-type': 'application/json' }).end('{"software":"zekktris"}');
     if (/\./.test(path)) return answer.writeHead(404).end();
     html(answer, `<meta charset="utf-8"><title>At home</title>
@@ -104,6 +105,7 @@ before(async () => {
         fetch('/found', { method: 'POST', body: JSON.stringify({ kept, agent: navigator.userAgent, size }) });
         addEventListener('popstate', () => fetch('/went' + location.pathname));
         addEventListener('pagehide', () => navigator.sendBeacon('/left'));
+        fetch('/news').then(() => (new Notification('Sam', { body: 'Hello' }).onclick = () => fetch('/went/clicked')));
       </script>`);
   });
   await new Promise((done) => site.listen(443, '127.0.0.1', done));
@@ -172,8 +174,7 @@ async function goThrough(setup, within = 150_000) {
 /** Opens the menu of the icon beside the clock and gives its entries. Windows keeps a new icon behind its small arrow. */
 async function menu(name) {
   const ICON = '^Zekktris(?! -)';
-  const there = (window, name) => hand('find', window, name, '-Seconds', '1').catch(() => null);
-  let window = 'Shell_TrayWnd';
+  let window = TASKBAR;
   if (!(await there(window, ICON))) {
     if (!(await there('Overflow', ICON))) await hand('click', window, 'Hidden Icons|Chevron');
     window = 'Overflow';
@@ -183,7 +184,7 @@ async function menu(name) {
   await wait(1_000);
   screen(name);
   const all = await hand('list', '^#32768');
-  powershell("Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SendKeys]::SendWait('{ESC}'); [Windows.Forms.SendKeys]::SendWait('{ESC}')");
+  keys('{ESC}{ESC}');
   console.log(`${name}:\n${all}`);
   return [...all.matchAll(/^MenuItem "(.*)" .*?( On)?\r?$/gm)].map(([, entry, ticked]) => entry + (ticked ?? ''));
 }
@@ -232,6 +233,21 @@ step('a link and a second start lead to the one that runs', async () => {
   start();
   await wait(3_000);
   assert.equal(known().runs.length, 1, 'still one');
+});
+
+step('it was closed, somebody writes, and a click on the notification leads back', async () => {
+  const program = powershell('(Get-Process Zekktris).Id');
+  const inFront = async () => (await hand('front')) === program;
+  await beDisturbed();
+  // Its button to close. Only the icon beside the clock is left then.
+  await hand('press', 40 + 1000 - 23, 40 + 16);
+  await until('it is closed', async () => !(await inFront()));
+  write();
+  await hand('click', 'notification', '^Sam$');
+  await until('it is back', inFront);
+  await until('the page hears it', () => went.includes('/clicked'));
+  await wait(1_000);
+  screen('after a click on a notification');
 });
 
 step('the menu beside the clock', async () => {

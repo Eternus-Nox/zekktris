@@ -125,8 +125,9 @@ computers a version is, so that a fault meets a few people first, and `0` stops 
 - **A file on Windows can stand still for ever.** When the lines of two files break at once, WebView2 sometimes forgets to
   say that one of them goes on. So a file that hasn't grown for a minute counts as broken off (`Patience` in
   `src/downloads.rs`).
-- **While somebody chooses what to share on Windows**, our window is left out of every picture of the screen. WebView2
-  takes pictures of all windows for its list, and both could wait for each other for ever.
+- **While somebody chooses what to share on Windows**, our window has no title. WebView2 takes a picture of every window in
+  its list again and again, and ours is only painted when WebView2 helps: both could wait for each other for ever. Windows
+  without a title aren't in that list.
 - **The log** (`log.txt` beside the settings, opened from the window for the server) says what the app did, and never an
   address, a name or a text. `src/log.rs` decides what stands in it.
 - **The Mac's icons** are made from the website's with `bash pack/mac/icons.sh`, and the finished files are kept in git.

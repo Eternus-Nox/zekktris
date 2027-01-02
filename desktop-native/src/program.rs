@@ -181,7 +181,7 @@ impl Program {
             Do::Bar(bar) => self.show_bar(bar),
             Do::Tray(entries) => self.tray(|tray| tray.fill(&entries)),
             Do::StartAtLogin(on) => self.step(Event::StartsAtLogin(system::start_at_login(on)), target),
-            Do::Title(title) => self.window(|window| window.set_title(&title)),
+            Do::Title(title) => self.window(|window| system::show_title(window, &title)),
             Do::Unread(count) => {
                 self.window(|window| system::show_unread(window, count));
                 self.tray(|tray| tray.show_unread(count));

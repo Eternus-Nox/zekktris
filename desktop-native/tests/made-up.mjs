@@ -7,7 +7,7 @@ import { createServer as createSecure } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { WINDOWS, forget, screen, settings, start, until } from './app.mjs';
+import { WINDOWS, forget, hand, screen, settings, start, until, wait } from './app.mjs';
 
 /** By the names the website has for them. */
 const THEME = '<style>:root { --c-bg-0: 10 15 28; --accent: #3dd7ec; --accent-2: #9d7bff }</style>';
@@ -77,16 +77,17 @@ export function app(name, run, { given = [], of = {}, first } = {}) {
     await forget();
     settings({ serverUrl: home.origin, ...of });
     await first?.();
-    const app = start(...given);
+    const app = start(...given), began = Date.now();
     try {
-      if (!first) await at(app, '/');
+      if (!first) await opens(app, began);
       await run(app);
       assert.equal(app.complaints, '');
       assert.equal((await app.end()).signal, null, 'it hangs at the end');
       good++;
     } catch (error) {
       bad++;
-      console.log(`"${name}":\n${app.orders.map((order) => order.slice(0, 150)).join('\n')}`);
+      const asked = home.asked.map(({ at, path }) => `${path} after ${at - began} ms`);
+      console.log(`"${name}":\n${app.orders.map((order) => order.slice(0, 150)).join('\n')}\nThe server was asked for: ${asked.join(', ') || 'nothing'}`);
       error.message += `\n${app.orders.slice(-12).join('\n')}\n${app.complaints}`;
       screen(`failed ${name}`);
       throw error;
@@ -95,8 +96,14 @@ export function app(name, run, { given = [], of = {}, first } = {}) {
     }
   });
 }
-export const at = (app, path) =>
-  until(`the page ${path}`, () => app.js(`document.readyState === 'complete' && location.href === ${JSON.stringify(home.origin + path)}`));
+/** The first page. Now and then the browser of Windows takes half a minute for it, and that says nothing about a test. */
+async function opens(app, began) {
+  await at(app, '/', 45_000);
+  const time = Date.now() - began;
+  if (time > 8_000) console.log(`the first page took ${time} ms, and the server was asked after ${home.asked[0].at - began} ms`);
+}
+export const at = (app, path, ms) =>
+  until(`the page ${path}`, () => app.js(`document.readyState === 'complete' && location.href === ${JSON.stringify(home.origin + path)}`), ms);
 export const question = (app) => until('a question', async () => (await app.look()).question);
 
 /** Opens the window in which somebody chooses a server. Gives a function that types an address there. */
@@ -107,6 +114,21 @@ export async function servers(app) {
 }
 
 export const powershell = (command) => execFileSync('powershell', ['-NoProfile', '-Command', command]).toString().trim();
+export const keys = (what) => powershell(`Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SendKeys]::SendWait('${what}')`);
+
+export const TASKBAR = 'Shell_TrayWnd';
+/** Whether the screen shows something with this name right now. */
+export const there = (window, name) => hand('find', window, name, '-Seconds', '1').catch(() => null);
+/** The Windows of a server keeps back whatever could disturb, notifications too. */
+export async function beDisturbed() {
+  if (!(await there(TASKBAR, 'Do not disturb on'))) return;
+  await hand('click', TASKBAR, '^Notifications');
+  await hand('click', 'Experience Host', '^Do Not Disturb$');
+  await wait(700);
+  keys('{ESC}');
+  await wait(700);
+}
+
 /** Ends the page's process, as the system does when it has no memory left. */
 export async function crash(app) {
   const { process: page } = await app.look();
