@@ -10,6 +10,7 @@
  */
 import { useSyncExternalStore } from 'react';
 import type { MessageEmbed } from '@zekktris/client';
+import { withoutHidden } from '@zekktris/client';
 
 const KEY = 'zk:e2ee-link-previews';
 
@@ -125,7 +126,8 @@ export function resolveE2eeLinkPreviews(
 ): Promise<MessageEmbed[]> | null {
   if (!msg.previewsEnabled || !msg.isEncrypted || msg.noKey || !msg.plaintext) return null;
   if (msg.hasServerEmbeds) return null;
-  const urls = extractUrls(msg.plaintext);
+  // None for what is hidden: a picture of the page would give it away.
+  const urls = extractUrls(withoutHidden(msg.plaintext));
   if (urls.length === 0) return null;
   return (async () => {
     const found: MessageEmbed[] = [];

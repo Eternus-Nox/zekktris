@@ -70,12 +70,12 @@ const previews: Story = {
     page(at('/nothing'), html('<p>…</p>'));
     const plain = String(world.tables.get('channels')!.find(({ name }) => name === 'no previews')!.id);
     for (const channel of [channels.general, channels.lobby, plain, dms.open]) {
-      for (const content of [`a link: ${at('/card')}`, `${at('/title')} and ${at('/card')} ${at('/none')}`, at('/nothing'), `\u00a0${at('/title')}\n`, 'http://10-0-0-1.test/', '']) {
+      for (const content of [`a link: ${at('/card')}`, `${at('/title')} and ${at('/card')} ${at('/none')}`, `||${at('/card')}|| or ${at('/title')}`, `||${at('/card')}||`, at('/nothing'), `\u00a0${at('/title')}\n`, 'http://10-0-0-1.test/', '']) {
         const body: Body = content ? { content } : channel === dms.open ? { forwardFromMessageId: messages.hello! } : { stickerId: sticker };
         await post(nick, to(channel), body);
         await post(nora, to(channel), body);
       }
-      await get(nora, `${to(channel)}?limit=15`);
+      await get(nora, `${to(channel)}?limit=20`);
     }
     await post(nick, to(dms.secret), { content: 'zkE2EE/1:https://site.93-184-216-34.test/card' });
   },

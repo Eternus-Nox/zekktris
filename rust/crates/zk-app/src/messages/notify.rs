@@ -5,6 +5,7 @@ use super::create::waits_for;
 use super::{Attachment, Message};
 use crate::app::App;
 use crate::dms::{Mine, is_encrypted};
+use crate::hidden::without_hidden;
 use crate::push::{Notification, notify_each};
 use crate::rights::{Place, who_sees};
 use serde_json::{Map, Value, json};
@@ -222,7 +223,7 @@ impl Looks {
         let name = author.as_ref().map_or("Someone", |author| &author.display_name);
         let of = |channel: &str| format!("  ·  #{channel}");
         let suffix = if is_dm { String::new() } else { of(place.name.as_deref().unwrap_or("a channel")) };
-        let says = if text_is_sealed { String::new() } else { shortened(text, LONGEST.saturating_sub(len16(&suffix)).max(40)) };
+        let says = if text_is_sealed { String::new() } else { shortened(&without_hidden(text), LONGEST.saturating_sub(len16(&suffix)).max(40)) };
         let says = if says.is_empty() { what_is_in(files, sealed) } else { says };
         let [title, body] = match (is_dm, text_is_sealed) {
             (false, true) => SOMETHING_NEW.map(str::to_owned),

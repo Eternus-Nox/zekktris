@@ -133,6 +133,13 @@ describe('buildMessagePush — plaintext DMs', () => {
     expect(p.body.endsWith('…')).toBe(true);
   });
 
+  it('leaves out hidden words, also where they would be cut in the middle', () => {
+    const body = (content: string) => buildMessagePush(dm({ content }))(DEFAULT).body;
+    expect(body('the end: ||the cook did it||!')).toBe('the end: [hidden]!');
+    expect(body(`||${'secret '.repeat(50)}||`)).toBe('[hidden]');
+    expect(body(`${'x'.repeat(226)}||secret||`)).toBe(`${'x'.repeat(226)}[hi…`);
+  });
+
   it('previews off: generic, nothing about the sender, no image address', () => {
     const p = buildMessagePush(dm({ content: 'hi', attachments: [plainImage()] }))(PREVIEWS_OFF);
     expect(p).toEqual({

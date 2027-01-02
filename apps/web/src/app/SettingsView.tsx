@@ -1741,6 +1741,7 @@ function GainModeOption({
 function MotionToggles() {
   const pokes = useMotion('pokes');
   const pet = useMotion('pet');
+  const fog = useMotion('fog');
   return (
     <>
       <ToggleRow
@@ -1754,6 +1755,12 @@ function MotionToggles() {
         help="It breathes, blinks and hops in your chats."
         checked={pet}
         onChange={(on) => setMotion('pet', on)}
+      />
+      <ToggleRow
+        title="Fog drifts"
+        help="Over hidden words, until you wipe it away."
+        checked={fog}
+        onChange={(on) => setMotion('fog', on)}
       />
     </>
   );

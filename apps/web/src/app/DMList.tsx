@@ -25,6 +25,7 @@ import { StaffName, UserTag } from '../lib/UserTag';
 import { Search, X, Calendar, Clock, Users, Bookmark, Lock, Plus } from '../lib/icons';
 import { ChannelMenu } from './ChannelMenu';
 import { CloseChat } from './CloseChat';
+import { withoutHidden } from '@zekktris/client';
 import { useGoneMessages, withoutGone } from '../lib/useGoneMessages';
 import { isPetNotice, petNoticeLine, petNoticePeer } from '../lib/zekkPet';
 import { ZekkPetArt } from '../lib/ZekkPetArt';
@@ -289,7 +290,7 @@ function DMSearchResult({ message, onClick }: { message: Message; onClick: () =>
   const tone = avatarColor(authorId || message.id);
   // Truncate to a single-line preview. The full message renders
   // when the user clicks through.
-  const preview = (message.content ?? '').replace(/\s+/g, ' ').slice(0, 120);
+  const preview = withoutHidden(message.content ?? '').replace(/\s+/g, ' ').slice(0, 120);
   const ts = new Date(message.createdAt).toLocaleDateString();
   return (
     <li>

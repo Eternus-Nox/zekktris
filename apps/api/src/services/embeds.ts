@@ -46,6 +46,7 @@ import { requestPublic, type PublicResponse, type RequestFailed } from '../lib/p
 import { resolveHost } from '../lib/resolveHost';
 import { cutText } from '../lib/text';
 import type { MessageEmbedJson } from '@zekktris/db/schema';
+import { withoutHidden } from '@zekktris/shared/hiddenText';
 import { cachedResolveEmbed } from './embedCache';
 import { parseHtmlMeta, type HtmlMeta } from './htmlMeta';
 import { hydrateMessages } from './messages';
@@ -95,6 +96,10 @@ export function extractUrls(content: string): string[] {
   }
   return out;
 }
+
+/** The links a message gets previews of: none of what it hides, the page would
+ *  give it away. */
+export const previewedUrls = (content: string): string[] => extractUrls(withoutHidden(content));
 
 // ── SSRF defense ───────────────────────────────────────────────────────────
 
@@ -558,7 +563,7 @@ export async function resolveAndPersistEmbeds(args: {
   guildId: bigint | null;
   content: string;
 }): Promise<void> {
-  const urls = extractUrls(args.content);
+  const urls = previewedUrls(args.content);
   log.info('embed pipeline: start', {
     messageId: args.messageId.toString(),
     urlCount: urls.length,

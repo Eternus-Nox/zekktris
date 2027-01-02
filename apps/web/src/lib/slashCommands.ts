@@ -17,7 +17,7 @@
  *   /shrug [text]        → text ¯\_(ツ)_/¯
  *   /tableflip [text]    → text (╯°□°)╯︵ ┻━┻
  *   /unflip [text]       → text ┬─┬ ノ( ゜-゜ノ)
- *   /spoiler <text>      → ||text||                (rendered hidden)
+ *   /spoiler <text>      → ||text||                (under a fog: app/HiddenWords.tsx)
  *
  * Unknown slashes (`/foo`, `/poll …` if no /poll handler) pass through
  * unchanged — the user sees their literal `/foo` in chat. Better than
@@ -102,7 +102,8 @@ export function transformSlashCommand(
       // /spoiler wraps the argument in ||markdown||. With no argument
       // we leave it as-is — a bare /spoiler isn't useful.
       if (arg.length === 0) return { content: input, matched: false };
-      return { content: `||${arg}||`, matched: true };
+      // Bars in the words themselves would end the fog in the middle of them.
+      return { content: `||${arg.replaceAll('||', '|\u200b|')}||`, matched: true };
 
     default:
       // Unknown command — pass through. The literal `/foo` appears

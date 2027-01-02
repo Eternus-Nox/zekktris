@@ -11,7 +11,8 @@
     "./events": "./src/events.ts",
     "./snowflake": "./src/snowflake.ts",
     "./constants": "./src/constants.ts",
-    "./pets": "./src/pets.ts"
+    "./pets": "./src/pets.ts",
+    "./hiddenText": "./src/hiddenText.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
