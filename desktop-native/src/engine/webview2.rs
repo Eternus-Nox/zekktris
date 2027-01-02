@@ -747,7 +747,11 @@ impl Guard {
             return unsafe { file.SetCancel(true) };
         }
         #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("File({address} {} of {total})", received(&download)));
+        crate::stand_in::note(format!(
+            "File({address} now {} before {:?})",
+            about(&download),
+            self.files.borrow().iter().map(|file| file.downloads.iter().map(about).collect::<Vec<_>>()).collect::<Vec<_>>()
+        ));
         if let Some((id, target)) = self.goes_on(&address, &download) {
             return self.take_care_of(id, &target, &download, file);
         }
@@ -811,6 +815,8 @@ impl Guard {
     }
 
     fn file_changed(&self, id: u64, download: &ICoreWebView2DownloadOperation) -> Result<()> {
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!("State({id} {})", about(download)));
         // SAFETY: reads how it goes.
         let how = match value(|it| unsafe { download.State(it) })? {
             COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => downloads::State::Completed,
@@ -829,6 +835,23 @@ impl Guard {
         // Nobody can go on with it later, so its part goes too.
         // SAFETY: nothing to hold.
         if how == downloads::State::Interrupted { unsafe { download.Cancel() } } else { Ok(()) }
+    }
+}
+
+#[cfg(feature = "stand-in")]
+fn about(download: &ICoreWebView2DownloadOperation) -> String {
+    // SAFETY: reads what the browser says about it.
+    unsafe {
+        format!(
+            "[state {} reason {} {} of {} resumes {} ends {:?} to {:?}]",
+            value(|it| download.State(it)).unwrap_or_default().0,
+            value(|it| download.InterruptReason(it)).unwrap_or_default().0,
+            received(download),
+            value(|it| download.TotalBytesToReceive(it)).unwrap_or_default(),
+            value(|it| download.CanResume(it)).unwrap_or_default().as_bool(),
+            text(|it| download.EstimatedEndTime(it)).unwrap_or_default(),
+            text(|it| download.ResultFilePath(it)).unwrap_or_default().rsplit('\\').next(),
+        )
     }
 }
 

@@ -283,6 +283,7 @@ impl Program {
                 .build(target)
                 .expect("the system makes a window");
             system::dress(&window, BUILT_IN_BAR);
+            system::put_in_the_middle(&window);
             #[cfg(feature = "stand-in")]
             crate::stand_in::unseen(&window);
             let tell = self.tell.clone();
