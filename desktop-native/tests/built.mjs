@@ -77,6 +77,12 @@ const writes = (home) => {
   writeFileSync(`${FOLDER}/zekktris-desktop.json`, JSON.stringify({ serverUrl: home.origin, windowBounds: BOUNDS }));
 };
 
+/** The button of the window has more words behind a line. */
+const ICON = '^Zekktris(?! -)';
+const MENU = '^#32768';
+/** Windows keeps a new icon behind this small arrow. Its name has changed with Windows 11. */
+const ARROW = 'Hidden Icons|Chevron';
+
 before(async () => {
   assert.ok(!existsSync(FOLDER), 'somebody uses Zekktris on this computer');
   // A program that was stopped by force leaves its icon until the mouse comes by, and other tests do that to the app.
@@ -150,11 +156,6 @@ test('a double click brings it to the front, and its page gets the keys', { time
 
 // ── The icon beside the clock ──
 
-/** The button of the window has more words behind a line. */
-const ICON = '^Zekktris(?! -)';
-const MENU = '^#32768';
-/** Windows keeps a new icon behind this small arrow. Its name has changed with Windows 11. */
-const ARROW = 'Hidden Icons|Chevron';
 /** What the right mouse button opens above the taskbar. */
 const LIST = 'Jump List|CoreWindow|Popup|Xaml';
 /** Gives the window that the icon is in. */

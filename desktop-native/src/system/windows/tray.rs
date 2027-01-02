@@ -3,8 +3,10 @@
 use super::pictures::{BUILT_IN, Icon, Picture};
 use super::{drawn, hidden_window};
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::*;
@@ -29,6 +31,9 @@ thread_local! {
     static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
 }
 
+/// The window of `Tray`, for other threads.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
 /// The Electron app's icon has the same number. By it and by the place of the exe Windows remembers whether somebody
 /// wants to see the icon all the time.
 const NUMBER: u32 = 3;
@@ -47,6 +52,7 @@ impl Tray {
     pub fn new(tell: impl Fn(Choice) + 'static) -> Tray {
         SHOWN.set(Some(Shown { tell: Rc::new(tell), entries: vec![], unread: 0, drawn: None }));
         let window = hidden_window(w!("ZekktrisTray"), None, heard);
+        WINDOW.store(window.0 as isize, Relaxed);
         put(window);
         Tray(window)
     }
@@ -76,6 +82,12 @@ impl Drop for Tray {
         }
         SHOWN.set(None);
     }
+}
+
+/// The program is in front from now on, also while its big window isn't there yet.
+pub fn come_forward() {
+    // SAFETY: a window that is gone is refused.
+    let _ = unsafe { SetForegroundWindow(HWND(WINDOW.load(Relaxed) as *mut c_void)) };
 }
 
 fn change(how: impl FnOnce(&mut Shown)) {

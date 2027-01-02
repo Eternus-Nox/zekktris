@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, ptr, thread};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event_loop::EventLoop;
@@ -660,30 +660,35 @@ fn chosen_place(window: HWND, suggested: &Path) -> windows::core::Result<PathBuf
 /// From now on this word is right, in every program that asks Windows.
 pub fn learn(word: &str, language: &str) {
     let (word, language) = (HSTRING::from(word), HSTRING::from(language));
-    let way = std::env::var("ZK_LEARN").unwrap_or_default();
     thread::spawn(move || {
-        with_com(|| -> windows::core::Result<()> {
+        let added = with_com(|| -> windows::core::Result<()> {
             // SAFETY: both texts live until the calls are over.
             unsafe {
                 let all: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)?;
-                let one = all.CreateSpellChecker(&language)?;
-                one.Add(&word)?;
-                if way != "plain" {
-                    thread::sleep(std::time::Duration::from_secs(1));
-                }
-                if way == "twice" {
-                    one.Add(&word)?;
-                    thread::sleep(std::time::Duration::from_secs(1));
-                }
-                if way == "twice new" {
-                    drop(one);
-                    all.CreateSpellChecker(&language)?.Add(&word)?;
-                    thread::sleep(std::time::Duration::from_secs(1));
-                }
-                Ok(())
+                all.CreateSpellChecker(&language)?.Add(&word)
             }
-        })
+        });
+        if added.is_ok() {
+            // The browser reads the list of these words again when it changes. On Windows 10 it often comes too early and never
+            // sees the new one. So the list changes a second time.
+            thread::sleep(Duration::from_secs(1));
+            change_the_lists_of_words();
+        }
     });
+}
+
+/// Only their time. There is one for each language, and one for all of them.
+fn change_the_lists_of_words() {
+    let Some(folder) = env::var_os("APPDATA").map(|folder| Path::new(&folder).join(r"Microsoft\Spelling")) else { return };
+    for language in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if env::var("ZK_LEARN").is_ok_and(|way| way == "write") {
+            let list = language.path().join("default.dic");
+            let _ = fs::read(&list).and_then(|is| fs::write(&list, is));
+            continue;
+        }
+        let list = File::options().append(true).open(language.path().join("default.dic"));
+        let _ = list.and_then(|list| list.set_modified(SystemTime::now()));
+    }
 }
 
 /// The dialogs and the shell need COM on the thread they run on.

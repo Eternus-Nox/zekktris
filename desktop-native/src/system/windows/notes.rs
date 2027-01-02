@@ -1,7 +1,7 @@
 //! Notifications, as Windows shows them: first at the edge of the screen, then behind the clock.
 
 use super::pictures::BUILT_IN;
-use super::{data_folder, id, registry};
+use super::{data_folder, id, registry, tray};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -135,6 +135,8 @@ impl INotificationActivationCallback_Impl for Ear_Impl {
     fn Activate(&self, _: &PCWSTR, what: &PCWSTR, _: *const NOTIFICATION_USER_INPUT_DATA, _: u32) -> Result<()> {
         // SAFETY: Windows gives a text that ends.
         if let Some(key) = unsafe { what.to_string() }.ok().and_then(|what| clicked_key(&what)) {
+            // Windows allows it only now. A program that was started by the click has no other window yet.
+            tray::come_forward();
             (self.0)(key);
         }
         Ok(())

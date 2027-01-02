@@ -253,27 +253,45 @@ step('a link and a second start lead to the one that runs', async () => {
 
 const inFront = async () => (await hand('front')) === powershell('(Get-Process Zekktris).Id');
 
-step('it was closed, somebody writes, and a click on the notification leads back', async () => {
-  // Its button to close. Only the icon beside the clock is left then.
+/** With its button. Only the icon beside the clock is left then. */
+async function close() {
   await hand('press', 40 + 1000 - 23, 40 + 16);
   await until('it is closed', async () => !(await inFront()));
+}
+
+step('it was closed, somebody writes, and a click on the notification leads back', async () => {
+  await close();
   await clickOnNews();
   await until('it is back', inFront);
   await wait(1_000);
   screen('after a click on a notification');
 });
 
-step('somebody has written, the app was quit, and a click in the list of notifications starts it', async () => {
+/** Somebody writes, and they look into the list behind the clock only after `then`. It comes in from the side. */
+async function clickInTheList(then) {
   write();
   await hand('find', 'notification', '^Sam$');
-  await hand('leave');
-  await until('it has ended', () => !known().runs.length);
-  const next = opened();
-  next.catch(() => {});
-  // The list comes in from the side.
+  await then();
   await hand('news');
   await wait(2_000);
   await hand('click', '(ction|ification) [Cc]enter', '^Sam');
+}
+
+step('so does a click in the list of notifications', async () => {
+  await close();
+  const before = went.length;
+  await clickInTheList(() => {});
+  await until('the page hears it', () => went.slice(before).includes('/clicked'));
+  await until('it is back', inFront);
+});
+
+step('when the app was quit in the meantime, that click starts it', async () => {
+  const next = opened();
+  next.catch(() => {});
+  await clickInTheList(async () => {
+    await hand('leave');
+    await until('it has ended', () => !known().runs.length);
+  });
   signedIn(await next, OURS);
   await until('it is in front', inFront);
   await wait(1_000);
